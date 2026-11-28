@@ -24,8 +24,9 @@ import { defaultPolicy, isAddress, MAIL_ACTIONS, normalizePolicy, policyInput } 
 import { assertReachableHost, type NetPolicy, netPolicy } from "./net";
 import { outsideText } from "./outside-text";
 import { SmtpError, type SmtpOptions, smtpSend } from "./smtp";
+import { checkVersion, expectedVersion, versionOf } from "./versions";
 
-const { mailConnections, agentMailboxes } = schema;
+const { mailConnections, agentMailboxes, agents } = schema;
 export type MailAccountRow = typeof mailConnections.$inferSelect;
 type MailboxRow = typeof agentMailboxes.$inferSelect;
 type MailPolicyRow = schema.MailPolicyRow;
@@ -135,15 +136,23 @@ export function toMailAccount(row: MailAccountRow, boxes: readonly MailboxRow[])
     status: row.status,
     disabledActions: row.disabledActions,
     confirmActions: row.confirmActions,
+    rulesVersion: versionOf(rulesOf(row)),
     agents: boxes.filter((b) => b.accountId === row.id).map((b) => ({ agentId: b.agentId, level: b.level })),
   };
 }
+
+const rulesOf = (row: MailAccountRow) => ({
+  disabledActions: row.disabledActions,
+  confirmActions: row.confirmActions,
+});
+const settingOf = (row: MailboxRow) => ({ level: row.level, deletable: row.deletable, policy: row.policy });
 
 export const toMailbox = (row: MailboxRow): AgentMailbox => ({
   accountId: row.accountId,
   level: row.level,
   deletable: row.deletable,
   policy: row.policy,
+  version: versionOf(settingOf(row)),
 });
 
 export async function mailAccountsOf(db: Db, workspaceId: string) {
@@ -514,9 +523,14 @@ export const mailUpdateInput = z
     password: z.string().min(1).max(500),
     disabledActions: z.array(ACTION).max(MAIL_ACTIONS.length),
     confirmActions: z.array(ACTION).max(MAIL_ACTIONS.length),
+    rulesVersion: expectedVersion,
   })
   .partial()
-  .strict();
+  .strict()
+  .refine((i) => (!i.disabledActions && !i.confirmActions) || i.rulesVersion !== undefined, {
+    message: "Send the rules' version with the rules",
+    path: ["rulesVersion"],
+  });
 
 export async function updateMailAccount(
   deps: AppDeps,
@@ -549,11 +563,17 @@ export async function updateMailAccount(
     set.secret = mailSealer(deps).seal(JSON.stringify(next));
     set.status = "active";
   }
-  const [updated] = await deps.db
-    .update(mailConnections)
-    .set(set)
-    .where(eq(mailConnections.id, row.id))
-    .returning();
+  const [updated] = await deps.db.transaction(async (tx) => {
+    if (input.rulesVersion !== undefined) {
+      const [locked] = await tx
+        .select()
+        .from(mailConnections)
+        .where(eq(mailConnections.id, row.id))
+        .for("update");
+      if (locked) checkVersion(input.rulesVersion, rulesOf(locked));
+    }
+    return tx.update(mailConnections).set(set).where(eq(mailConnections.id, row.id)).returning();
+  });
   return updated ?? row;
 }
 
@@ -587,26 +607,31 @@ export async function setAgentMailbox(
   account: MailAccountRow,
   input: SetAgentMailInput,
 ): Promise<MailboxRow> {
-  const [current] = await deps.db
-    .select()
-    .from(agentMailboxes)
-    .where(and(eq(agentMailboxes.agentId, agentId), eq(agentMailboxes.accountId, account.id)));
   const parsed = input.policy ? policyInput.parse(input.policy) : {};
-  const policy: MailPolicyRow = normalizePolicy({ ...(current?.policy ?? defaultPolicy()), ...parsed });
-  if (policy.senderAddress && policy.senderAddress !== account.address)
-    throw new HttpError(400, "mail.from_not_allowed", "Send from the account address", {
-      address: account.address,
-    });
-  const values = {
-    level: input.level,
-    deletable: input.level === "read_write" ? (input.deletable ?? current?.deletable ?? false) : false,
-    policy,
-  };
-  const [row] = await deps.db
-    .insert(agentMailboxes)
-    .values({ agentId, accountId: account.id, workspaceId, ...values })
-    .onConflictDoUpdate({ target: [agentMailboxes.agentId, agentMailboxes.accountId], set: values })
-    .returning();
-  if (!row) throw new Error("mailbox upsert failed");
-  return row;
+  return deps.db.transaction(async (tx) => {
+    // The agent's row lock, as `replaceGrants`: the check and the write see the same setting.
+    await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("no key update");
+    const [current] = await tx
+      .select()
+      .from(agentMailboxes)
+      .where(and(eq(agentMailboxes.agentId, agentId), eq(agentMailboxes.accountId, account.id)));
+    if (input.version !== undefined) checkVersion(input.version, current ? settingOf(current) : null);
+    const policy: MailPolicyRow = normalizePolicy({ ...(current?.policy ?? defaultPolicy()), ...parsed });
+    if (policy.senderAddress && policy.senderAddress !== account.address)
+      throw new HttpError(400, "mail.from_not_allowed", "Send from the account address", {
+        address: account.address,
+      });
+    const values = {
+      level: input.level,
+      deletable: input.level === "read_write" ? (input.deletable ?? current?.deletable ?? false) : false,
+      policy,
+    };
+    const [row] = await tx
+      .insert(agentMailboxes)
+      .values({ agentId, accountId: account.id, workspaceId, ...values })
+      .onConflictDoUpdate({ target: [agentMailboxes.agentId, agentMailboxes.accountId], set: values })
+      .returning();
+    if (!row) throw new Error("mailbox upsert failed");
+    return row;
+  });
 }

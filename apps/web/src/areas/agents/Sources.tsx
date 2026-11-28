@@ -7,11 +7,11 @@
 // the workspace settings.
 //
 // Each form keeps only what the person changed, over what the server has now: a refresh while they type
-// shows the others' changes in the fields they left alone and keeps theirs. A save reads the agent's
-// setting fresh and sends the changed fields only (the server keeps the rest), so it never puts back what
-// someone else saved meanwhile.
+// shows the others' changes in the fields they left alone and keeps theirs. A save sends the changed
+// fields only (the server keeps the rest), with the version of the setting the draft began on: if someone
+// else saved since, the server answers 409, the draft goes, and the form shows what is saved now.
 import { useQueryClient } from "@tanstack/react-query";
-import { isApiError, type MethodName } from "@vanr/client";
+import { isApiError, isStaleVersion, type MethodName } from "@vanr/client";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   AgentDatabase,
@@ -37,7 +37,7 @@ import {
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { useForgetOnLoss, useOneChange } from "../control/connections/shared.tsx";
+import { useDraftBase, useForgetOnLoss, useOneChange } from "../control/connections/shared.tsx";
 import { readLimit } from "../work/limits.ts";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 import { tableName } from "./table-name.ts";
@@ -248,7 +248,6 @@ function MailboxForm({
   const t = useMessages("agents");
   const describe = useErrorMessage("agents");
   const outcome = useOutcome();
-  const client = useVanrClient();
   const change = useOneChange();
   const failure = useSaveFailure(workspaceId, MAIL_READS);
   const form = usePicks(mailFields(box));
@@ -294,14 +293,12 @@ function MailboxForm({
   const noRecipients = recipientList.length === 0;
   const locked = !edit || change.busy;
   const { picks } = form;
+  const base = useDraftBase(box?.version ?? null, Object.keys(picks).length > 0);
   const submit = () =>
     change.run(async () => {
       failure.clear();
       try {
-        const fresh = (await client.call("getAgentMail", { workspaceId, agentId })).find(
-          (each) => each.accountId === account.id,
-        );
-        const saving = picks.level ?? fresh?.level ?? "none";
+        const saving = picks.level ?? box?.level ?? "none";
         const reads = saving !== "none";
         const writes = saving === "read_write";
         const policy = {
@@ -320,11 +317,14 @@ function MailboxForm({
             level: saving,
             ...(writes && picks.deletable !== undefined && { deletable }),
             ...(Object.keys(policy).length > 0 && { policy }),
+            version: base,
           },
         });
         form.clear();
         outcome.done(t("mbx.saved", { address: account.address }));
       } catch (error) {
+        // A 409 drops the draft: it was made over a setting that is no longer there.
+        if (isStaleVersion(error)) form.clear();
         failure.failed(error);
       }
     });
@@ -523,7 +523,6 @@ function DatabaseForm({
   const t = useMessages("agents");
   const describe = useErrorMessage("agents");
   const outcome = useOutcome();
-  const client = useVanrClient();
   const change = useOneChange();
   const failure = useSaveFailure(workspaceId, DATABASE_READS);
   const [changedMeanwhile, setChangedMeanwhile] = useState(false);
@@ -604,24 +603,15 @@ function DatabaseForm({
   // a saved link whose tables stay as they are saves without it, even while the database is down.
   const tablesReady = !edit || !reads || listed.isSuccess || (!unset(link) && !tables.changed);
   const { picks } = form;
+  const base = useDraftBase(link?.version ?? null, Object.keys(picks).length > 0 || tables.changed);
   const submit = () =>
     change.run(async () => {
       failure.clear();
       setChangedMeanwhile(false);
       try {
-        const fresh = (await client.call("listAgentDatabases", { workspaceId, agentId })).find(
-          (each) => each.connectionId === connection.id,
-        );
-        const reading = picks.reads ?? fresh?.level === "read";
+        const reading = picks.reads ?? link?.level === "read";
         // A link with no policy yet gets the whole form; the server would otherwise keep an empty one.
-        // The form was built for a link with a setup of its own, or without one. If that changed meanwhile,
-        // what the person sees is not what a save would keep: nothing is sent, and the form loads again.
-        if (reading && unset(link) !== unset(fresh)) {
-          setChangedMeanwhile(true);
-          await failure.reload();
-          return;
-        }
-        const whole = unset(fresh);
+        const whole = unset(link);
         const policy = whole
           ? {
               maskedColumns: columns,
@@ -636,7 +626,7 @@ function DatabaseForm({
               // Over the tables saved now (or, the first time, every table there is); only once the list is
               // known, and only when the person ticked some: otherwise the saved ones stay.
               ...(listed.isSuccess &&
-                tables.changed && { tables: [...tables.over(fresh?.policy.tables ?? [])] }),
+                tables.changed && { tables: [...tables.over(link?.policy.tables ?? [])] }),
             };
         await save.mutateAsync({
           workspaceId,
@@ -645,12 +635,22 @@ function DatabaseForm({
           body: {
             level: reading ? "read" : "none",
             ...(reading && Object.keys(policy).length > 0 && { policy }),
+            version: base,
           },
         });
         form.clear();
         tables.clear();
         outcome.done(t("dbx.saved", { name: connection.label }));
       } catch (error) {
+        // Someone changed the setup since the draft began (409): nothing was saved, the draft goes, and the
+        // form loads what is saved now and says so.
+        if (isStaleVersion(error)) {
+          form.clear();
+          tables.clear();
+          setChangedMeanwhile(true);
+          await failure.reload();
+          return;
+        }
         failure.failed(error);
       }
     });

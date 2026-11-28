@@ -51,6 +51,26 @@ export type FakeInstallation = T.GitHubAppInstallation & {
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
 
+/** As the server's versions.ts: the value as saved stands for its version (keys sorted, so any order agrees). */
+const versionOf = (value: unknown): string =>
+  JSON.stringify(value, (_key, each: unknown) =>
+    each !== null && typeof each === "object" && !Array.isArray(each)
+      ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : each,
+  );
+const stale = () => fail(409, "version.stale", "Someone else changed this since you read it");
+/** The answer to a write that expects `expected` where the version is `now` (null: nothing saved), or null. */
+const checkVersion = (expected: unknown, now: string | null): FilesReply | null =>
+  expected !== now ? stale() : null;
+const mailboxView = (box: FakeMailbox): T.AgentMailbox => ({
+  ...box,
+  version: versionOf({ level: box.level, deletable: box.deletable, policy: box.policy }),
+});
+const agentDatabaseView = (link: FakeAgentDatabase): T.AgentDatabase => ({
+  ...link,
+  version: versionOf({ level: link.level, policy: link.policy }),
+});
+
 /**
  * The parts of a dotted SQL name as the server's nameParts (sql-guard.ts) reads it, or null: a part is bare
  * (a letter or `_`, then letters, digits, `_` or `$`, folded to lower case) or quoted (`""` for a quote,
@@ -135,8 +155,14 @@ export const FAKE_SERVER_TOOLS: T.CustomServerTool[] = [
   },
 ];
 
-export type FakeMailAccount = T.MailAccount & { workspaceId: string };
-export type FakeDatabase = T.DatabaseConnection & { workspaceId: string; sslmode: string; port: number };
+export type FakeMailAccount = Omit<T.MailAccount, "rulesVersion"> & { workspaceId: string };
+export type FakeDatabase = Omit<T.DatabaseConnection, "rulesVersion"> & {
+  workspaceId: string;
+  sslmode: string;
+  port: number;
+};
+type FakeMailbox = Omit<T.AgentMailbox, "version">;
+type FakeAgentDatabase = Omit<T.AgentDatabase, "version">;
 
 export const FAKE_MAIL_PROVIDERS: T.MailProviders = {
   composio: ["gmail"],
@@ -189,8 +215,8 @@ export class FakeConnections {
   /** Each agent's raw scopes. */
   grants = new Map<string, T.ScopeGrant[]>();
   /** Each agent's mailboxes, databases and GitHub repositories. */
-  mailboxes = new Map<string, T.AgentMailbox[]>();
-  agentDatabases = new Map<string, T.AgentDatabase[]>();
+  mailboxes = new Map<string, FakeMailbox[]>();
+  agentDatabases = new Map<string, FakeAgentDatabase[]>();
   repositories = new Map<string, string[]>();
   /** The tables a database lists, by connection id. */
   tables = new Map<string, T.DatabaseTable[]>();
@@ -266,13 +292,22 @@ export class FakeConnections {
       this.mail.find((each) => each.workspaceId === scope.workspaceId && each.id === text(id));
     const databaseOf = (scope: Scope, id: unknown) =>
       this.databases.find((each) => each.workspaceId === scope.workspaceId && each.id === text(id));
-    const mailView = ({ workspaceId: _w, ...account }: FakeMailAccount): T.MailAccount => account;
+    const mailView = ({ workspaceId: _w, ...account }: FakeMailAccount): T.MailAccount => ({
+      ...account,
+      rulesVersion: versionOf({
+        disabledActions: account.disabledActions,
+        confirmActions: account.confirmActions,
+      }),
+    });
     const databaseView = ({
       workspaceId: _w,
       sslmode: _s,
       port: _p,
       ...db
-    }: FakeDatabase): T.DatabaseConnection => db;
+    }: FakeDatabase): T.DatabaseConnection => ({
+      ...db,
+      rulesVersion: versionOf({ disabledActions: db.disabledActions }),
+    });
     const actions = (value: unknown, known: Set<string>) =>
       Array.isArray(value) && value.every((each) => typeof each === "string" && known.has(each))
         ? [...new Set(value as string[])]
@@ -296,6 +331,7 @@ export class FakeConnections {
       const all = grants.some((g) => g.connectionId === "" && g.scope === "*");
       const own = new Set(grants.filter((g) => g.connectionId === "").map((g) => g.scope));
       return {
+        version: versionOf(grants),
         all,
         connectors: live(workspaceId).map((connection) => {
           const granted = grants.filter((g) => g.connectionId === connection.id).map((g) => g.scope);
@@ -369,7 +405,7 @@ export class FakeConnections {
 
     return {
       getAgentMail: withAgent((_scope, agent) =>
-        reply(200, { mailboxes: this.mailboxes.get(agent.id) ?? [] }),
+        reply(200, { mailboxes: (this.mailboxes.get(agent.id) ?? []).map(mailboxView) }),
       ),
       replaceAgentMail: withAgent((scope, agent, params) => {
         const account = mailOf(scope, params.mailId);
@@ -385,6 +421,13 @@ export class FakeConnections {
         }
         const own = this.mailboxes.get(agent.id) ?? [];
         const current = own.find((each) => each.accountId === account.id);
+        if (params.policy !== undefined && params.version === undefined)
+          return fail(400, "validation", "Invalid body");
+        const refused =
+          params.version === undefined
+            ? null
+            : checkVersion(params.version, current ? mailboxView(current).version : null);
+        if (refused) return refused;
         const merged: T.MailPolicy = {
           folders: [],
           senderAllowlist: [],
@@ -396,7 +439,7 @@ export class FakeConnections {
           ...current?.policy,
           ...asked,
         };
-        const box: T.AgentMailbox = {
+        const box: FakeMailbox = {
           accountId: account.id,
           level,
           // As on the server: left out, the saved choice stays.
@@ -413,7 +456,7 @@ export class FakeConnections {
           ...account.agents.filter((each) => each.agentId !== agent.id),
           { agentId: agent.id, level },
         ];
-        return reply(200, box);
+        return reply(200, mailboxView(box));
       }, true),
       listDatabaseTables: within((scope, params) => {
         if (!can(scope.role, "manage_agents")) return fail(403, "forbidden", "Forbidden");
@@ -422,7 +465,7 @@ export class FakeConnections {
         return reply(200, { tables: this.tables.get(connection.id) ?? [] });
       }),
       listAgentDatabases: withAgent((_scope, agent) =>
-        reply(200, { databases: this.agentDatabases.get(agent.id) ?? [] }),
+        reply(200, { databases: (this.agentDatabases.get(agent.id) ?? []).map(agentDatabaseView) }),
       ),
       replaceAgentDatabase: withAgent((scope, agent, params) => {
         const connection = databaseOf(scope, params.databaseId);
@@ -431,6 +474,13 @@ export class FakeConnections {
         if (level !== "none" && level !== "read") return fail(400, "validation", "Invalid body");
         const own = this.agentDatabases.get(agent.id) ?? [];
         const current = own.find((each) => each.connectionId === connection.id);
+        if (params.policy !== undefined && params.version === undefined)
+          return fail(400, "validation", "Invalid body");
+        const refused =
+          params.version === undefined
+            ? null
+            : checkVersion(params.version, current ? agentDatabaseView(current).version : null);
+        if (refused) return refused;
         const asked = (
           typeof params.policy === "object" && params.policy !== null ? params.policy : {}
         ) as Partial<T.DatabasePolicy>;
@@ -478,7 +528,7 @@ export class FakeConnections {
                 timeoutSeconds: 30,
               }
             : { tables: [], maskedColumns: [], queriesPerDay: 200, timeoutSeconds: 30 };
-        const link: T.AgentDatabase = {
+        const link: FakeAgentDatabase = {
           connectionId: connection.id,
           level,
           policy: (() => {
@@ -499,7 +549,7 @@ export class FakeConnections {
           ...connection.agents.filter((each) => each.agentId !== agent.id),
           { agentId: agent.id, level },
         ];
-        return reply(200, link);
+        return reply(200, agentDatabaseView(link));
       }, true),
       listAgentRepositories: withAgent((_scope, agent) =>
         reply(200, { repositories: this.repositories.get(agent.id) ?? [] }),
@@ -526,13 +576,20 @@ export class FakeConnections {
       getAgentAccess: withAgent((scope, agent) =>
         reply(200, accessView(scope.workspaceId, this.grants.get(agent.id) ?? [])),
       ),
-      listAgentScopes: withAgent((_scope, agent) => reply(200, { scopes: this.grants.get(agent.id) ?? [] })),
+      listAgentScopes: withAgent((_scope, agent) => {
+        const scopes = this.grants.get(agent.id) ?? [];
+        return reply(200, { scopes, version: versionOf(scopes) });
+      }),
       setAgentScopes: withAgent((scope, agent, params) => {
+        if (typeof params.version !== "string") return fail(400, "validation", "Invalid body");
         const next = valid(scope.workspaceId, params.scopes);
         if (!Array.isArray(next)) return next;
+        const refused = checkVersion(params.version, versionOf(this.grants.get(agent.id) ?? []));
+        if (refused) return refused;
         const unique = new Map(next.map((g) => [`${g.connectionId}|${g.scope}`, g]));
-        this.grants.set(agent.id, [...unique.values()]);
-        return reply(200, { scopes: this.grants.get(agent.id) });
+        const scopes = [...unique.values()];
+        this.grants.set(agent.id, scopes);
+        return reply(200, { scopes, version: versionOf(scopes) });
       }, true),
       setAgentAccess: withAgent((scope, agent, params) => {
         let next = [...(this.grants.get(agent.id) ?? [])];
@@ -628,10 +685,14 @@ export class FakeConnections {
         const confirm =
           params.confirmActions === undefined ? [] : actions(params.confirmActions, MAIL_ACTIONS);
         if (disabled === undefined || confirm === undefined) return fail(400, "validation", "Invalid body");
+        const rules = params.disabledActions !== undefined || params.confirmActions !== undefined;
+        if (rules && params.rulesVersion === undefined) return fail(400, "validation", "Invalid body");
         // A refused password changes nothing, as on the server.
         if (params.password === "wrong-password") {
           return fail(400, "mail.auth", "The mail server rejected the password");
         }
+        const refused = rules ? checkVersion(params.rulesVersion, mailView(account).rulesVersion) : null;
+        if (refused) return refused;
         if (text(params.label) !== undefined) account.label = text(params.label)?.trim() ?? account.label;
         if (params.disabledActions !== undefined) account.disabledActions = disabled;
         if (params.confirmActions !== undefined) account.confirmActions = confirm;
@@ -716,9 +777,15 @@ export class FakeConnections {
         const disabled =
           params.disabledActions === undefined ? [] : actions(params.disabledActions, DB_ACTIONS);
         if (disabled === undefined) return fail(400, "validation", "Invalid body");
+        const rules = params.disabledActions !== undefined;
+        if (rules && params.rulesVersion === undefined) return fail(400, "validation", "Invalid body");
         if (text(params.password) === "wrong-password") {
           return fail(400, "database.auth", "The database rejected the user or password");
         }
+        const refused = rules
+          ? checkVersion(params.rulesVersion, databaseView(connection).rulesVersion)
+          : null;
+        if (refused) return refused;
         if (text(params.label) !== undefined)
           connection.label = text(params.label)?.trim() ?? connection.label;
         if (params.disabledActions !== undefined) connection.disabledActions = disabled;

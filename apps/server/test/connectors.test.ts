@@ -9,7 +9,7 @@ import { argsValidator } from "../src/integrations/tools";
 import type { RunningServer } from "../src/server";
 import { startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
-import { type Called, call, ws } from "./route-calls";
+import { type Called, call, putScopes, ws } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 const { connections, gateDecisions, runEvents, runs } = schema;
@@ -231,8 +231,7 @@ const saveTools = (t: Team, id: string, input: unknown) =>
   call(t.ana, "PUT", `${t.w}/connectors/custom/${id}/tools`, input);
 const setAccess = (t: Team, input: unknown, who: Person = t.ana) =>
   call(who, "PUT", `${t.w}/agents/${t.lia.id}/access`, input);
-const setScopes = (t: Team, scopes: unknown) =>
-  call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/scopes`, { scopes });
+const setScopes = (t: Team, scopes: unknown) => putScopes(t.ana, `${t.w}/agents/${t.lia.id}/scopes`, scopes);
 const openApprovals = async (t: Team) =>
   (await ok(call(t.ana, "GET", `${t.w}/approvals?status=pending`))).approvals as {
     id: string;
@@ -650,6 +649,33 @@ describe("the agent's access", () => {
       const after = await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/access`));
       expect(after.connectors).toEqual([expect.objectContaining({ connectionId: conn, state: "write" })]);
       expect(after.tools.deny).toEqual(["mcp_stock__list_items"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the whole list written over a stale read: 409, nothing changes; a fresh one passes",
+    async () => {
+      const t = await team();
+      const path = `${t.w}/agents/${t.lia.id}/scopes`;
+      const read = await ok(call(t.ana, "GET", path));
+      // The access view comes from the same list, with the same version.
+      expect((await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/access`))).version).toBe(read.version);
+      const alpha = { connectionId: "", scope: "tool:alpha" };
+      const beta = { connectionId: "", scope: "tool:beta" };
+      // Two people read the list; one saves first.
+      const first = await ok(
+        call(t.ana, "PUT", path, { scopes: [...read.scopes, alpha], version: read.version }),
+      );
+      expect(first.version).not.toBe(read.version);
+      const late = await call(t.ana, "PUT", path, { scopes: [...read.scopes, beta], version: read.version });
+      expect([late.status, late.body.error.code]).toEqual([409, "version.stale"]);
+      expect(await ok(call(t.ana, "GET", path))).toEqual(first);
+      expect(await status(call(t.ana, "PUT", path, { scopes: [beta] }))).toBe(400);
+      const again = await ok(
+        call(t.ana, "PUT", path, { scopes: [...first.scopes, beta], version: first.version }),
+      );
+      expect(again.scopes).toEqual(expect.arrayContaining([alpha, beta]));
     },
     SERVER_TEST_MS,
   );

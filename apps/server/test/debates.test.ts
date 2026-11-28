@@ -16,6 +16,7 @@ import {
   TRANSCRIPT_CHARS,
   transcript,
 } from "../src/debates";
+import { createIssue } from "../src/issues";
 import type { RunningServer } from "../src/server";
 import {
   Browser,
@@ -486,6 +487,73 @@ describe("the debates' debts (F2-3.2-P0-01)", () => {
       expect((await debateById(server.deps.db, workspaceId, t.id)).issueIds).toEqual([made.issues[0].id]);
       expect((await call(ana, "POST", `${base}/${t.id}/resume`)).body.status).toBe("open");
       expect((await call(ana, "POST", `${base}/${t.id}/resume`)).body.error.code).toBe("debate.not_stalled");
+      await settle();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "making issues from steps: a failure partway leaves the made ones linked, and a retry makes only the rest",
+    async () => {
+      const { workspaceId, base, open, ana, lia, rui } = await team();
+      const t = await open(ana, { title: "Plan", goal: "x", agentIds: [lia.id, rui.id], rounds: 1 });
+      await settle();
+      const { db } = server.deps;
+      const items = [1, 2, 3, 4].map((i) => ({ title: `Step ${i}` }));
+      // The third issue can't be written: the request fails there.
+      await db.execute(sql`create function fail_step_three() returns trigger language plpgsql as $$
+        begin if new.title = 'Step 3' then raise exception 'step 3 fell'; end if; return new; end $$`);
+      await db.execute(
+        sql`create trigger fail_step_three before insert on issues for each row execute function fail_step_three()`,
+      );
+      try {
+        expect((await call(ana, "POST", `${base}/${t.id}/issues`, { items })).status).not.toBe(201);
+      } finally {
+        await db.execute(sql`drop trigger fail_step_three on issues`);
+        await db.execute(sql`drop function fail_step_three()`);
+      }
+      const made = () =>
+        db
+          .select({ id: schema.issues.id, title: schema.issues.title })
+          .from(schema.issues)
+          .where(eq(schema.issues.workspaceId, workspaceId))
+          .orderBy(schema.issues.number);
+      const linked = async () => [...(await debateById(db, workspaceId, t.id)).issueIds].sort();
+      expect((await made()).map((i) => i.title)).toEqual(["Step 1", "Step 2"]);
+      expect(await linked()).toEqual((await made()).map((i) => i.id).sort());
+      // The retry sends every step again: only the ones not made yet are made.
+      const retry = await call(ana, "POST", `${base}/${t.id}/issues`, { items });
+      expect(retry.status).toBe(201);
+      expect(retry.body.issues.map((i: { title: string }) => i.title)).toEqual(items.map((i) => i.title));
+      expect((await made()).map((i) => i.title)).toEqual(["Step 1", "Step 2", "Step 3", "Step 4"]);
+      expect(await linked()).toEqual((await made()).map((i) => i.id).sort());
+      await settle();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a step whose issue sits where the host can't read is made again, not named back",
+    async () => {
+      const { workspaceId, base, open, ana, beto, lia, rui } = await team();
+      const t = await open(ana, { title: "Hidden", goal: "x", agentIds: [lia.id, rui.id], rounds: 1 });
+      await settle();
+      const secret = await seedChannel(server, workspaceId, {
+        name: "secret",
+        visibility: "private",
+        members: [beto],
+      });
+      const hidden = await createIssue(server.deps, {
+        workspaceId,
+        title: "Step 1",
+        channelId: secret,
+        source: { kind: "debate", id: t.id },
+        author: { type: "person", id: beto.user.id },
+      });
+      const made = await call(ana, "POST", `${base}/${t.id}/issues`, { items: [{ title: "Step 1" }] });
+      expect(made.status).toBe(201);
+      expect(made.body.issues[0].id === hidden.id).toBe(false);
+      expect((await debateById(server.deps.db, workspaceId, t.id)).issueIds).not.toContain(hidden.id);
       await settle();
     },
     SERVER_TEST_MS,

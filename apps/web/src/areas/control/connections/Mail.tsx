@@ -2,6 +2,7 @@
 // (with a provider's preset servers, or servers typed in), or with a sign-in on a hosted provider. Each
 // mailbox says which of its actions agents may take freely, only after a person approves, or not at all.
 // Which agents reach a mailbox, and how far, is set on each agent. A password is never shown back.
+import { isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { MailAccount, MailProviders } from "@vanr/contract";
 import {
@@ -31,6 +32,7 @@ import {
   PartLoading,
   portOf,
   SECRET,
+  useDraftBase,
   useForgetOnLoss,
   useForgetReadOnLoss,
   useLatch,
@@ -523,6 +525,8 @@ function EditMailbox({
     else next[action] = rule;
     setPicked(next);
   };
+  // The rules version the first pick was made over: a reload meanwhile doesn't move it, so the 409 decides.
+  const base = useDraftBase(account.rulesVersion, Object.keys(picked).length > 0);
   const save = useApiMutation("updateMailAccount", {
     ...SECRET,
     invalidates: () => [{ method: "listMailAccounts" as const, args: { workspaceId } }],
@@ -559,9 +563,11 @@ function EditMailbox({
                   body: {
                     ...(name.trim() !== openedLabel && { label: name.trim() }),
                     // Only what changed goes: untouched rules never undo someone else's change.
+                    // With the version the picks were made over: someone else's save meanwhile answers 409.
                     ...(rulesChanged && {
                       disabledActions: MAIL_ACTIONS.filter((action) => ruleNow(action) === "off"),
                       confirmActions: MAIL_ACTIONS.filter((action) => ruleNow(action) === "ask"),
+                      rulesVersion: base,
                     }),
                     ...(password !== "" && { password }),
                   },
@@ -575,6 +581,8 @@ function EditMailbox({
                   },
                   (error: unknown) => {
                     forget(error);
+                    // A stale save drops the picked rules: they were made over rules that are no longer there.
+                    if (isStaleVersion(error)) setPicked({});
                     if (isLost(error)) {
                       outcome.failed(error);
                       onClose();

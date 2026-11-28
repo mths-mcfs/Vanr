@@ -3,7 +3,7 @@
 // the server's certificate (`verify-full`) is a choice per connection, and no encryption at all only works
 // where this server allows it. Vanr checks the connection when it is saved, says whether the login could
 // change data (agents still only read) and suggests columns to hide. The password is never shown back.
-import { isApiError } from "@vanr/client";
+import { isApiError, isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DatabaseConnectInput, DatabaseConnection, DatabaseProvider } from "@vanr/contract";
 import {
@@ -35,6 +35,7 @@ import {
   PartLoading,
   portOf,
   SECRET,
+  useDraftBase,
   useForgetOnLoss,
   useForgetReadOnLoss,
   useLatch,
@@ -516,6 +517,8 @@ function EditDatabase({
   const [password, setPassword] = useState("");
   // Only the actions this person toggled. Every other one shows, and is saved, as the server has it now.
   const [picked, setPicked] = useState<Partial<Record<DbAction, boolean>>>({});
+  // The rules version the first toggle was made over: a reload meanwhile doesn't move it, so the 409 decides.
+  const base = useDraftBase(connection.rulesVersion, Object.keys(picked).length > 0);
   const save = useApiMutation("updateDatabase", {
     ...SECRET,
     invalidates: () => [{ method: "listDatabases" as const, args: { workspaceId } }],
@@ -563,7 +566,11 @@ function EditDatabase({
                   body: {
                     ...(name.trim() !== openedLabel && { label: name.trim() }),
                     // Only what changed goes: an untouched list never undoes someone else's change.
-                    ...(actionsChanged && { disabledActions: nextOff }),
+                    // With the version the toggles were made over: someone else's save meanwhile answers 409.
+                    ...(actionsChanged && {
+                      disabledActions: nextOff,
+                      rulesVersion: base,
+                    }),
                     ...(password !== "" && { password }),
                   },
                 })
@@ -576,6 +583,8 @@ function EditDatabase({
                   },
                   (error: unknown) => {
                     forget(error);
+                    // A stale save drops the toggled actions: they were made over a list that is no longer there.
+                    if (isStaleVersion(error)) setPicked({});
                     if (isLost(error)) {
                       outcome.failed(error);
                       onClose();

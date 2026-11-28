@@ -62,13 +62,13 @@ import {
 } from "../debates";
 import { debateEstimate, speakerAgents } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
-import { createIssue, issueById, issueSeenBy } from "../issues";
+import { createIssue, issueById, issueSeenBy, visibleIssuesSql } from "../issues";
 import { type MessageRow, messageInWorkspace } from "../messages";
 import { closeNotifications } from "../notifications";
 import { requirePlanOwners } from "../runners/plans";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { debates, debatePosts, agents, members, messages, runs } = schema;
+const { debates, debatePosts, agents, members, messages, runs, issues } = schema;
 const person = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const ids = z.array(z.string().min(1).max(64)).max(20);
 
@@ -666,21 +666,38 @@ export function registerDebates(app: Hono<AppEnv>) {
       const agent = owner
         ? workspaceAgents.find((a) => a.handle === owner || a.name.toLowerCase() === owner)
         : undefined;
-      const issue = await createIssue(deps, {
-        workspaceId: me.workspaceId,
-        title: item.title,
-        description: [item.description, item.step].filter(Boolean).join("\n\n"),
-        assignee: agent ? { type: "agent", id: agent.id } : null,
-        parentId,
-        channelId,
-        source: { kind: "debate", id: row.id },
-        author: person(me),
-      });
+      // A step is its title, as the debate page reads it: one this debate already made is linked, never made again.
+      // Only one the host reads: a hidden one is not named back to them.
+      const [made] = await deps.db
+        .select({ id: issues.id, number: issues.number, title: issues.title })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.workspaceId, me.workspaceId),
+            eq(issues.title, item.title),
+            sql`${issues.source}->>'kind' = 'debate' and ${issues.source}->>'id' = ${row.id}`,
+            visibleIssuesSql({ workspaceId: me.workspaceId, userId: me.userId }),
+          ),
+        )
+        .limit(1);
+      const issue =
+        made ??
+        (await createIssue(deps, {
+          workspaceId: me.workspaceId,
+          title: item.title,
+          description: [item.description, item.step].filter(Boolean).join("\n\n"),
+          assignee: agent ? { type: "agent", id: agent.id } : null,
+          parentId,
+          channelId,
+          source: { kind: "debate", id: row.id },
+          author: person(me),
+        }));
+      // Linked at once: a request that fails on a later item leaves this one on the debate.
+      await changeDebate(deps, row.id, (fresh) =>
+        fresh.issueIds.includes(issue.id) ? null : { issueIds: [...fresh.issueIds, issue.id] },
+      );
       created.push({ id: issue.id, number: issue.number, title: issue.title });
     }
-    await changeDebate(deps, row.id, (fresh) => ({
-      issueIds: [...new Set([...fresh.issueIds, ...created.map((i) => i.id)])],
-    }));
     return c.json<DebateIssuesResult>({ numbers: created.map((i) => i.number), issues: created }, 201);
   });
 

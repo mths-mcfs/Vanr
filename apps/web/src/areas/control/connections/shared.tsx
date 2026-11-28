@@ -5,7 +5,7 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import type { MethodName } from "@vanr/client";
-import { isApiError } from "@vanr/client";
+import { isApiError, isStaleVersion } from "@vanr/client";
 import { prefixKey, useVanrClient } from "@vanr/client/react";
 import { Button, ErrorState, Skeleton } from "@vanr/ui";
 import { type FocusEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
@@ -147,18 +147,35 @@ export function useOneChange() {
   return { busy, run, onFocusCapture };
 }
 
+/**
+ * The version of the setting a draft was built on: the one shown when the person started editing, kept while
+ * the draft lasts, so a refetch meanwhile can't move it. The save sends it, and the server's 409 decides.
+ */
+export function useDraftBase<V extends string | null>(version: V, drafting: boolean) {
+  const base = useRef(version);
+  if (!drafting) base.current = version;
+  return base.current;
+}
+
 /** The thing is gone (404), or the person may no longer see it (403). */
 export const isLost = (error: unknown) => isApiError(error) && (error.status === 404 || error.status === 403);
 
 /**
  * When an answer says the thing is gone or not the person's any more, what the screen kept of these
- * reads is dropped: the ones on screen load again from the server, the others are removed.
+ * reads is dropped: the ones on screen load again from the server, the others are removed. A write
+ * refused because someone else saved first (409 `version.stale`) loads them again, so the person sees
+ * what is saved now and makes their change over it.
  */
 export function useForgetOnLoss(workspaceId: string, methods: readonly MethodName[]) {
   const client = useVanrClient();
   const queryClient = useQueryClient();
   return useCallback(
     (error: unknown) => {
+      if (isStaleVersion(error))
+        for (const method of methods)
+          void queryClient.invalidateQueries({
+            queryKey: prefixKey(client, { method, args: { workspaceId } }),
+          });
       if (!isLost(error)) return;
       for (const method of methods) {
         const queryKey = prefixKey(client, { method, args: { workspaceId } });

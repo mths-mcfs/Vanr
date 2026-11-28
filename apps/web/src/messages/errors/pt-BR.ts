@@ -23,4 +23,6 @@ export default {
   already_member: "Esta pessoa já é membro.",
   "invitation.used": "Este convite já foi usado.",
   "invitation.wrong_email": "Este convite é para outro e-mail.",
+  "version.stale":
+    "Outra pessoa salvou uma mudança aqui antes. Agora você vê o que ela salvou; faça sua mudança de novo.",
 } satisfies TranslationOf<typeof en>;

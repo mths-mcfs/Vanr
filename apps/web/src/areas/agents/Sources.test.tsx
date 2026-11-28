@@ -40,7 +40,7 @@ const shop = (patch: Partial<FakeDatabase> = {}): FakeDatabase => ({
   agents: [],
   ...patch,
 });
-const readOnly = (patch: Partial<T.MailPolicy> = {}): T.AgentMailbox => ({
+const readOnly = (patch: Partial<T.MailPolicy> = {}): Omit<T.AgentMailbox, "version"> => ({
   accountId: "mail_orders",
   level: "read",
   deletable: false,
@@ -87,7 +87,10 @@ const birchwoodGitHub = (server: ReturnType<typeof newServer>) =>
       { fullName: "birchwood-labs/site", private: false },
     ],
   });
-const dbLink = (patch: Partial<T.DatabasePolicy> = {}, level: "read" | "none" = "read"): T.AgentDatabase => ({
+const dbLink = (
+  patch: Partial<T.DatabasePolicy> = {},
+  level: "read" | "none" = "read",
+): Omit<T.AgentDatabase, "version"> => ({
   connectionId: "dbc_shop",
   level,
   policy: {
@@ -204,7 +207,7 @@ describe("mailboxes", () => {
     ]);
   });
 
-  test("a save sends what the person changed and keeps what someone else saved meanwhile", async () => {
+  test("a save over a setting someone else changed since the form loaded is refused, and theirs stays", async () => {
     const server = seeded();
     server.connections.mailboxes.set("agt_scout", [readOnly()]);
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
@@ -215,16 +218,15 @@ describe("mailboxes", () => {
     // Another admin narrows the senders after this form loaded.
     server.connections.mailboxes.set("agt_scout", [readOnly({ senderAllowlist: ["boss@shop.example"] })]);
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
-    expect(await screen.findByText("Access to orders@birchwood.example is saved.")).toBeDefined();
+    expect(await within(form).findByRole("alert")).toBeDefined();
     const box = server.connections.mailboxes.get("agt_scout")?.[0];
-    expect([box?.level, box?.policy.folders, box?.policy.senderAllowlist]).toEqual([
-      "read",
-      ["Orders"],
-      ["boss@shop.example"],
-    ]);
-    expect((within(form).getByLabelText(/^Only mail from/) as HTMLTextAreaElement).value).toBe(
-      "boss@shop.example",
+    expect([box?.policy.folders, box?.policy.senderAllowlist]).toEqual([["Inbox"], ["boss@shop.example"]]);
+    await waitFor(() =>
+      expect((within(form).getByLabelText(/^Only mail from/) as HTMLTextAreaElement).value).toBe(
+        "boss@shop.example",
+      ),
     );
+    expect((within(form).getByLabelText(/^Only these folders/) as HTMLTextAreaElement).value).toBe("Inbox");
   });
 
   test("a refresh while typing keeps what was typed and shows the rest as saved now", async () => {
@@ -285,7 +287,7 @@ describe("mailboxes", () => {
       const days = within(form).getByLabelText(/^Days back/);
       await app.user.clear(days);
       await app.user.type(days, "7");
-      const held = server.hold("getAgentMail");
+      const held = server.hold("replaceAgentMail");
       const button = within(form).getByRole("button", { name: "Save mailbox access" });
       await app.user.click(button);
       expect(form.getAttribute("aria-busy")).toBe("true");
@@ -300,6 +302,86 @@ describe("mailboxes", () => {
     } finally {
       stop();
     }
+  });
+
+  test("a save that lands after someone else's is refused and loads theirs; a redone change keeps both", async () => {
+    const server = seeded();
+    server.connections.mailboxes.set("agt_scout", [readOnly()]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "orders@birchwood.example" });
+    const days = within(form).getByLabelText(/^Days back/);
+    await app.user.clear(days);
+    await app.user.type(days, "7");
+    // Between this form's fresh read and its write, another admin changes the senders.
+    const held = server.hold("replaceAgentMail");
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    const theirs = { ...readOnly(), policy: { ...readOnly().policy, senderAllowlist: ["@vendor.example"] } };
+    server.connections.mailboxes.set("agt_scout", [theirs]);
+    held.release();
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.mailboxes.get("agt_scout")).toEqual([theirs]);
+    await waitFor(() =>
+      expect((within(form).getByLabelText(/^Only mail from/) as HTMLTextAreaElement).value).toBe(
+        "@vendor.example",
+      ),
+    );
+    // The draft went with the stale read: the person makes the change again over what is saved.
+    expect((within(form).getByLabelText(/^Days back/) as HTMLInputElement).value).toBe("30");
+    await app.user.clear(within(form).getByLabelText(/^Days back/));
+    await app.user.type(within(form).getByLabelText(/^Days back/), "7");
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect(await screen.findByText("Access to orders@birchwood.example is saved.")).toBeDefined();
+    expect(server.connections.mailboxes.get("agt_scout")?.[0]?.policy).toMatchObject({
+      lookbackDays: 7,
+      senderAllowlist: ["@vendor.example"],
+    });
+  });
+
+  test("a list edited here that someone else changed before the save is not replaced", async () => {
+    const server = seeded();
+    server.connections.mailboxes.set("agt_scout", [readOnly()]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "orders@birchwood.example" });
+    await app.user.type(within(form).getByLabelText(/^Only mail from/), "\n@mine.example");
+    // Another admin replaces the same list; this form hasn't loaded it yet.
+    const theirs = { ...readOnly(), policy: { ...readOnly().policy, senderAllowlist: ["@vendor.example"] } };
+    server.connections.mailboxes.set("agt_scout", [theirs]);
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.mailboxes.get("agt_scout")).toEqual([theirs]);
+    // Saving again without editing keeps their list: the draft went with the stale read.
+    await waitFor(() =>
+      expect((within(form).getByLabelText(/^Only mail from/) as HTMLTextAreaElement).value).toBe(
+        "@vendor.example",
+      ),
+    );
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect(await screen.findByText("Access to orders@birchwood.example is saved.")).toBeDefined();
+    expect(server.connections.mailboxes.get("agt_scout")?.[0]?.policy.senderAllowlist).toEqual([
+      "@vendor.example",
+    ]);
+  });
+
+  test("a list someone else saved while the draft is open, loaded in the background, is not saved over", async () => {
+    const server = seeded();
+    server.connections.mailboxes.set("agt_scout", [readOnly()]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "orders@birchwood.example" });
+    await app.user.type(within(form).getByLabelText(/^Only mail from/), "\n@mine.example");
+    const theirs = { ...readOnly(), policy: { ...readOnly().policy, senderAllowlist: ["@vendor.example"] } };
+    server.connections.mailboxes.set("agt_scout", [theirs]);
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries();
+    });
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.mailboxes.get("agt_scout")).toEqual([theirs]);
   });
 
   test("a server error keeps what was typed, and the next save sends it", async () => {
@@ -339,6 +421,43 @@ describe("mailboxes", () => {
 describe("databases", () => {
   const part = () => screen.findByRole("region", { name: "Databases" });
 
+  test("hidden columns edited here that someone else changed before the save are not replaced, now or on a second save", async () => {
+    const server = seeded();
+    server.connections.agentDatabases.set("agt_scout", [dbLink({ maskedColumns: ["public.customers.ssn"] })]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "Shop" });
+    const hidden = () => within(form).getByLabelText(/^Hidden columns/) as HTMLTextAreaElement;
+    await app.user.type(hidden(), "\npublic.customers.email");
+    // Another admin replaces the same list; this form hasn't loaded it yet.
+    const theirs = dbLink({ maskedColumns: ["public.customers.phone"] });
+    server.connections.agentDatabases.set("agt_scout", [theirs]);
+    await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
+    expect(await within(form).findByText(/Meanwhile someone changed this database's setup/)).toBeDefined();
+    expect(server.connections.agentDatabases.get("agt_scout")).toEqual([theirs]);
+    await waitFor(() => expect(hidden().value).toBe("public.customers.phone"));
+    await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
+    expect(await screen.findByText("Access to Shop is saved.")).toBeDefined();
+    expect(server.connections.agentDatabases.get("agt_scout")?.[0]?.policy.maskedColumns).toEqual([
+      "public.customers.phone",
+    ]);
+  });
+
+  test("hidden columns someone else saved while the draft is open, loaded in the background, are not saved over", async () => {
+    const server = seeded();
+    server.connections.agentDatabases.set("agt_scout", [dbLink({ maskedColumns: ["public.customers.ssn"] })]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "Shop" });
+    await app.user.type(within(form).getByLabelText(/^Hidden columns/), "\npublic.customers.email");
+    const theirs = dbLink({ maskedColumns: ["public.customers.phone"] });
+    server.connections.agentDatabases.set("agt_scout", [theirs]);
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries();
+    });
+    await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
+    expect(await within(form).findByText(/Meanwhile someone changed this database's setup/)).toBeDefined();
+    expect(server.connections.agentDatabases.get("agt_scout")).toEqual([theirs]);
+  });
+
   test("an admin picks the tables, keeps the suggested hidden column and drops the daily limit", async () => {
     const server = seeded();
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
@@ -366,9 +485,9 @@ describe("databases", () => {
     ]).toEqual(["read", ["public.customers", 'sales."Leads"'], ["public.customers.card_number"], null]);
   });
 
-  test("ticked tables go over the tables saved now, not over the ones the form loaded with", async () => {
+  test("ticked tables over a list someone else changed since the form loaded are refused, and theirs stay", async () => {
     const server = seeded();
-    const link = (tables: string[]): T.AgentDatabase => ({
+    const link = (tables: string[]): Omit<T.AgentDatabase, "version"> => ({
       connectionId: "dbc_shop",
       level: "read",
       policy: { tables, maskedColumns: [], queriesPerDay: 200, timeoutSeconds: 30 },
@@ -383,9 +502,10 @@ describe("databases", () => {
       link(["public.customers", "public.orders", 'sales."Leads"']),
     ]);
     await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
-    expect(await screen.findByText("Access to Shop is saved.")).toBeDefined();
+    expect(await within(form).findByText(/Meanwhile someone changed this database's setup/)).toBeDefined();
     expect(server.connections.agentDatabases.get("agt_scout")?.[0]?.policy.tables).toEqual([
       "public.customers",
+      "public.orders",
       'sales."Leads"',
     ]);
   });
@@ -424,7 +544,7 @@ describe("databases", () => {
       const queries = within(form).getByLabelText(/^Queries a day/);
       await app.user.clear(queries);
       await app.user.type(queries, "50");
-      const held = server.hold("listAgentDatabases");
+      const held = server.hold("replaceAgentDatabase");
       const button = within(form).getByRole("button", { name: "Save database access" });
       await app.user.click(button);
       act(() => {
@@ -519,10 +639,13 @@ describe("databases", () => {
     await within(form).findByRole("list", { name: "Tables" });
     await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
     expect(await within(form).findByText(/Meanwhile someone changed this database's setup/)).toBeDefined();
-    expect(count(server, "replaceAgentDatabase")).toBe(0);
     expect(server.connections.agentDatabases.get("agt_scout")?.[0]).toEqual(dbLink({ tables: [] }, "none"));
-    // Loaded again, the form now shows the suggested setup, and says so.
-    expect(await within(form).findByText(/so the suggested one is filled in/)).toBeDefined();
+    // The draft went with the refused save: the form shows the setup saved now.
+    await waitFor(() =>
+      expect(
+        within(form).getByRole("checkbox", { name: "May query Shop" }).getAttribute("aria-checked"),
+      ).toBe("false"),
+    );
   });
 
   test("raising a link that has no setup of its own says the suggested one is filled in", async () => {
@@ -1087,13 +1210,19 @@ describe("the fake server's source rules, as the server's", () => {
     const { runtime } = newTestRuntime({ path: "/", signedInAs: "usr_jonas", server });
     return { server, client: runtime.api.client };
   };
-  const database = (client: ReturnType<typeof admin>["client"], body: T.SetAgentDatabaseInput) => () =>
-    client.call("replaceAgentDatabase", {
-      workspaceId: WS,
-      agentId: "agt_scout",
-      databaseId: "dbc_shop",
-      body,
-    });
+  /** A write over the setting saved now, with its version, as the form sends it. */
+  const database =
+    (client: ReturnType<typeof admin>["client"], body: T.SetAgentDatabaseInput) => async () => {
+      const saved = (await client.call("listAgentDatabases", { workspaceId: WS, agentId: "agt_scout" })).find(
+        (each) => each.connectionId === "dbc_shop",
+      );
+      return client.call("replaceAgentDatabase", {
+        workspaceId: WS,
+        agentId: "agt_scout",
+        databaseId: "dbc_shop",
+        body: { version: saved?.version ?? null, ...body },
+      });
+    };
 
   test("a hidden column needs its table, and the lists have the server's caps", async () => {
     const { client } = admin();

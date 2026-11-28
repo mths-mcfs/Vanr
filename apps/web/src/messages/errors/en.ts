@@ -26,4 +26,6 @@ export default {
   already_member: "This person is already a member.",
   "invitation.used": "This invitation was already used.",
   "invitation.wrong_email": "This invitation is for another email.",
+  "version.stale":
+    "Someone else saved a change here first. You now see what they saved; make your change again.",
 } as const satisfies Catalog;

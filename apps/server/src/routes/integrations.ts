@@ -54,6 +54,7 @@ import {
   testStorage,
   toStorageConfig,
 } from "../integrations/storage";
+import { expectedVersion } from "../integrations/versions";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const { mailConnections, agentMailboxes, dataSources, agentDatabases } = schema;
@@ -104,20 +105,36 @@ const dbUpdateInput = z
     label: z.string().trim().min(1).max(120),
     password: z.string().min(1).max(500),
     disabledActions: z.array(z.enum(DB_ACTIONS)).max(DB_ACTIONS.length),
+    rulesVersion: expectedVersion,
   })
   .partial()
-  .strict() satisfies z.ZodType<DatabaseUpdateInput>;
+  .strict()
+  .refine((i) => !i.disabledActions || i.rulesVersion !== undefined, {
+    message: "Send the rules' version with the rules",
+    path: ["rulesVersion"],
+  }) satisfies z.ZodType<DatabaseUpdateInput>;
 
-const agentMailInput = z.object({
-  level: z.enum(["none", "read", "read_write"]),
-  deletable: z.boolean().optional(),
-  policy: policyInput.optional(),
-}) satisfies z.ZodType<SetAgentMailInput>;
+/** A policy (its lists) is written over the setting the caller read: `version` null when it read none. */
+const withVersion = <T extends { policy?: unknown; version?: string | null }>(input: T) =>
+  input.policy === undefined || input.version !== undefined;
+const versionRequired = { message: "Send the setting's version with the policy", path: ["version"] };
 
-const agentDatabaseInput = z.object({
-  level: z.enum(["none", "read"]),
-  policy: databasePolicyInput.optional(),
-}) satisfies z.ZodType<SetAgentDatabaseInput>;
+const agentMailInput = z
+  .object({
+    level: z.enum(["none", "read", "read_write"]),
+    deletable: z.boolean().optional(),
+    policy: policyInput.optional(),
+    version: expectedVersion.nullable().optional(),
+  })
+  .refine(withVersion, versionRequired) satisfies z.ZodType<SetAgentMailInput>;
+
+const agentDatabaseInput = z
+  .object({
+    level: z.enum(["none", "read"]),
+    policy: databasePolicyInput.optional(),
+    version: expectedVersion.nullable().optional(),
+  })
+  .refine(withVersion, versionRequired) satisfies z.ZodType<SetAgentDatabaseInput>;
 
 /** The person who starts a hosted-mail round trip, with the session the callback must come back in. */
 function starter(c: Ctx, permission: "configure") {
