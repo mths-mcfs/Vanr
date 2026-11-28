@@ -37,7 +37,7 @@ import {
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { useForgetOnLoss, useOneChange } from "../control/connections/shared.tsx";
+import { useDraftBase, useForgetOnLoss, useOneChange } from "../control/connections/shared.tsx";
 import { readLimit } from "../work/limits.ts";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 import { tableName } from "./table-name.ts";
@@ -133,16 +133,6 @@ function useToggles(server: readonly string[]) {
     keep,
     clear: () => setToggles(new Map()),
   };
-}
-
-/**
- * The version of the setting a draft was built on: the one shown when the person started editing, kept while
- * the draft lasts, so a refetch meanwhile can't move it. The save sends it, and the server's 409 decides.
- */
-function useDraftBase(version: string | null, drafting: boolean) {
-  const base = useRef(version);
-  if (!drafting) base.current = version;
-  return base.current;
 }
 
 /**

@@ -35,6 +35,7 @@ import {
   PartLoading,
   portOf,
   SECRET,
+  useDraftBase,
   useForgetOnLoss,
   useForgetReadOnLoss,
   useLatch,
@@ -516,6 +517,8 @@ function EditDatabase({
   const [password, setPassword] = useState("");
   // Only the actions this person toggled. Every other one shows, and is saved, as the server has it now.
   const [picked, setPicked] = useState<Partial<Record<DbAction, boolean>>>({});
+  // The rules version the first toggle was made over: a reload meanwhile doesn't move it, so the 409 decides.
+  const base = useDraftBase(connection.rulesVersion, Object.keys(picked).length > 0);
   const save = useApiMutation("updateDatabase", {
     ...SECRET,
     invalidates: () => [{ method: "listDatabases" as const, args: { workspaceId } }],
@@ -563,10 +566,10 @@ function EditDatabase({
                   body: {
                     ...(name.trim() !== openedLabel && { label: name.trim() }),
                     // Only what changed goes: an untouched list never undoes someone else's change.
-                    // With the version of the list shown: someone else's save meanwhile answers 409.
+                    // With the version the toggles were made over: someone else's save meanwhile answers 409.
                     ...(actionsChanged && {
                       disabledActions: nextOff,
-                      rulesVersion: connection.rulesVersion,
+                      rulesVersion: base,
                     }),
                     ...(password !== "" && { password }),
                   },

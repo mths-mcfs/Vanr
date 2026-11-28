@@ -32,6 +32,7 @@ import {
   PartLoading,
   portOf,
   SECRET,
+  useDraftBase,
   useForgetOnLoss,
   useForgetReadOnLoss,
   useLatch,
@@ -524,6 +525,8 @@ function EditMailbox({
     else next[action] = rule;
     setPicked(next);
   };
+  // The rules version the first pick was made over: a reload meanwhile doesn't move it, so the 409 decides.
+  const base = useDraftBase(account.rulesVersion, Object.keys(picked).length > 0);
   const save = useApiMutation("updateMailAccount", {
     ...SECRET,
     invalidates: () => [{ method: "listMailAccounts" as const, args: { workspaceId } }],
@@ -560,11 +563,11 @@ function EditMailbox({
                   body: {
                     ...(name.trim() !== openedLabel && { label: name.trim() }),
                     // Only what changed goes: untouched rules never undo someone else's change.
-                    // With the version of the rules shown: someone else's save meanwhile answers 409.
+                    // With the version the picks were made over: someone else's save meanwhile answers 409.
                     ...(rulesChanged && {
                       disabledActions: MAIL_ACTIONS.filter((action) => ruleNow(action) === "off"),
                       confirmActions: MAIL_ACTIONS.filter((action) => ruleNow(action) === "ask"),
-                      rulesVersion: account.rulesVersion,
+                      rulesVersion: base,
                     }),
                     ...(password !== "" && { password }),
                   },

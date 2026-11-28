@@ -147,6 +147,16 @@ export function useOneChange() {
   return { busy, run, onFocusCapture };
 }
 
+/**
+ * The version of the setting a draft was built on: the one shown when the person started editing, kept while
+ * the draft lasts, so a refetch meanwhile can't move it. The save sends it, and the server's 409 decides.
+ */
+export function useDraftBase<V extends string | null>(version: V, drafting: boolean) {
+  const base = useRef(version);
+  if (!drafting) base.current = version;
+  return base.current;
+}
+
 /** The thing is gone (404), or the person may no longer see it (403). */
 export const isLost = (error: unknown) => isApiError(error) && (error.status === 404 || error.status === 403);
 

@@ -387,6 +387,37 @@ describe("mailboxes", () => {
     expect([...(server.connections.mail[0]?.disabledActions ?? [])].sort()).toEqual(["delete", "send"]);
   });
 
+  test("a rule redone before the reload after a 409 lands still meets the 409: theirs stays", async () => {
+    const server = newServer();
+    const account = mailbox();
+    server.connections.mail.push(account);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
+    await app.user.click(
+      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
+    );
+    const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
+    const send = () => within(form).getByRole("combobox", { name: "Rule for: Send a new message" });
+    await chooseOption(app, send(), "A person approves first");
+    // Someone else stops sending and forwarding; the reload the 409 starts is slow to come back.
+    account.disabledActions = ["send", "forward"];
+    const reload = server.hold("listMailAccounts");
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
+    expect((await within(form).findByRole("alert")).textContent).toContain(
+      "Someone else saved a change here first.",
+    );
+    // The pick is redone over the rules still on screen, and the reload lands after it.
+    expect(send().textContent).toBe("Allowed");
+    await chooseOption(app, send(), "A person approves first");
+    reload.release();
+    await waitFor(() =>
+      expect(within(form).getByRole("combobox", { name: /Rule for: Forward/ }).textContent).toBe("Never"),
+    );
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
+    await waitFor(() => expect(send().textContent).toBe("Never"));
+    expect([account.disabledActions, account.confirmActions]).toEqual([["send", "forward"], []]);
+  });
+
   test("a mailbox rule another admin changed while the dialog is open shows, and can be changed back", async () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
@@ -712,6 +743,35 @@ describe("databases", () => {
     expect(within(form).getByRole("checkbox", { name: "List the tables" }).getAttribute("aria-checked")).toBe(
       "true",
     );
+  });
+
+  test("database actions saved twice by another admin during a draft stay: the save meets a 409", async () => {
+    const server = newServer();
+    const shop = database({ disabledActions: ["query"] });
+    server.connections.databases.push(shop);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const list = await within(await block()).findByRole("list", { name: "Databases" });
+    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    const form = await screen.findByRole("form", { name: "Edit Shop" });
+    const query = () => within(form).getByRole("checkbox", { name: "Run read-only queries" });
+    const tables = () => within(form).getByRole("checkbox", { name: "List the tables" });
+    await app.user.click(query());
+    // Meanwhile another admin turns queries on, then queries and listing off; the dialog reloads each time.
+    shop.disabledActions = [];
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries();
+    });
+    shop.disabledActions = ["query", "tables"];
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries();
+    });
+    await waitFor(() => expect(tables().getAttribute("aria-checked")).toBe("false"));
+    await app.user.click(within(form).getByRole("button", { name: "Save database" }));
+    expect((await within(form).findByRole("alert")).textContent).toContain(
+      "Someone else saved a change here first.",
+    );
+    await waitFor(() => expect(query().getAttribute("aria-checked")).toBe("false"));
+    expect([...(server.connections.databases[0]?.disabledActions ?? [])].sort()).toEqual(["query", "tables"]);
   });
 
   test("a change another admin made while the dialog is open shows, and can be changed back", async () => {
