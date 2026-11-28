@@ -2,6 +2,7 @@
 // (with a provider's preset servers, or servers typed in), or with a sign-in on a hosted provider. Each
 // mailbox says which of its actions agents may take freely, only after a person approves, or not at all.
 // Which agents reach a mailbox, and how far, is set on each agent. A password is never shown back.
+import { isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { MailAccount, MailProviders } from "@vanr/contract";
 import {
@@ -577,6 +578,8 @@ function EditMailbox({
                   },
                   (error: unknown) => {
                     forget(error);
+                    // A stale save drops the picked rules: they were made over rules that are no longer there.
+                    if (isStaleVersion(error)) setPicked({});
                     if (isLost(error)) {
                       outcome.failed(error);
                       onClose();

@@ -12,7 +12,7 @@
 // read: someone else's save between the two answers 409, and the form loads again for the person to save
 // over it.
 import { useQueryClient } from "@tanstack/react-query";
-import { ApiError, isApiError, type MethodName } from "@vanr/client";
+import { ApiError, isApiError, isStaleVersion, type MethodName } from "@vanr/client";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   AgentDatabase,
@@ -144,7 +144,7 @@ function useToggles(server: readonly string[]) {
 /**
  * A list the person edited whose saved value is no longer the one the form showed: sending their list would
  * replace someone else's change without a 409 (the version read just before the write already covers it), so
- * the save stops as stale and the form loads again.
+ * the save stops as stale, the draft goes and the form loads what is saved now.
  */
 const movedUnder = (edited: boolean, shown: readonly string[] = [], saved: readonly string[] = []) =>
   edited && (shown.length !== saved.length || shown.some((each, at) => each !== saved[at]));
@@ -350,6 +350,8 @@ function MailboxForm({
         form.clear();
         outcome.done(t("mbx.saved", { address: account.address }));
       } catch (error) {
+        // A stale read drops the draft: it was made over a list that is no longer there.
+        if (isStaleVersion(error)) form.clear();
         failure.failed(error);
       }
     });
@@ -682,6 +684,11 @@ function DatabaseForm({
         tables.clear();
         outcome.done(t("dbx.saved", { name: connection.label }));
       } catch (error) {
+        // A stale read drops the draft: it was made over a list that is no longer there.
+        if (isStaleVersion(error)) {
+          form.clear();
+          tables.clear();
+        }
         failure.failed(error);
       }
     });

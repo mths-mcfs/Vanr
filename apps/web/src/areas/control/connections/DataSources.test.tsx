@@ -379,7 +379,9 @@ describe("mailboxes", () => {
         "Never",
       ),
     );
-    // Saved again over what is there now, both changes stay.
+    // The picked rule went with the stale save: saving now changes nothing, and a redone pick keeps both.
+    expect(within(form).getByRole("combobox", { name: "Rule for: Delete" }).textContent).toBe("Allowed");
+    await chooseOption(app, within(form).getByRole("combobox", { name: "Rule for: Delete" }), "Never");
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
     expect(await screen.findByText("orders@birchwood.example is saved.")).toBeDefined();
     expect([...(server.connections.mail[0]?.disabledActions ?? [])].sort()).toEqual(["delete", "send"]);
@@ -705,6 +707,10 @@ describe("databases", () => {
       expect(
         within(form).getByRole("checkbox", { name: "Run read-only queries" }).getAttribute("aria-checked"),
       ).toBe("false"),
+    );
+    // The unticked action went with the stale save: the dialog shows what is saved now.
+    expect(within(form).getByRole("checkbox", { name: "List the tables" }).getAttribute("aria-checked")).toBe(
+      "true",
     );
   });
 

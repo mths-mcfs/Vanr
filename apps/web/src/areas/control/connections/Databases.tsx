@@ -3,7 +3,7 @@
 // the server's certificate (`verify-full`) is a choice per connection, and no encryption at all only works
 // where this server allows it. Vanr checks the connection when it is saved, says whether the login could
 // change data (agents still only read) and suggests columns to hide. The password is never shown back.
-import { isApiError } from "@vanr/client";
+import { isApiError, isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DatabaseConnectInput, DatabaseConnection, DatabaseProvider } from "@vanr/contract";
 import {
@@ -580,6 +580,8 @@ function EditDatabase({
                   },
                   (error: unknown) => {
                     forget(error);
+                    // A stale save drops the toggled actions: they were made over a list that is no longer there.
+                    if (isStaleVersion(error)) setPicked({});
                     if (isLost(error)) {
                       outcome.failed(error);
                       onClose();

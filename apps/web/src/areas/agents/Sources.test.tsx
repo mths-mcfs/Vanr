@@ -305,7 +305,7 @@ describe("mailboxes", () => {
     }
   });
 
-  test("a save that lands after someone else's is refused, loads theirs, and the next save keeps both", async () => {
+  test("a save that lands after someone else's is refused and loads theirs; a redone change keeps both", async () => {
     const server = seeded();
     server.connections.mailboxes.set("agt_scout", [readOnly()]);
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
@@ -328,6 +328,10 @@ describe("mailboxes", () => {
         "@vendor.example",
       ),
     );
+    // The draft went with the stale read: the person makes the change again over what is saved.
+    expect((within(form).getByLabelText(/^Days back/) as HTMLInputElement).value).toBe("30");
+    await app.user.clear(within(form).getByLabelText(/^Days back/));
+    await app.user.type(within(form).getByLabelText(/^Days back/), "7");
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
     expect(await screen.findByText("Access to orders@birchwood.example is saved.")).toBeDefined();
     expect(server.connections.mailboxes.get("agt_scout")?.[0]?.policy).toMatchObject({
@@ -351,6 +355,17 @@ describe("mailboxes", () => {
     );
     expect(server.connections.mailboxes.get("agt_scout")).toEqual([theirs]);
     expect(server.calls.some((call) => call.method === "replaceAgentMail")).toBe(false);
+    // Saving again without editing keeps their list: the draft went with the stale read.
+    await waitFor(() =>
+      expect((within(form).getByLabelText(/^Only mail from/) as HTMLTextAreaElement).value).toBe(
+        "@vendor.example",
+      ),
+    );
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect(await screen.findByText("Access to orders@birchwood.example is saved.")).toBeDefined();
+    expect(server.connections.mailboxes.get("agt_scout")?.[0]?.policy.senderAllowlist).toEqual([
+      "@vendor.example",
+    ]);
   });
 
   test("a server error keeps what was typed, and the next save sends it", async () => {
@@ -389,6 +404,29 @@ describe("mailboxes", () => {
 
 describe("databases", () => {
   const part = () => screen.findByRole("region", { name: "Databases" });
+
+  test("hidden columns edited here that someone else changed before the save are not replaced, now or on a second save", async () => {
+    const server = seeded();
+    server.connections.agentDatabases.set("agt_scout", [dbLink({ maskedColumns: ["public.customers.ssn"] })]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "Shop" });
+    const hidden = () => within(form).getByLabelText(/^Hidden columns/) as HTMLTextAreaElement;
+    await app.user.type(hidden(), "\npublic.customers.email");
+    // Another admin replaces the same list; this form hasn't loaded it yet.
+    const theirs = dbLink({ maskedColumns: ["public.customers.phone"] });
+    server.connections.agentDatabases.set("agt_scout", [theirs]);
+    await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.agentDatabases.get("agt_scout")).toEqual([theirs]);
+    await waitFor(() => expect(hidden().value).toBe("public.customers.phone"));
+    await app.user.click(within(form).getByRole("button", { name: "Save database access" }));
+    expect(await screen.findByText("Access to Shop is saved.")).toBeDefined();
+    expect(server.connections.agentDatabases.get("agt_scout")?.[0]?.policy.maskedColumns).toEqual([
+      "public.customers.phone",
+    ]);
+  });
 
   test("an admin picks the tables, keeps the suggested hidden column and drops the daily limit", async () => {
     const server = seeded();
