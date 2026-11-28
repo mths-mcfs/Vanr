@@ -100,7 +100,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   const owner = await seedUser();
   const member = await seedUser();
   const workspace = "Kiln Works";
-  const today = new Date();
 
   // The owner names the workspace they just signed up for.
   await signIn(owner);
@@ -350,6 +349,8 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await expect(card(lane(theirs, t, "todo"), issue)).toBeVisible();
 
     const event = "Clay delivery";
+    // The form dates the event from the moment it opens, so the day is read then.
+    const eventDay = new Date();
     await page.goto(`${home}/calendar`);
     await page.getByRole("button", { name: t("work", "week.new") }).click();
     const plan = page.getByRole("dialog", { name: t("work", "cal.new.title") });
@@ -358,7 +359,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await expect(page.getByText(t("work", "cal.created", { title: event }), { exact: true })).toBeVisible();
     await openArea(theirs, t, "calendar");
     await expect(
-      dayRegion(theirs, locale, today).getByRole("button", { name: new RegExp(event) }),
+      dayRegion(theirs, locale, eventDay).getByRole("button", { name: new RegExp(event) }),
     ).toBeVisible();
 
     // The member finds the closed assignment, and the agent's approved post has gone out in #announce.

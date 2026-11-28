@@ -7,9 +7,12 @@ import { COVERAGE } from "./coverage.ts";
 
 const JOURNEYS = 31;
 
+// Bun's transpiler drops comments, so a test that is commented out no longer counts.
+const transpiler = new Bun.Transpiler({ loader: "ts" });
+
 /** The titles of the `test("…")` calls in a journey file, as their string literals spell them. */
 function titlesIn(file: string): string[] {
-  const source = readFileSync(join(import.meta.dir, file), "utf8");
+  const source = transpiler.transformSync(readFileSync(join(import.meta.dir, file), "utf8"));
   return [...source.matchAll(/\btest\(\s*("(?:[^"\\\n]|\\.)*")/g)].map((match) => JSON.parse(match[1] ?? ""));
 }
 
@@ -29,4 +32,10 @@ test("every test the table names exists in its file", () => {
     }
   }
   expect(missing).toEqual([]);
+});
+
+test("a test that is commented out does not count", () => {
+  const source = transpiler.transformSync('// test("gone", () => {});\ntest("kept", () => {});');
+  expect(source.includes('"gone"')).toBe(false);
+  expect(source.includes('test("kept"')).toBe(true);
 });
