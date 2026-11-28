@@ -12,7 +12,7 @@
 // read: someone else's save between the two answers 409, and the form loads again for the person to save
 // over it.
 import { useQueryClient } from "@tanstack/react-query";
-import { isApiError, type MethodName } from "@vanr/client";
+import { ApiError, isApiError, type MethodName } from "@vanr/client";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   AgentDatabase,
@@ -141,6 +141,15 @@ function useToggles(server: readonly string[]) {
  * (404, or 403 when it is no longer the person's) drops what the screen kept, and an archived agent loads
  * the agent and these reads again, so the form stops offering what can't be saved.
  */
+/**
+ * A list the person edited whose saved value is no longer the one the form showed: sending their list would
+ * replace someone else's change without a 409 (the version read just before the write already covers it), so
+ * the save stops as stale and the form loads again.
+ */
+const movedUnder = (edited: boolean, shown: readonly string[] = [], saved: readonly string[] = []) =>
+  edited && (shown.length !== saved.length || shown.some((each, at) => each !== saved[at]));
+const staleRead = () => new ApiError({ status: 409, code: "version.stale", message: "" });
+
 function useSaveFailure(workspaceId: string, reads: readonly MethodName[]) {
   const client = useVanrClient();
   const queryClient = useQueryClient();
@@ -302,6 +311,20 @@ function MailboxForm({
         const fresh = (await client.call("getAgentMail", { workspaceId, agentId })).find(
           (each) => each.accountId === account.id,
         );
+        if (
+          movedUnder(
+            picks.senders !== undefined,
+            box?.policy.senderAllowlist,
+            fresh?.policy.senderAllowlist,
+          ) ||
+          movedUnder(picks.folders !== undefined, box?.policy.folders, fresh?.policy.folders) ||
+          movedUnder(
+            picks.recipients !== undefined,
+            box?.policy.recipientAllowlist,
+            fresh?.policy.recipientAllowlist,
+          )
+        )
+          throw staleRead();
         const saving = picks.level ?? fresh?.level ?? "none";
         const reads = saving !== "none";
         const writes = saving === "read_write";
@@ -624,6 +647,11 @@ function DatabaseForm({
           return;
         }
         const whole = unset(fresh);
+        if (
+          !whole &&
+          movedUnder(picks.hidden !== undefined, link?.policy.maskedColumns, fresh?.policy.maskedColumns)
+        )
+          throw staleRead();
         const policy = whole
           ? {
               maskedColumns: columns,

@@ -62,7 +62,7 @@ import {
 } from "../debates";
 import { debateEstimate, speakerAgents } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
-import { createIssue, issueById, issueSeenBy } from "../issues";
+import { createIssue, issueById, issueSeenBy, visibleIssuesSql } from "../issues";
 import { type MessageRow, messageInWorkspace } from "../messages";
 import { closeNotifications } from "../notifications";
 import { requirePlanOwners } from "../runners/plans";
@@ -667,6 +667,7 @@ export function registerDebates(app: Hono<AppEnv>) {
         ? workspaceAgents.find((a) => a.handle === owner || a.name.toLowerCase() === owner)
         : undefined;
       // A step is its title, as the debate page reads it: one this debate already made is linked, never made again.
+      // Only one the host reads: a hidden one is not named back to them.
       const [made] = await deps.db
         .select({ id: issues.id, number: issues.number, title: issues.title })
         .from(issues)
@@ -675,6 +676,7 @@ export function registerDebates(app: Hono<AppEnv>) {
             eq(issues.workspaceId, me.workspaceId),
             eq(issues.title, item.title),
             sql`${issues.source}->>'kind' = 'debate' and ${issues.source}->>'id' = ${row.id}`,
+            visibleIssuesSql({ workspaceId: me.workspaceId, userId: me.userId }),
           ),
         )
         .limit(1);

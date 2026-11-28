@@ -336,6 +336,23 @@ describe("mailboxes", () => {
     });
   });
 
+  test("a list edited here that someone else changed before the save is not replaced", async () => {
+    const server = seeded();
+    server.connections.mailboxes.set("agt_scout", [readOnly()]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "orders@birchwood.example" });
+    await app.user.type(within(form).getByLabelText(/^Only mail from/), "\n@mine.example");
+    // Another admin replaces the same list; this form hasn't loaded it yet.
+    const theirs = { ...readOnly(), policy: { ...readOnly().policy, senderAllowlist: ["@vendor.example"] } };
+    server.connections.mailboxes.set("agt_scout", [theirs]);
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.mailboxes.get("agt_scout")).toEqual([theirs]);
+    expect(server.calls.some((call) => call.method === "replaceAgentMail")).toBe(false);
+  });
+
   test("a server error keeps what was typed, and the next save sends it", async () => {
     const server = seeded();
     server.connections.mailboxes.set("agt_scout", [readOnly()]);

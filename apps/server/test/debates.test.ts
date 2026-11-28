@@ -16,6 +16,7 @@ import {
   TRANSCRIPT_CHARS,
   transcript,
 } from "../src/debates";
+import { createIssue } from "../src/issues";
 import type { RunningServer } from "../src/server";
 import {
   Browser,
@@ -526,6 +527,33 @@ describe("the debates' debts (F2-3.2-P0-01)", () => {
       expect(retry.body.issues.map((i: { title: string }) => i.title)).toEqual(items.map((i) => i.title));
       expect((await made()).map((i) => i.title)).toEqual(["Step 1", "Step 2", "Step 3", "Step 4"]);
       expect(await linked()).toEqual((await made()).map((i) => i.id).sort());
+      await settle();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a step whose issue sits where the host can't read is made again, not named back",
+    async () => {
+      const { workspaceId, base, open, ana, beto, lia, rui } = await team();
+      const t = await open(ana, { title: "Hidden", goal: "x", agentIds: [lia.id, rui.id], rounds: 1 });
+      await settle();
+      const secret = await seedChannel(server, workspaceId, {
+        name: "secret",
+        visibility: "private",
+        members: [beto],
+      });
+      const hidden = await createIssue(server.deps, {
+        workspaceId,
+        title: "Step 1",
+        channelId: secret,
+        source: { kind: "debate", id: t.id },
+        author: { type: "person", id: beto.user.id },
+      });
+      const made = await call(ana, "POST", `${base}/${t.id}/issues`, { items: [{ title: "Step 1" }] });
+      expect(made.status).toBe(201);
+      expect(made.body.issues[0].id === hidden.id).toBe(false);
+      expect((await debateById(server.deps.db, workspaceId, t.id)).issueIds).not.toContain(hidden.id);
       await settle();
     },
     SERVER_TEST_MS,
