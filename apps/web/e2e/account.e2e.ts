@@ -4,18 +4,12 @@
 import accountEn from "../src/messages/account/en.ts";
 import accountPt from "../src/messages/account/pt-BR.ts";
 import { expect, test } from "./fixtures.ts";
+import { signUpThroughForm } from "./helpers.ts";
 
 test("sign up: a new person creates an account and is asked to name a workspace", async ({ page, t }) => {
   const email = `new-${test.info().testId}@people.example`;
-  await page.goto("/signup");
-  await expect(page.getByRole("heading", { level: 1, name: t("account", "signUp.title") })).toBeVisible();
+  await signUpThroughForm(page, t, { name: "Rosa Lima", email, password: "a long enough password" });
 
-  await page.getByLabel(t("account", "field.name")).fill("Rosa Lima");
-  await page.getByLabel(t("account", "field.email")).fill(email);
-  await page.getByLabel(t("account", "field.password"), { exact: true }).fill("a long enough password");
-  await page.getByRole("button", { name: t("account", "signUp.submit") }).click();
-
-  await expect(page.getByRole("heading", { level: 1, name: t("account", "workspace.title") })).toBeVisible();
   await expect(page.getByText(t("account", "workspace.signedInAs", { email }))).toBeVisible();
   await expect(page.getByLabel(t("account", "workspace.name"))).toBeEditable();
   await expect(page).toHaveURL(/\/onboarding$/);

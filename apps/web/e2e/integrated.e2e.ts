@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
-import { browserOf, card, dayRegion, lane } from "./helpers.ts";
+import { browserOf, card, dayRegion, lane, signUpThroughForm } from "./helpers.ts";
 
 const RUNNER_ENTRY = join(import.meta.dirname, "../../runner/src/main.ts");
 /** Narrower than the docked sidebar's 900 px: the navigation is a drawer, as on a tablet. */
@@ -92,19 +92,20 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   locale,
   t,
   seedUser,
-  signIn,
   apiAs,
 }) => {
   // Every area in one run, with the agent's runs, a 30 s send window and a runner pairing in it.
   test.setTimeout(300_000);
-  const owner = await seedUser();
+  const owner = {
+    name: "Rosa Kiln",
+    email: `owner-${test.info().testId}@people.example`,
+    password: "a long enough password",
+  };
   const member = await seedUser();
   const workspace = "Kiln Works";
 
-  // The owner names the workspace they just signed up for.
-  await signIn(owner);
-  await page.goto("/");
-  await expect(page.getByRole("heading", { level: 1, name: t("account", "workspace.title") })).toBeVisible();
+  // The owner signs up through the form and names the workspace.
+  await signUpThroughForm(page, t, owner);
   await page.getByLabel(t("account", "workspace.name")).fill(workspace);
   await page.getByRole("button", { name: t("account", "workspace.submit") }).click();
   await expect(page.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
@@ -179,6 +180,12 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .getByRole("button", { name: t("chat", "find.joinNamed", { channel: "announce" }) })
       .click();
     await expect(theirs.getByRole("heading", { name: /announce/ })).toBeVisible();
+    // Held by the server: after a reload the member still writes here, which only members can.
+    await theirs.reload();
+    await expect(
+      theirs.getByRole("textbox", { name: t("chat", "composer.hintChannel", { channel: "announce" }) }),
+    ).toBeVisible();
+    await expect(theirs.getByText(t("chat", "join.text", { channel: "announce" }))).toHaveCount(0);
 
     // They talk in #general, each seeing the other's message without a reload.
     const post = "The kiln is fired on Friday.";

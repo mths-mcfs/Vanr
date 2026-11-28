@@ -1,7 +1,6 @@
-// Small pieces more than one journey reads the page with. Each returns a locator or a browser context;
-// none of them waits or asserts on its own.
+// Small pieces more than one journey uses: locators, a second browser, and the sign-up form.
 import type { APIRequestContext, Browser, Locator, Page } from "@playwright/test";
-import type { Text } from "./fixtures.ts";
+import { expect, type Text } from "./fixtures.ts";
 import type { RunningServer } from "./server.ts";
 
 /**
@@ -37,3 +36,18 @@ export const lane = (page: Page, t: Text, stage: "todo" | "in_progress" | "revie
 
 export const card = (column: Locator, title: string) =>
   column.getByRole("listitem").filter({ has: column.page().getByRole("link", { name: title }) });
+
+/** Signs a new person up through the form, up to the page that asks them to name a workspace. */
+export async function signUpThroughForm(
+  page: Page,
+  t: Text,
+  person: { name: string; email: string; password: string },
+) {
+  await page.goto("/signup");
+  await expect(page.getByRole("heading", { level: 1, name: t("account", "signUp.title") })).toBeVisible();
+  await page.getByLabel(t("account", "field.name")).fill(person.name);
+  await page.getByLabel(t("account", "field.email")).fill(person.email);
+  await page.getByLabel(t("account", "field.password"), { exact: true }).fill(person.password);
+  await page.getByRole("button", { name: t("account", "signUp.submit") }).click();
+  await expect(page.getByRole("heading", { level: 1, name: t("account", "workspace.title") })).toBeVisible();
+}

@@ -13,7 +13,13 @@ export type Pending = "P28" | "P29" | "P30" | "P31" | "P32" | "P33" | "P34" | "P
 
 export type Coverage =
   | { readonly status: "covered"; readonly by: readonly JourneyTest[] }
-  | { readonly status: "partial"; readonly by: readonly JourneyTest[]; readonly rest: Pending }
+  | {
+      readonly status: "partial";
+      readonly by: readonly JourneyTest[];
+      /** What the tests listed do not check yet. */
+      readonly missing: string;
+      readonly rest: Pending;
+    }
   | { readonly status: "pending"; readonly rest: Pending };
 
 export type Journey = { readonly journey: number; readonly name: string } & Coverage;
@@ -33,13 +39,14 @@ export const COVERAGE: readonly Journey[] = [
         test: "message an agent, watch the reply stream in, and open the result of the tool it used",
       },
     ],
+    missing: "Stopping another run, the direct conversation, the profile and the usage after the chat.",
     rest: "#159",
   },
   { journey: 2, name: "The handle of an archived agent", status: "pending", rest: "#159" },
   {
     journey: 3,
     name: "Sign up and come back",
-    status: "covered",
+    status: "partial",
     by: [
       {
         file: "account.e2e.ts",
@@ -47,6 +54,8 @@ export const COVERAGE: readonly Journey[] = [
       },
       { file: "account.e2e.ts", test: "sign in: a member signs out, then signs back in to the workspace" },
     ],
+    missing: "Signing back in uses the seeded workspace, not one named after the sign-up.",
+    rest: "#164",
   },
   {
     journey: 4,
@@ -62,10 +71,12 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 5,
     name: "A protected route sends to sign-in and back",
-    status: "covered",
+    status: "partial",
     by: [
       { file: "account.e2e.ts", test: "sign in: a member signs out, then signs back in to the workspace" },
     ],
+    missing: "Opening the onboarding signed out and landing back on it after signing in.",
+    rest: "#164",
   },
   {
     journey: 6,
@@ -99,6 +110,8 @@ export const COVERAGE: readonly Journey[] = [
         test: "bases: a relation links projects to tasks and a rollup adds up their hours",
       },
     ],
+    missing:
+      "Cells, a formula, search, the board and a row's page, edited while another person follows live.",
     rest: "#160",
   },
   { journey: 9, name: "Import a CSV and a linked view", status: "pending", rest: "#160" },
@@ -113,14 +126,17 @@ export const COVERAGE: readonly Journey[] = [
         test: "reply in a thread, get an agent's answer there, find it in the list and close it",
       },
     ],
+    missing: "Typing, mentions and reactions seen by the other person.",
     rest: "#159",
   },
   { journey: 11, name: "Read only once the tab is visible", status: "pending", rest: "#159" },
   {
     journey: 12,
     name: "A private channel",
-    status: "covered",
+    status: "partial",
     by: [{ file: "channels.e2e.ts", test: "a private channel shows to a person once they are added" }],
+    missing: "Focus kept inside the participants dialog.",
+    rest: "#159",
   },
   {
     journey: 13,
@@ -136,6 +152,7 @@ export const COVERAGE: readonly Journey[] = [
         test: "from sign-up to a paired runner: an owner and a member work across the areas with an agent",
       },
     ],
+    missing: "Running a command on the paired runner.",
     rest: "P33",
   },
   {
@@ -147,22 +164,26 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 15,
     name: "An assignment from start to done",
-    status: "covered",
+    status: "partial",
     by: [
       { file: "assignments.e2e.ts", test: "an assignment goes from a goal to done" },
       { file: "assignments.e2e.ts", test: "a decision and a review wait on the owner, who answers them" },
     ],
+    missing: "Accepting the agent's submission.",
+    rest: "#163",
   },
   {
     journey: 16,
     name: "Pair by a code typed by hand",
-    status: "covered",
+    status: "partial",
     by: [
       {
         file: "runners.e2e.ts",
         test: "a code typed by hand that was already used is refused and can be typed again",
       },
     ],
+    missing: "Confirming the typed code: the test declines it.",
+    rest: "#159",
   },
   {
     journey: 17,
@@ -180,6 +201,7 @@ export const COVERAGE: readonly Journey[] = [
     name: "A file and its versions",
     status: "partial",
     by: [{ file: "files.e2e.ts", test: "upload a file, then a new version of it" }],
+    missing: "Another person seeing the new version, an edit conflict and the trash.",
     rest: "#161",
   },
   {
@@ -192,25 +214,30 @@ export const COVERAGE: readonly Journey[] = [
         test: "edit a page together: each sees the other's change before it is published",
       },
     ],
+    missing: "Following a missing link, the backlink and an edit conflict.",
     rest: "#162",
   },
   {
     journey: 20,
     name: "Issues on the board",
-    status: "covered",
+    status: "partial",
     by: [{ file: "issues.e2e.ts", test: "write an issue, drag it, move it from the keyboard and open it" }],
+    missing: "Finding the issue through search.",
+    rest: "#161",
   },
   { journey: 21, name: "A debate an agent suggests in chat", status: "pending", rest: "#163" },
   {
     journey: 22,
     name: "A blind debate with a person at the table",
-    status: "covered",
+    status: "partial",
     by: [
       {
         file: "debates.e2e.ts",
         test: "two agents and a person argue a vote and the owner reads and accepts the verdict",
       },
     ],
+    missing: "The agents' names hidden until the reveal.",
+    rest: "#163",
   },
   {
     journey: 23,
@@ -226,6 +253,7 @@ export const COVERAGE: readonly Journey[] = [
         test: "a routine written here runs by hand and shows its finished run",
       },
     ],
+    missing: "A routine delivered in a direct conversation, and confirming an agent's calendar proposal.",
     rest: "P32",
   },
   {
@@ -247,6 +275,7 @@ export const COVERAGE: readonly Journey[] = [
         test: "approve an agent's post from the card in the conversation, then withdraw it from its receipt",
       },
     ],
+    missing: "Rejecting, answering an agent's question, reviewing a proposal and editing before approving.",
     rest: "#163",
   },
   {
@@ -263,6 +292,7 @@ export const COVERAGE: readonly Journey[] = [
         test: "an owner sets an agent's access to a connection and its channel access",
       },
     ],
+    missing: "An agent calling one of the server's tools.",
     rest: "P30",
   },
   {
@@ -287,6 +317,7 @@ export const COVERAGE: readonly Journey[] = [
       },
       { file: "inbox.e2e.ts", test: "a channel muted in the preferences stays muted" },
     ],
+    missing: "A reaction notification, a direct link, the manifest and the service worker.",
     rest: "#164",
   },
   { journey: 28, name: "Every route opens", status: "pending", rest: "#164" },
@@ -295,6 +326,7 @@ export const COVERAGE: readonly Journey[] = [
     name: "Search with sources",
     status: "partial",
     by: [{ file: "files.e2e.ts", test: "search: find a document by a word inside it and open it" }],
+    missing: "A PDF's extracted text, a phrase from a later page, and asking with sources.",
     rest: "#161",
   },
   { journey: 30, name: "Editing a wiki page and its history", status: "pending", rest: "#162" },
