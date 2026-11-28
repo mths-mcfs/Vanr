@@ -18,7 +18,7 @@ import { toolsFor } from "../src/integrations/tools";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { toolRun } from "./integration-run";
-import { call, seedAgent, ws } from "./route-calls";
+import { call, patchRules, putSetting, seedAgent, ws } from "./route-calls";
 import { memberOf, seedWorkspace } from "./seed";
 
 let pg: Awaited<ReturnType<typeof memoryPostgres>>;
@@ -168,7 +168,7 @@ describe("databases", () => {
       ]);
       expect((await call(beto, "GET", url(`/databases/${conn.id}/tables`))).status).toBe(403);
 
-      const updated = await call(ana, "PATCH", url(`/databases/${conn.id}`), {
+      const updated = await patchRules(ana, url(`/databases/${conn.id}`), {
         label: "Online store",
         disabledActions: ["describe"],
       });
@@ -196,7 +196,7 @@ describe("databases", () => {
       expect(
         (await call(beto, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), { level: "read" })).status,
       ).toBe(403);
-      const link = await call(ana, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), {
+      const link = await putSetting(ana, url(`/agents/${lia.id}/databases/${conn.id}`), {
         level: "read",
         policy: { tables: ["customers", "PUBLIC.Orders", '"Suppliers"'], queriesPerDay: 4 },
       });
@@ -216,7 +216,7 @@ describe("databases", () => {
         { maskedColumns: ['"Sales\udc00".ssn'] },
       ])
         expect(
-          (await call(ana, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), { level: "read", policy }))
+          (await putSetting(ana, url(`/agents/${lia.id}/databases/${conn.id}`), { level: "read", policy }))
             .status,
         ).toBe(400);
       // Read as SQL reads them: unquoted names fold, a quoted one keeps its capital.
@@ -288,7 +288,7 @@ describe("databases", () => {
         "Daily limit of 4",
       );
 
-      await call(ana, "PATCH", url(`/databases/${conn.id}`), { disabledActions: ["tables"] });
+      await patchRules(ana, url(`/databases/${conn.id}`), { disabledActions: ["tables"] });
       expect(await ask("db_list_tables", { database: "Store" })).toContain("turned off");
 
       await call(ana, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), { level: "none" });
@@ -301,6 +301,60 @@ describe("databases", () => {
   );
 });
 
+describe("a write over a stale read", () => {
+  test(
+    "the database's actions and an agent's setting on it: a stale version is 409 and changes nothing",
+    async () => {
+      const { ana, lia, url } = await team();
+      const conn = (await call(ana, "POST", url("/databases"), { ...connectInput, label: "Store" })).body
+        .connection;
+      const path = url(`/databases/${conn.id}`);
+      const shown = async () =>
+        (await call(ana, "GET", url("/databases"))).body.connections.find(
+          (each: { id: string }) => each.id === conn.id,
+        );
+      const first = await call(ana, "PATCH", path, {
+        disabledActions: ["query"],
+        rulesVersion: conn.rulesVersion,
+      });
+      expect(first.status).toBe(200);
+      const late = await call(ana, "PATCH", path, {
+        label: "Late",
+        disabledActions: ["tables"],
+        rulesVersion: conn.rulesVersion,
+      });
+      expect([late.status, late.body.error.code]).toEqual([409, "version.stale"]);
+      expect(await shown()).toEqual(first.body.connection);
+      expect((await call(ana, "PATCH", path, { disabledActions: [] })).status).toBe(400);
+      expect((await call(ana, "PATCH", path, { label: "Shop" })).status).toBe(200);
+      const fresh = await call(ana, "PATCH", path, {
+        disabledActions: [],
+        rulesVersion: first.body.connection.rulesVersion,
+      });
+      expect(fresh.body.connection.disabledActions).toEqual([]);
+
+      const link = url(`/agents/${lia.id}/databases/${conn.id}`);
+      const put = (body: object) => call(ana, "PUT", link, { level: "read", ...body });
+      expect((await put({ policy: { queriesPerDay: 5 } })).status).toBe(400);
+      const made = await put({ policy: { maskedColumns: ["customers.ssn"] }, version: null });
+      expect(made.status).toBe(200);
+      const twice = await put({ policy: { queriesPerDay: 5 }, version: null });
+      expect([twice.status, twice.body.error.code]).toEqual([409, "version.stale"]);
+      const next = await put({ policy: { tables: ["customers"] }, version: made.body.version });
+      expect(next.body.policy).toMatchObject({
+        tables: ["public.customers"],
+        maskedColumns: ["public.customers.ssn"],
+      });
+      const stale = await put({ policy: { maskedColumns: [] }, version: made.body.version });
+      expect([stale.status, stale.body.error.code]).toEqual([409, "version.stale"]);
+      expect((await call(ana, "GET", url(`/agents/${lia.id}/databases`))).body.databases).toEqual([
+        next.body,
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
 describe("the guard and the network rule on a connected database", () => {
   test(
     "a read query runs through the tool; every way of writing is rejected and nothing changes",
@@ -308,7 +362,7 @@ describe("the guard and the network rule on a connected database", () => {
       const { ana, lia, ask, url } = await team();
       const conn = (await call(ana, "POST", url("/databases"), { ...connectInput, label: "Shop" })).body
         .connection;
-      await call(ana, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/databases/${conn.id}`), {
         level: "read",
         policy: { tables: ["customers", "orders"], queriesPerDay: null },
       });

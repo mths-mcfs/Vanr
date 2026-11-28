@@ -9,7 +9,7 @@ import { DECISION_TTL_MS, trailEntry } from "../src/control";
 import type { RunningServer } from "../src/server";
 import { type FakeMailServer, startFakeMail } from "./fake-mail";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
-import { call, seedAgent, ws } from "./route-calls";
+import { call, patchRules, seedAgent, ws } from "./route-calls";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 let mail: FakeMailServer;
@@ -91,7 +91,7 @@ describe("edit and approve", () => {
         ).status,
       ).toBe(200);
       expect(
-        (await call(ana, "PATCH", `${w}/mail/accounts/${accountId}`, { confirmActions: ["send"] })).status,
+        (await patchRules(ana, `${w}/mail/accounts/${accountId}`, { confirmActions: ["send"] })).status,
       ).toBe(200);
       // Reading the mailbox raises flag A; the send to a workspace member then asks a person.
       const directive =

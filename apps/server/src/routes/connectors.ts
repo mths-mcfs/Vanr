@@ -58,6 +58,7 @@ import {
   scopeTarget,
   setChannelRules,
 } from "../integrations/identity";
+import { expectedVersion, versionOf } from "../integrations/versions";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const { connections, agents } = schema;
@@ -124,6 +125,8 @@ const channelRules = z.object({
 async function liveConnections(deps: AppDeps, workspaceId: string) {
   return (await activeConnections(deps.db, workspaceId)).filter((c) => c.status !== "pending");
 }
+
+const scopesOf = (scopes: ScopeGrant[]) => ({ scopes, version: versionOf(scopes) });
 
 async function accessOf(deps: AppDeps, workspaceId: string, agentId: string): Promise<AgentAccess> {
   return accessView(await grantsOf(deps.db, agentId), await liveConnections(deps, workspaceId));
@@ -367,7 +370,7 @@ export function registerConnectors(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const { db } = c.get("deps");
     const agent = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
-    return c.json({ scopes: await grantsOf(db, agent.id) });
+    return c.json(scopesOf(await grantsOf(db, agent.id)));
   });
 
   app.put(`${WORKSPACE}/agents/:agentId/scopes`, async (c) => {
@@ -375,10 +378,10 @@ export function registerConnectors(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireActiveAgent(agent);
-    const input = await readJson(c, z.object({ scopes: z.array(grant).max(500) }));
+    const input = await readJson(c, z.object({ scopes: z.array(grant).max(500), version: expectedVersion }));
     const grants: ScopeGrant[] = validateGrants(input.scopes, await liveConnections(deps, me.workspaceId));
-    await replaceGrants(deps.db, me.workspaceId, agent.id, grants);
-    return c.json({ scopes: await grantsOf(deps.db, agent.id) });
+    await replaceGrants(deps.db, me.workspaceId, agent.id, grants, input.version);
+    return c.json(scopesOf(await grantsOf(deps.db, agent.id)));
   });
 
   app.get(`${WORKSPACE}/agents/:agentId/access`, async (c) => {

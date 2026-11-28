@@ -220,6 +220,7 @@ export type {
   AgentDatabase,
   AgentIdentity,
   AgentMailbox,
+  AgentScopes,
   ChannelAccessLevel,
   ChannelAccessRule,
   ConnectImapInput,

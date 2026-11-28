@@ -106,6 +106,12 @@ export interface ScopeGrant {
 
 export type AccessLevel = "custom" | "none" | "read" | "write";
 
+/** An agent's whole list of scopes, with its version: `PUT /scopes` sends that version back, 409 when stale. */
+export interface AgentScopes {
+  scopes: ScopeGrant[];
+  version: string;
+}
+
 export interface AgentAccess {
   all: boolean;
   builtins: { enabled: boolean; scope: string }[];
@@ -118,6 +124,8 @@ export interface AgentAccess {
     state: AccessLevel;
   }[];
   tools: { allow: string[]; deny: string[] };
+  /** The version of the scopes this view comes from (as `AgentScopes`). */
+  version: string;
 }
 
 export interface AccessInput {
@@ -162,6 +170,8 @@ export interface MailAccount {
   label: string;
   preset: string | null;
   provider: string;
+  /** The version of `disabledActions` and `confirmActions`: a change to them sends it back, 409 when stale. */
+  rulesVersion: string;
   status: "active" | "pending" | "reauth_required";
   via: "composio" | "imap";
 }
@@ -188,6 +198,8 @@ export interface AgentMailbox {
   deletable: boolean;
   level: MailLevel;
   policy: MailPolicy;
+  /** The version of this setting: a write with a policy sends it back, 409 when stale. */
+  version: string;
 }
 
 export interface ConnectImapInput {
@@ -207,12 +219,16 @@ export interface MailUpdateInput {
   disabledActions?: string[];
   label?: string;
   password?: string;
+  /** Required with `disabledActions` or `confirmActions`. */
+  rulesVersion?: string;
 }
 
 export interface SetAgentMailInput {
   deletable?: boolean;
   level: MailLevel;
   policy?: Partial<MailPolicy>;
+  /** Required with `policy`: the version read, or null when the agent had no setting on this mailbox. */
+  version?: string | null;
 }
 
 export type DatabaseProvider = "neon" | "other" | "railway" | "rds" | "render" | "supabase";
@@ -227,6 +243,8 @@ export interface DatabaseConnection {
   host: string;
   label: string;
   provider: DatabaseProvider;
+  /** The version of `disabledActions`: a change to them sends it back, 409 when stale. */
+  rulesVersion: string;
   status: "active" | "reauth_required";
   username: string;
 }
@@ -248,6 +266,8 @@ export interface AgentDatabase {
   connectionId: string;
   level: "none" | "read";
   policy: DatabasePolicy;
+  /** The version of this setting: a write with a policy sends it back, 409 when stale. */
+  version: string;
 }
 
 export interface DatabaseConnectInput {
@@ -266,11 +286,15 @@ export interface DatabaseUpdateInput {
   disabledActions?: string[];
   label?: string;
   password?: string;
+  /** Required with `disabledActions`. */
+  rulesVersion?: string;
 }
 
 export interface SetAgentDatabaseInput {
   level: "none" | "read";
   policy?: Partial<DatabasePolicy>;
+  /** Required with `policy`: the version read, or null when the agent had no setting on this database. */
+  version?: string | null;
 }
 
 export interface S3Config {

@@ -306,6 +306,7 @@ export const SERVER_ERROR_CODES = [
   "upload.offset_mismatch",
   "upload.part_too_large",
   "upload.too_many",
+  "version.stale",
   "webhook.bad_signature",
   "webhook.bad_timestamp",
   "webhook.no_secret",

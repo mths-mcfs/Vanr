@@ -58,3 +58,7 @@ export class ApiError extends Error {
 }
 
 export const isApiError = (err: unknown): err is ApiError => err instanceof ApiError;
+
+/** A whole-list write whose expected version is no longer the saved one: nothing was written. */
+export const isStaleVersion = (err: unknown): boolean =>
+  isApiError(err) && err.status === 409 && err.code === "version.stale";

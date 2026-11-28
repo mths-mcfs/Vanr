@@ -8,8 +8,9 @@
 //
 // Each form keeps only what the person changed, over what the server has now: a refresh while they type
 // shows the others' changes in the fields they left alone and keeps theirs. A save reads the agent's
-// setting fresh and sends the changed fields only (the server keeps the rest), so it never puts back what
-// someone else saved meanwhile.
+// setting fresh and sends the changed fields only (the server keeps the rest), with the version of that
+// read: someone else's save between the two answers 409, and the form loads again for the person to save
+// over it.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError, type MethodName } from "@vanr/client";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -320,6 +321,7 @@ function MailboxForm({
             level: saving,
             ...(writes && picks.deletable !== undefined && { deletable }),
             ...(Object.keys(policy).length > 0 && { policy }),
+            version: fresh?.version ?? null,
           },
         });
         form.clear();
@@ -645,6 +647,7 @@ function DatabaseForm({
           body: {
             level: reading ? "read" : "none",
             ...(reading && Object.keys(policy).length > 0 && { policy }),
+            version: fresh?.version ?? null,
           },
         });
         form.clear();

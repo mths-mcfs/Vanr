@@ -9,7 +9,7 @@ import type { RunningServer } from "../src/server";
 import { startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { wrapQuery } from "./lock-double";
-import { type Called, call, seedAgent, ws } from "./route-calls";
+import { type Called, call, putScopes, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
 
 const { connections, gateDecisions, runEvents, runs } = schema;
@@ -168,9 +168,9 @@ describe("the agent's own account", () => {
       ]);
       expect(
         await code(
-          call(t.ana, "PUT", `${t.w}/agents/${t.rui.id}/scopes`, {
-            scopes: [{ connectionId: own.connection.id, scope: "connector:*" }],
-          }),
+          putScopes(t.ana, `${t.w}/agents/${t.rui.id}/scopes`, [
+            { connectionId: own.connection.id, scope: "connector:*" },
+          ]),
         ),
       ).toBe("access.unknown_connection");
       // One account per service.

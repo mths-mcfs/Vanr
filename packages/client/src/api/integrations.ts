@@ -77,16 +77,12 @@ export const integrations = {
     "/api/v1/workspaces/:workspaceId/agents/:agentId/access",
     C.AgentAccess,
   ).body<T.AccessInput>(),
-  listAgentScopes: e(
-    "GET",
-    "/api/v1/workspaces/:workspaceId/agents/:agentId/scopes",
-    s.field("scopes", s.array(C.ScopeGrant)),
-  ),
-  setAgentScopes: e(
-    "PUT",
-    "/api/v1/workspaces/:workspaceId/agents/:agentId/scopes",
-    s.field("scopes", s.array(C.ScopeGrant)),
-  ).body<{ scopes: T.ScopeGrant[] }>(),
+  listAgentScopes: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId/scopes", C.AgentScopes),
+  /** `version` is the one `listAgentScopes` read: 409 `version.stale` when someone else saved since. */
+  setAgentScopes: e("PUT", "/api/v1/workspaces/:workspaceId/agents/:agentId/scopes", C.AgentScopes).body<{
+    scopes: T.ScopeGrant[];
+    version: string;
+  }>(),
 
   getGithubApp: e(
     "GET",

@@ -10,7 +10,7 @@ import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { toolRun } from "./integration-run";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
-import { call, seedAgent, ws } from "./route-calls";
+import { call, putSetting, seedAgent, ws } from "./route-calls";
 import { seedWorkspace } from "./seed";
 
 const run = test.skipIf(!TEST_POSTGRES_URL);
@@ -129,7 +129,7 @@ describe(`a real Postgres as the customer's database (${TEST_POSTGRES_URL ? "pos
       expect(await ask(lia, "select ssn from customers")).toContain("is hidden");
 
       // Allowed only customers: "Customers" stays closed.
-      await call(ana, "PUT", `${ws(workspaceId)}/agents/${kai.id}/databases/${conn.id}`, {
+      await putSetting(ana, `${ws(workspaceId)}/agents/${kai.id}/databases/${conn.id}`, {
         level: "read",
         policy: { tables: ["customers"], maskedColumns: [] },
       });

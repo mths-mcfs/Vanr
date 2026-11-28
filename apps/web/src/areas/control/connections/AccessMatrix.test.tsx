@@ -205,6 +205,36 @@ describe("the access matrix", () => {
     }
   });
 
+  test("a change someone else saved first is not overwritten: the row loads theirs and says so", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const cell = await within(rowOf(await grid(), "Scout")).findByRole("combobox", {
+      name: "What Scout may do in Team Linear",
+    });
+    const held = server.hold("setAgentScopes");
+    await chooseOption(app, cell, "Read");
+    // Between this screen's fresh read and its write, another admin saves Scout's access.
+    const theirs = [
+      { connectionId: LINEAR, scope: "linear:read" },
+      { connectionId: LINEAR, scope: "linear:write" },
+    ];
+    server.connections.grants.set("agt_scout", theirs);
+    held.release();
+    expect(
+      await screen.findByText(
+        "Someone else saved a change here first. You now see what they saved; make your change again.",
+      ),
+    ).toBeDefined();
+    expect(server.connections.grants.get("agt_scout")).toEqual(theirs);
+    await waitFor(() =>
+      expect(
+        within(rowOf(screen.getByRole("table"), "Scout")).getByRole("combobox", {
+          name: "What Scout may do in Team Linear",
+        }).textContent,
+      ).toBe("Read and change"),
+    );
+  });
+
   test("while a change is on its way, the row's controls wait and say so", async () => {
     const server = newServer();
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
@@ -498,7 +528,11 @@ describe("the fake server's access rules, as the server's", () => {
     const { client } = runtime.api;
     expect(
       await statusOf(() =>
-        client.call("setAgentScopes", { workspaceId: WS, agentId: "agt_nobody", body: { scopes: [] } }),
+        client.call("setAgentScopes", {
+          workspaceId: WS,
+          agentId: "agt_nobody",
+          body: { scopes: [], version: "any" },
+        }),
       ),
     ).toBe("403 forbidden");
     expect(
@@ -511,12 +545,14 @@ describe("the fake server's access rules, as the server's", () => {
   test("a rule on one tool takes a name of up to 96 characters", async () => {
     const { runtime, server } = newTestRuntime({ path: "/", signedInAs: "usr_jonas" });
     const { client } = runtime.api;
-    const rule = (scope: string) => () =>
-      client.call("setAgentScopes", {
+    const rule = (scope: string) => async () => {
+      const { version } = await client.call("listAgentScopes", { workspaceId: WS, agentId: "agt_scout" });
+      return client.call("setAgentScopes", {
         workspaceId: WS,
         agentId: "agt_scout",
-        body: { scopes: [{ connectionId: "", scope }] },
+        body: { scopes: [{ connectionId: "", scope }], version },
       });
+    };
     expect(await statusOf(rule(`deny:${"a".repeat(96)}`))).toBe("ok");
     expect(await statusOf(rule(`tool:${"a".repeat(97)}`))).toBe("400 access.unknown_scope");
     expect(server.connections.grants.get("agt_scout")).toEqual([

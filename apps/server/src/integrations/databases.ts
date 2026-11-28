@@ -34,8 +34,9 @@ import {
 } from "./sql-guard";
 import { type GuardedConnection, type GuardedSession, guardedQuery } from "./sql-identity";
 import { recordUsage, reserveUsage } from "./usage";
+import { checkVersion, versionOf } from "./versions";
 
-const { dataSources, agentDatabases } = schema;
+const { dataSources, agentDatabases, agents } = schema;
 export type DatabaseRow = typeof dataSources.$inferSelect;
 type AgentDatabaseRow = typeof agentDatabases.$inferSelect;
 
@@ -62,6 +63,7 @@ export function toDatabaseConnection(
     status: row.status,
     canWrite: row.canWrite,
     disabledActions: row.disabledActions,
+    rulesVersion: versionOf(rulesOf(row)),
     agents: links
       .filter((l) => l.connectionId === row.id)
       .map((l) => ({ agentId: l.agentId, level: l.level })),
@@ -69,10 +71,14 @@ export function toDatabaseConnection(
   };
 }
 
+const rulesOf = (row: DatabaseRow) => ({ disabledActions: row.disabledActions });
+const settingOf = (row: AgentDatabaseRow) => ({ level: row.level, policy: row.policy });
+
 export const toAgentDatabase = (row: AgentDatabaseRow): AgentDatabase => ({
   connectionId: row.connectionId,
   level: row.level,
   policy: row.policy,
+  version: versionOf(settingOf(row)),
 });
 
 export const provider = z.enum(["supabase", "neon", "railway", "rds", "render", "other"]);
@@ -267,11 +273,17 @@ export async function updateDatabase(
     set.canWrite = found.canWrite;
     set.hiddenSuggestion = found.hiddenSuggestion;
   }
-  const [updated] = await deps.db
-    .update(dataSources)
-    .set(set)
-    .where(and(eq(dataSources.id, row.id), eq(dataSources.workspaceId, row.workspaceId)))
-    .returning();
+  const [updated] = await deps.db.transaction(async (tx) => {
+    if (input.rulesVersion !== undefined) {
+      const [locked] = await tx.select().from(dataSources).where(eq(dataSources.id, row.id)).for("update");
+      if (locked) checkVersion(input.rulesVersion, rulesOf(locked));
+    }
+    return tx
+      .update(dataSources)
+      .set(set)
+      .where(and(eq(dataSources.id, row.id), eq(dataSources.workspaceId, row.workspaceId)))
+      .returning();
+  });
   return updated ?? row;
 }
 
@@ -352,25 +364,36 @@ export async function setAgentDatabase(
     .from(agentDatabases)
     .where(and(eq(agentDatabases.agentId, agentId), eq(agentDatabases.connectionId, row.id)));
   const parsed = input.policy ? databasePolicyInput.parse(input.policy) : {};
-  const base = current?.policy ?? (input.level === "read" ? await defaultPolicy(deps, row) : null);
-  const policy: schema.DatabasePolicyRow = {
-    tables: [],
-    maskedColumns: [],
-    queriesPerDay: 200,
-    timeoutSeconds: 30,
-    ...base,
-    ...parsed,
-  };
-  policy.tables = [...new Set(policy.tables)];
-  policy.maskedColumns = [...new Set(policy.maskedColumns)];
-  const values = { level: input.level, policy };
-  const [saved] = await deps.db
-    .insert(agentDatabases)
-    .values({ agentId, connectionId: row.id, workspaceId, ...values })
-    .onConflictDoUpdate({ target: [agentDatabases.agentId, agentDatabases.connectionId], set: values })
-    .returning();
-  if (!saved) throw new Error("agent database upsert failed");
-  return saved;
+  // The first policy reads the database's catalog: before the lock, which a slow database would hold.
+  const first = !current && input.level === "read" ? await defaultPolicy(deps, row) : null;
+  return deps.db.transaction(async (tx) => {
+    // The agent's row lock, as `replaceGrants`: the check and the write see the same setting.
+    await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("no key update");
+    const [locked] = await tx
+      .select()
+      .from(agentDatabases)
+      .where(and(eq(agentDatabases.agentId, agentId), eq(agentDatabases.connectionId, row.id)));
+    if (input.version !== undefined) checkVersion(input.version, locked ? settingOf(locked) : null);
+    const base = locked?.policy ?? first;
+    const policy: schema.DatabasePolicyRow = {
+      tables: [],
+      maskedColumns: [],
+      queriesPerDay: 200,
+      timeoutSeconds: 30,
+      ...base,
+      ...parsed,
+    };
+    policy.tables = [...new Set(policy.tables)];
+    policy.maskedColumns = [...new Set(policy.maskedColumns)];
+    const values = { level: input.level, policy };
+    const [saved] = await tx
+      .insert(agentDatabases)
+      .values({ agentId, connectionId: row.id, workspaceId, ...values })
+      .onConflictDoUpdate({ target: [agentDatabases.agentId, agentDatabases.connectionId], set: values })
+      .returning();
+    if (!saved) throw new Error("agent database upsert failed");
+    return saved;
+  });
 }
 
 // ---- The agent's tools ----

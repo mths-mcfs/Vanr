@@ -563,7 +563,11 @@ function EditDatabase({
                   body: {
                     ...(name.trim() !== openedLabel && { label: name.trim() }),
                     // Only what changed goes: an untouched list never undoes someone else's change.
-                    ...(actionsChanged && { disabledActions: nextOff }),
+                    // With the version of the list shown: someone else's save meanwhile answers 409.
+                    ...(actionsChanged && {
+                      disabledActions: nextOff,
+                      rulesVersion: connection.rulesVersion,
+                    }),
                     ...(password !== "" && { password }),
                   },
                 })

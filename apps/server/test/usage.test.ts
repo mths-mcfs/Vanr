@@ -12,7 +12,7 @@ import { reserveUsage } from "../src/integrations/usage";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { toolRun } from "./integration-run";
-import { call, seedAgent, ws } from "./route-calls";
+import { call, putSetting, seedAgent, ws } from "./route-calls";
 import { seedWorkspace } from "./seed";
 
 let pg: Awaited<ReturnType<typeof memoryPostgres>>;
@@ -73,7 +73,7 @@ describe("db_query in parallel runs", () => {
         password: "db-password",
         sslmode: "disable",
       });
-      await call(ana, "PUT", `${ws(workspaceId)}/agents/${lia.id}/databases/${conn.body.connection.id}`, {
+      await putSetting(ana, `${ws(workspaceId)}/agents/${lia.id}/databases/${conn.body.connection.id}`, {
         level: "read",
         policy: { tables: ["items"], queriesPerDay: 2 },
       });

@@ -18,7 +18,7 @@ import type { RunningServer } from "../src/server";
 import { type FakeMailServer, startFakeMail } from "./fake-mail";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { toolRun } from "./integration-run";
-import { call, seedAgent, ws } from "./route-calls";
+import { call, patchRules, putSetting, seedAgent, ws } from "./route-calls";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 let mail: FakeMailServer;
@@ -186,7 +186,7 @@ describe("mail accounts", () => {
         ["Archive", "archive"],
       ]);
 
-      const updated = await call(ana, "PATCH", url(`/mail/accounts/${account.id}`), {
+      const updated = await patchRules(ana, url(`/mail/accounts/${account.id}`), {
         label: "Support",
         disabledActions: ["delete"],
         confirmActions: ["organize"],
@@ -236,6 +236,58 @@ describe("mail accounts", () => {
   );
 });
 
+describe("a write over a stale read", () => {
+  test(
+    "the mailbox's rules and an agent's setting on it: a stale version is 409 and changes nothing",
+    async () => {
+      const { ana, lia, url, connect } = await team();
+      const account = (await connect()).body.account;
+      const path = url(`/mail/accounts/${account.id}`);
+      const shown = async () =>
+        (await call(ana, "GET", url("/mail/accounts"))).body.accounts.find(
+          (each: { id: string }) => each.id === account.id,
+        );
+      // Two people open the rules; one saves first.
+      const first = await call(ana, "PATCH", path, {
+        disabledActions: ["delete"],
+        rulesVersion: account.rulesVersion,
+      });
+      expect(first.status).toBe(200);
+      const late = await call(ana, "PATCH", path, {
+        label: "Late",
+        confirmActions: ["send"],
+        rulesVersion: account.rulesVersion,
+      });
+      expect([late.status, late.body.error.code]).toEqual([409, "version.stale"]);
+      expect(await shown()).toEqual(first.body.account);
+      expect((await call(ana, "PATCH", path, { confirmActions: ["send"] })).status).toBe(400);
+      const fresh = await call(ana, "PATCH", path, {
+        confirmActions: ["send"],
+        rulesVersion: first.body.account.rulesVersion,
+      });
+      expect(fresh.body.account).toMatchObject({ disabledActions: ["delete"], confirmActions: ["send"] });
+
+      const box = url(`/agents/${lia.id}/mail/${account.id}`);
+      const put = (body: object) => call(ana, "PUT", box, { level: "read", ...body });
+      expect((await put({ policy: { folders: ["INBOX"] } })).status).toBe(400);
+      const made = await put({ policy: { folders: ["INBOX"] }, version: null });
+      expect(made.status).toBe(200);
+      // "Nothing saved yet" no longer holds once someone saved.
+      const twice = await put({ policy: { senderAllowlist: ["boss@example.com"] }, version: null });
+      expect([twice.status, twice.body.error.code]).toEqual([409, "version.stale"]);
+      const next = await put({
+        policy: { senderAllowlist: ["boss@example.com"] },
+        version: made.body.version,
+      });
+      expect(next.body.policy).toMatchObject({ folders: ["INBOX"], senderAllowlist: ["boss@example.com"] });
+      const stale = await put({ policy: { folders: [] }, version: made.body.version });
+      expect([stale.status, stale.body.error.code]).toEqual([409, "version.stale"]);
+      expect((await call(ana, "GET", url(`/agents/${lia.id}/mail`))).body.mailboxes).toEqual([next.body]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
 describe("the agent's mailbox", () => {
   test(
     "policy, search, read, draft, an allowed send, a send with approval, quota and delete turned off",
@@ -244,7 +296,7 @@ describe("the agent's mailbox", () => {
       const { ana, beto, lia, url, connect, runOf } = await team();
       const account = (await connect()).body.account;
       expect((await call(ana, "GET", url(`/agents/${lia.id}/mail`))).body.mailboxes).toEqual([]);
-      const box = await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      const box = await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: {
           senderAllowlist: ["@client.test"],
@@ -264,7 +316,7 @@ describe("the agent's mailbox", () => {
       ).toBe(403);
       expect(
         (
-          await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+          await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
             level: "read",
             policy: { senderAllowlist: ["no-at-sign"] },
           })
@@ -357,7 +409,7 @@ describe("the agent's mailbox", () => {
       expect(mail.folders.get("INBOX")?.messages.map((m) => m.uid)).toEqual([2]);
       expect(mail.folders.get("Trash")?.messages.length).toBe(1);
       // Turned off on the account, it holds for every agent.
-      await call(ana, "PATCH", url(`/mail/accounts/${account.id}`), { disabledActions: ["delete"] });
+      await patchRules(ana, url(`/mail/accounts/${account.id}`), { disabledActions: ["delete"] });
       expect(names((await runOf()).tools)).not.toContain("mail_delete");
       // Read only: no writing.
       await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), { level: "read" });
@@ -374,7 +426,7 @@ describe("the email gate: allowed destinations", () => {
       clear();
       const { lia, ana, url, connect, runOf } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { senderAllowlist: [], autoSend: true, sendsPerDay: 10 },
       });
@@ -417,7 +469,7 @@ describe("the email gate: allowed destinations", () => {
       clear();
       const { lia, ana, url, connect, runOf } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { senderAllowlist: [], autoSend: true, sendsPerDay: 10 },
       });
@@ -494,14 +546,14 @@ describe("an approval covers the class it was granted for", () => {
       const { lia, ana, url, connect, runOf, workspaceId } = await team();
       const account = (await connect()).body.account;
       // Known recipients but no sending without asking: every send asks a person, and the class says K2.
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { recipientAllowlist: ["@client.test"], autoSend: false, sendsPerDay: 5 },
       });
       const r = await runOf({
         decide: async () => {
           // While the person decides, the admin takes the domain off the mailbox's list: the same send is now K3.
-          await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+          await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
             level: "read_write",
             policy: { recipientAllowlist: ["@other.test"] },
           });
@@ -534,7 +586,7 @@ describe("a send goes through the outbox", () => {
       clear();
       const { lia, ana, beto, url, connect, runOf, workspaceId } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { recipientAllowlist: ["@client.test"], autoSend: true, sendsPerDay: 1 },
       });
@@ -585,7 +637,7 @@ describe("a send goes through the outbox", () => {
       clear();
       const { lia, ana, url, connect, runOf, workspaceId } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { recipientAllowlist: ["@client.test"], autoSend: true, sendsPerDay: 5 },
       });
@@ -647,7 +699,7 @@ describe("a send goes through the outbox", () => {
       clear();
       const { lia, ana, url, connect, runOf, workspaceId } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { recipientAllowlist: ["@client.test"], autoSend: false, sendsPerDay: 5 },
       });
@@ -684,7 +736,7 @@ describe("the mailbox's policy holds on every path", () => {
       clear();
       const { lia, ana, url, connect, runOf } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         deletable: true,
         policy: {
@@ -715,7 +767,7 @@ describe("the mailbox's policy holds on every path", () => {
 
       // With the list holding only INBOX, a draft can't go to Drafts nor a message to Trash. Drafts ask a person on
       // this account, so only a plan that checks the folder refuses before anyone is asked.
-      await call(ana, "PATCH", url(`/mail/accounts/${account.id}`), { confirmActions: ["draft"] });
+      await patchRules(ana, url(`/mail/accounts/${account.id}`), { confirmActions: ["draft"] });
       const fresh = await runOf({ decide: () => "approved" });
       expect(
         (
@@ -877,7 +929,7 @@ describe("which folder is a trash", () => {
       const { lia, ana, url, connect, runOf } = await team();
       const account = (await connect()).body.account;
       // Organizing asks a person on this account, and the agent may delete: only the approval's class holds it.
-      await call(ana, "PATCH", url(`/mail/accounts/${account.id}`), { confirmActions: ["organize"] });
+      await patchRules(ana, url(`/mail/accounts/${account.id}`), { confirmActions: ["organize"] });
       await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         deletable: true,
@@ -949,7 +1001,7 @@ describe("whose mailbox and which channel", () => {
       clear();
       const t = await team();
       const account = (await t.connect()).body.account;
-      await call(t.ana, "PUT", t.url(`/agents/${t.lia.id}/mail/${account.id}`), {
+      await putSetting(t.ana, t.url(`/agents/${t.lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { recipientAllowlist: ["@client.test"], autoSend: true, sendsPerDay: 5 },
       });
@@ -1018,7 +1070,7 @@ describe("whose mailbox and which channel", () => {
       clear();
       const { lia, ana, url, connect, runOf } = await team();
       const account = (await connect()).body.account;
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { senderAllowlist: ["@client.test"], recipientAllowlist: ["@client.test"], autoSend: true },
       });
@@ -1031,7 +1083,7 @@ describe("whose mailbox and which channel", () => {
         "outside what you can read",
       );
       // With no sender list it reads, but a reply has no single sender to go to.
-      await call(ana, "PUT", url(`/agents/${lia.id}/mail/${account.id}`), {
+      await putSetting(ana, url(`/agents/${lia.id}/mail/${account.id}`), {
         level: "read_write",
         policy: { senderAllowlist: [] },
       });

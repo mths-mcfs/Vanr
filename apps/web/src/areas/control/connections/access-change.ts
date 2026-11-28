@@ -3,7 +3,9 @@
 // change at a time per agent: the controls stay disabled from the fresh read until the write is done,
 // then the control the person used gets the focus back (a browser drops it on a control it disables).
 // A 404 or 403 drops what the screen kept of this agent's access; a connection that is no longer active
-// or an archived agent loads the reads again, so the screen stops offering them.
+// or an archived agent loads the reads again, so the screen stops offering them. Each write carries the
+// version of the read it came from: when someone else saved in between, the server answers 409, nothing
+// is written, and the screen loads the access again and says so, for the person to make their change again.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiMutation, useVanrClient } from "@vanr/client/react";
@@ -55,7 +57,9 @@ export function useAccessChange(workspaceId: string, agentId: string, onDone?: (
     run(() =>
       client
         .call("listAgentScopes", args)
-        .then((current) => scopes.mutateAsync({ ...args, body: { scopes: next(current) } }))
+        .then((current) =>
+          scopes.mutateAsync({ ...args, body: { scopes: next(current.scopes), version: current.version } }),
+        )
         .then(() => "written" as const),
     );
   return {
@@ -73,7 +77,10 @@ export function useAccessChange(workspaceId: string, agentId: string, onDone?: (
           if (access.all === on) return "unchanged" as const;
           const write = on
             ? everything.mutateAsync({ ...args, body: { all: true } })
-            : scopes.mutateAsync({ ...args, body: { scopes: everythingSpelledOut(access) } });
+            : scopes.mutateAsync({
+                ...args,
+                body: { scopes: everythingSpelledOut(access), version: access.version },
+              });
           return write.then(() => "written" as const);
         }),
       ),

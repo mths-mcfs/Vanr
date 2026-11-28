@@ -355,6 +355,36 @@ describe("mailboxes", () => {
     ]);
   });
 
+  test("rules another admin saved after the dialog last loaded are not overwritten: it loads them and says so", async () => {
+    const server = newServer();
+    server.connections.mail.push(mailbox());
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
+    await app.user.click(
+      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
+    );
+    const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
+    // Someone else turns sending off; this dialog hasn't seen it.
+    const account = server.connections.mail[0];
+    if (account === undefined) throw new Error("no mailbox");
+    account.disabledActions = ["send"];
+    await chooseOption(app, within(form).getByRole("combobox", { name: "Rule for: Delete" }), "Never");
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.mail[0]?.disabledActions).toEqual(["send"]);
+    await waitFor(() =>
+      expect(within(form).getByRole("combobox", { name: "Rule for: Send a new message" }).textContent).toBe(
+        "Never",
+      ),
+    );
+    // Saved again over what is there now, both changes stay.
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
+    expect(await screen.findByText("orders@birchwood.example is saved.")).toBeDefined();
+    expect([...(server.connections.mail[0]?.disabledActions ?? [])].sort()).toEqual(["delete", "send"]);
+  });
+
   test("a mailbox rule another admin changed while the dialog is open shows, and can be changed back", async () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
@@ -653,6 +683,29 @@ describe("databases", () => {
     await app.user.click(within(form).getByRole("button", { name: "Save database" }));
     expect(await screen.findByText("Shop is saved.")).toBeDefined();
     expect([...(server.connections.databases[0]?.disabledActions ?? [])].sort()).toEqual(["query", "tables"]);
+  });
+
+  test("database actions another admin saved after the dialog last loaded are not overwritten", async () => {
+    const server = newServer();
+    server.connections.databases.push(database());
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const list = await within(await block()).findByRole("list", { name: "Databases" });
+    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    const form = await screen.findByRole("form", { name: "Edit Shop" });
+    const shop = server.connections.databases[0];
+    if (shop === undefined) throw new Error("no database");
+    shop.disabledActions = ["query"];
+    await app.user.click(within(form).getByRole("checkbox", { name: "List the tables" }));
+    await app.user.click(within(form).getByRole("button", { name: "Save database" }));
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.databases[0]?.disabledActions).toEqual(["query"]);
+    await waitFor(() =>
+      expect(
+        within(form).getByRole("checkbox", { name: "Run read-only queries" }).getAttribute("aria-checked"),
+      ).toBe("false"),
+    );
   });
 
   test("a change another admin made while the dialog is open shows, and can be changed back", async () => {

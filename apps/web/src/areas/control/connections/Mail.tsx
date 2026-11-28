@@ -559,9 +559,11 @@ function EditMailbox({
                   body: {
                     ...(name.trim() !== openedLabel && { label: name.trim() }),
                     // Only what changed goes: untouched rules never undo someone else's change.
+                    // With the version of the rules shown: someone else's save meanwhile answers 409.
                     ...(rulesChanged && {
                       disabledActions: MAIL_ACTIONS.filter((action) => ruleNow(action) === "off"),
                       confirmActions: MAIL_ACTIONS.filter((action) => ruleNow(action) === "ask"),
+                      rulesVersion: account.rulesVersion,
                     }),
                     ...(password !== "" && { password }),
                   },

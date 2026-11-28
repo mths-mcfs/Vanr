@@ -5,7 +5,7 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import type { MethodName } from "@vanr/client";
-import { isApiError } from "@vanr/client";
+import { isApiError, isStaleVersion } from "@vanr/client";
 import { prefixKey, useVanrClient } from "@vanr/client/react";
 import { Button, ErrorState, Skeleton } from "@vanr/ui";
 import { type FocusEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
@@ -152,13 +152,20 @@ export const isLost = (error: unknown) => isApiError(error) && (error.status ===
 
 /**
  * When an answer says the thing is gone or not the person's any more, what the screen kept of these
- * reads is dropped: the ones on screen load again from the server, the others are removed.
+ * reads is dropped: the ones on screen load again from the server, the others are removed. A write
+ * refused because someone else saved first (409 `version.stale`) loads them again, so the person sees
+ * what is saved now and makes their change over it.
  */
 export function useForgetOnLoss(workspaceId: string, methods: readonly MethodName[]) {
   const client = useVanrClient();
   const queryClient = useQueryClient();
   return useCallback(
     (error: unknown) => {
+      if (isStaleVersion(error))
+        for (const method of methods)
+          void queryClient.invalidateQueries({
+            queryKey: prefixKey(client, { method, args: { workspaceId } }),
+          });
       if (!isLost(error)) return;
       for (const method of methods) {
         const queryKey = prefixKey(client, { method, args: { workspaceId } });

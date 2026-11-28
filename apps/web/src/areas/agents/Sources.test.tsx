@@ -40,7 +40,7 @@ const shop = (patch: Partial<FakeDatabase> = {}): FakeDatabase => ({
   agents: [],
   ...patch,
 });
-const readOnly = (patch: Partial<T.MailPolicy> = {}): T.AgentMailbox => ({
+const readOnly = (patch: Partial<T.MailPolicy> = {}): Omit<T.AgentMailbox, "version"> => ({
   accountId: "mail_orders",
   level: "read",
   deletable: false,
@@ -87,7 +87,10 @@ const birchwoodGitHub = (server: ReturnType<typeof newServer>) =>
       { fullName: "birchwood-labs/site", private: false },
     ],
   });
-const dbLink = (patch: Partial<T.DatabasePolicy> = {}, level: "read" | "none" = "read"): T.AgentDatabase => ({
+const dbLink = (
+  patch: Partial<T.DatabasePolicy> = {},
+  level: "read" | "none" = "read",
+): Omit<T.AgentDatabase, "version"> => ({
   connectionId: "dbc_shop",
   level,
   policy: {
@@ -302,6 +305,37 @@ describe("mailboxes", () => {
     }
   });
 
+  test("a save that lands after someone else's is refused, loads theirs, and the next save keeps both", async () => {
+    const server = seeded();
+    server.connections.mailboxes.set("agt_scout", [readOnly()]);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
+    const form = await within(await part()).findByRole("form", { name: "orders@birchwood.example" });
+    const days = within(form).getByLabelText(/^Days back/);
+    await app.user.clear(days);
+    await app.user.type(days, "7");
+    // Between this form's fresh read and its write, another admin changes the senders.
+    const held = server.hold("replaceAgentMail");
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    const theirs = { ...readOnly(), policy: { ...readOnly().policy, senderAllowlist: ["@vendor.example"] } };
+    server.connections.mailboxes.set("agt_scout", [theirs]);
+    held.release();
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Someone else saved a change here first. You now see what they saved; make your change again.",
+    );
+    expect(server.connections.mailboxes.get("agt_scout")).toEqual([theirs]);
+    await waitFor(() =>
+      expect((within(form).getByLabelText(/^Only mail from/) as HTMLTextAreaElement).value).toBe(
+        "@vendor.example",
+      ),
+    );
+    await app.user.click(within(form).getByRole("button", { name: "Save mailbox access" }));
+    expect(await screen.findByText("Access to orders@birchwood.example is saved.")).toBeDefined();
+    expect(server.connections.mailboxes.get("agt_scout")?.[0]?.policy).toMatchObject({
+      lookbackDays: 7,
+      senderAllowlist: ["@vendor.example"],
+    });
+  });
+
   test("a server error keeps what was typed, and the next save sends it", async () => {
     const server = seeded();
     server.connections.mailboxes.set("agt_scout", [readOnly()]);
@@ -368,7 +402,7 @@ describe("databases", () => {
 
   test("ticked tables go over the tables saved now, not over the ones the form loaded with", async () => {
     const server = seeded();
-    const link = (tables: string[]): T.AgentDatabase => ({
+    const link = (tables: string[]): Omit<T.AgentDatabase, "version"> => ({
       connectionId: "dbc_shop",
       level: "read",
       policy: { tables, maskedColumns: [], queriesPerDay: 200, timeoutSeconds: 30 },
@@ -1087,13 +1121,19 @@ describe("the fake server's source rules, as the server's", () => {
     const { runtime } = newTestRuntime({ path: "/", signedInAs: "usr_jonas", server });
     return { server, client: runtime.api.client };
   };
-  const database = (client: ReturnType<typeof admin>["client"], body: T.SetAgentDatabaseInput) => () =>
-    client.call("replaceAgentDatabase", {
-      workspaceId: WS,
-      agentId: "agt_scout",
-      databaseId: "dbc_shop",
-      body,
-    });
+  /** A write over the setting saved now, with its version, as the form sends it. */
+  const database =
+    (client: ReturnType<typeof admin>["client"], body: T.SetAgentDatabaseInput) => async () => {
+      const saved = (await client.call("listAgentDatabases", { workspaceId: WS, agentId: "agt_scout" })).find(
+        (each) => each.connectionId === "dbc_shop",
+      );
+      return client.call("replaceAgentDatabase", {
+        workspaceId: WS,
+        agentId: "agt_scout",
+        databaseId: "dbc_shop",
+        body: { version: saved?.version ?? null, ...body },
+      });
+    };
 
   test("a hidden column needs its table, and the lists have the server's caps", async () => {
     const { client } = admin();

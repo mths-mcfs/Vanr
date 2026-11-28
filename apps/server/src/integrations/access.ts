@@ -7,6 +7,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull } from "drizzle-orm";
 import { HttpError } from "../http";
 import { BUILTIN_SCOPES, builtinScopeOf, connectionScopes } from "./catalog";
+import { checkVersion, versionOf } from "./versions";
 
 const { agentGrants, agentChannelAccess, agents, connections } = schema;
 export type ConnectionRow = typeof connections.$inferSelect;
@@ -63,17 +64,21 @@ export async function channelRulesOf(db: Db, workspaceId: string, agentId: strin
 
 /**
  * Writes the whole list (replaces what was there). `grants` may be computed from the current list: it is read
- * under the agent's row lock, so two saves of the same agent's access don't lose each other's change.
+ * under the agent's row lock, so two saves of the same agent's access don't lose each other's change. A list
+ * the caller computed from its own read comes with that read's version, checked under the same lock.
  */
 export async function replaceGrants(
   db: Db,
   workspaceId: string,
   agentId: string,
   grants: readonly ScopeGrant[] | ((current: ScopeGrant[]) => readonly ScopeGrant[]),
+  expected?: string,
 ) {
   await db.transaction(async (tx) => {
     await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("no key update");
-    const list = typeof grants === "function" ? grants(await grantsOf(tx, agentId)) : grants;
+    const current = await grantsOf(tx, agentId);
+    if (expected !== undefined) checkVersion(expected, current);
+    const list = typeof grants === "function" ? grants(current) : grants;
     const unique = new Map(list.map((g) => [`${g.connectionId}|${g.scope}`, g]));
     await tx.delete(agentGrants).where(eq(agentGrants.agentId, agentId));
     if (unique.size)
@@ -123,6 +128,7 @@ export function accessView(grants: readonly ScopeGrant[], active: readonly Conne
   const all = grants.some((g) => g.connectionId === "" && g.scope === "*");
   const builtinGranted = new Set(grants.filter((g) => g.connectionId === "").map((g) => g.scope));
   return {
+    version: versionOf(grants),
     all,
     connectors: active.map((c) => {
       const granted = grants.filter((g) => g.connectionId === c.id).map((g) => g.scope);

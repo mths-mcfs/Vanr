@@ -28,6 +28,7 @@ export {
   type ClientErrorCode,
   type ErrorCode,
   isApiError,
+  isStaleVersion,
   type ServerErrorCode,
 } from "./errors.ts";
 export { DEFAULT_TIMEOUT_MS, type FetchLike } from "./http.ts";
