@@ -117,6 +117,9 @@ test("the language picked before signing in changes the page and the document's 
 
 test("an invitation already accepted leads its member in and is closed to a visitor", async ({
   page,
+  browser,
+  baseURL,
+  locale,
   t,
   seedUser,
   signIn,
@@ -132,14 +135,6 @@ test("an invitation already accepted leads its member in and is closed to a visi
   expect(accepted.ok()).toBe(true);
   const link = new URL(invitation.url).pathname;
 
-  // Without a session, the link says it was used and offers the sign-in.
-  await page.goto(link);
-  await expect(
-    page.getByRole("heading", { level: 1, name: t("account", "invite.used.title") }),
-  ).toBeVisible();
-  await expect(page.getByText(t("account", "invite.used.body"))).toBeVisible();
-  await expect(page.getByRole("button", { name: t("account", "invite.accept.submit") })).toHaveCount(0);
-
   // The member who accepted it is only led into the workspace.
   const workspace = owner.workspace.name;
   await signIn(member);
@@ -148,4 +143,18 @@ test("an invitation already accepted leads its member in and is closed to a visi
   await page.getByRole("button", { name: t("account", "invite.member.action", { workspace }) }).click();
   await expect(page.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}$`));
+
+  // In a browser without a session, the link says it was used and offers the sign-in.
+  const visitor = await browser.newContext({ baseURL, ...(locale !== undefined && { locale }) });
+  try {
+    const guest = await visitor.newPage();
+    await guest.goto(link);
+    await expect(
+      guest.getByRole("heading", { level: 1, name: t("account", "invite.used.title") }),
+    ).toBeVisible();
+    await expect(guest.getByText(t("account", "invite.used.body"))).toBeVisible();
+    await expect(guest.getByRole("button", { name: t("account", "invite.accept.submit") })).toHaveCount(0);
+  } finally {
+    await visitor.close();
+  }
 });

@@ -169,7 +169,17 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await theirs.getByRole("button", { name: t("account", "invite.accept.submit") }).click();
     await expect(theirs.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
     await expect(theirs).toHaveURL(new RegExp(`${home}$`));
-    expect((await (await apiAs(member)).post(`${base}/channels/${announce}/join`)).ok()).toBe(true);
+    // From the drawer, the member joins #announce, where the agent's post lands further down.
+    await theirs.getByRole("button", { name: t("shell", "sidebar.open") }).click();
+    await theirs
+      .getByRole("dialog", { name: t("shell", "sidebar.label") })
+      .getByRole("button", { name: t("chat", "find.openList") })
+      .click();
+    await theirs
+      .getByRole("dialog", { name: t("chat", "find.title") })
+      .getByRole("button", { name: t("chat", "find.joinNamed", { channel: "announce" }) })
+      .click();
+    await expect(theirs.getByRole("heading", { name: /announce/ })).toBeVisible();
 
     // They talk in #general, each seeing the other's message without a reload.
     const post = "The kiln is fired on Friday.";

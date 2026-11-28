@@ -32,10 +32,8 @@ export function dayRegion(page: Page, locale: string | undefined, at: Date) {
   return page.getByRole("region", { name: label, exact: true });
 }
 
-/** A column of the issues board. */
 export const lane = (page: Page, t: Text, stage: "todo" | "in_progress" | "reviewing") =>
   page.getByRole("region", { name: new RegExp(`^${t("work", `stage.${stage}`)},`) });
 
-/** An issue's card in a column of the board, by its title. */
 export const card = (column: Locator, title: string) =>
   column.getByRole("listitem").filter({ has: column.page().getByRole("link", { name: title }) });
