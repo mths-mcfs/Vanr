@@ -50,6 +50,10 @@ export const ptBR: Copy = {
       title: "Pessoas e agentes",
       note: "Pessoas são redondas. Agentes levam um sigilo desenhado a partir do id.",
     },
+    faces: {
+      title: "Rostos dos agentes",
+      note: "Cada opção de uma aparência, trocada num mesmo rosto, nos tamanhos que o app desenha: 20, 28, 36 e 64 px.",
+    },
     status: {
       title: "Situação do trabalho",
       note: "Cada situação tem um símbolo próprio, então a cor nunca é a única pista.",
@@ -224,6 +228,14 @@ export const ptBR: Copy = {
     heading: "Nenhuma rotina ainda",
     explanation: "Rotinas rodam um agente numa agenda, como um resumo diário das tarefas em aberto.",
     createButton: "Nova rotina",
+  },
+  faceParts: {
+    body: "Corpo",
+    color: "Cor",
+    eyes: "Olhos",
+    mouth: "Boca",
+    adornment: "Cabeça",
+    extra: "Rosto e pescoço",
   },
   frameParts: {
     workingName: (agent) => `${agent}, trabalhando`,

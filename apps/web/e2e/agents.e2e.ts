@@ -1,17 +1,23 @@
 // Agents end to end, against the real server and its runtime with the fake model: create an agent,
-// test new instructions in the lab, and turn one of its runs into a workspace skill.
+// test new instructions in the lab, turn one of its runs into a workspace skill, and give it a new look.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 
 /** An agent made through the API, in the workspace's #general. */
-async function createAgent(api: APIRequestContext, workspaceId: string, name: string, handle: string) {
+async function createAgent(
+  api: APIRequestContext,
+  workspaceId: string,
+  name: string,
+  handle: string,
+  appearance?: Record<string, string>,
+) {
   const channels = await api.get(`/api/v1/workspaces/${workspaceId}/channels`);
   expect(channels.ok()).toBe(true);
   const { channels: list } = (await channels.json()) as { channels: { id: string; isGeneral: boolean }[] };
   const general = list.find((channel) => channel.isGeneral);
   if (general === undefined) throw new Error("the workspace has no #general");
   const created = await api.post(`/api/v1/workspaces/${workspaceId}/agents`, {
-    data: { name, handle, role: "assistant", channelIds: [general.id] },
+    data: { name, handle, role: "assistant", channelIds: [general.id], appearance },
   });
   expect(created.ok()).toBe(true);
   const agent = (await created.json()) as { id: string };
@@ -161,4 +167,101 @@ test("an owner turns an agent's run into a skill and turns it on for the agent",
   ).toBeChecked();
   await page.goto(`/workspace/${workspaceId}/skills`);
   await expect(page.getByRole("list", { name: t("shell", "route.skills") })).toContainText("Shelf count");
+});
+
+test("an owner gives an agent a new look, and the same face shows in the list and the chat after a reload", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const owner = await seedUser({ workspace: "Look Journey" });
+  const workspaceId = owner.workspace.id;
+  // Saved the way agents were before bodies existed: colour, eyes and adornment, in this key order.
+  const { agentId, generalId } = await createAgent(
+    await apiAs(owner),
+    workspaceId,
+    "Pier Scout",
+    "pier-scout",
+    {
+      adornment: "leaf",
+      eyes: "sleepy",
+      color: "moss",
+    },
+  );
+  await signIn(owner);
+  const settings = `/workspace/${workspaceId}/agents/${agentId}?tab=settings`;
+  const option = (part: string, name: string) =>
+    page.getByRole("group", { name: part, exact: true }).getByRole("button", { name, exact: true });
+  const unsaved = page.getByText(t("agents", "settings.unsaved"));
+  const preview = page.getByRole("img", { name: t("agents", "appearance.preview") });
+
+  // The agent saved before keeps its look: its own colour, eyes and adornment, nothing waiting to save.
+  await page.goto(settings);
+  await expect(option(t("agents", "appearance.color"), t("agents", "appearance.color.moss"))).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(option(t("agents", "appearance.eyes"), t("agents", "appearance.eyes.sleepy"))).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(
+    option(t("agents", "appearance.adornment"), t("agents", "appearance.adornment.leaf")),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(option(t("agents", "appearance.body"), t("agents", "appearance.body.bubble"))).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(preview).toHaveAttribute("data-tone", "moss");
+  await expect(unsaved).toBeHidden();
+  const before = await preview.innerHTML();
+
+  await option(t("agents", "appearance.body"), t("agents", "appearance.body.cloud")).click();
+  await option(t("agents", "appearance.mouth"), t("agents", "appearance.mouth.grin")).click();
+  await option(t("agents", "appearance.extra"), t("agents", "appearance.extra.glasses")).click();
+  await expect(unsaved).toBeVisible();
+  expect(await preview.innerHTML()).not.toBe(before);
+  await page.getByRole("button", { name: t("agents", "settings.save") }).click();
+  // The hint clears only once the saved agent comes back with the same look.
+  await expect(unsaved).toBeHidden();
+
+  // The look survives a reload, and the database's key order leaves nothing unsaved.
+  await page.reload();
+  await expect(option(t("agents", "appearance.body"), t("agents", "appearance.body.cloud"))).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(option(t("agents", "appearance.mouth"), t("agents", "appearance.mouth.grin"))).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(
+    option(t("agents", "appearance.extra"), t("agents", "appearance.extra.glasses")),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(option(t("agents", "appearance.color"), t("agents", "appearance.color.moss"))).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(unsaved).toBeHidden();
+  const face = await preview.innerHTML();
+  expect(face).not.toBe(before);
+
+  // The same face in the agent list and in the chat's list of agent conversations.
+  await page.goto(`/workspace/${workspaceId}/agents`);
+  const row = page
+    .getByRole("main")
+    .getByRole("listitem")
+    .filter({ hasText: "Pier Scout" })
+    .locator(".vr-sigil");
+  await expect(row).toHaveAttribute("data-tone", "moss");
+  expect(await row.innerHTML()).toBe(face);
+  await page.goto(`/workspace/${workspaceId}/channel/${generalId}`);
+  const chat = page
+    .getByRole("complementary")
+    .getByRole("link", { name: "Pier Scout", exact: true })
+    .locator(".vr-sigil");
+  await expect(chat).toHaveAttribute("data-tone", "moss");
+  expect(await chat.innerHTML()).toBe(face);
 });

@@ -73,7 +73,13 @@ function MemoryPage({ workspaceId, agentId }: { workspaceId: string; agentId: st
         <ArrowLeft size={16} aria-hidden="true" /> {t("memory.back", { name: agent.data.name })}
       </AppLink>
       <header className="agent-cover">
-        <AgentSigil agentId={agentId} name="" aria-hidden="true" size="lg" />
+        <AgentSigil
+          agentId={agentId}
+          appearance={agent.data.appearance}
+          name=""
+          aria-hidden="true"
+          size="lg"
+        />
         <h1 className="page__title">{t("memory.pageTitle", { name: agent.data.name })}</h1>
       </header>
       <MemoryPanel agent={agent.data} workspaceId={workspaceId} rights={rights} />

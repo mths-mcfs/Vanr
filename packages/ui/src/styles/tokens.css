@@ -59,6 +59,24 @@
     --vr-neutral-fg: light-dark(#4d4a43, #bdb7aa);
     --vr-neutral-wash: light-dark(#e2e0d9, #14130f);
 
+    /* Agent tones: the wash a face is filled with and the ink it is drawn in */
+    --vr-agent-teal-wash: light-dark(#d3ebe7, #173430);
+    --vr-agent-teal-ink: light-dark(#12665f, #6fd0c3);
+    --vr-agent-cobalt-wash: light-dark(#dde2f6, #252b47);
+    --vr-agent-cobalt-ink: light-dark(#2944c8, #9aacff);
+    --vr-agent-amber-wash: light-dark(#f2e4c9, #382c16);
+    --vr-agent-amber-ink: light-dark(#7f4d00, #e8b04e);
+    --vr-agent-rose-wash: light-dark(#f5dbe3, #3e1f2b);
+    --vr-agent-rose-ink: light-dark(#a3285a, #f29abb);
+    --vr-agent-violet-wash: light-dark(#e6ddf5, #2e2442);
+    --vr-agent-violet-ink: light-dark(#5e36b0, #c3a8f5);
+    --vr-agent-moss-wash: light-dark(#dfe8d2, #23301a);
+    --vr-agent-moss-ink: light-dark(#3f6420, #a3c77a);
+    --vr-agent-clay-wash: light-dark(#f2ddd3, #3c241b);
+    --vr-agent-clay-ink: light-dark(#9a3c1c, #f0a07f);
+    --vr-agent-ink-wash: light-dark(#e2e0d9, #2a2722);
+    --vr-agent-ink-ink: light-dark(#3d3a34, #d6d0c4);
+
     /* Type */
     --vr-font-ui: "Schibsted Grotesk Variable", "Schibsted Grotesk", ui-sans-serif, sans-serif;
     --vr-font-mono: "Commit Mono", ui-monospace, "SFMono-Regular", monospace;
