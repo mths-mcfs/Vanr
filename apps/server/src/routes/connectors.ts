@@ -28,6 +28,7 @@ import {
   validateGrants,
 } from "../integrations/access";
 import { catalogResponse } from "../integrations/catalog";
+import { answerConnectorTask, cancelConnectorTask } from "../integrations/connector-tasks";
 import {
   connectCustom,
   connectionById,
@@ -65,6 +66,21 @@ const { connections, agents } = schema;
 
 const nextPath = z.string().trim().min(1).max(500);
 const toolAccess = z.enum(["read", "write", "approval", "off"]);
+/** The answer to a task's questions: each field's value is checked against the stored form. */
+const taskInput = z.object({
+  responses: z
+    .record(
+      z.string().max(200),
+      z.discriminatedUnion("action", [
+        z.object({
+          action: z.literal("accept"),
+          values: z.record(z.string().max(100), z.union([z.string().max(2000), z.number(), z.boolean()])),
+        }),
+        z.object({ action: z.literal("decline") }),
+      ]),
+    )
+    .refine((r) => Object.keys(r).length <= 20, "too many answers"),
+});
 const grant = z.object({ connectionId: z.string().max(64), scope: z.string().min(1).max(200) });
 
 const keyInput = z.object({
@@ -256,6 +272,19 @@ export function registerConnectors(app: Hono<AppEnv>) {
 
   // The extra scope step: the workspace authorizes what the service asked for (a workspace account: `configure`;
   // an agent's own account: whoever edits the agent).
+  // ---- connectors' long tasks (the MCP Tasks extension) ----
+
+  app.post(`${WORKSPACE}/connector-tasks/:taskId/input`, async (c) => {
+    const me = requireMember(c);
+    const input = await readJson(c, taskInput);
+    return c.json(await answerConnectorTask(c.get("deps"), me, param(c, "taskId"), input));
+  });
+
+  app.post(`${WORKSPACE}/connector-tasks/:taskId/cancel`, async (c) => {
+    const me = requireMember(c);
+    return c.json(await cancelConnectorTask(c.get("deps"), me, param(c, "taskId")));
+  });
+
   app.post(`${WORKSPACE}/connectors/:connectorId/scope`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");

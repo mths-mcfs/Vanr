@@ -404,7 +404,10 @@ export class McpClient {
           { protocolVersion: MCP_PROTOCOL, capabilities: {}, clientInfo: CLIENT_INFO },
           "legacy",
         );
-        const { res } = await this.post({ jsonrpc: "2.0", method: "notifications/initialized" }, MCP_PROTOCOL);
+        const { res } = await this.post(
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          MCP_PROTOCOL,
+        );
         await res.body?.cancel().catch(() => {});
       }
       this.mode = mode;

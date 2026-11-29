@@ -1,4 +1,4 @@
-CREATE TABLE "agent_inbox_messages" (
+CREATE TABLE "agent_mail_inbox_messages" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
 	"inbox_id" text NOT NULL,
@@ -12,7 +12,7 @@ CREATE TABLE "agent_inbox_messages" (
 	"at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "agent_inboxes" (
+CREATE TABLE "agent_mail_inboxes" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
 	"agent_id" text NOT NULL,
@@ -66,18 +66,18 @@ CREATE TABLE "mcp_tokens" (
 	"revoked_at" timestamp with time zone
 );
 --> statement-breakpoint
-ALTER TABLE "agent_inbox_messages" ADD CONSTRAINT "agent_inbox_messages_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_inbox_messages" ADD CONSTRAINT "agent_inbox_messages_inbox_id_agent_inboxes_id_fk" FOREIGN KEY ("inbox_id") REFERENCES "public"."agent_inboxes"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_inboxes" ADD CONSTRAINT "agent_inboxes_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_inboxes" ADD CONSTRAINT "agent_inboxes_agent_id_agents_id_fk" FOREIGN KEY ("agent_id") REFERENCES "public"."agents"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_mail_inbox_messages" ADD CONSTRAINT "agent_mail_inbox_messages_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_mail_inbox_messages" ADD CONSTRAINT "agent_mail_inbox_messages_inbox_id_agent_mail_inboxes_id_fk" FOREIGN KEY ("inbox_id") REFERENCES "public"."agent_mail_inboxes"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_mail_inboxes" ADD CONSTRAINT "agent_mail_inboxes_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_mail_inboxes" ADD CONSTRAINT "agent_mail_inboxes_agent_id_agents_id_fk" FOREIGN KEY ("agent_id") REFERENCES "public"."agents"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "connector_tasks" ADD CONSTRAINT "connector_tasks_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "connector_tasks" ADD CONSTRAINT "connector_tasks_agent_id_agents_id_fk" FOREIGN KEY ("agent_id") REFERENCES "public"."agents"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "connector_tasks" ADD CONSTRAINT "connector_tasks_connection_id_connections_id_fk" FOREIGN KEY ("connection_id") REFERENCES "public"."connections"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "mcp_tokens" ADD CONSTRAINT "mcp_tokens_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-CREATE UNIQUE INDEX "agent_inbox_messages_remote_uq" ON "agent_inbox_messages" USING btree ("inbox_id","remote_id");--> statement-breakpoint
-CREATE INDEX "agent_inbox_messages_inbox_idx" ON "agent_inbox_messages" USING btree ("inbox_id","at");--> statement-breakpoint
-CREATE UNIQUE INDEX "agent_inboxes_agent_uq" ON "agent_inboxes" USING btree ("agent_id");--> statement-breakpoint
-CREATE UNIQUE INDEX "agent_inboxes_remote_uq" ON "agent_inboxes" USING btree ("provider","remote_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "agent_mail_inbox_messages_remote_uq" ON "agent_mail_inbox_messages" USING btree ("inbox_id","remote_id");--> statement-breakpoint
+CREATE INDEX "agent_mail_inbox_messages_inbox_idx" ON "agent_mail_inbox_messages" USING btree ("inbox_id","at");--> statement-breakpoint
+CREATE UNIQUE INDEX "agent_mail_inboxes_agent_uq" ON "agent_mail_inboxes" USING btree ("agent_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "agent_mail_inboxes_remote_uq" ON "agent_mail_inboxes" USING btree ("provider","remote_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "connector_tasks_remote_uq" ON "connector_tasks" USING btree ("connection_id","remote_task_id");--> statement-breakpoint
 CREATE INDEX "connector_tasks_due_idx" ON "connector_tasks" USING btree ("status","next_poll_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "mcp_tokens_hash_uq" ON "mcp_tokens" USING btree ("token_hash");--> statement-breakpoint

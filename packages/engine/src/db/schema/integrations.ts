@@ -382,11 +382,11 @@ export const connectorTasks = pgTable(
 
 /**
  * The agent's own mailbox, at a provider of mailboxes for agents (AgentMail; in memory in tests). One per agent.
- * Mail that arrives comes through the signed webhook and is kept in `agent_inbox_messages`; the agent reads and
+ * Mail that arrives comes through the signed webhook and is kept in `agent_mail_inbox_messages`; the agent reads and
  * sends with the `inbox_*` tools.
  */
-export const agentInboxes = pgTable(
-  "agent_inboxes",
+export const agentMailInboxes = pgTable(
+  "agent_mail_inboxes",
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
@@ -403,19 +403,19 @@ export const agentInboxes = pgTable(
     createdAt: createdAt(),
   },
   (t) => [
-    uniqueIndex("agent_inboxes_agent_uq").on(t.agentId),
-    uniqueIndex("agent_inboxes_remote_uq").on(t.provider, t.remoteId),
+    uniqueIndex("agent_mail_inboxes_agent_uq").on(t.agentId),
+    uniqueIndex("agent_mail_inboxes_remote_uq").on(t.provider, t.remoteId),
   ],
 );
 
-export const agentInboxMessages = pgTable(
-  "agent_inbox_messages",
+export const agentMailInboxMessages = pgTable(
+  "agent_mail_inbox_messages",
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     inboxId: text("inbox_id")
       .notNull()
-      .references(() => agentInboxes.id, { onDelete: "cascade" }),
+      .references(() => agentMailInboxes.id, { onDelete: "cascade" }),
     /** The message's id at the provider: the same delivery repeated is stored once. */
     remoteId: text("remote_id").notNull(),
     direction: text("direction", { enum: ["in", "out"] }).notNull(),
@@ -427,8 +427,8 @@ export const agentInboxMessages = pgTable(
     at: ts("at").notNull(),
   },
   (t) => [
-    uniqueIndex("agent_inbox_messages_remote_uq").on(t.inboxId, t.remoteId),
-    index("agent_inbox_messages_inbox_idx").on(t.inboxId, t.at),
+    uniqueIndex("agent_mail_inbox_messages_remote_uq").on(t.inboxId, t.remoteId),
+    index("agent_mail_inbox_messages_inbox_idx").on(t.inboxId, t.at),
   ],
 );
 

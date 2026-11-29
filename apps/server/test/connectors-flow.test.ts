@@ -251,7 +251,8 @@ describe("the OAuth credential", () => {
       const row = await connection(back.serverId);
       const clients = await Promise.all(Array.from({ length: 5 }, () => mcpFor(server.deps, row)));
       expect(refreshes().length).toBe(before + 1);
-      for (const client of clients) expect((await client.callTool("list_items", {})).text).toBe("bolt, nut");
+      for (const client of clients)
+        expect(await client.callTool("list_items", {})).toMatchObject({ text: "bolt, nut" });
       const auths = new Set(mcp.calls.slice(-5).map((c) => c.auth));
       expect(auths.size).toBe(1);
     },

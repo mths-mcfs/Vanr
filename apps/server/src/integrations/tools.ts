@@ -31,8 +31,10 @@ import {
   grantsOf,
 } from "./access";
 import { SENSITIVE_TOOL } from "./catalog";
+import { followTask } from "./connector-tasks";
 import { connectionSecrets, markNeedsReconnect, mcpFor, requestScope, secretsSentBy } from "./connectors";
 import { DATABASE_TOOLS, hasDatabases } from "./databases";
+import { askForms, formsOf } from "./elicit";
 import { repoRefusal } from "./github-app";
 import { mailToolsFor } from "./mail-tools";
 import { McpAuthRequired, type McpClient, McpInsufficientScope } from "./mcp";
@@ -40,6 +42,8 @@ import { outsideText } from "./outside-text";
 
 const { connections } = schema;
 const NAME_MAX = 64;
+/** Rounds of questions (MRTR) per call: a server that asks without end doesn't hold the run. */
+const MAX_INPUT_ROUNDS = 3;
 const slug = (s: string) =>
   s
     .toLowerCase()
@@ -249,7 +253,39 @@ export function connectionTools(
             throw new ToolInputError(out);
           }
           try {
-            const res = await client.callTool(tool.name, input);
+            let res = await client.callTool(tool.name, input);
+            // MRTR (2026-07-28): the server asks the person for data; the answer goes back with the `requestState`.
+            // The person who asked answers, or the agent's owner when no person started the run.
+            const answerer = ctx.personId ?? agent.ownerUserId;
+            for (let round = 1; res.kind === "input_required"; round++) {
+              const forms = formsOf(res.inputRequests);
+              if (forms.unsupported.length > 0)
+                return {
+                  content: `${conn.label} asked for something this workspace can't answer (${forms.unsupported.join(", ")}). Nothing was done.`,
+                  isError: true,
+                };
+              if (round > MAX_INPUT_ROUNDS)
+                return {
+                  content: `${conn.label} kept asking for more input for "${label}". Stopped after ${MAX_INPUT_ROUNDS} rounds; nothing else was sent.`,
+                  isError: true,
+                };
+              const responses = await askForms(
+                (text, choices) => ctx.ask(text, choices, answerer),
+                conn.label,
+                forms,
+              );
+              if (Object.values(responses).some((r) => r.action === "cancel"))
+                return {
+                  content: `Nobody answered ${conn.label}'s question for "${label}" in time. Nothing was done.`,
+                  isError: true,
+                };
+              res = await client.callTool(tool.name, input, {
+                inputResponses: responses,
+                requestState: res.requestState,
+              });
+            }
+            if (res.kind === "task")
+              return followTask(ctx, conn, client, { name: tool.name, label }, res.task);
             return { content: res.text || "(empty result)", isError: res.isError };
           } catch (err) {
             const out = await rejected(err);

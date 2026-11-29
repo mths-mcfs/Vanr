@@ -133,8 +133,11 @@ export interface ToolContext {
    * breaker open, no message from a person, failure): the person decides.
    */
   review(req: ReviewRequest): Promise<"allow" | "ask" | null>;
-  /** Asks in the conversation and waits (`paused_for_input`). null: it expired or the run stopped. */
-  ask(text: string, choices: string[]): Promise<{ answer: string; actorUserId: string } | null>;
+  /**
+   * Asks in the conversation and waits (`paused_for_input`). null: it expired or the run stopped. `to` is the person
+   * who answers (by default, the trigger's author).
+   */
+  ask(text: string, choices: string[], to?: string): Promise<{ answer: string; actorUserId: string } | null>;
   /**
    * Records an action a person can undo; the receipt goes with the agent's next message. With `tx`, the action is
    * written in that transaction (the outbox's: the queued send and its receipt exist together or not at all).

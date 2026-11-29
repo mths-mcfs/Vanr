@@ -1,5 +1,5 @@
 {
-  "id": "1fe01c79-c3fa-48ec-9193-354042636e44",
+  "id": "88c7ddd7-c8d0-498b-b585-51bf9ed6a435",
   "prevId": "bdba9816-7a2e-4062-89d6-a94edb38f609",
   "version": "7",
   "dialect": "postgresql",
@@ -8707,8 +8707,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.agent_inbox_messages": {
-      "name": "agent_inbox_messages",
+    "public.agent_mail_inbox_messages": {
+      "name": "agent_mail_inbox_messages",
       "schema": "",
       "columns": {
         "id": {
@@ -8780,8 +8780,8 @@
         }
       },
       "indexes": {
-        "agent_inbox_messages_remote_uq": {
-          "name": "agent_inbox_messages_remote_uq",
+        "agent_mail_inbox_messages_remote_uq": {
+          "name": "agent_mail_inbox_messages_remote_uq",
           "columns": [
             {
               "expression": "inbox_id",
@@ -8801,8 +8801,8 @@
           "method": "btree",
           "with": {}
         },
-        "agent_inbox_messages_inbox_idx": {
-          "name": "agent_inbox_messages_inbox_idx",
+        "agent_mail_inbox_messages_inbox_idx": {
+          "name": "agent_mail_inbox_messages_inbox_idx",
           "columns": [
             {
               "expression": "inbox_id",
@@ -8824,9 +8824,9 @@
         }
       },
       "foreignKeys": {
-        "agent_inbox_messages_workspace_id_workspaces_id_fk": {
-          "name": "agent_inbox_messages_workspace_id_workspaces_id_fk",
-          "tableFrom": "agent_inbox_messages",
+        "agent_mail_inbox_messages_workspace_id_workspaces_id_fk": {
+          "name": "agent_mail_inbox_messages_workspace_id_workspaces_id_fk",
+          "tableFrom": "agent_mail_inbox_messages",
           "tableTo": "workspaces",
           "columnsFrom": [
             "workspace_id"
@@ -8837,10 +8837,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "agent_inbox_messages_inbox_id_agent_inboxes_id_fk": {
-          "name": "agent_inbox_messages_inbox_id_agent_inboxes_id_fk",
-          "tableFrom": "agent_inbox_messages",
-          "tableTo": "agent_inboxes",
+        "agent_mail_inbox_messages_inbox_id_agent_mail_inboxes_id_fk": {
+          "name": "agent_mail_inbox_messages_inbox_id_agent_mail_inboxes_id_fk",
+          "tableFrom": "agent_mail_inbox_messages",
+          "tableTo": "agent_mail_inboxes",
           "columnsFrom": [
             "inbox_id"
           ],
@@ -8857,8 +8857,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.agent_inboxes": {
-      "name": "agent_inboxes",
+    "public.agent_mail_inboxes": {
+      "name": "agent_mail_inboxes",
       "schema": "",
       "columns": {
         "id": {
@@ -8919,8 +8919,8 @@
         }
       },
       "indexes": {
-        "agent_inboxes_agent_uq": {
-          "name": "agent_inboxes_agent_uq",
+        "agent_mail_inboxes_agent_uq": {
+          "name": "agent_mail_inboxes_agent_uq",
           "columns": [
             {
               "expression": "agent_id",
@@ -8934,8 +8934,8 @@
           "method": "btree",
           "with": {}
         },
-        "agent_inboxes_remote_uq": {
-          "name": "agent_inboxes_remote_uq",
+        "agent_mail_inboxes_remote_uq": {
+          "name": "agent_mail_inboxes_remote_uq",
           "columns": [
             {
               "expression": "provider",
@@ -8957,9 +8957,9 @@
         }
       },
       "foreignKeys": {
-        "agent_inboxes_workspace_id_workspaces_id_fk": {
-          "name": "agent_inboxes_workspace_id_workspaces_id_fk",
-          "tableFrom": "agent_inboxes",
+        "agent_mail_inboxes_workspace_id_workspaces_id_fk": {
+          "name": "agent_mail_inboxes_workspace_id_workspaces_id_fk",
+          "tableFrom": "agent_mail_inboxes",
           "tableTo": "workspaces",
           "columnsFrom": [
             "workspace_id"
@@ -8970,9 +8970,9 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "agent_inboxes_agent_id_agents_id_fk": {
-          "name": "agent_inboxes_agent_id_agents_id_fk",
-          "tableFrom": "agent_inboxes",
+        "agent_mail_inboxes_agent_id_agents_id_fk": {
+          "name": "agent_mail_inboxes_agent_id_agents_id_fk",
+          "tableFrom": "agent_mail_inboxes",
           "tableTo": "agents",
           "columnsFrom": [
             "agent_id"
