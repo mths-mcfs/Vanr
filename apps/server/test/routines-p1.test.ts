@@ -3,7 +3,7 @@
 // keep what the base already does: an event from a private channel reaches only the routines that may see it, and
 // configuring the workspace doesn't open a private channel's routine.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { RoutineInput, RoutineTrigger } from "@vanr/contract";
+import type { MessageMeta, Routine, RoutineInput, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import { openDm } from "../src/channels";
@@ -64,7 +64,7 @@ async function team() {
       201,
     );
   const listed = async (who: Person, id: string) =>
-    (ok(await call(who, "GET", base)).routines as { id: string }[]).find((r) => r.id === id);
+    (ok(await call(who, "GET", base)).routines as Routine[]).find((r) => r.id === id);
   const newIssue = (who: Person, body: Record<string, unknown>) => call(who, "POST", `${w}/issues`, body);
   return { workspaceId, w, general, ana, lia, base, routine, create, listed, newIssue };
 }
@@ -77,9 +77,9 @@ const runsOf = (routineId: string) =>
 const issuesOf = (workspaceId: string) =>
   server.deps.db.select().from(schema.issues).where(eq(schema.issues.workspaceId, workspaceId));
 const agentMessages = async (channelId: string) =>
-  (
-    await server.deps.db.select().from(schema.messages).where(eq(schema.messages.channelId, channelId))
-  ).filter((m) => m.authorKind === "agent");
+  (await server.deps.db.select().from(schema.messages).where(eq(schema.messages.channelId, channelId)))
+    .filter((m) => m.authorKind === "agent")
+    .map((m) => ({ ...m, meta: m.meta as MessageMeta }));
 const dmOf = (workspaceId: string, userId: string, agentId: string) =>
   openDm(server.deps.db, { workspaceId, userId, other: { type: "agent", id: agentId } });
 
@@ -219,7 +219,7 @@ describe("a test run and the draft against the published version", () => {
       expect((await call(bob, "POST", `${routine(r.id)}/test`, {})).status).toBe(403);
       expect((await call(bob, "PUT", `${routine(r.id)}/draft`, { prompt: "x" })).status).toBe(403);
       // Ana, who edits it, sees both.
-      expect(((await listed(ana, r.id)) as { draft: { prompt: string } }).draft.prompt).toBe("ANA-SECRET");
+      expect((await listed(ana, r.id))?.draft?.prompt).toBe("ANA-SECRET");
       const hers = ok(await call(ana, "GET", `${routine(r.id)}/runs`)).runs as { trigger: string }[];
       expect(hers.map((x) => x.trigger).sort()).toEqual(["manual", "test"]);
     },

@@ -1,4 +1,4 @@
-// How a routine's trigger and target read: "Every weekday at 09:00", "When an issue is opened",
+// How a routine's triggers and target read: "Every weekday at 09:00; when an issue is opened, filtered",
 // "In #ops". A channel the person can't open is named as such, never by its id.
 import type { RoutineTarget, RoutineTrigger } from "@vanr/contract";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
@@ -37,6 +37,20 @@ export function useTriggerText(): (trigger: RoutineTrigger) => string {
         return t("recur.when.webhook");
     }
   };
+}
+
+/** All of a routine's triggers in one line; an event with a filter says so. */
+export function useTriggersText(): (triggers: RoutineTrigger[]) => string {
+  const t = useMessages("work");
+  const one = useTriggerText();
+  return (triggers) =>
+    triggers
+      .map((trigger) =>
+        trigger.kind === "event" && trigger.filter !== undefined
+          ? t("recur.when.filtered", { when: one(trigger) })
+          : one(trigger),
+      )
+      .reduce((first, rest) => t("recur.when.join", { first, rest }));
 }
 
 export function useTargetText(): (
