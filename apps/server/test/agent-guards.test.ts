@@ -242,6 +242,9 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /network-requests/:networkRequestId/deny": { ends: "closes the network" },
   "DELETE /network-requests/:networkRequestId": { ends: "closes the network" },
   "POST /secret-requests/:secretRequestId/decline": { ends: "gives the agent nothing" },
+  "POST /routines/:routineId/runs/:runId/replay": {
+    checked: "routines: a replay is a routine run, which refuses an archived agent (agent_gone)",
+  },
   "POST /runs/:runId/cancel": { ends: "stops a run" },
   "DELETE /channels/:channelId/members/agents/:agentId": { ends: "takes the agent out of a channel" },
   "POST /assignments/:assignmentId/close": { ends: "closes the assignment" },

@@ -32,6 +32,16 @@ const EXTRAS: Record<string, string> = {
   deleteWikiAnnotation: "deletes a wiki comment and its replies (P4); the route came after the table",
   decideWikiAnnotation:
     "accepts or rejects the changes of a wiki proposal (P4); the route came after the table",
+  saveRoutineDraft: "saves a routine's draft (P29); the route came after the table",
+  discardRoutineDraft: "discards a routine's draft (P29); the route came after the table",
+  publishRoutineDraft:
+    "publishes a routine's draft as its next version (P29); the route came after the table",
+  listRoutineVersions: "a routine's published versions (P29); the route came after the table",
+  restoreRoutineVersion:
+    "publishes an older version of a routine again (P29); the route came after the table",
+  testRoutine:
+    "a test run of a routine, writes recorded as what they would do (P29); the route came after the table",
+  replayRoutineRun: "runs a routine again with a run's payload (P29); the route came after the table",
 };
 
 const rows: Row[] = table.methods;

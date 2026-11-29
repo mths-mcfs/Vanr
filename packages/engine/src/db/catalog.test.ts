@@ -11,6 +11,7 @@ import basesRelations from "./fixtures/catalog-bases-relations.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
+import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
@@ -26,6 +27,7 @@ const additions: Partial<Catalog>[] = [
   identityFirstAttempt,
   messageEffects,
   confinedLessons,
+  routineVersions,
 ];
 
 const sections = [
