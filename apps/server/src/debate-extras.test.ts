@@ -238,12 +238,13 @@ describe("the accuracy benchmark", () => {
       single: i % 2 === 0,
       vote: i % 4 !== 3,
       debate: true,
-      tokens: { single: 10, vote: 30, debate: 60 },
+      calibrated: null,
+      tokens: { single: 10, vote: 30, debate: 60, calibrated: 0 },
       roundsPlayed: 2,
     }));
     const out = report(rows);
-    expect(out.accuracy).toEqual({ single: 0.5, vote: 0.75, debate: 1 });
-    expect(out.meanTokens).toEqual({ single: 10, vote: 30, debate: 60 });
+    expect(out.accuracy).toEqual({ single: 0.5, vote: 0.75, debate: 1, calibrated: null });
+    expect(out.meanTokens).toEqual({ single: 10, vote: 30, debate: 60, calibrated: null });
     expect(out.debateVsVote).toMatchObject({ n: 40, diff: 0.25, discordant: 10 });
     expect(out.recommendedDefault).toBe("debate");
   });

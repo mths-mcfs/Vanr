@@ -1,5 +1,5 @@
 {
-  "id": "cc1090ac-e05b-439b-85a6-5e14cfb0c0b9",
+  "id": "43f0fe73-06ad-42fe-86eb-be5001c38226",
   "prevId": "df30ef28-453a-4c0e-a663-a41d96060d70",
   "version": "7",
   "dialect": "postgresql",
@@ -5413,6 +5413,52 @@
         },
         "blind_reviews": {
           "name": "blind_reviews",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "veto": {
+          "name": "veto",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "style": {
+          "name": "style",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'standard'"
+        },
+        "calibration": {
+          "name": "calibration",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "roles": {
+          "name": "roles",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "checked_round": {
+          "name": "checked_round",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "people_votes": {
+          "name": "people_votes",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "destinations": {
+          "name": "destinations",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": true,
@@ -14108,24 +14154,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
-        },
-        "version": {
-          "name": "version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "replay_of": {
-          "name": "replay_of",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "would_do": {
-          "name": "would_do",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -14244,94 +14272,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.routine_versions": {
-      "name": "routine_versions",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "routine_id": {
-          "name": "routine_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "n": {
-          "name": "n",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "content": {
-          "name": "content",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "author": {
-          "name": "author",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "restored_from": {
-          "name": "restored_from",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "routine_versions_n_uq": {
-          "name": "routine_versions_n_uq",
-          "columns": [
-            {
-              "expression": "routine_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "n",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "routine_versions_routine_id_routines_id_fk": {
-          "name": "routine_versions_routine_id_routines_id_fk",
-          "tableFrom": "routine_versions",
-          "tableTo": "routines",
-          "columnsFrom": ["routine_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.routines": {
       "name": "routines",
       "schema": "",
@@ -14377,13 +14317,6 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": true
-        },
-        "extra_triggers": {
-          "name": "extra_triggers",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
         },
         "active": {
           "name": "active",
@@ -14444,19 +14377,6 @@
         "paused_reason": {
           "name": "paused_reason",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "version": {
-          "name": "version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "draft": {
-          "name": "draft",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

@@ -3,6 +3,8 @@
 // list with the member waited on; the member's own list puts it under what needs them, as their turn. In
 // the other, the agents answer as their instructions script them, the member gives a position on their
 // turn, the lead agent writes the synthesis, and the owner reads the verdict, now with names, and accepts it.
+// In the third, a member at the table votes and vetoes a verdict that then creates nothing, and the owner
+// turns another verdict into a wiki page, which exists only once they approve it.
 import { expect, test } from "./fixtures.ts";
 
 test.describe("the debates", () => {
@@ -201,5 +203,145 @@ test.describe("the debates", () => {
       (post) => post.author?.id === session.user.id && post.claimData !== null,
     );
     expect(position?.claimData).toMatchObject({ answer: "Yes", confidence: 0.8 });
+  });
+
+  test("a person vetoes one verdict, and the owner turns another into a wiki page only by approving it", async ({
+    page,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const owner = await seedUser({ workspace: "Veto Journey" });
+    const member = await seedUser({ joins: { by: owner } });
+    const api = await apiAs(owner);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
+      channels: { id: string; isGeneral: boolean }[];
+    };
+    const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
+    const suffix = Date.now().toString(36);
+    const agentIds: string[] = [];
+    for (const name of ["Quill", "Rivet"]) {
+      const made = await api.post(`${base}/agents`, {
+        data: {
+          name,
+          handle: `${name.toLowerCase()}${suffix}`,
+          role: "assistant",
+          channelIds: [general],
+          instructions: "[[debate:Yes|Yes]]",
+        },
+      });
+      expect(made.ok()).toBe(true);
+      agentIds.push(((await made.json()) as { id: string }).id);
+    }
+    const pageTitles = async () => {
+      const { pages } = (await (await api.get(`${base}/wiki/pages`)).json()) as {
+        pages: { title: string }[];
+      };
+      return pages.map((each) => each.title);
+    };
+
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/debates`);
+    await page
+      .getByRole("button", { name: t("debates", "list.start") })
+      .first()
+      .click();
+    const dialog = page.getByRole("dialog", { name: t("debates", "start.title") });
+    await dialog
+      .getByRole("textbox", { name: t("debates", "start.question") })
+      .fill("Do we close on Mondays?");
+    await dialog.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
+    await dialog.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
+    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
+    await dialog.getByRole("checkbox", { name: "Quill" }).click();
+    await dialog.getByRole("checkbox", { name: "Rivet" }).click();
+    await dialog.getByRole("checkbox", { name: member.name }).click();
+    await dialog.getByRole("combobox", { name: "Rivet" }).click();
+    await page.getByRole("option", { name: t("debates", "role.devil") }).click();
+    await dialog.getByRole("button", { name: t("debates", "start.submit") }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Do we close on Mondays?" })).toBeVisible();
+    const vetoed = page.url();
+    const vetoedId = vetoed.split("/").pop() ?? "";
+
+    await signIn(member);
+    await page.goto(vetoed);
+    const turn = page.getByRole("region", { name: t("debates", "turn.title") });
+    await turn.getByRole("combobox", { name: t("debates", "turn.answer") }).click();
+    await page.getByRole("option", { name: "No", exact: true }).click();
+    await turn.getByRole("textbox", { name: t("debates", "turn.text") }).fill("Mondays bring the regulars.");
+    await turn.getByRole("button", { name: t("debates", "turn.send") }).click();
+    await expect(page.getByRole("region", { name: t("debates", "out.title") })).toBeVisible({
+      timeout: 45_000,
+    });
+    const vote = page.getByRole("region", { name: t("debates", "vote.title") });
+    await vote.getByRole("combobox", { name: t("debates", "vote.answer") }).click();
+    await page.getByRole("option", { name: "No", exact: true }).click();
+    await vote.getByRole("button", { name: t("debates", "vote.send") }).click();
+    await expect(vote.getByText(t("debates", "vote.mine", { answer: "No" }))).toBeVisible();
+    await page.getByRole("button", { name: t("debates", "veto.open") }).click();
+    const veto = page.getByRole("dialog", { name: t("debates", "veto.title") });
+    await veto
+      .getByRole("textbox", { name: t("debates", "veto.reason") })
+      .fill("The regulars weren't asked.");
+    await veto.getByRole("button", { name: t("debates", "veto.confirm") }).click();
+    await expect(page.getByText(/The regulars weren't asked\./)).toBeVisible();
+
+    await signIn(owner);
+    await page.goto(vetoed);
+    await expect(page.getByText(/The regulars weren't asked\./)).toBeVisible();
+    await expect(page.getByRole("button", { name: t("debates", "verdict.accept") })).toHaveCount(0);
+    await expect(page.getByText(t("debates", "dest.new"))).toHaveCount(0);
+    const refused = await api.post(`${base}/debates/${vetoedId}/destinations`, {
+      data: { kind: "wiki", title: "Monday hours", body: "Closed on Mondays." },
+    });
+    expect(refused.status()).toBe(409);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("debate.vetoed");
+    const first = (await (await api.get(`${base}/debates/${vetoedId}`)).json()) as {
+      veto: { reason: string } | null;
+      destinations: unknown[];
+      issues: unknown[];
+    };
+    expect(first.veto?.reason).toBe("The regulars weren't asked.");
+    expect(first.destinations).toEqual([]);
+    expect(first.issues).toEqual([]);
+    expect(await pageTitles()).not.toContain("Monday hours");
+
+    const opened = await api.post(`${base}/debates`, {
+      data: {
+        title: "Do we print a catalogue?",
+        goal: "Yes or no.",
+        agentIds,
+        rounds: 0,
+        options: ["Yes", "No"],
+      },
+    });
+    expect(opened.status()).toBe(201);
+    const approvedId = ((await opened.json()) as { id: string }).id;
+    await expect
+      .poll(
+        async () =>
+          ((await (await api.get(`${base}/debates/${approvedId}`)).json()) as { status: string }).status,
+        { timeout: 45_000 },
+      )
+      .toBe("done");
+    await page.goto(`/workspace/${owner.workspace.id}/debates/${approvedId}`);
+    await page.getByRole("button", { name: t("debates", "verdict.accept") }).click();
+    const destinations = page.getByRole("region", { name: t("debates", "dest.title") });
+    await destinations.getByText(t("debates", "dest.new")).click();
+    await destinations.getByRole("textbox", { name: t("debates", "dest.new.title") }).fill("Catalogue plan");
+    await destinations
+      .getByRole("textbox", { name: t("debates", "dest.new.body") })
+      .fill("We print one this spring.");
+    await destinations.getByRole("button", { name: t("debates", "dest.new.send") }).click();
+    const proposal = destinations.getByRole("article", {
+      name: `${t("debates", "dest.kind.wiki")}: Catalogue plan`,
+    });
+    await expect(proposal.getByText(t("debates", "dest.status.proposed"))).toBeVisible();
+    expect(await pageTitles()).not.toContain("Catalogue plan");
+    await proposal.getByRole("button", { name: t("debates", "dest.create.wiki") }).click();
+    await expect(proposal.getByRole("link", { name: t("debates", "dest.open") })).toBeVisible();
+    expect(await pageTitles()).toContain("Catalogue plan");
   });
 });
