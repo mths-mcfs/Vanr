@@ -7,6 +7,7 @@ import { Icon, Skeleton } from "@vanr/ui";
 import { ChevronRight, CircleAlert, LoaderCircle, Wrench } from "lucide-react";
 import { useId, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
+import { BrowserHistory } from "../agents/BrowserHistory.tsx";
 import { useConversation } from "./context.tsx";
 import type { LiveStep } from "./live.ts";
 
@@ -126,7 +127,13 @@ function SavedList({ runId }: { runId: string }) {
     );
   const steps = stepsOf(run.data.steps);
   if (steps.length === 0) return <p className="chat-note">{t("steps.none")}</p>;
-  return <StepList steps={steps} label={t("steps.label")} />;
+  const browsed = run.data.steps.some((step) => step.data.name?.startsWith("browser_") === true);
+  return (
+    <>
+      <StepList steps={steps} label={t("steps.label")} />
+      {browsed && <BrowserHistory workspaceId={workspaceId} agentId={run.data.run.agentId} runId={runId} />}
+    </>
+  );
 }
 
 export function SavedSteps({ runId, count }: { runId: string; count: number }) {
