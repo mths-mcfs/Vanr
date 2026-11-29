@@ -328,7 +328,17 @@ export async function onLiveViewDialog(
   s.dialog = frame.dialog;
   // The dialog's text goes only to watchers who may still see the agent; the state sent is the latest, so two
   // dialogs whose checks finish out of order still leave each watcher with the current one.
-  await recheckLiveViews(deps);
+  try {
+    await recheckLiveViews(deps);
+  } catch (err) {
+    // Unchecked, the text stays here: the watchers are told and subscribe again.
+    log.warn("live_view.dialog_check_failed", { err, agentId: frame.agentId });
+    for (const w of s.watchers)
+      send(w, { type: "live_view.unavailable", agentId: frame.agentId, reason: "unavailable" });
+    return;
+  }
+  // The check may have ended this view (the agent left the runner): its watchers were told it ended.
+  if (streams.get(frame.agentId) !== s) return;
   for (const w of s.watchers) send(w, { type: "live_view.dialog", agentId: frame.agentId, dialog: s.dialog });
 }
 

@@ -1709,6 +1709,53 @@ describe("live view", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "a dialog whose check ends the view, or fails, never reaches the watchers",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(t.lia.id, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      const quiet = async () => {
+        ana.send({ type: "ping" });
+        await ana.next((f) => f.type === "pong");
+        return !ana.frames.some((f) => isEvent(f, "live_view.dialog"));
+      };
+
+      // The check fails: the text stays on the server and the watcher is told to subscribe again.
+      const select = server.deps.db.select;
+      server.deps.db.select = (() => {
+        server.deps.db.select = select;
+        throw new Error("database down");
+      }) as typeof select;
+      runner.send({
+        type: "live_view.dialog",
+        agentId: t.lia.id,
+        dialog: { id: "dlg_5", type: "prompt", message: "Your bank PIN?" },
+      });
+      expect((await ana.event("live_view.unavailable", 2000)).event).toMatchObject({ reason: "unavailable" });
+      expect(await quiet()).toBe(true);
+
+      // The agent left the runner: the check ends the view, and its dialog doesn't follow the end.
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: null })
+        .where(eq(schema.agents.id, t.lia.id));
+      runner.send({
+        type: "live_view.dialog",
+        agentId: t.lia.id,
+        dialog: { id: "dlg_6", type: "confirm", message: "Delete the account?" },
+      });
+      await ana.event("live_view.ended", 2000);
+      expect(await quiet()).toBe(true);
+      ana.close();
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("the browser's real-time socket", () => {

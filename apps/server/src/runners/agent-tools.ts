@@ -896,14 +896,14 @@ async function browserCall<O extends BrowserOp>(
   // What the page tried before the action stays in the log, but doesn't make this action a blocked step.
   const own = blocked.filter((b) => !b.before);
   // The prompt-injection detector (a second layer): on what goes to the model, title and dialogs included.
-  // The address too (a page rewrites it with `history.replaceState`), and the other tabs' titles.
+  // The address too (a page rewrites it with `history.replaceState`), and every tab's title and address.
   const signals = r
     ? injectionSignals(
         readableUrl(r.url),
         r.title,
         r.text,
         ...(r.dialogs ?? []).map((d) => d.message),
-        ...(r.tabs ?? []).map((t) => t.title),
+        ...(r.tabs ?? []).flatMap((t) => [t.title, readableUrl(t.url)]),
       )
     : [];
   const stored = await recordStep(ctx.deps, {
