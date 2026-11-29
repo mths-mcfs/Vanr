@@ -947,8 +947,6 @@ export class CdpBrowser implements BrowserDriver {
         const e = CDP_EVENTS[method].safeParse(params);
         if (!e.success) return;
         const { metadata } = e.data;
-        // The ack goes out only after the frame went to the server (`startStream`): with one frame in flight at
-        // a time, Chrome doesn't produce faster than the network carries.
         s.stream.gate.offer({
           data: e.data.data,
           width: Math.round(metadata.deviceWidth),
@@ -1671,7 +1669,6 @@ export class CdpBrowser implements BrowserDriver {
         if (siteAccess(policyOf(s), url).kind !== "blocked")
           await s.cdp.send("Page.navigate", { url }, sid).catch(() => {});
       } else if (e.type === "dialog") {
-        // Only the dialog the person answered, by its id; if it already closed (the page closed it), nothing.
         const d = s.asking.find((x) => x.id === e.id);
         if (!d) continue;
         s.asking = s.asking.filter((x) => x !== d);

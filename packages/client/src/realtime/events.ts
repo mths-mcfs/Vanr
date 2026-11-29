@@ -104,7 +104,7 @@ export const BROWSER_EVENTS = {
   "connector.scope": s.object({ connectionId: opt(id), messageId: opt(id) }),
 
   // The agent's browser, seen live.
-  // A binary frame on the wire (`@vanr/engine/live-frame`): the JPEG arrives raw, in `image`.
+  // A binary frame on the wire (`@vanr/contract`'s live frame): the JPEG arrives raw, in `image`.
   "live_view.frame": s.object({
     agentId: id,
     image: s.bytes,

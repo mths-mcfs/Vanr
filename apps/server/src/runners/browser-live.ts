@@ -7,6 +7,7 @@
 
 import { encodeLiveFrame, type RunnerAccess } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import type { RunnerFrame } from "@vanr/engine/runner-protocol";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
@@ -28,12 +29,7 @@ const WATCHER_BACKLOG = 1024 * 1024;
 /** How often a watcher who fell behind is checked, to get the latest frame. */
 const CATCH_UP_MS = 250;
 
-export interface LiveDialog {
-  id: string;
-  type: "alert" | "confirm" | "prompt" | "beforeunload";
-  message: string;
-  defaultPrompt?: string;
-}
+type LiveDialog = NonNullable<Extract<RunnerFrame, { type: "live_view.dialog" }>["dialog"]>;
 
 /** A token bucket: `rate` tokens a second, at most `burst` kept. */
 interface Bucket {

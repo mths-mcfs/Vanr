@@ -808,6 +808,12 @@ const FAIL_HINT: Record<InterventionFailReason, string> = {
   other: "Read their note before deciding what to do next.",
 };
 
+const END_HINT: Partial<Record<InterventionRow["status"], string>> = {
+  done: "The person finished.",
+  expired: "Nobody finished in time.",
+  canceled: "The request was canceled.",
+};
+
 /**
  * The end of a request to a person in a shape the model reads without guessing: one JSON line with the result,
  * the reason and the person's note, and what to do with it.
@@ -826,15 +832,9 @@ export function interventionResult(row: InterventionRow): string {
     ...(row.note ? { note: row.note } : {}),
   };
   const hint =
-    row.status === "done"
-      ? "The person finished."
-      : row.status === "failed"
-        ? `The person could not do it. ${FAIL_HINT[row.reason ?? "other"]}`
-        : row.status === "expired"
-          ? "Nobody finished in time."
-          : row.status === "canceled"
-            ? "The request was canceled."
-            : "";
+    row.status === "failed"
+      ? `The person could not do it. ${FAIL_HINT[row.reason ?? "other"]}`
+      : END_HINT[row.status];
   return `Handoff result: ${JSON.stringify(data)}${hint ? `\n${hint}` : ""}`;
 }
 

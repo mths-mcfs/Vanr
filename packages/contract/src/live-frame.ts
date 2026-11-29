@@ -1,7 +1,7 @@
-// A live view frame in binary, from the server to whoever watches. In JSON the JPEG went as base64 (a third
-// more bytes) and the browser decoded the whole text on every frame. The layout: 4 bytes with the header's
-// size (big-endian), the header as JSON (UTF-8), then the raw JPEG. The server builds one buffer per frame
-// and sends that same buffer to every watcher.
+// A live view frame in binary, from the server to whoever watches: JSON would carry the JPEG as base64 (a
+// third more bytes) and make the browser decode the whole text on every frame. The layout: 4 bytes with the
+// header's size (big-endian), the header as JSON (UTF-8), then the raw JPEG. The server builds one buffer per
+// frame and sends that same buffer to every watcher.
 
 export interface LiveFrameHeader {
   type: "live_view.frame";

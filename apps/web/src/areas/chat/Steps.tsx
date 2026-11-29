@@ -127,7 +127,7 @@ function SavedList({ runId }: { runId: string }) {
     );
   const steps = stepsOf(run.data.steps);
   if (steps.length === 0) return <p className="chat-note">{t("steps.none")}</p>;
-  const browsed = run.data.steps.some((step) => step.data.name?.startsWith("browser_") === true);
+  const browsed = run.data.steps.some((step) => step.data.name?.startsWith("browser_"));
   return (
     <>
       <StepList steps={steps} label={t("steps.label")} />

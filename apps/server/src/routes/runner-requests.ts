@@ -637,7 +637,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         {
           status,
           note: body.note || null,
-          reason: status === "failed" ? (body.reason ?? "other") : null,
+          reason: body.reason ?? null,
           handledAt: deps.now(),
         },
         row.status === "active" ? { controller: me.userId } : {},
