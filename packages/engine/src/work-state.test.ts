@@ -4,11 +4,13 @@ import { runs } from "./db/schema/agents";
 import { assignments, type PlanItemStatusRow } from "./db/schema/assignments";
 import { debates } from "./db/schema/content";
 import { runnerJobs } from "./db/schema/runners";
-import { routineExecutions } from "./db/schema/work";
+import { issueSessions, routineExecutions } from "./db/schema/work";
 import {
   activitiesFromSteps,
   assignmentWorkState,
   debateWorkState,
+  ISSUE_SESSION_STATES,
+  issueSessionWorkState,
   jobWorkState,
   planItemWorkState,
   routineRunWorkState,
@@ -36,6 +38,17 @@ describe("work states", () => {
       expect(WORK_STATES).toContain(routineRunWorkState(s));
     for (const s of debates.status.enumValues)
       expect(WORK_STATES).toContain(debateWorkState(s, { waitingPerson: false }));
+    // An issue session stores every state but `stale`, which is worked out on read.
+    expect([...issueSessions.state.enumValues, "stale"].sort()).toEqual([...ISSUE_SESSION_STATES].sort());
+    for (const s of ISSUE_SESSION_STATES) expect(WORK_STATES).toContain(issueSessionWorkState(s));
+  });
+
+  test("an issue session: waiting on you is amber, one stopped with no news is neutral", () => {
+    expect(issueSessionWorkState("awaiting_input")).toBe("blocked_on_you");
+    expect(issueSessionWorkState("pending")).toBe("running");
+    expect(issueSessionWorkState("stale")).toBe("stopped");
+    expect(issueSessionWorkState("error")).toBe("failed");
+    expect(issueSessionWorkState("complete")).toBe("done");
   });
 
   test("color by role: blue agent, amber waiting on you, green done, red failed", () => {

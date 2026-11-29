@@ -593,7 +593,7 @@ describe("asking an agent", () => {
   };
 
   test(
-    "the agent becomes the assignee, the issue goes in progress and the request reaches its DM",
+    "the agent becomes the delegate, the issue goes in progress and the request reaches its DM",
     async () => {
       const { workspaceId, ana } = await team();
       const lia = await seedAgent(workspaceId, ana, "lia");
@@ -606,7 +606,8 @@ describe("asking an agent", () => {
       );
       expect(started).toMatchObject({
         status: "in_progress",
-        assignee: { type: "agent", id: lia },
+        assignee: { type: "person", id: ana.user.id },
+        delegate: { type: "agent", id: lia },
         work: { state: "working" },
       });
       await settle(server);
@@ -616,7 +617,11 @@ describe("asking an agent", () => {
         .from(schema.messages)
         .where(eq(schema.messages.channelId, dm))
         .orderBy(schema.messages.createdAt);
-      expect(msgs[0]?.meta.workedIssue).toEqual({ issueId: issue.id, number: issue.number });
+      expect(msgs[0]?.meta.workedIssue).toEqual({
+        issueId: issue.id,
+        number: issue.number,
+        sessionId: started.session?.id,
+      });
       expect([msgs.at(-1)?.authorKind, msgs.at(-1)?.authorId]).toEqual(["agent", lia]);
       // The run that served the request ended: the issue leaves "working" and keeps which run it was.
       const done = await issueOf(ana, workspaceId, issue.number);
@@ -733,7 +738,7 @@ describe("asking an agent", () => {
         author: { type: "person", id: ana.user.id },
         body: `#${issue.number} Count the stock`,
         clientId: newId("c"),
-        meta: { workedIssue: { issueId: issue.id, number: issue.number } },
+        meta: { workedIssue: { issueId: issue.id, number: issue.number, sessionId: "ses_boot" } },
       });
       const runId = newId("run");
       await server.deps.db.insert(schema.runs).values({
@@ -749,19 +754,27 @@ describe("asking an agent", () => {
       await server.deps.db
         .insert(schema.messageDispatches)
         .values({ messageId: message.id, agentId: lia, state: "claimed", runId });
-      await server.deps.db
-        .update(schema.issues)
-        .set({ work: { state: "working", reason: null, runId: null, messageId: message.id } })
-        .where(eq(schema.issues.id, issue.id));
-      // The server comes back with the run in the middle, and the first boot falls on the issue's write.
+      await server.deps.db.insert(schema.issueSessions).values({
+        id: "ses_boot",
+        workspaceId,
+        issueId: issue.id,
+        agentId: lia,
+        state: "active",
+        trigger: "ask",
+        requestedBy: ana.user.id,
+        channelId: general,
+        messageId: message.id,
+        runId,
+      });
+      // The server comes back with the run in the middle, and the first boot falls on the session's write.
       const real = server.deps.db;
       server.deps.db = new Proxy(real, {
         get(target, prop) {
           const value = Reflect.get(target, prop, target);
           if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
           return (table: unknown) => {
-            if (table === schema.issues) throw new Error("boot fell");
-            return target.update(table as typeof schema.issues);
+            if (table === schema.issueSessions) throw new Error("boot fell");
+            return target.update(table as typeof schema.issueSessions);
           };
         },
       });
@@ -813,7 +826,7 @@ describe("asking an agent", () => {
         expect(asked.work.state === "blocked").toBe(false);
         await own.deps.runtime.settle();
         const [run] = await own.deps.db.select().from(schema.runs).where(eq(schema.runs.agentId, lia));
-        const [row] = await own.deps.db.select().from(schema.issues).where(eq(schema.issues.id, issue.id));
+        const row = await body(await ana.browser.json(path(`/issues/seq/${issue.number}`), "GET"));
         expect([run?.status, row?.work]).toMatchObject([
           "done",
           { state: "idle", reason: null, runId: run?.id ?? "" },
@@ -854,10 +867,13 @@ describe("asking an agent", () => {
         const asked = await body(
           await ana.browser.json(path(`/issues/${issue.id}/ask-agent`), "POST", { agentId: lia }),
         );
-        // The answer and the stored issue both say it: blocked, no run.
+        // The answer and the stored session both say it: blocked, no run.
         expect(asked.work).toMatchObject({ state: "blocked", reason: "interrupted", runId: null });
-        const [row] = await own.deps.db.select().from(schema.issues).where(eq(schema.issues.id, issue.id));
-        expect(row?.work).toMatchObject({ state: "blocked", reason: "interrupted", runId: null });
+        const [row] = await own.deps.db
+          .select()
+          .from(schema.issueSessions)
+          .where(eq(schema.issueSessions.issueId, issue.id));
+        expect(row).toMatchObject({ state: "error", reason: "interrupted", runId: null });
       } finally {
         await own.stop();
       }
@@ -889,8 +905,11 @@ describe("asking an agent", () => {
         await ana.browser.json(path(`/issues/${issue.id}/ask-agent`), "POST", { agentId: lia });
         await waitFor(async () => own.deps.runtime.isBusy(lia));
         await own.runtime.stop();
-        const [row] = await own.deps.db.select().from(schema.issues).where(eq(schema.issues.id, issue.id));
-        expect(row?.work).toMatchObject({ state: "blocked", reason: "interrupted" });
+        const [row] = await own.deps.db
+          .select()
+          .from(schema.issueSessions)
+          .where(eq(schema.issueSessions.issueId, issue.id));
+        expect(row).toMatchObject({ state: "error", reason: "interrupted" });
       } finally {
         await own.stop();
       }
@@ -909,16 +928,16 @@ describe("asking an agent", () => {
         .where(eq(schema.agents.id, lia));
       const refused = await call(beto, workspaceId, "POST", "/issues", {
         title: "Write the FAQ",
-        assignee: { type: "agent", id: lia },
+        delegate: { type: "agent", id: lia },
       });
       expect(refused.status).toBe(403);
       expect((await ok<{ issues: Issue[] }>(call(beto, workspaceId, "GET", "/issues"))).issues).toEqual([]);
       // Whoever talks to the agent creates it and the agent starts at once.
       const created = await ok<Issue>(
-        call(ana, workspaceId, "POST", "/issues", { title: "FAQ", assignee: { type: "agent", id: lia } }),
+        call(ana, workspaceId, "POST", "/issues", { title: "FAQ", delegate: { type: "agent", id: lia } }),
         201,
       );
-      expect(created).toMatchObject({ assignee: { type: "agent", id: lia }, work: { state: "working" } });
+      expect(created).toMatchObject({ delegate: { type: "agent", id: lia }, work: { state: "working" } });
       await settle(server);
     },
     SERVER_TEST_MS,

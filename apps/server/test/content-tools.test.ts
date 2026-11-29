@@ -397,7 +397,12 @@ describe("content tools", () => {
       });
       const created = await action("issue_opened");
       const issue = await api<Issue>(beto, ws, "GET", "/issues/seq/1");
-      expect(issue).toMatchObject({ status: "todo", assignee: { type: "agent", id: lia.id } });
+      // The agent made it for the person who asked: they own it, the agent works it as its delegate.
+      expect(issue).toMatchObject({
+        status: "todo",
+        assignee: { type: "person", id: beto.user.id },
+        delegate: { type: "agent", id: lia.id },
+      });
       expect((await call("list_issues", { number: 1 })).content).toContain("- [ ] Part arrived");
       expect((await call("list_issues", { q: "pump" })).content).toContain("#1 Replace the pump · todo");
 

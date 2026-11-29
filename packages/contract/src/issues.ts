@@ -152,8 +152,8 @@ export interface IssueFieldPatch {
 }
 
 /**
- * What a filter looks at: one of the issue's own fields (`ISSUE_FILTER_KEYS`) or a typed field written
- * `field:<id>`. The server checks the shape.
+ * What a filter looks at: one of the issue's own fields (`FILTER_KEYS` in the server's issue-fields)
+ * or a typed field written `field:<id>`. The server checks the shape.
  */
 export type IssueFilterKey = string;
 
