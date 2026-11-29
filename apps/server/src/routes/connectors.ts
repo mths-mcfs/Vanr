@@ -13,6 +13,7 @@ import {
   type ScopeGrant,
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { PRODUCT } from "@vanr/product";
 import { and, eq, isNull, ne } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -30,6 +31,8 @@ import {
 import { catalogResponse } from "../integrations/catalog";
 import { answerConnectorTask, cancelConnectorTask } from "../integrations/connector-tasks";
 import {
+  callbackUrl,
+  clientMetadataUrl,
   connectCustom,
   connectionById,
   connectWithKey,
@@ -59,6 +62,7 @@ import {
   scopeTarget,
   setChannelRules,
 } from "../integrations/identity";
+import { clientMetadataDocument } from "../integrations/oauth";
 import { expectedVersion, versionOf } from "../integrations/versions";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
@@ -162,6 +166,20 @@ const redirect = (to: string) =>
   new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store" } });
 
 export function registerConnectors(app: Hono<AppEnv>) {
+  // The OAuth client's document (CIMD): public, without a session. The authorization server fetches it here.
+  app.get("/api/v1/oauth/client-metadata.json", (c) => {
+    const deps = c.get("deps");
+    c.header("cache-control", "public, max-age=3600");
+    return c.json(
+      clientMetadataDocument({
+        clientId: clientMetadataUrl(deps),
+        redirectUri: callbackUrl(deps),
+        clientName: PRODUCT.name,
+        clientUri: deps.config.publicUrl,
+      }),
+    );
+  });
+
   app.get("/api/v1/connectors/catalog", (c) => {
     requireUser(c);
     // The connectors' OAuth uses dynamic client registration: it doesn't depend on the server's configuration.
