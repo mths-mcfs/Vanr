@@ -133,7 +133,12 @@ async function conversationOf(deps: AppDeps, me: WorkspaceMember, input: IssueSp
     }))
   )
     throw notFound("Channel not found");
-  const inChannel = and(eq(messages.workspaceId, me.workspaceId), eq(messages.channelId, input.channelId));
+  // A retracted message keeps its row; its text doesn't go into the spec, nor does it take a place in the limit.
+  const inChannel = and(
+    eq(messages.workspaceId, me.workspaceId),
+    eq(messages.channelId, input.channelId),
+    sql`(${messages.meta} -> 'retracted') is null`,
+  );
   // A thread: its first message (the subject) and the newest replies, in reading order.
   if (input.threadId) {
     const root = await db
@@ -153,7 +158,13 @@ async function conversationOf(deps: AppDeps, me: WorkspaceMember, input: IssueSp
     const [m] = await db
       .select({ at: messages.createdAt })
       .from(messages)
-      .where(and(inChannel, eq(messages.id, input.messageId)));
+      .where(
+        and(
+          eq(messages.workspaceId, me.workspaceId),
+          eq(messages.channelId, input.channelId),
+          eq(messages.id, input.messageId),
+        ),
+      );
     if (!m) throw notFound("Message not found");
     until = m.at;
   }
@@ -171,8 +182,7 @@ export async function draftSpec(
   me: WorkspaceMember,
   input: IssueSpecInput,
 ): Promise<IssueSpec> {
-  // A retracted message keeps its row; its text doesn't go into the spec.
-  const rows = (await conversationOf(deps, me, input)).filter((m) => !("retracted" in m.meta));
+  const rows = await conversationOf(deps, me, input);
   if (rows.length === 0)
     throw new HttpError(400, "issue.spec_empty", "There's nothing in the conversation yet");
   const names = new Map<string, string>();

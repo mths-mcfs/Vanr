@@ -566,8 +566,16 @@ describe("an issue from a conversation", () => {
     await waitFor(() =>
       expect(within(review).getByRole("textbox", { name: /Title/ }).hasAttribute("disabled")).toBe(true),
     );
+    const sub = within(review).getByRole("checkbox", { name: /Ask for quotes/ });
+    expect(
+      [within(review).getByRole("button", { name: "Cancel" }), sub].map((control) =>
+        control.hasAttribute("disabled"),
+      ),
+    ).toEqual([true, true]);
     sending.release();
     expect(await within(review).findByRole("alert")).toBeDefined();
+    // The sub-issue wasn't made: it can still be left out before sending again.
+    expect(sub.hasAttribute("disabled")).toBe(false);
     // The issue is made: its details lock, since sending again only makes the sub-issues left.
     expect(within(review).getByText(/#4 is made and keeps these details/)).toBeDefined();
     expect(
@@ -756,7 +764,71 @@ describe("the fake server's rules for issues", () => {
     if (blocked === undefined || blocker === undefined) throw new Error("no issues");
     const blocks = server.work.extras.blocks.length;
     expect(await call("POST", `/issues/${blocked.id}/blocked-by?issueId=${blocker.id}`, {})).toBe(404);
+    expect(await call("POST", `/issues/${blocked.id}/blocked-by?body.issueId=${blocker.id}`, {})).toBe(404);
     expect(server.work.extras.blocks.length).toBe(blocks);
+  });
+
+  test("a field takes only a value of its kind, a select only one of its options", async () => {
+    const { server, call, open } = caller();
+    server.work.extras.fields.push({
+      id: "ifld_kind",
+      workspaceId: "workspace_birchwood",
+      kind: "select",
+      name: "Kind",
+      options: [{ id: "opt_a", label: "A" }],
+    });
+    const issues = server.work.issues.length;
+    expect(await call("POST", "/issues", { title: "Odd", fields: { ifld_kind: "opt_nope" } })).toBe(400);
+    expect(server.work.issues.length).toBe(issues);
+    const issue = open();
+    issue.fields = {};
+    expect(
+      await call("PATCH", `/issues/${issue.id}`, { title: "Renamed", fields: { ifld_kind: "opt_nope" } }),
+    ).toBe(400);
+    expect([issue.title === "Renamed", issue.fields]).toEqual([false, {}]);
+    expect(await call("PATCH", `/issues/${issue.id}`, { fields: { ifld_kind: "opt_a" } })).toBe(200);
+    expect(issue.fields).toEqual({ ifld_kind: "opt_a" });
+  });
+
+  test("naming the current agent again starts its session when it has none open, and only then", async () => {
+    const { server, call, open } = caller();
+    const issue = open();
+    issue.delegate = { type: "agent", id: "agt_scout" };
+    server.work.extras.endSessions(issue.id, null, TEST_NOW.toISOString());
+    const ask = () => call("PATCH", `/issues/${issue.id}`, { delegate: { type: "agent", id: "agt_scout" } });
+    const opened = () =>
+      server.work.extras.sessions.filter(
+        (each) => each.issueId === issue.id && ["pending", "active", "awaiting_input"].includes(each.state),
+      ).length;
+    expect(await ask()).toBe(200);
+    expect(opened()).toBe(1);
+    expect(await ask()).toBe(200);
+    expect(opened()).toBe(1);
+  });
+
+  test("a draft from a picked message reads the channel up to it, not what came after", async () => {
+    const { server, call } = caller();
+    server.state.messages.push(
+      said({ id: "msg_a", body: "Order matte card\n- 500 sheets" }),
+      said({ id: "msg_b", body: "Unrelated\n- later point" }),
+    );
+    const jar = newJar();
+    jar.session = server.sessionFor("usr_ana");
+    const answer = await server.fetch(jar)(`${WS}/issues/spec`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agentId: "agt_scout", channelId: "ch_general", messageId: "msg_a" }),
+    });
+    const { spec } = (await answer.json()) as { spec: { criteria: string[] } };
+    expect(spec.criteria.includes("later point")).toBe(false);
+    expect(spec.criteria.includes("500 sheets")).toBe(true);
+    expect(
+      await call("POST", "/issues/spec", {
+        agentId: "agt_scout",
+        channelId: "ch_general",
+        messageId: "msg_x",
+      }),
+    ).toBe(404);
   });
 
   test("a field's options are checked before anything changes, and a renamed option keeps its value", async () => {
@@ -803,10 +875,8 @@ describe("the fake server's rules for issues", () => {
     const mine = (await (await server.fetch(jar)(path, { method: "GET" })).json()) as {
       sessions: { activities: unknown }[];
     };
-    expect([mine.sessions[0]?.activities === null, theirs.sessions[0]?.activities === null]).toEqual([
-      false,
-      true,
-    ]);
+    expect(JSON.stringify(mine.sessions[0]?.activities)).toContain("Reading the issue and its criteria.");
+    expect(theirs.sessions[0]?.activities === null).toBe(true);
   });
 
   test("an admin removes only a field of their own workspace", async () => {

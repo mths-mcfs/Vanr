@@ -1101,7 +1101,8 @@ export class FakeServer {
     route.names.forEach((name, index) => {
       // A JSON field named like a path one (a blocker's `issueId`) stays readable as `body.<name>`, and only
       // from the JSON: a query value doesn't stand in for it.
-      if (name in json) params[`body.${name}`] = json[name];
+      delete params[`body.${name}`];
+      if (Object.hasOwn(json, name)) params[`body.${name}`] = json[name];
       params[name] = decodeURIComponent(match?.[index + 1] ?? "");
     });
     this.calls.push({ method: route.name, params });

@@ -848,6 +848,15 @@ export class FakeWork {
           const refused = extras.startRefusal(this.kit, scope, column.stage, delegate.id);
           if (refused !== null) return refused;
         }
+        const fields = (params.fields as Record<string, T.IssueFieldValue> | undefined) ?? {};
+        for (const [id, value] of Object.entries(fields)) {
+          const field = extras.fields.find(
+            (each) => each.id === id && each.workspaceId === scope.workspaceId,
+          );
+          if (field === undefined) return fail(400, "issue.field_unknown", "No such field");
+          if (value === null || !extras.takes(field, value))
+            return fail(400, "issue.field_value", "The field doesn't take that value");
+        }
         const criteria = Array.isArray(params.criteria) ? params.criteria.map(String) : [];
         const issue = this.add(scope.workspaceId, {
           title,
@@ -860,7 +869,7 @@ export class FakeWork {
           assignee: assignee ?? (delegate !== null ? me(scope) : null),
           delegate,
           delegation: delegate === null ? null : limitOf(params.delegation),
-          fields: (params.fields as Record<string, T.IssueFieldValue> | undefined) ?? {},
+          fields,
           sessionCapUsd: (params.sessionCapUsd as number | null | undefined) ?? null,
           createdBy: me(scope),
         });
@@ -897,6 +906,8 @@ export class FakeWork {
               (each) => each.id === id && each.workspaceId === scope.workspaceId,
             );
             if (field === undefined) return fail(400, "issue.field_unknown", "No such field");
+            if (!extras.takes(field, value))
+              return fail(400, "issue.field_value", "The field doesn't take that value");
             fieldPatch.push({ field, value });
           }
         }
@@ -970,6 +981,9 @@ export class FakeWork {
               issue.delegation,
             );
           }
+        } else if (asked && delegate !== null && !extras.hasOpen(issue.id, delegate.id)) {
+          // Asking again for the agent already delegated starts its session when it has none open.
+          extras.start(this.kit, scope, issue, delegate.id, "assign", issue.delegation);
         }
         if (typeof params.priority === "string") {
           const from = issue.priority;

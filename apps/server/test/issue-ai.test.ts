@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueSpec } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { channelInWorkspace } from "../src/channels";
 import { createFile } from "../src/drive";
 import { cleanTriage } from "../src/issue-ai";
@@ -119,6 +119,26 @@ describe("a spec from the conversation", () => {
       );
       expect(spec.title).toBe("Quarterly stock count");
       expect(spec.criteria).toEqual(["counts every shelf"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "retracted replies take no place in the limit",
+    async () => {
+      const { general, ana, beto, lia, say, api } = await team();
+      const root = await say(beto, general, "Shelf labels");
+      await say(beto, general, "Kept:\n- every label has a price", root.id);
+      const gone: string[] = [];
+      for (let i = 1; i <= 65; i++) gone.push((await say(ana, general, `Typo ${i}`, root.id)).id);
+      await server.deps.db
+        .update(schema.messages)
+        .set({ meta: { retracted: { actorUserId: ana.user.id, at: new Date().toISOString() } } })
+        .where(inArray(schema.messages.id, gone));
+      const { spec } = await ok<{ spec: IssueSpec }>(
+        api(beto).spec({ agentId: lia, channelId: general, threadId: root.id }),
+      );
+      expect(spec.criteria).toEqual(["every label has a price"]);
     },
     SERVER_TEST_MS,
   );

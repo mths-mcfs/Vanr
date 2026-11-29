@@ -150,7 +150,8 @@ export function NewIssueDialog({
   };
 
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
+    // While sending, the dialog stays: closing it would leave the rest being made out of sight.
+    <Dialog open onOpenChange={(next) => !next && !making && onClose()}>
       <DialogContent
         size="lg"
         title={parent === undefined ? t("new.title") : t("new.subTitle", { number: parent.number })}
@@ -160,7 +161,7 @@ export function NewIssueDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="ghost" disabled={making} onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button variant="primary" type="submit" form="work-new-issue" disabled={!ready} loading={making}>
@@ -215,6 +216,8 @@ export function NewIssueDialog({
                   key={at}
                   label={`${sub.title} · ${t("new.subCriteria", { count: sub.criteria.length })}`}
                   checked={sub.keep}
+                  // Locked while sending, and once made: sending again only makes the ones left.
+                  disabled={making || madeSubs.current.has(at)}
                   onCheckedChange={(keep) =>
                     setSubs(
                       subs.map((each, index) => (index === at ? { ...each, keep: keep === true } : each)),

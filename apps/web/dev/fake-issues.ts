@@ -102,6 +102,28 @@ export class FakeIssueExtras {
   }
 
   /** Ends the issue's open sessions, but the one of `keep`. */
+  /** Whether a field takes the value, by its kind (null clears it): a select only one of its options. */
+  takes(field: FakeField, value: T.IssueFieldValue | null): boolean {
+    if (value === null) return true;
+    switch (field.kind) {
+      case "checkbox":
+        return typeof value === "boolean";
+      case "number":
+        return typeof value === "number" && Number.isFinite(value);
+      case "select":
+        return field.options.some((option) => option.id === value);
+      default:
+        return typeof value === "string";
+    }
+  }
+
+  /** Whether the agent has a session still open on the issue. */
+  hasOpen(issueId: string, agentId: string): boolean {
+    return this.sessions.some(
+      (session) => session.issueId === issueId && session.agentId === agentId && OPEN.includes(session.state),
+    );
+  }
+
   endSessions(issueId: string, keep: string | null, at: string): void {
     for (const session of this.sessions)
       if (session.issueId === issueId && OPEN.includes(session.state) && session.agentId !== keep) {
@@ -279,13 +301,17 @@ export class FakeIssueExtras {
         if (!kit.readsChannel(scope.user.id, channelId, scope.workspaceId))
           return fail(404, "not_found", "Channel not found");
         const threadId = typeof params.threadId === "string" ? params.threadId : null;
-        const said = kit
-          .messages()
-          .filter(
-            (each) =>
-              each.channelId === channelId &&
-              (threadId === null ? true : each.id === threadId || each.threadId === threadId),
-          )
+        const inChannel = kit.messages().filter((each) => each.channelId === channelId);
+        // Without a thread: the channel's messages up to the one picked, as the server reads them.
+        const picked = typeof params.messageId === "string" ? params.messageId : null;
+        const upTo =
+          picked === null ? inChannel.length : inChannel.findIndex((each) => each.id === picked) + 1;
+        if (threadId === null && upTo === 0) return fail(404, "not_found", "Message not found");
+        const said = (
+          threadId === null
+            ? inChannel.slice(0, upTo).filter((each) => each.threadId === null || each.threadId === undefined)
+            : inChannel.filter((each) => each.id === threadId || each.threadId === threadId)
+        )
           .map((each) => each.body)
           .join("\n");
         const lines = said.split("\n").map((line) => line.trim());
