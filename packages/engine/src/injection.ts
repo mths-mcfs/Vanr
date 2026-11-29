@@ -121,6 +121,7 @@ export function injectionSignals(...texts: (string | null | undefined)[]): Injec
   const found: InjectionSignal[] = [];
   for (const { kind, re } of RULES) {
     if (found.length >= MAX_SIGNALS) break;
+    if (found.some((f) => f.kind === kind)) continue;
     for (const text of scans) {
       const m = re.exec(text);
       if (!m) continue;

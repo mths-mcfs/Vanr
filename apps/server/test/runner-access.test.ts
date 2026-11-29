@@ -12,6 +12,7 @@ import { log } from "../src/logger";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { revalidateBrowsers } from "../src/realtime/browser-socket";
 import { interventionResult } from "../src/runners/agent-tools";
+import { recheckLiveViews } from "../src/runners/browser-live";
 import { MAX_TRANSITIONS } from "../src/runners/hub";
 import { publishIntervention, publishSecret, waitIntervention } from "../src/runners/requests";
 import type { RunningServer } from "../src/server";
@@ -1706,6 +1707,53 @@ describe("live view", () => {
       await late.next((f) => f.type === "pong");
       expect(late.frames.some((f) => isEvent(f, "live_view.dialog"))).toBe(false);
       for (const socket of [ana, late]) socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a dialog checks only its own view, and a burst of dialogs shares one check at a time",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      // Four live views on the server; the dialogs come from the first.
+      const ids = [t.lia.id];
+      for (const name of ["mia", "noa", "oto"]) ids.push((await agent(t, t.ana.user.id, name)).id);
+      for (const id of ids) {
+        await lend(id, paired.runnerId);
+        ana.send({ type: "live_view.subscribe", agentId: id });
+        await runner.request("live_view.start");
+      }
+      const dialog = (id: string) => ({
+        type: "live_view.dialog",
+        agentId: t.lia.id,
+        dialog: { id, type: "confirm", message: id },
+      });
+      // Each read takes a while, as on a real database: the burst arrives while a check is running.
+      let selects = 0;
+      const select = server.deps.db.select;
+      server.deps.db.select = ((...args: Parameters<typeof select>) => {
+        selects++;
+        return wrapQuery(select.apply(server.deps.db, args), () => Bun.sleep(20));
+      }) as typeof select;
+      try {
+        await recheckLiveViews(server.deps);
+        const all = selects;
+        selects = 0;
+        runner.send(dialog("dlg_one"));
+        await ana.event("live_view.dialog");
+        const one = selects;
+        expect(one).toBeLessThan(all);
+        selects = 0;
+        for (let i = 0; i < 50; i++) runner.send(dialog(`dlg_${i}`));
+        await ana.next((f) => isEvent(f, "live_view.dialog") && JSON.stringify(f).includes("dlg_49"));
+        expect(selects).toBeLessThanOrEqual(3 * one);
+      } finally {
+        server.deps.db.select = select;
+      }
+      ana.close();
     },
     SERVER_TEST_MS,
   );

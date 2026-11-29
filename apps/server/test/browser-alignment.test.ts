@@ -315,6 +315,19 @@ describe("the prompt-injection detector and the alignment critic", () => {
   );
 
   test(
+    "the tab list warns the model before a tab whose title gives orders",
+    async () => {
+      const tabs = [{ url: "https://shop.test/x", title: HOSTILE, active: false }];
+      const t = await setup({ "https://shop.test/t": { title: "Plain", text: "Nothing special.", tabs } });
+      await t.call("browser_navigate", { url: "https://shop.test/t" });
+      const listed = (await t.call("browser_list_tabs", {})).content;
+      expect(listed.indexOf("give orders to an AI")).toBeGreaterThan(-1);
+      expect(listed.indexOf("give orders to an AI")).toBeLessThan(listed.indexOf("[0]"));
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a thumbnail that fails to upload keeps the step and its signals; a step the log can't store keeps the gate closed",
     async () => {
       const shot = Buffer.from("jpeg").toString("base64");

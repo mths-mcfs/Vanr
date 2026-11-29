@@ -131,11 +131,14 @@ test.skipIf(!chrome)(
       expect(frameCount(a) - stalled).toBeLessThanOrEqual(1);
       backlog = 0;
       await until(() => frameCount(a) >= stalled + 5);
-      // The socket refuses a frame: its ack waits, so Chrome stops, until the server starts the stream again.
+      // The socket refuses frames: their acks wait, so Chrome stops, until the server starts the stream again.
+      // Chrome may have a few frames in flight (full Chromium does); once they are refused, none follows.
       refusing = true;
       await until(() => refused >= 1);
       await Bun.sleep(500);
-      expect(refused).toBe(1);
+      const settled = refused;
+      await Bun.sleep(1000);
+      expect(refused).toBe(settled);
       refusing = false;
       const resumed = frameCount(a);
       await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);

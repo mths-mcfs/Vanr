@@ -1558,11 +1558,12 @@ export const BROWSER_TOOLS: readonly ToolDef<unknown>[] = [
           action: "tabs",
           index: input.index,
         });
-        return (
+        const tabs =
           (r.tabs ?? [])
             .map((t, i) => `${t.active ? "*" : " "} [${i}] ${t.title || "(no title)"} — ${t.url}`)
-            .join("\n") || "No tabs."
-        );
+            .join("\n") || "No tabs.";
+        // A tab's title or address can talk to an AI too: the warning comes before the list, as for a page.
+        return r.signals.length > 0 ? `${injectionWarning(r.signals)}\n\n${tabs}` : tabs;
       },
     }),
   ),

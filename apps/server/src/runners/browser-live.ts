@@ -68,6 +68,8 @@ interface Stream {
   catchUp: ReturnType<typeof setTimeout> | null;
   /** A native dialog waiting for the person who drives; whoever starts watching gets it too. */
   dialog: LiveDialog | null;
+  /** A dialog's check is running: a dialog arriving meanwhile waits for it, and it sends the latest. */
+  checkingDialog: boolean;
   /** The runner's frames: a runner sending faster than the stream's rate doesn't flood the watchers. */
   frames: Bucket;
   /**
@@ -174,6 +176,7 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
       behind: new Set(),
       catchUp: null,
       dialog: null,
+      checkingDialog: false,
       frames: bucket(frameBurst(WATCH_FPS), deps.now().getTime()),
       held: null,
       heldTimer: null,
@@ -326,16 +329,20 @@ export async function onLiveViewDialog(
   const s = streams.get(frame.agentId);
   if (!s || s.runnerId !== runnerId) return;
   s.dialog = frame.dialog;
-  // The dialog's text goes only to watchers who may still see the agent; the state sent is the latest, so two
-  // dialogs whose checks finish out of order still leave each watcher with the current one.
+  // The dialog's text goes only to this view's watchers who may still see the agent, one check at a time: the
+  // check sends the latest dialog when it ends, so a burst of dialogs costs one check, not one each.
+  if (s.checkingDialog) return;
+  s.checkingDialog = true;
   try {
-    await recheckLiveViews(deps);
+    await recheckStream(deps, frame.agentId, s);
   } catch (err) {
     // Unchecked, the text stays here: the watchers are told and subscribe again.
     log.warn("live_view.dialog_check_failed", { err, agentId: frame.agentId });
     for (const w of s.watchers)
       send(w, { type: "live_view.unavailable", agentId: frame.agentId, reason: "unavailable" });
     return;
+  } finally {
+    s.checkingDialog = false;
   }
   // The check may have ended this view (the agent left the runner): its watchers were told it ended.
   if (streams.get(frame.agentId) !== s) return;
@@ -440,30 +447,32 @@ export async function updateRunnerAccess(deps: AppDeps, runnerId: string, access
  * limits the watchers checked to one socket (before it sends a frame).
  */
 export async function recheckLiveViews(deps: AppDeps, only?: BrowserSocket) {
-  for (const [agentId, s] of [...streams]) {
-    if (only && !s.watchers.has(only)) continue;
-    const [agent] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
-    if (!agent || agent.environmentId !== s.runnerId) {
-      endLiveView(deps, agentId);
-      continue;
-    }
-    const [runner] = await deps.db.select().from(runners).where(eq(runners.id, s.runnerId));
-    if (!runner || runner.removedAt || runner.revokedAt || !runner.browser || !runner.access.tools.browser) {
-      endLiveView(deps, agentId);
-      continue;
-    }
-    const talker = await withPlanOwner(deps.db, agent);
-    for (const w of [...s.watchers]) {
-      if (only && w !== only) continue;
-      if (
-        w.data.workspaceId === agent.workspaceId &&
-        canTalkTo(talker, w.data.userId) &&
-        (await personMayUseRunner(deps.db, w.data, runner))
-      )
-        continue;
-      liveViewUnsubscribe(deps, w, agentId);
-      send(w, { type: "live_view.unavailable", agentId, reason: "forbidden" });
-    }
-    if (s.fps === null && deps.runners.isOnline(s.runnerId)) await refreshStream(deps, agentId);
+  for (const [agentId, s] of [...streams])
+    if (!only || s.watchers.has(only)) await recheckStream(deps, agentId, s, only);
+}
+
+async function recheckStream(deps: AppDeps, agentId: string, s: Stream, only?: BrowserSocket) {
+  const [agent] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
+  if (!agent || agent.environmentId !== s.runnerId) {
+    endLiveView(deps, agentId);
+    return;
   }
+  const [runner] = await deps.db.select().from(runners).where(eq(runners.id, s.runnerId));
+  if (!runner || runner.removedAt || runner.revokedAt || !runner.browser || !runner.access.tools.browser) {
+    endLiveView(deps, agentId);
+    return;
+  }
+  const talker = await withPlanOwner(deps.db, agent);
+  for (const w of [...s.watchers]) {
+    if (only && w !== only) continue;
+    if (
+      w.data.workspaceId === agent.workspaceId &&
+      canTalkTo(talker, w.data.userId) &&
+      (await personMayUseRunner(deps.db, w.data, runner))
+    )
+      continue;
+    liveViewUnsubscribe(deps, w, agentId);
+    send(w, { type: "live_view.unavailable", agentId, reason: "forbidden" });
+  }
+  if (s.fps === null && deps.runners.isOnline(s.runnerId)) await refreshStream(deps, agentId);
 }
