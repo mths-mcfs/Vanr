@@ -317,7 +317,7 @@ export default {
   "error.debate.too_many_destinations": "This debate already has too many proposals.",
   "error.debate.empty_answer": "Write an answer.",
   "error.debate.no_debaters": "Keep at least one agent as a debater.",
-  "error.debate.role_held": "An agent with a role stays at the table until the debate ends.",
+  "error.debate.role_held": "While an agent holds a role, no agent leaves the table until the debate ends.",
   "error.debate.role_repeated": "Give each speaker one role.",
   "error.debate.role_not_speaking": "A role goes only to someone at the table.",
   "error.debate.checker_agent": "Only an agent can be the checker.",

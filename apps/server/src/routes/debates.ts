@@ -720,14 +720,12 @@ export function registerDebates(app: Hono<AppEnv>) {
           ...speakersToAdd,
         ]),
       ];
-      // The role and the agent would leave the list together, naming the pseudonym the agent spoke under.
-      const roleLeaves = fresh.speakers.some(
-        (s) => s.type === "agent" && gone(s) && fresh.roles[speakerKey(s)],
-      );
-      if (roleLeaves && isAnonymous(fresh))
+      // Any agent leaving changes the role list against the old and new letters, which names a pseudonym (#173, E10).
+      const heldRole = fresh.speakers.some((s) => s.type === "agent" && fresh.roles[speakerKey(s)]);
+      if (removeAgents.size > 0 && heldRole && isAnonymous(fresh))
         throw conflict(
           "debate.role_held",
-          "An agent with a role stays at the table while the debate is anonymous",
+          "No agent leaves the table while one holds a role and the debate is anonymous",
         );
       const speakers = fresh.speakers.filter((s) => !gone(s));
       for (const id of agentsToAdd)

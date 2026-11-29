@@ -576,19 +576,20 @@ describe("roles", () => {
 
 describe("an anonymous table keeps who holds a role hidden", () => {
   test(
-    "an agent with a role can't be taken off while the debate is anonymous; one without a role can",
+    "while an agent holds a role in an anonymous debate no agent leaves: swapping a plain one is refused and a reader sees nothing change",
     async () => {
       const ctx = await team();
-      const { ana, base } = ctx;
-      const [devil, ari, bia] = [await ctx.agent("dev"), await ctx.agent("ari"), await ctx.agent("bia")];
+      const { ana, caio, base } = ctx;
+      const [devil, ari, cai] = [await ctx.agent("dev"), await ctx.agent("ari"), await ctx.agent("cai")];
       script = (_c, round) => (round === null ? synthesis("Yes") : position("Yes"));
       const t = (
         await call(ana, "POST", base, {
           title: "Hidden devil",
           goal: "Decide",
-          agentIds: [devil.id, ari.id, bia.id],
+          agentIds: [devil.id, ari.id],
           speakers: [
-            ...[devil, ari, bia].map((a) => ({ type: "agent", id: a.id })),
+            { type: "agent", id: ari.id },
+            { type: "agent", id: devil.id },
             { type: "person", id: ctx.beto.user.id },
           ],
           rounds: 1,
@@ -597,13 +598,18 @@ describe("an anonymous table keeps who holds a role hidden", () => {
         })
       ).body;
       await settle();
-      const remove = (id: string) =>
-        call(ana, "PUT", `${base}/${t.id}/participants`, { agentsToRemove: [id] });
-      expect(errorOf(await remove(devil.id))).toBe("debate.role_held");
-      const d = (await call(ana, "GET", `${base}/${t.id}`)).body;
-      expect(d.status).toBe("open");
-      expect(d.roles.map((r: { role: string }) => r.role)).toEqual(["devil"]);
-      expect((await remove(ari.id)).status).toBe(200);
+      const read = async () => {
+        const d = (await call(caio, "GET", `${base}/${t.id}`)).body;
+        return { roles: d.roles, speakers: d.speakers, agentIds: d.agentIds, posts: d.posts };
+      };
+      const before = await read();
+      const change = (body: object) => call(ana, "PUT", `${base}/${t.id}/participants`, body);
+      expect(errorOf(await change({ agentsToRemove: [ari.id], agentsToAdd: [cai.id] }))).toBe(
+        "debate.role_held",
+      );
+      expect(errorOf(await change({ agentsToRemove: [devil.id] }))).toBe("debate.role_held");
+      expect(await read()).toEqual(before);
+      expect((await debateRow(t.id)).status).toBe("open");
     },
     SERVER_TEST_MS,
   );
