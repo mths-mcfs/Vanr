@@ -248,6 +248,81 @@ describe("issues with an agent", () => {
   );
 
   test(
+    "an older request to the same agent (ask, edit or column move) neither replaces the newer session nor sends its stale brief",
+    async () => {
+      const { workspaceId, ana, lia, api } = await team();
+      const working = (await api(ana).columns()).find((c) => c.stage === "in_progress");
+      await ok(call(ana, workspaceId, "PATCH", `/issue-columns/${working?.id}`, { agentId: lia }));
+      const older = { objective: "older instructions" };
+      for (const send of [
+        (id: string) => api(ana).ask(id, lia, older),
+        (id: string) => api(ana).update(id, { delegate: { type: "agent", id: lia }, delegation: older }),
+        (id: string) => api(ana).update(id, { columnId: working?.id }),
+      ]) {
+        const issue = await api(ana).create({ title: "[[slow:300]] Same agent twice", delegation: older });
+        const hold = holdAfterWrite((row) => row.id === issue.id && row.delegate?.id === lia);
+        const first = send(issue.id);
+        await hold.at;
+        await api(ana).ask(issue.id, lia, { objective: "newer instructions" });
+        hold.release();
+        await first;
+        const sessions = await api(ana).sessions(issue.id);
+        // The newer one stands (open or already done); the older one never opened.
+        expect(
+          sessions.filter((s) => s.state !== "canceled").map((s) => [s.agentId, s.brief?.objective]),
+        ).toEqual([[lia, "newer instructions"]]);
+        expect(sessions.some((s) => s.reason === "replaced")).toBe(false);
+      }
+      await settle(server);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a delegation taken back before the runtime took its request starts no run",
+    async () => {
+      const { ana, lia, api } = await team();
+      const issue = await api(ana).create({ title: "Taken back" });
+      const runtime = server.deps.runtime as unknown as {
+        onPersonMessage: (...args: unknown[]) => Promise<unknown>;
+      };
+      const original = runtime.onPersonMessage.bind(runtime);
+      let reached = () => {};
+      let release = () => {};
+      const at = new Promise<void>((r) => {
+        reached = r;
+      });
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      runtime.onPersonMessage = async (...args: unknown[]) => {
+        runtime.onPersonMessage = original;
+        reached();
+        await gate;
+        return original(...args);
+      };
+      const delegating = api(ana).update(issue.id, { delegate: { type: "agent", id: lia } });
+      await at;
+      await api(ana).update(issue.id, { delegate: null });
+      release();
+      await delegating;
+      await settle(server);
+      const [session] = await server.deps.db
+        .select()
+        .from(schema.issueSessions)
+        .where(eq(schema.issueSessions.issueId, issue.id));
+      expect(session?.state).toBe("canceled");
+      const started = await server.deps.db
+        .select({ status: schema.runs.status })
+        .from(schema.runs)
+        .where(eq(schema.runs.sourceMessageId, session?.messageId ?? ""));
+      expect(started.length).toBe(1);
+      expect(started.map((r) => r.status).filter((s) => s !== "canceled")).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a cap saved while a delegation is on its way is the new session's cap",
     async () => {
       const { ana, lia, api } = await team();

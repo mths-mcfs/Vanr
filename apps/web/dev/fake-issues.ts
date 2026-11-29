@@ -408,16 +408,25 @@ export class FakeIssueExtras {
           if (asked.some((each) => each.id !== undefined && !known.has(each.id)))
             return fail(400, "issue.field_options", "Unknown option");
         }
+        // As the server does: a label typed again brings its retired option back, a removed option retires (its
+        // issues keep the value), and the retired ones count in the limit of 50.
+        const sent = new Set((asked ?? []).flatMap((each) => (each.id ? [each.id] : [])));
+        const back = new Map(
+          field.options.filter((o) => o.retired === true && !sent.has(o.id)).map((o) => [o.label, o.id]),
+        );
+        const listed = (asked ?? []).map((each) => {
+          const id = each.id ?? back.get(each.label) ?? kit.id("opt");
+          back.delete(each.label);
+          return { id, label: each.label };
+        });
+        const ids = new Set(listed.map((option) => option.id));
+        const retired = field.options
+          .filter((option) => !ids.has(option.id))
+          .map((option) => ({ id: option.id, label: option.label, retired: true }));
+        if (asked !== null && listed.length + retired.length > 50)
+          return fail(400, "issue.field_options", "At most 50 options, the retired ones counted");
         if (typeof params.name === "string") field.name = params.name.trim();
-        if (asked !== null) {
-          const listed = asked.map((each) => ({ id: each.id ?? kit.id("opt"), label: each.label }));
-          // As the server does: a removed option retires, and the issues that had it keep their value.
-          const ids = new Set(listed.map((option) => option.id));
-          const retired = field.options
-            .filter((option) => !ids.has(option.id))
-            .map((option) => ({ id: option.id, label: option.label, retired: true }));
-          field.options = [...listed, ...retired];
-        }
+        if (asked !== null) field.options = [...listed, ...retired];
         return fieldsOf(scope.workspaceId);
       }),
       deleteIssueField: kit.within((scope, params) => {

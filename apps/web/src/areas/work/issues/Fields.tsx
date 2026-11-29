@@ -185,8 +185,11 @@ const labelsOf = (text: string) =>
 /** The options still on the list (a retired one only stays on the issues that had it). */
 const listed = (field: IssueField) => field.options.filter((option) => !option.retired);
 
-function editedOptions(before: readonly { id: string; label: string }[], labels: readonly string[]) {
+function editedOptions(field: IssueField, labels: readonly string[]) {
+  const before = listed(field);
   const byLabel = new Map(before.map((option) => [option.label, option.id]));
+  // A label typed again that only a retired option has brings that option back, with its id.
+  const retired = new Map(field.options.filter((option) => option.retired).map((o) => [o.label, o.id]));
   const named = new Set(labels);
   const used = new Set<string>();
   return labels.map((label, at) => {
@@ -194,6 +197,11 @@ function editedOptions(before: readonly { id: string; label: string }[], labels:
     if (same !== undefined && !used.has(same)) {
       used.add(same);
       return { id: same, label };
+    }
+    const back = retired.get(label);
+    if (back !== undefined && !used.has(back)) {
+      used.add(back);
+      return { id: back, label };
     }
     const was = before[at];
     if (was !== undefined && !named.has(was.label) && !used.has(was.id)) {
@@ -265,7 +273,7 @@ export function FieldsDialog({
                     change.mutate({
                       workspaceId,
                       fieldId: field.id,
-                      body: { options: editedOptions(listed(field), next) },
+                      body: { options: editedOptions(field, next) },
                     });
                   }}
                 />

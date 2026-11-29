@@ -105,7 +105,6 @@ export async function startSession(
     agent: AgentRow;
     trigger: IssueSessionTrigger;
     by: IssueViewer;
-    delegation?: Record<string, string> | null;
   },
 ): Promise<SessionRow | null> {
   const { db } = deps;
@@ -125,22 +124,19 @@ export async function startSession(
   });
   const channel = await channelInWorkspace(db, by.workspaceId, channelId);
   if (!channel) throw notFound("Channel not found");
-  const brief = input.delegation === undefined ? cleanDelegation(issue.delegation) : input.delegation;
   // Every change to an issue's sessions takes the issue's lock: two delegations at the same time leave one open
   // session, and it belongs to the delegate that was written last.
-  const row = await db.transaction(async (tx) => {
+  const locked = await db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}`}))`);
     // The row locked as its edits lock it: the delegate and the cap read here are the saved ones.
-    const [saved] = await tx
-      .select({ assignee: issues.assignee, delegate: issues.delegate, capUsd: issues.sessionCapUsd })
-      .from(issues)
-      .where(eq(issues.id, issue.id))
-      .for("no key update");
+    const [saved] = await tx.select().from(issues).where(eq(issues.id, issue.id)).for("no key update");
     if (!saved) throw notFound("Issue not found");
     // A mention asks an agent beside the delegate. Any other trigger works for the delegate: one that lost the
     // race to another delegation opens nothing, and the winner's session ends the others.
     if (input.trigger !== "mention") {
-      if (peopleOf(saved).delegate?.id !== agent.id) return null;
+      // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
+      if (saved.delegationRev !== issue.delegationRev || peopleOf(saved).delegate?.id !== agent.id)
+        return null;
       await tx
         .update(issueSessions)
         .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
@@ -152,6 +148,7 @@ export async function startSession(
           ),
         );
     }
+    const brief = cleanDelegation(saved.delegation);
     await tx
       .update(issueSessions)
       .set({ state: "canceled", reason: "replaced", updatedAt: at, endedAt: at })
@@ -174,24 +171,26 @@ export async function startSession(
         requestedBy: by.userId,
         channelId,
         brief,
-        capUsd: saved.capUsd,
+        capUsd: saved.sessionCapUsd,
         createdAt: at,
         updatedAt: at,
       })
       .returning();
     if (!opened) throw new Error("session insert returned nothing");
-    return opened;
+    return { opened, saved, brief };
   });
-  if (!row) return null;
+  if (!locked) return null;
+  // What the agent reads is the issue as saved under the lock, not as this request first read it.
+  const { opened: row, saved, brief } = locked;
   let message: Awaited<ReturnType<typeof postMessage>>["message"];
   try {
     ({ message } = await postMessage(deps, {
       workspaceId: by.workspaceId,
       channel,
       author: { type: "person", id: by.userId },
-      body: sessionBrief(issue, brief),
+      body: sessionBrief(saved, brief),
       clientId: `issue-work:${row.id}`,
-      meta: { workedIssue: { issueId: issue.id, number: issue.number, sessionId: row.id } },
+      meta: { workedIssue: { issueId: issue.id, number: saved.number, sessionId: row.id } },
     }));
   } catch (err) {
     // No request reached the agent: the session ends with the reason instead of waiting for a run that won't come.
@@ -262,6 +261,32 @@ export async function sessionForRun(
   });
 }
 
+/**
+ * An issue request is taken into a run only while its own session is open, and the session is tied to that run in
+ * the same write: a delegation taken back before the run took it starts no work outside its cap. Any other
+ * message is always taken.
+ */
+export async function admitIssueWork(
+  deps: AppDeps,
+  row: { meta: { workedIssue?: { sessionId: string } } },
+  runId: string,
+): Promise<boolean> {
+  const sessionId = row.meta.workedIssue?.sessionId;
+  if (!sessionId) return true;
+  const taken = await deps.db
+    .update(issueSessions)
+    .set({ runId })
+    .where(
+      and(
+        eq(issueSessions.id, sessionId),
+        inArray(issueSessions.state, [...OPEN]),
+        or(isNull(issueSessions.runId), eq(issueSessions.runId, runId)),
+      ),
+    )
+    .returning({ id: issueSessions.id });
+  return taken.length > 0;
+}
+
 export type RunPhase = "running" | "waiting" | "done" | "failed" | "canceled";
 
 const PHASE_STATE: Record<RunPhase, StoredState> = {
@@ -327,16 +352,17 @@ export async function syncSessions(
  * The delegate was taken off: the issue's open sessions end, under the lock a delegation opens them with, and only
  * while no newer delegation saved another delegate.
  */
-export async function endSessionsIfUndelegated(deps: AppDeps, issueId: string) {
+export async function endSessionsIfUndelegated(deps: AppDeps, issue: IssueRow) {
   const at = deps.now();
+  const issueId = issue.id;
   await deps.db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issueId}`}))`);
     const [saved] = await tx
-      .select({ assignee: issues.assignee, delegate: issues.delegate })
+      .select({ assignee: issues.assignee, delegate: issues.delegate, rev: issues.delegationRev })
       .from(issues)
       .where(eq(issues.id, issueId))
       .for("no key update");
-    if (!saved || peopleOf(saved).delegate !== null) return;
+    if (!saved || saved.rev !== issue.delegationRev || peopleOf(saved).delegate !== null) return;
     await tx
       .update(issueSessions)
       .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })

@@ -316,6 +316,14 @@
     },
     {
       "table": "issues",
+      "name": "delegation_rev",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "issues",
       "name": "fields",
       "type": "jsonb",
       "notNull": true,
@@ -585,6 +593,12 @@
       "name": "issue_views_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issues",
+      "name": "issues_delegation_rev_not_null",
+      "type": "n",
+      "definition": "NOT NULL delegation_rev"
     },
     {
       "table": "issues",

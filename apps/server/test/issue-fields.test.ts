@@ -217,6 +217,33 @@ describe("typed fields", () => {
   );
 
   test(
+    "a retired option's label typed again brings back its id; the retired ones count in the limit of 50",
+    async () => {
+      const { ana, api } = await team();
+      const [kind] = await api(ana).addField({
+        name: "Kind",
+        kind: "select",
+        options: [{ label: "A" }, { label: "B" }],
+      });
+      if (!kind) throw new Error("no field");
+      const [a, b] = kind.options.map((o) => o.id) as [string, string];
+      await ok(api(ana).updateField(kind.id, { options: [{ id: a, label: "A" }] }));
+      const { fields } = await ok<{ fields: IssueField[] }>(
+        api(ana).updateField(kind.id, { options: [{ id: a, label: "A" }, { label: "B" }] }),
+      );
+      expect(fields[0]?.options).toEqual([
+        { id: a, label: "A" },
+        { id: b, label: "B" },
+      ]);
+      const fifty = (tag: string) => Array.from({ length: 50 }, (_, i) => ({ label: `${tag}${i}` }));
+      const [wide] = await api(ana).addField({ name: "Wide", kind: "select", options: fifty("x") });
+      // 50 new ones would retire the 50 there: 100 stored, over the limit.
+      expect((await failed(api(ana).updateField(wide?.id ?? "", { options: fifty("y") }))).status).toBe(400);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "30 fields at most; a select with no option is refused",
     async () => {
       const { workspaceId, ana, api } = await team();

@@ -1153,6 +1153,8 @@ export async function updateIssue(
         ...fields,
         ...(values ? { fields: values } : {}),
         ...keeps,
+        // Every write of the delegate (the same agent again too) is a new delegation: the session goes with it.
+        ...(change.delegate !== undefined ? { delegationRev: current.delegationRev + 1 } : {}),
         columnId,
         boardPosition,
         updatedAt: at,

@@ -16,7 +16,7 @@ import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/type
 import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace } from "./agents";
-import { canReadChannel } from "./channels";
+import { canReadChannel, channelInWorkspace } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { fileBytes, fileFor, versionOf } from "./drive";
 import { HttpError, notFound } from "./http";
@@ -276,8 +276,13 @@ async function screenshotOf(
   const row = await fileFor(deps.db, me.workspaceId, fileId, { type: "person", id: me.userId }).catch(
     () => null,
   );
-  // What the check writes is read by everyone who reads the issue: a file of another channel doesn't feed it.
-  if (!row || (row.channelId !== null && row.channelId !== issue.channelId)) return null;
+  // What the check writes is read by everyone who reads the issue: a file feeds it only if they all read it (no
+  // channel, a public one, or the issue's own).
+  if (!row) return null;
+  if (row.channelId !== null && row.channelId !== issue.channelId) {
+    const source = await channelInWorkspace(deps.db, issue.workspaceId, row.channelId);
+    if (source?.kind !== "channel" || source.visibility !== "public") return null;
+  }
   const v = await versionOf(deps.db, row).catch(() => null);
   const type = v?.detectedType ?? "";
   if (!v || !(IMAGE_MEDIA_TYPES as readonly string[]).includes(type) || (v.size ?? 0) > CHECK_IMAGES.bytes)
@@ -420,11 +425,12 @@ export async function suggestTriage(
     .where(and(eq(agents.workspaceId, me.workspaceId), isNull(agents.archivedAt)));
   const cols = await columnsOf(db, me.workspaceId);
   // The labels in use, the most used first (up to 100), from the issues read by everyone who reads this one (the
-  // workspace's, and its own channel's): the suggestion is saved on the issue, so another channel's labels don't
-  // reach its readers.
-  const sameAudience = issue.channelId
-    ? sql`(${schema.issues.channelId} is null or ${schema.issues.channelId} = ${issue.channelId})`
-    : sql`${schema.issues.channelId} is null`;
+  // workspace's, the public channels', and its own channel's): the suggestion is saved on the issue, so a private
+  // channel's labels feed only its own issues.
+  const { channels } = schema;
+  const sameAudience = sql`(${schema.issues.channelId} is null or ${schema.issues.channelId} = ${issue.channelId}
+    or ${schema.issues.channelId} in (select ${channels.id} from ${channels} where ${channels.workspaceId} =
+      ${me.workspaceId} and ${channels.kind} = 'channel' and ${channels.visibility} = 'public'))`;
   const labels = rowsOf(
     await db.execute(sql`
       select l.label from ${schema.issues}, jsonb_array_elements_text(${schema.issues.labels}) as l(label)

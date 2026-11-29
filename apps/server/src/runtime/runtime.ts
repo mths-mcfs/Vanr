@@ -68,6 +68,7 @@ import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
 import { toolsFor } from "../integrations/tools";
 import {
+  admitIssueWork,
   releaseSessions,
   sessionScopesOfRun,
   settleSessionsOfEndedRuns,
@@ -1312,6 +1313,11 @@ export class AgentRuntime implements RuntimePort {
       const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
       if (await this.answerQuestion(q.id, text, row.authorId)) return live.runId;
     }
+    // An issue request joins only while its session is open, tied to this run in the same step.
+    if (!(await admitIssueWork(this.deps, row, live.runId))) {
+      await this.markHandled(live, [row.id], "canceled");
+      return live.runId;
+    }
     // In the inbox right with its handle, before any wait: a turn that ends meanwhile doesn't count it as heard.
     live.inbox.push(row);
     // An issue request that came with the run already going: its session is this run's.
@@ -1580,6 +1586,9 @@ export class AgentRuntime implements RuntimePort {
         archived = true;
         throw new RunCanceled();
       }
+      // An issue request whose session was taken back (before this run, or before a retry of its dispatch) calls
+      // no model: its work would run outside the session's cap.
+      if (!(await admitIssueWork(this.deps, live.trigger, live.runId))) throw new RunCanceled();
       const modelProvider = async (): Promise<ModelProvider> => {
         const p = await this.opts.providerFor(live.agent);
         if ("error" in p) throw new ModelError("auth", p.error);

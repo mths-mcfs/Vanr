@@ -50,6 +50,7 @@ ALTER TABLE "board_columns" ADD COLUMN "agent_id" text;--> statement-breakpoint
 ALTER TABLE "issues" ADD COLUMN "delegate" jsonb;--> statement-breakpoint
 ALTER TABLE "issues" ADD COLUMN "delegation" jsonb;--> statement-breakpoint
 ALTER TABLE "issues" ADD COLUMN "session_cap_usd" double precision;--> statement-breakpoint
+ALTER TABLE "issues" ADD COLUMN "delegation_rev" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "issues" ADD COLUMN "fields" jsonb DEFAULT '{}'::jsonb NOT NULL;--> statement-breakpoint
 ALTER TABLE "issues" ADD COLUMN "triage" jsonb;--> statement-breakpoint
 ALTER TABLE "issue_blocks" ADD CONSTRAINT "issue_blocks_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

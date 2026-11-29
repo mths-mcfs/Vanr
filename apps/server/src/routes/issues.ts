@@ -291,7 +291,7 @@ export function registerIssues(app: Hono<AppEnv>) {
       author: me$(me),
     });
     // An agent delegate starts working right away.
-    if (agent) await startSession(deps, { issue: row, agent, trigger: "create", by: me, delegation });
+    if (agent) await startSession(deps, { issue: row, agent, trigger: "create", by: me });
     return reply(c, me, row, 201);
   });
 
@@ -346,7 +346,7 @@ export function registerIssues(app: Hono<AppEnv>) {
     const updated = await updateIssue(deps, row, change, me$(me));
     // Ending the old sessions happens with the new one opening, under the issue's lock: an edit that lost a race
     // to a newer delegation ends nothing of it.
-    if (delegate === null) await endSessionsIfUndelegated(deps, row.id);
+    if (delegate === null) await endSessionsIfUndelegated(deps, updated);
     else if (agent) {
       // The same agent already working on it (moved to the column again): no second session.
       if (changesAgent || !(await hasOpenSession(deps.db, row.id, agent.id)))
@@ -485,9 +485,11 @@ export function registerIssues(app: Hono<AppEnv>) {
         try {
           await startSession(deps, { issue: row, agent, trigger: "mention", by: me });
         } catch (err) {
-          // The comment is saved either way; posting it again would repeat it.
-          if (!(err instanceof HttpError))
-            log.error("issue.mention_session_failed", { issueId: row.id, agentId: agent.id, err });
+          // The comment is saved either way; posting it again would repeat it. A refusal (the agent outside the
+          // issue's channel, one the person can't talk to) is logged too, as a refusal.
+          if (err instanceof HttpError)
+            log.info("issue.mention_session_refused", { issueId: row.id, agentId: agent.id, code: err.code });
+          else log.error("issue.mention_session_failed", { issueId: row.id, agentId: agent.id, err });
         }
       }
     }

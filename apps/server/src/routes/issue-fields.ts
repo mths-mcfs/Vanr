@@ -115,13 +115,29 @@ export function registerIssueFields(app: Hono<AppEnv>) {
         const known = new Set(options.map((o) => o.id));
         const bad = input.options.find((o) => o.id && !known.has(o.id));
         if (bad) throw new HttpError(400, "issue.field_options", "Unknown option", { option: bad.id ?? "" });
-        const listed = withIds(input.options);
+        // A label typed again comes back as the retired option of that label (its id, so its issues and views).
+        const sent = new Set(input.options.flatMap((o) => (o.id ? [o.id] : [])));
+        const back = new Map(options.filter((o) => o.retired && !sent.has(o.id)).map((o) => [o.label, o.id]));
+        const listed = withIds(
+          input.options.map((o) => {
+            const id = o.id ?? back.get(o.label);
+            back.delete(o.label);
+            return id ? { id, label: o.label } : o;
+          }),
+        );
         // A removed option retires: the issues that had it keep their value, including those of channels the
         // editor doesn't read. Sent again, it comes back.
         const ids = new Set(listed.map((o) => o.id));
         const retired = options
           .filter((o) => !ids.has(o.id))
           .map((o) => ({ id: o.id, label: o.label, retired: true }));
+        // The retired ones count in the limit: the list everyone loads doesn't grow without end.
+        if (listed.length + retired.length > MAX_OPTIONS)
+          throw new HttpError(
+            400,
+            "issue.field_options",
+            `At most ${MAX_OPTIONS} options, the retired ones counted`,
+          );
         await tx
           .update(issueFields)
           .set({ options: [...listed, ...retired] })

@@ -113,6 +113,8 @@ export const issues = pgTable(
     delegation: jsonb("delegation").$type<Record<string, string>>(),
     /** Spending cap of each agent session on this issue (US$); null = only the agent's monthly budget. */
     sessionCapUsd: doublePrecision("session_cap_usd"),
+    /** Goes up on every write of the delegate: a session opens only for the delegation written last. */
+    delegationRev: integer("delegation_rev").notNull().default(0),
     /** Values of the typed fields: field id → value (text, number, date, option, yes/no, link, person). */
     fields: jsonb("fields").$type<Record<string, string | number | boolean>>().notNull().default({}),
     /** The triage's suggestion (priority, labels, assignee, delegate, column) and its reason. */

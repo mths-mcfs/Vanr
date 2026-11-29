@@ -13803,6 +13803,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "delegation_rev": {
+          "name": "delegation_rev",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "fields": {
           "name": "fields",
           "type": "jsonb",

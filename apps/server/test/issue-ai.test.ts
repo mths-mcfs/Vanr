@@ -415,6 +415,22 @@ describe("the evidence and the check of a criterion", () => {
       const hidden = await image(ana, "salaries", secret);
       await ok(api(ana).evidence(issue.id, crit, [{ kind: "image", text: "the totals", fileId: hidden }]));
       const checked = await api(ana).check(issue.id, lia);
+      // A public channel's screenshot is read by the whole workspace: it feeds the check.
+      const town = await seedChannel(server, workspaceId, {
+        name: `hall${n}`,
+        visibility: "public",
+        members: [ana],
+      });
+      const open = await api(ana).create({ title: "Lobby screen", criteria: ["Shows the menu"] });
+      const shot = await image(ana, "lobby", town);
+      await ok(
+        api(ana).evidence(open.id, open.criteria[0]?.id ?? "", [
+          { kind: "image", text: "menu", fileId: shot },
+        ]),
+      );
+      expect((await api(ana).check(open.id, lia)).criteria[0]?.check?.reason).toContain(
+        "Saw 1 screenshot(s)",
+      );
       expect(checked.criteria[0]?.check?.reason.includes("screenshot(s)")).toBe(false);
     },
     SERVER_TEST_MS,
@@ -563,6 +579,17 @@ describe("triage with a suggestion and its reason", () => {
       const inside = await api(ana).create({ title: "Talk about layoffs", channelId: secret });
       expect((await ok<Issue>(api(ana).triage(inside.id, lia))).triage?.suggestion.labels).toEqual([
         "layoffs",
+      ]);
+      // A public channel is read by the whole workspace: its labels serve a workspace issue too.
+      const town = await seedChannel(server, workspaceId, {
+        name: `town${n}`,
+        visibility: "public",
+        members: [ana],
+      });
+      await api(ana).create({ title: "Open one", labels: ["roadmap"], channelId: town });
+      const shared = await api(beto).create({ title: "Plan the roadmap" });
+      expect((await ok<Issue>(api(beto).triage(shared.id, lia))).triage?.suggestion.labels).toEqual([
+        "roadmap",
       ]);
     },
     SERVER_TEST_MS,

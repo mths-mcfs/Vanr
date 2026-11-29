@@ -388,6 +388,47 @@ describe("organising many issues", () => {
     await waitFor(() => expect(app.server.work.issues[0]?.fields[id]).toBe("Hartley Mills"));
   });
 
+  test("an option taken off and typed again comes back with its own id, not a second one", async () => {
+    const server = newServer();
+    server.work.extras.fields.push({
+      id: "ifld_size",
+      workspaceId: "workspace_birchwood",
+      kind: "select",
+      name: "Size",
+      options: [
+        { id: "opt_s", label: "Small" },
+        { id: "opt_m", label: "Medium" },
+      ],
+    });
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await app.user.click(
+      within(await screen.findByRole("region", { name: "Fields" })).getByRole("button", {
+        name: "Manage the fields",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Manage the fields" });
+    const options = within(dialog).getByRole("textbox", { name: "Options of Size" });
+    const stored = () => app.server.work.extras.fields[0]?.options.map((o) => [o.id, o.retired === true]);
+    await app.user.clear(options);
+    await app.user.type(options, "Small");
+    await app.user.tab();
+    await waitFor(() =>
+      expect(stored()).toEqual([
+        ["opt_s", false],
+        ["opt_m", true],
+      ]),
+    );
+    await app.user.clear(options);
+    await app.user.type(options, "Small, Medium");
+    await app.user.tab();
+    await waitFor(() =>
+      expect(stored()).toEqual([
+        ["opt_s", false],
+        ["opt_m", false],
+      ]),
+    );
+  });
+
   test("renaming a select's option keeps it, and the issues keep their value in it", async () => {
     const server = newServer();
     server.work.extras.fields.push({
