@@ -4,9 +4,9 @@
 import { Outlet, useParams } from "@tanstack/react-router";
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
-import { AgentSigil, Banner, Button, Drawer, DrawerContent, Icon, Kbd } from "@vanr/ui";
+import { AgentLookProvider, AgentSigil, Banner, Button, Drawer, DrawerContent, Icon, Kbd } from "@vanr/ui";
 import { Menu, PanelLeft, Search } from "lucide-react";
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../app/context.tsx";
 import { AppLink, useGo } from "../app/navigation.tsx";
@@ -50,9 +50,21 @@ export function Frame() {
   if (workspace === undefined) return <NoAccess />;
   return (
     <WorkspaceRealtime workspaceId={workspace.id}>
-      <FrameBody me={me} workspace={workspace} />
+      <AgentLooks workspaceId={workspace.id}>
+        <FrameBody me={me} workspace={workspace} />
+      </AgentLooks>
     </WorkspaceRealtime>
   );
+}
+
+/** Every sigil in the workspace draws an agent's stored look from the agent list the frame keeps. */
+function AgentLooks({ workspaceId, children }: { workspaceId: string; children: ReactNode }) {
+  const agents = useApiQuery("listAgents", { workspaceId }, { staleTime: AGENTS_FRESH_MS });
+  const lookOf = useMemo(() => {
+    const looks = new Map((agents.data ?? []).map((agent) => [agent.id, agent.appearance]));
+    return (agentId: string) => looks.get(agentId);
+  }, [agents.data]);
+  return <AgentLookProvider lookOf={lookOf}>{children}</AgentLookProvider>;
 }
 
 function NoAccess() {

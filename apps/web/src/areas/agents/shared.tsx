@@ -1,7 +1,7 @@
 // What the agents area shares: what the signed-in person may do with an agent, the limits the server
-// checks, the roles and appearance choices, and the small blocks every agent screen draws (a titled
-// section, its loading and failed states, the toast a change leaves).
-import { type Agent, type AgentAppearance, type AgentRole, can, type Role } from "@vanr/contract";
+// checks, the roles, and the small blocks every agent screen draws (a titled section, its loading and
+// failed states, the toast a change leaves).
+import { type Agent, type AgentRole, can, type Role } from "@vanr/contract";
 import { Button, ErrorState, Skeleton, useToast } from "@vanr/ui";
 import type { ReactNode } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
@@ -36,18 +36,6 @@ export const ROLES = [
   "people",
   "custom",
 ] as const satisfies readonly AgentRole[];
-
-/** The appearance choices offered here. The server takes any short word; drawing them is the shell's. */
-export const COLORS = ["teal", "cobalt", "amber", "rose", "violet", "moss"] as const;
-export const EYES = ["dots", "round", "sleepy", "wink"] as const;
-export const ADORNMENTS = ["none", "antenna", "halo", "leaf", "crown"] as const;
-
-const pick = <T,>(list: readonly T[], random: () => number): T =>
-  list[Math.floor(random() * list.length) % list.length] as T;
-
-export function randomAppearance(random: () => number = Math.random): AgentAppearance {
-  return { color: pick(COLORS, random), eyes: pick(EYES, random), adornment: pick(ADORNMENTS, random) };
-}
 
 /** A handle from a name: no accents, lowercase, words joined by a hyphen, at most 32 characters. */
 export function handleFromName(name: string): string {

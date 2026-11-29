@@ -220,6 +220,10 @@
     --_size: 2.25rem;
   }
 
+  .vr-sigil--xl {
+    --_size: 4rem;
+  }
+
   .vr-avatar {
     border-radius: 50%;
     background-color: var(--vr-bg-active);
@@ -273,6 +277,98 @@
 
   .vr-sigil--sm svg {
     stroke-width: 2.75;
+  }
+
+  /* A face: the body is drawn in the svg, so the tile itself gets out of the way. */
+  .vr-sigil--face {
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
+    color: var(--_ink);
+    overflow: visible;
+  }
+
+  .vr-sigil--face svg {
+    --_line: var(--_ink);
+    --_fill: var(--_wash);
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    stroke-width: 1.5;
+  }
+
+  .vr-sigil--sm.vr-sigil--face svg {
+    stroke-width: 1.75;
+  }
+
+  .vr-sigil--xl.vr-sigil--face svg {
+    stroke-width: 1.25;
+  }
+
+  /* Working: the face is lit, its body filled with the ink and its features drawn in the wash. */
+  .vr-sigil--face[data-working] {
+    background-color: transparent;
+    color: var(--_ink);
+  }
+
+  .vr-sigil--face[data-working] svg {
+    --_line: var(--_wash);
+    --_fill: var(--_ink);
+  }
+
+  .vr-face-line {
+    fill: none;
+    stroke: var(--_line);
+  }
+
+  .vr-face-solid {
+    fill: var(--_line);
+    stroke: var(--_line);
+  }
+
+  .vr-face-patch {
+    fill: var(--_fill);
+    stroke: var(--_line);
+  }
+
+  .vr-sigil--face[data-tone="teal"] {
+    --_ink: var(--vr-agent-teal-ink);
+    --_wash: var(--vr-agent-teal-wash);
+  }
+
+  .vr-sigil--face[data-tone="cobalt"] {
+    --_ink: var(--vr-agent-cobalt-ink);
+    --_wash: var(--vr-agent-cobalt-wash);
+  }
+
+  .vr-sigil--face[data-tone="amber"] {
+    --_ink: var(--vr-agent-amber-ink);
+    --_wash: var(--vr-agent-amber-wash);
+  }
+
+  .vr-sigil--face[data-tone="rose"] {
+    --_ink: var(--vr-agent-rose-ink);
+    --_wash: var(--vr-agent-rose-wash);
+  }
+
+  .vr-sigil--face[data-tone="violet"] {
+    --_ink: var(--vr-agent-violet-ink);
+    --_wash: var(--vr-agent-violet-wash);
+  }
+
+  .vr-sigil--face[data-tone="moss"] {
+    --_ink: var(--vr-agent-moss-ink);
+    --_wash: var(--vr-agent-moss-wash);
+  }
+
+  .vr-sigil--face[data-tone="clay"] {
+    --_ink: var(--vr-agent-clay-ink);
+    --_wash: var(--vr-agent-clay-wash);
+  }
+
+  .vr-sigil--face[data-tone="ink"] {
+    --_ink: var(--vr-agent-ink-ink);
+    --_wash: var(--vr-agent-ink-wash);
   }
 
   /* Status badge: tone, glyph and outline together, so status never rests on color alone. */

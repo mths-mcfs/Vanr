@@ -14,7 +14,7 @@ test("adicionar um agente, em português", async () => {
   await screen.findByRole("form", { name: "Etapa 2 de 6: Nome" });
   await app.user.type(screen.getByLabelText("Nome"), "Ledger");
   expect(screen.getByText("Esse identificador já está em uso. Escolha outro.")).toBeDefined();
-  expect(screen.getByRole("button", { name: "Me surpreenda" })).toBeDefined();
+  expect(screen.getByRole("button", { name: "Sortear" })).toBeDefined();
 });
 
 test("o perfil e o laboratório, em português", async () => {

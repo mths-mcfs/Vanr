@@ -207,6 +207,21 @@ describe("a channel", () => {
     expect(screen.queryByText("Wrong price list") === null).toBe(true);
   });
 
+  test("an agent's post carries the face it was given, the same one the agent list shows", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined)
+      scout.appearance = { color: "clay", eyes: "happy", adornment: "crown", body: "round" };
+    server.state.messages.push(
+      message({ id: "msg_face", author: { type: "agent", id: "agt_scout" }, body: "Price list is up" }),
+    );
+    await open("/channel/ch_general", "usr_tomas", server);
+    const post = (await screen.findByText("Price list is up")).closest("article, li");
+    await waitFor(() =>
+      expect(post !== null && post.querySelector('.vr-sigil[data-tone="clay"]') !== null).toBe(true),
+    );
+  });
+
   test("someone reading a public channel they have not joined gets a way in instead of the composer", async () => {
     const server = newServer();
     const design = server.state.channels.find((channel) => channel.id === "ch_design");

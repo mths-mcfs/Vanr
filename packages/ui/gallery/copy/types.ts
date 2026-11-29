@@ -14,6 +14,7 @@ export type SectionId =
   | "tabs"
   | "feedback"
   | "identity"
+  | "faces"
   | "status"
   | "surfaces"
   | "loading"
@@ -119,6 +120,8 @@ export type Copy = {
   /** Empty state section. */
   emptyRoutines: { heading: string; explanation: string; createButton: string };
   /** The parts the app frame is built from: lit sigil, failed view, banner, drawer, choice menu. */
+  /** Faces section: the name of each part of a look. */
+  faceParts: Record<"body" | "color" | "eyes" | "mouth" | "adornment" | "extra", string>;
   frameParts: {
     workingName: (agent: string) => string;
     workingCaption: string;

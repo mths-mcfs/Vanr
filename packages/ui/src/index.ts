@@ -1,5 +1,19 @@
-export { AgentSigil, type AgentSigilProps, sigilPath } from "./components/AgentSigil.tsx";
+export { AgentLookProvider, AgentSigil, type AgentSigilProps, sigilPath } from "./components/AgentSigil.tsx";
 export { Avatar, type AvatarProps, type AvatarSize, initials } from "./components/Avatar.tsx";
+export {
+  AGENT_ADORNMENTS,
+  AGENT_BODIES,
+  AGENT_COLORS,
+  AGENT_EXTRAS,
+  AGENT_EYES,
+  AGENT_MOUTHS,
+  type AgentLook,
+  LOOK_PARTS,
+  type LookPart,
+  normalizeLook,
+  randomLook,
+  sameLook,
+} from "./components/agentLook.ts";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./components/Button.tsx";
 export { Callout, type CalloutProps } from "./components/Callout.tsx";
 export { Chip, type ChipProps } from "./components/Chip.tsx";
