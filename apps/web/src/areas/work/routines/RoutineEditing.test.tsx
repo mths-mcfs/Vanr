@@ -138,6 +138,25 @@ describe("editing a routine", () => {
     expect(sent?.params.target).toEqual(target);
   });
 
+  test("a debate target stays the one the editor opened after the list reads a new one", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const target = { kind: "debate" as const, agentIds: ["agt_scout", "agt_tally"], roundLimit: 3 };
+    if (digest !== undefined) digest.target = target;
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    if (digest !== undefined) digest.target = { kind: "file" };
+    await act(() => app.runtime.queryClient.invalidateQueries());
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "listRoutines").length).toBeGreaterThan(1),
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    expect(await screen.findByText("Draft of Morning digest saved")).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "saveRoutineDraft")?.params.target).toEqual(
+      target,
+    );
+  });
+
   test("a version published while the editor is open isn't overwritten after the list reads it", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
     const dialog = await openEditor(app, "Morning digest");

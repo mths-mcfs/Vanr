@@ -165,8 +165,9 @@ export function RoutineEditor({
     start === undefined ? [draftOf("schedule")] : start.triggers.map((each) => draftOf(kindOf(each), each)),
   );
   const startTarget = start?.target;
-  const keptTarget =
-    startTarget?.kind === "debate" || startTarget?.kind === "conversation" ? startTarget : undefined;
+  const [keptTarget] = useState(() =>
+    startTarget?.kind === "debate" || startTarget?.kind === "conversation" ? startTarget : undefined,
+  );
   const [targetKind, setTargetKind] = useState<TargetKind>(
     keptTarget !== undefined
       ? "kept"
