@@ -46,7 +46,7 @@ import {
   useMyId,
   useOutcome,
 } from "./shared.tsx";
-import { ViewBar } from "./Views.tsx";
+import { ALL_ISSUES, ViewBar } from "./Views.tsx";
 
 const OWNERS = ["all", "agents", "people", "mine", "unassigned"] as const;
 type Owner = (typeof OWNERS)[number];
@@ -110,6 +110,8 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   const q = useSettled(text.trim(), SEARCH_PAUSE_MS);
   const [view, setView] = useState<"board" | "list" | "sessions">("board");
   const [filter, setFilter] = useState<IssueFilter>(EMPTY_FILTER);
+  // The saved view lives with its filter, here: the bar goes away on "My sessions" and comes back.
+  const [viewId, setViewId] = useState(ALL_ISSUES);
   const [selected, setSelected] = useState<string | null>(null);
   const [peek, setPeek] = useState(false);
   const [help, setHelp] = useState(false);
@@ -348,6 +350,8 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
               </fieldset>
               <ViewBar
                 workspaceId={workspaceId}
+                viewId={viewId}
+                onView={setViewId}
                 filter={filter}
                 onFilter={setFilter}
                 ctx={{ fields: fields.data ?? [], columns: allColumns, actors }}
@@ -467,7 +471,10 @@ function Peek({
   if (issue.isPending) return <PartLoading />;
   if (issue.isError && issue.data === undefined)
     return <PartError title={t("issue.failed")} error={issue.error} onRetry={() => void issue.refetch()} />;
-  return <IssueDetail workspaceId={workspaceId} issue={issue.data} peek onClose={onClose} />;
+  // Keyed by the issue: switching the peek to another one starts its editors afresh.
+  return (
+    <IssueDetail key={issue.data.id} workspaceId={workspaceId} issue={issue.data} peek onClose={onClose} />
+  );
 }
 
 /** "My sessions": the open ones on top, the ended ones after. */

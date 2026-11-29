@@ -88,6 +88,8 @@ function EvidenceDialog({
   const set = (at: number, patch: Partial<Draft>) =>
     setItems((now) => now.map((item, index) => (index === at ? { ...item, ...patch } : item)));
   const invalid = items.some(invalidEvidence);
+  // While the save is on its way the rows hold still: what it sends is what the dialog closes on.
+  const saving = save.isPending;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -132,6 +134,7 @@ function EvidenceDialog({
               <Select
                 aria-label={t("evidence.kind")}
                 value={item.kind}
+                disabled={saving}
                 onValueChange={(kind) => {
                   const known = EVIDENCE_KINDS.find((each) => each === kind);
                   if (known !== undefined)
@@ -149,6 +152,7 @@ function EvidenceDialog({
                   aria-label={t("evidence.text.test")}
                   rows={4}
                   value={item.text}
+                  disabled={saving}
                   maxLength={EVIDENCE_TEXT_MAX.test}
                   onChange={(event) => set(at, { text: event.target.value })}
                 />
@@ -157,6 +161,7 @@ function EvidenceDialog({
                   aria-label={t(`evidence.text.${item.kind}`)}
                   placeholder={t(`evidence.text.${item.kind}`)}
                   value={item.text}
+                  disabled={saving}
                   maxLength={EVIDENCE_TEXT_MAX[item.kind]}
                   onChange={(event) => set(at, { text: event.target.value })}
                 />
@@ -170,7 +175,7 @@ function EvidenceDialog({
                     type="file"
                     accept="image/png,image/jpeg,image/gif,image/webp"
                     aria-label={t("evidence.file")}
-                    disabled={upload.isPending}
+                    disabled={upload.isPending || saving}
                     onChange={(event) => {
                       const file = event.target.files?.[0];
                       if (file === undefined) return;
@@ -194,7 +199,7 @@ function EvidenceDialog({
                 icon={<X size={14} />}
                 aria-label={t("evidence.remove", { n: at + 1 })}
                 // An upload lands on its row by place: no row leaves while one is on its way.
-                disabled={upload.isPending}
+                disabled={upload.isPending || saving}
                 onClick={() => setItems((now) => now.filter((_, index) => index !== at))}
               />
             </li>
@@ -203,7 +208,7 @@ function EvidenceDialog({
         <Button
           variant="ghost"
           icon={<Plus size={14} />}
-          disabled={items.length >= EVIDENCE_MAX}
+          disabled={items.length >= EVIDENCE_MAX || saving}
           onClick={() => setItems([...items, { kind: "link", text: "" }])}
         >
           {t("evidence.add")}
@@ -335,6 +340,8 @@ export function Criteria({
 
   if (draft !== null) {
     const tooLong = draft.some((each) => each.text.trim().length > CRITERION_MAX);
+    // While the save is on its way the draft holds still: what it sends is what the editor closes on.
+    const saving = replace.isPending;
     return (
       <section className="work-section" aria-label={t("issue.criteria")}>
         <h2 className="page__heading">{t("issue.criteria")}</h2>
@@ -344,6 +351,7 @@ export function Criteria({
               <Input
                 aria-label={t("criteria.n", { n: at + 1 })}
                 value={each.text}
+                disabled={saving}
                 maxLength={CRITERION_MAX}
                 onChange={(event) =>
                   setDraft(
@@ -356,6 +364,7 @@ export function Criteria({
                 size="sm"
                 icon={<X size={14} />}
                 aria-label={t("criteria.remove", { n: at + 1 })}
+                disabled={saving}
                 onClick={() => setDraft(draft.filter((_, index) => index !== at))}
               />
             </li>
@@ -365,12 +374,12 @@ export function Criteria({
           <Button
             variant="ghost"
             icon={<Plus size={14} />}
-            disabled={draft.length >= CRITERIA_MAX}
+            disabled={draft.length >= CRITERIA_MAX || saving}
             onClick={() => setDraft([...draft, { text: "" }])}
           >
             {t("criteria.add")}
           </Button>
-          <Button variant="ghost" onClick={() => setDraft(null)}>
+          <Button variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
             {common("action.cancel")}
           </Button>
           <Button

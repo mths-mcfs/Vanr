@@ -515,10 +515,15 @@ function useActivityLine(actors: Actors) {
         return t("event.parent", { who });
       case "unparent":
         return t("event.unparent", { who });
+      // A blocker kept to a channel this issue isn't comes without its number.
       case "blocked_by":
-        return t("event.blocked_by", { who, number: text("number") });
+        return text("number") === ""
+          ? t("event.blocked_by_private", { who })
+          : t("event.blocked_by", { who, number: text("number") });
       case "unblocked_by":
-        return t("event.unblocked_by", { who, number: text("number") });
+        return text("number") === ""
+          ? t("event.unblocked_by_private", { who })
+          : t("event.unblocked_by", { who, number: text("number") });
       case "criteria":
         return t("event.criteria", { who });
       case "evidence":

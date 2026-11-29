@@ -142,6 +142,8 @@ export default {
   "event.unparent": "{who} tirou de baixo da outra tarefa",
   "event.blocked_by": "{who} marcou como bloqueada pela #{number}",
   "event.unblocked_by": "{who} disse que a #{number} não bloqueia mais",
+  "event.blocked_by_private": "{who} marcou como bloqueada por uma tarefa privada",
+  "event.unblocked_by_private": "{who} disse que uma tarefa privada não bloqueia mais",
   "event.criteria": "{who} editou os critérios",
   "event.evidence": "{who} mudou a evidência de “{text}”",
   "event.criteria_checked": "{who} pediu a conferência dos critérios: {passed} de {total} atendidos",
@@ -193,6 +195,8 @@ export default {
   "new.subOf": "Embaixo da #{number} {title}",
   "new.subIssues": "Sub-tarefas para criar junto",
   "new.subCriteria": { one: "{count} critério", other: "{count} critérios" },
+  "new.parentMade":
+    "#{number} já foi criada com estes dados. Enviar de novo só cria as sub-tarefas que faltam.",
 
   "issue.assigneeHint": "A pessoa dona da tarefa.",
   "issue.delegate": "Delegada a",

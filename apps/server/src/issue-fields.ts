@@ -107,18 +107,38 @@ export async function mergeFieldValues(
   return out;
 }
 
-/** The fields that changed (for the timeline), with their current names. */
-export async function changedFieldNames(
+/** Field values over the current ones: `null` clears a field, the rest set it. */
+export function patchFields(
+  current: Record<string, IssueFieldValue>,
+  patch: Record<string, IssueFieldValue | null>,
+): Record<string, IssueFieldValue> {
+  const out = { ...current };
+  for (const [id, v] of Object.entries(patch)) {
+    if (v === null) delete out[id];
+    else out[id] = v;
+  }
+  return out;
+}
+
+/**
+ * Checks the values sent for an edit: a field that isn't the workspace's answers 400, each value is read for its
+ * field's kind. Answers them (`null` kept, it clears) with the fields' names, for `patchFields` under the lock.
+ */
+export async function checkFieldPatch(
   db: Db,
   workspaceId: string,
-  before: Record<string, IssueFieldValue>,
-  after: Record<string, IssueFieldValue>,
-): Promise<string[]> {
-  const ids = new Set([...Object.keys(before), ...Object.keys(after)]);
-  const changed = [...ids].filter((id) => before[id] !== after[id]);
-  if (changed.length === 0) return [];
-  const names = new Map((await fieldsOf(db, workspaceId)).map((f) => [f.id, f.name]));
-  return changed.flatMap((id) => names.get(id) ?? []);
+  input: Record<string, unknown>,
+): Promise<{ values: Record<string, IssueFieldValue | null>; names: Record<string, string> }> {
+  const defs = new Map((await fieldsOf(db, workspaceId)).map((f) => [f.id, f]));
+  const values: Record<string, IssueFieldValue | null> = {};
+  const names: Record<string, string> = {};
+  for (const [id, raw] of Object.entries(input)) {
+    const def = defs.get(id);
+    if (!def) throw new HttpError(400, "issue.field_unknown", "That field doesn't exist", { field: id });
+    values[id] = raw === null ? null : await valueFor(db, workspaceId, def, raw);
+    names[id] = def.name;
+  }
+  return { values, names };
 }
 
 export const fieldValuesSchema = z.record(

@@ -55,29 +55,30 @@ const issueOf = (c: Ctx, me: WorkspaceMember) => issueSeenBy(c.get("deps").db, m
 
 /**
  * Rewrites the criteria from the issue as it is now, locked, so an edit made while this request waited (on a file
- * check, on the model) isn't lost. `edit` answers null when there is nothing to change.
+ * check, on the model) isn't lost. `edit` answers null when there is nothing to change; the issue as read under
+ * the lock comes back either way.
  */
 async function editCriteria(
   c: Ctx,
   row: IssueRow,
   edit: (criteria: IssueRow["criteria"]) => IssueRow["criteria"] | null,
-): Promise<IssueRow | null> {
+): Promise<{ row: IssueRow; changed: boolean }> {
   const deps = c.get("deps");
-  const updated = await deps.db.transaction(async (tx) => {
+  const result = await deps.db.transaction(async (tx) => {
     const [current] = await tx.select().from(issues).where(eq(issues.id, row.id)).for("no key update");
     if (!current) throw notFound("Issue not found");
     const criteria = edit(current.criteria);
-    if (criteria === null) return null;
+    if (criteria === null) return { row: current, changed: false };
     const [next] = await tx
       .update(issues)
       .set({ criteria, updatedAt: deps.now() })
       .where(eq(issues.id, row.id))
       .returning();
     if (!next) throw notFound("Issue not found");
-    return next;
+    return { row: next, changed: true };
   });
-  if (updated !== null) await publishIssue(deps, row.id);
-  return updated;
+  if (result.changed) await publishIssue(deps, row.id);
+  return result;
 }
 
 async function save(c: Ctx, me: WorkspaceMember, row: IssueRow, set: Partial<typeof issues.$inferInsert>) {
@@ -112,14 +113,14 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     for (const e of evidence)
       if (e.kind === "image") await fileFor(deps.db, me.workspaceId, e.fileId, me$(me));
     const next: CriterionEvidence[] = evidence;
-    const updated = await editCriteria(c, row, (criteria) => {
+    const saved = await editCriteria(c, row, (criteria) => {
       const now = criteria.find((x) => x.id === id);
       if (!now) throw notFound("Criterion not found");
       if (JSON.stringify(next) === JSON.stringify(now.evidence ?? [])) return null;
       const { check: _old, ...rest } = now;
       return criteria.map((x) => (x.id === id ? { ...rest, evidence: next } : x));
     });
-    if (updated === null) return c.json(await toIssue(deps, me, row));
+    if (!saved.changed) return c.json(await toIssue(deps, me, saved.row));
     await logEvent(deps, {
       issueId: row.id,
       author: me$(me),
@@ -127,7 +128,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
       text: `attached evidence to "${crit.text}"`,
       vars: { text: crit.text },
     });
-    return c.json(await toIssue(deps, me, updated));
+    return c.json(await toIssue(deps, me, saved.row));
   });
 
   app.post(`${WORKSPACE}/issues/:issueId/criteria/check`, async (c) => {
@@ -142,7 +143,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     let total = 0;
     let passed = 0;
     // A criterion edited while the model thought doesn't get the check of the old text.
-    const updated = await editCriteria(c, row, (criteria) => {
+    const saved = await editCriteria(c, row, (criteria) => {
       total = 0;
       passed = 0;
       return criteria.map((x) => {
@@ -160,7 +161,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
       text: `checked the criteria: ${passed} of ${total} pass`,
       vars: { passed, total },
     });
-    return c.json(await toIssue(deps, me, updated ?? row));
+    return c.json(await toIssue(deps, me, saved.row));
   });
 
   app.post(`${WORKSPACE}/issues/:issueId/triage`, async (c) => {

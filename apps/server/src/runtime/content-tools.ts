@@ -571,21 +571,27 @@ const createIssueTool = defineStored({
         author: self(ctx),
       }),
     );
-    if (input.assignToMe) {
-      await sessionForRun(ctx.deps, {
-        issue: row,
-        agentId: ctx.agent.id,
-        runId: ctx.runId,
-        channelId: ctx.channel.id,
-        requestedBy: ctx.trigger?.authorId ?? null,
-      });
-      await publishIssue(ctx.deps, row.id);
-    }
+    // The receipt first: the issue exists, so the person can undo it whatever happens to the session.
     await ctx.recordAction({
       kind: "issue_opened",
       target: { type: "issue", id: row.id, number: row.number, title: row.title },
       params: { columnId: row.columnId },
     });
+    if (input.assignToMe) {
+      try {
+        await sessionForRun(ctx.deps, {
+          issue: row,
+          agentId: ctx.agent.id,
+          runId: ctx.runId,
+          channelId: ctx.channel.id,
+          requestedBy: ctx.trigger?.authorId ?? null,
+        });
+        await publishIssue(ctx.deps, row.id);
+      } catch (err) {
+        log.error("issue.session_open_failed", { issueId: row.id, runId: ctx.runId, err });
+        return `Created issue #${row.number}, but its session didn't open: it is delegated to you without one.`;
+      }
+    }
     return `Created issue #${row.number}.`;
   },
 });

@@ -93,12 +93,16 @@ export function ruleMatches(issue: Issue, rule: IssueFilterRule): boolean {
   }
 }
 
-/** The whole filter: `all` needs every rule, `any` one; an empty group lets everything through. */
-export function matches(issue: Issue, filter: IssueFilter): boolean {
-  if (filter.rules.length === 0) return true;
+/** A group: `all` needs every rule, `any` one (so an empty `any` group holds for nothing). */
+function groupMatches(issue: Issue, group: IssueFilter): boolean {
   const holds = (rule: IssueFilterRule | IssueFilter) =>
-    isGroup(rule) ? matches(issue, rule) : ruleMatches(issue, rule);
-  return filter.match === "all" ? filter.rules.every(holds) : filter.rules.some(holds);
+    isGroup(rule) ? groupMatches(issue, rule) : ruleMatches(issue, rule);
+  return group.match === "all" ? group.rules.every(holds) : group.rules.some(holds);
+}
+
+/** The whole filter: an empty one is no filter and lets everything through; otherwise its groups judge. */
+export function matches(issue: Issue, filter: IssueFilter): boolean {
+  return filter.rules.length === 0 || groupMatches(issue, filter);
 }
 
 /** A rule still being filled in (no value yet) filters nothing: it is left out before judging and saving. */

@@ -36,14 +36,16 @@ export function useReason() {
 /** The five fields of a delegation limit: what the agent aims at, where it may act and when it calls someone. */
 export function DelegationFields({
   value,
+  disabled = false,
   onChange,
 }: {
   value: DelegationLimit;
+  disabled?: boolean;
   onChange: (next: DelegationLimit) => void;
 }) {
   const t = useMessages("work");
   return (
-    <fieldset className="work-delegation">
+    <fieldset className="work-delegation" disabled={disabled}>
       <legend className="work-delegation__title">{t("delegation.title")}</legend>
       <p className="page__muted">{t("delegation.help")}</p>
       {DELEGATION_KEYS.map((key) => (
@@ -296,14 +298,16 @@ export function SessionPanel({
 }) {
   const t = useMessages("work");
   const sessions = useApiQuery("listIssueSessions", { workspaceId, issueId: issue.id });
-  if (issue.delegate === null && (sessions.data?.length ?? 0) === 0) return null;
+  const failed = sessions.isError && sessions.data === undefined;
+  // Without a delegate the panel shows only past sessions, but a read that failed still says so.
+  if (issue.delegate === null && !failed && (sessions.data?.length ?? 0) === 0) return null;
   const [latest, ...older] = sessions.data ?? [];
   return (
     <section className="work-section" aria-label={t("session.title")}>
       <h2 className="page__heading">{t("session.title")}</h2>
       {sessions.isPending ? (
         <PartLoading />
-      ) : sessions.isError && sessions.data === undefined ? (
+      ) : failed ? (
         <PartError
           title={t("session.failedToLoad")}
           error={sessions.error}

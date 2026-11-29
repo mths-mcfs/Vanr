@@ -31,6 +31,14 @@ const { messages, members, users, agents } = schema;
 const fence = (s: string) => s.replace(/<(\/?\s*(?:conversation|evidence|issue)\b)/gi, "‹$1");
 const cut = (s: string, n: number) => fence(s.length > n ? `${s.slice(0, n)} …` : s);
 
+/** An active agent of the workspace the person may talk to: the one that does an AI job on an issue. */
+async function consultable(deps: AppDeps, me: WorkspaceMember, agentId: string) {
+  const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
+  if (agent.archivedAt) throw notFound("Agent not found");
+  await requireCanTalk(deps.db, agent, me.userId);
+  return agent;
+}
+
 /** The answer's first JSON object (the model sometimes writes around it). */
 function jsonOf(text: string): unknown {
   const start = text.indexOf("{");
@@ -57,9 +65,7 @@ async function callJson<T>(
     images?: { mediaType: ImageMediaType; data: string }[];
   },
 ): Promise<T> {
-  const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
-  if (agent.archivedAt) throw notFound("Agent not found");
-  await requireCanTalk(deps.db, agent, me.userId);
+  const agent = await consultable(deps, me, agentId);
   const res = await deps.runtime.complete({
     agent,
     initiatedBy: me.userId,
@@ -172,13 +178,14 @@ export async function draftSpec(
     }
     return name;
   };
+  // From the newest back, so a busy conversation keeps the part that was picked; then in reading order.
   const lines: string[] = [];
   let total = 0;
-  for (const m of rows) {
+  for (const m of [...rows].reverse()) {
     const text = `${await nameOf({ type: m.authorKind, id: m.authorId })}: ${cut(m.body, 2000)}`;
     if (total + text.length > SPEC_LIMITS.chars) break;
     total += text.length;
-    lines.push(text);
+    lines.unshift(text);
   }
   const { spec } = await callJson(deps, me, input.agentId, {
     system: SPEC_SYSTEM,
@@ -256,6 +263,8 @@ export async function checkCriteria(
   issue: IssueRow,
   agentId: string,
 ): Promise<Criterion[]> {
+  // Checked even when no criterion has evidence (no model call): it signs the check.
+  await consultable(deps, me, agentId);
   const at = deps.now().toISOString();
   const withEvidence = issue.criteria.filter((c) => (c.evidence ?? []).length > 0);
   const verdicts = new Map<string, { passes: boolean; reason: string }>();

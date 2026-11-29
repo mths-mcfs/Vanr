@@ -37,7 +37,13 @@ import {
   useOutcome,
 } from "./shared.tsx";
 
-type Draft = { title: string; text: string; subIssues?: { title: string; criteria: string[] }[] };
+type Draft = {
+  title: string;
+  text: string;
+  subIssues?: { title: string; criteria: string[] }[];
+  /** The conversation's channel: the issue (and its sub-issues) is born in it, and a private one stays private. */
+  channelId?: string;
+};
 
 export function NewIssueDialog({
   workspaceId,
@@ -80,6 +86,10 @@ export function NewIssueDialog({
   // What a try already made: sending again after a sub-issue failed doesn't make the issue (or a sub) twice.
   const made = useRef<{ id: string; number: number } | null>(null);
   const madeSubs = useRef(new Set<number>());
+  // Once the issue is made its fields lock: sending again only makes the sub-issues left, never edits it.
+  const [madeNumber, setMadeNumber] = useState<number | null>(null);
+  const locked = madeNumber !== null;
+  const channel = initial?.channelId === undefined ? {} : { channelId: initial.channelId };
   const create = useApiMutation("createIssue", {
     invalidates: () => [
       { method: "listIssues", args: { workspaceId } },
@@ -115,14 +125,16 @@ export function NewIssueDialog({
           delegate: agent,
           delegation: agent === null ? null : cleanDelegation(delegation),
           ...(parent !== undefined && { parentId: parent.id }),
+          ...channel,
         },
       });
       const issue = made.current;
+      setMadeNumber(issue.number);
       for (const [at, sub] of subs.entries()) {
         if (!sub.keep || madeSubs.current.has(at)) continue;
         await create.mutateAsync({
           workspaceId,
-          body: { title: sub.title, criteria: sub.criteria, parentId: issue.id },
+          body: { title: sub.title, criteria: sub.criteria, parentId: issue.id, ...channel },
         });
         madeSubs.current.add(at);
       }
@@ -172,6 +184,7 @@ export function NewIssueDialog({
             <Input
               value={title}
               maxLength={TITLE_MAX}
+              disabled={locked}
               autoFocus
               onChange={(event) => setTitle(event.target.value)}
             />
@@ -185,7 +198,12 @@ export function NewIssueDialog({
             }
             {...(problem !== undefined && { error: problem })}
           >
-            <Textarea rows={7} value={text} onChange={(event) => setText(event.target.value)} />
+            <Textarea
+              rows={7}
+              value={text}
+              disabled={locked}
+              onChange={(event) => setText(event.target.value)}
+            />
           </Field>
           {subs.length > 0 && (
             <fieldset className="work-form__subs">
@@ -207,7 +225,7 @@ export function NewIssueDialog({
           )}
           <div className="work-form__row">
             <Field label={t("new.column")}>
-              <Select value={columnId} onValueChange={setColumnId}>
+              <Select value={columnId} disabled={locked} onValueChange={setColumnId}>
                 {open.map((column) => (
                   <SelectItem key={column.id} value={column.id}>
                     {columnName(column)}
@@ -218,6 +236,7 @@ export function NewIssueDialog({
             <Field label={t("new.priority")}>
               <Select
                 value={priority}
+                disabled={locked}
                 onValueChange={(value) => setPriority(PRIORITIES.find((level) => level === value) ?? "none")}
               >
                 {PRIORITIES.map((level) => (
@@ -230,7 +249,7 @@ export function NewIssueDialog({
           </div>
           <div className="work-form__row">
             <Field label={t("new.assignee")} hint={t("new.assigneeHint")}>
-              <Select value={assignee} onValueChange={setAssignee}>
+              <Select value={assignee} disabled={locked} onValueChange={setAssignee}>
                 <SelectItem value={NOBODY}>{t("nobody")}</SelectItem>
                 {actors.people.map((person) => (
                   <SelectItem key={person.id} value={person.id}>
@@ -240,7 +259,7 @@ export function NewIssueDialog({
               </Select>
             </Field>
             <Field label={t("new.delegate")} hint={t("new.delegateHint")}>
-              <Select value={delegate} onValueChange={setDelegate}>
+              <Select value={delegate} disabled={locked} onValueChange={setDelegate}>
                 <SelectItem value={NOBODY}>{t("issue.noAgent")}</SelectItem>
                 {actors.reachable.map((agent) => (
                   <SelectItem key={agent.id} value={agent.id}>
@@ -250,7 +269,12 @@ export function NewIssueDialog({
               </Select>
             </Field>
           </div>
-          {delegate !== NOBODY && <DelegationFields value={delegation} onChange={setDelegation} />}
+          {delegate !== NOBODY && (
+            <DelegationFields value={delegation} disabled={locked} onChange={setDelegation} />
+          )}
+          {madeNumber !== null && (
+            <Callout tone="info">{t("new.parentMade", { number: madeNumber })}</Callout>
+          )}
           {create.isError && (
             <Callout tone="danger" role="alert">
               {describe(create.error)}

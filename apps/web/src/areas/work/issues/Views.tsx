@@ -40,7 +40,40 @@ import {
 
 const VIEW_NAME_MAX = 60;
 const FIELD_TEXT_MAX = 2000;
-const ALL = "all";
+/** The picker's "All issues": no saved view. */
+export const ALL_ISSUES = "all";
+
+/** The number a value box holds, or null while it holds none (empty, or half typed like "-" or "1e"). */
+const numberIn = (text: string): number | null => {
+  const number = Number(text.replace(",", "."));
+  return text.trim() === "" || !Number.isFinite(number) ? null : number;
+};
+
+/** A number typed as text: "-" and "1." stay as typed while the rule gets the number they hold so far. */
+function NumberValue({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number | null;
+  onChange: (value: number | null) => void;
+}) {
+  const [text, setText] = useState(value === null ? "" : String(value));
+  // A change from outside (another key, the rule cleared) replaces the text; the text's own number doesn't.
+  if (numberIn(text) !== value) setText(value === null ? "" : String(value));
+  return (
+    <Input
+      aria-label={label}
+      inputMode="decimal"
+      value={text}
+      onChange={(event) => {
+        setText(event.target.value);
+        onChange(numberIn(event.target.value));
+      }}
+    />
+  );
+}
 
 type Ctx = { fields: readonly IssueField[]; columns: readonly IssueColumn[]; actors: Actors };
 
@@ -103,15 +136,7 @@ function ValueInput({
       );
     case "number":
       return (
-        <Input
-          aria-label={label}
-          inputMode="decimal"
-          value={typeof value === "number" ? String(value) : ""}
-          onChange={(event) => {
-            const number = Number(event.target.value.replace(",", "."));
-            onChange(event.target.value.trim() === "" || !Number.isFinite(number) ? null : number);
-          }}
-        />
+        <NumberValue label={label} value={typeof value === "number" ? value : null} onChange={onChange} />
       );
     case "date":
       return (
@@ -208,11 +233,14 @@ export function FilterBuilder({
   onChange,
   ctx,
   depth = 1,
+  total,
 }: {
   filter: IssueFilter;
   onChange: (filter: IssueFilter) => void;
   ctx: Ctx;
   depth?: number;
+  /** The rules of the whole filter, groups counted in: the cap is on all of them, not on one group. */
+  total?: number;
 }) {
   const t = useMessages("work");
   const set = (at: number, rule: IssueFilterRule | IssueFilter | null) =>
@@ -223,7 +251,8 @@ export function FilterBuilder({
           ? filter.rules.filter((_, index) => index !== at)
           : filter.rules.map((each, index) => (index === at ? rule : each)),
     });
-  const full = ruleCount(filter) >= FILTER_MAX_RULES;
+  const count = total ?? ruleCount(filter);
+  const full = count >= FILTER_MAX_RULES;
   const blank: IssueFilterRule = { key: "status", op: "is", value: null };
   return (
     <div className={depth > 1 ? "work-filter work-filter--nested" : "work-filter"}>
@@ -244,7 +273,13 @@ export function FilterBuilder({
           isGroup(rule) ? (
             // biome-ignore lint/suspicious/noArrayIndexKey: a rule has no id; its place is what it is
             <li key={at} className="work-filter__rule work-filter__rule--group">
-              <FilterBuilder filter={rule} onChange={(group) => set(at, group)} ctx={ctx} depth={depth + 1} />
+              <FilterBuilder
+                filter={rule}
+                onChange={(group) => set(at, group)}
+                ctx={ctx}
+                depth={depth + 1}
+                total={count}
+              />
               <Button
                 size="sm"
                 variant="ghost"
@@ -299,11 +334,16 @@ export function FilterBuilder({
 /** The views bar: the saved view picked, the filter button and clearing it. */
 export function ViewBar({
   workspaceId,
+  viewId,
+  onView,
   filter,
   onFilter,
   ctx,
 }: {
   workspaceId: string;
+  /** The saved view picked (or ALL_ISSUES); kept by the screen, so it outlives the bar. */
+  viewId: string;
+  onView: (viewId: string) => void;
   filter: IssueFilter;
   onFilter: (filter: IssueFilter) => void;
   ctx: Ctx;
@@ -314,7 +354,6 @@ export function ViewBar({
   const me = useMyId();
   const admin = useConfigures(workspaceId);
   const views = useApiQuery("listIssueViews", { workspaceId });
-  const [viewId, setViewId] = useState(ALL);
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [shared, setShared] = useState(false);
@@ -333,7 +372,7 @@ export function ViewBar({
   const count = ruleCount(completeFilter(filter));
 
   const pick = (id: string) => {
-    setViewId(id);
+    onView(id);
     const view = views.data?.find((each: IssueView) => each.id === id);
     onFilter(view === undefined ? EMPTY_FILTER : view.filter);
   };
@@ -341,7 +380,7 @@ export function ViewBar({
   return (
     <div className="work-views">
       <Select className="work-views__pick" aria-label={t("views.label")} value={viewId} onValueChange={pick}>
-        <SelectItem value={ALL}>{t("views.all")}</SelectItem>
+        <SelectItem value={ALL_ISSUES}>{t("views.all")}</SelectItem>
         {(views.data ?? []).map((view) => (
           <SelectItem key={view.id} value={view.id}>
             {view.shared ? `${view.name} · ${t("views.sharedTag")}` : view.name}
@@ -356,7 +395,7 @@ export function ViewBar({
         {count > 0 ? t("filter.titleCount", { count }) : t("filter.title")}
       </Button>
       {count > 0 && (
-        <Button variant="ghost" onClick={() => pick(ALL)}>
+        <Button variant="ghost" onClick={() => pick(ALL_ISSUES)}>
           {t("filter.clear")}
         </Button>
       )}
@@ -373,7 +412,7 @@ export function ViewBar({
                     variant="danger"
                     loading={remove.isPending}
                     onClick={() =>
-                      remove.mutate({ workspaceId, viewId: active.id }, { onSuccess: () => pick(ALL) })
+                      remove.mutate({ workspaceId, viewId: active.id }, { onSuccess: () => pick(ALL_ISSUES) })
                     }
                   >
                     {t("views.delete")}
@@ -409,7 +448,7 @@ export function ViewBar({
                   { workspaceId, body: { name: name.trim(), filter: completeFilter(filter), shared } },
                   {
                     onSuccess: (view) => {
-                      setViewId(view.id);
+                      onView(view.id);
                       setName("");
                       setOpen(false);
                       outcome.done(t("views.saved", { name: view.name }));

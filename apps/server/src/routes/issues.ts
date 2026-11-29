@@ -23,7 +23,7 @@ import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { fileFor } from "../drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { PRIORITIES } from "../issue-ai";
-import { changedFieldNames, fieldValuesSchema, mergeFieldValues } from "../issue-fields";
+import { checkFieldPatch, fieldValuesSchema, mergeFieldValues } from "../issue-fields";
 import {
   cleanDelegation,
   endSessionsOf,
@@ -60,6 +60,7 @@ import {
   updateIssue,
   visibleIssuesSql,
 } from "../issues";
+import { log } from "../logger";
 import { requireCanTalk } from "../runners/plans";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -178,6 +179,9 @@ async function checkDelegate(deps: AppDeps, me: WorkspaceMember, agentId: string
   return agent;
 }
 
+const closedStage = (stage: string) => stage === "done" || stage === "canceled";
+const closedForAgent = () => conflict("issue.closed", "This issue is closed: reopen it before delegating");
+
 /** The older field took an agent as the `assignee`: an agent there becomes the delegate. */
 function splitPeople(input: { assignee?: ActorRef | null; delegate?: ActorRef | null }) {
   const legacy = input.assignee?.type === "agent" ? input.assignee : undefined;
@@ -252,7 +256,11 @@ export function registerIssues(app: Hono<AppEnv>) {
         userId: me.userId,
         channelId: input.channelId,
       });
-    if (input.parentId) await checkParent(deps.db, me, null, input.parentId);
+    if (input.parentId) await checkParent(deps.db, me, input.parentId);
+    if (agent && input.columnId) {
+      const column = (await columnsOf(deps.db, me.workspaceId)).find((x) => x.id === input.columnId);
+      if (column && closedStage(column.stage)) throw closedForAgent();
+    }
     const delegation = cleanDelegation(input.delegation);
     const fields = input.fields ? await mergeFieldValues(deps.db, me.workspaceId, {}, input.fields) : {};
     const row = await createIssue(deps, {
@@ -280,20 +288,29 @@ export function registerIssues(app: Hono<AppEnv>) {
     if (closeTriage && row.triage?.state !== "pending")
       throw conflict("issue.triage_closed", "There's no pending suggestion");
     const { assignee, delegate: asked } = splitPeople(input);
-    if (input.parentId) await checkParent(deps.db, me, row, input.parentId);
+    if (input.parentId) await checkParent(deps.db, me, input.parentId);
     const cols = await columnsOf(deps.db, me.workspaceId);
     const target = cols.find((x) => x.id === (input.columnId ?? row.columnId));
     if (!target) throw notFound("Column not found");
     const current = peopleOf(row).delegate;
     // The column's trigger: entering a column with an agent delegates to it (unless the edit picked another).
     const fromColumn =
-      asked === undefined && input.columnId && input.columnId !== row.columnId && target.agentId
+      asked === undefined &&
+      input.columnId &&
+      input.columnId !== row.columnId &&
+      target.agentId &&
+      !closedStage(target.stage)
         ? ({ type: "agent", id: target.agentId } as const)
         : undefined;
     const delegate = asked !== undefined ? asked : fromColumn;
     const changesAgent = delegate !== undefined && (delegate?.id ?? null) !== (current?.id ?? null);
+    // Asking again for the agent already delegated starts its session if it has none open.
     const agent =
-      delegate && (changesAgent || fromColumn) ? await checkDelegate(deps, me, delegate.id) : null;
+      delegate && (changesAgent || fromColumn || asked !== undefined)
+        ? await checkDelegate(deps, me, delegate.id)
+        : null;
+    // Before writing: an agent can't start on a closed issue, and the edit isn't left half done.
+    if (agent && closedStage(target.stage)) throw closedForAgent();
     const { assignee: _legacy, delegate: _asked, ...plain } = rest;
     const change: IssueChange = {
       ...plain,
@@ -304,10 +321,12 @@ export function registerIssues(app: Hono<AppEnv>) {
     if (closeTriage && row.triage) change.triage = { ...row.triage, state: closeTriage };
     // Delegated with no assignee: whoever delegated becomes the assignee.
     if (agent && !peopleOf(row).assignee && change.assignee === undefined) change.assignee = me$(me);
-    if (rawFields !== undefined) {
-      change.fields = await mergeFieldValues(deps.db, me.workspaceId, row.fields, rawFields);
-      change.fieldNames = await changedFieldNames(deps.db, me.workspaceId, row.fields, change.fields);
-    }
+    // An issue from before the delegate keeps its agent in the assignee's place: taking the delegate off takes
+    // that agent off too, or it would read as the delegate again.
+    if (delegate === null && change.assignee === undefined && row.assignee?.type === "agent")
+      change.assignee = null;
+    if (rawFields !== undefined)
+      change.fieldPatch = await checkFieldPatch(deps.db, me.workspaceId, rawFields);
     const updated = await updateIssue(deps, row, change, me$(me));
     if (delegate === null) await endSessionsOf(deps, row.id, null);
     else if (agent) {
@@ -342,6 +361,19 @@ export function registerIssues(app: Hono<AppEnv>) {
     return reply(c, me, await setCriteria(deps, row, criteria, me$(me)));
   });
 
+  /**
+   * How the timeline names a blocker: by number, unless the blocker is kept to a channel this issue isn't, since
+   * whoever reads this issue may not read that one.
+   */
+  const blockerRef = (
+    row: IssueRow,
+    blocker: IssueRow,
+    said: string,
+  ): { text: string; vars?: Record<string, number> } =>
+    blocker.channelId !== null && blocker.channelId !== row.channelId
+      ? { text: `${said} a private issue` }
+      : { text: `${said} #${blocker.number}`, vars: { number: blocker.number } };
+
   // Blocking: the issue of the body blocks this one. Both have to be issues the person sees.
   app.post(`${WORKSPACE}/issues/:issueId/blocked-by`, async (c) => {
     const me = requireMember(c);
@@ -349,16 +381,16 @@ export function registerIssues(app: Hono<AppEnv>) {
     const row = await issueOf(c, me);
     const { issueId } = await readJson(c, z.object({ issueId: id64 }).strict());
     const blocker = await issueSeenBy(deps.db, me, issueId);
-    await addBlock(deps.db, me.workspaceId, blocker.id, row.id, me$(me));
-    await logEvent(deps, {
-      issueId: row.id,
-      author: me$(me),
-      event: "blocked_by",
-      text: `marked as blocked by #${blocker.number}`,
-      vars: { number: blocker.number },
-    });
-    await publishIssue(deps, blocker.id);
-    await publishIssue(deps, row.id);
+    if (await addBlock(deps.db, me.workspaceId, blocker.id, row.id, me$(me))) {
+      await logEvent(deps, {
+        issueId: row.id,
+        author: me$(me),
+        event: "blocked_by",
+        ...blockerRef(row, blocker, "marked as blocked by"),
+      });
+      await publishIssue(deps, blocker.id);
+      await publishIssue(deps, row.id);
+    }
     return reply(c, me, row);
   });
 
@@ -376,8 +408,7 @@ export function registerIssues(app: Hono<AppEnv>) {
         issueId: row.id,
         author: me$(me),
         event: "unblocked_by",
-        text: `no longer blocked by #${blocker.number}`,
-        vars: { number: blocker.number },
+        ...blockerRef(row, blocker, "no longer blocked by"),
       });
       await publishIssue(deps, blocker.id);
       await publishIssue(deps, row.id);
@@ -437,7 +468,9 @@ export function registerIssues(app: Hono<AppEnv>) {
         try {
           await startSession(deps, { issue: row, agent, trigger: "mention", by: me });
         } catch (err) {
-          if (!(err instanceof HttpError)) throw err;
+          // The comment is saved either way; posting it again would repeat it.
+          if (!(err instanceof HttpError))
+            log.error("issue.mention_session_failed", { issueId: row.id, agentId: agent.id, err });
         }
       }
     }
@@ -507,8 +540,7 @@ async function askAgent(
   const agent = await checkDelegate(deps, me, agentId);
   const cols = await columnsOf(db, me.workspaceId);
   const current = cols.find((x) => x.id === row.columnId);
-  if (current?.stage === "done" || current?.stage === "canceled")
-    throw conflict("issue.closed", "This issue is closed: reopen it before delegating");
+  if (current && closedStage(current.stage)) throw closedForAgent();
   const working = current?.stage === "todo" ? cols.find((x) => x.stage === "in_progress") : current;
   const delegation = rawDelegation !== undefined ? cleanDelegation(rawDelegation) : undefined;
   const updated = await updateIssue(

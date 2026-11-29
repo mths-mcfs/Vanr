@@ -438,10 +438,12 @@ export class FakeServer {
       ...host,
       agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
       messages: () => this.state.messages,
-      readsChannel: (userId, channelId) => {
+      readsChannel: (userId, channelId, workspaceId) => {
         const channel = this.state.channels.find((candidate) => candidate.id === channelId);
         return (
-          channel !== undefined && (channel.visibility === "public" || channel.memberIds.includes(userId))
+          channel !== undefined &&
+          channel.workspaceId === workspaceId &&
+          (channel.visibility === "public" || channel.memberIds.includes(userId))
         );
       },
     });

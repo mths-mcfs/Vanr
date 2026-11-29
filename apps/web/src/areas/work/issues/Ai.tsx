@@ -8,6 +8,7 @@ import { Sparkles } from "lucide-react";
 import { useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { PartError } from "../parts.tsx";
 import { AgentPick, useAgentChoice } from "./Criteria.tsx";
 import { NewIssueDialog } from "./NewIssue.tsx";
 import { type SuggestionKey, suggestionKeys, triagePatch } from "./rules.ts";
@@ -173,6 +174,8 @@ export function SpecFromConversation({
             .filter((part) => part !== "")
             .join("\n\n"),
           subIssues: spec.subIssues,
+          // The issue keeps the conversation's channel: one from a private channel stays inside it.
+          channelId,
         }}
         openCreated
         onClose={onClose}
@@ -210,6 +213,13 @@ export function SpecFromConversation({
         }
       >
         <AgentPick actors={actors} value={agentId} onChange={setAgentId} />
+        {columns.isError && columns.data === undefined && (
+          <PartError
+            title={t("issue.columnsFailed")}
+            error={columns.error}
+            onRetry={() => void columns.refetch()}
+          />
+        )}
         {draft.isError && (
           <p className="work-error" role="alert">
             {describe(draft.error)}

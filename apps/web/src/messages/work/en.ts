@@ -143,6 +143,8 @@ export default {
   "event.unparent": "{who} made it a top issue",
   "event.blocked_by": "{who} marked it blocked by #{number}",
   "event.unblocked_by": "{who} said #{number} no longer blocks it",
+  "event.blocked_by_private": "{who} marked it blocked by a private issue",
+  "event.unblocked_by_private": "{who} said a private issue no longer blocks it",
   "event.criteria": "{who} edited the criteria",
   "event.evidence": "{who} changed the evidence of “{text}”",
   "event.criteria_checked": "{who} had the criteria checked: {passed} of {total} met",
@@ -194,6 +196,8 @@ export default {
   "new.subOf": "Under #{number} {title}",
   "new.subIssues": "Sub-issues to create with it",
   "new.subCriteria": { one: "{count} criterion", other: "{count} criteria" },
+  "new.parentMade":
+    "#{number} is made and keeps these details. Sending again only makes the sub-issues left.",
 
   "issue.assigneeHint": "The person who owns it.",
   "issue.delegate": "Delegated to",

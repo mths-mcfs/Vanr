@@ -74,6 +74,15 @@ describe("the issues' filter", () => {
     expect(matches(issue(), { match: "any", rules: [] })).toBe(true);
   });
 
+  test("an empty OR group inside a filter holds for nothing; an empty filter is still no filter", () => {
+    const done: IssueFilterRule = { key: "status", op: "is", value: "done" };
+    const emptyOr: IssueFilter = { match: "any", rules: [] };
+    expect(matches(issue(), { match: "any", rules: [done, emptyOr] })).toBe(false);
+    expect(matches(issue({ status: "done" }), { match: "any", rules: [done, emptyOr] })).toBe(true);
+    expect(matches(issue(), { match: "all", rules: [emptyOr] })).toBe(false);
+    expect(matches(issue(), { match: "any", rules: [] })).toBe(true);
+  });
+
   test("a rule still being filled in drops out, and a group left empty with it", () => {
     const filter: IssueFilter = {
       match: "any",

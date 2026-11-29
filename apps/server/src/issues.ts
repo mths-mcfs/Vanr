@@ -14,6 +14,7 @@ import {
 } from "./channels";
 import type { AppDeps } from "./context";
 import { HttpError, notFound } from "./http";
+import { patchFields } from "./issue-fields";
 import { latestSessions, seesSessionSpend } from "./issue-sessions";
 import { log } from "./logger";
 import { notify } from "./notifications";
@@ -466,20 +467,25 @@ export async function publishIssue(deps: AppDeps, issueId: string): Promise<void
  * The issue's parent: of the same workspace, seen by the person, not the issue itself and with no cycle (the
  * parent can't descend from it).
  */
-export async function checkParent(
-  db: Db,
-  viewer: IssueReader,
-  issue: { id: string } | null,
-  parentId: string,
-): Promise<void> {
-  const parent = await issueSeenBy(db, viewer, parentId).catch((err: unknown) => {
+export async function checkParent(db: Db, viewer: IssueReader, parentId: string): Promise<void> {
+  await issueSeenBy(db, viewer, parentId).catch((err: unknown) => {
     throw err instanceof HttpError && err.status === 404 ? notFound("Parent issue not found") : err;
   });
-  if (!issue) return;
-  let cursor: string | null = parent.id;
-  for (let depth = 0; cursor && depth < 100; depth++) {
-    if (cursor === issue.id) throw new HttpError(400, "issue.parent_cycle", "An issue can't be under itself");
-    const [up] = await db.select({ parentId: issues.parentId }).from(issues).where(eq(issues.id, cursor));
+}
+
+/**
+ * Putting `issueId` under `parentId` mustn't close a loop. Under the workspace's lock on parents, two moves at the
+ * same time (A under B, B under A) run one after the other, and the second one sees the first.
+ */
+async function refuseParentCycle(tx: Tx, workspaceId: string, issueId: string, parentId: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-parents:${workspaceId}`}))`);
+  const seen = new Set<string>();
+  let cursor: string | null = parentId;
+  while (cursor) {
+    if (cursor === issueId || seen.has(cursor))
+      throw new HttpError(400, "issue.parent_cycle", "An issue can't be under itself");
+    seen.add(cursor);
+    const [up] = await tx.select({ parentId: issues.parentId }).from(issues).where(eq(issues.id, cursor));
     cursor = up?.parentId ?? null;
   }
 }
@@ -494,9 +500,9 @@ export async function addBlock(
   blockerId: string,
   blockedId: string,
   by: ActorRef,
-): Promise<void> {
+): Promise<boolean> {
   if (blockerId === blockedId) throw new HttpError(400, "issue.block_cycle", "An issue can't block itself");
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-blocks:${workspaceId}`}))`);
     const seen = new Set<string>([blockerId]);
     let frontier = [blockerId];
@@ -515,10 +521,12 @@ export async function addBlock(
         }
       }
     }
-    await tx
+    const added = await tx
       .insert(issueBlocks)
       .values({ workspaceId, blockerId, blockedId, createdBy: by })
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .returning({ id: issueBlocks.blockerId });
+    return added.length > 0;
   });
 }
 
@@ -978,7 +986,10 @@ export async function addComment(
   await notifyComment(deps, row, by, input.text).catch((err) =>
     log.error("issue.comment_notify_failed", { issueId: row.id, err }),
   );
-  await publishIssue(deps, row.id);
+  // The comment is saved: a failed live update doesn't turn it into an error the person would post again.
+  await publishIssue(deps, row.id).catch((err) =>
+    log.error("issue.publish_failed", { issueId: row.id, err }),
+  );
   return toActivity(act);
 }
 
@@ -1054,9 +1065,11 @@ export interface IssueChange {
   delegate?: ActorRef | null;
   delegation?: Record<string, string> | null;
   sessionCapUsd?: number | null;
-  /** The whole values, already checked (`mergeFieldValues`); `fieldNames` says which changed, for the timeline. */
-  fields?: Record<string, string | number | boolean>;
-  fieldNames?: string[];
+  /**
+   * Field values to set (`null` clears one), already checked (`checkFieldPatch`), with the fields' names for the
+   * timeline. They go over the values as they are under the row's lock, so two edits of different fields both stay.
+   */
+  fieldPatch?: { values: Record<string, string | number | boolean | null>; names: Record<string, string> };
   parentId?: string | null;
   priority?: IssueRow["priority"];
   dueDate?: string | null;
@@ -1087,7 +1100,7 @@ export async function updateIssue(
   const { db } = deps;
   const cols = await columnsOf(db, row.workspaceId);
   const at = deps.now();
-  const { after, fieldNames, ...fields } = change;
+  const { after, fieldPatch, ...fields } = change;
   const places = change.columnId !== undefined || change.boardPosition !== undefined || after !== undefined;
   const { before, updated, progress } = await db.transaction(async (tx) => {
     if (places) await lockBoard(tx, row.workspaceId);
@@ -1097,6 +1110,7 @@ export async function updateIssue(
       .where(and(eq(issues.id, row.id), eq(issues.workspaceId, row.workspaceId)))
       .for("no key update");
     if (!current) throw notFound("Issue not found");
+    if (change.parentId) await refuseParentCycle(tx, current.workspaceId, current.id, change.parentId);
     await checkLinks(tx, current.workspaceId, {
       columnId: change.columnId,
       assignee: change.assignee,
@@ -1123,9 +1137,22 @@ export async function updateIssue(
       current.assignee?.type === "agent"
         ? { delegate: current.assignee }
         : {};
+    const values = fieldPatch && patchFields(current.fields, fieldPatch.values);
+    const fieldNames = fieldPatch
+      ? Object.keys(fieldPatch.values)
+          .filter((id) => current.fields[id] !== values?.[id])
+          .map((id) => fieldPatch.names[id] ?? id)
+      : [];
     const [next] = await tx
       .update(issues)
-      .set({ ...fields, ...keeps, columnId, boardPosition, updatedAt: at })
+      .set({
+        ...fields,
+        ...(values ? { fields: values } : {}),
+        ...keeps,
+        columnId,
+        boardPosition,
+        updatedAt: at,
+      })
       .where(eq(issues.id, current.id))
       .returning();
     if (!next) throw notFound("Issue not found");
@@ -1169,7 +1196,7 @@ export async function updateIssue(
       JSON.stringify(change.delegation) !== JSON.stringify(current.delegation ?? null)
     )
       log("delegation", "changed the delegation limit");
-    for (const name of fieldNames ?? []) log("field", `changed ${name}`, { name });
+    for (const name of fieldNames) log("field", `changed ${name}`, { name });
     if (change.sessionCapUsd !== undefined && change.sessionCapUsd !== current.sessionCapUsd) {
       log(
         "session_cap",

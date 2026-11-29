@@ -213,6 +213,21 @@ describe("a spec from the conversation", () => {
 
 describe("the evidence and the check of a criterion", () => {
   test(
+    "attack: with no evidence at all, an archived agent still can't sign the check",
+    async () => {
+      const { workspaceId, beto, agent, api } = await team();
+      const gone = await agent(`gone${n}`, { archivedAt: new Date() });
+      const issue = await api(beto).create({ title: "Bare", criteria: ["No evidence"] });
+      const refused = await call(beto, workspaceId, "POST", `/issues/${issue.id}/criteria/check`, {
+        agentId: gone,
+      });
+      expect(refused.status).toBe(404);
+      expect((await api(beto).get(issue.number)).criteria[0]?.check).toBeUndefined();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "the checker sees only the evidence; with none it fails without the model; the screenshot arrives as an image",
     async () => {
       const { ana, beto, lia, api, image } = await team();
@@ -270,14 +285,37 @@ describe("the evidence and the check of a criterion", () => {
       const { beto, lia, api } = await team();
       const issue = await api(beto).create({ title: "Race", criteria: ["A", "B"] });
       const [a, b] = issue.criteria.map((c) => c.id) as [string, string];
-      await ok(api(beto).evidence(issue.id, a, [{ kind: "test", text: "ok [[slow:400]]" }]));
+      await ok(api(beto).evidence(issue.id, a, [{ kind: "test", text: "ok" }]));
       await ok(api(beto).evidence(issue.id, b, [{ kind: "test", text: "ok" }]));
-      const checking = api(beto).check(issue.id, lia);
-      await Bun.sleep(150);
-      await api(beto).criteria(issue.id, [
-        { id: a, text: "A changed" },
-        { id: b, text: "B" },
-      ]);
+      // The model holds its answer until the criterion is edited: the edit lands while the checker thinks.
+      const port = server.deps.runtime;
+      const complete = port.complete;
+      let asked!: () => void;
+      const reached = new Promise<void>((resolve) => {
+        asked = resolve;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      port.complete = async (input) => {
+        asked();
+        await gate;
+        return complete(input);
+      };
+      let checking: ReturnType<ReturnType<typeof api>["check"]> | undefined;
+      try {
+        checking = api(beto).check(issue.id, lia);
+        await reached;
+        await api(beto).criteria(issue.id, [
+          { id: a, text: "A changed" },
+          { id: b, text: "B" },
+        ]);
+        release();
+        await checking;
+      } finally {
+        port.complete = complete;
+      }
       const after = await checking;
       expect(after.criteria.find((c) => c.id === a)).toMatchObject({ text: "A changed", done: false });
       expect(after.criteria.find((c) => c.id === a)?.check).toBeUndefined();

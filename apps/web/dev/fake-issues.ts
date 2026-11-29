@@ -20,7 +20,8 @@ export type IssueKit<Issue extends T.Issue & { workspaceId: string }> = {
   log: (issue: Issue, author: T.ActorRef, event: string, said: string, vars?: Record<string, string>) => void;
   talks: (scope: Scope, agentId: string) => T.Agent | undefined;
   messages: () => T.Message[];
-  readsChannel: (userId: string, channelId: string) => boolean;
+  /** Whether the person reads the channel: one of the workspace, public or with them in it. */
+  readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   within: (handler: (scope: Scope, params: Params) => FilesReply) => Op;
   withIssue: (handler: (scope: Scope, issue: Issue, params: Params) => FilesReply) => Op;
 };
@@ -94,7 +95,8 @@ export class FakeIssueExtras {
   ): T.IssueSession {
     const { workspaceId: _, ...rest } = session;
     // Only who reads the session's conversation sees what the agent did there.
-    const reads = session.channelId !== null && kit.readsChannel(scope.user.id, session.channelId);
+    const reads =
+      session.channelId !== null && kit.readsChannel(scope.user.id, session.channelId, scope.workspaceId);
     // What it spent shows only to whoever sees the workspace's spend.
     const spends = scope.role === "admin" || scope.role === "owner";
     return {
@@ -114,6 +116,19 @@ export class FakeIssueExtras {
       }
   }
 
+  /** Why the agent's session can't start on an issue at that stage, or null when it can. */
+  startRefusal<I extends T.Issue & { workspaceId: string }>(
+    kit: IssueKit<I>,
+    scope: Scope,
+    stage: T.IssueStage,
+    agentId: string,
+  ): FilesReply | null {
+    if (kit.talks(scope, agentId) === undefined)
+      return fail(403, "forbidden", "You can't talk to this agent");
+    if (isClosed(stage)) return fail(409, "issue.closed", "The issue is closed");
+    return null;
+  }
+
   /** Starts the agent's session on the issue, as the server does when it is delegated. */
   start<I extends T.Issue & { workspaceId: string }>(
     kit: IssueKit<I>,
@@ -123,9 +138,8 @@ export class FakeIssueExtras {
     trigger: T.IssueSessionTrigger,
     brief: T.DelegationLimit | null,
   ): FilesReply | null {
-    if (kit.talks(scope, agentId) === undefined)
-      return fail(403, "forbidden", "You can't talk to this agent");
-    if (isClosed(issue.status)) return fail(409, "issue.closed", "The issue is closed");
+    const refused = this.startRefusal(kit, scope, issue.status, agentId);
+    if (refused !== null) return refused;
     const at = kit.now();
     this.endSessions(issue.id, null, at);
     this.sessions.push({
@@ -186,6 +200,11 @@ export class FakeIssueExtras {
       const agent = kit.talks(scope, String(params.agentId ?? ""));
       return agent === undefined ? fail(403, "forbidden", "You can't talk to this agent") : agent;
     };
+    /** As the server does: a blocker kept to a channel the issue isn't is logged without its number. */
+    const logBlocker = (issue: I, blocker: I, scope: Scope, event: string, said: string) =>
+      blocker.channelId !== null && blocker.channelId !== issue.channelId
+        ? kit.log(issue, me(scope), event, `${said} a private issue`)
+        : kit.log(issue, me(scope), event, `${said} #${blocker.number}`, { number: String(blocker.number) });
     return {
       setIssueCriteria: kit.withIssue((scope, issue, params) => {
         const list = Array.isArray(params.criteria)
@@ -262,7 +281,8 @@ export class FakeIssueExtras {
         const agent = agentOf(scope, params);
         if ("status" in agent) return agent;
         const channelId = String(params.channelId ?? "");
-        if (!kit.readsChannel(scope.user.id, channelId)) return fail(404, "not_found", "Channel not found");
+        if (!kit.readsChannel(scope.user.id, channelId, scope.workspaceId))
+          return fail(404, "not_found", "Channel not found");
         const threadId = typeof params.threadId === "string" ? params.threadId : null;
         const said = kit
           .messages()
@@ -296,19 +316,20 @@ export class FakeIssueExtras {
           from === blocker.id || this.blocks.some((b) => b.blockerId === from && reaches(b.blockedId));
         if (blocker.id === issue.id || reaches(issue.id))
           return fail(409, "issue.block_cycle", "That block would close a loop");
+        // Sent again: the block is already there, and nothing more is logged.
+        if (this.blocks.some((b) => b.blockerId === blocker.id && b.blockedId === issue.id))
+          return show(scope, issue);
         this.blocks.push({ blockerId: blocker.id, blockedId: issue.id });
-        kit.log(issue, me(scope), "blocked_by", `marked as blocked by #${blocker.number}`, {
-          number: String(blocker.number),
-        });
+        logBlocker(issue, blocker, scope, "blocked_by", "marked as blocked by");
         return show(scope, issue);
       }),
       removeIssueBlocker: kit.withIssue((scope, issue, params) => {
         const blocker = kit.issues().find((each) => each.id === params.blockerId && kit.sees(scope, each));
         if (blocker === undefined) return missing();
+        const before = this.blocks.length;
         this.blocks = this.blocks.filter((b) => !(b.blockerId === blocker.id && b.blockedId === issue.id));
-        kit.log(issue, me(scope), "unblocked_by", `no longer blocked by #${blocker.number}`, {
-          number: String(blocker.number),
-        });
+        if (this.blocks.length < before)
+          logBlocker(issue, blocker, scope, "unblocked_by", "no longer blocked by");
         return show(scope, issue);
       }),
       listIssueSessions: kit.withIssue((scope, issue) =>
@@ -354,18 +375,32 @@ export class FakeIssueExtras {
         );
         if (field === undefined) return fail(404, "not_found", "Field not found");
         if (typeof params.name === "string") field.name = params.name.trim();
-        if (Array.isArray(params.options))
+        if (Array.isArray(params.options)) {
           field.options = (params.options as { id?: string; label: string }[]).map((each) => ({
             id: each.id ?? kit.id("opt"),
             label: each.label,
           }));
+          // As the server does: an issue whose option is gone loses its value in the field.
+          const kept = new Set(field.options.map((option) => option.id));
+          for (const issue of kit.issues()) {
+            const value = issue.fields[field.id];
+            if (issue.workspaceId === scope.workspaceId && typeof value === "string" && !kept.has(value))
+              delete issue.fields[field.id];
+          }
+        }
         return fieldsOf(scope.workspaceId);
       }),
       deleteIssueField: kit.within((scope, params) => {
         if (scope.role !== "admin" && scope.role !== "owner")
           return fail(403, "forbidden", "Only an admin removes a field");
-        this.fields = this.fields.filter((each) => each.id !== params.fieldId);
-        for (const issue of kit.issues()) delete issue.fields[String(params.fieldId)];
+        // Only a field of this workspace, and only its issues' values in it.
+        const field = this.fields.find(
+          (each) => each.id === params.fieldId && each.workspaceId === scope.workspaceId,
+        );
+        if (field === undefined) return fail(404, "not_found", "Field not found");
+        this.fields = this.fields.filter((each) => each !== field);
+        for (const issue of kit.issues())
+          if (issue.workspaceId === scope.workspaceId) delete issue.fields[field.id];
         return fieldsOf(scope.workspaceId);
       }),
       listIssueViews: kit.within((scope) =>

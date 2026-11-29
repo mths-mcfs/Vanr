@@ -172,6 +172,30 @@ const labelsOf = (text: string) =>
     .map((label) => label.trim())
     .filter((label) => label !== "");
 
+/**
+ * The options after an edit of their labels. An option that keeps its label keeps its id; a label typed over
+ * another in the same place, whose old label is gone, is that option renamed and keeps its id too. Either
+ * way the issues keep their value in it. Only a label that is new in every sense gets a new option.
+ */
+function editedOptions(before: readonly { id: string; label: string }[], labels: readonly string[]) {
+  const byLabel = new Map(before.map((option) => [option.label, option.id]));
+  const named = new Set(labels);
+  const used = new Set<string>();
+  return labels.map((label, at) => {
+    const same = byLabel.get(label);
+    if (same !== undefined && !used.has(same)) {
+      used.add(same);
+      return { id: same, label };
+    }
+    const was = before[at];
+    if (was !== undefined && !named.has(was.label) && !used.has(was.id)) {
+      used.add(was.id);
+      return { id: was.id, label };
+    }
+    return { label };
+  });
+}
+
 export function FieldsDialog({
   workspaceId,
   fields,
@@ -228,17 +252,10 @@ export function FieldsDialog({
                     const next = labelsOf(event.target.value);
                     const before = field.options.map((option) => option.label);
                     if (next.length === 0 || next.join("\u0000") === before.join("\u0000")) return;
-                    // An option that keeps its name keeps its id, and so the issues' values.
-                    const byLabel = new Map(field.options.map((option) => [option.label, option.id]));
                     change.mutate({
                       workspaceId,
                       fieldId: field.id,
-                      body: {
-                        options: next.map((label) => {
-                          const id = byLabel.get(label);
-                          return id === undefined ? { label } : { id, label };
-                        }),
-                      },
+                      body: { options: editedOptions(field.options, next) },
                     });
                   }}
                 />

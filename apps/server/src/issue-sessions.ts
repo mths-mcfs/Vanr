@@ -107,16 +107,6 @@ export async function startSession(
   if (stage === "done" || stage === "canceled")
     throw conflict("issue.closed", "This issue is closed: reopen it before delegating");
   const at = deps.now();
-  await db
-    .update(issueSessions)
-    .set({ state: "canceled", reason: "replaced", updatedAt: at, endedAt: at })
-    .where(
-      and(
-        eq(issueSessions.issueId, issue.id),
-        eq(issueSessions.agentId, agent.id),
-        inArray(issueSessions.state, [...OPEN]),
-      ),
-    );
   const channelId = await openDm(db, {
     workspaceId: by.workspaceId,
     userId: by.userId,
@@ -125,32 +115,61 @@ export async function startSession(
   const channel = await channelInWorkspace(db, by.workspaceId, channelId);
   if (!channel) throw notFound("Channel not found");
   const brief = input.delegation === undefined ? cleanDelegation(issue.delegation) : input.delegation;
-  const [row] = await db
-    .insert(issueSessions)
-    .values({
-      id: newId("ises"),
-      workspaceId: issue.workspaceId,
-      issueId: issue.id,
-      agentId: agent.id,
-      state: "pending",
-      trigger: input.trigger,
-      requestedBy: by.userId,
-      channelId,
-      brief,
-      capUsd: issue.sessionCapUsd,
-      createdAt: at,
-      updatedAt: at,
-    })
-    .returning();
-  if (!row) throw new Error("session insert returned nothing");
-  const { message } = await postMessage(deps, {
-    workspaceId: by.workspaceId,
-    channel,
-    author: { type: "person", id: by.userId },
-    body: sessionBrief(issue, brief),
-    clientId: `issue-work:${row.id}`,
-    meta: { workedIssue: { issueId: issue.id, number: issue.number, sessionId: row.id } },
+  // Replacing and opening under the pair's lock: two delegations at the same time leave one open session.
+  const row = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}:${agent.id}`}))`);
+    await tx
+      .update(issueSessions)
+      .set({ state: "canceled", reason: "replaced", updatedAt: at, endedAt: at })
+      .where(
+        and(
+          eq(issueSessions.issueId, issue.id),
+          eq(issueSessions.agentId, agent.id),
+          inArray(issueSessions.state, [...OPEN]),
+        ),
+      );
+    const [opened] = await tx
+      .insert(issueSessions)
+      .values({
+        id: newId("ises"),
+        workspaceId: issue.workspaceId,
+        issueId: issue.id,
+        agentId: agent.id,
+        state: "pending",
+        trigger: input.trigger,
+        requestedBy: by.userId,
+        channelId,
+        brief,
+        capUsd: issue.sessionCapUsd,
+        createdAt: at,
+        updatedAt: at,
+      })
+      .returning();
+    if (!opened) throw new Error("session insert returned nothing");
+    return opened;
   });
+  let message: Awaited<ReturnType<typeof postMessage>>["message"];
+  try {
+    ({ message } = await postMessage(deps, {
+      workspaceId: by.workspaceId,
+      channel,
+      author: { type: "person", id: by.userId },
+      body: sessionBrief(issue, brief),
+      clientId: `issue-work:${row.id}`,
+      meta: { workedIssue: { issueId: issue.id, number: issue.number, sessionId: row.id } },
+    }));
+  } catch (err) {
+    // No request reached the agent: the session ends with the reason instead of waiting for a run that won't come.
+    const now = deps.now();
+    await db
+      .update(issueSessions)
+      .set({ state: "error", reason: "interrupted", updatedAt: now, endedAt: now })
+      .where(eq(issueSessions.id, row.id));
+    await publishIssue(deps, issue.id).catch((e) =>
+      log.error("issue.publish_failed", { issueId: issue.id, err: e }),
+    );
+    throw err;
+  }
   const [withMessage] = await db
     .update(issueSessions)
     .set({ messageId: message.id })
@@ -231,6 +250,8 @@ export async function syncSessions(
     messageIds?: readonly string[];
     /** Also the sessions already tied to the run (not only the messages'). Default: yes. */
     wholeRun?: boolean;
+    /** Only this agent's sessions (another agent held back from the same message leaves them alone). */
+    agentId?: string;
     phase: RunPhase;
     reason?: string | null;
   },
@@ -257,6 +278,7 @@ export async function syncSessions(
       and(
         eq(issueSessions.workspaceId, input.workspaceId),
         inArray(issueSessions.state, [...OPEN]),
+        input.agentId ? eq(issueSessions.agentId, input.agentId) : undefined,
         // A session of another run doesn't change: one served by an earlier run keeps its own.
         input.runId ? or(isNull(issueSessions.runId), eq(issueSessions.runId, input.runId)) : undefined,
         match,
@@ -281,6 +303,56 @@ export async function endSessionsOf(deps: AppDeps, issueId: string, keepAgentId:
     );
 }
 
+/**
+ * At boot: a session still open on a run that already ended (the server fell between the run's end and the
+ * session's) takes the run's outcome, so none stays open on a run that is over.
+ */
+export async function settleSessionsOfEndedRuns(
+  deps: AppDeps,
+  activeStatuses: readonly string[],
+): Promise<void> {
+  const at = deps.now();
+  await deps.db.execute(sql`
+    update ${issueSessions} set
+      state = case ${runs.status} when 'done' then 'complete' when 'canceled' then 'canceled' else 'error' end,
+      reason = case when ${runs.status} in ('done', 'canceled') then null else 'interrupted' end,
+      updated_at = ${at},
+      ended_at = ${at}
+    from ${runs}
+    where ${issueSessions.runId} = ${runs.id}
+      and ${issueSessions.state} in (${sql.join(
+        OPEN.map((s) => sql`${s}`),
+        sql`, `,
+      )})
+      and ${runs.status} not in (${sql.join(
+        activeStatuses.map((s) => sql`${s}`),
+        sql`, `,
+      )})
+  `);
+}
+
+/**
+ * The requests a closing run didn't hear go to the next run: their open sessions let go of this run (still tied to
+ * it, they would end with it), back to pending.
+ */
+export async function releaseSessions(
+  deps: AppDeps,
+  runId: string,
+  messageIds: readonly string[],
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  await deps.db
+    .update(issueSessions)
+    .set({ runId: null, state: "pending", updatedAt: deps.now() })
+    .where(
+      and(
+        eq(issueSessions.runId, runId),
+        inArray(issueSessions.messageId, [...messageIds]),
+        inArray(issueSessions.state, [...OPEN]),
+      ),
+    );
+}
+
 /** With no cap on the issue, the scope only adds up the session's cost in the ledger. */
 const NO_CAP_USD = 1_000_000_000;
 
@@ -291,17 +363,16 @@ export const sessionScope = (s: { id: string; capUsd: number | null }): BudgetSc
   period: "total",
 });
 
-/** The open session this run serves: its calls reserve and add up in it. */
-export async function sessionScopeOfRun(
-  deps: Pick<AppDeps, "db">,
-  runId: string,
-): Promise<BudgetScope | null> {
-  const [s] = await deps.db
+/**
+ * The open sessions this run serves (a second request can join a run already going): each call reserves in every
+ * one of them and adds up in each, so no session's cap is passed because another one still has room.
+ */
+export async function sessionScopesOfRun(deps: Pick<AppDeps, "db">, runId: string): Promise<BudgetScope[]> {
+  const open = await deps.db
     .select({ id: issueSessions.id, capUsd: issueSessions.capUsd })
     .from(issueSessions)
-    .where(and(eq(issueSessions.runId, runId), inArray(issueSessions.state, [...OPEN])))
-    .limit(1);
-  return s ? sessionScope(s) : null;
+    .where(and(eq(issueSessions.runId, runId), inArray(issueSessions.state, [...OPEN])));
+  return open.map(sessionScope);
 }
 
 /** What each session spent in the ledger (every call of its runs, consultations included). */
@@ -325,7 +396,6 @@ async function spentBySession(db: Db, ids: string[]): Promise<Map<string, number
 }
 
 interface RunInfo {
-  cost: number;
   ping: Date | null;
   lastStep: Date | null;
 }
@@ -336,7 +406,6 @@ async function runInfo(db: Db, runIds: string[]): Promise<Map<string, RunInfo>> 
   const rows = await db
     .select({
       id: runs.id,
-      cost: runs.costUsd,
       ping: runs.lastPingAt,
       lastStep: sql<
         string | null
@@ -344,8 +413,7 @@ async function runInfo(db: Db, runIds: string[]): Promise<Map<string, RunInfo>> 
     })
     .from(runs)
     .where(inArray(runs.id, runIds));
-  for (const r of rows)
-    out.set(r.id, { cost: r.cost, ping: r.ping, lastStep: r.lastStep ? new Date(r.lastStep) : null });
+  for (const r of rows) out.set(r.id, { ping: r.ping, lastStep: r.lastStep ? new Date(r.lastStep) : null });
   return out;
 }
 
@@ -396,8 +464,8 @@ export async function toSessions(
       updatedAt: r.updatedAt.toISOString(),
       lastActivityAt: last.toISOString(),
       endedAt: r.endedAt?.toISOString() ?? null,
-      // A session from before the ledger counted per session: the cost is the run's.
-      costUsd: seesSpend ? (spent.get(r.id) ?? run?.cost ?? 0) : null,
+      // What the ledger booked to the session: a run that served it spent part of its cost before the session.
+      costUsd: seesSpend ? (spent.get(r.id) ?? 0) : null,
       capUsd: r.capUsd,
     };
   });

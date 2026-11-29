@@ -663,6 +663,52 @@ describe("asking an agent", () => {
   );
 
   test(
+    "an issue from before the delegate: asking for its agent starts the session, taking it off clears it",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const lia = await seedAgent(workspaceId, ana, "lia");
+      const issue = await ok<Issue>(call(ana, workspaceId, "POST", "/issues", { title: "Old one" }), 201);
+      await server.deps.db
+        .update(schema.issues)
+        .set({ assignee: { type: "agent", id: lia }, delegate: null })
+        .where(eq(schema.issues.id, issue.id));
+      // The same agent asked for again: it had no session, so one starts.
+      const asked = await ok<Issue>(
+        call(ana, workspaceId, "PATCH", `/issues/${issue.id}`, { delegate: { type: "agent", id: lia } }),
+      );
+      expect(asked.session?.agentId).toBe(lia);
+      await settle(server);
+      const off = await ok<Issue>(call(ana, workspaceId, "PATCH", `/issues/${issue.id}`, { delegate: null }));
+      expect(off.delegate).toBeNull();
+      expect((await issueOf(ana, workspaceId, issue.number)).delegate).toBeNull();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "delegating into a closed column is refused before anything is written",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const lia = await seedAgent(workspaceId, ana, "lia");
+      const { columns } = await ok<{ columns: { id: string; stage: string }[] }>(
+        call(ana, workspaceId, "GET", "/issue-columns"),
+      );
+      const done = columns.find((c) => c.stage === "done")?.id;
+      const refused = await call(ana, workspaceId, "POST", "/issues", {
+        title: "Born done",
+        columnId: done,
+        delegate: { type: "agent", id: lia },
+      });
+      expect(refused.status).toBe(409);
+      const { issues: all } = await ok<{ issues: Issue[] }>(call(ana, workspaceId, "GET", "/issues"));
+      expect(all.some((i) => i.title === "Born done")).toBe(false);
+      // Without an agent, a closed column is fine.
+      await ok<Issue>(call(ana, workspaceId, "POST", "/issues", { title: "Born done", columnId: done }), 201);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an agent out of budget: the issue is blocked with the reason, not working",
     async () => {
       const { workspaceId, ana } = await team();

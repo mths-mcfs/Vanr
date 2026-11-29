@@ -12,8 +12,8 @@ type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   /** The workspace's agents, as the caller sees them (with `reachable`). */
   agents: (workspaceId: string, userId: string) => T.Agent[];
-  /** Whether the person reads the channel (public, or one they are in). */
-  readsChannel: (userId: string, channelId: string) => boolean;
+  /** Whether the person reads the channel: one of the workspace, public or one they are in. */
+  readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   /** Every message, for a spec drafted from a conversation. */
   messages: () => T.Message[];
 };
@@ -428,7 +428,7 @@ export class FakeWork {
   private sees(scope: Scope, issue: FakeIssue): boolean {
     return (
       issue.workspaceId === scope.workspaceId &&
-      (issue.channelId === null || this.host.readsChannel(scope.user.id, issue.channelId))
+      (issue.channelId === null || this.host.readsChannel(scope.user.id, issue.channelId, scope.workspaceId))
     );
   }
 
@@ -469,7 +469,8 @@ export class FakeWork {
       log: (issue, author, event, said, vars) => this.log(issue, author, event, said, vars),
       talks,
       messages: () => this.host.messages(),
-      readsChannel: (userId, channelId) => this.host.readsChannel(userId, channelId),
+      readsChannel: (userId, channelId, workspaceId) =>
+        this.host.readsChannel(userId, channelId, workspaceId),
       within,
       withIssue,
     };
@@ -491,7 +492,7 @@ export class FakeWork {
       routine.createdBy === scope.user.id ||
       configures(scope) ||
       (routine.target.kind === "channel"
-        ? this.host.readsChannel(scope.user.id, routine.target.channelId)
+        ? this.host.readsChannel(scope.user.id, routine.target.channelId, scope.workspaceId)
         : routine.target.kind === "file" || routine.target.kind === "debate");
     /** Whoever a proposal is for, or an admin; anyone else gets a missing one. */
     const answers = (scope: Scope, proposal: FakeProposal) =>
@@ -696,7 +697,7 @@ export class FakeWork {
           return fail(403, "forbidden", "You can't talk to this agent");
         if (
           routine.target.kind === "channel" &&
-          !this.host.readsChannel(scope.user.id, routine.target.channelId)
+          !this.host.readsChannel(scope.user.id, routine.target.channelId, scope.workspaceId)
         ) {
           return fail(404, "not_found", "Channel not found");
         }
@@ -834,12 +835,17 @@ export class FakeWork {
           return fail(403, "forbidden", "You can't talk to this agent");
         }
         const channelId = text(params.channelId) ?? null;
-        if (channelId !== null && !this.host.readsChannel(scope.user.id, channelId)) {
+        if (channelId !== null && !this.host.readsChannel(scope.user.id, channelId, scope.workspaceId)) {
           return fail(404, "not_found", "Channel not found");
         }
         const parentId = text(params.parentId) ?? null;
         if (parentId !== null) {
           const refused = extras.checkParent(this.kit, scope, null, parentId);
+          if (refused !== null) return refused;
+        }
+        // A delegate starts its session at once: an issue it can't start on is never made.
+        if (delegate !== null) {
+          const refused = extras.startRefusal(this.kit, scope, column.stage, delegate.id);
           if (refused !== null) return refused;
         }
         const criteria = Array.isArray(params.criteria) ? params.criteria.map(String) : [];
@@ -863,34 +869,63 @@ export class FakeWork {
       }),
       updateIssue: withIssue((scope, issue, params) => {
         const by = me(scope);
-        if (typeof params.title === "string") issue.title = params.title;
-        if (typeof params.description === "string") issue.description = params.description;
-        if (typeof params.columnId === "string" && params.columnId !== issue.columnId) {
-          const from = this.stageOf(issue.columnId);
-          if (!this.columns.some((column) => column.id === params.columnId)) {
-            return fail(404, "not_found", "Column not found");
-          }
-          issue.columnId = params.columnId;
-          const to = this.stageOf(issue.columnId);
-          if (from !== to) this.log(issue, by, "status", `moved from ${from} to ${to}`, { from, to });
-        }
-        if (typeof params.boardPosition === "number") issue.boardPosition = params.boardPosition;
+        // Everything is checked before anything changes: a refused patch leaves the issue as it was.
         const next = people(params, issue);
+        const moveTo =
+          typeof params.columnId === "string" && params.columnId !== issue.columnId ? params.columnId : null;
+        if (moveTo !== null && !this.columns.some((column) => column.id === moveTo)) {
+          return fail(404, "not_found", "Column not found");
+        }
         if (next.delegate !== null && next.delegate.id !== issue.delegate?.id) {
           if (talks(scope, next.delegate.id) === undefined)
             return fail(403, "forbidden", "You can't talk to this agent");
         }
-        if ("parentId" in params) {
-          const parentId = text(params.parentId) ?? null;
-          if (parentId !== null) {
-            const refused = extras.checkParent(this.kit, scope, issue.id, parentId);
-            if (refused !== null) return refused;
-            extras.parents.set(issue.id, parentId);
-          } else extras.parents.delete(issue.id);
+        const parentId = "parentId" in params ? (text(params.parentId) ?? null) : undefined;
+        if (parentId !== undefined && parentId !== null) {
+          const refused = extras.checkParent(this.kit, scope, issue.id, parentId);
+          if (refused !== null) return refused;
         }
-        if (typeof params.triage === "string") {
-          if (issue.triage?.state !== "pending")
-            return fail(409, "issue.triage_closed", "This suggestion was already decided");
+        if (typeof params.triage === "string" && issue.triage?.state !== "pending")
+          return fail(409, "issue.triage_closed", "This suggestion was already decided");
+        const fieldPatch: { field: (typeof extras.fields)[number]; value: T.IssueFieldValue | null }[] = [];
+        if (params.fields !== undefined && typeof params.fields === "object" && params.fields !== null) {
+          for (const [id, value] of Object.entries(
+            params.fields as Record<string, T.IssueFieldValue | null>,
+          )) {
+            const field = extras.fields.find(
+              (each) => each.id === id && each.workspaceId === scope.workspaceId,
+            );
+            if (field === undefined) return fail(400, "issue.field_unknown", "No such field");
+            fieldPatch.push({ field, value });
+          }
+        }
+        const columnId = moveTo ?? issue.columnId;
+        const target = this.columns.find((column) => column.id === columnId);
+        const columnAgent =
+          typeof params.columnId === "string" && target?.agentId
+            ? { type: "agent" as const, id: target.agentId }
+            : null;
+        const delegate = columnAgent ?? next.delegate;
+        const delegating = delegate !== null && delegate.id !== issue.delegate?.id;
+        if (delegating) {
+          const refused = extras.startRefusal(this.kit, scope, this.stageOf(columnId), delegate.id);
+          if (refused !== null) return refused;
+        }
+
+        if (typeof params.title === "string") issue.title = params.title;
+        if (typeof params.description === "string") issue.description = params.description;
+        if (moveTo !== null) {
+          const from = this.stageOf(issue.columnId);
+          issue.columnId = moveTo;
+          const to = this.stageOf(issue.columnId);
+          if (from !== to) this.log(issue, by, "status", `moved from ${from} to ${to}`, { from, to });
+        }
+        if (typeof params.boardPosition === "number") issue.boardPosition = params.boardPosition;
+        if (parentId !== undefined) {
+          if (parentId !== null) extras.parents.set(issue.id, parentId);
+          else extras.parents.delete(issue.id);
+        }
+        if (typeof params.triage === "string" && issue.triage !== null) {
           issue.triage = { ...issue.triage, state: params.triage === "accepted" ? "accepted" : "dismissed" };
           this.log(issue, by, `triage_${issue.triage.state}`, "decided the triage");
         }
@@ -907,25 +942,11 @@ export class FakeWork {
           issue.sessionCapUsd = (params.sessionCapUsd as number | null) ?? null;
           this.log(issue, by, "session_cap", "changed the cap", { value: String(issue.sessionCapUsd ?? "") });
         }
-        if (params.fields !== undefined && typeof params.fields === "object" && params.fields !== null) {
-          for (const [id, value] of Object.entries(
-            params.fields as Record<string, T.IssueFieldValue | null>,
-          )) {
-            const field = extras.fields.find(
-              (each) => each.id === id && each.workspaceId === scope.workspaceId,
-            );
-            if (field === undefined) return fail(400, "issue.field_unknown", "No such field");
-            if (value === null) delete issue.fields[id];
-            else issue.fields[id] = value;
-            this.log(issue, by, "field", `changed ${field.name}`, { name: field.name });
-          }
+        for (const { field, value } of fieldPatch) {
+          if (value === null) delete issue.fields[field.id];
+          else issue.fields[field.id] = value;
+          this.log(issue, by, "field", `changed ${field.name}`, { name: field.name });
         }
-        const target = this.columns.find((column) => column.id === issue.columnId);
-        const columnAgent =
-          typeof params.columnId === "string" && target?.agentId
-            ? { type: "agent" as const, id: target.agentId }
-            : null;
-        const delegate = columnAgent ?? next.delegate;
         if (delegate?.id !== issue.delegate?.id) {
           issue.delegate = delegate;
           extras.endSessions(issue.id, delegate?.id ?? null, this.host.now().toISOString());
@@ -998,17 +1019,22 @@ export class FakeWork {
       askIssueAgent: withIssue((scope, issue, params) => {
         const agent = talks(scope, text(params.agentId) ?? "");
         if (agent === undefined) return fail(403, "forbidden", "You can't talk to this agent");
-        issue.delegate = { type: "agent", id: agent.id };
-        if (issue.assignee === null) issue.assignee = me(scope);
-        issue.delegation = limitOf(params.delegation);
         const working = this.columns.find(
           (c) => c.workspaceId === scope.workspaceId && c.stage === "in_progress",
         );
-        if (this.stageOf(issue.columnId) === "todo" && working !== undefined) issue.columnId = working.id;
+        const columnId =
+          this.stageOf(issue.columnId) === "todo" && working !== undefined ? working.id : issue.columnId;
+        // Checked before anything changes: a refused ask leaves the issue as it was.
+        const refused = extras.startRefusal(this.kit, scope, this.stageOf(columnId), agent.id);
+        if (refused !== null) return refused;
+        issue.delegate = { type: "agent", id: agent.id };
+        if (issue.assignee === null) issue.assignee = me(scope);
+        issue.delegation = limitOf(params.delegation);
+        issue.columnId = columnId;
         issue.status = this.stageOf(issue.columnId);
         this.log(issue, me(scope), "delegated", "delegated the issue", { type: "agent", id: agent.id });
-        const refused = extras.start(this.kit, scope, issue, agent.id, "ask", issue.delegation);
-        return refused ?? reply(200, this.view(issue, scope));
+        extras.start(this.kit, scope, issue, agent.id, "ask", issue.delegation);
+        return reply(200, this.view(issue, scope));
       }),
       updateIssueColumn: within((scope, params) => {
         const column = this.board(scope.workspaceId).find((each) => each.id === params.issueColumnId);

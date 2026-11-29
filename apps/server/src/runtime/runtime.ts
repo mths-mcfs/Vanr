@@ -67,7 +67,12 @@ import { debateDeadlines, resumeDebates } from "../debates";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
 import { toolsFor } from "../integrations/tools";
-import { sessionScopeOfRun, syncSessions } from "../issue-sessions";
+import {
+  releaseSessions,
+  sessionScopesOfRun,
+  settleSessionsOfEndedRuns,
+  syncSessions,
+} from "../issue-sessions";
 import { log } from "../logger";
 import { type MessageRow, postMessage, shownBody } from "../messages";
 import { closeNotifications, notificationTick } from "../notifications";
@@ -324,13 +329,14 @@ const ending = (live: Pick<Live, "closing" | "controller">) => live.closing || l
  * The run reads its inbox no more (it is closing): what waits there wasn't heard by any turn, so it goes to the
  * next run instead of being marked handled with this one. No await around it, so a steer after it sees `closing`.
  */
-function deferUnheard(live: Pick<Live, "closing" | "inbox" | "handles" | "after">) {
+function deferUnheard(live: Pick<Live, "closing" | "inbox" | "handles" | "after">): string[] {
   live.closing = true;
   const unheard = live.inbox.splice(0);
-  if (!unheard.length) return;
+  if (!unheard.length) return [];
   const ids = new Set(unheard.map((m) => m.id));
   live.handles = live.handles.filter((id) => !ids.has(id));
   live.after.unshift(...unheard);
+  return [...ids];
 }
 
 const personOf = (row: Pick<MessageRow, "authorKind" | "authorId">) =>
@@ -423,6 +429,7 @@ export class AgentRuntime implements RuntimePort {
         reason: "interrupted",
       });
     }
+    await settleSessionsOfEndedRuns(this.deps, ACTIVE_STATUSES);
     // Last: a fall before this leaves the runs active, and the next boot does all of the above again for them.
     if (dead.length)
       await db
@@ -803,12 +810,11 @@ export class AgentRuntime implements RuntimePort {
   }
 
   /**
-   * The run's caps, with the issue session it serves now, read at each call: the session may join midway (a
+   * The run's caps, with the issue sessions it serves now, read at each call: a session may join midway (a
    * request that came while the run was going), close, or have its cap changed.
    */
   private async scopesOf(live: Live): Promise<BudgetScope[]> {
-    const session = await sessionScopeOfRun(this.deps, live.runId);
-    return [...capsOf(live), ...(session ? [session] : [])];
+    return [...capsOf(live), ...(await sessionScopesOfRun(this.deps, live.runId))];
   }
 
   /**
@@ -1171,6 +1177,7 @@ export class AgentRuntime implements RuntimePort {
       workspaceId: channel.workspaceId,
       runId: null,
       messageIds: [row.id],
+      agentId: agent.id,
       phase: "failed",
       reason,
     });
@@ -1293,29 +1300,29 @@ export class AgentRuntime implements RuntimePort {
       ...(stop ? { stop: true } : {}),
     });
     live.handles.push(row.id);
-    // An issue request that came with the run already going: its session is this run's.
-    if (!stop)
-      await syncSessions(this.deps, {
-        workspaceId: live.workspaceId,
-        runId: live.runId,
-        messageIds: [row.id],
-        wholeRun: false,
-        phase:
-          live.status === "paused_for_input" || live.status === "paused_for_approval" ? "waiting" : "running",
-      });
     if (stop) {
       live.canceledBy = row.authorId;
       live.controller.abort(new RunCanceled());
       return live.runId;
     }
     // The agent asked and is waiting: the asked person's message is the answer, not a new request. A message
-    // from someone else joins the run as an ordinary message.
+    // from someone else, or an issue request (it asks for work of its own), joins the run as an ordinary message.
     const q = live.waitingQuestion;
-    if (q && (q.askedUserId === null || q.askedUserId === row.authorId)) {
+    if (q && !row.meta.workedIssue && (q.askedUserId === null || q.askedUserId === row.authorId)) {
       const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
       if (await this.answerQuestion(q.id, text, row.authorId)) return live.runId;
     }
+    // In the inbox right with its handle, before any wait: a turn that ends meanwhile doesn't count it as heard.
     live.inbox.push(row);
+    // An issue request that came with the run already going: its session is this run's.
+    await syncSessions(this.deps, {
+      workspaceId: live.workspaceId,
+      runId: live.runId,
+      messageIds: [row.id],
+      wholeRun: false,
+      phase:
+        live.status === "paused_for_input" || live.status === "paused_for_approval" ? "waiting" : "running",
+    });
     return live.runId;
   }
 
@@ -2075,7 +2082,9 @@ export class AgentRuntime implements RuntimePort {
       // From here no turn reads the inbox. What a person steered in on the last allowed turn wasn't heard: it waits
       // for the next run instead of being marked handled with this one (no await in between, so a steer that
       // comes after sees `closing`).
-      deferUnheard(live);
+      const deferred = deferUnheard(live);
+      // Their issue sessions wait for the next run instead of ending with this one.
+      await releaseSessions(this.deps, live.runId, deferred);
       // A routine: running out of turns while still asking for tools is stopping at the cap, not finishing the work.
       if (!finished && live.limits) throw new StepLimit(maxTurns);
 
@@ -2102,7 +2111,8 @@ export class AgentRuntime implements RuntimePort {
         archived = !(await this.agentActive(live.agent.id).catch(() => true));
       // A run that fails or is stopped mid-turn didn't hear its inbox: the next run takes it. A person's stop
       // cancels it with the run instead (it stays in `handles`, handled as canceled), and so does the archive.
-      if (!archived && !(canceled && live.canceledBy !== null)) deferUnheard(live);
+      if (!archived && !(canceled && live.canceledBy !== null))
+        await releaseSessions(this.deps, live.runId, deferUnheard(live));
       // No next run for an archived agent: what waited for one is canceled with this run, its issue work too.
       if (archived) {
         const waiting = live.after.splice(0).map((m) => m.id);
@@ -2451,6 +2461,8 @@ export class AgentRuntime implements RuntimePort {
         return `@${target.handle} can't take a delegation: this routine run's spending cap doesn't fit the question.`;
       if (held.scope.kind === "assignment")
         return `@${target.handle} can't take a delegation: this assignment's spending cap doesn't fit the question.`;
+      if (held.scope.kind === "issue_session")
+        return `@${target.handle} can't take a delegation: this issue session's spending cap doesn't fit the question.`;
       await this.budgetCheck(target, true);
       return `@${target.handle} is out of budget this month and can't take a delegation.`;
     }
@@ -2960,7 +2972,8 @@ export async function routeMessage(
   // An assignment thread: a suggestion from someone who doesn't decide, and a paused assignment, don't reach the agent.
   if (!(await assignmentRouting(deps, post))) return null;
 
-  const handles = parseMentions(post.body);
+  // An issue request goes to the agent of its DM: an @agent in the issue's text is part of the work, not a call.
+  const handles = post.meta.workedIssue ? [] : parseMentions(post.body);
   const mentioned = handles.length
     ? await db
         .select()

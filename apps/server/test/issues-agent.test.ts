@@ -416,18 +416,18 @@ describe("issues with an agent", () => {
       const ws = await TestSocket.open(beto.browser, workspaceId);
       try {
         const issue = await api(ana).create({ title: "Live" });
-        await ws.next((f) => updated(f, issue.id));
+        const seen = [await ws.next((f) => updated(f, issue.id))];
         await api(ana).update(issue.id, { title: "Live 2" });
-        await ws.next((f) => updated(f, issue.id));
+        seen.push(await ws.next((f) => updated(f, issue.id)));
         await api(ana).comment(issue.id, "a comment");
-        await ws.next((f) => updated(f, issue.id));
+        seen.push(await ws.next((f) => updated(f, issue.id)));
         await api(ana).ask(issue.id, lia);
         await settle(server);
         // Pending, active and complete: at least one event each time the session moved.
-        await ws.next((f) => updated(f, issue.id));
-        await ws.next((f) => updated(f, issue.id));
+        seen.push(await ws.next((f) => updated(f, issue.id)));
+        seen.push(await ws.next((f) => updated(f, issue.id)));
         // The event carries the id, never the issue's title or the work's content.
-        expect(JSON.stringify(ws.frames)).not.toContain("Live 2");
+        expect(JSON.stringify([...seen, ...ws.frames])).not.toContain("Live 2");
       } finally {
         ws.close();
       }
@@ -642,6 +642,8 @@ describe("an issue of a private channel and its sessions", () => {
       // The private issue under the open one, and blocking it.
       await api(ana).update(hidden.id, { parentId: open.id });
       await ok(api(ana).block(open.id, hidden.id));
+      // Sent again: the block is already there, so no second event.
+      await ok(api(ana).block(open.id, hidden.id));
       await api(ana).ask(hidden.id, lia);
       await settle(server);
 
@@ -654,6 +656,11 @@ describe("an issue of a private channel and its sessions", () => {
         const seen = await api(beto).get(open.number);
         expect([seen.subIssues, seen.blockedBy]).toEqual([[], []]);
         expect(JSON.stringify(seen)).not.toContain("Layoffs");
+        // The open issue's timeline doesn't name the private blocker either.
+        const said = (await api(beto).activity(open.id)).filter((a) => a.event === "blocked_by");
+        expect(said.map((a) => [a.text, a.textVars])).toEqual([
+          ["marked as blocked by a private issue", null],
+        ]);
         expect((await failed(call(beto, workspaceId, "GET", `/issues/${hidden.id}/sessions`))).status).toBe(
           404,
         );
