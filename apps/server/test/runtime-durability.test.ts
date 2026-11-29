@@ -486,7 +486,9 @@ describe("one conversation, one admission", () => {
             })
           : q,
       );
-      const asking = call(ana, "POST", `${ws(workspaceId)}/issues/${issue.id}/ask-agent`, { agentId: lia.id });
+      const asking = call(ana, "POST", `${ws(workspaceId)}/issues/${issue.id}/ask-agent`, {
+        agentId: lia.id,
+      });
       try {
         await admitting.opened;
         thinking.open();
@@ -514,7 +516,6 @@ describe("one conversation, one admission", () => {
     SERVER_TEST_MS,
   );
 });
-
 
 describe("the server stopping", () => {
   test(
