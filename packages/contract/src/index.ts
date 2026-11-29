@@ -139,6 +139,9 @@ export type {
   BrowserIntervention,
   BrowserLevel,
   BrowserLogEntry,
+  InjectionKind,
+  InjectionSignal,
+  InterventionFailReason,
   InterventionStatus,
   SiteAccess,
   SiteRule,
@@ -286,6 +289,8 @@ export type {
   IssuePriority,
   IssueStage,
 } from "./issues.ts";
+export type { LiveFrameHeader } from "./live-frame.ts";
+export { decodeLiveFrame, encodeLiveFrame } from "./live-frame.ts";
 export type {
   ConsolidatedMemoryItem,
   Memory,

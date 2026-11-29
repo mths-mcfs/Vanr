@@ -141,3 +141,27 @@ test("no frame goes out after the stream ends, not even with Chrome slow to clos
     delete process.env.FAKE_FRAMES;
   }
 });
+
+test("a stop for an older watch than the last start doesn't stop the stream", async () => {
+  process.env.FAKE_FRAMES = "1";
+  try {
+    const b = browser();
+    const out: string[] = [];
+    const send = (f: { type: string; reason?: string }) => {
+      out.push(f.type === "live_view.stream_ended" ? `ended:${f.reason}` : f.type);
+      return true;
+    };
+    await b.handle("live_view.start", agent, { fps: 1, policy, view: 1 }, send);
+    // The server's next watch started before the stop of the first one got here.
+    await b.handle("live_view.start", agent, { fps: 1, policy, view: 2 }, send);
+    expect(await b.handle("live_view.stop", agent, { view: 1 }, send)).toEqual({ streaming: true });
+    out.length = 0;
+    await Bun.sleep(1300);
+    expect(out).toContain("live_view.frame");
+    expect(await b.handle("live_view.stop", agent, { view: 2 }, send)).toEqual({ streaming: false });
+    expect(out).toContain("ended:stopped");
+    await b.close();
+  } finally {
+    delete process.env.FAKE_FRAMES;
+  }
+});

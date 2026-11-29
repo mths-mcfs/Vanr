@@ -160,6 +160,8 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "connector.scope": { keys: (_p, ctx) => [ws(ctx)("listConnectors"), ...messagesIn(ctx)] },
 
   "live_view.frame": { none: LIVE_VIEW },
+  "live_view.dialog": { none: LIVE_VIEW },
+  "live_view.dialog_waiting": { none: LIVE_VIEW },
   "live_view.status": { none: LIVE_VIEW },
   "live_view.ended": { none: LIVE_VIEW },
   "live_view.unavailable": { none: LIVE_VIEW },

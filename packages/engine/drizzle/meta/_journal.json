@@ -50,6 +50,13 @@
       "when": 1795913400708,
       "tag": "0006_debates_p1",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795971909239,
+      "tag": "0007_secure_browser_p1",
+      "breakpoints": true
     }
   ]
 }

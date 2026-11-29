@@ -6,7 +6,7 @@ import { readableChannelsSql } from "./channels";
 import { revealedDebateIds } from "./debates";
 import { notFound } from "./http";
 
-const { runs } = schema;
+const { runs, browserLogEntries } = schema;
 
 /**
  * The workspace's runs the person may see: of a channel they read (or none), a delegation only to whoever reads
@@ -20,6 +20,23 @@ export function readableRuns(db: Db, viewer: { workspaceId: string; userId: stri
     or(isNull(runs.channelId), sql`${runs.channelId} in ${readable}`),
     or(isNull(runs.sourceChannelId), sql`${runs.sourceChannelId} in ${readable}`),
     or(isNull(runs.debateId), inArray(runs.debateId, revealedDebateIds(db, viewer))),
+  )}`;
+}
+
+/**
+ * The browser steps the person may see: a step of a run only if they see that run, and a step outside a run
+ * only if they read its channel (or it has none). The steps show page addresses, page text and screenshots.
+ */
+export function readableSteps(db: Db, viewer: { workspaceId: string; userId: string }): SQL {
+  return sql`${or(
+    and(
+      isNull(browserLogEntries.runId),
+      or(
+        isNull(browserLogEntries.channelId),
+        sql`${browserLogEntries.channelId} in ${readableChannelsSql(viewer)}`,
+      ),
+    ),
+    inArray(browserLogEntries.runId, db.select({ id: runs.id }).from(runs).where(readableRuns(db, viewer))),
   )}`;
 }
 

@@ -31,6 +31,9 @@ export const EXEMPT_IDS: Record<string, string> = {
   "job.done:job.jobId": "the job id the server chose in job.start",
   "live_view.frame:agentId": "the agent id the server sent with the request",
   "live_view.stream_ended:agentId": "the agent id the server sent with the request",
+  "live_view.dialog:agentId": "the agent id the server sent with the request",
+  "live_view.dialog:dialog.id":
+    "made by the runner (a counter) for this dialog; the person's answer names it",
 };
 
 /**
@@ -270,6 +273,8 @@ export const INVALID: Record<RunnerFrame["type"], string> = {
   "sandbox.changed": "the sandbox unavailable, with the error as the reason",
   "live_view.frame": "dropped (the next frame replaces it); a 0 size would misplace the person's clicks",
   "live_view.stream_ended": "the stream ended with reason error; dropped without a valid agent id",
+  "live_view.dialog":
+    "the dialog shown as closed (handing back answers it); dropped without a valid agent id",
 };
 
 const NO_TOOLS = { claude: false, codex: false, commands: false, browser: false };
@@ -403,6 +408,10 @@ function minimal(type: string, frame: unknown, why: string): unknown {
     case "live_view.stream_ended": {
       const agentId = idOf(field(frame, "agentId"));
       return agentId && { type, agentId, reason: "error" };
+    }
+    case "live_view.dialog": {
+      const agentId = idOf(field(frame, "agentId"));
+      return agentId && { type, agentId, dialog: null };
     }
     default:
       return null;

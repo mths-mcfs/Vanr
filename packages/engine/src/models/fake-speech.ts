@@ -105,6 +105,29 @@ const speechOf = (tool: string) =>
 /** A note from whoever helped in the browser, in parentheses and without the final period (the sentence ends with one). */
 const note = (text: string | undefined) => (text?.trim() ? ` (${text.trim().replace(/[.!]+$/, "")})` : "");
 
+const HANDOFF_REASON: Record<string, string> = {
+  needs_info: "some information was missing",
+  site_blocked: "the site didn't let them",
+  no_access: "no access",
+  other: "another reason",
+};
+
+/** The end of a request to a person (`Handoff result: {…}` from `browser_ask_person`) for whoever reads. */
+function handoffSpeech(json: string): string {
+  let r: { result?: string; status?: string; reason?: string; note?: string };
+  try {
+    r = JSON.parse(json);
+  } catch {
+    return "the person handed the browser back";
+  }
+  if (r.result === "done") return `the person finished${note(r.note)}`;
+  if (r.status === "failed")
+    return `the person couldn't do it, ${HANDOFF_REASON[r.reason ?? "other"] ?? "another reason"}${note(r.note)}`;
+  if (r.status === "expired") return "nobody finished in time";
+  if (r.status === "canceled") return "the request was canceled";
+  return "the person handed the browser back";
+}
+
 /** Known tool answers (written for the model) in the words of whoever reads them. */
 const KNOWN_RESULTS: readonly [RegExp, (m: RegExpMatchArray) => string][] = [
   // `execute_code` output: what the command printed, or the exit code and the error.
@@ -135,11 +158,7 @@ const KNOWN_RESULTS: readonly [RegExp, (m: RegExpMatchArray) => string][] = [
   [/^Not approved: nobody decided/, () => "nobody decided within 24 hours"],
   [/^Not approved: the request was canceled/, () => "the request was canceled"],
   [/^Nobody answered in time/, () => "nobody answered in time"],
-  [/^The person finished(?:: ([^\n]*))?/, (m) => `the person finished${note(m[1])}`],
-  [
-    /^The person did not finish(?: \([^)]*\))?(?:: ([^\n]*))?/,
-    (m) => `the person did not finish${note(m[1])}`,
-  ],
+  [/^Handoff result: (\{[^\n]*\})/, (m) => handoffSpeech(m[1] ?? "")],
   [/^The run stopped before/, () => "the work stopped early"],
   [/^\(no answer\)$/, () => "no answer"],
   [

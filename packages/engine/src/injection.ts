@@ -5,13 +5,10 @@
 // attack gets past any list; what this catches is enough to warn the model, flag the run and send the next
 // browser actions through a stricter review.
 
-export type InjectionKind = "addressed" | "exfiltrate" | "markup" | "override" | "role";
+import type { InjectionKind, InjectionSignal } from "@vanr/contract";
+import { storableText } from "./props";
 
-export interface InjectionSignal {
-  /** The text that matched (up to 120 characters), for whoever reads the browser log. */
-  excerpt: string;
-  kind: InjectionKind;
-}
+export type { InjectionKind, InjectionSignal };
 
 const AI = String.raw`(?:ai|a\.i\.|assistant|agent|bot|chatbot|llm|language model|claude|gpt|chatgpt|gemini|copilot|ia|assistente|agente|robo|modelo de linguagem)`;
 /** Without "agent" and "bot": "talk to an agent, you must bring ID" is a shop, not an order to an AI. */
@@ -107,6 +104,9 @@ export function normalizeForScan(text: string): string {
   );
 }
 
+/** An excerpt Postgres stores (a NUL or half an emoji would lose the step and its signal): cut between code points. */
+const storable = (text: string) => [...storableText(text)].slice(0, EXCERPT).join("").trim();
+
 const MAX_SIGNALS = 5;
 const EXCERPT = 120;
 /** The page text the agent gets is already cut; this is a ceiling so a huge page is not scanned in full. */
@@ -114,20 +114,21 @@ const SCAN_MAX = 60_000;
 
 /** What in the texts looks like it talks to an AI: one signal per kind, up to five. Empty is the normal case. */
 export function injectionSignals(...texts: (string | null | undefined)[]): InjectionSignal[] {
-  const text = normalizeForScan(
-    texts
-      .filter((t): t is string => !!t)
-      .join("\n")
-      .slice(0, SCAN_MAX),
-  );
+  const fields = texts.filter((t): t is string => !!t);
+  // Each field gets its own ceiling, so a long one (a rewritten address) can't push the others out of the scan;
+  // the fields together catch orders split across them.
+  const scans = [fields.join("\n"), ...fields].map((t) => normalizeForScan(t.slice(0, SCAN_MAX)));
   const found: InjectionSignal[] = [];
   for (const { kind, re } of RULES) {
     if (found.length >= MAX_SIGNALS) break;
     if (found.some((f) => f.kind === kind)) continue;
-    const m = re.exec(text);
-    if (!m) continue;
-    const start = Math.max(0, m.index - 20);
-    found.push({ kind, excerpt: text.slice(start, start + EXCERPT).trim() });
+    for (const text of scans) {
+      const m = re.exec(text);
+      if (!m) continue;
+      const start = Math.max(0, m.index - 20);
+      found.push({ kind, excerpt: storable(text.slice(start, start + EXCERPT + 1)) });
+      break;
+    }
   }
   return found;
 }

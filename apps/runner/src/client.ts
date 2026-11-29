@@ -203,6 +203,7 @@ export class RunnerClient {
               access: this.access,
               secrets: this.secrets,
               noSandbox: process.env[BROWSER_NO_SANDBOX_ENV] === "1",
+              backlog: () => this.ws?.bufferedAmount ?? 0,
               ...opts.browserTest,
             })
           : null;

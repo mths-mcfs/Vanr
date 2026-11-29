@@ -4,18 +4,16 @@
 // assignment, runs a routine, and puts a file, a wiki page, a debate, an issue and an event where the
 // member finds them through the tablet's navigation drawer. Last, the real runner CLI pairs with the
 // workspace and comes online for both of them.
-import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
 import { browserOf, card, dayRegion, lane, signUpThroughForm } from "./helpers.ts";
+import { runnerCli } from "./runner-cli.ts";
 
-const RUNNER_ENTRY = join(import.meta.dirname, "../../runner/src/main.ts");
 /** Narrower than the docked sidebar's 900 px: the navigation is a drawer, as on a tablet. */
 const TABLET = { width: 820, height: 1180 };
-const PRINT_MS = 30_000;
 
 type Area = "assignments" | "calendar" | "debates" | "files" | "issues" | "wiki";
 
@@ -26,63 +24,6 @@ async function openArea(tab: Page, t: Text, area: Area) {
   // A count beside the area changes its name to "<area>, <n> waiting".
   await drawer.getByRole("link", { name: new RegExp(`^${t("shell", `route.${area}`)}(,|$)`) }).click();
   await expect(drawer).toHaveCount(0);
-}
-
-/**
- * The real runner CLI (`vanr-runner <args>`) in its own process. Its config and work folder live in
- * `home`, so it never reads or writes the machine's own runner.
- */
-function runnerCli(home: string, args: string[]) {
-  const child: ChildProcess = spawn("bun", [RUNNER_ENTRY, ...args], {
-    cwd: home,
-    stdio: ["ignore", "pipe", "pipe"],
-    // VANR_RUNNER_HOME is where the CLI keeps its config (see apps/runner/src/config.ts).
-    env: { PATH: process.env.PATH, HOME: home, VANR_RUNNER_HOME: join(home, "config") },
-  });
-  let output = "";
-  const listeners = new Set<() => void>();
-  const take = (chunk: Buffer) => {
-    output += chunk.toString("utf8");
-    for (const listener of listeners) listener();
-  };
-  child.stdout?.on("data", take);
-  child.stderr?.on("data", take);
-  const exited = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
-  return {
-    exited,
-    output: () => output,
-    /** The first match of `pattern` in what the runner printed; fails if it exits or stays quiet. */
-    printed(pattern: RegExp): Promise<RegExpMatchArray> {
-      return new Promise((resolve, reject) => {
-        const done = () => {
-          clearTimeout(timer);
-          listeners.delete(check);
-        };
-        const check = () => {
-          const match = output.match(pattern);
-          if (match === null) return;
-          done();
-          resolve(match);
-        };
-        const timer = setTimeout(() => {
-          done();
-          reject(new Error(`the runner did not print ${pattern} in ${PRINT_MS} ms:\n${output}`));
-        }, PRINT_MS);
-        listeners.add(check);
-        check();
-        void exited.then((code) => {
-          if (!listeners.has(check)) return;
-          done();
-          reject(new Error(`the runner exited (${code}) before it printed ${pattern}:\n${output}`));
-        });
-      });
-    },
-    async stop() {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      child.kill("SIGTERM");
-      await exited;
-    },
-  };
 }
 
 test("from sign-up to a paired runner: an owner and a member work across the areas with an agent", async ({

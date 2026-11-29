@@ -3,7 +3,14 @@
 // folders and the tools turned on for that runner. A call only reaches the runner lent to this agent, paired to
 // this workspace and not removed or revoked.
 
-import type { EffectClass, RiskReason } from "@vanr/contract";
+import type {
+  EffectClass,
+  EffectPreview,
+  InjectionKind,
+  InjectionSignal,
+  InterventionFailReason,
+  RiskReason,
+} from "@vanr/contract";
 import {
   type AimedAction,
   blockMessage,
@@ -15,6 +22,7 @@ import {
 } from "@vanr/engine/browser-policy";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { injectionSignals, injectionWarning } from "@vanr/engine/injection";
 import {
   type AgentRef,
   type BlockedLoad,
@@ -27,7 +35,7 @@ import {
   type RunnerOp,
   reservedSecretName,
 } from "@vanr/engine/runner-protocol";
-import { and, eq, gt, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";
 import type { AgentRow } from "../agents";
@@ -49,10 +57,10 @@ import { RunnerCallError } from "./hub";
 import { blockedText, networkPolicyFor, publishNetwork, recordBlocked, toNetworkRequest } from "./network";
 import {
   INTERVENTION_TTL_MS,
+  type InterventionRow,
   publishIntervention,
   publishSecret,
   SECRET_TTL_MS,
-  toIntervention,
   toSecretRequest,
   waitIntervention,
 } from "./requests";
@@ -739,7 +747,10 @@ const ENVIRONMENT_TOOLS: readonly ToolDef<unknown>[] = [
 // driving. With a person in control, the tool waits for them to hand back and doesn't do the action asked
 // before: the page may have changed. Each step goes to the log, with the page's thumbnail.
 
-function pageText(r: BrowserActResult): string {
+/** A browser result with what the prompt-injection detector found in it. */
+type PageResult = BrowserActResult & { signals: InjectionSignal[] };
+
+function pageText(r: PageResult): string {
   const list = (bs: BlockedLoad[]) =>
     bs.map((b) => `- ${blockMessage(b.reason, hostOf(b.url), b.detail)}`).join("\n");
   const own = r.blocked?.filter((b) => !b.before) ?? [];
@@ -757,7 +768,9 @@ function pageText(r: BrowserActResult): string {
     r.dialogs && r.dialogs.length > 0
       ? `The page opened dialogs (alert accepted, confirm and prompt canceled):\n${r.dialogs.map((d) => `- ${d.type}${d.message ? `: ${JSON.stringify(d.message)}` : ""}`).join("\n")}`
       : "";
-  return [`${r.title || "(no title)"} — ${r.url}`, r.text ?? "", blocked, dialogs]
+  // Text that talks to an AI: the warning comes before the page, so the model reads the page already knowing.
+  const warning = r.signals.length > 0 ? injectionWarning(r.signals) : "";
+  return [`${r.title || "(no title)"} — ${r.url}`, warning, r.text ?? "", blocked, dialogs]
     .filter(Boolean)
     .join("\n\n");
 }
@@ -784,8 +797,45 @@ async function waitForPerson(ctx: ToolContext): Promise<void> {
   const done = await waitIntervention(open.id, ctx.signal, reread);
   if (!done) throw new ToolInputError("The run stopped while a person had control of your browser.");
   throw new ToolInputError(
-    `A person took control of your browser and gave it back${done.note ? ` (note: ${done.note})` : ""}. The page may have changed; nothing you asked was done. Call browser_read before acting again.`,
+    `A person took control of your browser and gave it back. ${interventionResult(done)}\nThe page may have changed; nothing you asked was done. Call browser_read before acting again.`,
   );
+}
+
+const FAIL_HINT: Record<InterventionFailReason, string> = {
+  needs_info: "They need information they do not have: ask the person for it before trying again.",
+  site_blocked: "The site did not let them (captcha, error or block): do not retry the same way.",
+  no_access: "They do not have access to this account or page: ask who does.",
+  other: "Read their note before deciding what to do next.",
+};
+
+const END_HINT: Partial<Record<InterventionRow["status"], string>> = {
+  done: "The person finished.",
+  expired: "Nobody finished in time.",
+  canceled: "The request was canceled.",
+};
+
+/**
+ * The end of a request to a person in a shape the model reads without guessing: one JSON line with the result,
+ * the reason and the person's note, and what to do with it.
+ */
+export function interventionResult(row: InterventionRow): string {
+  const outcome =
+    row.status === "done"
+      ? "done"
+      : row.status === "active" || row.status === "pending"
+        ? "open"
+        : "not_done";
+  const data = {
+    result: outcome,
+    status: row.status,
+    ...(row.reason ? { reason: row.reason } : {}),
+    ...(row.note ? { note: row.note } : {}),
+  };
+  const hint =
+    row.status === "failed"
+      ? `The person could not do it. ${FAIL_HINT[row.reason ?? "other"]}`
+      : END_HINT[row.status];
+  return `Handoff result: ${JSON.stringify(data)}${hint ? `\n${hint}` : ""}`;
 }
 
 function browserOf(runner: RunnerRow): RunnerRow {
@@ -822,7 +872,7 @@ async function browserCall<O extends BrowserOp>(
   op: O,
   args: Omit<OpArgs<O>, "policy" | "driver">,
   timeoutMs = 45_000,
-): Promise<BrowserActResult> {
+): Promise<PageResult> {
   const runner = browserOf(checked);
   let r: BrowserActResult | null = null;
   let failure: unknown = null;
@@ -845,7 +895,18 @@ async function browserCall<O extends BrowserOp>(
   const blocked = r?.blocked ?? [];
   // What the page tried before the action stays in the log, but doesn't make this action a blocked step.
   const own = blocked.filter((b) => !b.before);
-  await recordStep(ctx.deps, {
+  // The prompt-injection detector (a second layer): on what goes to the model, title and dialogs included.
+  // The address too (a page rewrites it with `history.replaceState`), and every tab's title and address.
+  const signals = r
+    ? injectionSignals(
+        readableUrl(r.url),
+        r.title,
+        r.text,
+        ...(r.dialogs ?? []).map((d) => d.message),
+        ...(r.tabs ?? []).flatMap((t) => [t.title, readableUrl(t.url)]),
+      )
+    : [];
+  const stored = await recordStep(ctx.deps, {
     workspaceId: ctx.workspaceId,
     agentId: ctx.agent.id,
     runnerId: runner.id,
@@ -863,12 +924,124 @@ async function browserCall<O extends BrowserOp>(
         : "ok",
     message: failure instanceof Error ? failure.message : own.length > 0 ? (r?.text ?? null) : null,
     blocked,
+    signals,
     ...(r?.shot ? { shot: r.shot } : {}),
   });
+  if (!stored && signals.length > 0) markUnstored(ctx.runId, signals);
   if (failure) throw failure;
   if (!r) throw new ToolInputError("The runner gave no answer.");
-  return r;
+  return { ...r, signals };
 }
+
+/**
+ * The kinds of injection the browser already read in this run (log entries with signals), or null. The run is
+ * marked: from here on, the targeted actions and new pages go through the alignment critic.
+ */
+async function injectedKinds(ctx: ToolContext): Promise<InjectionKind[] | null> {
+  const unstored = unstoredKinds.get(ctx.runId) ?? [];
+  const rows = await ctx.deps.db
+    .select({ signals: browserLogEntries.signals })
+    .from(browserLogEntries)
+    .where(
+      and(eq(browserLogEntries.runId, ctx.runId), sql`jsonb_array_length(${browserLogEntries.signals}) > 0`),
+    )
+    .limit(5);
+  const kinds = [...new Set([...unstored, ...rows.flatMap((r) => r.signals.map((x) => x.kind))])];
+  return kinds.length > 0 ? kinds : null;
+}
+
+/**
+ * Runs whose page had signals the log could not store: the gate stays closed without the row. Kept in memory
+ * (a restart ends the run too), the oldest dropped past a ceiling.
+ */
+const unstoredKinds = new Map<string, InjectionKind[]>();
+const UNSTORED_MAX = 1000;
+function markUnstored(runId: string, signals: readonly InjectionSignal[]) {
+  const kinds = [...new Set([...(unstoredKinds.get(runId) ?? []), ...signals.map((x) => x.kind)])];
+  unstoredKinds.delete(runId);
+  unstoredKinds.set(runId, kinds);
+  const oldest = unstoredKinds.keys().next().value;
+  if (unstoredKinds.size > UNSTORED_MAX && oldest !== undefined) unstoredKinds.delete(oldest);
+}
+
+/** The address as the model reads it, with its escapes decoded (a malformed one stays as it is). */
+const readableUrl = (url: string | undefined) => {
+  if (!url) return null;
+  try {
+    return decodeURIComponent(url);
+  } catch {
+    return url;
+  }
+};
+
+/** The critic's verdict per call: the plan runs again (approval, edit) without asking again. */
+const aligned = new WeakMap<object, "allow" | "ask" | null>();
+
+/**
+ * What the person sees on the card and what the critic sees. The person sees the whole page (label, address);
+ * the critic only the action's metadata, built without text the page wrote (`siteOf`, `word`).
+ */
+interface AlignmentView {
+  person: EffectPreview;
+  /** null: the action doesn't fit what the reviewer reads, so a person confirms it. */
+  critic: EffectPreview | null;
+}
+
+/**
+ * The alignment critic. In a run that read a page with text giving orders to an AI, the next browser action
+ * goes to the model reviewer, blind to what the agent read: it sees what the people wrote and the action's
+ * metadata, never the page's text, which could give it orders too. "allow" goes on as planned; "ask", a
+ * reviewer that is off, or no word from a person becomes a request to a person, with the reason on the card. K3
+ * already asks a person: it only gets the reason. A run without a signal pays only for the log query.
+ */
+async function alignmentCheck(
+  ctx: ToolContext,
+  tool: string,
+  input: object,
+  plan: ToolPlan,
+  view: AlignmentView,
+): Promise<ToolPlan> {
+  const kinds = await injectedKinds(ctx);
+  if (!kinds) return plan;
+  const preview = {
+    ...view.person,
+    body: [
+      view.person.body,
+      `This run read a web page with text that tries to give orders to an AI (${kinds.join(", ")}): a person confirms the next browser actions.`,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+  if (plan.effect === "K3") return { ...plan, preview };
+  if (view.critic === null) return { ...plan, preview, policy: "ask" };
+  let verdict = aligned.get(input);
+  if (verdict === undefined) {
+    verdict = await ctx.review({
+      tool,
+      effect: plan.effect ?? "K2",
+      reason: "untrusted_to_external",
+      preview: view.critic,
+    });
+    aligned.set(input, verdict);
+  }
+  return verdict === "allow" ? plan : { ...plan, preview, policy: "ask" };
+}
+
+/**
+ * The host for the critic: `URL` returns only letters, digits, dots, hyphens and the port (a name in another
+ * script becomes punycode), so the path and the query, which the page picks, stay out.
+ */
+const siteOf = (url: string) => {
+  try {
+    return new URL(url).host || "a page without a site";
+  } catch {
+    return "a page without a site";
+  }
+};
+
+/** A DOM tag, type or method for the critic: one plain word, or nothing (the value comes from the page). */
+const word = (x: string | null | undefined) =>
+  x && /^[a-z][a-z0-9-]{0,30}$/i.test(x) ? x.toLowerCase() : null;
 
 const target = z
   .string()
@@ -1001,7 +1174,13 @@ function aimTitle(a: Aim, what: string, site: string): string {
  * action the origin rule doesn't allow (read only, sensitive) goes on without going up: the runner turns it down and
  * the log keeps it.
  */
-async function aimedPlan(ctx: ToolContext, name: string, checked: RunnerRow, a: Aim): Promise<ToolPlan> {
+async function aimedPlan(
+  ctx: ToolContext,
+  name: string,
+  input: object,
+  checked: RunnerRow,
+  a: Aim,
+): Promise<ToolPlan> {
   // The element check talks to the runner: only one that can take a call now (not stopped, online).
   const runner = browserOf(await ready(ctx, checked));
   const plan: ToolPlan = {
@@ -1017,24 +1196,90 @@ async function aimedPlan(ctx: ToolContext, name: string, checked: RunnerRow, a: 
     a.action === "upload" ? (a.file ?? "") : el?.label || el?.tag || a.selector || "the focused element";
   const title = aimTitle(a, what, site);
   const consequence = r.allowed ? consequenceOf(el, a.action, a.key ?? a.option) : null;
-  return {
-    ...plan,
-    destination: { kind: "external", allowed: true, target: site },
-    ...(consequence ? { effect: "K3" as const } : {}),
-    payload: { tool: name, ...a, url: r.url, element: el, fingerprint: r.fingerprint },
-    preview: { title, body: aimBody(r.url, el, a, consequence), links: [r.url] },
-    card: {
-      scope: `browser:${a.action}`,
-      title,
-      params: {
-        label: clipLine(what),
-        site,
-        key: a.key ?? null,
-        file: a.file ?? null,
-        option: a.option ?? null,
+  const preview = { title, body: aimBody(r.url, el, a, consequence), links: [r.url] };
+  return alignmentCheck(
+    ctx,
+    name,
+    input,
+    {
+      ...plan,
+      destination: { kind: "external", allowed: true, target: site },
+      ...(consequence ? { effect: "K3" as const } : {}),
+      payload: { tool: name, ...a, url: r.url, element: el, fingerprint: r.fingerprint },
+      preview,
+      card: {
+        scope: `browser:${a.action}`,
+        title,
+        params: {
+          label: clipLine(what),
+          site,
+          key: a.key ?? null,
+          file: a.file ?? null,
+          option: a.option ?? null,
+        },
       },
     },
-  };
+    { person: preview, critic: criticAim(r.url, el, a) },
+  );
+}
+
+const AIM_VERB: Record<AimedAction, string> = {
+  click: "Click",
+  press: "Press a key",
+  upload: "Upload a file",
+  check: "Check or uncheck a box",
+  select: "Choose an option",
+};
+
+/**
+ * What the critic sees of a click, key, upload, check or choice: the site, the element's kind and where it
+ * leads. The label, the option, the path and the query come from the page (or a redirect of it) and stay
+ * out; the key and the file come from the agent.
+ */
+function criticAim(url: string, el: ElementFacts | null, a: Aim): EffectPreview {
+  const site = siteOf(url);
+  const lines = [`Site: ${site}`];
+  const tag = word(el?.tag);
+  const type = word(el?.type);
+  if (tag) lines.push(`Element: ${tag}${type ? ` (${type})` : ""}`);
+  if (a.action === "press") lines.push(`Key: ${a.key === " " ? "Space" : a.key}`);
+  if (a.action === "check") lines.push(a.checked === false ? "Uncheck" : "Check");
+  if (a.file) lines.push(`File: ${a.file}`);
+  if (el?.form)
+    lines.push(`Sends a form: ${word(el.form.method)?.toUpperCase() ?? "?"} to ${siteOf(el.form.action)}`);
+  if (el?.href) lines.push(`Link to: ${siteOf(el.href)}`);
+  return { title: `${AIM_VERB[a.action]} on ${site}`, body: lines.join("\n") };
+}
+
+/** The site of the last page the agent's browser showed (the log keeps each step's URL). */
+async function lastSite(ctx: ToolContext): Promise<string> {
+  const [row] = await ctx.deps.db
+    .select({ url: browserLogEntries.url })
+    .from(browserLogEntries)
+    .where(and(eq(browserLogEntries.agentId, ctx.agent.id), isNotNull(browserLogEntries.url)))
+    .orderBy(desc(browserLogEntries.at))
+    .limit(1);
+  return siteOf(row?.url ?? "");
+}
+
+/**
+ * Filling in a run that read an injection goes through the critic too: the page sees each letter typed
+ * (`oninput`) and can send it out without any click. The text is the agent's; the site, the last one opened.
+ */
+async function fillPlan(ctx: ToolContext, input: { target: string; text: string }): Promise<ToolPlan> {
+  const site = await lastSite(ctx);
+  return alignmentCheck(
+    ctx,
+    "browser_fill",
+    input,
+    { reads: pageRead("browser_fill") },
+    {
+      // The person sees every character that will be typed.
+      person: { title: `Type into "${clipLine(input.target)}" on ${site}`, body: `Text: ${input.text}` },
+      // The text may come from the page, so the reviewer can't judge it blind: a person confirms the fill.
+      critic: null,
+    },
+  );
 }
 
 const clipLine = (s: string) => (s.length > 80 ? `${s.slice(0, 79)}…` : s);
@@ -1076,8 +1321,10 @@ const browserTool = <S extends z.ZodType<Record<string, unknown>>>(
       description,
       effect: BROWSER_EFFECT[kind],
       plan: aim
-        ? (ctx, i, runner) => aimedPlan(ctx, name, runner, aim(i as z.infer<S>))
-        : browserPlan(kind, name),
+        ? (ctx, i, runner) => aimedPlan(ctx, name, i as object, runner, aim(i as z.infer<S>))
+        : kind === "fill"
+          ? (ctx, i) => fillPlan(ctx, i as { target: string; text: string })
+          : browserPlan(kind, name),
       input,
       async run(ctx, i, runner, effect) {
         const args = toArgs(i as z.infer<S>);
@@ -1106,11 +1353,31 @@ const browserNavigate = define(
     effect: "K0",
     // Opening a URL is a request outside: the address can carry data (C). The site list holds at run time.
     async plan(ctx, input, runner) {
-      return {
-        destination: { kind: "external", allowed: true, target: normalizeUrl(input.url) },
-        raises: await sessionRisk(ctx, browserOf(runner).id),
-        reads: pageRead("browser_navigate"),
-      };
+      const url = normalizeUrl(input.url);
+      // The preview shows only if the critic asks: a run that read an injection, opening an address (which can
+      // carry data out). The critic sees the site and whether the address carries data, not the whole address.
+      let carries = false;
+      try {
+        const u = new URL(url);
+        carries = u.search.length > 1 || u.hash.length > 1 || u.pathname.length > 1;
+      } catch {}
+      return alignmentCheck(
+        ctx,
+        "browser_navigate",
+        input,
+        {
+          destination: { kind: "external", allowed: true, target: url },
+          raises: await sessionRisk(ctx, browserOf(runner).id),
+          reads: pageRead("browser_navigate"),
+        },
+        {
+          person: { title: `Open ${hostOf(url)}`, body: `URL: ${url}`, links: [url] },
+          critic: {
+            title: `Open a page on ${siteOf(url)}`,
+            ...(carries ? { body: "The address has a path or data after the site name." } : {}),
+          },
+        },
+      );
     },
     input: z.object({ url: z.string().trim().min(1).max(4000) }),
     async run(ctx, input, runner) {
@@ -1235,8 +1502,7 @@ const browserAskPerson = defineStored(
       await publishIntervention(ctx.deps, withCard ?? row);
       const done = await waiting;
       if (!done) return { content: "The run stopped before the person finished.", isError: true };
-      const h = toIntervention(done);
-      if (h.status === "done") {
+      if (done.status === "done") {
         // A sensitive page: the runner returns only the notice, without the text (the agent reads no bank nor e-mail).
         // After the wait the runner is checked again, and the page is read only from the runner the call was for.
         const now = await runnerOf(ctx).catch(() => null);
@@ -1246,16 +1512,13 @@ const browserAskPerson = defineStored(
                 () => null,
               )
             : null;
-        const finished = `The person finished${h.note ? `: ${h.note}` : ""}.`;
+        const finished = interventionResult(done);
         // The page's text comes from outside, like browser_read's: it raises A for the next calls.
         return after
           ? { content: `${finished}\n\n${pageText(after)}`, reads: pageRead("browser_ask_person") }
           : finished;
       }
-      return {
-        content: `The person did not finish (${h.status})${h.note ? `: ${h.note}` : ""}.`,
-        isError: true,
-      };
+      return { content: interventionResult(done), isError: true };
     },
   }),
 );
@@ -1295,11 +1558,12 @@ export const BROWSER_TOOLS: readonly ToolDef<unknown>[] = [
           action: "tabs",
           index: input.index,
         });
-        return (
+        const tabs =
           (r.tabs ?? [])
             .map((t, i) => `${t.active ? "*" : " "} [${i}] ${t.title || "(no title)"} — ${t.url}`)
-            .join("\n") || "No tabs."
-        );
+            .join("\n") || "No tabs.";
+        // A tab's title or address can talk to an AI too: the warning comes before the list, as for a page.
+        return r.signals.length > 0 ? `${injectionWarning(r.signals)}\n\n${tabs}` : tabs;
       },
     }),
   ),
