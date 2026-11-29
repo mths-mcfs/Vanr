@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { ConnectorTaskCard } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq } from "drizzle-orm";
@@ -139,7 +140,8 @@ async function team(server: RunningServer, fake = mcp) {
       .from(messages)
       .where(eq(messages.channelId, general))
       .orderBy(asc(messages.createdAt));
-  const card = async () => (await posted()).find((m) => m.meta.connectorTask)?.meta.connectorTask;
+  const card = async () =>
+    (await posted()).find((m) => m.meta.connectorTask)?.meta.connectorTask as ConnectorTaskCard | undefined;
   const openQuestions = () =>
     server.deps.db
       .select()

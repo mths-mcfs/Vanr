@@ -19,7 +19,16 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { agentInWorkspace, channelViewer, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, type Ctx, requireUser, type WorkspaceMember } from "../context";
-import { forbidden, notFound, param, readJson, unauthorized } from "../http";
+import {
+  errorBody,
+  forbidden,
+  HttpError,
+  notFound,
+  param,
+  readBodyText,
+  readJson,
+  unauthorized,
+} from "../http";
 import {
   accessView,
   activeConnections,
@@ -28,6 +37,13 @@ import {
   replaceGrants,
   validateGrants,
 } from "../integrations/access";
+import {
+  createInbox,
+  inboxView,
+  MAX_INBOX_WEBHOOK_BODY,
+  receiveInboxWebhook,
+  removeInbox,
+} from "../integrations/agent-mail-inbox";
 import { catalogResponse } from "../integrations/catalog";
 import { answerConnectorTask, cancelConnectorTask } from "../integrations/connector-tasks";
 import {
@@ -301,6 +317,38 @@ export function registerConnectors(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/connector-tasks/:taskId/cancel`, async (c) => {
     const me = requireMember(c);
     return c.json(await cancelConnectorTask(c.get("deps"), me, param(c, "taskId")));
+  });
+
+  // ---- the agent's own mailbox: only whoever edits the agent ----
+
+  app.get(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) =>
+    c.json(await inboxView(c.get("deps"), requireMember(c), param(c, "agentId"))),
+  );
+  app.post(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) =>
+    c.json(await createInbox(c.get("deps"), requireMember(c), param(c, "agentId")), 201),
+  );
+  app.delete(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) => {
+    await removeInbox(c.get("deps"), requireMember(c), param(c, "agentId"));
+    return c.body(null, 204);
+  });
+
+  // The mailbox provider's webhook (AgentMail signs in the Svix format; the Standard Webhooks `webhook-*` headers
+  // are taken too). No session: the signature is the only credential.
+  app.post("/api/v1/hooks/agent-mail", async (c) => {
+    let raw: string;
+    try {
+      raw = await readBodyText(c.req.raw, MAX_INBOX_WEBHOOK_BODY);
+    } catch (err) {
+      if (err instanceof HttpError) return c.json(errorBody(err.code, err.message), err.status);
+      throw err;
+    }
+    const header = (name: string) => c.req.header(`svix-${name}`) ?? c.req.header(`webhook-${name}`);
+    const out = await receiveInboxWebhook(
+      c.get("deps"),
+      { id: header("id"), timestamp: header("timestamp"), signature: header("signature") },
+      raw,
+    );
+    return out.status === 200 ? c.json(out.body) : c.json(errorBody(out.code, out.message), out.status);
   });
 
   app.post(`${WORKSPACE}/connectors/:connectorId/scope`, async (c) => {

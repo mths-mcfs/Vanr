@@ -182,7 +182,8 @@ const unreachable = (err: unknown, secrets: readonly string[]) =>
 
 export const callbackUrl = (deps: AppDeps) => `${deps.config.publicUrl}/api/v1/connectors/oauth/callback`;
 /** The address of the client metadata document (CIMD): it is the `client_id` itself. */
-export const clientMetadataUrl = (deps: AppDeps) => `${deps.config.publicUrl}/api/v1/oauth/client-metadata.json`;
+export const clientMetadataUrl = (deps: AppDeps) =>
+  `${deps.config.publicUrl}/api/v1/oauth/client-metadata.json`;
 
 /**
  * The authorization server can fetch the document only from a public https address. In development, with the

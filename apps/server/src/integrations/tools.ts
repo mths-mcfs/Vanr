@@ -30,6 +30,7 @@ import {
   channelRulesOf,
   grantsOf,
 } from "./access";
+import { inboxToolsFor } from "./agent-mail-inbox";
 import { SENSITIVE_TOOL } from "./catalog";
 import { followTask } from "./connector-tasks";
 import { connectionSecrets, markNeedsReconnect, mcpFor, requestScope, secretsSentBy } from "./connectors";
@@ -448,6 +449,7 @@ export async function toolsFor(
   }
   const run = { deps, agent, workspaceId, channel: where.channel };
   for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
+  for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
   for (const t of await environmentToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   for (const t of await assignmentToolsFor(deps, agent, where.threadId))

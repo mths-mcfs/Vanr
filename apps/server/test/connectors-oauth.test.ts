@@ -289,7 +289,9 @@ describe("CIMD as the main registration, dynamic registration as the fallback", 
 
   test("a public address over http outside localhost doesn't become the client_id (the server wouldn't fetch it)", () => {
     const deps = (publicUrl: string, allowPrivateNetworks: boolean) =>
-      ({ config: { publicUrl, integrations: { allowPrivateNetworks } } }) as Parameters<typeof cimdReachable>[0];
+      ({ config: { publicUrl, integrations: { allowPrivateNetworks } } }) as Parameters<
+        typeof cimdReachable
+      >[0];
     expect(cimdReachable(deps("https://vanr.example", false))).toBe(true);
     expect(cimdReachable(deps("http://vanr.example", true))).toBe(false);
     expect(cimdReachable(deps("http://localhost:4000", false))).toBe(false);
