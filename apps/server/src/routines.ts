@@ -1925,15 +1925,21 @@ const sameJson = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(
 /** The same triggers as published: sending them again doesn't restart the series. */
 export const sameTriggers = (a: RoutineTrigger[], b: RoutineTrigger[]) => sameJson(a, b);
 
-/** E13: a draft kept over a newer version carries only the fields it changed from its base; the rest stay current. */
+/**
+ * E13: a draft kept over a newer version carries only the fields (each policy setting on its own) it changed from
+ * its base; the rest stay current.
+ */
 export function rebased(
   base: RoutineContent,
   draft: RoutineContent,
   current: RoutineContent,
 ): RoutineContent {
-  const fields = ["name", "prompt", "agentId", "target", "triggers", "policy"] as const;
+  const fields = ["name", "prompt", "agentId", "target", "triggers"] as const;
   const untouched = fields.filter((field) => sameJson(draft[field], base[field]));
-  return { ...draft, ...Object.fromEntries(untouched.map((field) => [field, current[field]])) };
+  const policy = { ...draft.policy };
+  for (const key of Object.keys(policy) as (keyof RoutinePolicy)[])
+    if (sameJson(draft.policy[key], base.policy[key])) Object.assign(policy, { [key]: current.policy[key] });
+  return { ...draft, ...Object.fromEntries(untouched.map((field) => [field, current[field]])), policy };
 }
 
 /**

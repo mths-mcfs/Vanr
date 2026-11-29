@@ -108,8 +108,17 @@ const FIELDS = {
   agentId: "recur.form.agent",
   target: "recur.form.target",
   triggers: "recur.form.triggers",
-  policy: "recur.form.limits",
 } as const;
+/** Each policy setting is a field of its own. */
+const POLICY_FIELDS = {
+  ...NUMBER_LABEL,
+  missed: "recur.form.missed",
+  missedWindowMin: "recur.form.missed",
+  overlap: "recur.form.overlap",
+  alert: "recur.form.alert",
+  review: "recur.form.review",
+} as const;
+type FieldLabel = (typeof FIELDS)[keyof typeof FIELDS] | (typeof POLICY_FIELDS)[keyof typeof POLICY_FIELDS];
 const canonical = (value: unknown): string =>
   JSON.stringify(value, (_key, each) =>
     each && typeof each === "object" && !Array.isArray(each)
@@ -192,28 +201,16 @@ export function RoutineEditor({
         : "dm",
   );
   // Saved and published over the version and draft the editor opened, even if the list reads newer ones meanwhile.
-  // A draft that a publication overtook moves to the current version only when the person keeps it.
-  const [baseVersion, setBaseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
+  // A draft a publication overtook goes over the current version once the person keeps it as the form has it now.
+  const [baseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
   const [draftRevision] = useState(routine?.draft?.revision ?? null);
-  const overtaken = routine !== undefined && draftRevision !== null && baseVersion !== routine.version;
-  // E13: the fields both the draft and the newer version changed from the draft's base, named before keeping.
+  const behind = routine !== undefined && draftRevision !== null && baseVersion !== routine.version;
   const versions = useApiQuery(
     "listRoutineVersions",
     { workspaceId, routineId: routine?.id ?? "" },
-    { enabled: overtaken },
+    { enabled: behind },
   );
-  const draft = routine?.draft;
-  const base = versions.data?.find((each) => each.n === draft?.baseVersion)?.content;
-  const differ = (a: unknown, b: unknown) => canonical(a) !== canonical(b);
-  const both = (Object.keys(FIELDS) as (keyof typeof FIELDS)[]).filter(
-    (field) =>
-      routine != null &&
-      draft != null &&
-      base != null &&
-      differ(draft[field], base[field]) &&
-      differ(routine[field], base[field]) &&
-      differ(draft[field], routine[field]),
-  );
+  const [kept, setKept] = useState<string | null>(null);
   const [channelId, setChannelId] = useState(
     startTarget?.kind === "channel"
       ? startTarget.channelId
@@ -328,15 +325,6 @@ export function RoutineEditor({
         ? keptTarget
         : { kind: targetKind };
   const noTool = targetKind === "file" || target?.kind === "debate";
-  const ready =
-    name.trim() !== "" &&
-    agentId !== "" &&
-    prompt.trim() !== "" &&
-    triggers !== undefined &&
-    target !== undefined &&
-    limitsValid &&
-    !overtaken &&
-    !busy;
   const content = () =>
     triggers === undefined || target === undefined
       ? undefined
@@ -353,6 +341,50 @@ export function RoutineEditor({
             alert: policy.alert === "channel" && targetKind !== "channel" ? "dm" : policy.alert,
           },
         };
+
+  // E13: what the form sends, against the draft's base and the newer version. The fields both changed are named
+  // before keeping, and one more such field asks to keep again.
+  const base = versions.data?.find((each) => each.n === baseVersion)?.content;
+  const sent = content();
+  const differ = (a: unknown, b: unknown) => canonical(a) !== canonical(b);
+  const pairs: [FieldLabel, unknown, unknown, unknown][] =
+    sent && base && routine
+      ? [
+          ...(Object.keys(FIELDS) as (keyof typeof FIELDS)[]).map(
+            (field): [FieldLabel, unknown, unknown, unknown] => [
+              FIELDS[field],
+              sent[field],
+              base[field],
+              routine[field],
+            ],
+          ),
+          ...(Object.keys(POLICY_FIELDS) as (keyof typeof POLICY_FIELDS)[]).map(
+            (key): [FieldLabel, unknown, unknown, unknown] => [
+              POLICY_FIELDS[key],
+              sent.policy[key],
+              base.policy[key],
+              routine.policy[key],
+            ],
+          ),
+        ]
+      : [];
+  const both = [
+    ...new Set(
+      pairs.filter(([, s, b, c]) => differ(s, b) && differ(c, b) && differ(s, c)).map(([label]) => label),
+    ),
+  ];
+  const keeping = `${routine?.version}:${both.join()}`;
+  const overtaken = behind && kept !== keeping;
+  const editVersion = behind && !overtaken ? routine?.version : baseVersion;
+  const ready =
+    name.trim() !== "" &&
+    agentId !== "" &&
+    prompt.trim() !== "" &&
+    triggers !== undefined &&
+    target !== undefined &&
+    limitsValid &&
+    !overtaken &&
+    !busy;
 
   const submit = (how: "create" | "draft" | "publish") => {
     const body = content();
@@ -372,7 +404,7 @@ export function RoutineEditor({
     const routineId = routine.id;
     if (how === "draft") {
       saveDraft.mutate(
-        { workspaceId, routineId, body: { ...body, version: baseVersion, draftRevision } },
+        { workspaceId, routineId, body: { ...body, version: editVersion, draftRevision } },
         {
           onSuccess: (saved) => {
             outcome.done(t("recur.form.draftSaved", { name: saved.name }));
@@ -388,7 +420,7 @@ export function RoutineEditor({
       {
         workspaceId,
         routineId,
-        body: { ...body, version: baseVersion, ...(draftRevision === null ? {} : { draftRevision }) },
+        body: { ...body, version: editVersion, ...(draftRevision === null ? {} : { draftRevision }) },
       },
       {
         onSuccess: (saved) => {
@@ -496,19 +528,19 @@ export function RoutineEditor({
             <Callout
               tone="warning"
               actions={
-                <Button size="sm" onClick={() => setBaseVersion(routine.version)}>
+                <Button size="sm" disabled={!versions.isSuccess} onClick={() => setKept(keeping)}>
                   {t("recur.form.keepDraft")}
                 </Button>
               }
             >
               {t("recur.form.draftOvertaken", { base: baseVersion ?? 1, n: routine.version })}
               {both.length > 0 &&
-                ` ${t("recur.form.draftBoth", { fields: both.map((field) => t(FIELDS[field])).join(", ") })}`}
+                ` ${t("recur.form.draftBoth", { fields: both.map((label) => t(label)).join(", ") })}`}
             </Callout>
           ) : (
             routine?.draft != null && (
               <Callout tone="info">
-                {t("recur.form.draftOver", { n: baseVersion ?? routine.version })}
+                {t("recur.form.draftOver", { n: editVersion ?? routine.version })}
               </Callout>
             )
           )}

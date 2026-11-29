@@ -297,7 +297,8 @@ function VersionRow({
   const common = useMessages("common");
   const ago = useRelativeTime();
   const outcome = useOutcome();
-  const [confirming, setConfirming] = useState(false);
+  // The current version the confirmation opened over is the one the restore goes over.
+  const [confirming, setConfirming] = useState<number | null>(null);
   const restore = useApiMutation("restoreRoutineVersion", {
     invalidates: () => [
       { method: "listRoutines" as const, args: { workspaceId } },
@@ -317,8 +318,8 @@ function VersionRow({
       )}
       {mayEdit && !current && (
         <ConfirmDialog
-          open={confirming}
-          onOpenChange={setConfirming}
+          open={confirming !== null}
+          onOpenChange={(open) => setConfirming(open ? routine.version : null)}
           trigger={
             <Button size="sm" variant="ghost">
               {t("recur.versions.restore", { n: version.n })}
@@ -335,15 +336,15 @@ function VersionRow({
                 workspaceId,
                 routineId: routine.id,
                 n: String(version.n),
-                query: { version: routine.version },
+                query: { version: confirming ?? routine.version },
               },
               {
                 onSuccess: (saved) => {
-                  setConfirming(false);
+                  setConfirming(null);
                   outcome.done(t("recur.versions.restored", { name: saved.name, n: saved.version }));
                 },
                 onError: (error) => {
-                  setConfirming(false);
+                  setConfirming(null);
                   outcome.failed(error);
                 },
               },

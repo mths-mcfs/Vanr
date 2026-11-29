@@ -1296,6 +1296,7 @@ describe("review round 3", () => {
       const opened = ok(
         await call(ana, "PUT", `${routine(r.id)}/draft`, {
           prompt: "Ana's prompt",
+          policy: { retries: 5 },
           version: 1,
           draftRevision: null,
         }),
@@ -1303,7 +1304,7 @@ describe("review round 3", () => {
       const v2 = { name: "Carla's name", prompt: "Carla's prompt", policy: { alert: "off" }, version: 1 };
       ok(await call(carla, "PATCH", routine(r.id), v2));
       // The screen still holds the draft's every field: what it didn't change stays as Carla published it.
-      const form = { name: "Old name", prompt: "Ana's prompt", policy: { alert: "dm" } };
+      const form = { name: "Old name", prompt: "Ana's prompt", policy: { alert: "dm", retries: 5 } };
       const stale = await call(ana, "PUT", `${routine(r.id)}/draft`, {
         ...form,
         version: 1,
@@ -1313,7 +1314,8 @@ describe("review round 3", () => {
       const keep = { ...form, version: 2, draftRevision: opened.revision };
       const kept = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, keep)).draft;
       expect(kept).toMatchObject({ baseVersion: 2, name: "Carla's name", prompt: "Ana's prompt" });
-      expect(kept.policy.alert).toBe("off");
+      // Each policy setting on its own: the draft's retries, Carla's alerts off.
+      expect([kept.policy.retries, kept.policy.alert]).toEqual([5, "off"]);
       ok(await call(ana, "POST", `${routine(r.id)}/publish?revision=${kept.revision}`));
       expect(await listed(ana, r.id)).toMatchObject({
         version: 3,
