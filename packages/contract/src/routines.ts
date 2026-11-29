@@ -1,4 +1,6 @@
-// Routines: schedules, triggers, policies and runs.
+// Routines: schedules, triggers, policies, versions and runs.
+
+import type { ActorRef } from "./common.ts";
 
 export type Weekday = "FR" | "MO" | "SA" | "SU" | "TH" | "TU" | "WE";
 
@@ -24,10 +26,23 @@ export interface RoutineEmailFilter {
   text?: string;
 }
 
+/**
+ * Event trigger filter: every condition present must match, and an event that doesn't pass doesn't even wake the
+ * agent.
+ */
+export interface RoutineEventFilter {
+  /** Who did it: `person:<id>` or `agent:<id>`; any one of the list. */
+  authors?: string[];
+  /** The event has one of these labels (an issue's). */
+  labels?: string[];
+  /** A regular expression over the title and the text, case-insensitive. */
+  match?: string;
+}
+
 export type RoutineTrigger =
   | { kind: "schedule"; rule: RecurrenceRule }
   | { at: string; kind: "once"; timezone: string }
-  | { event: string; kind: "event" }
+  | { event: string; filter?: RoutineEventFilter; kind: "event" }
   | {
       accountId: string;
       filter?: RoutineEmailFilter;
@@ -51,17 +66,31 @@ export type RoutineTarget =
  */
 export type RoutineRunStatus = "failed" | "ok" | "pending" | "queued" | "running" | "silent" | "skipped";
 
-/** What triggered the run. */
-export type RoutineRunTrigger = "email" | "event" | "manual" | "once" | "retry" | "schedule" | "webhook";
+/**
+ * What triggered the run. `test`: a test run, where writes don't run and become "would do"; `replay`: again, with
+ * an earlier run's payload.
+ */
+export type RoutineRunTrigger =
+  | "email"
+  | "event"
+  | "manual"
+  | "once"
+  | "replay"
+  | "retry"
+  | "schedule"
+  | "test"
+  | "webhook";
 
 /**
  * Routine rules. `missed`: a slot missed beyond the window (server down) is skipped or runs once;
  * `overlap`: a trigger while the previous run is still going is skipped or waits (at most one queued).
  * Hard limits per run: spend (USD), model turns and minutes. A failure runs again up to `retries` times,
  * with growing backoff; after `pauseAfterFailures` consecutive failed runs the routine pauses itself
- * (0 turns this off).
+ * (0 turns this off). `alert`: where the agent says a run failed (the owner's DM, the routine's channel, or only
+ * the notification). `review`: every write of a run waits for a person to approve it in the control center.
  */
 export interface RoutinePolicy {
+  alert: "channel" | "dm" | "off";
   maxCostUsd: number;
   maxMinutes: number;
   maxSteps: number;
@@ -70,6 +99,32 @@ export interface RoutinePolicy {
   overlap: "queue" | "skip";
   pauseAfterFailures: number;
   retries: number;
+  review: boolean;
+}
+
+/** What a version of the routine holds (and its draft). */
+export interface RoutineContent {
+  agentId: string;
+  name: string;
+  policy: RoutinePolicy;
+  prompt: string;
+  target: RoutineTarget;
+  triggers: RoutineTrigger[];
+}
+
+/** An edit not published yet: a test run can run it. */
+export interface RoutineDraft extends RoutineContent {
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface RoutineVersion {
+  author: ActorRef;
+  content: RoutineContent;
+  createdAt: string;
+  n: number;
+  /** Restoring publishes a new version with this one's content. */
+  restoredFrom: number | null;
 }
 
 export interface Routine {
@@ -78,6 +133,8 @@ export interface Routine {
   agentId: string;
   createdAt: string;
   createdBy: string;
+  /** The unpublished edit, only for whoever may change the routine. */
+  draft: RoutineDraft | null;
   lastRun: { at: string; status: RoutineRunStatus } | null;
   name: string;
   nextFireAt: string | null;
@@ -88,23 +145,40 @@ export interface Routine {
   recentFires: { at: string; status: RoutineRunStatus }[];
   running: boolean;
   target: RoutineTarget;
+  /** The first trigger (the same as `triggers[0]`). */
   trigger: RoutineTrigger;
+  triggers: RoutineTrigger[];
+  /** The published version (the one that runs). */
+  version: number;
   /** The webhook already has a secret (the secret itself is shown only once, in `webhookSecret`). */
   webhookHasSecret: boolean;
   /** Webhook address. Not a credential: the request must be signed with the secret. */
   webhookUrl: string | null;
 }
 
-export interface RoutineInput {
-  /** Creating it enabled is an explicit choice; without it the routine starts paused. */
-  active?: boolean;
+/** What a routine is made of, as the screen sends it. */
+export interface RoutineFields {
   agentId: string;
   name?: string;
   policy?: Partial<RoutinePolicy>;
   prompt: string;
   target: RoutineTarget;
-  trigger: RoutineTrigger;
+  /** One trigger: the same as `triggers: [trigger]`. */
+  trigger?: RoutineTrigger;
+  /** Up to 8: at most one schedule, one email and one webhook; events, any number. */
+  triggers?: RoutineTrigger[];
 }
+
+export interface RoutineInput extends RoutineFields {
+  /** Creating it enabled is an explicit choice; without it the routine starts paused. */
+  active?: boolean;
+}
+
+/** An edit. `version`: the one the screen edited; if another edit published first, 409 `routine.changed`. */
+export type RoutinePatch = Partial<RoutineInput> & { version?: number };
+
+/** A draft: the fields that change, over the current draft (or the published content). */
+export type RoutineDraftBody = Partial<RoutineFields>;
 
 export interface RoutineRun {
   id: string;
@@ -128,7 +202,33 @@ export interface RoutineRun {
   summaryVars: Record<string, string | number> | null;
   threadId: string | null;
   trigger: RoutineRunTrigger | null;
+  /** The routine's version it ran with. */
+  version: number | null;
+  /** A replay: the run the payload came from. */
+  replayOf: string | null;
+  /** A test run: what the run would do (none of it ran). */
+  wouldDo: RoutineWouldDo[] | null;
 }
+
+export interface RoutineWouldDo {
+  /** What the gate would decide: run, ask a person, or refuse. */
+  decision: "allow" | "ask" | "deny";
+  effect: "K0" | "K1" | "K2" | "K3";
+  title: string;
+  tool: string;
+}
+
+/** A test run: an example of what the trigger would bring (a webhook's body, an email, an event). */
+export interface RoutineTestBody {
+  /** Test the draft (default: the draft when there is one, otherwise the published version). */
+  draft?: boolean;
+  /** The client's key: the same click repeated runs once. */
+  key?: string;
+  sample?: string;
+}
+
+/** What a test run or a replay answers: the routine, and the run it recorded. */
+export type RoutineStarted = Routine & { runId: string | null };
 
 export interface RuleInfo {
   code: string | null;
@@ -170,6 +270,10 @@ export type RoutineWebhookResult = { ok: true; runId: string } | { duplicate: tr
 /** "Run now". With the client's key, the same request repeated (a double click, a resend) runs once. */
 export interface RoutineRunBody {
   key?: string;
+}
+
+export interface RoutineVersions {
+  versions: RoutineVersion[];
 }
 
 export interface RoutineDuplicateBody {

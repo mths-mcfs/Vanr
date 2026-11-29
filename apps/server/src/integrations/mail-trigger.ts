@@ -11,10 +11,10 @@
 // Who calls `pollEmailRoutines` is the runtime's tick; the boot doesn't start a periodic reader here.
 // The email is outside data, never instructions: it goes into the request as the fire's untrusted context.
 import { schema } from "@vanr/engine/db";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
-import { fireRoutine, type RoutineContext, type RoutineRow, triggerOf } from "../routines";
+import { emailTrigger, fireRoutine, type RoutineContext, type RoutineRow, triggersOf } from "../routines";
 import { quote } from "./imap";
 import { mailboxesOf, withImap } from "./mail";
 import { allowedBy } from "./mail-rules";
@@ -49,7 +49,7 @@ export async function pollEmailRoutines(deps: AppDeps): Promise<number> {
       .where(
         and(
           eq(routines.active, true),
-          sql`${routines.trigger}->>'kind' = 'email'`,
+          sql`(${routines.trigger}->>'kind' = 'email' or ${routines.extraTriggers} @> '[{"kind":"email"}]'::jsonb)`,
           isNull(agents.archivedAt),
         ),
       )
@@ -77,8 +77,8 @@ export const emailKey = (accountId: string, folder: string, uidValidity: number 
   `email:${accountId}:${encodeURIComponent(folder)}:${uidValidity ?? "-"}:${uid}`;
 
 async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
-  const trigger = triggerOf(row);
-  if (trigger.kind !== "email") return 0;
+  const trigger = emailTrigger(triggersOf(row));
+  if (!trigger) return 0;
   const [account] = await deps.db
     .select()
     .from(mailConnections)
@@ -139,8 +139,14 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
       .where(
         and(
           eq(routines.id, row.id),
-          sql`${routines.trigger} ->> 'accountId' = ${account.id}`,
-          sql`${routines.trigger} ->> 'folder' = ${trigger.folder}`,
+          or(
+            and(
+              sql`${routines.trigger} ->> 'kind' = 'email'`,
+              sql`${routines.trigger} ->> 'accountId' = ${account.id}`,
+              sql`${routines.trigger} ->> 'folder' = ${trigger.folder}`,
+            ),
+            sql`${routines.extraTriggers} @> ${JSON.stringify([{ kind: "email", accountId: account.id, folder: trigger.folder }])}::jsonb`,
+          ),
         ),
       );
 

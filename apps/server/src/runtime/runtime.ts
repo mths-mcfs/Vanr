@@ -105,6 +105,7 @@ import {
   cut,
   type DecisionBy,
   type ReviewRequest,
+  type RoutineMode,
   runTool,
   type ToolContext,
   toolSpecs,
@@ -246,6 +247,8 @@ export interface RunLimits {
    * with the same key and the same payload doesn't run again on the retry.
    */
   effectKey?: string;
+  /** A routine's test run or review mode (the tools read it; see `RoutineMode`). */
+  mode?: RoutineMode;
 }
 
 interface Live {
@@ -1579,6 +1582,7 @@ export class AgentRuntime implements RuntimePort {
         signal: live.controller.signal,
         risk: live.risk,
         ...(live.limits?.effectKey ? { effectKey: live.limits.effectKey } : {}),
+        ...(live.limits?.mode ? { routineMode: live.limits.mode } : {}),
         delegate: async (target, question) => {
           delegatedTo = target.id;
           return this.delegate(live, target, question);
@@ -1690,7 +1694,8 @@ export class AgentRuntime implements RuntimePort {
             agent: live.agent,
             channelId: live.channel.id,
             threadId: live.threadId,
-            requesterId: live.trigger.authorKind === "person" ? live.trigger.authorId : null,
+            // A routine isn't a person asking now: the reviewer doesn't decide for it (the person does).
+            requesterId: requesterOf(live.trigger),
             requestAt: live.trigger.createdAt,
             req,
             // The run's caps pay for its reviewer too.

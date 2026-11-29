@@ -655,7 +655,8 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
  * Tells the routines subscribed to `issue.created`, once the issue is saved (never inside the transaction that
  * could still undo it). Only an issue a person opened fires: one an agent opened doesn't (an agent that opens
  * issues from a routine would feed itself forever). The issue's id is the event's id, so a routine runs once
- * per issue. The issue already exists, so a failure here is logged and doesn't fail its creation.
+ * per issue. The issue already exists, so a failure here is logged and doesn't fail its creation. The facts are
+ * what a trigger's filter looks at: who opened it, its labels and its text.
  */
 async function issueCreated(deps: AppDeps, row: IssueRow, by: ActorRef) {
   if (by.type !== "person") return;
@@ -665,6 +666,7 @@ async function issueCreated(deps: AppDeps, row: IssueRow, by: ActorRef) {
     eventId: row.id,
     channelId: row.channelId,
     context: `Issue #${row.number}: ${row.title}\n\n${row.description}`.trim(),
+    facts: { author: by, labels: row.labels, text: `${row.title}\n${row.description}` },
   }).catch((err) => log.error("routine.issue_event_failed", { issueId: row.id, err }));
 }
 

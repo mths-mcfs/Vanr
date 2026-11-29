@@ -24,7 +24,7 @@ import {
 } from "./drive";
 import { forbidden, HttpError, notFound } from "./http";
 import { columnsOf, type IssueChange, seesIssue, updateIssue } from "./issues";
-import { anchorOf, nextRunFor, triggerOf } from "./routines";
+import { anchorOf, nextRunOf, triggersOf } from "./routines";
 import { unindex } from "./search-index";
 import { refreshPage, savePage } from "./wiki";
 import { canReadPage } from "./wiki-access";
@@ -490,7 +490,7 @@ export const CONTENT_UNDOERS: Record<
         .for("no key update");
       if (!r) throw gone("The routine no longer exists");
       if (r.active) throw changed("The routine is already active");
-      const nextFireAt = nextRunFor(triggerOf(r), deps.now(), anchorOf(r));
+      const nextFireAt = nextRunOf(triggersOf(r), deps.now(), anchorOf(r));
       if (!nextFireAt) throw changed("The routine has no future run");
       await deps.db.update(routines).set({ active: true, nextFireAt }).where(eq(routines.id, r.id));
     },

@@ -957,7 +957,7 @@ describe("what goes to the model", () => {
       optionsBlock(Array.from({ length: 12 }, (_, i) => `${i}`.repeat(500))).match(/<option>/g),
     ).toHaveLength(PROMPT_OPTIONS);
     // The goal holds a routine's longest request (10 000 characters in its route) and the outside content.
-    expect(PROMPT_GOAL_CHARS).toBeGreaterThanOrEqual(10_000 + contextChars({ kind: "webhook" }));
+    expect(PROMPT_GOAL_CHARS).toBeGreaterThanOrEqual(10_000 + contextChars([{ kind: "webhook" }]));
   });
 
   test("what a person or another agent wrote is data: it can't close its tag nor pass for an instruction", () => {

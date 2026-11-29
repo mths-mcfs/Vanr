@@ -1387,6 +1387,11 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
       eventId: row.id,
       context:
         `Debate "${row.title}" concluded.\n\n${structured.decision ?? ""}\n\n${structured.summary}`.trim(),
+      facts: {
+        author: row.createdBy,
+        labels: [],
+        text: `${row.title}\n${structured.decision ?? ""}\n${structured.summary}`,
+      },
     });
   }
 }

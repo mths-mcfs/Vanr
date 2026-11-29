@@ -1,0 +1,849 @@
+// Routines P1 through routes/routines: a test run and the draft, the event filter and the edit, many triggers per
+// routine, versions and replay, the failure alert, and review mode tied to the control center. The access attacks
+// keep what the base already does: an event from a private channel reaches only the routines that may see it, and
+// configuring the workspace doesn't open a private channel's routine.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { RoutineInput, RoutineTrigger } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { and, eq } from "drizzle-orm";
+import { openDm } from "../src/channels";
+import { eventMatches, patternProblem } from "../src/routines";
+import type { RunningServer } from "../src/server";
+import { signWebhook } from "../src/webhook-signature";
+import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
+import { addToChannel, type Called, call, seedAgent, ws } from "./route-calls";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
+
+let skew = 0;
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+let server: RunningServer;
+beforeAll(async () => {
+  server = await startTestServer({ now: () => new Date(Date.now() + skew) });
+}, SERVER_TEST_MS);
+afterAll(() => server.stop(), SERVER_TEST_MS);
+
+let n = 0;
+const email = (who: string) => `${who}${++n}@routines-p1.test`;
+const settle = () => server.deps.runtime.settle();
+const tick = async () => {
+  await server.runtime.tick();
+  await settle();
+};
+/** CPU time of this process (PGlite runs in it): the machine's load doesn't inflate it. */
+const cpuMs = () => {
+  const u = process.cpuUsage();
+  return (u.user + u.system) / 1000;
+};
+
+const ok = (res: Called, status = 200) => {
+  if (res.status !== status)
+    throw new Error(`expected ${status}, got ${res.status} ${JSON.stringify(res.body)}`);
+  return res.body;
+};
+
+async function team() {
+  const ana = await signedIn(server, "Ana", email("ana"));
+  const { workspaceId, general } = await seedWorkspace(server, ana, "Routines P1");
+  const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
+  // Every built-in tool, as the agents route grants a new agent.
+  await server.deps.db
+    .insert(schema.agentGrants)
+    .values({ agentId: lia.id, workspaceId, connectionId: "", scope: "*" });
+  const w = ws(workspaceId);
+  const base = `${w}/routines`;
+  const routine = (id: string) => `${base}/${id}`;
+  const create = async (input: Partial<RoutineInput>, who: Person = ana) =>
+    ok(
+      await call(who, "POST", base, {
+        agentId: lia.id,
+        prompt: "Summary",
+        target: { kind: "channel", channelId: general },
+        ...input,
+      }),
+      201,
+    );
+  const listed = async (who: Person, id: string) =>
+    (ok(await call(who, "GET", base)).routines as { id: string }[]).find((r) => r.id === id);
+  const newIssue = (who: Person, body: Record<string, unknown>) => call(who, "POST", `${w}/issues`, body);
+  return { workspaceId, w, general, ana, lia, base, routine, create, listed, newIssue };
+}
+
+const runsOf = (routineId: string) =>
+  server.deps.db
+    .select()
+    .from(schema.routineExecutions)
+    .where(eq(schema.routineExecutions.routineId, routineId));
+const issuesOf = (workspaceId: string) =>
+  server.deps.db.select().from(schema.issues).where(eq(schema.issues.workspaceId, workspaceId));
+const agentMessages = async (channelId: string) =>
+  (
+    await server.deps.db.select().from(schema.messages).where(eq(schema.messages.channelId, channelId))
+  ).filter((m) => m.authorKind === "agent");
+const dmOf = (workspaceId: string, userId: string, agentId: string) =>
+  openDm(server.deps.db, { workspaceId, userId, other: { type: "agent", id: agentId } });
+
+const hourly: RoutineTrigger = { kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } };
+const issueTool = (title: string) => `[[tool:create_issue ${JSON.stringify({ title })}]]`;
+
+async function signedPost(url: string, secret: string, id: string, body: string) {
+  const ts = Math.floor((Date.now() + skew) / 1000);
+  return fetch(url, {
+    method: "POST",
+    body,
+    headers: {
+      "content-type": "application/json",
+      "webhook-id": id,
+      "webhook-timestamp": String(ts),
+      "webhook-signature": signWebhook(secret, id, ts, body),
+    },
+  });
+}
+
+async function pendingApprovals(who: Person, w: string) {
+  let pending: { id: string; tool: string; payloadHash: string | null; rememberLabel: string | null }[] = [];
+  await waitFor(async () => {
+    pending = ok(await call(who, "GET", `${w}/approvals?status=pending`)).approvals;
+    return pending.length > 0;
+  });
+  return pending;
+}
+
+describe("a test run and the draft against the published version", () => {
+  test(
+    "a test run writes nothing: the issue becomes 'would do', and nothing goes out in the target channel",
+    async () => {
+      const { workspaceId, ana, lia, general, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: `Open the issue ${issueTool("Tested")}`,
+      });
+      const res = ok(await call(ana, "POST", `${routine(r.id)}/test`, { sample: '{"order":42}' }));
+      expect(res.runId).toBeTruthy();
+      await settle();
+      const [run] = await runsOf(r.id);
+      expect(run).toMatchObject({ trigger: "test", status: "ok" });
+      expect(run?.wouldDo).toEqual([
+        expect.objectContaining({ tool: "create_issue", decision: "allow" }),
+        expect.objectContaining({ tool: "reply", title: "Reply in #general" }),
+      ]);
+      expect(await issuesOf(workspaceId)).toHaveLength(0);
+      // The request and the reply stayed in the creator's DM; #general saw nothing.
+      expect(await agentMessages(general)).toHaveLength(0);
+      expect(run?.channelId).toBe(await dmOf(workspaceId, ana.user.id, lia.id));
+      // The example goes in marked as outside content, as a webhook's body would.
+      expect(run?.payload).toMatchObject({ untrusted: expect.stringContaining("test sample") });
+      // The real run writes.
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      await settle();
+      expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["Tested"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the draft: a test run runs the draft; the published one doesn't change until it is published (a new version)",
+    async () => {
+      const { workspaceId, ana, routine, create } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, prompt: `v1 ${issueTool("One")}` });
+      const drafted = ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: `v2 ${issueTool("Two")}` }),
+      );
+      expect(drafted).toMatchObject({ prompt: `v1 ${issueTool("One")}`, version: 1 });
+      expect(drafted.draft?.prompt).toBe(`v2 ${issueTool("Two")}`);
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      const [test] = await runsOf(r.id);
+      expect(test?.wouldDo?.[0]).toMatchObject({
+        tool: "create_issue",
+        title: expect.stringContaining("Two"),
+      });
+      // "Run now" uses the published one.
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      await settle();
+      expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["One"]);
+      const published = ok(await call(ana, "POST", `${routine(r.id)}/publish`));
+      expect(published).toMatchObject({ prompt: `v2 ${issueTool("Two")}`, version: 2, draft: null });
+      const again = await call(ana, "POST", `${routine(r.id)}/publish`);
+      expect([again.status, again.body.error?.code]).toEqual([400, "routine.no_draft"]);
+      // Discarding the draft doesn't touch the published one.
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "v3" }));
+      const discarded = ok(await call(ana, "DELETE", `${routine(r.id)}/draft`));
+      expect(discarded).toMatchObject({ version: 2, draft: null });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a test run that fails doesn't pause the routine, doesn't retry and doesn't alert",
+    async () => {
+      const { workspaceId, ana, lia, routine, create, listed } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[fail]]",
+        active: true,
+        policy: { pauseAfterFailures: 1, retries: 2 },
+      });
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      expect((await runsOf(r.id)).map((x) => [x.trigger, x.status])).toEqual([["test", "failed"]]);
+      expect((await listed(ana, r.id)) as unknown).toMatchObject({ active: true });
+      const dm = await agentMessages(await dmOf(workspaceId, ana.user.id, lia.id));
+      expect(dm.filter((m) => m.meta.routineAlert)).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: whoever only reads the target channel sees neither the draft nor the test run",
+    async () => {
+      const { workspaceId, ana, general, routine, create, listed } = await team();
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "Public summary" });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { target: { kind: "dm" }, prompt: "ANA-SECRET" }));
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, { sample: "SAMPLE-SECRET" }));
+      await settle();
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      await settle();
+      // Bob reads #general, so he sees the published routine and the real run.
+      const seen = await listed(bob, r.id);
+      expect(seen).toMatchObject({
+        prompt: "Public summary",
+        target: { kind: "channel", channelId: general },
+      });
+      expect((seen as { draft: unknown }).draft).toBeNull();
+      const runs = ok(await call(bob, "GET", `${routine(r.id)}/runs`)).runs as { trigger: string }[];
+      expect(runs.map((x) => x.trigger)).toEqual(["manual"]);
+      expect(JSON.stringify(runs)).not.toContain("SECRET");
+      // Bob can't change it, so he can't test it or read its draft through an edit either.
+      expect((await call(bob, "POST", `${routine(r.id)}/test`, {})).status).toBe(403);
+      expect((await call(bob, "PUT", `${routine(r.id)}/draft`, { prompt: "x" })).status).toBe(403);
+      // Ana, who edits it, sees both.
+      expect(((await listed(ana, r.id)) as { draft: { prompt: string } }).draft.prompt).toBe("ANA-SECRET");
+      const hers = ok(await call(ana, "GET", `${routine(r.id)}/runs`)).runs as { trigger: string }[];
+      expect(hers.map((x) => x.trigger).sort()).toEqual(["manual", "test"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the same test key runs once",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({ trigger: { kind: "webhook" } });
+      await Promise.all([
+        call(ana, "POST", `${routine(r.id)}/test`, { key: "k1" }),
+        call(ana, "POST", `${routine(r.id)}/test`, { key: "k1" }),
+      ]);
+      await settle();
+      expect(await runsOf(r.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("the event filter and the edit", () => {
+  test(
+    "label, author and expression: an event that doesn't pass records no execution",
+    async () => {
+      const { workspaceId, ana, create, newIssue } = await team();
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const r = await create({
+        trigger: {
+          kind: "event",
+          event: "issue.created",
+          filter: { labels: ["Bug"], authors: [`person:${ana.user.id}`], match: "urgent[e]?|broke" },
+        },
+        active: true,
+      });
+      ok(await newIssue(ana, { title: "Improvement", labels: ["bug"] }), 201); // without the expression
+      ok(await newIssue(ana, { title: "Login broke", labels: ["idea"] }), 201); // without the label
+      ok(await newIssue(bob, { title: "Screen broke", labels: ["bug"] }), 201); // another author
+      await settle();
+      expect(await runsOf(r.id)).toHaveLength(0);
+      ok(await newIssue(ana, { title: "Payment broke", labels: ["bug"] }), 201);
+      await settle();
+      const runs = await runsOf(r.id);
+      expect(runs.map((x) => x.trigger)).toEqual(["event"]);
+      expect(runs[0]?.payload?.text).toContain("Payment broke");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an event from a private channel doesn't fire an outsider's routine, even when its filter matches",
+    async () => {
+      const { workspaceId, ana, lia, base, newIssue } = await team();
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const secret = await seedChannel(server, workspaceId, {
+        name: "secret",
+        visibility: "private",
+        members: [ana],
+      });
+      // Bob's routine answers in his DM with the agent, and its filter matches the issue exactly.
+      const bobs = ok(
+        await call(bob, "POST", base, {
+          agentId: lia.id,
+          prompt: "Tell me",
+          target: { kind: "dm" },
+          trigger: { kind: "event", event: "issue.created", filter: { match: "merger" } },
+          active: true,
+        }),
+        201,
+      );
+      ok(await newIssue(ana, { title: "The merger plan", channelId: secret }), 201);
+      await settle();
+      expect(await runsOf(bobs.id)).toHaveLength(0);
+      // The same issue in a public channel reaches him.
+      ok(await newIssue(ana, { title: "The merger party" }), 201);
+      await settle();
+      expect(await runsOf(bobs.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an admin outside a private channel doesn't see, edit or test its routine",
+    async () => {
+      const { workspaceId, ana, lia, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const secret = await seedChannel(server, workspaceId, {
+        name: "secret",
+        visibility: "private",
+        members: [ana],
+      });
+      await addToChannel(server, secret, { type: "agent", id: lia.id });
+      const r = await create({
+        trigger: { kind: "webhook" },
+        target: { kind: "channel", channelId: secret },
+      });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "draft" }));
+      expect(await listed(carla, r.id)).toBeUndefined();
+      for (const [method, path] of [
+        ["GET", `${routine(r.id)}/versions`],
+        ["GET", `${routine(r.id)}/runs`],
+        ["POST", `${routine(r.id)}/test`],
+        ["POST", `${routine(r.id)}/publish`],
+        ["PUT", `${routine(r.id)}/draft`],
+      ] as const)
+        expect([path, (await call(carla, method, path, method === "GET" ? undefined : {})).status]).toEqual([
+          path,
+          404,
+        ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an invalid expression and a group reference are refused on save",
+    async () => {
+      const { lia, base, ana, create } = await team();
+      const bad = async (match: string) => {
+        const res = await call(ana, "POST", base, {
+          agentId: lia.id,
+          prompt: "x",
+          target: { kind: "dm" },
+          trigger: { kind: "event", event: "issue.created", filter: { match } },
+        });
+        return res.body.error?.code;
+      };
+      expect(await bad("(abc")).toBe("routine.pattern_invalid");
+      expect(await bad("(a)\\1")).toBe("routine.pattern_backref");
+      // A nested lookaround cost n⁴ in Postgres.
+      for (const p of ["(?=a*(?=a*(?=a*(?=a*b))))", "x(?!y)", "(?<=a)b", "(?<!a)b"])
+        expect(await bad(p)).toBe("routine.pattern_lookaround");
+      // An unknown field in the filter doesn't vanish quietly.
+      const unknown = await call(ana, "POST", base, {
+        agentId: lia.id,
+        prompt: "x",
+        target: { kind: "dm" },
+        trigger: { kind: "event", event: "issue.created", filter: { title: "x" } },
+      });
+      expect(unknown.status).toBe(400);
+      expect(create).toBeDefined();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an exponential backtracking expression doesn't hang the server",
+    async () => {
+      const { create, ana, newIssue } = await team();
+      const r = await create({
+        trigger: { kind: "event", event: "issue.created", filter: { match: "^(a+)+$" } },
+        active: true,
+      });
+      const started = cpuMs();
+      ok(await newIssue(ana, { title: "x", description: `${"a".repeat(3900)}!` }), 201);
+      await settle();
+      expect(await runsOf(r.id)).toHaveLength(0);
+      // In JavaScript, `^(a+)+$` against 3,900 "a" and a "!" doesn't end; in Postgres (PGlite, here in the process)
+      // it is linear.
+      expect(cpuMs() - started).toBeLessThan(5000);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a pathological expression is either refused on save or matches 4,000 letters in under 1 s",
+    async () => {
+      const { db } = server.deps;
+      const text = `${"a".repeat(3999)}!`;
+      const nasty = [
+        "^(a+)+$",
+        "(a*)*b",
+        "(a|aa)+$",
+        "(a|a)*b",
+        "((a+)+)+b",
+        "(.*a){20}b",
+        "(a?){30}a{30}",
+        "(\\w+\\s?)+$",
+        "^(([a-z])+.)+[A-Z]([a-z])+$",
+        "(.*){1,255}b",
+        "((a{1,10}){1,10}){1,10}b",
+        "(?=a*(?=a*(?=a*b)))",
+        "(a)\\1*b",
+      ];
+      for (const match of nasty) {
+        if (await patternProblem(db, match)) continue;
+        const started = cpuMs();
+        await eventMatches(db, { match }, { author: null, labels: [], text });
+        expect({ match, slow: cpuMs() - started > 1000 }).toEqual({ match, slow: false });
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an edit: PATCH changes the request, the target and the triggers and becomes a new version",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({ trigger: hourly, prompt: "before" });
+      const edited = ok(
+        await call(ana, "PATCH", routine(r.id), {
+          prompt: "after",
+          target: { kind: "dm" },
+          triggers: [{ kind: "event", event: "issue.created", filter: { labels: ["bug"] } }],
+        }),
+      );
+      expect(edited).toMatchObject({
+        prompt: "after",
+        target: { kind: "dm" },
+        version: 2,
+        triggers: [{ kind: "event", event: "issue.created", filter: { labels: ["bug"] } }],
+      });
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("publishing with the same triggers", () => {
+  test(
+    "the screen sends the triggers on every publication: the series doesn't restart and the `count` holds",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const trigger: RoutineTrigger = {
+        kind: "schedule",
+        rule: { freq: "hourly", timezone: "UTC", count: 3 },
+      };
+      const r = await create({ triggers: [trigger], target: { kind: "dm" }, active: true });
+      skew += HOUR + MIN;
+      await tick();
+      const before = (await listed(ana, r.id)) as {
+        triggers: RoutineTrigger[];
+        policy: unknown;
+        version: number;
+        nextFireAt: string;
+      };
+      const saved = ok(
+        await call(ana, "PATCH", routine(r.id), {
+          prompt: "v2",
+          target: { kind: "dm" },
+          triggers: before.triggers,
+          policy: before.policy,
+          version: before.version,
+        }),
+      );
+      expect(saved).toMatchObject({ prompt: "v2", version: 2, nextFireAt: before.nextFireAt });
+      for (let i = 0; i < 5; i++) {
+        skew += HOUR + MIN;
+        await tick();
+      }
+      expect(await runsOf(r.id)).toHaveLength(3);
+      // Sending the same ended schedule again to turn it on doesn't restart the count; a new one does.
+      const same = await call(ana, "PATCH", routine(r.id), { triggers: [trigger], active: true });
+      expect([same.status, same.body.error?.code]).toEqual([400, "rule.ended"]);
+      const fresh = ok(
+        await call(ana, "PATCH", routine(r.id), {
+          triggers: [{ kind: "schedule", rule: { freq: "hourly", timezone: "UTC", count: 4 } }],
+          active: true,
+        }),
+      );
+      expect(fresh.active).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a 'once' that already ran: changing the request, publishing the draft and restoring stay possible",
+    async () => {
+      const { ana, routine, create } = await team();
+      const once: RoutineTrigger = {
+        kind: "once",
+        at: new Date(Date.now() + skew + 2 * MIN).toISOString(),
+        timezone: "UTC",
+      };
+      const r = await create({ trigger: once, target: { kind: "dm" }, prompt: "o1", active: true });
+      skew += 5 * MIN;
+      await tick();
+      expect(await runsOf(r.id)).toHaveLength(1);
+      const edited = ok(
+        await call(ana, "PATCH", routine(r.id), { prompt: "o2", triggers: [once], version: 1 }),
+      );
+      expect(edited).toMatchObject({ prompt: "o2", version: 2 });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "o3" }));
+      expect(ok(await call(ana, "POST", `${routine(r.id)}/publish`))).toMatchObject({
+        prompt: "o3",
+        version: 3,
+      });
+      expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore`))).toMatchObject({
+        prompt: "o1",
+        version: 4,
+      });
+      // A new time that already passed is still refused.
+      const past = { ...once, at: new Date(Date.now() + skew - MIN).toISOString() };
+      const res = await call(ana, "PATCH", routine(r.id), { triggers: [past] });
+      expect(res.body.error?.code).toBe("rule.past");
+      expect(await runsOf(r.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("many triggers per routine", () => {
+  test(
+    "a schedule, a webhook and an event on one routine: each fires and the history says which",
+    async () => {
+      const { ana, routine, create, newIssue } = await team();
+      const r = await create({
+        triggers: [hourly, { kind: "webhook" }, { kind: "event", event: "issue.created" }],
+        active: true,
+      });
+      expect(r.triggers.map((t: RoutineTrigger) => t.kind)).toEqual(["schedule", "webhook", "event"]);
+      expect(r.nextFireAt).not.toBeNull();
+      expect(r.webhookUrl).toBeTruthy();
+      const { secret, url } = ok(await call(ana, "POST", `${routine(r.id)}/webhook-secret`));
+      expect((await signedPost(url, secret, "m1", '{"x":1}')).status).toBe(202);
+      await settle();
+      ok(await newIssue(ana, { title: "New" }), 201);
+      await settle();
+      skew += HOUR + MIN;
+      await tick();
+      expect((await runsOf(r.id)).map((x) => x.trigger).sort()).toEqual(["event", "schedule", "webhook"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "two schedules, two inboxes or two webhooks on one routine: 400",
+    async () => {
+      const { ana, lia, base, general } = await team();
+      const tried = (triggers: RoutineTrigger[]) =>
+        call(ana, "POST", base, {
+          agentId: lia.id,
+          prompt: "x",
+          target: { kind: "channel", channelId: general },
+          triggers,
+        });
+      const once: RoutineTrigger = {
+        kind: "once",
+        at: new Date(Date.now() + skew + HOUR).toISOString(),
+        timezone: "UTC",
+      };
+      expect((await tried([hourly, once])).status).toBe(400);
+      expect((await tried([{ kind: "webhook" }, { kind: "webhook" }])).status).toBe(400);
+      expect(
+        (await tried(Array.from({ length: 9 }, () => ({ kind: "event", event: "issue.created" })))).status,
+      ).toBe(400);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "taking the webhook out of the list turns its address and secret off",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({ triggers: [{ kind: "webhook" }, hourly] });
+      ok(await call(ana, "POST", `${routine(r.id)}/webhook-secret`));
+      const edited = ok(await call(ana, "PATCH", routine(r.id), { triggers: [hourly] }));
+      expect(edited).toMatchObject({ webhookUrl: null, webhookHasSecret: false });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the calendar shows the time of a timed trigger that comes after an event trigger",
+    async () => {
+      const { ana, w, create } = await team();
+      const r = await create({
+        triggers: [{ kind: "event", event: "issue.created" }, { kind: "webhook" }, hourly],
+        active: true,
+      });
+      const from = new Date(Date.now() + skew);
+      const to = new Date(from.getTime() + 3 * HOUR);
+      const range = ok(
+        await call(ana, "GET", `${w}/calendar?from=${from.toISOString()}&to=${to.toISOString()}`),
+      ) as { routines: { routineId: string }[] };
+      expect(range.routines.filter((x) => x.routineId === r.id).length).toBeGreaterThanOrEqual(2);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("versions and replay", () => {
+  test(
+    "each publication is a version; restoring publishes a new one with the old content; a run keeps its version",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "first" });
+      ok(await call(ana, "PATCH", routine(r.id), { prompt: "second" }));
+      // Turning it on and off isn't a new version.
+      ok(await call(ana, "PATCH", routine(r.id), { active: true }));
+      ok(await call(ana, "PATCH", routine(r.id), { active: false }));
+      let versions = ok(await call(ana, "GET", `${routine(r.id)}/versions`)).versions as {
+        n: number;
+        content: { prompt: string };
+        author: unknown;
+        restoredFrom: number | null;
+      }[];
+      expect(versions.map((v) => [v.n, v.content.prompt])).toEqual([
+        [2, "second"],
+        [1, "first"],
+      ]);
+      expect(versions[0]?.author).toEqual({ type: "person", id: ana.user.id });
+      expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore`))).toMatchObject({
+        prompt: "first",
+        version: 3,
+      });
+      versions = ok(await call(ana, "GET", `${routine(r.id)}/versions`)).versions;
+      expect(versions[0]).toMatchObject({ n: 3, restoredFrom: 1 });
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      await settle();
+      expect((await runsOf(r.id))[0]?.version).toBe(3);
+      expect((await call(ana, "POST", `${routine(r.id)}/versions/9/restore`)).status).toBe(404);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "two edits at once don't write the same version",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "base" });
+      const results = await Promise.all([
+        call(ana, "PATCH", routine(r.id), { prompt: "A" }),
+        call(ana, "PATCH", routine(r.id), { prompt: "B" }),
+      ]);
+      const done = results.filter((x) => x.status === 200).length;
+      const versions = ok(await call(ana, "GET", `${routine(r.id)}/versions`)).versions as { n: number }[];
+      expect(new Set(versions.map((v) => v.n)).size).toBe(versions.length);
+      expect(versions[0]?.n).toBe(1 + done);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the screen that edited version 1 doesn't publish over someone else's version 2",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "base" });
+      ok(await call(ana, "PATCH", routine(r.id), { prompt: "another tab", version: 1 }));
+      const stale = await call(ana, "PATCH", routine(r.id), { prompt: "old tab", version: 1 });
+      expect([stale.status, stale.body.error?.code]).toEqual([409, "routine.changed"]);
+      expect(await listed(ana, r.id)).toMatchObject({ prompt: "another tab", version: 2 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a replay runs again with the same payload, marked; the same key doesn't repeat; a test run can't be replayed",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, active: true });
+      const { secret, url } = ok(await call(ana, "POST", `${routine(r.id)}/webhook-secret`));
+      await signedPost(url, secret, "w7", '{"order":7}');
+      await settle();
+      const [first] = await runsOf(r.id);
+      if (!first) throw new Error("no run");
+      ok(await call(ana, "POST", `${routine(r.id)}/runs/${first.id}/replay`, { key: "k" }));
+      ok(await call(ana, "POST", `${routine(r.id)}/runs/${first.id}/replay`, { key: "k" }));
+      await settle();
+      const replays = (await runsOf(r.id)).filter((x) => x.trigger === "replay");
+      expect(replays).toHaveLength(1);
+      expect(replays[0]).toMatchObject({ replayOf: first.id, payload: first.payload, status: "ok" });
+      const runs = ok(await call(ana, "GET", `${routine(r.id)}/runs`)).runs as {
+        trigger: string;
+        replayOf: string;
+      }[];
+      expect(runs.find((x) => x.trigger === "replay")?.replayOf).toBe(first.id);
+      const tested = ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      const refused = await call(ana, "POST", `${routine(r.id)}/runs/${tested.runId}/replay`, {});
+      expect([refused.status, refused.body.error?.code]).toEqual([400, "routine.replay_test"]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("the failure alert", () => {
+  test(
+    "in the owner's DM on the first failure and when it pauses; the second failure in a row doesn't repeat it",
+    async () => {
+      const { workspaceId, ana, lia, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[fail]]",
+        active: true,
+        policy: { retries: 0, pauseAfterFailures: 3 },
+      });
+      const dm = await dmOf(workspaceId, ana.user.id, lia.id);
+      for (let i = 0; i < 3; i++) {
+        ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+        await settle();
+      }
+      const alerts = (await agentMessages(dm))
+        .filter((m) => m.meta.routineAlert)
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      expect(alerts.map((m) => [m.meta.bodyTemplate, m.meta.routineAlert?.streak])).toEqual([
+        ["routine.failed", 1],
+        ["routine.paused", 3],
+      ]);
+      // The agent's message in the DM doesn't wake the agent itself.
+      const runs = ok(await call(ana, "GET", `${routine(r.id)}/runs`)).runs as { status: string }[];
+      expect(runs.filter((x) => x.status === "failed")).toHaveLength(3);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "in the routine's channel, or off",
+    async () => {
+      const { ana, general, routine, create } = await team();
+      const inChannel = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[fail]]",
+        policy: { retries: 0, alert: "channel" },
+      });
+      ok(await call(ana, "POST", `${routine(inChannel.id)}/run`, {}));
+      await settle();
+      expect((await agentMessages(general)).filter((m) => m.meta.routineAlert)).toHaveLength(1);
+      const off = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[fail]]",
+        policy: { retries: 0, alert: "off" },
+      });
+      ok(await call(ana, "POST", `${routine(off.id)}/run`, {}));
+      await settle();
+      expect((await agentMessages(general)).filter((m) => m.meta.routineAlert)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("approval during the run (review mode)", () => {
+  test(
+    "the routine's write waits for approval in the control center; approved, it runs",
+    async () => {
+      const { workspaceId, w, ana, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: `Open ${issueTool("Reviewed")}`,
+        policy: { review: true, maxMinutes: 10 },
+      });
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      const pending = await pendingApprovals(ana, w);
+      expect(pending.map((a) => a.tool)).toEqual(["create_issue"]);
+      // A request of review mode doesn't offer "always allow".
+      expect(pending[0]?.rememberLabel ?? null).toBeNull();
+      expect(await issuesOf(workspaceId)).toHaveLength(0);
+      const [approval] = pending;
+      if (!approval?.payloadHash) throw new Error("no hash");
+      ok(
+        await call(ana, "POST", `${w}/approvals/${approval.id}/approve`, {
+          payloadHash: approval.payloadHash,
+        }),
+      );
+      await settle();
+      expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["Reviewed"]);
+      expect((await runsOf(r.id))[0]?.status).toBe("ok");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a file and a debate don't take the mode: the routine saves the result without a tool",
+    async () => {
+      const { ana, lia, base, routine, create } = await team();
+      const refused = async (input: Partial<RoutineInput>) =>
+        (
+          await call(ana, "POST", base, {
+            agentId: lia.id,
+            prompt: "x",
+            trigger: { kind: "webhook" },
+            ...input,
+          })
+        ).body.error?.code;
+      expect(await refused({ target: { kind: "file" }, policy: { review: true } })).toBe(
+        "routine.review_target",
+      );
+      expect(
+        await refused({
+          target: { kind: "debate", agentIds: [lia.id], roundLimit: 1 },
+          policy: { review: true },
+        }),
+      ).toBe("routine.review_target");
+      // Turning the mode on later, through the rules only, is refused too.
+      const doc = await create({ trigger: { kind: "webhook" }, target: { kind: "file" } });
+      expect((await call(ana, "PATCH", routine(doc.id), { policy: { review: true } })).body.error?.code).toBe(
+        "routine.review_target",
+      );
+      expect(
+        (await call(ana, "PUT", `${routine(doc.id)}/draft`, { policy: { review: true } })).body.error?.code,
+      ).toBe("routine.review_target");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rejected, nothing is written; without the mode, the same write goes through on its own",
+    async () => {
+      const { workspaceId, w, ana, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: issueTool("Rejected"),
+        policy: { review: true },
+      });
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      const [approval] = await pendingApprovals(ana, w);
+      if (!approval) throw new Error("no approval");
+      ok(await call(ana, "POST", `${w}/approvals/${approval.id}/reject`, { reason: "not now" }));
+      await settle();
+      expect(await issuesOf(workspaceId)).toHaveLength(0);
+      const free = await create({ trigger: { kind: "webhook" }, prompt: issueTool("Free") });
+      ok(await call(ana, "POST", `${routine(free.id)}/run`, {}));
+      await settle();
+      expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["Free"]);
+      const decisions = await server.deps.db
+        .select()
+        .from(schema.gateDecisions)
+        .where(
+          and(
+            eq(schema.gateDecisions.workspaceId, workspaceId),
+            eq(schema.gateDecisions.tool, "create_issue"),
+          ),
+        );
+      expect(decisions.map((d) => d.decision).sort()).toEqual(["allow", "ask"]);
+    },
+    SERVER_TEST_MS,
+  );
+});
