@@ -1,0 +1,427 @@
+// What the fake server keeps for issues beyond the board: the agent's sessions, sub-issues and blocking,
+// the typed fields and saved views, and the AI's drafts, checks and triage (answered by plain rules, never a
+// model). Each read and write follows the server's rules: an issue the caller can't see is a missing one, a
+// session starts only with an agent the caller may talk to, and a block that would close a loop is refused.
+// Never part of the production build.
+import type * as T from "@vanr/contract";
+import type { FilesReply } from "./fake-files.ts";
+
+export type Scope = { workspaceId: string; user: T.User; role: T.Role };
+type Params = Record<string, unknown>;
+type Op = (params: Params, session: string | undefined) => FilesReply;
+
+/** What the extras use of the issues' fake: the issue store and its rules. */
+export type IssueKit<Issue extends T.Issue & { workspaceId: string }> = {
+  now: () => string;
+  id: (prefix: string) => string;
+  issues: () => Issue[];
+  sees: (scope: Scope, issue: Issue) => boolean;
+  view: (issue: Issue, scope: Scope) => T.Issue;
+  log: (issue: Issue, author: T.ActorRef, event: string, said: string, vars?: Record<string, string>) => void;
+  talks: (scope: Scope, agentId: string) => T.Agent | undefined;
+  messages: () => T.Message[];
+  readsChannel: (userId: string, channelId: string) => boolean;
+  within: (handler: (scope: Scope, params: Params) => FilesReply) => Op;
+  withIssue: (handler: (scope: Scope, issue: Issue, params: Params) => FilesReply) => Op;
+};
+
+type FakeSession = T.IssueSession & { workspaceId: string };
+type FakeField = T.IssueField & { workspaceId: string };
+type FakeView = T.IssueView & { workspaceId: string };
+
+const reply = (status: number, body: unknown): FilesReply => ({ status, body });
+const fail = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
+const missing = () => fail(404, "not_found", "Issue not found");
+const OPEN: T.IssueSessionState[] = ["pending", "active", "awaiting_input"];
+const isClosed = (stage: T.IssueStage) => stage === "done" || stage === "canceled";
+
+export class FakeIssueExtras {
+  sessions: FakeSession[] = [];
+  fields: FakeField[] = [];
+  views: FakeView[] = [];
+  /** Who blocks whom, by issue id. */
+  blocks: { blockerId: string; blockedId: string }[] = [];
+  /** Each issue's parent, by issue id. */
+  parents = new Map<string, string>();
+
+  clear(): void {
+    this.sessions = [];
+    this.fields = [];
+    this.views = [];
+    this.blocks = [];
+    this.parents = new Map();
+  }
+
+  /** The relations and the latest session, as the reader sees them. */
+  decorate<I extends T.Issue & { workspaceId: string }>(kit: IssueKit<I>, issue: I, scope: Scope): T.Issue {
+    const seen = (id: string) => kit.issues().find((each) => each.id === id && kit.sees(scope, each));
+    const ref = (other: I): T.IssueRef => ({
+      id: other.id,
+      number: other.number,
+      status: other.status,
+      title: other.title,
+    });
+    const refs = (ids: string[]) => ids.flatMap((id) => [seen(id)].filter((x) => x !== undefined).map(ref));
+    const parentId = this.parents.get(issue.id);
+    const parent = parentId === undefined ? undefined : seen(parentId);
+    const session = this.sessions.filter((each) => each.issueId === issue.id).at(-1) ?? null;
+    return {
+      ...issue,
+      parent: parent === undefined ? null : ref(parent),
+      subIssues: refs([...this.parents].filter(([, p]) => p === issue.id).map(([child]) => child)),
+      blockedBy: refs(this.blocks.filter((b) => b.blockedId === issue.id).map((b) => b.blockerId)),
+      blocks: refs(this.blocks.filter((b) => b.blockerId === issue.id).map((b) => b.blockedId)),
+      session: session === null ? null : this.sessionView(session, scope, kit),
+      work:
+        session === null
+          ? issue.work
+          : {
+              state: OPEN.includes(session.state)
+                ? "working"
+                : session.state === "error"
+                  ? "blocked"
+                  : "idle",
+              reason: session.reason,
+              runId: session.runId,
+            },
+    };
+  }
+
+  private sessionView<I extends T.Issue & { workspaceId: string }>(
+    session: FakeSession,
+    scope: Scope,
+    kit: IssueKit<I>,
+  ): T.IssueSession {
+    const { workspaceId: _, ...rest } = session;
+    // Only who reads the session's conversation sees what the agent did there.
+    const reads = session.channelId !== null && kit.readsChannel(scope.user.id, session.channelId);
+    // What it spent shows only to whoever sees the workspace's spend.
+    const spends = scope.role === "admin" || scope.role === "owner";
+    return {
+      ...rest,
+      activities: reads ? (rest.activities ?? []) : null,
+      costUsd: spends ? rest.costUsd : null,
+    };
+  }
+
+  /** Ends the issue's open sessions, but the one of `keep`. */
+  endSessions(issueId: string, keep: string | null, at: string): void {
+    for (const session of this.sessions)
+      if (session.issueId === issueId && OPEN.includes(session.state) && session.agentId !== keep) {
+        session.state = "canceled";
+        session.endedAt = at;
+        session.updatedAt = at;
+      }
+  }
+
+  /** Starts the agent's session on the issue, as the server does when it is delegated. */
+  start<I extends T.Issue & { workspaceId: string }>(
+    kit: IssueKit<I>,
+    scope: Scope,
+    issue: I,
+    agentId: string,
+    trigger: T.IssueSessionTrigger,
+    brief: T.DelegationLimit | null,
+  ): FilesReply | null {
+    if (kit.talks(scope, agentId) === undefined)
+      return fail(403, "forbidden", "You can't talk to this agent");
+    if (isClosed(issue.status)) return fail(409, "issue.closed", "The issue is closed");
+    const at = kit.now();
+    this.endSessions(issue.id, null, at);
+    this.sessions.push({
+      id: kit.id("ises"),
+      workspaceId: issue.workspaceId,
+      activities: [
+        { at, kind: "thought", runId: "run_fake", seq: 1, text: "Reading the issue and its criteria." },
+        { at, kind: "action", runId: "run_fake", seq: 2, tool: "list_issues", ok: true },
+      ],
+      agentId,
+      brief,
+      capUsd: issue.sessionCapUsd,
+      channelId: issue.channelId ?? "ch_general",
+      costUsd: 0.02,
+      createdAt: at,
+      endedAt: null,
+      issueId: issue.id,
+      issueNumber: issue.number,
+      issueTitle: issue.title,
+      lastActivityAt: at,
+      reason: null,
+      requestedBy: scope.user.id,
+      runId: "run_fake",
+      state: "active",
+      trigger,
+      updatedAt: at,
+    });
+    return null;
+  }
+
+  /** The parent the issue may take: one the caller sees, and never itself or one under it. */
+  checkParent<I extends T.Issue & { workspaceId: string }>(
+    kit: IssueKit<I>,
+    scope: Scope,
+    issueId: string | null,
+    parentId: string,
+  ): FilesReply | null {
+    const parent = kit.issues().find((each) => each.id === parentId && kit.sees(scope, each));
+    if (parent === undefined) return fail(404, "not_found", "Parent issue not found");
+    for (let at: string | undefined = parentId; at !== undefined; at = this.parents.get(at))
+      if (at === issueId) return fail(409, "issue.parent_cycle", "That would put the issue under itself");
+    return null;
+  }
+
+  operations<I extends T.Issue & { workspaceId: string }>(kit: IssueKit<I>): Record<string, Op> {
+    const me = (scope: Scope): T.ActorRef => ({ type: "person", id: scope.user.id });
+    const show = (scope: Scope, issue: I) => reply(200, kit.view(issue, scope));
+    const fieldsOf = (workspaceId: string) =>
+      reply(200, {
+        fields: this.fields
+          .filter((field) => field.workspaceId === workspaceId)
+          .map(({ workspaceId: _, ...field }) => field),
+      });
+    const viewOut = ({ workspaceId: _, ...view }: FakeView): T.IssueView => view;
+    const sessionsOut = (scope: Scope, list: FakeSession[]) =>
+      reply(200, { sessions: [...list].reverse().map((each) => this.sessionView(each, scope, kit)) });
+    const agentOf = (scope: Scope, params: Params) => {
+      const agent = kit.talks(scope, String(params.agentId ?? ""));
+      return agent === undefined ? fail(403, "forbidden", "You can't talk to this agent") : agent;
+    };
+    return {
+      setIssueCriteria: kit.withIssue((scope, issue, params) => {
+        const list = Array.isArray(params.criteria)
+          ? (params.criteria as { id?: string; text: string }[])
+          : [];
+        const texts = list.map((each) => each.text.trim());
+        if (new Set(texts).size !== texts.length)
+          return fail(409, "issue.criterion_twice", "A criterion appears twice");
+        issue.criteria = list.map((each) => {
+          const kept = issue.criteria.find((criterion) => criterion.id === each.id);
+          const text = each.text.trim();
+          if (kept === undefined) return { id: kit.id("crit"), text, done: false };
+          return text === kept.text ? kept : { ...kept, text, check: null };
+        });
+        kit.log(issue, me(scope), "criteria", "edited the criteria", {
+          count: String(issue.criteria.length),
+        });
+        return show(scope, issue);
+      }),
+      setCriterionEvidence: kit.withIssue((scope, issue, params) => {
+        const criterion = issue.criteria.find((each) => each.id === params.criterionId);
+        if (criterion === undefined) return fail(404, "not_found", "Criterion not found");
+        const evidence = Array.isArray(params.evidence) ? (params.evidence as T.CriterionEvidence[]) : [];
+        if (evidence.length > 5) return fail(400, "invalid_request", "Five pieces of evidence at most");
+        if (evidence.some((each) => each.kind === "link" && !/^https?:\/\/\S+$/i.test(each.text)))
+          return fail(400, "invalid_request", "A link starts with http");
+        criterion.evidence = evidence;
+        criterion.check = null;
+        kit.log(issue, me(scope), "evidence", "added evidence", { text: criterion.text });
+        return show(scope, issue);
+      }),
+      checkIssueCriteria: kit.withIssue((scope, issue, params) => {
+        const agent = agentOf(scope, params);
+        if ("status" in agent) return agent;
+        const at = kit.now();
+        let passed = 0;
+        for (const criterion of issue.criteria) {
+          const proof = criterion.evidence ?? [];
+          const passes = proof.length > 0 && !proof.some((each) => each.text.includes("fail"));
+          criterion.check = {
+            agentId: agent.id,
+            at,
+            passes,
+            reason:
+              proof.length === 0 ? "No evidence yet." : passes ? "The evidence shows it." : "A test fails.",
+          };
+          if (passes) {
+            criterion.done = true;
+            passed++;
+          }
+        }
+        kit.log(issue, me(scope), "criteria_checked", "checked the criteria", {
+          passed: String(passed),
+          total: String(issue.criteria.length),
+        });
+        return show(scope, issue);
+      }),
+      triageIssue: kit.withIssue((scope, issue, params) => {
+        const agent = agentOf(scope, params);
+        if ("status" in agent) return agent;
+        const urgent = /urgent|down/i.test(`${issue.title} ${issue.description}`);
+        issue.triage = {
+          agentId: agent.id,
+          at: kit.now(),
+          reason: urgent
+            ? "The text says something is urgent or down."
+            : "Nothing in the text asks for hurry.",
+          state: "pending",
+          suggestion: { priority: urgent ? "urgent" : "medium", labels: ["triaged"], delegate: agent.id },
+        };
+        return show(scope, issue);
+      }),
+      draftIssueSpec: kit.within((scope, params) => {
+        const agent = agentOf(scope, params);
+        if ("status" in agent) return agent;
+        const channelId = String(params.channelId ?? "");
+        if (!kit.readsChannel(scope.user.id, channelId)) return fail(404, "not_found", "Channel not found");
+        const threadId = typeof params.threadId === "string" ? params.threadId : null;
+        const said = kit
+          .messages()
+          .filter(
+            (each) =>
+              each.channelId === channelId &&
+              (threadId === null ? true : each.id === threadId || each.threadId === threadId),
+          )
+          .map((each) => each.body)
+          .join("\n");
+        const lines = said.split("\n").map((line) => line.trim());
+        const title = lines.find((line) => line !== "" && !line.startsWith("-")) ?? "";
+        if (title === "") return fail(409, "issue.spec_empty", "Nothing to write from");
+        return reply(200, {
+          spec: {
+            title,
+            description: `From the conversation: ${title}`,
+            criteria: lines.filter((line) => line.startsWith("- ")).map((line) => line.slice(2)),
+            subIssues: lines
+              .filter((line) => line.startsWith("* "))
+              .map((line) => ({ title: line.slice(2), criteria: [] })),
+          },
+        });
+      }),
+      addIssueBlocker: kit.withIssue((scope, issue, params) => {
+        const blocker = kit
+          .issues()
+          .find((each) => each.id === params["body.issueId"] && kit.sees(scope, each));
+        if (blocker === undefined) return missing();
+        const reaches = (from: string): boolean =>
+          from === blocker.id || this.blocks.some((b) => b.blockerId === from && reaches(b.blockedId));
+        if (blocker.id === issue.id || reaches(issue.id))
+          return fail(409, "issue.block_cycle", "That block would close a loop");
+        this.blocks.push({ blockerId: blocker.id, blockedId: issue.id });
+        kit.log(issue, me(scope), "blocked_by", `marked as blocked by #${blocker.number}`, {
+          number: String(blocker.number),
+        });
+        return show(scope, issue);
+      }),
+      removeIssueBlocker: kit.withIssue((scope, issue, params) => {
+        const blocker = kit.issues().find((each) => each.id === params.blockerId && kit.sees(scope, each));
+        if (blocker === undefined) return missing();
+        this.blocks = this.blocks.filter((b) => !(b.blockerId === blocker.id && b.blockedId === issue.id));
+        kit.log(issue, me(scope), "unblocked_by", `no longer blocked by #${blocker.number}`, {
+          number: String(blocker.number),
+        });
+        return show(scope, issue);
+      }),
+      listIssueSessions: kit.withIssue((scope, issue) =>
+        sessionsOut(
+          scope,
+          this.sessions.filter((each) => each.issueId === issue.id),
+        ),
+      ),
+      listMyIssueSessions: kit.within((scope) =>
+        sessionsOut(
+          scope,
+          this.sessions.filter((session) => {
+            const issue = kit.issues().find((each) => each.id === session.issueId);
+            return (
+              issue !== undefined &&
+              kit.sees(scope, issue) &&
+              (session.requestedBy === scope.user.id ||
+                (issue.assignee?.type === "person" && issue.assignee.id === scope.user.id))
+            );
+          }),
+        ),
+      ),
+      listIssueFields: kit.within((scope) => fieldsOf(scope.workspaceId)),
+      createIssueField: kit.within((scope, params) => {
+        const name = String(params.name ?? "").trim();
+        const kind = params.kind as T.IssueFieldKind;
+        const options = Array.isArray(params.options) ? (params.options as { label: string }[]) : [];
+        if (name === "") return fail(400, "invalid_request", "A field needs a name");
+        if (kind === "select" && options.length === 0)
+          return fail(400, "issue.field_options", "A select needs an option");
+        this.fields.push({
+          id: kit.id("ifld"),
+          workspaceId: scope.workspaceId,
+          kind,
+          name,
+          options: options.map((each) => ({ id: kit.id("opt"), label: each.label })),
+        });
+        return fieldsOf(scope.workspaceId);
+      }),
+      updateIssueField: kit.within((scope, params) => {
+        const field = this.fields.find(
+          (each) => each.id === params.fieldId && each.workspaceId === scope.workspaceId,
+        );
+        if (field === undefined) return fail(404, "not_found", "Field not found");
+        if (typeof params.name === "string") field.name = params.name.trim();
+        if (Array.isArray(params.options))
+          field.options = (params.options as { id?: string; label: string }[]).map((each) => ({
+            id: each.id ?? kit.id("opt"),
+            label: each.label,
+          }));
+        return fieldsOf(scope.workspaceId);
+      }),
+      deleteIssueField: kit.within((scope, params) => {
+        if (scope.role !== "admin" && scope.role !== "owner")
+          return fail(403, "forbidden", "Only an admin removes a field");
+        this.fields = this.fields.filter((each) => each.id !== params.fieldId);
+        for (const issue of kit.issues()) delete issue.fields[String(params.fieldId)];
+        return fieldsOf(scope.workspaceId);
+      }),
+      listIssueViews: kit.within((scope) =>
+        reply(200, {
+          views: this.views
+            .filter(
+              (view) =>
+                view.workspaceId === scope.workspaceId && (view.shared || view.createdBy === scope.user.id),
+            )
+            .map(viewOut),
+        }),
+      ),
+      createIssueView: kit.within((scope, params) => {
+        const at = kit.now();
+        const view: FakeView = {
+          id: kit.id("iview"),
+          workspaceId: scope.workspaceId,
+          createdAt: at,
+          createdBy: scope.user.id,
+          filter: params.filter as T.IssueFilter,
+          name: String(params.name ?? "").trim(),
+          shared: params.shared === true,
+          updatedAt: at,
+        };
+        this.views.unshift(view);
+        return reply(201, viewOut(view));
+      }),
+      updateIssueView: kit.within((scope, params) => {
+        const view = this.views.find(
+          (each) =>
+            each.id === params.viewId &&
+            each.workspaceId === scope.workspaceId &&
+            (each.shared || each.createdBy === scope.user.id),
+        );
+        if (view === undefined) return fail(404, "not_found", "View not found");
+        if (view.createdBy !== scope.user.id) return fail(403, "forbidden", "Only its author changes a view");
+        if (typeof params.name === "string") view.name = params.name.trim();
+        if (params.filter !== undefined) view.filter = params.filter as T.IssueFilter;
+        if (typeof params.shared === "boolean") view.shared = params.shared;
+        view.updatedAt = kit.now();
+        return reply(200, viewOut(view));
+      }),
+      deleteIssueView: kit.within((scope, params) => {
+        const view = this.views.find(
+          (each) =>
+            each.id === params.viewId &&
+            each.workspaceId === scope.workspaceId &&
+            (each.shared || each.createdBy === scope.user.id),
+        );
+        if (view === undefined) return fail(404, "not_found", "View not found");
+        const admin = scope.role === "admin" || scope.role === "owner";
+        if (view.createdBy !== scope.user.id && !(view.shared && admin))
+          return fail(403, "forbidden", "Only its author or an admin removes a view");
+        this.views = this.views.filter((each) => each.id !== view.id);
+        return reply(204, null);
+      }),
+    };
+  }
+}

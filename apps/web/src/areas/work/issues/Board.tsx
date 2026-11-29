@@ -1,21 +1,101 @@
 // The board: one column per board column, its cards in board order. A card moves by dragging it, or
 // from the keyboard with its move button: Space picks it up, the arrows carry it across columns and
 // up or down, Space drops it and Escape puts it back. Each step is announced. The card is drawn where
-// it is going while it is carried, so what is seen is what will be saved.
+// it is going while it is carried, so what is seen is what will be saved. A card shows who owns it, the
+// agent it is delegated to and that agent's session; a column can have an agent that takes every issue
+// moved into it (an admin sets it).
+import { useApiMutation } from "@vanr/client/react";
 import type { Issue, IssueColumn } from "@vanr/contract";
-import { Chip } from "@vanr/ui";
-import { GripVertical } from "lucide-react";
+import {
+  Chip,
+  Menu,
+  MenuContent,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuTrigger,
+  StatusBadge,
+} from "@vanr/ui";
+import { Bot, GripVertical, Lock, PanelRight } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { SESSION_STATUS, sessionOpen } from "./rules.ts";
 import {
   type Actors,
   CriteriaMark,
+  NOBODY,
   PriorityMark,
   positionBetween,
   StageDot,
   useColumnName,
+  useConfigures,
+  useOutcome,
 } from "./shared.tsx";
+
+/** A blocker still open blocks; a finished one doesn't. */
+const blocked = (issue: Issue) =>
+  issue.blockedBy.some((blocker) => blocker.status !== "done" && blocker.status !== "canceled");
+
+/** The column's agent: shown to everyone, set by an admin among the agents they may talk to. */
+function ColumnAgent({
+  workspaceId,
+  column,
+  actors,
+}: {
+  workspaceId: string;
+  column: IssueColumn;
+  actors: Actors;
+}) {
+  const t = useMessages("work");
+  const outcome = useOutcome();
+  const admin = useConfigures(workspaceId);
+  const columnName = useColumnName();
+  const set = useApiMutation("updateIssueColumn", {
+    invalidates: () => [{ method: "listIssueColumns", args: { workspaceId } }],
+    onError: (error) => outcome.failed(error),
+  });
+  const name = column.agentId === null ? null : actors.name({ type: "agent", id: column.agentId });
+  if (!admin)
+    return name === null ? null : (
+      <span className="work-lane__agent" title={t("board.columnAgent")}>
+        <Bot size={14} aria-hidden="true" /> {name}
+      </span>
+    );
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <button
+          type="button"
+          className="work-lane__agent work-lane__agent--button"
+          aria-label={t("board.columnAgentOf", { column: columnName(column) })}
+        >
+          <Bot size={14} aria-hidden="true" /> {name ?? ""}
+        </button>
+      </MenuTrigger>
+      <MenuContent>
+        <MenuLabel>{t("board.columnAgent")}</MenuLabel>
+        <MenuRadioGroup
+          value={column.agentId ?? NOBODY}
+          onValueChange={(value) =>
+            set.mutate({
+              workspaceId,
+              issueColumnId: column.id,
+              body: { agentId: value === NOBODY ? null : value },
+            })
+          }
+        >
+          <MenuRadioItem value={NOBODY}>{t("issue.noAgent")}</MenuRadioItem>
+          {actors.reachable.map((agent) => (
+            <MenuRadioItem key={agent.id} value={agent.id}>
+              {agent.name}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuContent>
+    </Menu>
+  );
+}
 
 /** Where a card goes: its column and its position there. */
 export type Move = { columnId: string; boardPosition: number };
@@ -42,12 +122,19 @@ export function Board({
   columns,
   issues,
   actors,
+  selected,
+  onSelect,
+  onPeek,
   onMove,
 }: {
   workspaceId: string;
   columns: IssueColumn[];
   issues: Issue[];
   actors: Actors;
+  /** The card the keyboard selected (j/k). */
+  selected: string | null;
+  onSelect: (issueId: string) => void;
+  onPeek: (issue: Issue) => void;
   onMove: (issue: Issue, to: Move) => void;
 }) {
   const t = useMessages("work");
@@ -186,6 +273,7 @@ export function Board({
             <header className="work-lane__head">
               <StageDot stage={column.stage} />
               <h2 className="work-lane__name">{name}</h2>
+              <ColumnAgent workspaceId={workspaceId} column={column} actors={actors} />
               <span className="work-lane__count" aria-hidden="true">
                 {cards.length}
               </span>
@@ -196,11 +284,20 @@ export function Board({
               <ol className="work-lane__cards">
                 {cards.map((issue, slot) => {
                   const lifted = carry?.issueId === issue.id || dragging === issue.id;
+                  const classes = [
+                    "work-card",
+                    lifted && "is-lifted",
+                    selected === issue.id && "is-selected",
+                  ];
                   return (
                     <li
                       key={issue.id}
                       data-card={issue.id}
-                      className={lifted ? "work-card is-lifted" : "work-card"}
+                      data-issue={issue.id}
+                      data-testid={`issue-${issue.number}`}
+                      aria-current={selected === issue.id ? "true" : undefined}
+                      className={classes.filter(Boolean).join(" ")}
+                      onFocus={() => onSelect(issue.id)}
                       draggable
                       onDragStart={(event) => {
                         event.dataTransfer.setData("text/plain", issue.id);
@@ -231,6 +328,14 @@ export function Board({
                         >
                           <GripVertical size={14} aria-hidden="true" />
                         </button>
+                        <button
+                          type="button"
+                          className="work-card__grab"
+                          aria-label={t("peek.button", { number: issue.number })}
+                          onClick={() => onPeek(issue)}
+                        >
+                          <PanelRight size={14} aria-hidden="true" />
+                        </button>
                       </div>
                       <AppLink
                         className="work-card__title"
@@ -242,11 +347,35 @@ export function Board({
                       </AppLink>
                       <div className="work-card__foot">
                         <CriteriaMark criteria={issue.criteria} />
+                        {issue.subIssues.length > 0 && (
+                          <span className="page__muted">
+                            {t("board.subCount", {
+                              done: issue.subIssues.filter((sub) => sub.status === "done").length,
+                              count: issue.subIssues.length,
+                            })}
+                          </span>
+                        )}
+                        {blocked(issue) && (
+                          <Chip icon={<Lock size={12} aria-hidden="true" />}>{t("board.blocked")}</Chip>
+                        )}
+                        {issue.triage?.state === "pending" && <Chip>{t("triage.chip")}</Chip>}
                         {issue.assignee !== null && (
                           <span className="work-card__who">{actors.name(issue.assignee)}</span>
                         )}
-                        {issue.work?.state === "working" && <Chip>{t("tracker.agentWorking")}</Chip>}
-                        {issue.work?.state === "blocked" && <Chip>{t("tracker.agentBlocked")}</Chip>}
+                        {issue.delegate !== null && (
+                          <span className="work-card__agent">
+                            <Bot size={12} aria-hidden="true" /> {actors.name(issue.delegate)}
+                          </span>
+                        )}
+                        {issue.session !== null && sessionOpen(issue.session.state) && (
+                          <StatusBadge
+                            status={SESSION_STATUS[issue.session.state]}
+                            label={t(`session.state.${issue.session.state}`)}
+                          />
+                        )}
+                        {issue.session === null && issue.work?.state === "blocked" && (
+                          <Chip>{t("tracker.agentBlocked")}</Chip>
+                        )}
                       </div>
                     </li>
                   );

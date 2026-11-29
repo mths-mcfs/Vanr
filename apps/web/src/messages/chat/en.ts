@@ -232,6 +232,7 @@ export default {
 
   "tools.thread": "Reply in a thread",
   "tools.correct": "Correct this answer",
+  "tools.issue": "Draft an issue with AI",
   "correct.title": "Correct {agent}",
   "correct.lead": "Say what was wrong and what you expected. {agent} keeps it as a lesson for next time.",
   "correct.label": "Your correction",

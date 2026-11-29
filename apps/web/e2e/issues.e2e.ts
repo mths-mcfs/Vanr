@@ -1,7 +1,9 @@
 // The issues end to end, against the real server: the owner writes an issue whose list lines become its
 // criteria, drags its card from "To do" to "In progress" with the mouse, carries it on to "In review"
 // from the keyboard, and opens it to meet a criterion and comment. Each move is still there after a
-// reload, and a second member opening the board sees the card where the owner left it.
+// reload, and a second member opening the board sees the card where the owner left it. Then the agent's
+// side: the owner peeks at a card from the keyboard, saves a view whose filter is an OR, and delegates an
+// issue to an agent, whose session moves from working to done on the issue's page.
 import { expect, test } from "./fixtures.ts";
 import { card, lane } from "./helpers.ts";
 
@@ -130,5 +132,93 @@ test.describe("the issues board", () => {
     } finally {
       await other.close();
     }
+  });
+
+  test("peek from the keyboard, save a view with an OR filter and delegate to an agent", async ({
+    page,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const owner = await seedUser({ workspace: "Delegate Journey" });
+    const api = await apiAs(owner);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const handle = `quill${Date.now().toString(36)}`;
+    const agent = await api.post(`${base}/agents`, {
+      data: { name: "Quill", handle, role: "assistant", instructions: "" },
+    });
+    expect(agent.ok()).toBe(true);
+    // The slow mark keeps the agent's run on the air long enough to see it working.
+    const hot = "[[slow:300]] Restock the paper";
+    for (const data of [
+      { title: hot, priority: "high" },
+      { title: "Order the toner", priority: "low" },
+      { title: "Clean the rollers" },
+    ])
+      expect((await api.post(`${base}/issues`, { data })).ok()).toBe(true);
+
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/issues`);
+    const todo = lane(page, t, "todo");
+    await expect(card(todo, "Clean the rollers")).toBeVisible();
+
+    // The keyboard: j selects the first card, Space peeks at it beside the board, Escape closes the peek.
+    await page.locator("body").click({ position: { x: 4, y: 4 } });
+    await page.keyboard.press("j");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("j");
+    await page.keyboard.press("Space");
+    const peek = page.getByRole("complementary", { name: t("work", "peek.label") });
+    await expect(peek.getByRole("heading", { level: 2 })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(peek).toHaveCount(0);
+    await page.keyboard.press("?");
+    await expect(page.getByRole("dialog", { name: t("work", "shortcuts.title") })).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    // A view whose filter is an OR: high priority, or a title with "toner".
+    await page.getByRole("button", { name: t("work", "filter.title"), exact: true }).click();
+    const builder = page.getByRole("dialog", { name: t("work", "filter.title") });
+    await builder.getByRole("button", { name: t("work", "filter.match.any") }).click();
+    await builder.getByRole("button", { name: t("work", "filter.addRule") }).click();
+    await builder.getByRole("combobox", { name: t("work", "filter.key") }).click();
+    await page.getByRole("option", { name: t("work", "filter.keys.priority"), exact: true }).click();
+    await builder.getByRole("combobox", { name: t("work", "filter.value") }).click();
+    await page.getByRole("option", { name: t("work", "priority.high"), exact: true }).click();
+    await builder.getByRole("button", { name: t("work", "filter.addRule") }).click();
+    await builder
+      .getByRole("combobox", { name: t("work", "filter.key") })
+      .nth(1)
+      .click();
+    await page.getByRole("option", { name: t("work", "filter.keys.title"), exact: true }).click();
+    await builder.getByRole("textbox", { name: t("work", "filter.value") }).fill("toner");
+    await builder.getByRole("textbox", { name: t("work", "views.saveAs") }).fill("Hot or toner");
+    await builder.getByRole("button", { name: t("work", "views.save") }).click();
+    await expect(page.getByText(t("work", "views.saved", { name: "Hot or toner" }))).toBeVisible();
+    await expect(card(todo, "Order the toner")).toBeVisible();
+    await expect(card(todo, hot)).toBeVisible();
+    await expect(card(todo, "Clean the rollers")).toHaveCount(0);
+    await expect
+      .poll(async () => {
+        const answer = await api.get(`${base}/issue-views`);
+        return ((await answer.json()) as { views: { name: string; filter: { match: string } }[] }).views;
+      })
+      .toEqual([
+        expect.objectContaining({ name: "Hot or toner", filter: expect.objectContaining({ match: "any" }) }),
+      ]);
+
+    // Delegate on the issue's page: the agent's session shows working, then done.
+    await card(todo, hot).getByRole("link", { name: hot }).click();
+    await page.getByRole("combobox", { name: t("work", "issue.delegate") }).click();
+    await page.getByRole("option", { name: `Quill (@${handle})` }).click();
+    const session = page.getByRole("region", { name: t("work", "session.title") });
+    await expect(session.getByText(t("work", "session.trigger.assign"), { exact: false })).toBeVisible();
+    await expect(session.getByText(t("work", "session.state.complete"))).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page
+        .getByRole("region", { name: t("work", "issue.activity") })
+        .getByText(t("work", "event.delegated", { who: owner.name, to: "Quill" })),
+    ).toBeVisible();
   });
 });

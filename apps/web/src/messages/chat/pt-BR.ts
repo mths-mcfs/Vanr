@@ -233,6 +233,7 @@ export default {
 
   "tools.thread": "Responder numa thread",
   "tools.correct": "Corrigir esta resposta",
+  "tools.issue": "Escrever tarefa com IA",
   "correct.title": "Corrigir {agent}",
   "correct.lead":
     "Diga o que estava errado e o que você esperava. {agent} guarda isso como lição para a próxima vez.",

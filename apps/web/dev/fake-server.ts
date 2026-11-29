@@ -437,6 +437,7 @@ export class FakeServer {
     this.work = new FakeWork({
       ...host,
       agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
+      messages: () => this.state.messages,
       readsChannel: (userId, channelId) => {
         const channel = this.state.channels.find((candidate) => candidate.id === channelId);
         return (
@@ -1092,6 +1093,8 @@ export class FakeServer {
     }
     const match = route.pattern.exec(target.pathname);
     route.names.forEach((name, index) => {
+      // A body field named like a path one (a blocker's `issueId`) stays readable as `body.<name>`.
+      if (name in params) params[`body.${name}`] = params[name];
       params[name] = decodeURIComponent(match?.[index + 1] ?? "");
     });
     this.calls.push({ method: route.name, params });
