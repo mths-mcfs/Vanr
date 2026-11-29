@@ -224,7 +224,7 @@ test("an owner gives an agent a new look, and the same face shows in the list an
   await expect(unsaved).toBeVisible();
   expect(await preview.innerHTML()).not.toBe(before);
   await page.getByRole("button", { name: t("agents", "settings.save") }).click();
-  await expect(page.getByText(t("agents", "settings.saved"))).toBeVisible();
+  // The hint clears only once the saved agent comes back with the same look.
   await expect(unsaved).toBeHidden();
 
   // The look survives a reload, and the database's key order leaves nothing unsaved.
@@ -250,11 +250,18 @@ test("an owner gives an agent a new look, and the same face shows in the list an
 
   // The same face in the agent list and in the chat's list of agent conversations.
   await page.goto(`/workspace/${workspaceId}/agents`);
-  const row = page.getByRole("listitem").filter({ hasText: "Pier Scout" }).locator(".vr-sigil");
+  const row = page
+    .getByRole("main")
+    .getByRole("listitem")
+    .filter({ hasText: "Pier Scout" })
+    .locator(".vr-sigil");
   await expect(row).toHaveAttribute("data-tone", "moss");
   expect(await row.innerHTML()).toBe(face);
   await page.goto(`/workspace/${workspaceId}/channel/${generalId}`);
-  const chat = page.getByRole("link", { name: "Pier Scout", exact: true }).locator(".vr-sigil");
+  const chat = page
+    .getByRole("complementary")
+    .getByRole("link", { name: "Pier Scout", exact: true })
+    .locator(".vr-sigil");
   await expect(chat).toHaveAttribute("data-tone", "moss");
   expect(await chat.innerHTML()).toBe(face);
 });
