@@ -311,13 +311,14 @@ export async function settleSessionsOfEndedRuns(
   deps: AppDeps,
   activeStatuses: readonly string[],
 ): Promise<void> {
-  const at = deps.now();
+  // As text: a raw query passes no Date to the Postgres driver.
+  const at = deps.now().toISOString();
   await deps.db.execute(sql`
     update ${issueSessions} set
       state = case ${runs.status} when 'done' then 'complete' when 'canceled' then 'canceled' else 'error' end,
       reason = case when ${runs.status} in ('done', 'canceled') then null else 'interrupted' end,
-      updated_at = ${at},
-      ended_at = ${at}
+      updated_at = ${at}::timestamptz,
+      ended_at = ${at}::timestamptz
     from ${runs}
     where ${issueSessions.runId} = ${runs.id}
       and ${issueSessions.state} in (${sql.join(
