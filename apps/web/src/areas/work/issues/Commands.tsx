@@ -3,7 +3,7 @@
 // the arrows walk it and Enter runs the one lit.
 import type { Issue, IssueColumn, IssuePatch } from "@vanr/contract";
 import { Dialog, DialogContent, Input } from "@vanr/ui";
-import { type KeyboardEvent, useId, useMemo, useState } from "react";
+import { type KeyboardEvent, useId, useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { type Actors, PRIORITIES, useColumnName } from "./shared.tsx";
 
@@ -35,63 +35,61 @@ export function IssueCommands({
   const [query, setQuery] = useState("");
   const [at, setAt] = useState(0);
   const listId = useId();
-  const all = useMemo<Command[]>(() => {
-    const go = t("commands.go");
-    const move = t("commands.move");
-    const priority = t("commands.priority");
-    const assign = t("commands.assign");
-    const delegate = t("commands.delegate");
-    return [
-      { id: "open", group: go, label: t("commands.open"), run: onOpen },
-      { id: "peek", group: go, label: t("commands.peek"), run: onPeek },
-      {
-        id: "copy",
-        group: go,
-        label: t("commands.copy"),
-        run: () => void navigator.clipboard?.writeText(link),
-      },
-      ...columns
-        .filter((column) => column.id !== issue.columnId)
-        .map((column) => ({
-          id: `col:${column.id}`,
-          group: move,
-          label: columnName(column),
-          run: () => onPatch({ columnId: column.id }),
-        })),
-      ...PRIORITIES.filter((level) => level !== issue.priority).map((level) => ({
-        id: `pri:${level}`,
-        group: priority,
-        label: t(`priority.${level}`),
-        run: () => onPatch({ priority: level }),
+  const go = t("commands.go");
+  const move = t("commands.move");
+  const priority = t("commands.priority");
+  const assign = t("commands.assign");
+  const delegate = t("commands.delegate");
+  const all: Command[] = [
+    { id: "open", group: go, label: t("commands.open"), run: onOpen },
+    { id: "peek", group: go, label: t("commands.peek"), run: onPeek },
+    {
+      id: "copy",
+      group: go,
+      label: t("commands.copy"),
+      run: () => void navigator.clipboard?.writeText(link),
+    },
+    ...columns
+      .filter((column) => column.id !== issue.columnId)
+      .map((column) => ({
+        id: `col:${column.id}`,
+        group: move,
+        label: columnName(column),
+        run: () => onPatch({ columnId: column.id }),
       })),
-      ...actors.people
-        .filter((person) => person.id !== issue.assignee?.id)
-        .map((person) => ({
-          id: `asg:${person.id}`,
-          group: assign,
-          label: person.name,
-          run: () => onPatch({ assignee: { type: "person", id: person.id } }),
-        })),
-      ...actors.reachable
-        .filter((agent) => agent.id !== issue.delegate?.id)
-        .map((agent) => ({
-          id: `dlg:${agent.id}`,
-          group: delegate,
-          label: agent.name,
-          run: () => onPatch({ delegate: { type: "agent", id: agent.id } }),
-        })),
-      ...(issue.delegate === null
-        ? []
-        : [
-            {
-              id: "undelegate",
-              group: delegate,
-              label: t("commands.undelegate"),
-              run: () => onPatch({ delegate: null }),
-            },
-          ]),
-    ];
-  }, [t, columnName, issue, link, columns, actors, onPatch, onOpen, onPeek]);
+    ...PRIORITIES.filter((level) => level !== issue.priority).map((level) => ({
+      id: `pri:${level}`,
+      group: priority,
+      label: t(`priority.${level}`),
+      run: () => onPatch({ priority: level }),
+    })),
+    ...actors.people
+      .filter((person) => person.id !== issue.assignee?.id)
+      .map((person) => ({
+        id: `asg:${person.id}`,
+        group: assign,
+        label: person.name,
+        run: () => onPatch({ assignee: { type: "person", id: person.id } }),
+      })),
+    ...actors.reachable
+      .filter((agent) => agent.id !== issue.delegate?.id)
+      .map((agent) => ({
+        id: `dlg:${agent.id}`,
+        group: delegate,
+        label: agent.name,
+        run: () => onPatch({ delegate: { type: "agent", id: agent.id } }),
+      })),
+    ...(issue.delegate === null
+      ? []
+      : [
+          {
+            id: "undelegate",
+            group: delegate,
+            label: t("commands.undelegate"),
+            run: () => onPatch({ delegate: null }),
+          },
+        ]),
+  ];
   const term = query.trim().toLocaleLowerCase();
   const shown =
     term === ""

@@ -10,7 +10,6 @@ import type {
   IssueCriteriaInput,
   IssueInput,
   IssuePatch,
-  IssuePriority,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -23,6 +22,7 @@ import { writableChannel } from "../channels";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { fileFor } from "../drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
+import { PRIORITIES } from "../issue-ai";
 import { changedFieldNames, fieldValuesSchema, mergeFieldValues } from "../issue-fields";
 import {
   cleanDelegation,
@@ -64,7 +64,6 @@ import { requireCanTalk } from "../runners/plans";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issues, issueTimeline, issueBlocks, agents } = schema;
-const PRIORITIES = ["none", "low", "medium", "high", "urgent"] as const satisfies readonly IssuePriority[];
 const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 
 /** Longest issue list one request answers. */

@@ -2,7 +2,7 @@
 // `select`, the options with ids); each issue's value is in `issues.fields`, checked here against the kind.
 // A view keeps an AND/OR filter that the web app applies to the issues the person sees (the list is already
 // scoped to them); the server only checks its shape.
-import type { IssueField, IssueFieldKind, IssueFieldValue, IssueFilter, IssueView } from "@vanr/contract";
+import type { IssueField, IssueFieldValue, IssueFilter, IssueView } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -20,7 +20,7 @@ export const FIELD_TEXT_MAX = 2000;
 export const toField = (r: FieldRow): IssueField => ({
   id: r.id,
   name: r.name,
-  kind: r.kind as IssueFieldKind,
+  kind: r.kind,
   options: r.options,
 });
 
@@ -118,7 +118,7 @@ export async function changedFieldNames(
   const changed = [...ids].filter((id) => before[id] !== after[id]);
   if (changed.length === 0) return [];
   const names = new Map((await fieldsOf(db, workspaceId)).map((f) => [f.id, f.name]));
-  return changed.flatMap((id) => (names.has(id) ? [names.get(id) as string] : []));
+  return changed.flatMap((id) => names.get(id) ?? []);
 }
 
 export const fieldValuesSchema = z.record(
@@ -140,7 +140,7 @@ export const FILTER_KEYS = [
   "title",
 ] as const;
 export const FILTER_OPS = ["is", "is_not", "contains", "lt", "gt", "empty", "not_empty"] as const;
-/** Rules in the whole filter, adding up the groups. */
+/** The most rules in a whole filter, the groups' rules counted in. */
 export const FILTER_MAX_RULES = 30;
 /** A group inside a group: two levels at most ("(A and B) or C"). */
 export const FILTER_MAX_DEPTH = 2;
@@ -191,7 +191,7 @@ export const filterSchema = groupSchema.superRefine((f, ctx) => {
 export const toView = (r: ViewRow): IssueView => ({
   id: r.id,
   name: r.name,
-  filter: r.filter as unknown as IssueFilter,
+  filter: r.filter,
   shared: r.shared,
   createdBy: r.createdBy,
   createdAt: r.createdAt.toISOString(),

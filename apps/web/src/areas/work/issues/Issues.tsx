@@ -350,8 +350,8 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
                 onFilter={setFilter}
                 ctx={{ fields: fields.data ?? [], columns: allColumns, actors }}
               />
-              {/* Always in the bar (disabled with nothing selected): one that appeared on the click that
-                  selects a card pushed the board down under the pointer. */}
+              {/* Always in the bar (disabled with nothing selected), so selecting a card doesn't push the
+                  board down under the pointer. */}
               <Button
                 variant="secondary"
                 icon={<TerminalSquare size={16} />}

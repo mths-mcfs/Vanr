@@ -165,8 +165,12 @@ export async function draftSpec(
   const names = new Map<string, string>();
   const nameOf = async (a: ActorRef) => {
     const key = `${a.type}:${a.id}`;
-    if (!names.has(key)) names.set(key, (await actorName(deps.db, me.workspaceId, a)) || a.type);
-    return names.get(key) as string;
+    let name = names.get(key);
+    if (name === undefined) {
+      name = (await actorName(deps.db, me.workspaceId, a)) || a.type;
+      names.set(key, name);
+    }
+    return name;
   };
   const lines: string[] = [];
   let total = 0;
@@ -310,7 +314,14 @@ const TRIAGE_SYSTEM = [
   'Answer with JSON only: {"triage":{"priority":"none|low|medium|high|urgent","labels":["…"],"assignee":"<person id or null>","delegate":"<agent id or null>","columnId":"<column id>","reason":"<one or two sentences>"}}.',
 ].join("\n");
 
-const PRIORITIES = ["none", "low", "medium", "high", "urgent"] as const;
+export const PRIORITIES = [
+  "none",
+  "low",
+  "medium",
+  "high",
+  "urgent",
+] as const satisfies readonly IssuePriority[];
+const isPriority = (p: string | undefined): p is IssuePriority => PRIORITIES.some((x) => x === p);
 const triageAnswer = z.object({
   triage: z.object({
     priority: z.string().optional(),
@@ -331,16 +342,12 @@ export function cleanTriage(
   allowed: { labels: string[]; people: string[]; agents: string[]; columns: string[] },
 ): IssueTriage["suggestion"] {
   const out: IssueTriage["suggestion"] = {};
-  if ((PRIORITIES as readonly string[]).includes(raw.priority ?? ""))
-    out.priority = raw.priority as IssuePriority;
+  if (isPriority(raw.priority)) out.priority = raw.priority;
   const byLower = new Map(allowed.labels.map((l) => [l.toLowerCase(), l]));
-  const labels = [
-    ...new Set(
-      (raw.labels ?? []).flatMap((l) =>
-        byLower.has(l.toLowerCase()) ? [byLower.get(l.toLowerCase()) as string] : [],
-      ),
-    ),
-  ].slice(0, 10);
+  const labels = [...new Set((raw.labels ?? []).flatMap((l) => byLower.get(l.toLowerCase()) ?? []))].slice(
+    0,
+    10,
+  );
   if (labels.length) out.labels = labels;
   if (raw.assignee && allowed.people.includes(raw.assignee)) out.assignee = raw.assignee;
   if (raw.delegate && allowed.agents.includes(raw.delegate)) out.delegate = raw.delegate;

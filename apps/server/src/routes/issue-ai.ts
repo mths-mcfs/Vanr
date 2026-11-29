@@ -16,7 +16,7 @@ import type { AppEnv, Ctx, WorkspaceMember } from "../context";
 import { fileFor } from "../drive";
 import { notFound, param, readJson } from "../http";
 import { checkCriteria, draftSpec, suggestTriage } from "../issue-ai";
-import { type IssueRow, issueById, issueSeenBy, logEvent, publishIssue, toIssue } from "../issues";
+import { type IssueRow, issueSeenBy, logEvent, publishIssue, toIssue } from "../issues";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issues } = schema;
@@ -53,6 +53,33 @@ const agentBody = z.object({ agentId: id64 }).strict() satisfies z.ZodType<Issue
 /** The issue in the path, if the person sees it: one of a channel they don't read is the same 404 as a missing one. */
 const issueOf = (c: Ctx, me: WorkspaceMember) => issueSeenBy(c.get("deps").db, me, param(c, "issueId"));
 
+/**
+ * Rewrites the criteria from the issue as it is now, locked, so an edit made while this request waited (on a file
+ * check, on the model) isn't lost. `edit` answers null when there is nothing to change.
+ */
+async function editCriteria(
+  c: Ctx,
+  row: IssueRow,
+  edit: (criteria: IssueRow["criteria"]) => IssueRow["criteria"] | null,
+): Promise<IssueRow | null> {
+  const deps = c.get("deps");
+  const updated = await deps.db.transaction(async (tx) => {
+    const [current] = await tx.select().from(issues).where(eq(issues.id, row.id)).for("no key update");
+    if (!current) throw notFound("Issue not found");
+    const criteria = edit(current.criteria);
+    if (criteria === null) return null;
+    const [next] = await tx
+      .update(issues)
+      .set({ criteria, updatedAt: deps.now() })
+      .where(eq(issues.id, row.id))
+      .returning();
+    if (!next) throw notFound("Issue not found");
+    return next;
+  });
+  if (updated !== null) await publishIssue(deps, row.id);
+  return updated;
+}
+
 async function save(c: Ctx, me: WorkspaceMember, row: IssueRow, set: Partial<typeof issues.$inferInsert>) {
   const deps = c.get("deps");
   const [updated] = await deps.db
@@ -84,12 +111,15 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     // The screenshot has to be a file whoever attaches it sees.
     for (const e of evidence)
       if (e.kind === "image") await fileFor(deps.db, me.workspaceId, e.fileId, me$(me));
-    const next: CriterionEvidence[] = evidence.map((e) =>
-      e.kind === "image" ? { kind: "image", text: e.text, fileId: e.fileId } : { kind: e.kind, text: e.text },
-    );
-    if (JSON.stringify(next) === JSON.stringify(crit.evidence ?? []))
-      return c.json(await toIssue(deps, me, row));
-    const { check: _old, ...rest } = crit;
+    const next: CriterionEvidence[] = evidence;
+    const updated = await editCriteria(c, row, (criteria) => {
+      const now = criteria.find((x) => x.id === id);
+      if (!now) throw notFound("Criterion not found");
+      if (JSON.stringify(next) === JSON.stringify(now.evidence ?? [])) return null;
+      const { check: _old, ...rest } = now;
+      return criteria.map((x) => (x.id === id ? { ...rest, evidence: next } : x));
+    });
+    if (updated === null) return c.json(await toIssue(deps, me, row));
     await logEvent(deps, {
       issueId: row.id,
       author: me$(me),
@@ -97,9 +127,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
       text: `attached evidence to "${crit.text}"`,
       vars: { text: crit.text },
     });
-    return save(c, me, row, {
-      criteria: row.criteria.map((x) => (x.id === id ? { ...rest, evidence: next } : x)),
-    });
+    return c.json(await toIssue(deps, me, updated));
   });
 
   app.post(`${WORKSPACE}/issues/:issueId/criteria/check`, async (c) => {
@@ -109,18 +137,21 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     const { agentId } = await readJson(c, agentBody);
     if (row.criteria.length === 0) return c.json(await toIssue(deps, me, row));
     const checked = await checkCriteria(deps, me, row, agentId);
-    // Read again: a criterion edited while the model thought doesn't get the check of the old text.
-    const now = await issueById(deps.db, me.workspaceId, row.id);
     const byId = new Map(checked.map((x) => [x.id, x]));
     const asAsked = new Map(row.criteria.map((x) => [x.id, JSON.stringify([x.text, x.evidence ?? []])]));
     let total = 0;
     let passed = 0;
-    const criteria = now.criteria.map((x) => {
-      const v = byId.get(x.id);
-      if (!v || asAsked.get(x.id) !== JSON.stringify([x.text, x.evidence ?? []])) return x;
-      total += 1;
-      if (v.done) passed += 1;
-      return { ...x, done: v.done, check: v.check };
+    // A criterion edited while the model thought doesn't get the check of the old text.
+    const updated = await editCriteria(c, row, (criteria) => {
+      total = 0;
+      passed = 0;
+      return criteria.map((x) => {
+        const v = byId.get(x.id);
+        if (!v || asAsked.get(x.id) !== JSON.stringify([x.text, x.evidence ?? []])) return x;
+        total += 1;
+        if (v.done) passed += 1;
+        return { ...x, done: v.done, check: v.check };
+      });
     });
     await logEvent(deps, {
       issueId: row.id,
@@ -129,7 +160,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
       text: `checked the criteria: ${passed} of ${total} pass`,
       vars: { passed, total },
     });
-    return save(c, me, now, { criteria });
+    return c.json(await toIssue(deps, me, updated ?? row));
   });
 
   app.post(`${WORKSPACE}/issues/:issueId/triage`, async (c) => {

@@ -20,6 +20,7 @@ import { Bot, GripVertical, Lock, PanelRight } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { isBlocked } from "./filter.ts";
 import { SESSION_STATUS, sessionOpen } from "./rules.ts";
 import {
   type Actors,
@@ -32,10 +33,6 @@ import {
   useConfigures,
   useOutcome,
 } from "./shared.tsx";
-
-/** A blocker still open blocks; a finished one doesn't. */
-const blocked = (issue: Issue) =>
-  issue.blockedBy.some((blocker) => blocker.status !== "done" && blocker.status !== "canceled");
 
 /** The column's agent: shown to everyone, set by an admin among the agents they may talk to. */
 function ColumnAgent({
@@ -355,7 +352,7 @@ export function Board({
                             })}
                           </span>
                         )}
-                        {blocked(issue) && (
+                        {isBlocked(issue) && (
                           <Chip icon={<Lock size={12} aria-hidden="true" />}>{t("board.blocked")}</Chip>
                         )}
                         {issue.triage?.state === "pending" && <Chip>{t("triage.chip")}</Chip>}

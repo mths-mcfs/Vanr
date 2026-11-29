@@ -12,7 +12,7 @@ import { PartError, PartLoading } from "../parts.tsx";
 import { cleanDelegation, DELEGATION_FIELD_MAX, DELEGATION_KEYS, SESSION_STATUS } from "./rules.ts";
 import { type Actors, isClosed, NOBODY, useOutcome } from "./shared.tsx";
 
-/** The server's most for a session's cap, in dollars. */
+/** The highest session cap the server takes, in dollars. */
 export const SESSION_CAP_MAX = 1000;
 
 const REASONS = [
@@ -223,7 +223,7 @@ export function SessionView({ session, actors }: { session: IssueSession; actors
   const ago = useRelativeTime();
   const reason = useReason();
   const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD", maximumFractionDigits: 4 });
-  const brief = session.brief === null ? null : cleanDelegation(session.brief);
+  const brief = session.brief;
   const spent =
     session.costUsd === null
       ? null

@@ -1,6 +1,7 @@
 // Saved views and their AND/OR filter: picking a view applies its filter; the Filter button opens the
-// builder (rules and, at the first level, groups inside: "(A and B) or C"), which saves as a new view (just
-// mine or the workspace's) or updates the open one when it is mine. How a filter is judged is in filter.ts.
+// builder (rules and, at the first level, groups inside: "(A and B) or C"), which saves as a new view
+// (personal or the workspace's) or updates the open one when the person made it. How a filter is judged is
+// in filter.ts.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
   IssueColumn,

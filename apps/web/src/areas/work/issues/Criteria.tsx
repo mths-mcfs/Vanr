@@ -86,7 +86,7 @@ function EvidenceDialog({
   });
   const upload = useApiMutation("uploadFile", { onError: (error) => outcome.failed(error) });
   const set = (at: number, patch: Partial<Draft>) =>
-    setItems(items.map((item, index) => (index === at ? { ...item, ...patch } : item)));
+    setItems((now) => now.map((item, index) => (index === at ? { ...item, ...patch } : item)));
   const invalid = items.some(invalidEvidence);
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
@@ -193,7 +193,9 @@ function EvidenceDialog({
                 size="sm"
                 icon={<X size={14} />}
                 aria-label={t("evidence.remove", { n: at + 1 })}
-                onClick={() => setItems(items.filter((_, index) => index !== at))}
+                // An upload lands on its row by place: no row leaves while one is on its way.
+                disabled={upload.isPending}
+                onClick={() => setItems((now) => now.filter((_, index) => index !== at))}
               />
             </li>
           ))}
@@ -383,10 +385,7 @@ export function Criteria({
                   body: {
                     criteria: draft
                       .map((each) => ({ ...each, text: each.text.trim() }))
-                      .filter((each) => each.text !== "")
-                      .map((each) =>
-                        each.id === undefined ? { text: each.text } : { id: each.id, text: each.text },
-                      ),
+                      .filter((each) => each.text !== ""),
                   },
                 },
                 { onSuccess: () => setDraft(null) },

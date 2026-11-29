@@ -10,6 +10,10 @@ import type {
   IssueFilterRule,
 } from "@vanr/contract";
 
+/** A blocker still open blocks; a finished one doesn't. */
+export const isBlocked = (issue: Issue) =>
+  issue.blockedBy.some((blocker) => blocker.status !== "done" && blocker.status !== "canceled");
+
 export const EMPTY_FILTER: IssueFilter = { match: "all", rules: [] };
 
 /** The server's own limits (issue-fields): the builder stops at them. */
@@ -39,7 +43,7 @@ function valuesOf(issue: Issue, key: IssueFilterKey): IssueFieldValue[] {
     case "due":
       return issue.dueDate === null ? [] : [issue.dueDate];
     case "blocked":
-      return [issue.blockedBy.some((blocker) => blocker.status !== "done" && blocker.status !== "canceled")];
+      return [isBlocked(issue)];
     case "title":
       return [issue.title];
     default: {
@@ -193,5 +197,4 @@ export function opsFor(kind: ValueKind): IssueFilterOp[] {
   }
 }
 
-/** The operation needs no value. */
 export const noValue = (op: IssueFilterOp) => op === "empty" || op === "not_empty";

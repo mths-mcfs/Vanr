@@ -17,7 +17,7 @@ import {
   SelectItem,
   Textarea,
 } from "@vanr/ui";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -77,6 +77,9 @@ export function NewIssueDialog({
   const [delegation, setDelegation] = useState<DelegationLimit>({});
   const [priority, setPriority] = useState<IssuePriority>("none");
   const [making, setMaking] = useState(false);
+  // What a try already made: sending again after a sub-issue failed doesn't make the issue (or a sub) twice.
+  const made = useRef<{ id: string; number: number } | null>(null);
+  const madeSubs = useRef(new Set<number>());
   const create = useApiMutation("createIssue", {
     invalidates: () => [
       { method: "listIssues", args: { workspaceId } },
@@ -100,7 +103,7 @@ export function NewIssueDialog({
     setMaking(true);
     try {
       const agent = delegate === NOBODY ? null : ({ type: "agent", id: delegate } as const);
-      const made = await create.mutateAsync({
+      made.current ??= await create.mutateAsync({
         workspaceId,
         body: {
           title: title.trim(),
@@ -114,14 +117,18 @@ export function NewIssueDialog({
           ...(parent !== undefined && { parentId: parent.id }),
         },
       });
-      for (const sub of subs.filter((each) => each.keep))
+      const issue = made.current;
+      for (const [at, sub] of subs.entries()) {
+        if (!sub.keep || madeSubs.current.has(at)) continue;
         await create.mutateAsync({
           workspaceId,
-          body: { title: sub.title, criteria: sub.criteria, parentId: made.id },
+          body: { title: sub.title, criteria: sub.criteria, parentId: issue.id },
         });
-      outcome.done(t("new.created", { number: made.number }));
+        madeSubs.current.add(at);
+      }
+      outcome.done(t("new.created", { number: issue.number }));
       onClose();
-      if (openCreated) await go("issue", { workspaceId, issueSeq: String(made.number) });
+      if (openCreated) await go("issue", { workspaceId, issueSeq: String(issue.number) });
     } catch {
       // The error shows in the dialog, from the mutation.
     } finally {

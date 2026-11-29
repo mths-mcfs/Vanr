@@ -1,6 +1,6 @@
 // Workspace work: issues with a board, routines, calendar and notifications.
 
-import type { RecurrenceRule } from "@vanr/contract";
+import type { IssueFilter, RecurrenceRule } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -65,7 +65,7 @@ export const issueViews = pgTable(
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     name: text("name").notNull(),
-    filter: jsonb("filter").$type<Record<string, unknown>>().notNull(),
+    filter: jsonb("filter").$type<IssueFilter>().notNull(),
     shared: boolean("shared").notNull().default(false),
     createdBy: text("created_by")
       .notNull()
@@ -134,7 +134,7 @@ export const issues = pgTable(
     parentId: text("parent_id"),
     pullRequests: jsonb("pull_requests").$type<string[]>().notNull().default([]),
     fileIds: jsonb("file_ids").$type<string[]>().notNull().default([]),
-    /** The old summary of the agent's work; the state now comes from `issue_sessions`. No longer written. */
+    /** Legacy summary of the agent's work, never written: the state lives in `issue_sessions`. */
     work: jsonb("work").$type<{
       state: string;
       reason: string | null;

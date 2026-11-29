@@ -149,7 +149,7 @@ test.describe("the issues board", () => {
       data: { name: "Quill", handle, role: "assistant", instructions: "" },
     });
     expect(agent.ok()).toBe(true);
-    // The slow mark keeps the agent's run on the air long enough to see it working.
+    // The `[[slow:…]]` marker keeps the fake model's run going long enough to see the session working.
     const hot = "[[slow:300]] Restock the paper";
     for (const data of [
       { title: hot, priority: "high" },

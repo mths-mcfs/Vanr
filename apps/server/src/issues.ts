@@ -52,7 +52,7 @@ export const toColumn = (r: ColumnRow): IssueColumn => ({
   name: r.name,
   stage: r.stage,
   position: r.position,
-  agentId: r.agentId ?? null,
+  agentId: r.agentId,
 });
 
 /** The workspace's columns in board order. A new workspace gets one column per stage (empty name = the stage's name). */
@@ -215,7 +215,6 @@ export function deleteColumn(
   );
 }
 
-/** Who is looking at issues: a person of the workspace. */
 /** A person reading issues; with the role, whether they see what the agents' sessions spent. */
 export type IssueViewer = { workspaceId: string; userId: string; role?: Role };
 
@@ -473,8 +472,8 @@ export async function checkParent(
   issue: { id: string } | null,
   parentId: string,
 ): Promise<void> {
-  const parent = await issueSeenBy(db, viewer, parentId).catch(() => {
-    throw notFound("Parent issue not found");
+  const parent = await issueSeenBy(db, viewer, parentId).catch((err: unknown) => {
+    throw err instanceof HttpError && err.status === 404 ? notFound("Parent issue not found") : err;
   });
   if (!issue) return;
   let cursor: string | null = parent.id;
@@ -1115,9 +1114,18 @@ export async function updateIssue(
     const staysPut = columnId === current.columnId && spot === undefined;
     const boardPosition =
       places && !staysPut ? await placeIn(tx, columnId, current.id, spot) : current.boardPosition;
+    // An issue from before the delegate kept its agent in the assignee's place: a new assignee moves that
+    // agent to the delegate instead of dropping it.
+    const keeps =
+      change.assignee !== undefined &&
+      change.delegate === undefined &&
+      current.delegate === null &&
+      current.assignee?.type === "agent"
+        ? { delegate: current.assignee }
+        : {};
     const [next] = await tx
       .update(issues)
-      .set({ ...fields, columnId, boardPosition, updatedAt: at })
+      .set({ ...fields, ...keeps, columnId, boardPosition, updatedAt: at })
       .where(eq(issues.id, current.id))
       .returning();
     if (!next) throw notFound("Issue not found");

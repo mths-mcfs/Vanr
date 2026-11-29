@@ -636,6 +636,33 @@ describe("asking an agent", () => {
   );
 
   test(
+    "an issue from before the delegate keeps its agent when a person is made the assignee",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const lia = await seedAgent(workspaceId, ana, "lia");
+      const issue = await ok<Issue>(call(ana, workspaceId, "POST", "/issues", { title: "Old one" }), 201);
+      await server.deps.db
+        .update(schema.issues)
+        .set({ assignee: { type: "agent", id: lia }, delegate: null })
+        .where(eq(schema.issues.id, issue.id));
+      expect(await issueOf(ana, workspaceId, issue.number)).toMatchObject({
+        assignee: null,
+        delegate: { type: "agent", id: lia },
+      });
+      const moved = await ok<Issue>(
+        call(ana, workspaceId, "PATCH", `/issues/${issue.id}`, {
+          assignee: { type: "person", id: beto.user.id },
+        }),
+      );
+      expect(moved).toMatchObject({
+        assignee: { type: "person", id: beto.user.id },
+        delegate: { type: "agent", id: lia },
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an agent out of budget: the issue is blocked with the reason, not working",
     async () => {
       const { workspaceId, ana } = await team();

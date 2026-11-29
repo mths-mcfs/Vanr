@@ -259,4 +259,37 @@ describe("an issue from a conversation", () => {
       "500 sheets in stock",
     ]);
   });
+
+  test("a sub-issue that fails doesn't make the issue twice when the person sends again", async () => {
+    const server = newServer();
+    server.state.messages.push(
+      said({ id: "msg_root", body: "Restock the matte card", replyCount: 1 }),
+      said({ id: "msg_reply", body: "* Ask for quotes", threadId: "msg_root" }),
+    );
+    server.force("createIssue", { kind: "error", status: 503, code: "unavailable" }, 1, (params) =>
+      typeof params.parentId === "string",
+    );
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/channel/ch_general",
+      signedInAs: "usr_ana",
+      server,
+    });
+    const item = (await screen.findByText("Restock the matte card")).closest("article");
+    if (item === null) throw new Error("no message");
+    await app.user.click(within(item).getByRole("button", { name: "Draft an issue with AI" }));
+    await app.user.click(
+      within(await screen.findByRole("dialog", { name: "Draft an issue with AI" })).getByRole("button", {
+        name: "Write the draft",
+      }),
+    );
+    const review = await screen.findByRole("dialog", { name: "New issue" });
+    await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
+    expect(await within(review).findByRole("alert")).toBeDefined();
+    await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "#4 Restock the matte card" })).toBeDefined();
+    expect(app.server.work.issues.map((issue) => issue.title).slice(3)).toEqual([
+      "Restock the matte card",
+      "Ask for quotes",
+    ]);
+  });
 });

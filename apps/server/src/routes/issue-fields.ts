@@ -196,7 +196,7 @@ export function registerIssueFields(app: Hono<AppEnv>) {
         id: newId("iview"),
         workspaceId: me.workspaceId,
         name: input.name,
-        filter: input.filter as unknown as Record<string, unknown>,
+        filter: input.filter,
         shared: input.shared ?? false,
         createdBy: me.userId,
       })
@@ -224,7 +224,7 @@ export function registerIssueFields(app: Hono<AppEnv>) {
       .update(issueViews)
       .set({
         ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.filter !== undefined ? { filter: input.filter as unknown as Record<string, unknown> } : {}),
+        ...(input.filter !== undefined ? { filter: input.filter } : {}),
         ...(input.shared !== undefined ? { shared: input.shared } : {}),
         updatedAt: now(),
       })
