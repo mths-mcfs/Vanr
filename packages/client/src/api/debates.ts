@@ -19,6 +19,9 @@ export interface CreateDebateBody {
   spendCapPercent?: number;
   sourceIssueId?: string;
   channelId?: string;
+  style?: T.DebateStyle;
+  /** Roles other than `debater`; `checker` only for an agent. */
+  roles?: { speaker: T.DebateSpeaker; role: T.DebateRole }[];
 }
 
 export const debates = {
@@ -72,6 +75,32 @@ export const debates = {
       issues: s.array(s.object({ id: s.string, number: s.number, title: s.string })),
     }),
   ).body<{ items: { title: string; owner?: string; step?: string; description?: string }[] }>(),
+  /** The person's vote, apart from the agents' majority; null takes it back. */
+  voteDebate: e("POST", "/api/v1/workspaces/:workspaceId/debates/:debateId/vote", C.DebateDetail).body<{
+    answer: string | null;
+  }>(),
+  /** Takes a role at the table (sitting down if needed); null leaves the table. */
+  takeDebateRole: e("POST", "/api/v1/workspaces/:workspaceId/debates/:debateId/role", C.DebateDetail).body<{
+    role: "debater" | "devil" | null;
+  }>(),
+  vetoDebate: e("POST", "/api/v1/workspaces/:workspaceId/debates/:debateId/veto", C.DebateDetail).body<{
+    reason: string;
+  }>(),
+  proposeDebateDestination: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/debates/:debateId/destinations",
+    C.DebateDetail,
+  ).body<{ kind: "issue" | "wiki"; title: string; body: string }>(),
+  approveDebateDestination: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/debates/:debateId/destinations/:destinationId/approve",
+    C.DebateDetail,
+  ).body<{ payloadHash: string; title?: string; body?: string }>(),
+  refuseDebateDestination: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/debates/:debateId/destinations/:destinationId/refuse",
+    C.DebateDetail,
+  ),
   reviewDebate: e("GET", "/api/v1/workspaces/:workspaceId/debates/:debateId/review", DebateBlindReview),
   reviewDebatePickReview: e(
     "POST",

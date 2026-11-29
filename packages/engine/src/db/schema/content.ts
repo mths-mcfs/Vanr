@@ -1,6 +1,14 @@
 // Workspace content: files (with versions and trash), wiki and debates.
 
-import type { DebateClaim } from "@vanr/contract";
+import type {
+  DebateCalibration,
+  DebateClaim,
+  DebateDestination,
+  DebatePersonVote,
+  DebateRole,
+  DebateStyle,
+  DebateVeto,
+} from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -455,6 +463,23 @@ export const debates = pgTable(
       >()
       .notNull()
       .default([]),
+    /** A veto from a person at the table or whoever runs the debate: the verdict counts for nothing, creates nothing. */
+    veto: jsonb("veto").$type<DebateVeto>(),
+    /** `calibrated`: different lenses in round 0 and calibrated confidence in the challenge rounds. */
+    style: text("style", { enum: ["standard", "calibrated"] })
+      .$type<DebateStyle>()
+      .notNull()
+      .default("standard"),
+    /** Each agent's calibration at opening (calibrated style), from the track record of closed debates. */
+    calibration: jsonb("calibration").$type<Record<string, DebateCalibration>>(),
+    /** Each speaker's role (`agent:<id>`, `person:<id>`); no entry = debater. */
+    roles: jsonb("roles").$type<Record<string, DebateRole>>().notNull().default({}),
+    /** The last round the checker already checked (null = none). */
+    checkedRound: integer("checked_round"),
+    /** The people's votes (one per person, apart from the agents' majority). */
+    peopleVotes: jsonb("people_votes").$type<DebatePersonVote[]>().notNull().default([]),
+    /** The verdict's destinations (wiki page or issue), each one applied only on a person's approval. */
+    destinations: jsonb("destinations").$type<DebateDestination[]>().notNull().default([]),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -470,7 +495,7 @@ export const debatePosts = pgTable(
       .references(() => debates.id, { onDelete: "cascade" }),
     author: jsonb("author").$type<Actor>().notNull(),
     kind: text("kind", {
-      enum: ["turn", "free", "speaker", "comment", "synthesis", "out_of_budget"],
+      enum: ["turn", "free", "speaker", "comment", "synthesis", "out_of_budget", "check"],
     }).notNull(),
     round: integer("round").notNull(),
     body: text("body").notNull(),

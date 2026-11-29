@@ -11,6 +11,81 @@ export interface DebateSpeaker {
   type: "agent" | "person";
 }
 
+/** `standard`: the plain debate. `calibrated`: a different lens per agent in round 0 and calibrated confidence after. */
+export type DebateStyle = "calibrated" | "standard";
+
+/**
+ * A speaker's role. `debater` votes. `devil` (devil's advocate) attacks the leading position and doesn't vote.
+ * `checker` (agents only) checks each position's evidence against the workspace wiki after each round and doesn't vote.
+ */
+export type DebateRole = "checker" | "debater" | "devil";
+
+/**
+ * A role that isn't `debater`. While the debate is anonymous an agent's role shows only with its pseudonym
+ * (`speaker` null), in pseudonym order: with the name or the table's order the role would say who is who.
+ */
+export interface DebateRoleEntry {
+  pseudonym: string | null;
+  role: DebateRole;
+  speaker: DebateSpeaker | null;
+}
+
+/** A veto from a person at the table or whoever runs the debate: the verdict counts for nothing and creates nothing. */
+export interface DebateVeto {
+  at: string;
+  by: string;
+  reason: string;
+}
+
+/** A person's vote: one per person, apart from the agents' majority; it decides nothing. */
+export interface DebatePersonVote {
+  answer: string;
+  at: string;
+  key: string;
+  userId: string;
+}
+
+/** What a synthesis proposes to turn into a wiki page or an issue. */
+export interface DebateDestinationDraft {
+  body: string;
+  kind: "issue" | "wiki";
+  title: string;
+}
+
+/**
+ * A destination of the verdict: created only when whoever runs the debate approves it, bound to the hash of the
+ * proposal they saw (`payloadHash`).
+ */
+export interface DebateDestination extends DebateDestinationDraft {
+  decidedAt?: string;
+  decidedBy?: string;
+  id: string;
+  payloadHash: string;
+  proposedBy: ActorRef;
+  status: "applied" | "proposed" | "refused";
+  /** The page's slug or the issue's id, once applied. */
+  targetId?: string;
+}
+
+/** One confidence band of a participant's track record: final positions stated in it, and how many were right. */
+export interface DebateCalibrationBin {
+  hits: number;
+  n: number;
+}
+
+/** Five confidence bands: [0, 0.2), [0.2, 0.4) … [0.8, 1]. */
+export type DebateCalibration = DebateCalibrationBin[];
+
+/** One claim the checker looked up. */
+export interface DebateEvidenceCheck {
+  claim: string;
+  /** The pseudonym of the participant whose evidence was checked ("A"). */
+  participant: string;
+  /** Where the check came from (a page title); empty when nothing was found. */
+  source: string;
+  verdict: "refuted" | "supported" | "unverified";
+}
+
 export interface Debate {
   id: string;
   agentIds: string[];
@@ -21,6 +96,8 @@ export interface Debate {
   createdAt: string;
   createdBy: ActorRef;
   deadline: string | null;
+  /** The verdict's destinations (wiki page or issue), each one created only on approval. */
+  destinations: DebateDestination[];
   endReason: DebateEndReason | null;
   engagedAgentIds: string[];
   format: DebateFormat;
@@ -35,10 +112,14 @@ export interface Debate {
     issueSeq?: number;
     kind: "issue" | "manual" | "routine" | "suggestion";
   } | null;
+  /** The people's votes, apart from the agents' majority. */
+  peopleVotes: DebatePersonVote[];
   phase: "concluding" | "debating" | "human_turn" | null;
   /** Pseudonym of each agent, only after it is revealed. */
   pseudonyms: Record<string, string> | null;
   requesterUserId: string | null;
+  /** Roles other than `debater`. */
+  roles: DebateRoleEntry[];
   round: number;
   roundLimit: number;
   speakers: DebateSpeaker[];
@@ -50,10 +131,12 @@ export interface Debate {
    */
   stallInfo: { agentId: string | null; pseudonym: string | null; reason: string; round: number } | null;
   status: DebateStatus;
+  style: DebateStyle;
   title: string;
   updatedAt: string;
   userIds: string[];
   verdictState: DebateVerdict | null;
+  veto: DebateVeto | null;
   /** People who still owe their position in this round (rounds run in parallel). */
   waitingUserIds: string[];
 }
@@ -75,7 +158,7 @@ export interface DebatePost {
   body: string;
   claimData: DebateClaim | null;
   createdAt: string;
-  kind: "comment" | "free" | "out_of_budget" | "speaker" | "synthesis" | "turn";
+  kind: "check" | "comment" | "free" | "out_of_budget" | "speaker" | "synthesis" | "turn";
   meta: Record<string, unknown>;
   /** The agent's pseudonym in the debate (A, B...). */
   pseudonym: string | null;
@@ -122,6 +205,8 @@ export interface DebateSynthesis {
   structured: {
     agreements?: string[];
     decision?: string;
+    /** What the synthesis proposes to turn into a wiki page or an issue (each one waits for approval). */
+    destinations?: DebateDestinationDraft[];
     disagreements?: DebateDisagreement[];
     dissent?: string[];
     items?: { owner?: string; step?: string; title: string }[];
@@ -145,7 +230,11 @@ export interface DebateVerdict {
 }
 
 export interface DebateDetail extends Debate {
+  /** Each agent's calibration from its track record (calibrated style); null while anonymous, it would say who is who. */
+  calibration: Record<string, DebateCalibration> | null;
   issues: { id: string; number: number; title: string }[];
+  /** Majority of the people's votes; null without votes. */
+  peopleMajority: DebateMajority | null;
   posts: DebatePost[];
   /** Posts already submitted in the current round (hidden until everyone answers). */
   sealedCount: number;
@@ -205,8 +294,32 @@ export interface CreateDebateBody {
   speakers?: DebateSpeaker[];
   /** The debate's cap in % of the monthly budget of the cheapest agent at the table. */
   spendCapPercent?: number;
+  /** Roles other than `debater`; a role goes only to a speaker at the table, and `checker` only to an agent. */
+  roles?: { role: DebateRole; speaker: DebateSpeaker }[];
+  style?: DebateStyle;
   title: string;
   userIds?: string[];
+}
+
+/** The person's vote; null takes it back. */
+export interface DebateVoteBody {
+  answer: string | null;
+}
+
+/** The person takes a role at the table (and sits, if they weren't); null leaves the table. */
+export interface DebateTakeRoleBody {
+  role: "debater" | "devil" | null;
+}
+
+export interface DebateVetoBody {
+  reason: string;
+}
+
+/** Approves a destination: the hash of the proposal that was seen, and the host's explicit edits on top. */
+export interface DebateApproveDestinationBody {
+  body?: string;
+  payloadHash: string;
+  title?: string;
 }
 
 /** A post: the position of a person at the table on their turn, otherwise a comment. */
