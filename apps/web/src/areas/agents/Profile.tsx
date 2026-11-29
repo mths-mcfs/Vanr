@@ -65,7 +65,14 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
   return (
     <div className="page page--wide agent-page">
       <header className="agent-cover">
-        <AgentSigil agentId={a.id} name="" aria-hidden="true" size="lg" working={a.busy} />
+        <AgentSigil
+          agentId={a.id}
+          appearance={a.appearance}
+          name=""
+          aria-hidden="true"
+          size="lg"
+          working={a.busy}
+        />
         <div className="agent-cover__text">
           <h1 className="page__title">{a.name}</h1>
           <p className="agent-cover__meta">

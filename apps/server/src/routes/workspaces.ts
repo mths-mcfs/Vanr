@@ -176,7 +176,9 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     const me = requirePermission(c, "manage_members");
     const target = param(c, "memberId");
     const { role } = await readJson(c, z.object({ role: z.enum(ROLES) }));
-    await changeRole(c.get("deps").db, { workspaceId: me.workspaceId, actorId: me.userId, target, role });
+    const { db, wikiLive } = c.get("deps");
+    await changeRole(db, { workspaceId: me.workspaceId, actorId: me.userId, target, role });
+    await wikiLive.recheckUser(me.workspaceId, target);
     return c.body(null, 204);
   });
 
@@ -184,12 +186,17 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const target = param(c, "memberId");
     if (target !== me.userId && !can(me.role, "manage_members")) throw forbidden();
-    const { db, now } = c.get("deps");
+    const { db, now, hub, wikiLive } = c.get("deps");
     await removeMember(db, { workspaceId: me.workspaceId, actorId: me.userId, target, at: now() });
-    // Whoever left the workspace loses their open connections to it, before anything else is sent.
-    c.get("deps").hub.dropUser(me.workspaceId, target);
-    // The debates whose round waited on them go on without them.
-    await releaseSeats(c.get("deps"), { workspaceId: me.workspaceId, userId: target });
+    // Whoever left loses their open connections, live wiki pages included, before anything else is sent.
+    hub.dropUser(me.workspaceId, target);
+    try {
+      await wikiLive.recheckUser(me.workspaceId, target);
+    } finally {
+      // The debates whose round waited on them go on without them, also when the recheck failed: a retried
+      // removal is a 404 that never gets here.
+      await releaseSeats(c.get("deps"), { workspaceId: me.workspaceId, userId: target });
+    }
     return c.body(null, 204);
   });
 
