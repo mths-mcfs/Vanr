@@ -434,6 +434,33 @@ describe("starting a debate", () => {
     held.release();
     expect(await dialog.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
   });
+
+  test("roles and the calibrated style go with the start, and a table with no agent debating can't start", async () => {
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+    await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
+    expect(dialog.getByText("Pick who sits at the table first.")).toBeDefined();
+    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    await app.user.click(dialog.getByRole("checkbox", { name: "Tally" }));
+    const start = dialog.getByRole("button", { name: "Start" });
+
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Scout" }), "Devil's advocate");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Tally" }), "Checker");
+    expect(dialog.getByRole("alert").textContent).toBe("Keep at least one agent as a debater.");
+    expect(start.hasAttribute("disabled")).toBe(true);
+
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Tally" }), "Debater");
+    expect(dialog.queryByText("Keep at least one agent as a debater.") === null).toBe(true);
+    await chooseOption(app, dialog.getByRole("combobox", { name: "How they argue" }), "Calibrated");
+    await app.user.click(start);
+    await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
+    const call = app.server.calls.filter((each) => each.method === "createDebate").at(-1);
+    expect(call?.params).toMatchObject({
+      style: "calibrated",
+      roles: [{ speaker: { type: "agent", id: "agt_scout" }, role: "devil" }],
+    });
+  });
 });
 
 describe("the fake follows the server", () => {

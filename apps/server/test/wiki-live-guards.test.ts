@@ -16,6 +16,7 @@ import { MAX_BODY, pageBySlug, savePage } from "../src/wiki";
 import { MAX_UPDATE, RIGHT_TTL_MS } from "../src/wiki-collab";
 import { wikiMarkdown, YFRAGMENT } from "../src/wiki-md";
 import { holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { type ApiError, apiError, wikiApi } from "./wiki-api";
 import {
@@ -143,18 +144,28 @@ describe("a connection doesn't outlive the right that opened it", () => {
     }
   });
 
-  test("recheckUser (the members routes' call) closes the connection at once, with no message in between", async () => {
+  test("removed through the members route: the connection closes at once, with no message in between, and no later edit lands", async () => {
     const { workspaceId, ana, beto } = await team();
     const page = await ana.api.wiki.createWikiPage(workspaceId, { title: "Recheck user", body: BODY });
+    const a = connect(server, ana.browser, workspaceId, docName(workspaceId, page.slug));
     const b = connect(server, beto.browser, workspaceId, docName(workspaceId, page.slug));
-    await b.synced;
-    await removeMember(server, workspaceId, beto.user.id);
+    await Promise.all([a.synced, b.synced]);
+    await until(() => !a.provider.hasUnsyncedChanges && !b.provider.hasUnsyncedChanges);
     const t0 = server.deps.now().getTime();
-    await server.deps.wikiLive.recheckUser(workspaceId, beto.user.id);
+    expect((await call(ana, "DELETE", `${ws(workspaceId)}/members/${beto.user.id}`)).status).toBe(204);
     await until(() => b.closeCodes.length > 0);
     expect(b.closeCodes[0]).toBe(4403);
     expect(server.deps.now().getTime() - t0).toBeLessThan(RIGHT_TTL_MS);
+    await b.edit((md) => `${md}\nUNAUTHORIZED AFTER REMOVAL.\n`);
+    await a.edit((md) => `${md}\nSECRET after removal.\n`);
+    await until(() => !a.provider.hasUnsyncedChanges);
+    expect(await b.md()).not.toContain("SECRET");
+    a.close();
     b.close();
+    await unloaded(server);
+    const now = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
+    expect(now.body).toContain("SECRET");
+    expect(now.body).not.toContain("UNAUTHORIZED");
   });
 
   for (const race of ["slow index", "stale lock request"] as const)
@@ -326,7 +337,7 @@ describe("a connection doesn't outlive the right that opened it", () => {
     b.close();
   });
 
-  test("an admin demoted on a locked page is closed and comes back read only", async () => {
+  test("an admin demoted through the members route on a locked page is closed at once and comes back read only", async () => {
     const { workspaceId, ana } = await team();
     const carla = withApi(await memberOf(server, workspaceId, "Carla", email("carla"), "admin"));
     const page = await ana.api.wiki.createWikiPage(workspaceId, { title: "Demoted", body: BODY });
@@ -334,8 +345,8 @@ describe("a connection doesn't outlive the right that opened it", () => {
     const name = docName(workspaceId, page.slug);
     const c = connect(server, carla.browser, workspaceId, name);
     await c.synced;
-    await demote(server, workspaceId, carla.user.id);
-    await server.deps.wikiLive.recheckUser(workspaceId, carla.user.id);
+    const to = { role: "member" };
+    expect((await call(ana, "PATCH", `${ws(workspaceId)}/members/${carla.user.id}`, to)).status).toBe(204);
     await until(() => c.closeCodes.length > 0);
     expect(c.closeCodes[0]).toBe(4409);
     c.close();

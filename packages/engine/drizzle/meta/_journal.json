@@ -47,8 +47,15 @@
     {
       "idx": 6,
       "version": "7",
-      "when": 1795913448433,
-      "tag": "0006_issue_delegates_sessions_fields",
+      "when": 1795913400708,
+      "tag": "0006_debates_p1",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795990935147,
+      "tag": "0007_issue_delegates_sessions_fields",
       "breakpoints": true
     }
   ]

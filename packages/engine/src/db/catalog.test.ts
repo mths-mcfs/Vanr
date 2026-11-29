@@ -9,6 +9,7 @@ import { type Catalog, type CatalogQuery, readCatalog } from "./catalog";
 import expected from "./fixtures/catalog.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
+import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
@@ -27,6 +28,7 @@ const additions: Partial<Catalog>[] = [
   identityFirstAttempt,
   messageEffects,
   confinedLessons,
+  debatesP1,
   issueDelegates,
 ];
 
