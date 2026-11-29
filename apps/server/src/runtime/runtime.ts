@@ -1278,9 +1278,12 @@ export class AgentRuntime implements RuntimePort {
           target: [messageDispatches.messageId, messageDispatches.agentId],
           set: { state: "claimed", runId: live.runId },
         });
-      if (!ending(live)) return this.into(live, row, stop);
+      if (!ending(live)) {
+        const took = await this.into(live, row, stop);
+        if (took !== null) return took;
+      }
       // Its last turn looked at the inbox during the write, or it was stopped: a "stop" for it is done with.
-      if (stop) await this.markHandled(live, [row.id], "canceled");
+      else if (stop) await this.markHandled(live, [row.id], "canceled");
     }
     // "stop" for a run that is already ending changes nothing; anything else becomes the next run (unless the
     // caller takes it back: `keep` false).
@@ -1288,8 +1291,11 @@ export class AgentRuntime implements RuntimePort {
     return null;
   }
 
-  /** The message joins the live run (its inbox, its answer to a question, or its stop). */
-  private async into(live: Live, row: MessageRow, stop: boolean): Promise<string> {
+  /**
+   * The message joins the live run (its inbox, its answer to a question, or its stop). Null when the run closed
+   * while it went in: no turn will hear it, so it is the next run's.
+   */
+  private async into(live: Live, row: MessageRow, stop: boolean): Promise<string | null> {
     const who = personOf(row);
     if (who !== null && who !== live.person.id) live.person.id = null;
     this.deps.hub.toChannel(live.channel.id, {
@@ -1300,8 +1306,8 @@ export class AgentRuntime implements RuntimePort {
       messageId: row.id,
       ...(stop ? { stop: true } : {}),
     });
-    live.handles.push(row.id);
     if (stop) {
+      live.handles.push(row.id);
       live.canceledBy = row.authorId;
       live.controller.abort(new RunCanceled());
       return live.runId;
@@ -1311,14 +1317,23 @@ export class AgentRuntime implements RuntimePort {
     const q = live.waitingQuestion;
     if (q && !row.meta.workedIssue && (q.askedUserId === null || q.askedUserId === row.authorId)) {
       const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
-      if (await this.answerQuestion(q.id, text, row.authorId)) return live.runId;
+      if (await this.answerQuestion(q.id, text, row.authorId)) {
+        live.handles.push(row.id);
+        return live.runId;
+      }
     }
     // An issue request joins only while its session is open, tied to this run in the same step.
     if (!(await admitIssueWork(this.deps, row, live.runId))) {
       await this.markHandled(live, [row.id], "canceled");
       return live.runId;
     }
-    // In the inbox right with its handle, before any wait: a turn that ends meanwhile doesn't count it as heard.
+    // The run's last turn looked at the inbox during the waits above: its session waits for the next run.
+    if (ending(live)) {
+      await releaseSessions(this.deps, live.runId, [row.id]);
+      return null;
+    }
+    // Handle and inbox together, after every wait: the run ends with what it heard, and it hears this.
+    live.handles.push(row.id);
     live.inbox.push(row);
     // An issue request that came with the run already going: its session is this run's.
     await syncSessions(this.deps, {
@@ -1619,6 +1634,7 @@ export class AgentRuntime implements RuntimePort {
           live.inbox = live.inbox.filter((m) => !ids.has(m.id));
           live.handles = live.handles.filter((id) => !ids.has(id));
           live.after.push(...others);
+          await releaseSessions(this.deps, live.runId, [...ids]);
         }
         usageModel = remote.model ? `${remote.executor}:${remote.model}` : remote.executor;
         await db.update(runs).set({ model: usageModel }).where(eq(runs.id, live.runId));

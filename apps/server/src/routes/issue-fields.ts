@@ -16,6 +16,7 @@ import {
   filterSchema,
   MAX_FIELDS,
   MAX_OPTIONS,
+  MAX_RETIRED_OPTIONS,
   toField,
   toView,
 } from "../issue-fields";
@@ -121,7 +122,8 @@ export function registerIssueFields(app: Hono<AppEnv>) {
         const listed = withIds(
           input.options.map((o) => {
             const id = o.id ?? back.get(o.label);
-            back.delete(o.label);
+            // Only an entry without an id takes the candidate: one with its own id leaves it to the next.
+            if (!o.id) back.delete(o.label);
             return id ? { id, label: o.label } : o;
           }),
         );
@@ -131,12 +133,11 @@ export function registerIssueFields(app: Hono<AppEnv>) {
         const retired = options
           .filter((o) => !ids.has(o.id))
           .map((o) => ({ id: o.id, label: o.label, retired: true }));
-        // The retired ones count in the limit: the list everyone loads doesn't grow without end.
-        if (listed.length + retired.length > MAX_OPTIONS)
+        if (retired.length > MAX_RETIRED_OPTIONS)
           throw new HttpError(
             400,
             "issue.field_options",
-            `At most ${MAX_OPTIONS} options, the retired ones counted`,
+            `At most ${MAX_RETIRED_OPTIONS} removed options: type a removed option's label again to bring it back`,
           );
         await tx
           .update(issueFields)

@@ -404,27 +404,32 @@ export class FakeIssueExtras {
             return fail(400, "issue.field_options", "Only a select field has options");
           if (asked.length === 0)
             return fail(400, "issue.field_options", "A select field needs at least one option");
+          if (asked.length > 50) return fail(400, "issue.field_options", "At most 50 options");
           const known = new Set(field.options.map((option) => option.id));
           if (asked.some((each) => each.id !== undefined && !known.has(each.id)))
             return fail(400, "issue.field_options", "Unknown option");
         }
         // As the server does: a label typed again brings its retired option back, a removed option retires (its
-        // issues keep the value), and the retired ones count in the limit of 50.
+        // issues keep the value), and at most 200 options are retired.
         const sent = new Set((asked ?? []).flatMap((each) => (each.id ? [each.id] : [])));
         const back = new Map(
           field.options.filter((o) => o.retired === true && !sent.has(o.id)).map((o) => [o.label, o.id]),
         );
         const listed = (asked ?? []).map((each) => {
           const id = each.id ?? back.get(each.label) ?? kit.id("opt");
-          back.delete(each.label);
+          if (each.id === undefined) back.delete(each.label);
           return { id, label: each.label };
         });
         const ids = new Set(listed.map((option) => option.id));
         const retired = field.options
           .filter((option) => !ids.has(option.id))
           .map((option) => ({ id: option.id, label: option.label, retired: true }));
-        if (asked !== null && listed.length + retired.length > 50)
-          return fail(400, "issue.field_options", "At most 50 options, the retired ones counted");
+        if (asked !== null && retired.length > 200)
+          return fail(
+            400,
+            "issue.field_options",
+            "At most 200 removed options: type a removed option's label again to bring it back",
+          );
         if (typeof params.name === "string") field.name = params.name.trim();
         if (asked !== null) field.options = [...listed, ...retired];
         return fieldsOf(scope.workspaceId);

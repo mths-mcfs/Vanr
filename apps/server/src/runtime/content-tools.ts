@@ -32,13 +32,12 @@ import {
   visibleFilesSql,
 } from "../drive";
 import { HttpError } from "../http";
-import { sessionForRun } from "../issue-sessions";
+import { startSession } from "../issue-sessions";
 import {
   columnsOf,
   createIssue,
   issueNumberSeenBy,
   notifyComment,
-  publishIssue,
   updateIssue,
   visibleIssuesSql,
 } from "../issues";
@@ -598,14 +597,14 @@ const createIssueTool = defineStored({
     });
     if (input.assignToMe) {
       try {
-        await sessionForRun(ctx.deps, {
+        await startSession(ctx.deps, {
           issue: row,
-          agentId: ctx.agent.id,
-          runId: ctx.runId,
-          channelId: ctx.channel.id,
-          requestedBy: ctx.trigger?.authorId ?? null,
+          agent: ctx.agent,
+          trigger: "agent",
+          by: ctx.trigger ? { workspaceId: ctx.workspaceId, userId: ctx.trigger.authorId } : null,
+          keepOpen: true,
+          run: { runId: ctx.runId, channelId: ctx.channel.id },
         });
-        await publishIssue(ctx.deps, row.id);
       } catch (err) {
         log.error("issue.session_open_failed", { issueId: row.id, runId: ctx.runId, err });
         return `Created issue #${row.number}, but its session didn't open: it is delegated to you without one.`;

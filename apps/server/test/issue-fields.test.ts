@@ -217,7 +217,7 @@ describe("typed fields", () => {
   );
 
   test(
-    "a retired option's label typed again brings back its id; the retired ones count in the limit of 50",
+    "a retired option's label typed again brings back its id; 50 active options, 200 retired",
     async () => {
       const { ana, api } = await team();
       const [kind] = await api(ana).addField({
@@ -235,10 +235,28 @@ describe("typed fields", () => {
         { id: a, label: "A" },
         { id: b, label: "B" },
       ]);
+      // An entry with its own id doesn't take the retired label: the entry without one brings it back.
+      await ok(api(ana).updateField(kind.id, { options: [{ id: a, label: "B" }] }));
+      const twin = await ok<{ fields: IssueField[] }>(
+        api(ana).updateField(kind.id, { options: [{ id: a, label: "B" }, { label: "B" }] }),
+      );
+      expect(twin.fields[0]?.options).toEqual([
+        { id: a, label: "B" },
+        { id: b, label: "B" },
+      ]);
       const fifty = (tag: string) => Array.from({ length: 50 }, (_, i) => ({ label: `${tag}${i}` }));
-      const [wide] = await api(ana).addField({ name: "Wide", kind: "select", options: fifty("x") });
-      // 50 new ones would retire the 50 there: 100 stored, over the limit.
-      expect((await failed(api(ana).updateField(wide?.id ?? "", { options: fifty("y") }))).status).toBe(400);
+      const added = await api(ana).addField({ name: "Wide", kind: "select", options: fifty("a") });
+      const wideId = added.find((f) => f.name === "Wide")?.id ?? "";
+      for (const tag of ["b", "c", "d", "e"]) await ok(api(ana).updateField(wideId, { options: fifty(tag) }));
+      // 200 retired: one more swap is refused, and the message points at retyping a removed label.
+      const full = await api(ana).updateField(wideId, { options: fifty("f") });
+      expect(full.status).toBe(400);
+      expect(full.json?.error?.message).toContain("label again");
+      const back = await ok<{ fields: IssueField[] }>(api(ana).updateField(wideId, { options: fifty("a") }));
+      const options = back.fields.find((f) => f.id === wideId)?.options ?? [];
+      expect([options.filter((o) => !o.retired).length, options.filter((o) => o.retired).length]).toEqual([
+        50, 200,
+      ]);
     },
     SERVER_TEST_MS,
   );

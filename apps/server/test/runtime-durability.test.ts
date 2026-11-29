@@ -17,7 +17,7 @@ import { postMessage } from "../src/messages";
 import { RunnerCallError } from "../src/runners/hub";
 import type { RunningServer } from "../src/server";
 import { pairFake } from "./fake-runner";
-import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { gate, outcome, wrapQuery } from "./lock-double";
 import type { ProtocolRunner } from "./protocol-runner";
 import { call, seedAgent, ws } from "./route-calls";
@@ -449,7 +449,72 @@ describe("one conversation, one admission", () => {
     },
     SERVER_TEST_MS,
   );
+  test(
+    "an issue request admitted while the run closes goes to the next run, which works it",
+    async () => {
+      const { ana, workspaceId, lia, dm } = await dmTeam(server);
+      const channel = await channelInWorkspace(server.deps.db, workspaceId, dm);
+      if (!channel) throw new Error("no dm");
+      const first = await postMessage(server.deps, {
+        workspaceId,
+        channel,
+        author: { type: "person", id: ana.user.id },
+        body: "held-before-admission",
+        clientId: newId("c"),
+      });
+      const [trigger] = await server.deps.db.select().from(messages).where(eq(messages.id, first.message.id));
+      if (!trigger) throw new Error("no trigger");
+      const thinking = model.hold("held-before-admission");
+      const started = await server.deps.runtime.runFor({
+        agent: lia,
+        channel,
+        trigger,
+        limits: { scopes: [], maxTurns: 1, timeoutMs: 60_000 },
+      });
+      if (!started.ok) throw new Error("run refused");
+      await thinking.entered;
+      const title = "admitted while closing";
+      const issue = (await call(ana, "POST", `${ws(workspaceId)}/issues`, { title })).body;
+      // The admission's write commits, then waits while the run's last turn ends with no inbox.
+      const admitting = gate();
+      const release = gate();
+      const restore = onWrite(server, "update", schema.issueSessions, (q, row) =>
+        Object.keys(row).length === 1 && row.runId === started.runId
+          ? wrapQuery(q, async () => {
+              admitting.open();
+              await release.opened;
+            })
+          : q,
+      );
+      const asking = call(ana, "POST", `${ws(workspaceId)}/issues/${issue.id}/ask-agent`, { agentId: lia.id });
+      try {
+        await admitting.opened;
+        thinking.open();
+        await waitFor(async () => (await dispatchesOf(server, [first.message.id]))[0]?.status === "answered");
+      } finally {
+        release.open();
+        thinking.open();
+        await asking;
+        restore();
+      }
+      await started.done;
+      await settle(server);
+      const [session] = await server.deps.db
+        .select()
+        .from(schema.issueSessions)
+        .where(eq(schema.issueSessions.issueId, issue.id));
+      const [dispatch] = await dispatchesOf(server, [session?.messageId ?? ""]);
+      expect({
+        session: session?.state,
+        firstRun: session?.runId === started.runId,
+        dispatch: dispatch?.status,
+        modelSaw: model.seen.some((text) => text.includes(title)),
+      }).toEqual({ session: "complete", firstRun: false, dispatch: "answered", modelSaw: true });
+    },
+    SERVER_TEST_MS,
+  );
 });
+
 
 describe("the server stopping", () => {
   test(

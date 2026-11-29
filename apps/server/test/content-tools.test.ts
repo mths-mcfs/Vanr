@@ -387,6 +387,44 @@ describe("content tools", () => {
   );
 
   test(
+    "create_issue opens no session once a member took the delegate off after the issue was written",
+    async () => {
+      const { workspaceId, beto, call } = await team();
+      const db = server.deps.db;
+      const real = db.transaction;
+      const written = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      db.transaction = async function (this: typeof db, ...args: Parameters<typeof real>) {
+        const result = await real.apply(this, args);
+        if ((result as { title?: string } | null)?.title === "Taken back") {
+          db.transaction = real;
+          written.resolve();
+          await resume.promise;
+        }
+        return result;
+      } as typeof real;
+      const pending = call("create_issue", { title: "Taken back", assignToMe: true });
+      try {
+        await written.promise;
+        const issue = await api<Issue>(beto, workspaceId, "GET", "/issues/seq/1");
+        await api(beto, workspaceId, "PATCH", `/issues/${issue.id}`, { delegate: null });
+        resume.resolve();
+        await pending;
+        const sessions = await db
+          .select()
+          .from(schema.issueSessions)
+          .where(eq(schema.issueSessions.issueId, issue.id));
+        expect(sessions.length).toBe(0);
+      } finally {
+        db.transaction = real;
+        resume.resolve();
+        await pending;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "Issues: create, list, move, comment; the agent doesn't finish; undo each step",
     async () => {
       const { workspaceId: ws, general, ana, beto, lia, call, action } = await team();

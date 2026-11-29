@@ -27,7 +27,6 @@ import { checkFieldPatch, fieldValuesSchema, mergeFieldValues } from "../issue-f
 import {
   cleanDelegation,
   endSessionsIfUndelegated,
-  hasOpenSession,
   mySessions,
   requireInScope,
   sessionsOfIssue,
@@ -347,16 +346,15 @@ export function registerIssues(app: Hono<AppEnv>) {
     // Ending the old sessions happens with the new one opening, under the issue's lock: an edit that lost a race
     // to a newer delegation ends nothing of it.
     if (delegate === null) await endSessionsIfUndelegated(deps, updated);
-    else if (agent) {
-      // The same agent already working on it (moved to the column again): no second session.
-      if (changesAgent || !(await hasOpenSession(deps.db, row.id, agent.id)))
-        await startSession(deps, {
-          issue: updated,
-          agent,
-          trigger: asked !== undefined ? "assign" : "column",
-          by: me,
-        });
-    }
+    // The same agent already working on it (moved to the column again) keeps its session.
+    else if (agent)
+      await startSession(deps, {
+        issue: updated,
+        agent,
+        trigger: asked !== undefined ? "assign" : "column",
+        by: me,
+        keepOpen: !changesAgent,
+      });
     return reply(c, me, updated);
   });
 

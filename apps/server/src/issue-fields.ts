@@ -15,6 +15,8 @@ type ViewRow = typeof issueViews.$inferSelect;
 export const FIELD_KINDS = ["text", "number", "date", "select", "checkbox", "url", "person"] as const;
 export const MAX_FIELDS = 30;
 export const MAX_OPTIONS = 50;
+/** Removed options have their own cap: the list everyone loads doesn't grow without end. */
+export const MAX_RETIRED_OPTIONS = 200;
 export const FIELD_TEXT_MAX = 2000;
 
 export const toField = (r: FieldRow): IssueField => ({

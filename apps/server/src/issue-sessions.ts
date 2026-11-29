@@ -77,26 +77,14 @@ export function sessionBrief(issue: IssueRow, delegation: Record<string, string>
     .join("\n\n");
 }
 
-/** Whether the agent has an open session on the issue. */
-export async function hasOpenSession(db: Db, issueId: string, agentId: string): Promise<boolean> {
-  const [open] = await db
-    .select({ id: issueSessions.id })
-    .from(issueSessions)
-    .where(
-      and(
-        eq(issueSessions.issueId, issueId),
-        eq(issueSessions.agentId, agentId),
-        inArray(issueSessions.state, [...OPEN]),
-      ),
-    );
-  return !!open;
-}
-
 /**
- * Delegates the issue and starts the work: opens the session, posts the request in the delegator's DM with the
- * agent and hands the message to the runtime. Whoever delegates has to be able to talk to the agent; a done or
- * canceled issue gets no new session. An open session of the same agent on the issue is replaced by the new one.
- * Null when the issue's saved delegate is another agent by now (a later delegation won).
+ * The one way a session opens or attaches, whatever delegated (create, PATCH, a column, a mention, ask, or the agent's
+ * own `create_issue`). Under the issue's lock and its row lock it reads the issue as saved, checks that this request's
+ * delegation is still the last one (a mention asks an agent beside the delegate), that the agent and the person are
+ * inside the issue's scope, and takes the brief and the cap from that row. A request is then posted in the person's
+ * DM with the agent and handed to the runtime; with `run`, the agent took the issue in the middle of that run, so the
+ * session is the run's from the start and nothing is posted. `keepOpen`: an open session of the agent stays instead
+ * of being replaced. Null when a later delegation won.
  */
 export async function startSession(
   deps: AppDeps,
@@ -104,39 +92,56 @@ export async function startSession(
     issue: IssueRow;
     agent: AgentRow;
     trigger: IssueSessionTrigger;
-    by: IssueViewer;
+    /** Null only for a run nobody asked for. */
+    by: IssueViewer | null;
+    keepOpen?: boolean;
+    run?: { runId: string; channelId: string };
   },
 ): Promise<SessionRow | null> {
   const { db } = deps;
-  const { issue, agent, by } = input;
+  const { issue, agent, by, run } = input;
   if (agent.archivedAt) throw notFound("Agent not found");
-  await requireCanTalk(db, agent, by.userId);
-  await requireInScope(db, issue, by.userId, agent.id);
+  if (by) await requireCanTalk(db, agent, by.userId);
   const cols = await columnsOf(db, issue.workspaceId);
   const stage = cols.find((c) => c.id === issue.columnId)?.stage;
   if (stage === "done" || stage === "canceled")
     throw conflict("issue.closed", "This issue is closed: reopen it before delegating");
   const at = deps.now();
-  const channelId = await openDm(db, {
-    workspaceId: by.workspaceId,
-    userId: by.userId,
-    other: { type: "agent", id: agent.id },
-  });
-  const channel = await channelInWorkspace(db, by.workspaceId, channelId);
-  if (!channel) throw notFound("Channel not found");
-  // Every change to an issue's sessions takes the issue's lock: two delegations at the same time leave one open
-  // session, and it belongs to the delegate that was written last.
+  // The request goes in the person's DM with the agent; the agent's own run already has its conversation.
+  let channel: Awaited<ReturnType<typeof channelInWorkspace>> = null;
+  if (!run) {
+    if (!by) throw new Error("a request is posted by a person");
+    const dm = await openDm(db, {
+      workspaceId: by.workspaceId,
+      userId: by.userId,
+      other: { type: "agent", id: agent.id },
+    });
+    channel = await channelInWorkspace(db, by.workspaceId, dm);
+  }
+  const channelId = run?.channelId ?? channel?.id;
+  if (!channelId) throw notFound("Channel not found");
   const locked = await db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}`}))`);
-    // The row locked as its edits lock it: the delegate and the cap read here are the saved ones.
     const [saved] = await tx.select().from(issues).where(eq(issues.id, issue.id)).for("no key update");
     if (!saved) throw notFound("Issue not found");
-    // A mention asks an agent beside the delegate. Any other trigger works for the delegate: one that lost the
-    // race to another delegation opens nothing, and the winner's session ends the others.
-    if (input.trigger !== "mention") {
-      // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
-      if (saved.delegationRev !== issue.delegationRev || peopleOf(saved).delegate?.id !== agent.id)
-        return null;
+    // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
+    if (
+      input.trigger !== "mention" &&
+      (saved.delegationRev !== issue.delegationRev || peopleOf(saved).delegate?.id !== agent.id)
+    )
+      return null;
+    await requireInScope(tx, saved, by?.userId ?? null, agent.id);
+    const mine = and(
+      eq(issueSessions.issueId, issue.id),
+      eq(issueSessions.agentId, agent.id),
+      inArray(issueSessions.state, [...OPEN]),
+    );
+    if (input.keepOpen) {
+      const [open] = await tx.select().from(issueSessions).where(mine);
+      if (open) return { opened: open, saved, brief: null, kept: true };
+    }
+    // The winner's session ends the other agents' (a mention leaves the delegate's) and replaces its own.
+    if (input.trigger !== "mention")
       await tx
         .update(issueSessions)
         .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
@@ -147,18 +152,11 @@ export async function startSession(
             sql`${issueSessions.agentId} <> ${agent.id}`,
           ),
         );
-    }
-    const brief = cleanDelegation(saved.delegation);
     await tx
       .update(issueSessions)
       .set({ state: "canceled", reason: "replaced", updatedAt: at, endedAt: at })
-      .where(
-        and(
-          eq(issueSessions.issueId, issue.id),
-          eq(issueSessions.agentId, agent.id),
-          inArray(issueSessions.state, [...OPEN]),
-        ),
-      );
+      .where(mine);
+    const brief = cleanDelegation(saved.delegation);
     const [opened] = await tx
       .insert(issueSessions)
       .values({
@@ -166,10 +164,11 @@ export async function startSession(
         workspaceId: issue.workspaceId,
         issueId: issue.id,
         agentId: agent.id,
-        state: "pending",
+        state: run ? "active" : "pending",
         trigger: input.trigger,
-        requestedBy: by.userId,
+        requestedBy: by?.userId ?? null,
         channelId,
+        runId: run?.runId ?? null,
         brief,
         capUsd: saved.sessionCapUsd,
         createdAt: at,
@@ -177,11 +176,16 @@ export async function startSession(
       })
       .returning();
     if (!opened) throw new Error("session insert returned nothing");
-    return { opened, saved, brief };
+    return { opened, saved, brief, kept: false };
   });
   if (!locked) return null;
   // What the agent reads is the issue as saved under the lock, not as this request first read it.
-  const { opened: row, saved, brief } = locked;
+  const { opened: row, saved, brief, kept } = locked;
+  if (kept) return row;
+  if (!channel || !by) {
+    await publishIssue(deps, issue.id);
+    return row;
+  }
   let message: Awaited<ReturnType<typeof postMessage>>["message"];
   try {
     ({ message } = await postMessage(deps, {
@@ -237,30 +241,6 @@ export async function startSession(
   return withMessage ?? row;
 }
 
-/** The agent took the issue itself in the middle of a run (its tool): the session is that run's. */
-export async function sessionForRun(
-  deps: AppDeps,
-  input: { issue: IssueRow; agentId: string; runId: string; channelId: string; requestedBy: string | null },
-): Promise<void> {
-  if (await hasOpenSession(deps.db, input.issue.id, input.agentId)) return;
-  const at = deps.now();
-  await deps.db.insert(issueSessions).values({
-    id: newId("ises"),
-    workspaceId: input.issue.workspaceId,
-    issueId: input.issue.id,
-    agentId: input.agentId,
-    state: "active",
-    trigger: "agent",
-    requestedBy: input.requestedBy,
-    channelId: input.channelId,
-    runId: input.runId,
-    brief: cleanDelegation(input.issue.delegation),
-    capUsd: input.issue.sessionCapUsd,
-    createdAt: at,
-    updatedAt: at,
-  });
-}
-
 /**
  * An issue request is taken into a run only while its own session is open, and the session is tied to that run in
  * the same write: a delegation taken back before the run took it starts no work outside its cap. Any other
@@ -308,7 +288,10 @@ export async function syncSessions(
     workspaceId: string;
     runId: string | null;
     messageIds?: readonly string[];
-    /** Also the sessions already tied to the run (not only the messages'). Default: yes. */
+    /**
+     * Also the sessions the run's agent took itself (tied to the run, with no request message). Default: yes. A
+     * request's session moves only with its message: one tied to the run while the run closed isn't the run's.
+     */
     wholeRun?: boolean;
     /** Only this agent's sessions (another agent held back from the same message leaves them alone). */
     agentId?: string;
@@ -318,7 +301,9 @@ export async function syncSessions(
 ): Promise<void> {
   const ids = [...(input.messageIds ?? [])];
   const match = or(
-    input.runId && input.wholeRun !== false ? eq(issueSessions.runId, input.runId) : undefined,
+    input.runId && input.wholeRun !== false
+      ? and(eq(issueSessions.runId, input.runId), isNull(issueSessions.messageId))
+      : undefined,
     ids.length ? inArray(issueSessions.messageId, ids) : undefined,
   );
   if (!match) return;
@@ -377,10 +362,11 @@ export async function endSessionsIfUndelegated(deps: AppDeps, issue: IssueRow) {
 export async function requireInScope(
   db: Db,
   issue: Pick<IssueRow, "workspaceId" | "channelId">,
-  userId: string,
+  userId: string | null,
   agentId: string,
 ): Promise<void> {
-  if (!(await seesIssue(db, issue, { workspaceId: issue.workspaceId, userId, agentId })))
+  const reader = { workspaceId: issue.workspaceId, agentId, ...(userId ? { userId } : {}) };
+  if (!(await seesIssue(db, issue, reader)))
     throw forbidden("The agent or you aren't in this issue's channel");
 }
 
