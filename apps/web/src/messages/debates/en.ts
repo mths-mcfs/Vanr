@@ -317,6 +317,7 @@ export default {
   "error.debate.too_many_destinations": "This debate already has too many proposals.",
   "error.debate.empty_answer": "Write an answer.",
   "error.debate.no_debaters": "Keep at least one agent as a debater.",
+  "error.debate.role_repeated": "Give each speaker one role.",
   "error.debate.role_not_speaking": "A role goes only to someone at the table.",
   "error.debate.checker_agent": "Only an agent can be the checker.",
 } as const satisfies Catalog;

@@ -672,6 +672,7 @@ export async function answerRound(
         debateId: row.id,
         createdAt: deps.now(),
         ...input,
+        meta: { ...input.meta, role: roleOf(locked, who) },
         author: who,
         round: locked.round,
         hiddenUntilRoundEnd: true,
@@ -1261,7 +1262,10 @@ async function agentTurn(deps: AppDeps, row: DebateRow, agentId: string): Promis
               context: blind ? "" : challengeContext(posts, row, row.round, agent.id, names),
               role,
               calibrated: calibratedStyle,
-              lens: calibratedStyle && blind ? lensesFor(row.id, row.agentIds)[agent.id] : undefined,
+              lens:
+                calibratedStyle && blind
+                  ? lensesFor(row.id, agentIdsOf(roundSpeakers(row)))[agent.id]
+                  : undefined,
             }),
           };
         });
@@ -1318,6 +1322,13 @@ const TURN_LEASE_MS = 20 * 60_000;
 const recordedAnswer = z.object({ text: z.string(), runId: z.string() });
 
 /** The answer an earlier attempt recorded under the turn's claim. */
+const recordedSourceTitles = z.object({ sources: z.array(z.string()) });
+/** The source titles a recorded check was given (none for an answer recorded without them). */
+function recordedSources(output: ClaimOutput | null): string[] {
+  const parsed = recordedSourceTitles.safeParse(output ? JSON.parse(output.content) : null);
+  return parsed.success ? parsed.data.sources : [];
+}
+
 function recordedTurn(output: ClaimOutput | null): CompleteResult {
   const parsed = recordedAnswer.safeParse(output ? JSON.parse(output.content) : null);
   return parsed.success
@@ -1330,13 +1341,21 @@ async function callClaimed(
   row: DebateRow,
   key: string,
   token: string,
-  request: () => Promise<{ agent: AgentRow; what: string; system: string; prompt: string }>,
+  request: () => Promise<{
+    agent: AgentRow;
+    what: string;
+    system: string;
+    prompt: string;
+    record?: Record<string, unknown>;
+  }>,
 ): Promise<CompleteResult> {
   let result: CompleteResult;
   let agentId = "?";
+  let record: Record<string, unknown> = {};
   try {
-    const call = await request();
+    const { record: extra, ...call } = await request();
     agentId = call.agent.id;
+    record = extra ?? {};
     result = await deps.runtime.complete({
       ...call,
       initiatedBy: row.requesterUserId,
@@ -1355,7 +1374,7 @@ async function callClaimed(
   }
   try {
     await settle(deps.db, key, token, {
-      content: JSON.stringify({ text: result.text, runId: result.runId }),
+      content: JSON.stringify({ ...record, text: result.text, runId: result.runId }),
       isError: false,
     });
   } catch (err) {
@@ -1410,7 +1429,16 @@ async function checkerSources(deps: AppDeps, row: DebateRow, terms: readonly str
     )
     .orderBy(asc(knowledgePages.title))
     .limit(CHECKER_SOURCES);
-  return rows.map((r) => ({ title: r.title, excerpt: r.body.slice(0, CHECKER_SOURCE_CHARS) }));
+  return rows.map((r) => ({ title: r.title, excerpt: excerptAround(r.body, terms) }));
+}
+
+/** The part of a page around the first term it matches, at most CHECKER_SOURCE_CHARS long. */
+export function excerptAround(body: string, terms: readonly string[]): string {
+  const lower = body.toLowerCase();
+  const hits = terms.map((t) => lower.indexOf(t.toLowerCase())).filter((i) => i >= 0);
+  const first = hits.length ? Math.min(...hits) : 0;
+  const start = Math.max(0, Math.min(first - CHECKER_SOURCE_CHARS / 4, body.length - CHECKER_SOURCE_CHARS));
+  return body.slice(start, start + CHECKER_SOURCE_CHARS);
 }
 
 export function checkerPrompt(
@@ -1490,33 +1518,44 @@ async function checkerTurn(
     now: deps.now(),
   });
   if (got === "held") return false;
-  const sources = await checkerSources(deps, row, evidenceTerms(positions));
+  let sourceTitles = "done" in got ? recordedSources(got.done) : [];
   const result =
     "done" in got
       ? recordedTurn(got.done)
-      : await callClaimed(deps, row, key, got.token, async () => ({
-          agent,
-          what: "Debate check",
-          ...checkerPrompt(agent, row, {
-            pseudonym: row.pseudonyms[agentId] ?? "?",
-            positions: fitLines(
-              positions.map(
-                (p) =>
-                  `<position from="${asData(nameOf(names, p), NAME_CHARS)}">\n${claimLine(p.claimData)}${
-                    p.claimData?.evidence.length
-                      ? `Evidence: ${p.claimData.evidence.map((e) => asData(e, OPTION_CHARS * 3)).join("; ")}\n`
-                      : ""
-                  }</position>`,
+      : await callClaimed(deps, row, key, got.token, async () => {
+          const sources = await checkerSources(deps, row, evidenceTerms(positions));
+          sourceTitles = sources.map((x) => x.title);
+          return {
+            agent,
+            what: "Debate check",
+            record: { sources: sourceTitles },
+            ...checkerPrompt(agent, row, {
+              pseudonym: row.pseudonyms[agentId] ?? "?",
+              positions: fitLines(
+                positions.map(
+                  (p) =>
+                    `<position from="${asData(nameOf(names, p), NAME_CHARS)}">\n${claimLine(p.claimData)}${
+                      p.claimData?.evidence.length
+                        ? `Evidence: ${p.claimData.evidence.map((e) => asData(e, OPTION_CHARS * 3)).join("; ")}\n`
+                        : ""
+                    }</position>`,
+                ),
               ),
-            ),
-            sources,
-          }),
-        }));
+              sources,
+            }),
+          };
+        });
   if (!result.ok) return true;
   const { summary, checks } = parseChecks(result.text);
   const done = await deps.db.transaction(async (tx) => {
     const locked = await lockDebate(tx, row.id);
     if (!closingUnchecked(locked, row.round)) return null;
+    const [author] = await tx
+      .select({ archivedAt: agents.archivedAt })
+      .from(agents)
+      .where(eq(agents.id, agentId))
+      .for("share");
+    if (!author || author.archivedAt) return null;
     const [post] = await tx
       .insert(debatePosts)
       .values({
@@ -1528,7 +1567,7 @@ async function checkerTurn(
         round: row.round,
         body: summary,
         runId: result.runId,
-        meta: { role: "checker", summary, checks, sources: sources.map((x) => x.title) },
+        meta: { role: "checker", summary, checks, sources: sourceTitles },
       })
       .returning();
     return post ? { debate: locked, post } : null;

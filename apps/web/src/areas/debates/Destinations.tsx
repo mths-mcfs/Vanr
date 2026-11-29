@@ -167,8 +167,10 @@ function Destination({
   const [title, setTitle] = useState(d.title);
   const [body, setBody] = useState(d.body);
   const busy = approve.isPending || refuse.isPending;
+  const editedEmpty = editing && (title.trim() === "" || body.trim() === "");
   const args = { workspaceId, debateId, destinationId: d.id };
   const create = () => {
+    if (editedEmpty) return;
     const edits = editing
       ? {
           ...(title.trim() !== d.title && title.trim() !== "" && { title: title.trim() }),
@@ -228,7 +230,12 @@ function Destination({
                 {t("dest.edit")}
               </Button>
             )}
-            <Button variant="primary" disabled={busy} loading={approve.isPending} onClick={create}>
+            <Button
+              variant="primary"
+              disabled={busy || editedEmpty}
+              loading={approve.isPending}
+              onClick={create}
+            >
               {t(`dest.create.${d.kind}`)}
             </Button>
           </div>

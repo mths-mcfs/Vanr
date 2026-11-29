@@ -45,7 +45,7 @@ import {
   DESTINATION_TITLE_MAX,
 } from "@vanr/engine/debate-protocol";
 import { approvalMatches } from "@vanr/engine/effects";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { requirePlacesAgent, seesSpend } from "../agents";
@@ -247,6 +247,8 @@ function checkRoles(input: z.infer<typeof createBody>) {
       throw new HttpError(400, "debate.role_not_speaking", "Give roles only to speakers at the table");
     if (role === "checker" && speaker.type !== "agent")
       throw new HttpError(400, "debate.checker_agent", "Only an agent can be the checker");
+    if (speakerKey(speaker) in roles)
+      throw new HttpError(400, "debate.role_repeated", "Give each speaker one role");
     roles[speakerKey(speaker)] = role;
   }
   requireDebater(speakers, roles);
@@ -837,10 +839,25 @@ export function registerDebates(app: Hono<AppEnv>) {
     const { role } = await readJson(c, roleBody);
     const seat = person(me);
     const mine = (s: ActorRef) => s.type === "person" && s.id === me.userId;
-    const saved = await changeLocked(deps, row, (fresh) => {
+    const saved = await changeLocked(deps, row, async (fresh, tx) => {
       if (fresh.status !== "open" || fresh.phase === "concluding")
         throw conflict("debate.closed", "The debate is not open");
       const seated = fresh.speakers.some(mine);
+      const [answered] = seated
+        ? []
+        : await tx
+            .select({ id: debatePosts.id })
+            .from(debatePosts)
+            .where(
+              and(
+                eq(debatePosts.debateId, fresh.id),
+                eq(debatePosts.round, fresh.round),
+                eq(debatePosts.kind, "speaker"),
+                sql`${debatePosts.author}->>'type' = 'person'`,
+                sql`${debatePosts.author}->>'id' = ${me.userId}`,
+              ),
+            )
+            .limit(1);
       const { [speakerKey(seat)]: _old, ...others } = fresh.roles;
       if (role === null) {
         if (!seated) return null;
@@ -853,7 +870,7 @@ export function registerDebates(app: Hono<AppEnv>) {
       return {
         speakers: seated ? fresh.speakers : [...fresh.speakers, seat],
         pendingSpeakers:
-          seated || fresh.pendingSpeakers.length === 0
+          seated || answered || fresh.pendingSpeakers.length === 0
             ? fresh.pendingSpeakers
             : [...fresh.pendingSpeakers, seat],
         userIds: fresh.userIds.includes(me.userId) ? fresh.userIds : [...fresh.userIds, me.userId],
@@ -949,9 +966,11 @@ export function registerDebates(app: Hono<AppEnv>) {
     } catch (err) {
       await changeDebate(deps, row.id, (fresh) => {
         const d = fresh.destinations.find((x) => x.id === seen.id);
-        return d?.status === "applied" && !d.targetId
-          ? { destinations: replaced(fresh.destinations, seen) }
-          : null;
+        if (d?.status !== "applied" || d.targetId) return null;
+        const back: DebateDestination = fresh.veto
+          ? { ...seen, status: "refused", decidedBy: fresh.veto.by, decidedAt: fresh.veto.at }
+          : seen;
+        return { destinations: replaced(fresh.destinations, back) };
       });
       throw err;
     }
@@ -1167,19 +1186,12 @@ async function reviewPair(deps: AppDeps, row: DebateRow): Promise<{ debate: stri
   const synth = structured.success ? structured.data.structured : null;
   const debate = [synth?.decision, synth?.summary].filter((x) => x?.trim()).join("\n\n");
   const lead = row.leadAgentId ?? row.agentIds[0];
-  const [first] = lead
-    ? await deps.db
-        .select()
-        .from(debatePosts)
-        .where(
-          and(
-            eq(debatePosts.debateId, row.id),
-            eq(debatePosts.round, 0),
-            eq(debatePosts.kind, "turn"),
-            sql`${debatePosts.author}->>'id' = ${lead}`,
-          ),
-        )
-    : [];
+  const opening = await deps.db
+    .select()
+    .from(debatePosts)
+    .where(and(eq(debatePosts.debateId, row.id), eq(debatePosts.round, 0), eq(debatePosts.kind, "turn")))
+    .orderBy(asc(debatePosts.createdAt));
+  const first = opening.find((p) => p.author?.id === lead) ?? opening.find((p) => p.meta.role !== "devil");
   const single = first ? singleAnswer(first) : "";
   if (!debate || !single) throw conflict("debate.review_unavailable", "This debate has nothing to compare");
   return { debate, single };

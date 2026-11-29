@@ -32,6 +32,32 @@ describe("the people's vote", () => {
     });
   });
 
+  test("an answer edited while the vote is on its way stays in the field", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
+    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
+    const field = vote.getByRole("textbox", { name: "Your vote" });
+    await app.user.type(field, "Round mark");
+    const held = server.hold("voteDebate");
+    await app.user.click(vote.getByRole("button", { name: "Vote" }));
+    await app.user.clear(field);
+    await app.user.type(field, "Wordmark");
+    held.release();
+    expect(await vote.findByText("You voted: Round mark")).toBeDefined();
+    expect((field as HTMLInputElement).value).toBe("Wordmark");
+  });
+
+  test("the people's tally groups answers by their key, as the server does", async () => {
+    const server = newServer();
+    debateOf(server, "deb_logo").peopleVotes = [
+      { userId: "usr_ana", key: "round mark", answer: "Round mark", at: "2026-11-14T10:00:00.000Z" },
+      { userId: "usr_iris", key: "round mark", answer: "round mark", at: "2026-11-14T10:01:00.000Z" },
+    ];
+    await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
+    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
+    expect(vote.getByText(/^People: Round mark: 2 of 2/)).toBeDefined();
+  });
+
   test("a canceled debate takes no vote", async () => {
     const server = newServer();
     Object.assign(debateOf(server, "deb_paper"), { status: "canceled", phase: null });

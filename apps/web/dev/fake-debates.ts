@@ -73,7 +73,8 @@ export class FakeDebates {
       if (
         ids.includes(post.id) &&
         post.claimData !== null &&
-        (post.kind === "turn" || post.kind === "speaker")
+        (post.kind === "turn" || post.kind === "speaker") &&
+        post.meta.role !== "devil"
       ) {
         const hit = groups.get(post.claimData.key) ?? { answer: post.claimData.answer, count: 0 };
         groups.set(post.claimData.key, { answer: hit.answer, count: hit.count + 1 });
@@ -517,10 +518,10 @@ export class FakeDebates {
         row.peopleVotes.length === 0
           ? null
           : this.majority(
-              [...new Set(row.peopleVotes.map((v) => v.answer))].map((answer): [string, number] => [
-                answer,
-                row.peopleVotes.filter((v) => v.answer === answer).length,
-              ]),
+              [...new Set(row.peopleVotes.map((v) => v.key))].map((key): [string, number] => {
+                const same = row.peopleVotes.filter((v) => v.key === key);
+                return [same[0]?.answer ?? key, same.length];
+              }),
             ),
       calibration: blind ? null : row.calibration,
     };
@@ -572,6 +573,10 @@ export class FakeDebates {
           turn && answer !== null ? this.claim(answer, confidence) : null,
           turn ? "speaker" : "comment",
         );
+        const devil = row.roles.some(
+          (r) => r.role === "devil" && r.speaker?.type === "person" && r.speaker.id === scope.user.id,
+        );
+        if (turn && devil) post.meta = { role: "devil" };
         if (turn) {
           // The position stays sealed until the round closes.
           row.sealed.push(post);

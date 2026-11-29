@@ -522,14 +522,15 @@ export function parseChecks(text: string): { summary: string; checks: DebateEvid
   const checks = (Array.isArray(raw.checks) ? raw.checks : [])
     .flatMap((c): DebateEvidenceCheck[] => {
       if (!isRecord(c)) return [];
-      const verdict = CHECK_VERDICTS.find((v) => v === c.verdict);
-      if (typeof c.participant !== "string" || typeof c.claim !== "string" || !verdict) return [];
+      const said = CHECK_VERDICTS.find((v) => v === c.verdict);
+      if (typeof c.participant !== "string" || typeof c.claim !== "string" || !said) return [];
+      const source = typeof c.source === "string" ? clip(c.source.trim(), 500) : "";
       return [
         {
           participant: clip(c.participant.trim(), 40),
           claim: clip(c.claim.trim(), 500),
-          verdict,
-          source: typeof c.source === "string" ? clip(c.source.trim(), 500) : "",
+          verdict: source ? said : "unverified",
+          source,
         },
       ];
     })

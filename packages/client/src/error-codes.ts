@@ -111,6 +111,7 @@ export const SERVER_ERROR_CODES = [
   "debate.review_not_started",
   "debate.review_unavailable",
   "debate.role_not_speaking",
+  "debate.role_repeated",
   "debate.suggestion_closed",
   "debate.too_many_destinations",
   "debate.turn_changed",

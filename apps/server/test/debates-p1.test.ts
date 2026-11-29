@@ -12,6 +12,7 @@ import {
   simulatedPanel,
   textProvider,
 } from "../src/debate-benchmark";
+import { answerRound, CHECKER_SOURCE_CHARS, excerptAround } from "../src/debates";
 import type { RunningServer } from "../src/server";
 import { isEvent, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
@@ -61,6 +62,11 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@debates-p1.test`;
 const settle = () => server.deps.runtime.settle();
+const debateRow = async (id: string) => {
+  const [row] = await server.deps.db.select().from(schema.debates).where(eq(schema.debates.id, id));
+  if (!row) throw new Error(`no debate ${id}`);
+  return row;
+};
 
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
@@ -211,6 +217,45 @@ describe("calibrated debate", () => {
     },
     SERVER_TEST_MS,
   );
+});
+
+describe("calibrated debate: who gets a lens", () => {
+  test(
+    "an agent seated only through the speakers list starts round 0 from a lens too",
+    async () => {
+      const { ana, agent, base } = await team();
+      const [lia, rui] = [await agent("lia"), await agent("rui")];
+      script = (_c, round) => (round === null ? synthesis("Yes") : position("Yes"));
+      calls.length = 0;
+      await call(ana, "POST", base, {
+        title: "Lenses",
+        goal: "Decide",
+        agentIds: [lia.id],
+        speakers: [
+          { type: "agent", id: lia.id },
+          { type: "agent", id: rui.id },
+        ],
+        rounds: 0,
+        options: ["Yes", "No"],
+        style: "calibrated",
+      });
+      await settle();
+      const r0 = calls.filter((c) => c.prompt.startsWith("Round 0"));
+      expect(r0.map((c) => c.agent).sort()).toEqual(["Lia", "Rui"]);
+      expect(r0.every((c) => c.system.includes("# Your starting angle"))).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("the checker's excerpt", () => {
+  test("is cut around the first term the page matches", () => {
+    const body = `${"filler ".repeat(500)}the supplier delivers in two days${" tail".repeat(500)}`;
+    const cut = excerptAround(body, ["supplier"]);
+    expect(cut).toContain("the supplier delivers in two days");
+    expect(cut.length).toBeLessThanOrEqual(CHECKER_SOURCE_CHARS);
+    expect(excerptAround("short page", ["absent"])).toBe("short page");
+  });
 });
 
 describe("benchmark with the 4th method (calibrated debate)", () => {
@@ -415,6 +460,42 @@ describe("roles", () => {
           ],
         }),
       ).toBe("debate.no_debaters");
+      expect(
+        await err({
+          roles: [
+            { speaker: { type: "agent", id: a.id }, role: "devil" },
+            { speaker: { type: "agent", id: a.id }, role: "debater" },
+          ],
+        }),
+      ).toBe("debate.role_repeated");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "with a checker first at the table, the blind review compares a debater's opening answer",
+    async () => {
+      const { ana, agent, base } = await team();
+      const [checker, debater] = [await agent("vera"), await agent("davi")];
+      script = (c, round) =>
+        isCheck(c)
+          ? JSON.stringify({ summary: "ok", checks: [] })
+          : round === null
+            ? synthesis("Yes")
+            : position("Yes");
+      const t = (
+        await call(ana, "POST", base, {
+          title: "Checked first",
+          goal: "Decide",
+          agentIds: [checker.id, debater.id],
+          rounds: 0,
+          options: ["Yes", "No"],
+          roles: [{ speaker: { type: "agent", id: checker.id }, role: "checker" }],
+        })
+      ).body;
+      await settle();
+      expect((await call(ana, "GET", `${base}/${t.id}`)).body.status).toBe("done");
+      expect((await call(ana, "GET", `${base}/${t.id}/review`)).status).toBe(200);
     },
     SERVER_TEST_MS,
   );
@@ -442,6 +523,53 @@ async function openWithBeto(ctx: Team) {
 }
 
 describe("the person takes part", () => {
+  test(
+    "a person who answered can't answer the same round again by leaving and sitting back",
+    async () => {
+      const ctx = await team();
+      const { ana, beto, caio, base } = ctx;
+      const { t } = await openWithBeto(ctx);
+      const role = (who: Person, r: string | null) => call(who, "POST", `${base}/${t.id}/role`, { role: r });
+      await role(caio, "debater");
+      await call(beto, "POST", `${base}/${t.id}/posts`, { body: "Yes from me", answer: "Yes" });
+      await role(beto, null);
+      const d = (await role(beto, "debater")).body;
+      expect(d.waitingUserIds).toEqual([caio.user.id]);
+      await call(beto, "POST", `${base}/${t.id}/posts`, { body: "Again", answer: "Yes" });
+      await call(caio, "POST", `${base}/${t.id}/posts`, { body: "No", answer: "No" });
+      await settle();
+      const after = (await call(ana, "GET", `${base}/${t.id}`)).body;
+      const betoAnswers = after.posts.filter(
+        (p: { author: { id: string } | null; round: number; kind: string }) =>
+          p.author?.id === beto.user.id && p.round === t.round && p.kind === "speaker",
+      );
+      expect(betoAnswers).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a person's answer is counted in the role the table holds when it is written, not an older read",
+    async () => {
+      const ctx = await team();
+      const { beto } = ctx;
+      const { t } = await openWithBeto(ctx);
+      const stale = await debateRow(t.id);
+      await server.deps.db
+        .update(schema.debates)
+        .set({ roles: { [`person:${beto.user.id}`]: "devil" } })
+        .where(eq(schema.debates.id, t.id));
+      const answered = await answerRound(
+        server.deps,
+        stale,
+        { type: "person", id: beto.user.id },
+        { kind: "speaker", body: "x", claimData: null, meta: { role: "debater" } },
+      );
+      expect(answered?.post.meta.role).toBe("devil");
+    },
+    SERVER_TEST_MS,
+  );
+
   test(
     "the people's vote: one per person, changed and taken back; apart from the agents' majority",
     async () => {

@@ -402,7 +402,7 @@ describe("roles", () => {
     expect(votesInMajority("checker")).toBe(false);
   });
 
-  test("the checker's checks: what doesn't fit the format stays out", () => {
+  test("the checker's checks: what doesn't fit the format stays out, and a verdict without a source is unverified", () => {
     const text = `ok ${JSON.stringify({
       summary: "checked",
       checks: [
@@ -416,7 +416,7 @@ describe("roles", () => {
       summary: "checked",
       checks: [
         { participant: "A", claim: "p95 fell 40%", verdict: "supported", source: "wiki/Perf" },
-        { participant: "C", claim: "z", verdict: "refuted", source: "" },
+        { participant: "C", claim: "z", verdict: "unverified", source: "" },
       ],
     });
     expect(parseChecks("no json").checks).toEqual([]);

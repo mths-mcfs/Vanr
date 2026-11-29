@@ -93,6 +93,15 @@ describe("a verdict's destinations", () => {
     expect(call?.params.body === undefined).toBe(true);
   });
 
+  test("an edit that empties the title or the text can't be created", async () => {
+    const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server: withProposal() });
+    const item = within(await screen.findByRole("article", { name: "Wiki page: Sign rules" }));
+    await app.user.click(item.getByRole("button", { name: "Edit first" }));
+    await app.user.clear(item.getByRole("textbox", { name: "Title" }));
+    expect(item.getByRole("button", { name: "Create the page" }).hasAttribute("disabled")).toBe(true);
+    expect(app.server.calls.some((c) => c.method === "approveDebateDestination")).toBe(false);
+  });
+
   test("a proposal that changed since it was shown is refused with the reason", async () => {
     const server = withProposal();
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });

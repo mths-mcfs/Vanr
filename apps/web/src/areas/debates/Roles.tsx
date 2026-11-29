@@ -73,16 +73,18 @@ export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debat
   const mine = debate.peopleVotes.find((v) => v.userId === me.id) ?? null;
   const [answer, setAnswer] = useState("");
   if (debate.status === "canceled") return null;
+  const clearIfUnchanged = (sent: string | null) =>
+    setAnswer((now) => (now.trim() === (sent ?? "") ? "" : now));
   const send = (value: string | null) =>
     vote.fire(
       { workspaceId, debateId: debate.id, body: { answer: value } },
       {
         onSuccess: () => {
-          setAnswer("");
+          clearIfUnchanged(value);
           outcome.done(value === null ? t("vote.cleared") : t("vote.sent"));
         },
         onError: (error) => {
-          if (isApiError(error) && error.rawCode === "debate.closed") setAnswer("");
+          if (isApiError(error) && error.rawCode === "debate.closed") clearIfUnchanged(value);
           outcome.failed(error);
         },
       },
