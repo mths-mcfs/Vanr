@@ -574,6 +574,41 @@ describe("roles", () => {
   );
 });
 
+describe("an anonymous table keeps who holds a role hidden", () => {
+  test(
+    "an agent with a role can't be taken off while the debate is anonymous; one without a role can",
+    async () => {
+      const ctx = await team();
+      const { ana, base } = ctx;
+      const [devil, ari, bia] = [await ctx.agent("dev"), await ctx.agent("ari"), await ctx.agent("bia")];
+      script = (_c, round) => (round === null ? synthesis("Yes") : position("Yes"));
+      const t = (
+        await call(ana, "POST", base, {
+          title: "Hidden devil",
+          goal: "Decide",
+          agentIds: [devil.id, ari.id, bia.id],
+          speakers: [
+            ...[devil, ari, bia].map((a) => ({ type: "agent", id: a.id })),
+            { type: "person", id: ctx.beto.user.id },
+          ],
+          rounds: 1,
+          options: ["Yes", "No"],
+          roles: [{ speaker: { type: "agent", id: devil.id }, role: "devil" }],
+        })
+      ).body;
+      await settle();
+      const remove = (id: string) =>
+        call(ana, "PUT", `${base}/${t.id}/participants`, { agentsToRemove: [id] });
+      expect(errorOf(await remove(devil.id))).toBe("debate.role_held");
+      const d = (await call(ana, "GET", `${base}/${t.id}`)).body;
+      expect(d.status).toBe("open");
+      expect(d.roles.map((r: { role: string }) => r.role)).toEqual(["devil"]);
+      expect((await remove(ari.id)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
 async function openWithBeto(ctx: Team) {
   const [a, b] = [await ctx.agent("ari"), await ctx.agent("bia")];
   script = (c, round) => (round === null ? synthesis("Yes") : position(c.agent === "Ari" ? "Yes" : "No"));
@@ -600,23 +635,23 @@ describe("the person takes part", () => {
     "a person who answered can't answer the same round again by leaving and sitting back",
     async () => {
       const ctx = await team();
-      const { ana, beto, caio, base } = ctx;
+      const { ana, beto, base } = ctx;
       const { t } = await openWithBeto(ctx);
       const role = (who: Person, r: string | null) => call(who, "POST", `${base}/${t.id}/role`, { role: r });
-      await role(caio, "debater");
-      await call(beto, "POST", `${base}/${t.id}/posts`, { body: "Yes from me", answer: "Yes" });
-      await role(beto, null);
-      const d = (await role(beto, "debater")).body;
-      expect(d.waitingUserIds).toEqual([caio.user.id]);
-      await call(beto, "POST", `${base}/${t.id}/posts`, { body: "Again", answer: "Yes" });
-      await call(caio, "POST", `${base}/${t.id}/posts`, { body: "No", answer: "No" });
+      await role(ana, "debater");
+      await call(ana, "POST", `${base}/${t.id}/posts`, { body: "Yes from me", answer: "Yes" });
+      await role(ana, null);
+      const d = (await role(ana, "debater")).body;
+      expect(d.waitingUserIds).toEqual([beto.user.id]);
+      await call(ana, "POST", `${base}/${t.id}/posts`, { body: "Again", answer: "Yes" });
+      await call(beto, "POST", `${base}/${t.id}/posts`, { body: "No", answer: "No" });
       await settle();
       const after = (await call(ana, "GET", `${base}/${t.id}`)).body;
-      const betoAnswers = after.posts.filter(
+      const anaAnswers = after.posts.filter(
         (p: { author: { id: string } | null; round: number; kind: string }) =>
-          p.author?.id === beto.user.id && p.round === t.round && p.kind === "speaker",
+          p.author?.id === ana.user.id && p.round === t.round && p.kind === "speaker",
       );
-      expect(betoAnswers).toHaveLength(1);
+      expect(anaAnswers).toHaveLength(1);
     },
     SERVER_TEST_MS,
   );
@@ -651,20 +686,26 @@ describe("the person takes part", () => {
       const { t } = await openWithBeto(ctx);
       const vote = (who: Person, answer: string | null) =>
         call(who, "POST", `${base}/${t.id}/vote`, { answer });
-      await vote(caio, "Yes");
+      await call(ana, "POST", `${base}/${t.id}/role`, { role: "debater" });
+      await vote(beto, "Yes");
       await vote(ana, "No");
-      let d = (await vote(caio, "b")).body;
-      expect(d.peopleVotes.filter((v: { userId: string }) => v.userId === caio.user.id)).toHaveLength(1);
-      expect(d.peopleVotes.find((v: { userId: string }) => v.userId === caio.user.id)?.key).toBe("option:1");
+      let d = (await vote(beto, "b")).body;
+      expect(d.peopleVotes.filter((v: { userId: string }) => v.userId === beto.user.id)).toHaveLength(1);
+      expect(d.peopleVotes.find((v: { userId: string }) => v.userId === beto.user.id)?.key).toBe("option:1");
       expect(d.peopleMajority).toMatchObject({ winner: "No", total: 2 });
-      d = (await vote(caio, null)).body;
+      d = (await vote(beto, null)).body;
       expect(d.peopleVotes.map((v: { userId: string }) => v.userId)).toEqual([ana.user.id]);
-      await Promise.all([vote(beto, "Yes"), vote(caio, "Yes")]);
+      await Promise.all([vote(beto, "Yes"), vote(ana, "Yes")]);
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(d.peopleVotes.map((v: { userId: string }) => v.userId).sort()).toEqual(
-        [ana.user.id, beto.user.id, caio.user.id].sort(),
+        [ana.user.id, beto.user.id].sort(),
       );
-      expect((await vote(caio, "   ")).status).toBe(400);
+      expect((await vote(beto, "   ")).status).toBe(400);
+      // A reader who isn't seated only reads: no vote, and no seat taken by themselves (#173, card A4).
+      expect((await vote(caio, "Yes")).status).toBe(403);
+      expect((await call(caio, "POST", `${base}/${t.id}/role`, { role: "devil" })).status).toBe(403);
+      d = (await call(ana, "GET", `${base}/${t.id}`)).body;
+      expect(d.speakers.some((s: { id: string }) => s.id === caio.user.id)).toBe(false);
     },
     SERVER_TEST_MS,
   );
@@ -673,19 +714,18 @@ describe("the person takes part", () => {
     "taking a role: sits as devil's advocate, answers in the round without voting, and stands up",
     async () => {
       const ctx = await team();
-      const { ana, beto, caio, base } = ctx;
+      const { ana, beto, base } = ctx;
       const { t } = await openWithBeto(ctx);
       const role = (who: Person, r: string | null) => call(who, "POST", `${base}/${t.id}/role`, { role: r });
-      let d = (await role(caio, "devil")).body;
-      expect(d.speakers).toContainEqual({ type: "person", id: caio.user.id });
-      expect([...d.waitingUserIds].sort()).toEqual([beto.user.id, caio.user.id].sort());
+      let d = (await role(ana, "devil")).body;
+      expect(d.speakers).toContainEqual({ type: "person", id: ana.user.id });
+      expect([...d.waitingUserIds].sort()).toEqual([beto.user.id, ana.user.id].sort());
       expect(d.roles).toContainEqual({
-        speaker: { type: "person", id: caio.user.id },
+        speaker: { type: "person", id: ana.user.id },
         pseudonym: null,
         role: "devil",
       });
-      const post = (await call(caio, "POST", `${base}/${t.id}/posts`, { body: "Against", answer: "No" }))
-        .body;
+      const post = (await call(ana, "POST", `${base}/${t.id}/posts`, { body: "Against", answer: "No" })).body;
       expect(post.kind).toBe("speaker");
       await role(beto, "devil");
       d = (await role(beto, "debater")).body;
@@ -696,9 +736,9 @@ describe("the person takes part", () => {
       await settle();
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(d.track.roundLimit[0]?.majority).toMatchObject({ total: 3, winner: "Yes" });
-      expect(
-        d.posts.find((p: { author: { id: string } | null }) => p.author?.id === caio.user.id)?.body,
-      ).toBe("Against");
+      expect(d.posts.find((p: { author: { id: string } | null }) => p.author?.id === ana.user.id)?.body).toBe(
+        "Against",
+      );
     },
     SERVER_TEST_MS,
   );
@@ -735,6 +775,8 @@ describe("the person takes part", () => {
       const d = (await veto(beto, "Sunday's cost is missing")).body;
       expect(d.veto).toMatchObject({ by: beto.user.id, reason: "Sunday's cost is missing" });
       expect(errorOf(await veto(ana, "again"))).toBe("debate.already_vetoed");
+      const steps = await call(ana, "POST", `${base}/${t.id}/issues`, { items: [{ title: "Price Sunday" }] });
+      expect(errorOf(steps)).toBe("debate.vetoed");
       expect(errorOf(await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" }))).toBe(
         "debate.vetoed",
       );
@@ -1002,6 +1044,16 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
           404,
         );
       };
+      await server.deps.db
+        .update(schema.debates)
+        .set({
+          speakers: [
+            ...(await debateRow(t.id)).speakers,
+            { type: "person", id: ana.user.id },
+            { type: "person", id: caio.user.id },
+          ],
+        })
+        .where(eq(schema.debates.id, t.id));
       await outsider(beto);
       expect((await call(caio, "POST", `${base}/${t.id}/vote`, { answer: "keep" })).status).toBe(200);
       await server.deps.db

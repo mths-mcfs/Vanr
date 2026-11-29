@@ -657,6 +657,8 @@ export class FakeDebates {
       voteDebate: withOne((scope, row, params) => {
         if (row.status === "canceled") return fail(409, "debate.closed", "This debate is closed");
         const answer = typeof params.answer === "string" ? params.answer.trim() : null;
+        if (answer && !row.speakers.some((s) => s.type === "person" && s.id === scope.user.id))
+          return fail(403, "forbidden", "Only who sits at the table votes");
         row.peopleVotes = [
           ...row.peopleVotes.filter((v) => v.userId !== scope.user.id),
           ...(answer
@@ -683,6 +685,8 @@ export class FakeDebates {
           row.waitingUserIds = row.waitingUserIds.filter((id) => id !== me);
           row.roles = others;
         } else {
+          if (!row.speakers.some(mine) && !this.steers(scope, row))
+            return fail(403, "forbidden", "Only who runs the debate seats people");
           if (!row.speakers.some(mine)) {
             row.speakers = [...row.speakers, { type: "person", id: me }];
             row.waitingUserIds = [...row.waitingUserIds, me];
@@ -774,6 +778,7 @@ export class FakeDebates {
         const items = Array.isArray(params.items)
           ? (params.items as { title?: unknown; owner?: unknown; step?: unknown; description?: unknown }[])
           : [];
+        if (row.veto !== null) return fail(409, "debate.vetoed", "The verdict was vetoed");
         if (items.length < 1 || items.length > 30) return invalid("Send 1 to 30 items");
         const text = (value: unknown) => (typeof value === "string" ? value : undefined);
         for (const item of items) {

@@ -1264,7 +1264,7 @@ async function agentTurn(deps: AppDeps, row: DebateRow, agentId: string): Promis
               calibrated: calibratedStyle,
               lens:
                 calibratedStyle && blind
-                  ? lensesFor(row.id, agentIdsOf(roundSpeakers(row)))[agent.id]
+                  ? lensesFor(row.id, agentIdsOf(roundSpeakers(row)), row.pseudonyms)[agent.id]
                   : undefined,
             }),
           };

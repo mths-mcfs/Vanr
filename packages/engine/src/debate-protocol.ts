@@ -457,9 +457,19 @@ export const LENSES = [
   "Take the perspective of the people affected by the decision and what they would need.",
 ] as const;
 
-export function lensesFor(debateId: string, agentIds: readonly string[]): Record<string, string> {
+/**
+ * Each agent's lens follows its pseudonym, which stays secret while the debate is anonymous. Dealing them by the
+ * agents' listed order would let a reader recompute who started from which lens and link the round-0 posts.
+ */
+export function lensesFor(
+  debateId: string,
+  agentIds: readonly string[],
+  pseudonyms: Readonly<Record<string, string>>,
+): Record<string, string> {
   const order = shuffled(LENSES, seededRng(`${debateId}:lens`));
-  return Object.fromEntries(agentIds.map((id, i) => [id, order[i % order.length] as string]));
+  const label = (id: string) => pseudonyms[id] ?? `~${id}`;
+  const dealt = [...new Set(agentIds)].sort((a, b) => label(a).localeCompare(label(b)));
+  return Object.fromEntries(dealt.map((id, i) => [id, order[i % order.length] as string]));
 }
 
 export const CALIBRATION_BINS = 5;

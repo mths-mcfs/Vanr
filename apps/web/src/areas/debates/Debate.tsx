@@ -166,7 +166,7 @@ function DebatePage({
         talk={talk.length}
       />
       <Positions debate={debate} directory={directory} />
-      <SeatChoice workspaceId={workspaceId} debate={debate} />
+      <SeatChoice workspaceId={workspaceId} debate={debate} steers={steers} />
       <Talk workspaceId={workspaceId} debate={debate} directory={directory} posts={talk} />
       <PeopleVote workspaceId={workspaceId} debate={debate} />
       <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />

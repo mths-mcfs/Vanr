@@ -341,13 +341,23 @@ describe("benchmark: paired accuracy", () => {
 describe("calibrated style: diverse first answers and calibrated confidence", () => {
   test("a different lens per agent, drawn per debate", () => {
     const ids = ["a1", "a2", "a3", "a4", "a5"];
-    const lenses = lensesFor("d1", ids);
+    const letters = { a1: "C", a2: "A", a3: "E", a4: "B", a5: "D" };
+    const lenses = lensesFor("d1", ids, letters);
     expect(new Set(Object.values(lenses)).size).toBe(5);
-    expect(lensesFor("d1", ids)).toEqual(lenses);
-    const orders = new Set(Array.from({ length: 20 }, (_, i) => lensesFor(`d${i}`, ids).a1));
+    expect(lensesFor("d1", ids, letters)).toEqual(lenses);
+    const orders = new Set(Array.from({ length: 20 }, (_, i) => lensesFor(`d${i}`, ids, letters).a1));
     expect(orders.size).toBeGreaterThan(2);
     const many = Array.from({ length: LENSES.length + 2 }, (_, i) => `x${i}`);
-    expect(Object.keys(lensesFor("d", many)).length).toBe(many.length);
+    expect(Object.keys(lensesFor("d", many, {})).length).toBe(many.length);
+  });
+
+  test("the lens follows the secret pseudonym, so the listed agents and the debate id don't give it away", () => {
+    const ids = ["a1", "a2", "a3"];
+    const one = lensesFor("d1", ids, { a1: "A", a2: "B", a3: "C" });
+    const other = lensesFor("d1", ids, { a1: "C", a2: "B", a3: "A" });
+    expect(other.a1).toBe(one.a3 as string);
+    expect(other.a3).toBe(one.a1 as string);
+    expect(other.a1 === one.a1).toBe(false);
   });
 
   test("a table per confidence band; confidence outside 0–1 and null don't break it", () => {

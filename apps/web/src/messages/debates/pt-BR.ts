@@ -325,6 +325,7 @@ export default {
   "error.debate.too_many_destinations": "Este debate já tem propostas demais.",
   "error.debate.empty_answer": "Escreva uma resposta.",
   "error.debate.no_debaters": "Mantenha pelo menos um agente debatendo.",
+  "error.debate.role_held": "Um agente com papel fica à mesa até o debate terminar.",
   "error.debate.role_repeated": "Dê um papel só a cada participante.",
   "error.debate.role_not_speaking": "Um papel só vai para quem está à mesa.",
   "error.debate.checker_agent": "Só um agente pode ser o verificador.",

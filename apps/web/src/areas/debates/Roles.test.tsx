@@ -34,6 +34,7 @@ describe("the people's vote", () => {
 
   test("an answer edited while the vote is on its way stays in the field", async () => {
     const server = newServer();
+    debateOf(server, "deb_logo").speakers.push({ type: "person", id: "usr_ana" });
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
     const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
     const field = vote.getByRole("textbox", { name: "Your vote" });
@@ -78,6 +79,18 @@ describe("a place at the table", () => {
     });
     const roles = within(await screen.findByRole("list", { name: "Roles at the table" }));
     expect(await roles.findByText(/^Devil's advocate: Jonas/)).toBeDefined();
+  });
+
+  test("a reader who neither sits at the table nor runs it only reads: no place to take, no vote", async () => {
+    const server = newServer();
+    debateOf(server, "deb_paper").peopleVotes = [
+      { userId: "usr_ana", key: "northpaper", answer: "Northpaper", at: "2026-11-14T10:00:00.000Z" },
+    ];
+    await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_iris", server });
+    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
+    expect(vote.getByText(/^People: Northpaper/)).toBeDefined();
+    expect(vote.queryByRole("combobox", { name: "Your vote" }) === null).toBe(true);
+    expect(screen.queryByRole("region", { name: "Your place at the table" }) === null).toBe(true);
   });
 
   test("choosing the place one already has sends nothing", async () => {

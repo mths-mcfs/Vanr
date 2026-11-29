@@ -60,6 +60,7 @@ import {
   debateById,
   destinationHash,
   freezePseudonyms,
+  isAnonymous,
   isPrivateDebate,
   leaveRound,
   MAX_ROUNDS,
@@ -141,6 +142,9 @@ function isHost(row: DebateRow, me: WorkspaceMember) {
 function requireHost(row: DebateRow, me: WorkspaceMember) {
   if (!isHost(row, me)) throw forbidden("Only who opened the debate or an admin can do that");
 }
+
+/** Who puts a person at the table, themselves included (#173, card A4, pending: recommendation (a)). */
+const seatsPeople = (row: DebateRow, me: WorkspaceMember) => isHost(row, me);
 
 const isClosed = (row: Pick<DebateRow, "status">) => row.status === "done" || row.status === "canceled";
 const closedError = () => conflict("debate.closed", "This debate is closed");
@@ -716,6 +720,15 @@ export function registerDebates(app: Hono<AppEnv>) {
           ...speakersToAdd,
         ]),
       ];
+      // The role and the agent would leave the list together, naming the pseudonym the agent spoke under.
+      const roleLeaves = fresh.speakers.some(
+        (s) => s.type === "agent" && gone(s) && fresh.roles[speakerKey(s)],
+      );
+      if (roleLeaves && isAnonymous(fresh))
+        throw conflict(
+          "debate.role_held",
+          "An agent with a role stays at the table while the debate is anonymous",
+        );
       const speakers = fresh.speakers.filter((s) => !gone(s));
       for (const id of agentsToAdd)
         if (!speakers.some((s) => s.type === "agent" && s.id === id)) speakers.push({ type: "agent", id });
@@ -761,6 +774,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await debateOf(c, me);
     requireHost(row, me);
+    if (row.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
     const { items } = await readJson(c, issuesBody);
     const origin = issueOrigin.safeParse(row.origin);
     const parentId = origin.success ? origin.data.issueId : null;
@@ -825,6 +839,8 @@ export function registerDebates(app: Hono<AppEnv>) {
     if (answer && !key) throw new HttpError(400, "debate.empty_answer", "Write an answer");
     const saved = await changeLocked(deps, row, (fresh) => {
       if (fresh.status === "canceled") throw closedError();
+      if (answer && !fresh.speakers.some((s) => s.type === "person" && s.id === me.userId))
+        throw forbidden("Only who sits at the table votes");
       const others = fresh.peopleVotes.filter((v) => v.userId !== me.userId);
       const mine = answer ? [{ userId: me.userId, key, answer, at: deps.now().toISOString() }] : [];
       return { peopleVotes: [...others, ...mine] };
@@ -843,6 +859,8 @@ export function registerDebates(app: Hono<AppEnv>) {
       if (fresh.status !== "open" || fresh.phase === "concluding")
         throw conflict("debate.closed", "The debate is not open");
       const seated = fresh.speakers.some(mine);
+      if (!seated && role !== null && !seatsPeople(fresh, me))
+        throw forbidden("Only who runs the debate seats people");
       const [answered] = seated
         ? []
         : await tx

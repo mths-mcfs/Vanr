@@ -161,7 +161,7 @@ function Synthesis({ workspaceId, debate, steers }: Omit<Props, "directory">) {
           </ul>
         </>
       )}
-      {steers && open.length > 0 && (
+      {steers && debate.veto === null && open.length > 0 && (
         <Steps
           workspaceId={workspaceId}
           debateId={debate.id}

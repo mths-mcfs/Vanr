@@ -27,7 +27,16 @@ export function RolesLine({ debate, directory }: { debate: DebateDetail; directo
 
 type Seat = "none" | Extract<DebateRole, "debater" | "devil">;
 
-export function SeatChoice({ workspaceId, debate }: { workspaceId: string; debate: DebateDetail }) {
+// Only who runs the debate seats a person; a seated person can change their role or stand up (#173, card A4).
+export function SeatChoice({
+  workspaceId,
+  debate,
+  steers,
+}: {
+  workspaceId: string;
+  debate: DebateDetail;
+  steers: boolean;
+}) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
   const outcome = useDebateOutcome(workspaceId, debate.id);
@@ -36,6 +45,7 @@ export function SeatChoice({ workspaceId, debate }: { workspaceId: string; debat
   });
   if (debate.status !== "open" || debate.phase === "concluding") return null;
   const seated = debate.speakers.some((s) => s.type === "person" && s.id === me.id);
+  if (!seated && !steers) return null;
   const devil = debate.roles.some(
     (r) => r.role === "devil" && r.speaker?.type === "person" && r.speaker.id === me.id,
   );
@@ -71,8 +81,10 @@ export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debat
   const outcome = useDebateOutcome(workspaceId, debate.id);
   const vote = useLatchedMutation("voteDebate", { invalidates: () => debateKeys(workspaceId, debate.id) });
   const mine = debate.peopleVotes.find((v) => v.userId === me.id) ?? null;
+  const seated = debate.speakers.some((s) => s.type === "person" && s.id === me.id);
   const [answer, setAnswer] = useState("");
-  if (debate.status === "canceled") return null;
+  // Who isn't seated only reads the tally (#173, card A4).
+  if (debate.status === "canceled" || (!seated && debate.peopleMajority === null)) return null;
   const clearIfUnchanged = (sent: string | null) =>
     setAnswer((now) => (now.trim() === (sent ?? "") ? "" : now));
   const send = (value: string | null) =>
@@ -94,46 +106,48 @@ export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debat
       <h2 className="debate-section__title" id="debate-vote">
         {t("vote.title")}
       </h2>
-      <p className="debate-section__note">{t("vote.body")}</p>
+      {seated && <p className="debate-section__note">{t("vote.body")}</p>}
       {debate.peopleMajority !== null && (
         <p className="debate-vote__tally">{t("vote.tally", { text: majorityText(debate.peopleMajority) })}</p>
       )}
       {mine !== null && <p role="status">{t("vote.mine", { answer: mine.answer })}</p>}
-      <form
-        className="debate-vote__form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (answer.trim() !== "") send(answer.trim());
-        }}
-      >
-        <Field label={t("vote.answer")}>
-          {debate.options.length > 0 ? (
-            <Select value={answer} onValueChange={setAnswer} placeholder={t("turn.answer.pick")}>
-              {debate.options.map((option) => (
-                <SelectItem key={option} value={option}>
-                  {option}
-                </SelectItem>
-              ))}
-            </Select>
-          ) : (
-            <Input
-              value={answer}
-              maxLength={ANSWER_MAX}
-              onChange={(event) => setAnswer(event.target.value)}
-            />
-          )}
-        </Field>
-        <div className="debate-vote__actions">
-          {mine !== null && (
-            <Button variant="ghost" disabled={vote.isPending} onClick={() => send(null)}>
-              {t("vote.clear")}
+      {seated && (
+        <form
+          className="debate-vote__form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (answer.trim() !== "") send(answer.trim());
+          }}
+        >
+          <Field label={t("vote.answer")}>
+            {debate.options.length > 0 ? (
+              <Select value={answer} onValueChange={setAnswer} placeholder={t("turn.answer.pick")}>
+                {debate.options.map((option) => (
+                  <SelectItem key={option} value={option}>
+                    {option}
+                  </SelectItem>
+                ))}
+              </Select>
+            ) : (
+              <Input
+                value={answer}
+                maxLength={ANSWER_MAX}
+                onChange={(event) => setAnswer(event.target.value)}
+              />
+            )}
+          </Field>
+          <div className="debate-vote__actions">
+            {mine !== null && (
+              <Button variant="ghost" disabled={vote.isPending} onClick={() => send(null)}>
+                {t("vote.clear")}
+              </Button>
+            )}
+            <Button type="submit" disabled={answer.trim() === "" || vote.isPending} loading={vote.isPending}>
+              {mine === null ? t("vote.send") : t("vote.change")}
             </Button>
-          )}
-          <Button type="submit" disabled={answer.trim() === "" || vote.isPending} loading={vote.isPending}>
-            {mine === null ? t("vote.send") : t("vote.change")}
-          </Button>
-        </div>
-      </form>
+          </div>
+        </form>
+      )}
     </section>
   );
 }
