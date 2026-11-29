@@ -339,7 +339,7 @@ export function ViewBar({
 
   return (
     <div className="work-views">
-      <Select aria-label={t("views.label")} value={viewId} onValueChange={pick}>
+      <Select className="work-views__pick" aria-label={t("views.label")} value={viewId} onValueChange={pick}>
         <SelectItem value={ALL}>{t("views.all")}</SelectItem>
         {(views.data ?? []).map((view) => (
           <SelectItem key={view.id} value={view.id}>
