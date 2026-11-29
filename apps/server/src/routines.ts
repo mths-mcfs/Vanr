@@ -1760,7 +1760,10 @@ export async function fireRoutineEvent(
       (t): t is Extract<RoutineTrigger, { kind: "event" }> => t.kind === "event" && t.event === input.event,
     );
     let pass = false;
-    for (const t of mine) if (!pass && (await eventMatches(deps.db, t.filter, facts))) pass = true;
+    for (const t of mine) {
+      pass = await eventMatches(deps.db, t.filter, facts);
+      if (pass) break;
+    }
     if (!pass) continue;
     const reg = await registerFire(deps, row.id, {
       trigger: "event",

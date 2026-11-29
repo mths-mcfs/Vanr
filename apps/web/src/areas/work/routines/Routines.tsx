@@ -1,7 +1,8 @@
 // The routines the person can see: what each one does, with which agent, when and where it answers,
 // when it runs next, how its last run went, its version and whether a draft waits. Whoever created one, and
-// whoever sets the workspace up, turns it on or off, runs it now, edits it, tests it, duplicates it and deletes it. No event tells this screen about a run,
-// so it reads the list every 3 seconds while one is running and every minute otherwise.
+// whoever sets the workspace up, turns it on or off, runs it now, edits it, tests it, duplicates it and
+// deletes it. No event tells this screen about a run, so it reads the list every 3 seconds while one is
+// running and every minute otherwise.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Channel, Routine } from "@vanr/contract";
 import { Button, Chip, ConfirmDialog, EmptyState, Switch } from "@vanr/ui";

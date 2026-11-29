@@ -277,7 +277,6 @@ export function RoutineEditor({
     agentId !== "" &&
     prompt.trim() !== "" &&
     triggers !== undefined &&
-    triggers.length > 0 &&
     target !== undefined &&
     limitsValid &&
     !busy;
@@ -681,7 +680,7 @@ export function RoutineEditor({
               onCheckedChange={(checked) => setActive(checked === true)}
             />
           )}
-          {failure !== undefined && failure !== null && (
+          {failure != null && (
             <Callout tone="danger" role="alert">
               {describe(failure)}
             </Callout>

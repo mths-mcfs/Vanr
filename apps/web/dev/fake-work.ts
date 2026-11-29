@@ -1,10 +1,10 @@
 // Issues, the calendar and routines for the fake server: the board's columns, the issues with their
 // criteria and timeline, handing one to an agent; events (daily and weekly series), agents' proposals;
 // routines with their drafts, versions, test runs and replays, their runs, their webhook secret and a
-// schedule read from plain words. The answers follow the
-// server's rules: an issue of a private channel the caller isn't in is a missing one, only an agent the
-// caller may talk to is handed work, and only an event's creator, its participants or an admin delete it,
-// as only a routine's creator or an admin changes it. Never part of the production build.
+// schedule read from plain words. The answers follow the server's rules: an issue of a private channel
+// the caller isn't in is a missing one, only an agent the caller may talk to is handed work, and only an
+// event's creator, its participants or an admin delete it, as only a routine's creator or an admin changes
+// it. Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
