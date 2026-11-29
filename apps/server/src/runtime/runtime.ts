@@ -73,6 +73,7 @@ import {
   sessionScopesOfRun,
   settleSessionsOfEndedRuns,
   syncSessions,
+  untakenRequests,
 } from "../issue-sessions";
 import { log } from "../logger";
 import { type MessageRow, postMessage, shownBody } from "../messages";
@@ -748,13 +749,20 @@ export class AgentRuntime implements RuntimePort {
    * Answers an open question (on the card or with a message in the conversation) and wakes the run.
    * null = the question was no longer open.
    */
-  async answerQuestion(questionId: string, answer: string, actorUserId: string): Promise<QuestionRow | null> {
+  async answerQuestion(
+    questionId: string,
+    answer: string,
+    actorUserId: string,
+    /** Called once the answer won, before the run wakes (a reply in the conversation joins its handles then). */
+    won?: () => void,
+  ): Promise<QuestionRow | null> {
     const [row] = await this.deps.db
       .update(questions)
       .set({ status: "answered", answer, responderUserId: actorUserId, answeredAt: this.deps.now() })
       .where(and(eq(questions.id, questionId), eq(questions.status, "open")))
       .returning();
     if (!row) return null;
+    won?.();
     // The run wakes on the saved answer, before the notice: a notice that fails doesn't hold the run.
     this.questionWaiters.get(questionId)?.({ answer, actorUserId });
     await publishQuestion(this.deps, row, "question.closed");
@@ -1317,13 +1325,27 @@ export class AgentRuntime implements RuntimePort {
     const q = live.waitingQuestion;
     if (q && !row.meta.workedIssue && (q.askedUserId === null || q.askedUserId === row.authorId)) {
       const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
-      if (await this.answerQuestion(q.id, text, row.authorId)) {
-        live.handles.push(row.id);
+      if (await this.answerQuestion(q.id, text, row.authorId, () => live.handles.push(row.id)))
         return live.runId;
-      }
     }
-    // An issue request joins only while its session is open, tied to this run in the same step.
-    if (!(await admitIssueWork(this.deps, row, live.runId))) {
+    // An issue request joins only while its session is open, tied to this run at its phase in the same step.
+    const waiting = live.status === "paused_for_input" || live.status === "paused_for_approval";
+    const admitted = await admitIssueWork(this.deps, row, live.runId, waiting ? "waiting" : "running").catch(
+      async (err) => {
+        // The claim holds no run: its request ends with it (failed), and the error goes on.
+        await this.markHandled(live, [row.id], "failed");
+        await syncSessions(this.deps, {
+          workspaceId: live.workspaceId,
+          runId: live.runId,
+          messageIds: [row.id],
+          wholeRun: false,
+          phase: "failed",
+          reason: "interrupted",
+        });
+        throw err;
+      },
+    );
+    if (!admitted) {
       await this.markHandled(live, [row.id], "canceled");
       return live.runId;
     }
@@ -1335,15 +1357,6 @@ export class AgentRuntime implements RuntimePort {
     // Handle and inbox together, after every wait: the run ends with what it heard, and it hears this.
     live.handles.push(row.id);
     live.inbox.push(row);
-    // An issue request that came with the run already going: its session is this run's.
-    await syncSessions(this.deps, {
-      workspaceId: live.workspaceId,
-      runId: live.runId,
-      messageIds: [row.id],
-      wholeRun: false,
-      phase:
-        live.status === "paused_for_input" || live.status === "paused_for_approval" ? "waiting" : "running",
-    });
     return live.runId;
   }
 
@@ -1499,13 +1512,6 @@ export class AgentRuntime implements RuntimePort {
       .update(runs)
       .set({ status: "running", startedAt: at, lastPingAt: at })
       .where(eq(runs.id, live.runId));
-    await syncSessions(this.deps, {
-      workspaceId: live.workspaceId,
-      runId: live.runId,
-      messageIds: live.handles,
-      wholeRun: false,
-      phase: "running",
-    });
     this.emit(live, {
       type: "run.status_changed",
       status: "running",
@@ -2344,9 +2350,12 @@ export class AgentRuntime implements RuntimePort {
         .limit(HISTORY_LIMIT)
     ).reverse();
     if (!rows.some((r) => r.id === live.trigger.id)) rows.push(live.trigger);
+    // An issue request no run took yet isn't this run's to read: the run that admits it works it within its cap.
+    const untaken = await untakenRequests(db, rows);
     const names = await this.authorNames(live.workspaceId, rows);
     const out: ModelMessage[] = [];
     for (const r of rows) {
+      if (untaken.has(r.id)) continue;
       this.noteUntrusted(live, r);
       if (r.authorKind === "agent" && r.authorId === live.agent.id) {
         if (out.length === 0) continue; // the first turn has to be the asker's

@@ -32,7 +32,7 @@ import {
   visibleFilesSql,
 } from "../drive";
 import { HttpError } from "../http";
-import { startSession } from "../issue-sessions";
+import { requireInScope, startSession } from "../issue-sessions";
 import {
   columnsOf,
   createIssue,
@@ -557,22 +557,22 @@ const createIssueTool = defineStored({
     assignToMe: z.boolean().optional(),
   }),
   async run(ctx, input) {
-    // Delegated to itself for someone: as of now (not as of the run's start) the person is still a member and the
-    // agent still talks to them, or nothing is written on their behalf. A run nobody asked for has no requester.
-    if (input.assignToMe && ctx.trigger) {
+    // Delegated to itself for someone: as of now (not as of the run's start) the person is still a member, the
+    // agent still talks to them and both are in the run's channel, or nothing is written on their behalf. A run
+    // nobody asked for (a routine) has no requester: the agent is the assignee and its session has no requester.
+    const person = ctx.personId ?? null;
+    if (input.assignToMe && person) {
       const { db } = ctx.deps;
       const agent = await domain(agentInWorkspace(db, ctx.workspaceId, ctx.agent.id));
       const [member] = await db
         .select({ userId: schema.members.userId })
         .from(schema.members)
-        .where(
-          and(
-            eq(schema.members.workspaceId, ctx.workspaceId),
-            eq(schema.members.userId, ctx.trigger.authorId),
-          ),
-        );
+        .where(and(eq(schema.members.workspaceId, ctx.workspaceId), eq(schema.members.userId, person)));
       if (agent.archivedAt || !member) throw new ToolInputError("Nobody can delegate this issue to you now.");
-      await domain(requireCanTalk(db, agent, ctx.trigger.authorId));
+      await domain(requireCanTalk(db, agent, person));
+      await domain(
+        requireInScope(db, { workspaceId: ctx.workspaceId, channelId: ctx.channel.id }, person, agent.id),
+      );
     }
     const row = await domain(
       createIssue(ctx.deps, {
@@ -582,7 +582,7 @@ const createIssueTool = defineStored({
         criteria: input.criteria,
         priority: input.priority,
         // The agent is the delegate; whoever asked is the assignee.
-        assignee: input.assignToMe ? requester(ctx) : null,
+        assignee: input.assignToMe ? (person ? { type: "person", id: person } : self(ctx)) : null,
         delegate: input.assignToMe ? self(ctx) : null,
         channelId: ctx.channel.id,
         source: { kind: "agent", id: ctx.agent.id },
@@ -601,7 +601,7 @@ const createIssueTool = defineStored({
           issue: row,
           agent: ctx.agent,
           trigger: "agent",
-          by: ctx.trigger ? { workspaceId: ctx.workspaceId, userId: ctx.trigger.authorId } : null,
+          by: person ? { workspaceId: ctx.workspaceId, userId: person } : null,
           keepOpen: true,
           run: { runId: ctx.runId, channelId: ctx.channel.id },
         });

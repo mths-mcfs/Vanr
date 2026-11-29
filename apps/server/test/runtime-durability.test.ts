@@ -13,6 +13,7 @@ import { fakeProvider } from "@vanr/engine/models/fake";
 import { ModelError, type ModelProvider, type ModelRequest } from "@vanr/engine/models/types";
 import { and, eq, inArray } from "drizzle-orm";
 import { channelInWorkspace } from "../src/channels";
+import { replaceGrants } from "../src/integrations/access";
 import { postMessage } from "../src/messages";
 import { RunnerCallError } from "../src/runners/hub";
 import type { RunningServer } from "../src/server";
@@ -137,6 +138,58 @@ async function dmTeam(server: RunningServer) {
 
 const dispatchesOf = (server: RunningServer, ids: string[]) =>
   server.deps.db.select().from(messageDispatches).where(inArray(messageDispatches.messageId, ids));
+
+/** The admission's write: it ties an issue session to the run (a phase sync also writes a reason). */
+const admits = (row: Any, runId: string) => row.runId === runId && !("reason" in row);
+
+const sessionsOf = (server: RunningServer, issueId: string) =>
+  server.deps.db.select().from(schema.issueSessions).where(eq(schema.issueSessions.issueId, issueId));
+
+/** Delegates the issue to the agent and runs `meanwhile` once its request is saved and linked, before routing. */
+async function delegateHeld(
+  server: RunningServer,
+  who: Person,
+  path: string,
+  agentId: string,
+  meanwhile: () => Promise<void>,
+) {
+  const linked = gate();
+  const resume = gate();
+  let held = false;
+  const restore = onWrite(server, "update", schema.issueSessions, (q, row) => {
+    if (held || typeof row.messageId !== "string") return q;
+    held = true;
+    return wrapQuery(q, async () => {
+      linked.open();
+      await resume.opened;
+    });
+  });
+  const delegating = call(who, "PATCH", path, { delegate: { type: "agent", id: agentId } });
+  try {
+    await linked.opened;
+    await meanwhile();
+  } finally {
+    resume.open();
+    await delegating;
+    restore();
+  }
+  return delegating;
+}
+
+/** `q` with its `returning()` run through `around` (the write itself happens inside). */
+const aroundReturning = (q: Any, around: (run: () => Promise<unknown>) => Promise<unknown>) =>
+  new Proxy(q, {
+    get(target, prop) {
+      if (prop !== "where") return Reflect.get(target, prop);
+      return (...args: unknown[]) =>
+        new Proxy(target.where(...args), {
+          get(w, p) {
+            if (p !== "returning") return Reflect.get(w, p);
+            return (...cols: unknown[]) => around(() => w.returning(...cols));
+          },
+        });
+    },
+  });
 
 describe("one conversation, one admission", () => {
   const model = heldModel();
@@ -449,9 +502,10 @@ describe("one conversation, one admission", () => {
     },
     SERVER_TEST_MS,
   );
-  test(
-    "an issue request admitted while the run closes goes to the next run, which works it",
-    async () => {
+  // The admission's write waits while the run's last turn ends with no inbox: after it commits, before, or it fails.
+  test.each(["after", "before", "fails"] as const)(
+    "an issue request admitted while the run closes (held %s the write) is worked by the next run or ends",
+    async (when) => {
       const { ana, workspaceId, lia, dm } = await dmTeam(server);
       const channel = await channelInWorkspace(server.deps.db, workspaceId, dm);
       if (!channel) throw new Error("no dm");
@@ -459,12 +513,12 @@ describe("one conversation, one admission", () => {
         workspaceId,
         channel,
         author: { type: "person", id: ana.user.id },
-        body: "held-before-admission",
+        body: `held-${when}-admission`,
         clientId: newId("c"),
       });
       const [trigger] = await server.deps.db.select().from(messages).where(eq(messages.id, first.message.id));
       if (!trigger) throw new Error("no trigger");
-      const thinking = model.hold("held-before-admission");
+      const thinking = model.hold(`held-${when}-admission`);
       const started = await server.deps.runtime.runFor({
         agent: lia,
         channel,
@@ -473,19 +527,27 @@ describe("one conversation, one admission", () => {
       });
       if (!started.ok) throw new Error("run refused");
       await thinking.entered;
-      const title = "admitted while closing";
+      const title = `admitted ${when} closing`;
       const issue = (await call(ana, "POST", `${ws(workspaceId)}/issues`, { title })).body;
-      // The admission's write commits, then waits while the run's last turn ends with no inbox.
       const admitting = gate();
       const release = gate();
-      const restore = onWrite(server, "update", schema.issueSessions, (q, row) =>
-        Object.keys(row).length === 1 && row.runId === started.runId
-          ? wrapQuery(q, async () => {
-              admitting.open();
-              await release.opened;
-            })
-          : q,
-      );
+      const hold = async () => {
+        admitting.open();
+        await release.opened;
+      };
+      const restore = onWrite(server, "update", schema.issueSessions, (q, row) => {
+        const held =
+          when === "before"
+            ? row.state === "active" && row.runId === started.runId
+            : admits(row, started.runId);
+        if (!held) return q;
+        if (when === "after") return wrapQuery(q, hold);
+        return aroundReturning(q, async (write) => {
+          await hold();
+          if (when === "fails") throw new Error("admission write fell");
+          return write();
+        });
+      });
       const asking = call(ana, "POST", `${ws(workspaceId)}/issues/${issue.id}/ask-agent`, {
         agentId: lia.id,
       });
@@ -506,12 +568,128 @@ describe("one conversation, one admission", () => {
         .from(schema.issueSessions)
         .where(eq(schema.issueSessions.issueId, issue.id));
       const [dispatch] = await dispatchesOf(server, [session?.messageId ?? ""]);
+      if (when === "fails") {
+        expect([session?.state, dispatch?.state]).toEqual(["error", "handled"]);
+        return;
+      }
       expect({
         session: session?.state,
         firstRun: session?.runId === started.runId,
         dispatch: dispatch?.status,
         modelSaw: model.seen.some((text) => text.includes(title)),
       }).toEqual({ session: "complete", firstRun: false, dispatch: "answered", modelSaw: true });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an ordinary DM run doesn't read an issue request no run took yet",
+    async () => {
+      const { ana, workspaceId, lia, say } = await dmTeam(server);
+      const title = "capped work not yet taken";
+      const issue = (await call(ana, "POST", `${ws(workspaceId)}/issues`, { title, sessionCapUsd: 0.00001 }))
+        .body;
+      await delegateHeld(server, ana, `${ws(workspaceId)}/issues/${issue.id}`, lia.id, async () => {
+        const said = await say("an ordinary DM meanwhile");
+        await waitFor(async () => (await dispatchesOf(server, [said.body.id]))[0]?.state === "handled");
+      });
+      await settle(server);
+      expect(model.seen.find((text) => text.includes("an ordinary DM meanwhile"))?.includes(title)).toBe(
+        false,
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a delegation whose agent is archived before routing ends its session",
+    async () => {
+      const { ana, workspaceId, lia } = await dmTeam(server);
+      const issue = (await call(ana, "POST", `${ws(workspaceId)}/issues`, { title: "archived meanwhile" }))
+        .body;
+      const archive = () => call(ana, "DELETE", `${ws(workspaceId)}/agents/${lia.id}`).then(() => {});
+      await delegateHeld(server, ana, `${ws(workspaceId)}/issues/${issue.id}`, lia.id, archive);
+      await settle(server);
+      expect(["error", "canceled"]).toContain((await sessionsOf(server, issue.id))[0]?.state ?? "");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a reply that answers the issue's question is handled even when the question's notice lags",
+    async () => {
+      const { ana, workspaceId, lia, say } = await dmTeam(server);
+      const made = await call(ana, "POST", `${ws(workspaceId)}/issues`, {
+        title: 'Pick the date [[tool:ask_user {"question":"Which date?","choices":["Monday","Tuesday"]}]]',
+      });
+      await call(ana, "POST", `${ws(workspaceId)}/issues/${made.body.id}/ask-agent`, { agentId: lia.id });
+      await waitFor(async () => (await sessionsOf(server, made.body.id))[0]?.state === "awaiting_input");
+      const [session] = await sessionsOf(server, made.body.id);
+      const hub = watchHub(server);
+      const idle = hub.next((event) => event.type === "run.idle" && event.runId === session?.runId);
+      const notice = gate();
+      const release = gate();
+      let held = false;
+      const restore = onWrite(server, "update", messages, (q, row) => {
+        if (held || Object.keys(row).length !== 1 || !row.meta) return q;
+        held = true;
+        return wrapQuery(q, async () => {
+          notice.open();
+          await release.opened;
+        });
+      });
+      const replying = say("Tuesday");
+      try {
+        await notice.opened;
+        await idle;
+      } finally {
+        release.open();
+        restore();
+        hub.restore();
+      }
+      const reply = await replying;
+      await settle(server);
+      const [done] = await sessionsOf(server, made.body.id);
+      const [dispatch] = await dispatchesOf(server, [reply.body.id]);
+      expect(done?.state).toBe("complete");
+      expect(dispatch?.state).toBe("handled");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("a routine's own issue", () => {
+  let clock = 0;
+  let server: RunningServer;
+  beforeAll(async () => {
+    server = await startTestServer({ now: () => new Date(Date.now() + clock) });
+  }, SERVER_TEST_MS);
+  afterAll(() => server.stop(), SERVER_TEST_MS);
+
+  test(
+    "an issue a scheduled routine delegates to its agent has the agent as assignee and no requester",
+    async () => {
+      const { ana, workspaceId, general, lia } = await dmTeam(server);
+      await replaceGrants(server.deps.db, workspaceId, lia.id, [{ connectionId: "", scope: "*" }]);
+      const routine = await call(ana, "POST", `${ws(workspaceId)}/routines`, {
+        active: true,
+        agentId: lia.id,
+        prompt: '[[tool:create_issue {"title":"Routine issue","assignToMe":true}]]',
+        target: { kind: "channel", channelId: general },
+        trigger: { kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } },
+      });
+      expect(routine.status).toBe(201);
+      clock += 61 * 60_000;
+      await server.runtime.tick();
+      await settle(server);
+      const [issue] = await server.deps.db
+        .select()
+        .from(schema.issues)
+        .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.title, "Routine issue")));
+      if (!issue) throw new Error("the routine made no issue");
+      const [session] = await sessionsOf(server, issue.id);
+      expect(issue.assignee).toEqual({ type: "agent", id: lia.id });
+      expect(session?.requestedBy).toBeNull();
     },
     SERVER_TEST_MS,
   );

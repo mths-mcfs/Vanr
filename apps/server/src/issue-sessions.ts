@@ -198,12 +198,7 @@ export async function startSession(
     }));
   } catch (err) {
     // No request reached the agent: the session ends with the reason instead of waiting for a run that won't come.
-    const now = deps.now();
-    await db
-      .update(issueSessions)
-      .set({ state: "error", reason: "interrupted", updatedAt: now, endedAt: now })
-      .where(eq(issueSessions.id, row.id));
-    await publishIssue(deps, issue.id).catch((e) =>
+    await endUntaken(deps, row).catch((e) =>
       log.error("issue.publish_failed", { issueId: issue.id, err: e }),
     );
     throw err;
@@ -214,57 +209,81 @@ export async function startSession(
     .where(eq(issueSessions.id, row.id))
     .returning();
   await publishIssue(deps, issue.id);
+  let routed = true;
   try {
     await deps.runtime.onPersonMessage({ workspaceId: by.workspaceId, channel, message });
   } catch (err) {
     log.error("runtime.route_failed", { messageId: message.id, err });
-    // A run that took the message before the failure serves the request and settles the session at its end.
-    // With none, nothing will: the session doesn't stay pending with no run behind it.
-    const taken = await db
-      .select({ agentId: messageDispatches.agentId })
-      .from(messageDispatches)
-      .where(
-        and(
-          eq(messageDispatches.messageId, message.id),
-          inArray(messageDispatches.state, ["claimed", "handled"]),
-        ),
-      );
-    if (taken.length === 0)
-      await syncSessions(deps, {
-        workspaceId: by.workspaceId,
-        runId: null,
-        messageIds: [message.id],
-        phase: "failed",
-        reason: "interrupted",
-      });
+    routed = false;
   }
+  // Nothing serves the request when the agent got no dispatch at all (archived meanwhile), or when routing fell
+  // before a run took it: the session doesn't stay pending.
+  const states = (
+    await db
+      .select({ state: messageDispatches.state })
+      .from(messageDispatches)
+      .where(and(eq(messageDispatches.messageId, message.id), eq(messageDispatches.agentId, agent.id)))
+  ).map((d) => d.state);
+  const dispatched = routed ? states.length > 0 : states.some((st) => st === "claimed" || st === "handled");
+  if (!dispatched) await endUntaken(deps, row);
   return withMessage ?? row;
 }
 
+/** A session no run took ends in error (interrupted): nothing will serve its request. */
+async function endUntaken(deps: AppDeps, row: SessionRow) {
+  const at = deps.now();
+  const ended = await deps.db
+    .update(issueSessions)
+    .set({ state: "error", reason: "interrupted", updatedAt: at, endedAt: at })
+    .where(
+      and(eq(issueSessions.id, row.id), inArray(issueSessions.state, [...OPEN]), isNull(issueSessions.runId)),
+    )
+    .returning({ id: issueSessions.id });
+  if (ended.length) await publishIssue(deps, row.issueId);
+}
+
 /**
- * An issue request is taken into a run only while its own session is open, and the session is tied to that run in
- * the same write: a delegation taken back before the run took it starts no work outside its cap. Any other
- * message is always taken.
+ * An issue request is taken into a run only while its own session is open, and the session is tied to that run and
+ * set to the run's phase in the same write: a delegation taken back before the run took it starts no work outside
+ * its cap, and no later write of another run moves it. Any other message is always taken.
  */
 export async function admitIssueWork(
   deps: AppDeps,
-  row: { meta: { workedIssue?: { sessionId: string } } },
+  row: { meta: { workedIssue?: { sessionId: string; issueId: string } } },
   runId: string,
+  phase: "running" | "waiting" = "running",
 ): Promise<boolean> {
-  const sessionId = row.meta.workedIssue?.sessionId;
-  if (!sessionId) return true;
+  const asked = row.meta.workedIssue;
+  if (!asked) return true;
   const taken = await deps.db
     .update(issueSessions)
-    .set({ runId })
+    .set({ runId, state: PHASE_STATE[phase], updatedAt: deps.now() })
     .where(
       and(
-        eq(issueSessions.id, sessionId),
+        eq(issueSessions.id, asked.sessionId),
         inArray(issueSessions.state, [...OPEN]),
         or(isNull(issueSessions.runId), eq(issueSessions.runId, runId)),
       ),
     )
     .returning({ id: issueSessions.id });
+  if (taken.length) await publishIssue(deps, asked.issueId);
   return taken.length > 0;
+}
+
+/** The issue requests among these messages that no run took yet: they stay out of every other run's history. */
+export async function untakenRequests(
+  db: Db,
+  rows: { id: string; meta: { workedIssue?: { sessionId?: string } } }[],
+): Promise<Set<string>> {
+  const asked = new Map(
+    rows.flatMap((r) => (r.meta.workedIssue?.sessionId ? [[r.meta.workedIssue.sessionId, r.id]] : [])),
+  );
+  if (asked.size === 0) return new Set();
+  const untaken = await db
+    .select({ id: issueSessions.id })
+    .from(issueSessions)
+    .where(and(inArray(issueSessions.id, [...asked.keys()]), eq(issueSessions.state, "pending")));
+  return new Set(untaken.flatMap((s) => asked.get(s.id) ?? []));
 }
 
 export type RunPhase = "running" | "waiting" | "done" | "failed" | "canceled";
@@ -324,8 +343,13 @@ export async function syncSessions(
         eq(issueSessions.workspaceId, input.workspaceId),
         inArray(issueSessions.state, [...OPEN]),
         input.agentId ? eq(issueSessions.agentId, input.agentId) : undefined,
-        // A session of another run doesn't change: one served by an earlier run keeps its own.
-        input.runId ? or(isNull(issueSessions.runId), eq(issueSessions.runId, input.runId)) : undefined,
+        // Only the run a session is tied to moves it (admission ties it). One no run took only closes, when the
+        // run that would have taken it fails or stops: a late write never puts a released one back to work.
+        input.runId
+          ? input.phase === "failed" || input.phase === "canceled"
+            ? or(isNull(issueSessions.runId), eq(issueSessions.runId, input.runId))
+            : eq(issueSessions.runId, input.runId)
+          : undefined,
         match,
       ),
     )
