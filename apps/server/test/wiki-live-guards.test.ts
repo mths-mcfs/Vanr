@@ -345,9 +345,8 @@ describe("a connection doesn't outlive the right that opened it", () => {
     const name = docName(workspaceId, page.slug);
     const c = connect(server, carla.browser, workspaceId, name);
     await c.synced;
-    expect((await call(ana, "PATCH", `${ws(workspaceId)}/members/${carla.user.id}`, { role: "member" })).status).toBe(
-      204,
-    );
+    const to = { role: "member" };
+    expect((await call(ana, "PATCH", `${ws(workspaceId)}/members/${carla.user.id}`, to)).status).toBe(204);
     await until(() => c.closeCodes.length > 0);
     expect(c.closeCodes[0]).toBe(4409);
     c.close();
