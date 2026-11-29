@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 process.env.TZ = "UTC";
 
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { RUNNING_REFRESH_MS } from "./Routines.tsx";
 
@@ -111,6 +111,49 @@ describe("editing a routine", () => {
     expect(
       await card("Morning digest").findByText("Every day at 09:00; When an issue is opened, filtered"),
     ).toBeDefined();
+  });
+
+  test("an edit keeps what the form doesn't change: several authors, a debate target", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const event = {
+      kind: "event" as const,
+      event: "issue.created",
+      filter: { authors: ["person:usr_jonas", "person:usr_iris"] },
+    };
+    const target = { kind: "debate" as const, agentIds: ["agt_scout", "agt_tally"], roundLimit: 3 };
+    if (digest !== undefined) {
+      digest.triggers = [event];
+      digest.trigger = event;
+      digest.target = target;
+    }
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getAllByText("Jonas Lind, Íris Valença").length).toBeGreaterThan(0);
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest! published as version 2")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect(sent?.params.triggers).toEqual([event]);
+    expect(sent?.params.target).toEqual(target);
+  });
+
+  test("a version published while the editor is open isn't overwritten after the list reads it", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) digest.version = 2;
+    await act(() => app.runtime.queryClient.invalidateQueries());
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "listRoutines").length).toBeGreaterThan(1),
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(
+      await dialog.findByText(
+        "Someone published this routine while you were editing. Close and open it again.",
+      ),
+    ).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "updateRoutine")?.params.version).toBe(1);
   });
 
   test("up to 8 triggers, and the last one can't be removed", async () => {

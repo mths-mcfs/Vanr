@@ -6,6 +6,7 @@
 // published as its next version, over the version the screen opened.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
+  ActorRef,
   Channel,
   Routine,
   RoutineContent,
@@ -43,13 +44,16 @@ const PHRASE_PAUSE_MS = 400;
 const FILTER_MAX = 200;
 /** The author select's "no filter" value: never a person or an agent (those read `person:` / `agent:`). */
 const ANYONE = "anyone";
+/** The author select's value for a filter saved with several authors: kept as it is until changed. */
+const SEVERAL = "several";
 
 const KINDS = ["schedule", "event", "email", "webhook"] as const;
 type Kind = (typeof KINDS)[number];
 /** Kinds a routine has at most one of. */
 const SINGLE: readonly Kind[] = ["schedule", "email", "webhook"];
 const TARGETS = ["dm", "channel", "file"] as const;
-type TargetKind = (typeof TARGETS)[number];
+/** "kept": a target this form doesn't set up (a debate, a new thread), kept as it is until changed. */
+type TargetKind = (typeof TARGETS)[number] | "kept";
 
 /** The server's defaults, shown so the person sees what they change. */
 const DEFAULT_POLICY: RoutinePolicy = {
@@ -89,7 +93,7 @@ type TriggerDraft = {
   saved?: RoutineTrigger;
   phrase: string;
   event: string;
-  author: string;
+  authors: string[];
   labels: string;
   match: string;
   accountId: string;
@@ -106,7 +110,7 @@ function draftOf(kind: Kind, saved?: RoutineTrigger): TriggerDraft {
     ...(saved !== undefined && { saved }),
     phrase: "",
     event: saved?.kind === "event" ? saved.event : ROUTINE_EVENTS[0],
-    author: filter?.authors?.[0] ?? "",
+    authors: filter?.authors ?? [],
     labels: filter?.labels?.join(", ") ?? "",
     match: filter?.match ?? "",
     accountId: saved?.kind === "email" ? saved.accountId : "",
@@ -161,9 +165,17 @@ export function RoutineEditor({
     start === undefined ? [draftOf("schedule")] : start.triggers.map((each) => draftOf(kindOf(each), each)),
   );
   const startTarget = start?.target;
+  const keptTarget =
+    startTarget?.kind === "debate" || startTarget?.kind === "conversation" ? startTarget : undefined;
   const [targetKind, setTargetKind] = useState<TargetKind>(
-    startTarget?.kind === "channel" || startTarget?.kind === "file" ? startTarget.kind : "dm",
+    keptTarget !== undefined
+      ? "kept"
+      : startTarget?.kind === "channel" || startTarget?.kind === "file"
+        ? startTarget.kind
+        : "dm",
   );
+  // Published over the version the editor opened, even if the list reads a newer one meanwhile.
+  const [baseVersion] = useState(routine?.version);
   const [channelId, setChannelId] = useState(
     startTarget?.kind === "channel"
       ? startTarget.channelId
@@ -238,7 +250,7 @@ export function RoutineEditor({
       case "event": {
         const labels = listOf(row.labels);
         const filter: RoutineEventFilter = {
-          ...(row.author !== "" && { authors: [row.author] }),
+          ...(row.authors.length > 0 && { authors: row.authors }),
           ...(labels.length > 0 && { labels }),
           ...(row.match.trim() !== "" && { match: row.match.trim() }),
         };
@@ -270,8 +282,10 @@ export function RoutineEditor({
       ? channelId === ""
         ? undefined
         : { kind: "channel", channelId }
-      : { kind: targetKind };
-  const noTool = targetKind === "file";
+      : targetKind === "kept"
+        ? keptTarget
+        : { kind: targetKind };
+  const noTool = targetKind === "file" || target?.kind === "debate";
   const ready =
     name.trim() !== "" &&
     agentId !== "" &&
@@ -327,7 +341,7 @@ export function RoutineEditor({
     }
     // Published over the version this screen opened: another publication in between asks to reload.
     publish.mutate(
-      { workspaceId, routineId, body: { ...body, version: routine.version } },
+      { workspaceId, routineId, body: { ...body, version: baseVersion } },
       {
         onSuccess: (saved) => {
           const done = () => {
@@ -435,7 +449,7 @@ export function RoutineEditor({
           }}
         >
           {routine?.draft != null && (
-            <Callout tone="info">{t("recur.form.draftOver", { n: routine.version })}</Callout>
+            <Callout tone="info">{t("recur.form.draftOver", { n: baseVersion ?? routine.version })}</Callout>
           )}
           <div className="work-form__row">
             <Field label={t("recur.form.name")} required>
@@ -581,8 +595,13 @@ export function RoutineEditor({
             <Field label={t("recur.form.target")}>
               <Select
                 value={targetKind}
-                onValueChange={(value) => setTargetKind(TARGETS.find((each) => each === value) ?? "dm")}
+                onValueChange={(value) =>
+                  setTargetKind(value === "kept" ? "kept" : (TARGETS.find((each) => each === value) ?? "dm"))
+                }
               >
+                {keptTarget !== undefined && (
+                  <SelectItem value="kept">{t(`recur.where.${keptTarget.kind}`)}</SelectItem>
+                )}
                 {TARGETS.map((each) => (
                   <SelectItem key={each} value={each}>
                     {each === "channel" ? t("recur.form.channel") : t(`recur.where.${each}`)}
@@ -715,10 +734,17 @@ function EventFields({
       <div className="work-form__row">
         <Field label={t("recur.form.filterAuthor")}>
           <Select
-            value={row.author === "" ? ANYONE : row.author}
-            onValueChange={(value) => onChange({ author: value === ANYONE ? "" : value })}
+            value={row.authors.length === 0 ? ANYONE : row.authors.length > 1 ? SEVERAL : row.authors[0]}
+            onValueChange={(value) => {
+              if (value !== SEVERAL) onChange({ authors: value === ANYONE ? [] : [value] });
+            }}
           >
             <SelectItem value={ANYONE}>{t("recur.form.filterAnyone")}</SelectItem>
+            {row.authors.length > 1 && (
+              <SelectItem value={SEVERAL}>
+                {row.authors.map((each) => actors.name(actorOf(each))).join(", ")}
+              </SelectItem>
+            )}
             {[
               ...actors.people.map((person) => ({ type: "person" as const, ...person })),
               ...actors.agents.map((agent) => ({ type: "agent" as const, ...agent })),
@@ -746,4 +772,10 @@ function EventFields({
       </Field>
     </>
   );
+}
+
+/** `person:id` / `agent:id`, as the filter saves an author. */
+function actorOf(value: string): ActorRef {
+  const [type, id = ""] = value.split(":");
+  return { type: type === "agent" ? "agent" : "person", id };
 }
