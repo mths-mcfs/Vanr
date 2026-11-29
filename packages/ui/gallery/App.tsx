@@ -1,4 +1,5 @@
 import {
+  type AgentLook,
   AgentSigil,
   Avatar,
   Banner,
@@ -25,6 +26,8 @@ import {
   Icon,
   Input,
   Kbd,
+  LOOK_PARTS,
+  type LookPart,
   Menu,
   MenuContent,
   MenuItem,
@@ -196,6 +199,7 @@ function ComponentsPage({ t }: { t: Copy }) {
       <TabsSection t={t} />
       <FeedbackSection t={t} />
       <IdentitySection t={t} />
+      <FacesSection t={t} />
       <StatusSection t={t} />
       <SurfacesSection t={t} />
       <LoadingSection t={t} />
@@ -595,6 +599,62 @@ function IdentitySection({ t }: { t: Copy }) {
         <Wordmark />
         <Wordmark size="lg" />
         <Wordmark variant="mark" size="lg" />
+      </div>
+    </Section>
+  );
+}
+
+/** The face each option is swapped into: plain enough that the option is what you see. */
+const BASE_LOOK: AgentLook = {
+  color: "cobalt",
+  body: "box",
+  eyes: "dots",
+  mouth: "smile",
+  adornment: "none",
+  extra: "none",
+};
+const FACE_SIZES = [
+  ["sm", 20],
+  ["md", 28],
+  ["lg", 36],
+  ["xl", 64],
+] as const;
+
+function FacesSection({ t }: { t: Copy }) {
+  const parts = Object.keys(LOOK_PARTS) as LookPart[];
+  return (
+    <Section id="faces" t={t}>
+      {parts.map((part) => (
+        <div key={part} className="g-faces">
+          <h3>{t.faceParts[part]}</h3>
+          {FACE_SIZES.map(([size, px]) => (
+            <ul key={size} className="g-row g-faces__row" aria-label={`${t.faceParts[part]} ${px}px`}>
+              {LOOK_PARTS[part].map((option) => (
+                <li key={option} title={option}>
+                  <AgentSigil
+                    agentId={option}
+                    name={option}
+                    size={size}
+                    appearance={{ ...BASE_LOOK, [part]: option }}
+                  />
+                </li>
+              ))}
+            </ul>
+          ))}
+        </div>
+      ))}
+      <div className="g-row">
+        {(["teal", "rose", "ink"] as const).map((color) => (
+          <AgentSigil
+            key={color}
+            agentId={color}
+            name={t.frameParts.workingName(color)}
+            appearance={{ ...BASE_LOOK, color, adornment: "crown", extra: "tie" }}
+            size="lg"
+            working
+          />
+        ))}
+        <span className="g-caption">{t.frameParts.workingCaption}</span>
       </div>
     </Section>
   );

@@ -132,11 +132,94 @@
     border: 0;
   }
 
-  .agent-appearance {
+  /* The look: the preview stays in view beside the rows of options. */
+  .agent-look {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr)) max-content;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--vr-space-5);
+    align-items: start;
+  }
+
+  .agent-look__preview {
+    position: sticky;
+    top: var(--vr-space-4);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-5) var(--vr-space-4) var(--vr-space-4);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .agent-look__parts {
+    display: flex;
+    flex-direction: column;
     gap: var(--vr-space-3);
-    align-items: end;
+    min-width: 0;
+  }
+
+  .agent-look__part {
+    display: flex;
+    gap: var(--vr-space-3);
+    align-items: center;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  /* Floated, the legend leaves the fieldset's border and lines up like a row label. */
+  .agent-look__label {
+    float: left;
+    flex: 0 0 7rem;
+    padding: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+
+  .agent-look__options {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1);
+    min-width: 0;
+  }
+
+  .agent-look__option {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    padding: 0;
+    border: var(--vr-border) solid transparent;
+    border-radius: var(--vr-radius-2);
+    background: none;
+    cursor: pointer;
+  }
+
+  .agent-look__option:hover:not(:disabled) {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .agent-look__option[aria-pressed="true"] {
+    border-color: var(--vr-fg);
+    background-color: var(--vr-bg-active);
+  }
+
+  .agent-look__option:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .agent-look__option:disabled {
+    cursor: default;
+  }
+
+  .agent-look__option:disabled:not([aria-pressed="true"]) {
+    opacity: 0.55;
   }
 
   .agent-error {
@@ -581,7 +664,33 @@
       position: static;
     }
 
-    .agent-appearance,
+    .agent-look {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .agent-look__preview {
+      position: static;
+      flex-direction: row;
+      justify-content: space-between;
+      padding: var(--vr-space-3) var(--vr-space-4);
+    }
+
+    .agent-look__part {
+      flex-direction: column;
+      align-items: stretch;
+      gap: var(--vr-space-1);
+    }
+
+    .agent-look__label {
+      flex-basis: auto;
+    }
+
+    /* Eight options, the longest short row, fit on one line of a phone. */
+    .agent-look__option {
+      width: 2.5rem;
+      height: 2.5rem;
+    }
+
     .lab-row,
     .lab-sides {
       grid-template-columns: minmax(0, 1fr);

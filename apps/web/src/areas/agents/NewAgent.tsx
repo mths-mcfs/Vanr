@@ -14,6 +14,7 @@ import {
   EmptyState,
   Field,
   Input,
+  randomLook,
   Select,
   SelectItem,
   Surface,
@@ -36,7 +37,6 @@ import {
   PartError,
   PartLoading,
   ROLES,
-  randomAppearance,
   useAgentRights,
 } from "./shared.tsx";
 
@@ -86,7 +86,7 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
   const [role, setRole] = useState<AgentRole>("assistant");
   const [name, setName] = useState("");
   const [typedHandle, setTypedHandle] = useState<string | null>(null);
-  const [appearance, setAppearance] = useState<AgentAppearance>(() => randomAppearance());
+  const [appearance, setAppearance] = useState<AgentAppearance>(() => randomLook());
   const [instructions, setInstructions] = useState("");
   const [channelIds, setChannelIds] = useState<string[] | null>(null);
   const [model, setModel] = useState<string | null>(null);
@@ -353,7 +353,7 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
           )}
           {step === "review" && (
             <div className="agent-review">
-              <AgentSigil agentId={handle} name="" aria-hidden="true" size="lg" />
+              <AgentSigil agentId={handle} appearance={appearance} name="" aria-hidden="true" size="lg" />
               <dl className="agent-facts" aria-label={t("new.summary")}>
                 <dt>{t("field.name")}</dt>
                 <dd>
@@ -447,7 +447,7 @@ function Created({ agent, workspaceId }: { agent: Agent; workspaceId: string }) 
   return (
     <div className="page">
       <Surface variant="card" className="wizard-card wizard-card--done" role="status">
-        <AgentSigil agentId={agent.id} name="" aria-hidden="true" size="lg" />
+        <AgentSigil agentId={agent.id} appearance={agent.appearance} name="" aria-hidden="true" size="lg" />
         <h1 className="page__title">{t("new.created", { name: agent.name })}</h1>
         <p className="page__muted">{t("new.createdBody", { handle: agent.handle })}</p>
         <div className="section-form__actions">

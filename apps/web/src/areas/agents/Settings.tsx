@@ -3,7 +3,7 @@
 // save sends nothing else for them). An archived agent is read-only.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentAppearance, AgentAudience, AgentDetail, AgentRole } from "@vanr/contract";
-import { Button, ConfirmDialog, Field, Input, Select, SelectItem } from "@vanr/ui";
+import { Button, ConfirmDialog, Field, Input, Select, SelectItem, sameLook } from "@vanr/ui";
 import { useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -43,6 +43,14 @@ function Form({ agent, workspaceId, rights }: Props) {
   const [audience, setAudience] = useState<AgentAudience>(agent.audience);
   const missingPeople = audience.mode === "people" && audience.userIds.length === 0;
   const valid = name.trim() !== "" && !missingPeople;
+  // The stored look comes back with its keys in another order, and an older agent has fewer parts:
+  // compared part by part, picking the saved look again leaves nothing to save.
+  const dirty =
+    name.trim() !== agent.name ||
+    role !== agent.role ||
+    owner !== agent.ownerUserId ||
+    JSON.stringify(audience) !== JSON.stringify(agent.audience) ||
+    !sameLook(appearance, agent.appearance);
 
   return (
     <Section title={t("settings.title")} help={rights.editAll ? undefined : t("settings.ownerOnly")}>
@@ -122,6 +130,7 @@ function Form({ agent, workspaceId, rights }: Props) {
         />
         {rights.editLook && (
           <div className="section-form__actions">
+            {dirty && <span className="page__muted">{t("settings.unsaved")}</span>}
             <Button type="submit" variant="primary" disabled={!valid} loading={save.isPending}>
               {t("settings.save")}
             </Button>

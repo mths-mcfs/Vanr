@@ -49,6 +49,10 @@ export const en: Copy = {
       title: "People and agents",
       note: "People are round. Agents carry a sigil drawn from their id.",
     },
+    faces: {
+      title: "Agent faces",
+      note: "Every option of a look, swapped into one face, at the sizes the app draws: 20, 28, 36 and 64 px.",
+    },
     status: {
       title: "Work status",
       note: "Each status has its own glyph, so color is never the only cue.",
@@ -218,6 +222,14 @@ export const en: Copy = {
     heading: "No routines yet",
     explanation: "Routines run an agent on a schedule, like a daily summary of open tasks.",
     createButton: "New routine",
+  },
+  faceParts: {
+    body: "Body",
+    color: "Color",
+    eyes: "Eyes",
+    mouth: "Mouth",
+    adornment: "Head",
+    extra: "Face and neck",
   },
   frameParts: {
     workingName: (agent) => `${agent}, working`,
