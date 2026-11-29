@@ -549,7 +549,7 @@ describe("issues with an agent", () => {
   test(
     "the cap per session stops the run, the session's cost comes from the ledger and counts in the agent's month",
     async () => {
-      const { workspaceId, ana, lia, api } = await team();
+      const { workspaceId, ana, beto, lia, api } = await team();
       const sessionOf = async (issueId: string) => {
         await settle(server);
         const [s] = await api(ana).sessions(issueId);
@@ -593,9 +593,13 @@ describe("issues with an agent", () => {
       });
       const done = await sessionOf(roomy.id);
       expect(done).toMatchObject({ state: "complete", capUsd: 5 });
-      expect(done.costUsd).toBeGreaterThan(0);
-      expect(done.costUsd).toBeCloseTo(await counter(`issue_session:${done.id}`), 6);
-      expect((await counter(`agent:${lia}`)) - before).toBeCloseTo(done.costUsd, 6);
+      const cost = done.costUsd ?? 0;
+      expect(cost).toBeGreaterThan(0);
+      expect(cost).toBeCloseTo(await counter(`issue_session:${done.id}`), 6);
+      expect((await counter(`agent:${lia}`)) - before).toBeCloseTo(cost, 6);
+      // A member without view_usage reads the session, but not what it spent (on the issue nor in My sessions).
+      expect((await api(beto).sessions(roomy.id))[0]?.costUsd === null).toBe(true);
+      expect((await api(beto).get(roomy.number)).session?.costUsd === null).toBe(true);
       // Changing the issue's cap applies to the open session, goes on the timeline, and a value out of range is 400.
       const open = await api(ana).create({
         title: 'Sheet [[tool:ask_user {"question":"Which tab?","choices":["A","B"]}]]',

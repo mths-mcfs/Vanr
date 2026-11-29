@@ -1,6 +1,6 @@
 // The workspace's issues: a short number per workspace, a board with columns by stage, acceptance criteria,
 // a timeline (comments and events) and notices for whoever is assigned or opened the issue.
-import type { ActorRef, Issue, IssueActivity, IssueColumn, IssueRef, IssueStage } from "@vanr/contract";
+import type { ActorRef, Issue, IssueActivity, IssueColumn, IssueRef, IssueStage, Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
@@ -14,7 +14,7 @@ import {
 } from "./channels";
 import type { AppDeps } from "./context";
 import { HttpError, notFound } from "./http";
-import { latestSessions } from "./issue-sessions";
+import { latestSessions, seesSessionSpend } from "./issue-sessions";
 import { log } from "./logger";
 import { notify } from "./notifications";
 import { fireRoutineEvent } from "./routines";
@@ -216,7 +216,8 @@ export function deleteColumn(
 }
 
 /** Who is looking at issues: a person of the workspace. */
-export type IssueViewer = { workspaceId: string; userId: string };
+/** A person reading issues; with the role, whether they see what the agents' sessions spent. */
+export type IssueViewer = { workspaceId: string; userId: string; role?: Role };
 
 /**
  * Who reads issues: a person, an agent, or an agent for a person (a run), who then sees only what both see, as
@@ -363,7 +364,7 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
           where ${channels.kind} = 'channel' and ${channels.visibility} = 'public'))`,
       ),
     );
-  const sessions = await latestSessions(deps, rows);
+  const sessions = await latestSessions(deps, rows, seesSessionSpend(viewer));
   const originIssue = (origin: unknown) => {
     const parsed = debateOrigin.safeParse(origin);
     return parsed.success ? parsed.data.issueId : null;

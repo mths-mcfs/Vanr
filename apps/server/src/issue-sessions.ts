@@ -5,7 +5,13 @@
 //
 // Whoever sees the issue sees the session's state (the board shows it). Its activities come from the run's
 // steps and show only to whoever reads the session's conversation: the delegator's DM doesn't leak.
-import type { DelegationLimit, IssueSession, IssueSessionState, IssueSessionTrigger } from "@vanr/contract";
+import {
+  can,
+  type DelegationLimit,
+  type IssueSession,
+  type IssueSessionState,
+  type IssueSessionTrigger,
+} from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { BudgetScope } from "@vanr/engine/usage";
@@ -353,10 +359,15 @@ function shownState(row: SessionRow, last: Date, now: Date): IssueSessionState {
   return row.state;
 }
 
+/** Only who sees the workspace's spend (view_usage) reads what a session spent. */
+export const seesSessionSpend = (viewer: IssueViewer) =>
+  viewer.role !== undefined && can(viewer.role, "view_usage");
+
 export async function toSessions(
   deps: AppDeps,
   rows: SessionRow[],
   issueOf: Map<string, { number: number; title: string }>,
+  seesSpend: boolean,
 ): Promise<IssueSession[]> {
   const info = await runInfo(deps.db, [...new Set(rows.flatMap((r) => (r.runId ? [r.runId] : [])))]);
   const spent = await spentBySession(
@@ -386,7 +397,7 @@ export async function toSessions(
       lastActivityAt: last.toISOString(),
       endedAt: r.endedAt?.toISOString() ?? null,
       // A session from before the ledger counted per session: the cost is the run's.
-      costUsd: spent.get(r.id) ?? run?.cost ?? 0,
+      costUsd: seesSpend ? (spent.get(r.id) ?? run?.cost ?? 0) : null,
       capUsd: r.capUsd,
     };
   });
@@ -396,6 +407,7 @@ export async function toSessions(
 export async function latestSessions(
   deps: AppDeps,
   issueRows: IssueRow[],
+  seesSpend: boolean,
 ): Promise<Map<string, IssueSession>> {
   const out = new Map<string, IssueSession>();
   if (issueRows.length === 0) return out;
@@ -410,7 +422,7 @@ export async function latestSessions(
     )
     .orderBy(issueSessions.issueId, desc(issueSessions.createdAt), desc(issueSessions.id));
   const meta = new Map(issueRows.map((r) => [r.id, { number: r.number, title: r.title }]));
-  for (const s of await toSessions(deps, rows, meta)) out.set(s.issueId, s);
+  for (const s of await toSessions(deps, rows, meta, seesSpend)) out.set(s.issueId, s);
   return out;
 }
 
@@ -462,6 +474,7 @@ export async function sessionsOfIssue(
     deps,
     rows,
     new Map([[issue.id, { number: issue.number, title: issue.title }]]),
+    seesSessionSpend(viewer),
   );
   for (const s of list) s.activities = await activitiesFor(deps, viewer, s);
   return list;
@@ -491,5 +504,6 @@ export async function mySessions(deps: AppDeps, viewer: IssueViewer): Promise<Is
     deps,
     all.map((x) => x.s),
     new Map(all.map((x) => [x.s.issueId, { number: x.number, title: x.title }])),
+    seesSessionSpend(viewer),
   );
 }

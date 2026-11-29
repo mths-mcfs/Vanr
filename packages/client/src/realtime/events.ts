@@ -142,6 +142,8 @@ export const BROWSER_EVENTS = {
   "debate.concluded": s.object({ debateId: id, title: opt(s.string) }),
   "debate.suggestion_updated": s.object({ messageId: id, suggestion: C.DebateSuggestion }),
   "issue.created": s.object({ issueId: opt(id), number: opt(s.number) }),
+  /** Only the id: each reader asks the issue again, through what they may see. */
+  "issue.updated": s.object({ issueId: id }),
   "issue_column.list_updated": s.object({ columns: s.array(C.IssueColumn) }),
   "calendar_event.saved": s.object({ event: C.CalendarEvent }),
   "calendar_event.removed": s.object({ eventId: id, instanceStart: opt(s.string) }),

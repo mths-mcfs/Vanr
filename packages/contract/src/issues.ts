@@ -107,8 +107,8 @@ export interface IssueSession {
   /** The session's cap (copied from the issue when it starts; changing the issue's applies to the open one). */
   capUsd: number | null;
   channelId: string | null;
-  /** What the session spent in the ledger (every call of its runs). */
-  costUsd: number;
+  /** What the session spent in the ledger (every call of its runs); `null` without view_usage. */
+  costUsd: number | null;
   createdAt: string;
   endedAt: string | null;
   issueId: string;
