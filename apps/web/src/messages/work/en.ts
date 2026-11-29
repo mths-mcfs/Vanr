@@ -588,7 +588,8 @@ export default {
   "recur.form.draftOver":
     "Editing a draft over version {n}. What's published keeps running until you publish.",
   "recur.form.draftOvertaken":
-    "Version {n} was published after this draft, which started from version {base}. Keep the draft to save or publish it over version {n}, or discard it.",
+    "Version {n} was published after this draft, which started from version {base}. Keep the draft to save or publish what it changed over version {n}; what it didn't change stays as version {n} has it. Or discard it.",
+  "recur.form.draftBoth": "Both changed {fields}: keeping applies the draft's.",
   "recur.form.keepDraft": "Keep my draft",
   "recur.form.saveDraft": "Save draft",
   "recur.form.draftSaved": "Draft of {name} saved",

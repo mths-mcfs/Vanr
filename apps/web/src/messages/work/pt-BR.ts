@@ -587,7 +587,8 @@ export default {
   "recur.form.draftOver":
     "Editando um rascunho sobre a versão {n}. O que está publicado continua rodando até você publicar.",
   "recur.form.draftOvertaken":
-    "A versão {n} foi publicada depois deste rascunho, que partiu da versão {base}. Mantenha o rascunho para salvar ou publicar sobre a versão {n}, ou descarte-o.",
+    "A versão {n} foi publicada depois deste rascunho, que partiu da versão {base}. Mantenha o rascunho para salvar ou publicar sobre a versão {n} o que ele mudou; o que ele não mudou fica como está na versão {n}. Ou descarte-o.",
+  "recur.form.draftBoth": "Os dois mudaram {fields}: manter aplica o do rascunho.",
   "recur.form.keepDraft": "Manter meu rascunho",
   "recur.form.saveDraft": "Salvar rascunho",
   "recur.form.draftSaved": "Rascunho de {name} salvo",

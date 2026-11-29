@@ -714,12 +714,14 @@ export class FakeWork {
         return reply(200, this.viewRoutine(routine));
       }, true),
       discardRoutineDraft: withRoutine((_scope, routine, params) => {
-        if (params.revision !== undefined && routine.draft?.revision !== params.revision)
+        if ((routine.draft?.revision ?? null) !== (params.revision ?? null))
           return fail(409, "routine.changed", "The draft changed since it was opened");
         routine.draft = null;
         return reply(200, this.viewRoutine(routine));
       }, true),
-      publishRoutineDraft: withRoutine((scope, routine) => {
+      publishRoutineDraft: withRoutine((scope, routine, params) => {
+        if ((routine.draft?.revision ?? null) !== (params.revision ?? null))
+          return fail(409, "routine.changed", "The draft changed since it was opened");
         if (routine.draft === null) return fail(400, "routine.no_draft", "There is no draft to publish");
         if (routine.draft.baseVersion !== routine.version)
           return fail(409, "routine.changed", "The routine changed since the draft was saved");
@@ -743,6 +745,8 @@ export class FakeWork {
       ),
       restoreRoutineVersion: withRoutine((scope, routine, params) => {
         const n = Number(params.n);
+        if (Number(params.version) !== routine.version)
+          return fail(409, "routine.changed", "The routine changed since it was opened");
         const old = this.versions.find((each) => each.routineId === routine.id && each.n === n);
         if (old?.content == null) return fail(404, "not_found", "Version not found");
         this.publish(routine, old.content, scope.user.id, n);

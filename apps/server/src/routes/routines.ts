@@ -63,6 +63,7 @@ import {
   policySchema,
   type RoutineRow,
   readsContent,
+  rebased,
   registerFire,
   routineById,
   ruleSchema,
@@ -332,16 +333,21 @@ async function requireReadableDraft(deps: AppDeps, me: WorkspaceMember, row: Rou
 }
 
 /**
- * The one way to change a routine's draft (save it, publish with it, discard it) and to publish: in one
+ * The one way to change a routine's draft (save it, publish with it, discard it) and to publish or restore: in one
  * transaction under the routine's row lock (a fire claiming it and another edit wait), it reads the routine and
- * its draft, checks that the caller reads the draft it touches (A5) and is still on the version and draft
- * revision it opened, and only then writes.
+ * its draft, checks that the caller still sees the routine, reads the draft it touches (A5) and is on the version
+ * and draft revision it opened, and only then writes. `kept` carries a draft kept over a newer version (E13).
  */
 async function lockedEdit(
   c: Ctx,
   /** What the screen opened (the version, the draft revision or null); `draft`: this edit writes or clears it. */
   opened: { version?: number | undefined; draftRevision?: string | null | undefined; draft: boolean },
-  write: (scoped: AppDeps, row: RoutineRow, me: WorkspaceMember) => Promise<RoutineRow>,
+  write: (
+    scoped: AppDeps,
+    row: RoutineRow,
+    me: WorkspaceMember,
+    kept: (content: RoutineContent) => RoutineContent,
+  ) => Promise<RoutineRow>,
 ) {
   const me = requireMember(c);
   const deps = c.get("deps");
@@ -353,13 +359,19 @@ async function lockedEdit(
       .from(routines)
       .where(and(eq(routines.id, param(c, "routineId")), eq(routines.workspaceId, me.workspaceId)))
       .for("no key update");
-    if (!row) throw notFound("Routine not found");
+    if (!row || !(await canSeeRoutine(scoped, me, row))) throw notFound("Routine not found");
     requireEditor(me, row);
     if (opened.draft) await requireReadableDraft(scoped, me, row);
     if (opened.version !== undefined && opened.version !== row.version) throw changed();
     if (opened.draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== opened.draftRevision)
       throw changed();
-    return write(scoped, row, me);
+    // The screen keeps a draft over the version it now knows of: only what the draft changed from its base goes.
+    const d = draftOf(row);
+    const base =
+      opened.draft && d && d.baseVersion !== row.version && opened.version === row.version
+        ? await versionOf(tx, row, d.baseVersion)
+        : null;
+    return write(scoped, row, me, (content) => (base ? rebased(base, content, contentOf(row)) : content));
   });
   return c.json<Routine>(await toRoutine(deps, me, updated));
 }
@@ -440,8 +452,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
     const { version, draftRevision, active, ...fields } = await readJson(c, routinePatch);
     const draft = draftRevision !== undefined;
-    return lockedEdit(c, { version, draftRevision, draft }, async (scoped, row, me) => {
-      const content = merged(contentOf(row), fields);
+    return lockedEdit(c, { version, draftRevision, draft }, async (scoped, row, me, kept) => {
+      const content = kept(merged(contentOf(row), fields));
       // The screen sends the triggers on every publication: only different triggers start the series again (the
       // `count` and a "once" that already ran stay as they were).
       const sent = triggersFrom(fields);
@@ -461,16 +473,16 @@ export function registerRoutines(app: Hono<AppEnv>) {
   // which becomes the draft's base.
   app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
     const { version, draftRevision, ...patch } = await readJson(c, draftBody);
-    return lockedEdit(c, { version, draftRevision, draft: true }, async (scoped, row, me) => {
-      const content = merged(draftContent(row) ?? contentOf(row), patch);
+    return lockedEdit(c, { version, draftRevision, draft: true }, async (scoped, row, me, kept) => {
+      const content = kept(merged(draftContent(row) ?? contentOf(row), patch));
       await checkInput(scoped, me, content, row.createdBy, row);
       return saveDraft(scoped, row, content, me.userId, version);
     });
   });
 
-  // Discards the draft the screen opened (`?revision=`): one saved since stays.
+  // Discards the draft the screen opened (`?revision=`; none: it opened no draft): one saved since stays.
   app.delete(`${WORKSPACE}/routines/:routineId/draft`, (c) =>
-    lockedEdit(c, { draftRevision: c.req.query("revision"), draft: true }, async (scoped, row) => {
+    lockedEdit(c, { draftRevision: c.req.query("revision") ?? null, draft: true }, async (scoped, row) => {
       const [cleared] = await scoped.db
         .update(routines)
         .set({ draft: null })
@@ -481,21 +493,25 @@ export function registerRoutines(app: Hono<AppEnv>) {
     }),
   );
 
-  // Publishing the draft follows a PATCH's rules for turning on.
+  // Publishing the draft the caller opened (`?revision=`) follows a PATCH's rules for turning on.
   app.post(`${WORKSPACE}/routines/:routineId/publish`, (c) =>
-    lockedEdit(c, { draft: true }, async (scoped, row, me) => {
-      const draft = draftContent(row);
-      if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
-      if (draftOf(row)?.baseVersion !== row.version) throw changed();
-      await checkInput(scoped, me, draft, row.createdBy, row);
-      const restart = !sameTriggers(draft.triggers, triggersOf(row));
-      return saveRoutine(
-        scoped,
-        row,
-        { content: draft, active: row.active, restart, clearDraft: true },
-        personOf(me),
-      );
-    }),
+    lockedEdit(
+      c,
+      { draftRevision: c.req.query("revision") ?? null, draft: true },
+      async (scoped, row, me) => {
+        const draft = draftContent(row);
+        if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
+        if (draftOf(row)?.baseVersion !== row.version) throw changed();
+        await checkInput(scoped, me, draft, row.createdBy, row);
+        const restart = !sameTriggers(draft.triggers, triggersOf(row));
+        return saveRoutine(
+          scoped,
+          row,
+          { content: draft, active: row.active, restart, clearDraft: true },
+          personOf(me),
+        );
+      },
+    ),
   );
 
   app.get(`${WORKSPACE}/routines/:routineId/versions`, async (c) => {
@@ -512,7 +528,9 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/routines/:routineId/versions/:n/restore`, async (c) => {
     const n = Number(param(c, "n"));
     if (!Number.isInteger(n) || n < 1) throw notFound("Version not found");
-    return lockedEdit(c, { draft: false }, async (scoped, row, me) => {
+    // Over the version the confirmation showed (`?version=`).
+    const version = Number(c.req.query("version"));
+    return lockedEdit(c, { version, draft: false }, async (scoped, row, me) => {
       const content = await versionOf(scoped.db, row, n);
       if (!(await readsContent(scoped, me, row, content.target))) throw notFound("Version not found");
       await checkInput(scoped, me, content, row.createdBy, row);

@@ -162,13 +162,15 @@ describe("a test run and the draft against the published version", () => {
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       await settle();
       expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["One"]);
-      const published = ok(await call(ana, "POST", `${routine(r.id)}/publish`));
+      const published = ok(
+        await call(ana, "POST", `${routine(r.id)}/publish?revision=${drafted.draft?.revision}`),
+      );
       expect(published).toMatchObject({ prompt: `v2 ${issueTool("Two")}`, version: 2, draft: null });
       const again = await call(ana, "POST", `${routine(r.id)}/publish`);
       expect([again.status, again.body.error?.code]).toEqual([400, "routine.no_draft"]);
       // Discarding the draft doesn't touch the published one.
-      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "v3" }));
-      const discarded = ok(await call(ana, "DELETE", `${routine(r.id)}/draft`));
+      const v3 = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "v3" })).draft;
+      const discarded = ok(await call(ana, "DELETE", `${routine(r.id)}/draft?revision=${v3.revision}`));
       expect(discarded).toMatchObject({ version: 2, draft: null });
     },
     SERVER_TEST_MS,
@@ -501,12 +503,12 @@ describe("publishing with the same triggers", () => {
         await call(ana, "PATCH", routine(r.id), { prompt: "o2", triggers: [once], version: 1 }),
       );
       expect(edited).toMatchObject({ prompt: "o2", version: 2 });
-      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "o3" }));
-      expect(ok(await call(ana, "POST", `${routine(r.id)}/publish`))).toMatchObject({
+      const o3 = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "o3" })).draft;
+      expect(ok(await call(ana, "POST", `${routine(r.id)}/publish?revision=${o3.revision}`))).toMatchObject({
         prompt: "o3",
         version: 3,
       });
-      expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore`))).toMatchObject({
+      expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore?version=3`))).toMatchObject({
         prompt: "o1",
         version: 4,
       });
@@ -621,7 +623,7 @@ describe("versions and replay", () => {
         [1, "first"],
       ]);
       expect(versions[0]?.author).toEqual({ type: "person", id: ana.user.id });
-      expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore`))).toMatchObject({
+      expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore?version=2`))).toMatchObject({
         prompt: "first",
         version: 3,
       });
@@ -630,7 +632,7 @@ describe("versions and replay", () => {
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       await settle();
       expect((await runsOf(r.id))[0]?.version).toBe(3);
-      expect((await call(ana, "POST", `${routine(r.id)}/versions/9/restore`)).status).toBe(404);
+      expect((await call(ana, "POST", `${routine(r.id)}/versions/9/restore?version=3`)).status).toBe(404);
     },
     SERVER_TEST_MS,
   );
@@ -1181,7 +1183,7 @@ describe("review round 2", () => {
       ]);
       expect(await refused("POST", "/publish")).toEqual([409, "routine.draft_hidden"]);
       expect(await refused("DELETE", "/draft")).toEqual([409, "routine.draft_hidden"]);
-      expect(await refused("POST", "/versions/1/restore")).toEqual([404, "not_found"]);
+      expect(await refused("POST", "/versions/1/restore?version=2")).toEqual([404, "not_found"]);
       // A test with no choice runs what's published, in Carla's DM.
       ok(await call(carla, "POST", `${routine(r.id)}/test`, {}));
       await settle();
@@ -1286,36 +1288,104 @@ describe("review round 3", () => {
   );
 
   test(
-    "a draft overtaken by a publication is kept over the current version, then saved and published",
+    "E13: a draft kept over a newer version carries only what it changed; the draft wins a field both changed",
     async () => {
       const { workspaceId, ana, routine, create, listed } = await team();
       const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
-      const r = await create({ trigger: { kind: "webhook" } });
+      const r = await create({ trigger: { kind: "webhook" }, name: "Old name", prompt: "Old prompt" });
       const opened = ok(
         await call(ana, "PUT", `${routine(r.id)}/draft`, {
-          prompt: "Ana's draft",
+          prompt: "Ana's prompt",
           version: 1,
           draftRevision: null,
         }),
       ).draft;
-      ok(await call(carla, "PATCH", routine(r.id), { name: "Carla's v2", version: 1 }));
+      const v2 = { name: "Carla's name", prompt: "Carla's prompt", policy: { alert: "off" }, version: 1 };
+      ok(await call(carla, "PATCH", routine(r.id), v2));
+      // The screen still holds the draft's every field: what it didn't change stays as Carla published it.
+      const form = { name: "Old name", prompt: "Ana's prompt", policy: { alert: "dm" } };
       const stale = await call(ana, "PUT", `${routine(r.id)}/draft`, {
-        prompt: "Ana's draft",
-        version: opened.baseVersion,
+        ...form,
+        version: 1,
         draftRevision: opened.revision,
       });
       expect([stale.status, stale.body.error?.code]).toEqual([409, "routine.changed"]);
-      // "Keep my draft": the screen sends the version it now knows of.
-      const kept = ok(
-        await call(ana, "PUT", `${routine(r.id)}/draft`, {
-          prompt: "Ana's draft",
-          version: 2,
-          draftRevision: opened.revision,
-        }),
+      const keep = { ...form, version: 2, draftRevision: opened.revision };
+      const kept = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, keep)).draft;
+      expect(kept).toMatchObject({ baseVersion: 2, name: "Carla's name", prompt: "Ana's prompt" });
+      expect(kept.policy.alert).toBe("off");
+      ok(await call(ana, "POST", `${routine(r.id)}/publish?revision=${kept.revision}`));
+      expect(await listed(ana, r.id)).toMatchObject({
+        version: 3,
+        name: "Carla's name",
+        prompt: "Ana's prompt",
+      });
+      // Publishing straight from the kept screen (the web's PATCH) merges the same way.
+      const again = ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Ana again", version: 3 }),
       ).draft;
-      expect(kept.baseVersion).toBe(2);
-      ok(await call(ana, "POST", `${routine(r.id)}/publish`));
-      expect(await listed(ana, r.id)).toMatchObject({ version: 3, prompt: "Ana's draft", draft: null });
+      ok(await call(carla, "PATCH", routine(r.id), { name: "Carla again", version: 3 }));
+      const published = ok(
+        await call(ana, "PATCH", routine(r.id), {
+          name: "Carla's name",
+          prompt: "Ana again",
+          version: 4,
+          draftRevision: again.revision,
+        }),
+      );
+      expect(published).toMatchObject({ version: 5, name: "Carla again", prompt: "Ana again", draft: null });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an edit waiting for the lock while the routine moves out of sight answers 404; SDK writes need what they saw",
+    async () => {
+      const { workspaceId, ana, lia, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const secret = await seedChannel(server, workspaceId, {
+        name: "moved",
+        visibility: "private",
+        members: [ana],
+      });
+      await addToChannel(server, secret, { type: "agent", id: lia.id });
+      const r = await create({ trigger: { kind: "webhook" } });
+      const { db } = server.deps;
+      const select = db.select.bind(db);
+      let release = () => {};
+      let held = () => {};
+      const reached = new Promise<void>((done) => {
+        held = done;
+      });
+      db.select = ((...args: Parameters<typeof select>) =>
+        wrapQuery(select(...args), async (q: { toSQL?: () => { sql: string } }) => {
+          if (!q.toSQL?.().sql.includes('from "routines"')) return;
+          db.select = select;
+          held();
+          await new Promise<void>((done) => {
+            release = done;
+          });
+        })) as typeof db.select;
+      const rename = call(carla, "PATCH", routine(r.id), { name: "Admin rename" });
+      await reached;
+      const move = { prompt: "PRIVATE-AFTER-MOVE", target: { kind: "channel", channelId: secret } };
+      ok(await call(ana, "PATCH", routine(r.id), move));
+      release();
+      const res = await rename;
+      expect([res.status, JSON.stringify(res.body).includes("PRIVATE-AFTER-MOVE")]).toEqual([404, false]);
+      expect((await listed(ana, r.id))?.name).not.toBe("Admin rename");
+      // Discard and publish without the revision they opened, and restore without the version, are refused.
+      const d = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Saved" })).draft;
+      for (const path of ["/draft", "/publish", "/versions/1/restore"]) {
+        const method = path === "/draft" ? "DELETE" : "POST";
+        const refused = await call(ana, method, `${routine(r.id)}${path}`);
+        expect([path, refused.status, refused.body.error?.code]).toEqual([path, 409, "routine.changed"]);
+      }
+      expect((await listed(ana, r.id))?.draft?.revision).toBe(d.revision);
+      // A restore confirmed over version 2 after version 3 was published is refused.
+      ok(await call(ana, "PATCH", routine(r.id), { prompt: "v3", version: 2 }));
+      const restore = await call(ana, "POST", `${routine(r.id)}/versions/1/restore?version=2`);
+      expect([restore.status, restore.body.error?.code]).toEqual([409, "routine.changed"]);
     },
     SERVER_TEST_MS,
   );

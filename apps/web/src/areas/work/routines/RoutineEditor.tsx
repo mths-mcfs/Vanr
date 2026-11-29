@@ -101,6 +101,22 @@ type TriggerDraft = {
   from: string;
 };
 
+/** The fields a kept draft carries when it changed them (E13), with the label the warning names them by. */
+const FIELDS = {
+  name: "recur.form.name",
+  prompt: "recur.form.instruction",
+  agentId: "recur.form.agent",
+  target: "recur.form.target",
+  triggers: "recur.form.triggers",
+  policy: "recur.form.limits",
+} as const;
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, each) =>
+    each && typeof each === "object" && !Array.isArray(each)
+      ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : each,
+  );
+
 let nextDraftId = 0;
 function draftOf(kind: Kind, saved?: RoutineTrigger): TriggerDraft {
   const filter = saved?.kind === "event" ? saved.filter : undefined;
@@ -180,6 +196,24 @@ export function RoutineEditor({
   const [baseVersion, setBaseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
   const [draftRevision] = useState(routine?.draft?.revision ?? null);
   const overtaken = routine !== undefined && draftRevision !== null && baseVersion !== routine.version;
+  // E13: the fields both the draft and the newer version changed from the draft's base, named before keeping.
+  const versions = useApiQuery(
+    "listRoutineVersions",
+    { workspaceId, routineId: routine?.id ?? "" },
+    { enabled: overtaken },
+  );
+  const draft = routine?.draft;
+  const base = versions.data?.find((each) => each.n === draft?.baseVersion)?.content;
+  const differ = (a: unknown, b: unknown) => canonical(a) !== canonical(b);
+  const both = (Object.keys(FIELDS) as (keyof typeof FIELDS)[]).filter(
+    (field) =>
+      routine != null &&
+      draft != null &&
+      base != null &&
+      differ(draft[field], base[field]) &&
+      differ(routine[field], base[field]) &&
+      differ(draft[field], routine[field]),
+  );
   const [channelId, setChannelId] = useState(
     startTarget?.kind === "channel"
       ? startTarget.channelId
@@ -468,6 +502,8 @@ export function RoutineEditor({
               }
             >
               {t("recur.form.draftOvertaken", { base: baseVersion ?? 1, n: routine.version })}
+              {both.length > 0 &&
+                ` ${t("recur.form.draftBoth", { fields: both.map((field) => t(FIELDS[field])).join(", ") })}`}
             </Callout>
           ) : (
             routine?.draft != null && (

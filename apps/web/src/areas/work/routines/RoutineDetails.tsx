@@ -331,7 +331,12 @@ function VersionRow({
           confirming={restore.isPending}
           onConfirm={() =>
             restore.mutate(
-              { workspaceId, routineId: routine.id, n: String(version.n) },
+              {
+                workspaceId,
+                routineId: routine.id,
+                n: String(version.n),
+                query: { version: routine.version },
+              },
               {
                 onSuccess: (saved) => {
                   setConfirming(false);

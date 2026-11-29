@@ -1925,6 +1925,17 @@ const sameJson = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(
 /** The same triggers as published: sending them again doesn't restart the series. */
 export const sameTriggers = (a: RoutineTrigger[], b: RoutineTrigger[]) => sameJson(a, b);
 
+/** E13: a draft kept over a newer version carries only the fields it changed from its base; the rest stay current. */
+export function rebased(
+  base: RoutineContent,
+  draft: RoutineContent,
+  current: RoutineContent,
+): RoutineContent {
+  const fields = ["name", "prompt", "agentId", "target", "triggers", "policy"] as const;
+  const untouched = fields.filter((field) => sameJson(draft[field], base[field]));
+  return { ...draft, ...Object.fromEntries(untouched.map((field) => [field, current[field]])) };
+}
+
 /**
  * Saves an edit. Content that differs from the published one becomes a new version (`version` + 1, a row in
  * `routine_versions`); the swap is conditioned on the version read, so two edits at once don't write the same

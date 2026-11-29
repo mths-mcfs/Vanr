@@ -363,7 +363,7 @@ describe("testing, replaying and restoring", () => {
     expect(saved?.params.triggers).toEqual([trigger]);
   });
 
-  test("a draft a publication overtook is kept over the new version, then published", async () => {
+  test("a draft a publication overtook names what both changed, is kept over the new version and published", async () => {
     const server = newServer();
     const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
     if (digest !== undefined) {
@@ -376,10 +376,12 @@ describe("testing, replaying and restoring", () => {
         revision: "rdr_1",
       };
       digest.version = 2;
+      digest.prompt = "Someone else's v2.";
     }
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const dialog = await openEditor(app, "Morning digest");
     expect(dialog.getByText(/^Version 2 was published after this draft/)).toBeDefined();
+    expect(await dialog.findByText(/Both changed Instruction: keeping applies the draft's\.$/)).toBeDefined();
     expect((dialog.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
     await app.user.click(dialog.getByRole("button", { name: "Keep my draft" }));
     await app.user.click(dialog.getByRole("button", { name: "Publish" }));

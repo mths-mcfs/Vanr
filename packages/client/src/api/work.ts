@@ -52,23 +52,28 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
     C.Routine,
   ).body<T.RoutineDraftBody>(),
-  /** Discards the draft the screen opened (`revision`): one saved since stays (409). */
+  /** Discards or publishes the draft the caller opened (`revision`): one saved since stays (409). */
   discardRoutineDraft: e(
     "DELETE",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
     C.Routine,
-  ).query<{ revision?: string }>(),
-  publishRoutineDraft: e("POST", "/api/v1/workspaces/:workspaceId/routines/:routineId/publish", C.Routine),
+  ).query<{ revision: string }>(),
+  publishRoutineDraft: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/routines/:routineId/publish",
+    C.Routine,
+  ).query<{ revision: string }>(),
   listRoutineVersions: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions",
     s.field("versions", s.array(C.RoutineVersion)),
   ),
+  /** Restores version `n` over the current `version` the caller saw (409 when it moved). */
   restoreRoutineVersion: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions/:n/restore",
     C.Routine,
-  ),
+  ).query<{ version: number }>(),
   /** Runs the draft (or the published version) with writes turned into "would do"; `key` runs once. */
   testRoutine: e(
     "POST",
