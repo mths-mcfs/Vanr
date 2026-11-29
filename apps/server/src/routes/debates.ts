@@ -128,11 +128,18 @@ async function checkPeople(deps: AppDeps, workspaceId: string, userIds: string[]
 }
 
 /** Who runs the debate: whoever opened or asked for it, whoever leads it, or an admin. */
-function requireHost(row: DebateRow, me: WorkspaceMember) {
+function isHost(row: DebateRow, me: WorkspaceMember) {
   const createdByMe = row.createdBy.type === "person" && row.createdBy.id === me.userId;
-  if (createdByMe || row.requesterUserId === me.userId || row.leadUserId === me.userId) return;
-  if (can(me.role, "configure")) return;
-  throw forbidden("Only who opened the debate or an admin can do that");
+  return (
+    createdByMe ||
+    row.requesterUserId === me.userId ||
+    row.leadUserId === me.userId ||
+    can(me.role, "configure")
+  );
+}
+
+function requireHost(row: DebateRow, me: WorkspaceMember) {
+  if (!isHost(row, me)) throw forbidden("Only who opened the debate or an admin can do that");
 }
 
 const isClosed = (row: Pick<DebateRow, "status">) => row.status === "done" || row.status === "canceled";
@@ -294,15 +301,8 @@ const replaced = (list: readonly DebateDestination[], next: DebateDestination) =
   list.map((d) => (d.id === next.id ? next : d));
 
 /** Who may veto the verdict: a person at the table, or whoever runs the debate. */
-function canVeto(row: DebateRow, me: WorkspaceMember) {
-  if (row.speakers.some((s) => s.type === "person" && s.id === me.userId)) return true;
-  try {
-    requireHost(row, me);
-    return true;
-  } catch {
-    return false;
-  }
-}
+const canVeto = (row: DebateRow, me: WorkspaceMember) =>
+  row.speakers.some((s) => s.type === "person" && s.id === me.userId) || isHost(row, me);
 
 const postBody = z
   .object({
@@ -936,10 +936,9 @@ export function registerDebates(app: Hono<AppEnv>) {
     const seen = destinationOf(row, param(c, "destinationId"));
     await requireDestinationAllowed(deps, row);
     const at = deps.now().toISOString();
-    const out: { applied?: DebateDestination } = {};
     // Marked as applied before creating, under the lock and only while it is still proposed, without a veto and
     // with the same hash: two clicks, or a veto in between, never create anything twice.
-    await changeLocked(deps, row, (fresh) => {
+    const marked = await changeLocked(deps, row, (fresh) => {
       const d = destinationOf(fresh, seen.id);
       if (fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
       if (fresh.verdictState?.state !== "accepted")
@@ -960,11 +959,9 @@ export function registerDebates(app: Hono<AppEnv>) {
         decidedBy: me.userId,
         decidedAt: at,
       };
-      out.applied = applied;
       return { destinations: replaced(fresh.destinations, applied) };
     });
-    const done = out.applied;
-    if (!done) throw conflict("debate.destination_decided", "This destination was already decided");
+    const done = destinationOf(marked, seen.id);
     let targetId: string;
     try {
       targetId = await createDestination(deps, me, row, done);
