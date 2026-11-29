@@ -1369,7 +1369,7 @@ async function callClaimed(
 export const CHECKER_SOURCES = 5;
 export const CHECKER_SOURCE_CHARS = 1500;
 
-/** Open pages only: whatever the checker quotes, the whole table reads (#173, card A1, still undecided). */
+/** Open pages only: whatever the checker quotes, the whole table reads (#173, card A1). */
 const checkerPagesSql = (row: Pick<DebateRow, "workspaceId">) =>
   readablePagesSql({ workspaceId: row.workspaceId });
 
