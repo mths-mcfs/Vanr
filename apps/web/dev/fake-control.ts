@@ -5,6 +5,7 @@
 // by whoever asked, the agent's owner or someone who manages agents. Approving runs the action at once:
 // a post waits in the send queue, as the real one does. Never part of the production build.
 import type * as T from "@vanr/contract";
+import { can } from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
@@ -658,6 +659,37 @@ export class FakeControl {
         };
         this.evals.push(run);
         return reply(200, run);
+      }),
+
+      // A long MCP task's card lives in its message, as on the server: only the run's answerer answers; the
+      // answerer or whoever configures or manages agents cancels.
+      answerConnectorTask: within((scope, params) => {
+        const message = this.host
+          .messages()
+          .find((each) => each.meta.connectorTask?.taskId === params.taskId);
+        const card = message?.meta.connectorTask;
+        if (message === undefined || card === undefined) return fail(404, "not_found", "Task not found");
+        if (card.answerer !== scope.user.id) return fail(403, "forbidden", "Only the answerer can answer");
+        if (card.status !== "input_required")
+          return fail(409, "connector_task.not_waiting", "This task is not waiting for an answer");
+        const next: T.ConnectorTaskCard = { ...card, status: "working", forms: [], statusMessage: null };
+        message.meta = { ...message.meta, connectorTask: next };
+        return reply(200, next);
+      }),
+      cancelConnectorTask: within((scope, params) => {
+        const message = this.host
+          .messages()
+          .find((each) => each.meta.connectorTask?.taskId === params.taskId);
+        const card = message?.meta.connectorTask;
+        if (message === undefined || card === undefined) return fail(404, "not_found", "Task not found");
+        const allowed =
+          card.answerer === scope.user.id || can(scope.role, "configure") || can(scope.role, "manage_agents");
+        if (!allowed) return fail(403, "forbidden", "Forbidden");
+        if (card.status !== "working" && card.status !== "input_required")
+          return fail(409, "connector_task.finished", "This task already finished");
+        const next: T.ConnectorTaskCard = { ...card, status: "cancelled", forms: [] };
+        message.meta = { ...message.meta, connectorTask: next };
+        return reply(200, next);
       }),
 
       undoAction: within((scope, params) => toggle(scope, params, "undo")),

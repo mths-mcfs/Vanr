@@ -66,8 +66,16 @@ export const integrations = {
     C.ConnectorTaskCard,
   ),
 
-  getAgentMailInbox: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox", C.AgentMailInboxView),
-  createAgentMailInbox: e("POST", "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox", C.AgentMailInbox),
+  getAgentMailInbox: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox",
+    C.AgentMailInboxView,
+  ),
+  createAgentMailInbox: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox",
+    C.AgentMailInbox,
+  ),
   deleteAgentMailInbox: e("DELETE", "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox", NOTHING),
 
   listMcpTokens: e("GET", "/api/v1/workspaces/:workspaceId/mcp-tokens", s.array(C.McpToken)),

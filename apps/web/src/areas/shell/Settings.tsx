@@ -26,6 +26,7 @@ const SECTION_PERMISSION: { readonly [S in SettingsSection]: Parameters<typeof c
   "data-sources": "configure",
   access: "manage_agents",
   usage: "view_usage",
+  mcp: "read",
 };
 
 const loaded = new Map<SettingsSection, Promise<ComponentType | undefined>>();

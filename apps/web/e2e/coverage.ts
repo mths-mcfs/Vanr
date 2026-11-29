@@ -286,7 +286,7 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 25,
     name: "An MCP server an agent uses",
-    status: "partial",
+    status: "covered",
     by: [
       {
         file: "connectors.e2e.ts",
@@ -296,9 +296,15 @@ export const COVERAGE: readonly Journey[] = [
         file: "agent-reach.e2e.ts",
         test: "an owner sets an agent's access to a connection and its channel access",
       },
+      {
+        file: "connectors.e2e.ts",
+        test: "an agent calls a tool of a modern MCP server that asks first, and the person who asked answers on the card",
+      },
+      {
+        file: "connectors.e2e.ts",
+        test: "an outside agent with a member's token reads what the member reads, and never another's private channel",
+      },
     ],
-    missing: "An agent calling one of the server's tools.",
-    rest: "P30",
   },
   {
     journey: 26,

@@ -188,7 +188,8 @@ export async function receiveInboxWebhook(
   raw: string,
 ): Promise<InboxWebhookResult> {
   const provider = inboxProvider(deps);
-  if (!provider) return { status: 401, code: "agent_mail_inbox.unavailable", message: "Agent mailboxes are off" };
+  if (!provider)
+    return { status: 401, code: "agent_mail_inbox.unavailable", message: "Agent mailboxes are off" };
   const check = verifyWebhook(provider.webhookSecret, headers, raw, deps.now());
   if (!check.ok) return { status: 401, code: check.code, message: "Invalid webhook signature" };
   let body: unknown;
@@ -295,7 +296,8 @@ export async function createInbox(
   const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
   requireAgentEditor(me, agent);
   const provider = inboxProvider(deps);
-  if (!provider) throw new HttpError(409, "agent_mail_inbox.unavailable", "Agent mailboxes are not configured");
+  if (!provider)
+    throw new HttpError(409, "agent_mail_inbox.unavailable", "Agent mailboxes are not configured");
   if (await inboxOf(deps, agentId))
     throw new HttpError(409, "agent_mail_inbox.exists", "This agent has a mailbox");
   const id = newId("inb");

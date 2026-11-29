@@ -72,6 +72,11 @@ export class FakeAgentAccess {
   /** The workspace's shared connections; `pending`: an OAuth that hasn't come back, which access doesn't count. */
   shared: (T.Connection & { workspaceId: string; pending?: boolean })[] = [];
   rules: Rule[] = [];
+  /** Each agent's own mailbox, by agent id, and whether this server has a mailbox provider. */
+  inboxes = new Map<string, T.AgentMailInboxView>();
+  inboxAvailable = true;
+  /** The tokens for the product's MCP server, each of one person in one workspace. */
+  mcpTokens: (T.McpToken & { workspaceId: string; userId: string })[] = [];
 
   constructor(private readonly host: Host) {}
 
@@ -82,6 +87,9 @@ export class FakeAgentAccess {
     this.keyed = new Set();
     this.shared = [];
     this.rules = [];
+    this.inboxes = new Map();
+    this.inboxAvailable = true;
+    this.mcpTokens = [];
   }
 
   seed(): void {
@@ -243,7 +251,75 @@ export class FakeAgentAccess {
       return reply(200, memory);
     });
 
+    const inboxOf = (agent: FakeAgentRow): T.AgentMailInboxView =>
+      this.inboxes.get(agent.id) ?? { available: this.inboxAvailable, inbox: null, messages: [] };
+    const tokenView = ({
+      workspaceId: _w,
+      userId: _u,
+      ...token
+    }: (typeof this.mcpTokens)[number]): T.McpToken => token;
+    const mine = (scope: Scope) =>
+      this.mcpTokens.filter(
+        (each) => each.workspaceId === scope.workspaceId && each.userId === scope.user.id,
+      );
+
     return {
+      // The agent's own mailbox: only whoever edits the agent sees or changes it, as on the server.
+      getAgentMailInbox: withAgent((_scope, agent) => reply(200, inboxOf(agent)), true),
+      createAgentMailInbox: withAgent((_scope, agent) => {
+        const view = inboxOf(agent);
+        if (!this.inboxAvailable)
+          return fail(409, "agent_mail_inbox.unavailable", "Agent mailboxes are not configured");
+        if (view.inbox !== null) return fail(409, "agent_mail_inbox.exists", "This agent has a mailbox");
+        const inbox: T.AgentMailInbox = {
+          id: `inb_${agent.id}`,
+          agentId: agent.id,
+          address: `${agent.handle}@inbox.test`,
+          provider: "memory",
+          dailySendCap: 20,
+          createdAt: this.host.now().toISOString(),
+        };
+        this.inboxes.set(agent.id, { available: true, inbox, messages: [] });
+        return reply(201, inbox);
+      }, true),
+      deleteAgentMailInbox: withAgent((_scope, agent) => {
+        if (inboxOf(agent).inbox === null) return fail(404, "not_found", "No mailbox");
+        this.inboxes.delete(agent.id);
+        return reply(204, null);
+      }, true),
+
+      listMcpTokens: within((scope) => reply(200, mine(scope).map(tokenView))),
+      createMcpToken: within((scope, params) => {
+        const name = text(params.name)?.trim() ?? "";
+        if (!name) return fail(400, "invalid_request", "A name is required");
+        if (mine(scope).length >= 10) return fail(409, "mcp.too_many_tokens", "At most 10 tokens");
+        const token = `vanrmcp_fake${this.mcpTokens.length + 1}abcd`;
+        const at = this.host.now();
+        const row = {
+          id: `mcpt_${this.mcpTokens.length + 1}`,
+          workspaceId: scope.workspaceId,
+          userId: scope.user.id,
+          name,
+          hint: token.slice(-4),
+          createdAt: at.toISOString(),
+          expiresAt: new Date(at.getTime() + 90 * 86_400_000).toISOString(),
+          lastUsedAt: null,
+        };
+        this.mcpTokens.unshift(row);
+        return reply(201, { ...tokenView(row), token });
+      }),
+      revokeMcpToken: within((scope, params) => {
+        const at = this.mcpTokens.findIndex(
+          (each) =>
+            each.id === text(params.tokenId) &&
+            each.workspaceId === scope.workspaceId &&
+            each.userId === scope.user.id,
+        );
+        if (at < 0) return fail(404, "not_found", "Token not found");
+        this.mcpTokens.splice(at, 1);
+        return reply(204, null);
+      }),
+
       listAgentMemories: withAgent((_scope, agent) =>
         reply(200, { memories: this.memories.filter((memory) => memory.agentId === agent.id) }),
       ),

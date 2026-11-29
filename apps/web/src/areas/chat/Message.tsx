@@ -33,7 +33,13 @@ import { memo, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
-import { ActionReceipt, ApprovalCard, ConnectorScopeCard, QuestionCard } from "../control/cards.ts";
+import {
+  ActionReceipt,
+  ApprovalCard,
+  ConnectorScopeCard,
+  ConnectorTaskCardView,
+  QuestionCard,
+} from "../control/cards.ts";
 import { useOutcome } from "../control/shared.tsx";
 import { MessageBody } from "./body.tsx";
 import { useConversation } from "./context.tsx";
@@ -229,6 +235,15 @@ function Cards({ message }: { message: Message }) {
         <ConnectorScopeCard
           workspaceId={workspaceId}
           card={meta.connectorScope}
+          agentId={message.author.id}
+          me={me}
+          directory={directory}
+        />
+      )}
+      {meta.connectorTask !== undefined && message.author.type === "agent" && (
+        <ConnectorTaskCardView
+          workspaceId={workspaceId}
+          card={meta.connectorTask}
           agentId={message.author.id}
           me={me}
           directory={directory}
