@@ -1,5 +1,12 @@
-import { afterAll, expect, test } from "bun:test";
-import { McpAuthRequired, McpClient, parseSse } from "../src/integrations/mcp";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import {
+  MCP_MODERN,
+  McpAuthRequired,
+  McpClient,
+  McpError,
+  parseSse,
+  resetMcpModes,
+} from "../src/integrations/mcp";
 import {
   consentUrl,
   discoverAuthServer,
@@ -13,7 +20,15 @@ import { startFakeMcp } from "./fake-mcp";
 const LOCAL = { allowPrivate: true, allowPlaintext: true };
 
 const mcp = startFakeMcp();
-afterAll(() => mcp.stop());
+const modern = startFakeMcp({ modern: true });
+const modernOnly = startFakeMcp({ modernOnly: true, taskPolls: 2 });
+afterAll(() => {
+  for (const m of [mcp, modern, modernOnly]) m.stop();
+});
+beforeEach(() => resetMcpModes());
+const key = (m: { apiKey: string }) => ({ authorization: `Bearer ${m.apiKey}` });
+const clientOf = (url: string, extra: Partial<ConstructorParameters<typeof McpClient>[0]> = {}) =>
+  new McpClient({ url, fetch, policy: LOCAL, ...extra });
 
 test("lists tools in SSE, keeps the session and calls a tool", async () => {
   const client = new McpClient({
@@ -28,17 +43,21 @@ test("lists tools in SSE, keeps the session and calls a tool", async () => {
     ["create_item", false],
   ]);
   expect(await client.callTool("create_item", { name: "washer" })).toEqual({
+    kind: "complete",
     text: "created: washer",
     isError: false,
   });
-  // initialize without a session; the rest with the session the server gave.
+  // An older server: the discover answers 404 and the client falls back to initialize without a session; the
+  // rest goes with the session the server gave.
+  expect(client.protocol).toBe("legacy");
   expect(mcp.calls.map((c) => [c.method, c.session])).toEqual([
+    ["server/discover", null],
     ["initialize", null],
     ["notifications/initialized", "sess-1"],
     ["tools/list", "sess-1"],
     ["tools/call", "sess-1"],
   ]);
-  expect((await client.callTool("nothing", {})).isError).toBe(true);
+  expect(await client.callTool("nothing", {})).toMatchObject({ isError: true });
 });
 
 test("without a credential the server asks for authorization and says where the metadata is", async () => {
@@ -88,9 +107,161 @@ test("OAuth with discovery, dynamic registration and PKCE gives a token the serv
     policy: LOCAL,
     headers: { authorization: `Bearer ${tokens.accessToken}` },
   });
-  expect((await authed.callTool("list_items", {})).text).toBe("bolt, nut");
+  expect(await authed.callTool("list_items", {})).toMatchObject({ text: "bolt, nut" });
 });
 
 test("SSE: joins data lines and ignores what is not JSON", () => {
   expect(parseSse(': ping\n\ndata: {"a":\ndata: 1}\n\ndata: hi\n\n')).toEqual([{ a: 1 }]);
+});
+
+describe("the 2026-07-28 mode", () => {
+  test("probes server/discover, sends the version and capabilities in _meta and uses no session", async () => {
+    const client = clientOf(modern.url, { headers: key(modern) });
+    const tools = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("archive_item");
+    expect(client.protocol).toBe("modern");
+    expect(await client.callTool("list_items", {})).toEqual({
+      kind: "complete",
+      text: "bolt, nut",
+      isError: false,
+    });
+    expect(modern.calls.map((c) => c.method)).toEqual(["server/discover", "tools/list", "tools/call"]);
+    for (const c of modern.calls) {
+      expect(c.session).toBeNull();
+      expect(c.meta).toMatchObject({
+        "io.modelcontextprotocol/protocolVersion": MCP_MODERN,
+        "io.modelcontextprotocol/clientCapabilities": {
+          elicitation: { form: {} },
+          extensions: { "io.modelcontextprotocol/tasks": {} },
+        },
+      });
+    }
+  });
+
+  test("a modern-only server refuses initialize; the client never sends it", async () => {
+    const client = clientOf(modernOnly.url, { headers: key(modernOnly) });
+    expect(await client.callTool("list_items", {})).toMatchObject({ text: "bolt, nut" });
+    expect(modernOnly.calls.map((c) => c.method)).not.toContain("initialize");
+    // Forced into the older mode, the server refuses with -32022.
+    const legacy = clientOf(modernOnly.url, { headers: key(modernOnly), mode: "legacy" });
+    const err = await legacy.listTools().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(McpError);
+    expect((err as McpError).code).toBe(-32022);
+  });
+
+  test("fallback: 400 or 405 without a modern error fall back to initialize; a modern error doesn't", async () => {
+    const answers: Record<string, () => Response> = {};
+    let served = 0;
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method: string };
+        served++;
+        const preset = answers[body.method];
+        if (preset) return preset();
+        if (body.id === undefined) return new Response(null, { status: 202 });
+        if (body.method === "initialize")
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } });
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
+      },
+    });
+    const url = `http://localhost:${server.port}/mcp`;
+    try {
+      for (const status of [400, 405]) {
+        resetMcpModes();
+        answers["server/discover"] = () => new Response("nope", { status });
+        const client = clientOf(url);
+        expect(await client.listTools()).toEqual([]);
+        expect(client.protocol).toBe("legacy");
+      }
+      resetMcpModes();
+      answers["server/discover"] = () =>
+        Response.json(
+          { jsonrpc: "2.0", id: 1, error: { code: -32020, message: "Header mismatch" } },
+          { status: 400 },
+        );
+      const err = await clientOf(url)
+        .listTools()
+        .catch((e: unknown) => e);
+      expect((err as McpError).code).toBe(-32020);
+      expect(served).toBeGreaterThan(0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("resultType input_required brings the questions and the requestState; the retry sends the state back as it came", async () => {
+    const client = clientOf(modern.url, { headers: key(modern) });
+    const asked = await client.callTool("archive_item", { name: "washer" });
+    if (asked.kind !== "input_required") throw new Error(`expected input_required, got ${asked.kind}`);
+    expect(asked.inputRequests.confirm?.method).toBe("elicitation/create");
+    expect(asked.requestState).toStartWith("sig:");
+    const done = await client.callTool(
+      "archive_item",
+      { name: "washer" },
+      {
+        inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+        requestState: asked.requestState,
+      },
+    );
+    expect(done).toEqual({ kind: "complete", text: "archived: washer", isError: false });
+    expect(modern.retries.at(-1)?.requestState).toBe(asked.requestState);
+    // A decline comes back as a result too (the server decides what to do).
+    const declined = await client.callTool(
+      "archive_item",
+      { name: "washer" },
+      { inputResponses: { confirm: { action: "decline" } }, requestState: asked.requestState },
+    );
+    expect(declined).toMatchObject({ text: "did not archive washer" });
+  });
+
+  test("resultType task returns the handle; tasks/get, tasks/update and tasks/cancel", async () => {
+    const client = clientOf(modernOnly.url, { headers: key(modernOnly) });
+    const started = await client.callTool("count_stock", { ask: true });
+    if (started.kind !== "task") throw new Error(`expected task, got ${started.kind}`);
+    expect(started.task).toMatchObject({ status: "working", pollIntervalMs: 10, ttlMs: 3_600_000 });
+    const id = started.task.taskId;
+    let t = await client.getTask(id);
+    while (t.status === "working") t = await client.getTask(id);
+    expect(t.status).toBe("input_required");
+    expect(t.inputRequests?.batch?.method).toBe("elicitation/create");
+    await client.updateTask(id, { batch: { action: "accept", content: { batch: "B7" } } });
+    t = await client.getTask(id);
+    while (t.status === "working") t = await client.getTask(id);
+    expect(t).toMatchObject({
+      status: "completed",
+      result: { text: "count: 42 in batch B7", isError: false },
+    });
+
+    const other = await client.callTool("count_stock", {});
+    if (other.kind !== "task") throw new Error("expected task");
+    await client.cancelTask(other.task.taskId);
+    expect((await client.getTask(other.task.taskId)).status).toBe("cancelled");
+  });
+
+  test("an unknown resultType or malformed questions become an error, not a result", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id: number; method: string; params: { name?: string } };
+        if (body.method === "server/discover")
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { supportedVersions: [MCP_MODERN] } });
+        const results: Record<string, unknown> = {
+          weird: { resultType: "surprise" },
+          empty: { resultType: "input_required" },
+          bad: { resultType: "input_required", inputRequests: { a: "not-an-object" } },
+          state: { resultType: "input_required", requestState: { not: "a string" } },
+          task: { resultType: "task", taskId: "t1", status: "exploded" },
+        };
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: results[body.params.name ?? ""] });
+      },
+    });
+    try {
+      const client = clientOf(`http://localhost:${server.port}/mcp`);
+      for (const name of ["weird", "empty", "bad", "state", "task"])
+        await expect(client.callTool(name, {})).rejects.toBeInstanceOf(McpError);
+    } finally {
+      server.stop(true);
+    }
+  });
 });

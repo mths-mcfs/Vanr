@@ -26,6 +26,9 @@ const echo = Bun.serve({
     const body = (await req.json()) as { id?: number; method: string };
     if (body.id === undefined) return new Response(null, { status: 202 });
     const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: body.id, result });
+    // An older server: it doesn't know the 2026-07-28 probe.
+    if (body.method === "server/discover")
+      return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
     if (body.method === "initialize" && echoInitFails)
       return Response.json({
         jsonrpc: "2.0",

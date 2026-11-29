@@ -281,6 +281,12 @@ describe("a connector call while the run goes on", () => {
         port: 0,
         async fetch(req) {
           const msg = (await req.json()) as { id?: number; method: string };
+          if (msg.method === "server/discover")
+            return Response.json({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32601, message: "Method not found" },
+            });
           if (msg.method === "initialize")
             return Response.json({
               jsonrpc: "2.0",

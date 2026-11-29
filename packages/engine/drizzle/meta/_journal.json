@@ -57,6 +57,13 @@
       "when": 1795971909239,
       "tag": "0007_secure_browser_p1",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1795994293807,
+      "tag": "0008_connectors_p1",
+      "breakpoints": true
     }
   ]
 }
