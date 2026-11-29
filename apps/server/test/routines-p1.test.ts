@@ -1455,4 +1455,42 @@ describe("review round 3", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "a partial PATCH that publishes a draft's new trigger schedules it and refuses a time that passed",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const soon = () => ({
+        kind: "once" as const,
+        at: new Date(Date.now() + skew + 2 * MIN).toISOString(),
+        timezone: "UTC",
+      });
+      const publish = (id: string, revision: string) =>
+        call(ana, "PATCH", routine(id), { name: "Renamed", version: 1, draftRevision: revision });
+      const r = await create({ trigger: { kind: "webhook" }, active: true });
+      const once = soon();
+      const d = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { triggers: [once] })).draft;
+      expect(ok(await publish(r.id, d.revision))).toMatchObject({
+        version: 2,
+        nextFireAt: once.at,
+        draft: null,
+      });
+      skew += 5 * MIN;
+      await tick();
+      expect((await runsOf(r.id)).map((x) => x.trigger)).toEqual(["once"]);
+
+      const late = await create({ trigger: { kind: "webhook" }, active: true });
+      const e = ok(await call(ana, "PUT", `${routine(late.id)}/draft`, { triggers: [soon()] })).draft;
+      skew += 5 * MIN;
+      const res = await publish(late.id, e.revision);
+      expect([res.status, res.body.error?.code]).toEqual([400, "rule.past"]);
+      const kept = await listed(ana, late.id);
+      expect([kept?.version, kept?.triggers.map((t) => t.kind), kept?.draft?.revision]).toEqual([
+        1,
+        ["webhook"],
+        e.revision,
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
 });

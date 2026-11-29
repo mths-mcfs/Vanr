@@ -61,6 +61,7 @@ import {
   insertRoutine,
   patternProblem,
   policySchema,
+  type RoutineEdit,
   type RoutineRow,
   readsContent,
   rebased,
@@ -376,6 +377,21 @@ async function lockedEdit(
   return c.json<Routine>(await toRoutine(deps, me, updated));
 }
 
+/**
+ * Publishes a draft (with what a PATCH changed over it) or restores a version: the whole content is checked, and
+ * only triggers different from the published ones start the series again.
+ */
+async function publish(
+  scoped: AppDeps,
+  row: RoutineRow,
+  me: WorkspaceMember,
+  edit: Omit<RoutineEdit, "restart">,
+) {
+  await checkInput(scoped, me, edit.content, row.createdBy, row);
+  const restart = !sameTriggers(edit.content.triggers, triggersOf(row));
+  return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
+}
+
 function ruleInfo(rule: RecurrenceRule | null, now: Date): RuleInfo {
   if (!rule)
     return {
@@ -456,18 +472,15 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const opened = { version: draft ? (version ?? 0) : version, draftRevision, draft };
     return lockedEdit(c, opened, async (scoped, row, me, kept) => {
       const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
+      const edit = { content, active: active ?? row.active, paused: active === false };
+      if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
       // The screen sends the triggers on every publication: only different triggers start the series again (the
       // `count` and a "once" that already ran stay as they were).
       const sent = triggersFrom(fields);
       const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
       if (fields.agentId || fields.target || sent || fields.policy)
         await checkInput(scoped, me, content, row.createdBy, row);
-      return saveRoutine(
-        scoped,
-        row,
-        { content, active: active ?? row.active, paused: active === false, restart, clearDraft: draft },
-        personOf(me),
-      );
+      return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
     });
   });
 
@@ -504,14 +517,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
         const draft = draftContent(row);
         if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
         if (draftOf(row)?.baseVersion !== row.version) throw changed();
-        await checkInput(scoped, me, draft, row.createdBy, row);
-        const restart = !sameTriggers(draft.triggers, triggersOf(row));
-        return saveRoutine(
-          scoped,
-          row,
-          { content: draft, active: row.active, restart, clearDraft: true },
-          personOf(me),
-        );
+        return publish(scoped, row, me, { content: draft, active: row.active, clearDraft: true });
       },
     ),
   );
@@ -535,14 +541,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return lockedEdit(c, { version, draft: false }, async (scoped, row, me) => {
       const content = await versionOf(scoped.db, row, n);
       if (!(await readsContent(scoped, me, row, content.target))) throw notFound("Version not found");
-      await checkInput(scoped, me, content, row.createdBy, row);
-      const restart = !sameTriggers(content.triggers, triggersOf(row));
-      return saveRoutine(
-        scoped,
-        row,
-        { content, active: row.active, restart, restoredFrom: n },
-        personOf(me),
-      );
+      return publish(scoped, row, me, { content, active: row.active, restoredFrom: n });
     });
   });
 
