@@ -61,8 +61,7 @@ export type LookPart = keyof typeof LOOK_PARTS;
 const listed = <T extends string>(list: readonly T[], value: unknown): T =>
   list.find((v) => v === value) ?? (list[0] as T);
 
-const field = (value: object, key: string): unknown =>
-  key in value ? (value as Record<string, unknown>)[key] : undefined;
+const field = (value: object, key: string): unknown => (value as Record<string, unknown>)[key];
 
 /**
  * Reads anything stored as a look, part by part. The scarf used to be a head adornment and is now an

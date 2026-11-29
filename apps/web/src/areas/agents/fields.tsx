@@ -53,7 +53,7 @@ export function AppearanceFields({
             <fieldset key={part} className="agent-look__part">
               <legend className="agent-look__label">{t(`appearance.${part}`)}</legend>
               <div className="agent-look__options">
-                {LOOK_PARTS[part].map((option: string) => {
+                {LOOK_PARTS[part].map((option) => {
                   const name = lookup(`appearance.${part}.${option}`) ?? option;
                   return (
                     <button

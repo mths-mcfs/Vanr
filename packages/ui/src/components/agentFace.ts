@@ -1,6 +1,5 @@
 // The drawing of a look on the sigil's 24-unit grid: square-cap lines in the agent's ink over its wash,
-// the same hand as the rune. Body first, then the eyes, the mouth, the face and neck, and the head on
-// top, so each part covers the ones behind it.
+// the same hand as the rune.
 import type { AgentAdornment, AgentEyes, AgentLook } from "./agentLook.ts";
 
 /** `line`: stroke only. `solid`: filled with the ink. `patch`: filled with the wash, edged in ink. */
@@ -10,13 +9,10 @@ const line = (d: string): FacePart => ({ d, paint: "line" });
 const solid = (d: string): FacePart => ({ d, paint: "solid" });
 const patch = (d: string): FacePart => ({ d, paint: "patch" });
 
-/** A rectangle path: from its top-left corner, by its width and height. */
 const box = (x: number, y: number, w: number, h: number) => `M${x} ${y}h${w}v${h}h${-w}Z`;
-/** A circle path, as two arcs. */
 const ring = (cx: number, cy: number, r: number) =>
   `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0Z`;
 
-// The eyes sit on one row, the mouth under them, the neck at the foot of the body.
 const EYE_Y = 11;
 const LEFT = 8;
 const RIGHT = 16;
@@ -89,7 +85,7 @@ const HEAD: Record<AgentAdornment, FacePart[]> = {
   mortarboard: [patch("M3 3L12 0.25L21 3L12 5.75Z"), line("M19 3.5V7.5")],
 };
 
-/** The parts that draw a look, back to front. */
+/** The parts that draw a look, back to front, so each part covers the ones behind it. */
 export function faceParts(look: AgentLook): FacePart[] {
   return [
     patch(BODY[look.body]),
