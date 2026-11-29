@@ -84,6 +84,7 @@ export default {
   "template.harness.no_environment": "{harness} needs a paired runner first.",
   "template.run.assignmentBudgetExhausted": "I stopped because this assignment has no budget left.",
   "template.run.channelBudgetExhausted": "I stopped because this channel spent its budget for the month.",
+  "template.run.sessionBudgetExhausted": "I stopped because this issue's spending cap per session ran out.",
   "template.run.budgetExhausted": "I stopped because I spent my budget for the month.",
   "template.run.failed": "I couldn't finish this ({code}).",
 

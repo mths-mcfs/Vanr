@@ -18,6 +18,8 @@ import { registerDrive } from "./routes/drive";
 import { registerDriveUploads } from "./routes/drive-upload";
 import { registerIntegrations } from "./routes/integrations";
 import { registerInvitations } from "./routes/invitations";
+import { registerIssueAi } from "./routes/issue-ai";
+import { registerIssueFields } from "./routes/issue-fields";
 import { registerIssues } from "./routes/issues";
 import { registerMemories } from "./routes/memories";
 import { registerNotifications } from "./routes/notifications";
@@ -151,7 +153,9 @@ export function createApp(
   registerDrive(app);
   registerWiki(app);
   registerBases(app);
+  registerIssueAi(app);
   registerIssues(app);
+  registerIssueFields(app);
   registerCalendar(app);
   registerDebates(app);
   registerRoutines(app);

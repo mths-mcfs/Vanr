@@ -34,8 +34,46 @@ export const boardColumns = pgTable(
     name: text("name").notNull(),
     stage: text("stage", { enum: ["todo", "in_progress", "reviewing", "done", "canceled"] }).notNull(),
     position: integer("position").notNull(),
+    /** The column's agent: an issue that enters it is delegated to the agent and its session starts. */
+    agentId: text("agent_id").references(() => agents.id, { onDelete: "set null" }),
   },
   (t) => [index("board_columns_workspace_idx").on(t.workspaceId, t.position)],
+);
+
+/** A typed field of the workspace's issues; each issue's value is in `issues.fields`. */
+export const issueFields = pgTable(
+  "issue_fields",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    name: text("name").notNull(),
+    kind: text("kind", {
+      enum: ["text", "number", "date", "select", "checkbox", "url", "person"],
+    }).notNull(),
+    /** The options of a `select` (the stored value is the option's id, so a rename keeps what was picked). */
+    options: jsonb("options").$type<{ id: string; label: string }[]>().notNull().default([]),
+    position: integer("position").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [index("issue_fields_workspace_idx").on(t.workspaceId, t.position)],
+);
+
+/** A saved view of the issues: a named AND/OR filter, kept for its author or shared with the workspace. */
+export const issueViews = pgTable(
+  "issue_views",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    name: text("name").notNull(),
+    filter: jsonb("filter").$type<Record<string, unknown>>().notNull(),
+    shared: boolean("shared").notNull().default(false),
+    createdBy: text("created_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index("issue_views_workspace_idx").on(t.workspaceId, t.createdAt)],
 );
 
 export const issues = pgTable(
@@ -47,13 +85,47 @@ export const issues = pgTable(
     number: integer("number").notNull(),
     title: text("title").notNull(),
     description: text("description").notNull().default(""),
-    criteria: jsonb("criteria").$type<{ id: string; text: string; done: boolean }[]>().notNull().default([]),
+    criteria: jsonb("criteria")
+      .$type<
+        {
+          id: string;
+          text: string;
+          done: boolean;
+          evidence?: { kind: "link" | "test" | "image"; text: string; fileId?: string | null }[];
+          check?: { passes: boolean; reason: string; at: string; agentId: string } | null;
+        }[]
+      >()
+      .notNull()
+      .default([]),
     columnId: text("column_id").notNull(),
     boardPosition: doublePrecision("board_position").notNull().default(0),
     priority: text("priority", { enum: ["none", "low", "medium", "high", "urgent"] })
       .notNull()
       .default("none"),
+    /** Always a person: who answers for the result, including what the agent did. */
     assignee: jsonb("assignee").$type<Actor>(),
+    /** The agent that works on the issue, apart from the assignee. */
+    delegate: jsonb("delegate").$type<Actor>(),
+    /** The delegation limit: objective, scope, allowed actions, constraints, when to escalate. */
+    delegation: jsonb("delegation").$type<Record<string, string>>(),
+    /** Spending cap of each agent session on this issue (US$); null = only the agent's monthly budget. */
+    sessionCapUsd: doublePrecision("session_cap_usd"),
+    /** Values of the typed fields: field id → value (text, number, date, option, yes/no, link, person). */
+    fields: jsonb("fields").$type<Record<string, string | number | boolean>>().notNull().default({}),
+    /** The triage's suggestion (priority, labels, assignee, delegate, column) and its reason. */
+    triage: jsonb("triage").$type<{
+      state: "pending" | "accepted" | "dismissed";
+      agentId: string;
+      at: string;
+      reason: string;
+      suggestion: {
+        priority?: "none" | "low" | "medium" | "high" | "urgent";
+        labels?: string[];
+        assignee?: string | null;
+        delegate?: string | null;
+        columnId?: string;
+      };
+    }>(),
     createdBy: jsonb("created_by").$type<Actor>().notNull(),
     dueDate: text("due_date"),
     labels: jsonb("labels").$type<string[]>().notNull().default([]),
@@ -62,7 +134,7 @@ export const issues = pgTable(
     parentId: text("parent_id"),
     pullRequests: jsonb("pull_requests").$type<string[]>().notNull().default([]),
     fileIds: jsonb("file_ids").$type<string[]>().notNull().default([]),
-    // messageId: the "Ask an agent" message that opened the work (only its run closes it).
+    /** The old summary of the agent's work; the state now comes from `issue_sessions`. No longer written. */
     work: jsonb("work").$type<{
       state: string;
       reason: string | null;
@@ -98,6 +170,71 @@ export const issueTimeline = pgTable(
     seq: serial("seq").notNull(),
   },
   (t) => [index("issue_timeline_issue_idx").on(t.issueId, t.seq)],
+);
+
+/**
+ * The agent's session tied to an issue: born when the issue is delegated (create, edit, column, mention, ask,
+ * the agent's own tool) and moving with the run that serves the request. `stale` is worked out when read (an
+ * open session with no activity for too long).
+ */
+export const issueSessions = pgTable(
+  "issue_sessions",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    issueId: text("issue_id")
+      .notNull()
+      .references(() => issues.id, { onDelete: "cascade" }),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    state: text("state", {
+      enum: ["pending", "active", "awaiting_input", "complete", "error", "canceled"],
+    }).notNull(),
+    /** What opened it: create, assign, column, mention, ask, agent. */
+    trigger: text("trigger", { enum: ["create", "assign", "column", "mention", "ask", "agent"] }).notNull(),
+    /** The person who delegated (null when the agent took the issue itself). */
+    requestedBy: text("requested_by"),
+    /** The conversation the agent works in: the delegator's DM (or the channel of the agent's run). */
+    channelId: text("channel_id"),
+    /** The request's message: the run that serves it is this session's. */
+    messageId: text("message_id"),
+    runId: text("run_id"),
+    reason: text("reason"),
+    /** The delegation limit in force when the session started. */
+    brief: jsonb("brief").$type<Record<string, string>>(),
+    /** The session's spending cap (copied from the issue when it starts); without it only the agent's month. */
+    capUsd: doublePrecision("cap_usd"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    endedAt: ts("ended_at"),
+  },
+  (t) => [
+    index("issue_sessions_issue_idx").on(t.issueId, t.createdAt),
+    index("issue_sessions_run_idx").on(t.runId),
+    index("issue_sessions_message_idx").on(t.messageId),
+    index("issue_sessions_requester_idx").on(t.workspaceId, t.requestedBy),
+  ],
+);
+
+/** "Blocked by": `blockedId` only moves after `blockerId`. No cycle (checked when written). */
+export const issueBlocks = pgTable(
+  "issue_blocks",
+  {
+    workspaceId: workspace(),
+    blockerId: text("blocker_id")
+      .notNull()
+      .references(() => issues.id, { onDelete: "cascade" }),
+    blockedId: text("blocked_id")
+      .notNull()
+      .references(() => issues.id, { onDelete: "cascade" }),
+    createdBy: jsonb("created_by").$type<Actor>().notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("issue_blocks_pair_uq").on(t.blockerId, t.blockedId),
+    index("issue_blocks_blocked_idx").on(t.blockedId),
+  ],
 );
 
 // ---- Routines ----

@@ -99,7 +99,7 @@ export function dbAccess(db: Db): SearchAccess {
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: a raw row of db.execute
-function rowsOf(result: unknown): Record<string, any>[] {
+export function rowsOf(result: unknown): Record<string, any>[] {
   if (Array.isArray(result)) return result;
   return (result as { rows?: Record<string, unknown>[] }).rows ?? [];
 }

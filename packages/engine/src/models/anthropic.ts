@@ -53,6 +53,8 @@ function toParam(m: ModelMessage): Anthropic.MessageParam {
         };
       case "search_result":
         return searchResultParam(c);
+      case "image":
+        return { type: "image", source: { type: "base64", media_type: c.mediaType, data: c.data } };
       default: {
         const _exhaustive: never = c;
         return _exhaustive;

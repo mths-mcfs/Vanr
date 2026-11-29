@@ -43,6 +43,13 @@
       "when": 1795865196785,
       "tag": "0005_confined_lessons_and_free_channel_names",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795913448433,
+      "tag": "0006_issue_delegates_sessions_fields",
+      "breakpoints": true
     }
   ]
 }

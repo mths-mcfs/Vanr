@@ -21,6 +21,8 @@
 // "verdicts"), answers the JSON: passes every deliverable and fails the ones with [[reject]] in the
 // evidence. Without this an assignment never closes without a key (development and E2E). [[fail]] and
 // [[silent]] in the evidence work as anywhere else.
+// The check of an issue's criteria ({"checks":), the spec ({"spec":) and the triage ({"triage":) also
+// answer JSON, with the rules of `checksFor`, `specFor` and `triageFor`.
 // The speech has no ids or directives: without an Anthropic key, this provider is the one answering the
 // people who use the product.
 // Token usage is estimated at 4 characters per token.
@@ -118,6 +120,71 @@ function verdictsFor(prompt: string): string {
   return JSON.stringify({ verdicts });
 }
 
+/**
+ * The check of an issue's criteria: one verdict per "## Criterion <id>:", with the same rule. With a
+ * screenshot attached as an image, the reason says how many it saw (that is how a test knows the image
+ * arrived).
+ */
+function checksFor(prompt: string, images: number): string {
+  const checks = prompt
+    .split(/^## Criterion /m)
+    .slice(1)
+    .map((block) => {
+      const passes = !block.includes("[[reject]]");
+      const seen = images > 0 ? ` Saw ${images} screenshot(s).` : "";
+      return {
+        id: block.slice(0, block.indexOf(":")).trim(),
+        passes,
+        reason: `${passes ? "The evidence shows the criterion." : "The evidence does not show the criterion."}${seen}`,
+      };
+    });
+  return JSON.stringify({ checks });
+}
+
+/**
+ * The fake spec: the title is the conversation's first line, the criteria are the "- " lines and the
+ * sub-issues the "* " lines (each with the "- " lines right under it).
+ */
+function specFor(prompt: string): string {
+  const body = /<conversation>\n?([\s\S]*?)<\/conversation>/.exec(prompt)?.[1] ?? prompt;
+  const lines = body.split("\n").map((l) => l.replace(/^[^:\n]{1,80}:\s*/, "").trim());
+  const first = lines.find((l) => l && !/^[-*]\s/.test(l)) ?? "Issue";
+  const criteria: string[] = [];
+  const subIssues: { title: string; criteria: string[] }[] = [];
+  for (const raw of body.split("\n")) {
+    const l = raw.trim();
+    const sub = /^\*\s+(.+)/.exec(l);
+    const crit = /^-\s+(.+)/.exec(l);
+    if (sub?.[1]) subIssues.push({ title: sub[1].trim(), criteria: [] });
+    else if (crit?.[1]) (subIssues.at(-1)?.criteria ?? criteria).push(crit[1].trim());
+  }
+  return JSON.stringify({
+    spec: { title: first.slice(0, 80), description: `From the conversation: ${first}`, criteria, subIssues },
+  });
+}
+
+/**
+ * The fake triage: "urgent" or "down" in the text make it urgent, "bug", "error" or "broken" make it high;
+ * the labels in use whose name shows in the text go in; the first agent whose role shows in the text is the
+ * delegate.
+ */
+function triageFor(prompt: string): string {
+  const issue = (/<issue>([\s\S]*?)<\/issue>/.exec(prompt)?.[1] ?? "").toLowerCase();
+  const labelsLine = /^Labels in use: (.*)$/m.exec(prompt)?.[1] ?? "";
+  const labels =
+    labelsLine === "(none)" ? [] : labelsLine.split(", ").filter((l) => issue.includes(l.toLowerCase()));
+  const agents = [...(/^Agents: (.*)$/m.exec(prompt)?.[1] ?? "").matchAll(/(\S+) \(([^,]+), ([^)]+)\)/g)];
+  const delegate = agents.find((a) => a[3] && issue.includes(a[3].toLowerCase()))?.[1] ?? null;
+  const priority = /urgent|down/.test(issue) ? "urgent" : /bug|error|broken/.test(issue) ? "high" : "medium";
+  const reason =
+    priority === "urgent"
+      ? "The text says something is urgent or down."
+      : priority === "high"
+        ? "The text describes an error."
+        : "Nothing in the text asks for hurry.";
+  return JSON.stringify({ triage: { priority, labels, delegate, reason } });
+}
+
 const DEBATE_RE = /\[\[debate:([^\]]+)\]\]/;
 
 function planFor(req: ModelRequest, defaultDelay: number): Plan {
@@ -170,6 +237,12 @@ function planFor(req: ModelRequest, defaultDelay: number): Plan {
   if (text.includes("[[silent]]")) return { text: "", calls: [], delayMs, fail: false };
   if (req.system.includes('{"verdicts":'))
     return { text: verdictsFor(text), calls: [], delayMs, fail: false };
+  if (req.system.includes('{"checks":')) {
+    const images = last?.content.filter((c) => c.type === "image").length ?? 0;
+    return { text: checksFor(text, images), calls: [], delayMs, fail: false };
+  }
+  if (req.system.includes('{"spec":')) return { text: specFor(text), calls: [], delayMs, fail: false };
+  if (req.system.includes('{"triage":')) return { text: triageFor(text), calls: [], delayMs, fail: false };
   // A debate turn with a position scripted in the instructions: `[[debate:X|Y]]` answers X in round 0
   // and Y from round 1 on (the last item holds for the following rounds).
   const debate = DEBATE_RE.exec(req.system);

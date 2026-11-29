@@ -31,11 +31,13 @@ import {
   visibleFilesSql,
 } from "../drive";
 import { HttpError } from "../http";
+import { sessionForRun } from "../issue-sessions";
 import {
   columnsOf,
   createIssue,
   issueNumberSeenBy,
   notifyComment,
+  publishIssue,
   updateIssue,
   visibleIssuesSql,
 } from "../issues";
@@ -543,7 +545,8 @@ const listIssues = defineStored({
 
 const createIssueTool = defineStored({
   name: "create_issue",
-  description: "Create an issue (task) with acceptance criteria. Assign it to yourself to work on it.",
+  description:
+    "Create an issue (task) with acceptance criteria. Delegate it to yourself to work on it now (the person asking stays the assignee).",
   effect: "K1",
   input: z.object({
     title: z.string().trim().min(1).max(300),
@@ -560,12 +563,24 @@ const createIssueTool = defineStored({
         description: input.description,
         criteria: input.criteria,
         priority: input.priority,
-        assignee: input.assignToMe ? self(ctx) : null,
+        // The agent is the delegate; whoever asked is the assignee.
+        assignee: input.assignToMe ? requester(ctx) : null,
+        delegate: input.assignToMe ? self(ctx) : null,
         channelId: ctx.channel.id,
         source: { kind: "agent", id: ctx.agent.id },
         author: self(ctx),
       }),
     );
+    if (input.assignToMe) {
+      await sessionForRun(ctx.deps, {
+        issue: row,
+        agentId: ctx.agent.id,
+        runId: ctx.runId,
+        channelId: ctx.channel.id,
+        requestedBy: ctx.trigger?.authorId ?? null,
+      });
+      await publishIssue(ctx.deps, row.id);
+    }
     await ctx.recordAction({
       kind: "issue_opened",
       target: { type: "issue", id: row.id, number: row.number, title: row.title },

@@ -1,0 +1,495 @@
+// The agent's session tied to an issue. Delegating opens a session; it moves with the run that serves the
+// request: `pending` (request posted) → `active` (run going) ⇄ `awaiting_input` (a question or an approval)
+// → `complete`, `error` or `canceled`. `stale` is worked out when read: an open session with no news (a step,
+// the run's ping or a change) for STALE_MS.
+//
+// Whoever sees the issue sees the session's state (the board shows it). Its activities come from the run's
+// steps and show only to whoever reads the session's conversation: the delegator's DM doesn't leak.
+import type { DelegationLimit, IssueSession, IssueSessionState, IssueSessionTrigger } from "@vanr/contract";
+import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import type { BudgetScope } from "@vanr/engine/usage";
+import { activitiesFromSteps, type StoredStep } from "@vanr/engine/work-state";
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import type { AgentRow } from "./agents";
+import { canReadChannel, channelInWorkspace, openDm } from "./channels";
+import type { AppDeps } from "./context";
+import { conflict, notFound } from "./http";
+import { columnsOf, type IssueRow, type IssueViewer, publishIssue, visibleIssuesSql } from "./issues";
+import { log } from "./logger";
+import { postMessage } from "./messages";
+import { requireCanTalk } from "./runners/plans";
+
+const { budgetCounters, issueSessions, issues, messageDispatches, runs, runEvents } = schema;
+export type SessionRow = typeof issueSessions.$inferSelect;
+type StoredState = SessionRow["state"];
+
+/** Open with no news for 30 min: stopped (the process that ran it fell or hung). */
+export const STALE_MS = 30 * 60_000;
+const OPEN: readonly StoredState[] = ["pending", "active", "awaiting_input"];
+const isOpen = (s: StoredState) => OPEN.includes(s);
+
+const DELEGATION_LABELS: [keyof DelegationLimit, string][] = [
+  ["objective", "Objective"],
+  ["scope", "Scope"],
+  ["actions", "Allowed actions"],
+  ["constraints", "Constraints"],
+  ["escalate", "When to escalate"],
+];
+
+/** The delegation limit without empty fields; `null` when nothing is left. */
+export function cleanDelegation(d: DelegationLimit | null | undefined): Record<string, string> | null {
+  if (!d) return null;
+  const out: Record<string, string> = {};
+  for (const [k] of DELEGATION_LABELS) {
+    const v = d[k]?.trim();
+    if (v) out[k] = v;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** The request the agent reads: the title, the description, the criteria and the delegation limit. */
+export function sessionBrief(issue: IssueRow, delegation: Record<string, string> | null): string {
+  const criteria = issue.criteria.map((x) => `- [${x.done ? "x" : " "}] ${x.text}`).join("\n");
+  const limit = delegation
+    ? [
+        "Delegation limit (stay inside it; ask before going beyond):",
+        ...DELEGATION_LABELS.filter(([k]) => delegation[k]).map(([k, label]) => `${label}: ${delegation[k]}`),
+      ].join("\n")
+    : "";
+  return [`#${issue.number} ${issue.title}`, issue.description.trim(), criteria, limit]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** Whether the agent has an open session on the issue. */
+export async function hasOpenSession(db: Db, issueId: string, agentId: string): Promise<boolean> {
+  const [open] = await db
+    .select({ id: issueSessions.id })
+    .from(issueSessions)
+    .where(
+      and(
+        eq(issueSessions.issueId, issueId),
+        eq(issueSessions.agentId, agentId),
+        inArray(issueSessions.state, [...OPEN]),
+      ),
+    );
+  return !!open;
+}
+
+/**
+ * Delegates the issue and starts the work: opens the session, posts the request in the delegator's DM with the
+ * agent and hands the message to the runtime. Whoever delegates has to be able to talk to the agent; a done or
+ * canceled issue gets no new session. An open session of the same agent on the issue is replaced by the new one.
+ */
+export async function startSession(
+  deps: AppDeps,
+  input: {
+    issue: IssueRow;
+    agent: AgentRow;
+    trigger: IssueSessionTrigger;
+    by: IssueViewer;
+    delegation?: Record<string, string> | null;
+  },
+): Promise<SessionRow> {
+  const { db } = deps;
+  const { issue, agent, by } = input;
+  if (agent.archivedAt) throw notFound("Agent not found");
+  await requireCanTalk(db, agent, by.userId);
+  const cols = await columnsOf(db, issue.workspaceId);
+  const stage = cols.find((c) => c.id === issue.columnId)?.stage;
+  if (stage === "done" || stage === "canceled")
+    throw conflict("issue.closed", "This issue is closed: reopen it before delegating");
+  const at = deps.now();
+  await db
+    .update(issueSessions)
+    .set({ state: "canceled", reason: "replaced", updatedAt: at, endedAt: at })
+    .where(
+      and(
+        eq(issueSessions.issueId, issue.id),
+        eq(issueSessions.agentId, agent.id),
+        inArray(issueSessions.state, [...OPEN]),
+      ),
+    );
+  const channelId = await openDm(db, {
+    workspaceId: by.workspaceId,
+    userId: by.userId,
+    other: { type: "agent", id: agent.id },
+  });
+  const channel = await channelInWorkspace(db, by.workspaceId, channelId);
+  if (!channel) throw notFound("Channel not found");
+  const brief = input.delegation === undefined ? cleanDelegation(issue.delegation) : input.delegation;
+  const [row] = await db
+    .insert(issueSessions)
+    .values({
+      id: newId("ises"),
+      workspaceId: issue.workspaceId,
+      issueId: issue.id,
+      agentId: agent.id,
+      state: "pending",
+      trigger: input.trigger,
+      requestedBy: by.userId,
+      channelId,
+      brief,
+      capUsd: issue.sessionCapUsd,
+      createdAt: at,
+      updatedAt: at,
+    })
+    .returning();
+  if (!row) throw new Error("session insert returned nothing");
+  const { message } = await postMessage(deps, {
+    workspaceId: by.workspaceId,
+    channel,
+    author: { type: "person", id: by.userId },
+    body: sessionBrief(issue, brief),
+    clientId: `issue-work:${row.id}`,
+    meta: { workedIssue: { issueId: issue.id, number: issue.number, sessionId: row.id } },
+  });
+  const [withMessage] = await db
+    .update(issueSessions)
+    .set({ messageId: message.id })
+    .where(eq(issueSessions.id, row.id))
+    .returning();
+  await publishIssue(deps, issue.id);
+  try {
+    await deps.runtime.onPersonMessage({ workspaceId: by.workspaceId, channel, message });
+  } catch (err) {
+    log.error("runtime.route_failed", { messageId: message.id, err });
+    // A run that took the message before the failure serves the request and settles the session at its end.
+    // With none, nothing will: the session doesn't stay pending with no run behind it.
+    const taken = await db
+      .select({ agentId: messageDispatches.agentId })
+      .from(messageDispatches)
+      .where(
+        and(
+          eq(messageDispatches.messageId, message.id),
+          inArray(messageDispatches.state, ["claimed", "handled"]),
+        ),
+      );
+    if (taken.length === 0)
+      await syncSessions(deps, {
+        workspaceId: by.workspaceId,
+        runId: null,
+        messageIds: [message.id],
+        phase: "failed",
+        reason: "interrupted",
+      });
+  }
+  return withMessage ?? row;
+}
+
+/** The agent took the issue itself in the middle of a run (its tool): the session is that run's. */
+export async function sessionForRun(
+  deps: AppDeps,
+  input: { issue: IssueRow; agentId: string; runId: string; channelId: string; requestedBy: string | null },
+): Promise<void> {
+  if (await hasOpenSession(deps.db, input.issue.id, input.agentId)) return;
+  const at = deps.now();
+  await deps.db.insert(issueSessions).values({
+    id: newId("ises"),
+    workspaceId: input.issue.workspaceId,
+    issueId: input.issue.id,
+    agentId: input.agentId,
+    state: "active",
+    trigger: "agent",
+    requestedBy: input.requestedBy,
+    channelId: input.channelId,
+    runId: input.runId,
+    brief: cleanDelegation(input.issue.delegation),
+    capUsd: input.issue.sessionCapUsd,
+    createdAt: at,
+    updatedAt: at,
+  });
+}
+
+export type RunPhase = "running" | "waiting" | "done" | "failed" | "canceled";
+
+const PHASE_STATE: Record<RunPhase, StoredState> = {
+  running: "active",
+  waiting: "awaiting_input",
+  done: "complete",
+  failed: "error",
+  canceled: "canceled",
+};
+
+/**
+ * The run changed phase: its open sessions (by `runId`) or those of the request messages it took (`messageIds`)
+ * move with it. Only an open session changes: one already over (or replaced) stays as it is. With no run (the
+ * agent didn't even start: budget, audience, personal plan) the session closes with the reason.
+ */
+export async function syncSessions(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    runId: string | null;
+    messageIds?: readonly string[];
+    /** Also the sessions already tied to the run (not only the messages'). Default: yes. */
+    wholeRun?: boolean;
+    phase: RunPhase;
+    reason?: string | null;
+  },
+): Promise<void> {
+  const ids = [...(input.messageIds ?? [])];
+  const match = or(
+    input.runId && input.wholeRun !== false ? eq(issueSessions.runId, input.runId) : undefined,
+    ids.length ? inArray(issueSessions.messageId, ids) : undefined,
+  );
+  if (!match) return;
+  const state = PHASE_STATE[input.phase];
+  const at = deps.now();
+  const ended = !isOpen(state);
+  const changed = await deps.db
+    .update(issueSessions)
+    .set({
+      state,
+      ...(input.runId ? { runId: input.runId } : {}),
+      reason: input.reason ?? null,
+      updatedAt: at,
+      ...(ended ? { endedAt: at } : {}),
+    })
+    .where(
+      and(
+        eq(issueSessions.workspaceId, input.workspaceId),
+        inArray(issueSessions.state, [...OPEN]),
+        // A session of another run doesn't change: one served by an earlier run keeps its own.
+        input.runId ? or(isNull(issueSessions.runId), eq(issueSessions.runId, input.runId)) : undefined,
+        match,
+      ),
+    )
+    .returning({ issueId: issueSessions.issueId });
+  for (const issueId of new Set(changed.map((c) => c.issueId))) await publishIssue(deps, issueId);
+}
+
+/** The issue left the agent (delegate changed or taken away): its open sessions end. */
+export async function endSessionsOf(deps: AppDeps, issueId: string, keepAgentId: string | null) {
+  const at = deps.now();
+  await deps.db
+    .update(issueSessions)
+    .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
+    .where(
+      and(
+        eq(issueSessions.issueId, issueId),
+        inArray(issueSessions.state, [...OPEN]),
+        keepAgentId ? sql`${issueSessions.agentId} <> ${keepAgentId}` : undefined,
+      ),
+    );
+}
+
+/** With no cap on the issue, the scope only adds up the session's cost in the ledger. */
+const NO_CAP_USD = 1_000_000_000;
+
+export const sessionScope = (s: { id: string; capUsd: number | null }): BudgetScope => ({
+  kind: "issue_session",
+  id: s.id,
+  limitUsd: s.capUsd ?? NO_CAP_USD,
+  period: "total",
+});
+
+/** The open session this run serves: its calls reserve and add up in it. */
+export async function sessionScopeOfRun(
+  deps: Pick<AppDeps, "db">,
+  runId: string,
+): Promise<BudgetScope | null> {
+  const [s] = await deps.db
+    .select({ id: issueSessions.id, capUsd: issueSessions.capUsd })
+    .from(issueSessions)
+    .where(and(eq(issueSessions.runId, runId), inArray(issueSessions.state, [...OPEN])))
+    .limit(1);
+  return s ? sessionScope(s) : null;
+}
+
+/** What each session spent in the ledger (every call of its runs, consultations included). */
+async function spentBySession(db: Db, ids: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (ids.length === 0) return out;
+  const rows = await db
+    .select({ scope: budgetCounters.scope, spent: budgetCounters.spentMicros })
+    .from(budgetCounters)
+    .where(
+      and(
+        inArray(
+          budgetCounters.scope,
+          ids.map((id) => `issue_session:${id}`),
+        ),
+        eq(budgetCounters.period, "total"),
+      ),
+    );
+  for (const r of rows) out.set(r.scope.slice("issue_session:".length), Number(r.spent) / 1e6);
+  return out;
+}
+
+interface RunInfo {
+  cost: number;
+  ping: Date | null;
+  lastStep: Date | null;
+}
+
+async function runInfo(db: Db, runIds: string[]): Promise<Map<string, RunInfo>> {
+  const out = new Map<string, RunInfo>();
+  if (runIds.length === 0) return out;
+  const rows = await db
+    .select({
+      id: runs.id,
+      cost: runs.costUsd,
+      ping: runs.lastPingAt,
+      lastStep: sql<
+        string | null
+      >`(select max(${runEvents.createdAt}) from ${runEvents} where ${runEvents.runId} = ${runs.id})`,
+    })
+    .from(runs)
+    .where(inArray(runs.id, runIds));
+  for (const r of rows)
+    out.set(r.id, { cost: r.cost, ping: r.ping, lastStep: r.lastStep ? new Date(r.lastStep) : null });
+  return out;
+}
+
+const latest = (...ds: (Date | null | undefined)[]) =>
+  new Date(Math.max(...ds.map((d) => (d ? d.getTime() : 0))));
+
+/** The state shown: the stored one, or `stale` when the open session went without news. */
+function shownState(row: SessionRow, last: Date, now: Date): IssueSessionState {
+  if ((row.state === "active" || row.state === "pending") && now.getTime() - last.getTime() > STALE_MS)
+    return "stale";
+  return row.state;
+}
+
+export async function toSessions(
+  deps: AppDeps,
+  rows: SessionRow[],
+  issueOf: Map<string, { number: number; title: string }>,
+): Promise<IssueSession[]> {
+  const info = await runInfo(deps.db, [...new Set(rows.flatMap((r) => (r.runId ? [r.runId] : [])))]);
+  const spent = await spentBySession(
+    deps.db,
+    rows.map((r) => r.id),
+  );
+  const now = deps.now();
+  return rows.map((r) => {
+    const run = r.runId ? info.get(r.runId) : undefined;
+    const last = latest(r.updatedAt, run?.ping, run?.lastStep);
+    const issue = issueOf.get(r.issueId);
+    return {
+      id: r.id,
+      issueId: r.issueId,
+      issueNumber: issue?.number ?? 0,
+      issueTitle: issue?.title ?? "",
+      agentId: r.agentId,
+      state: shownState(r, last, now),
+      trigger: r.trigger,
+      requestedBy: r.requestedBy,
+      channelId: r.channelId,
+      runId: r.runId,
+      reason: r.reason,
+      brief: r.brief,
+      createdAt: r.createdAt.toISOString(),
+      updatedAt: r.updatedAt.toISOString(),
+      lastActivityAt: last.toISOString(),
+      endedAt: r.endedAt?.toISOString() ?? null,
+      // A session from before the ledger counted per session: the cost is the run's.
+      costUsd: spent.get(r.id) ?? run?.cost ?? 0,
+      capUsd: r.capUsd,
+    };
+  });
+}
+
+/** The latest session of each issue (for the board and `toIssues`); the rows are issues the reader sees. */
+export async function latestSessions(
+  deps: AppDeps,
+  issueRows: IssueRow[],
+): Promise<Map<string, IssueSession>> {
+  const out = new Map<string, IssueSession>();
+  if (issueRows.length === 0) return out;
+  const rows = await deps.db
+    .selectDistinctOn([issueSessions.issueId])
+    .from(issueSessions)
+    .where(
+      inArray(
+        issueSessions.issueId,
+        issueRows.map((r) => r.id),
+      ),
+    )
+    .orderBy(issueSessions.issueId, desc(issueSessions.createdAt), desc(issueSessions.id));
+  const meta = new Map(issueRows.map((r) => [r.id, { number: r.number, title: r.title }]));
+  for (const s of await toSessions(deps, rows, meta)) out.set(s.issueId, s);
+  return out;
+}
+
+/** The activities of the session's run, for whoever reads its conversation; `null` for the others. */
+async function activitiesFor(
+  deps: AppDeps,
+  viewer: IssueViewer,
+  s: IssueSession,
+): Promise<IssueSession["activities"]> {
+  if (!s.channelId) return null;
+  const readable = await canReadChannel(deps.db, { ...viewer, channelId: s.channelId });
+  if (!readable) return null;
+  if (!s.runId) return [];
+  const steps = await deps.db
+    .select()
+    .from(runEvents)
+    .where(eq(runEvents.runId, s.runId))
+    .orderBy(asc(runEvents.seq));
+  const stored: StoredStep[] = steps.map((x) => ({
+    seq: x.seq,
+    kind: x.kind,
+    at: x.createdAt.toISOString(),
+    data: x.data as StoredStep["data"],
+  }));
+  return activitiesFromSteps(s.runId, stored, s.state === "error").map((a) => ({
+    kind: a.kind,
+    runId: a.runId,
+    seq: a.seq,
+    at: a.at,
+    ...(a.text !== undefined ? { text: a.text } : {}),
+    ...(a.tool !== undefined ? { tool: a.tool } : {}),
+    ...(a.ok !== undefined ? { ok: a.ok } : {}),
+  }));
+}
+
+/** The sessions of an issue the person sees, newest first, with the activities they may see. */
+export async function sessionsOfIssue(
+  deps: AppDeps,
+  viewer: IssueViewer,
+  issue: IssueRow,
+): Promise<IssueSession[]> {
+  const rows = await deps.db
+    .select()
+    .from(issueSessions)
+    .where(eq(issueSessions.issueId, issue.id))
+    .orderBy(desc(issueSessions.createdAt), desc(issueSessions.id))
+    .limit(50);
+  const list = await toSessions(
+    deps,
+    rows,
+    new Map([[issue.id, { number: issue.number, title: issue.title }]]),
+  );
+  for (const s of list) s.activities = await activitiesFor(deps, viewer, s);
+  return list;
+}
+
+/**
+ * "My sessions": the ones the person delegated and those of the issues they are the assignee of, among the
+ * issues they still see (one of a channel they left drops out). All the open ones; of the ended, the latest 50.
+ */
+export async function mySessions(deps: AppDeps, viewer: IssueViewer): Promise<IssueSession[]> {
+  const mine = or(
+    eq(issueSessions.requestedBy, viewer.userId),
+    sql`${issues.assignee} @> ${JSON.stringify({ type: "person", id: viewer.userId })}::jsonb`,
+  );
+  const query = (state: ReturnType<typeof inArray>, limit: number) =>
+    deps.db
+      .select({ s: issueSessions, number: issues.number, title: issues.title })
+      .from(issueSessions)
+      .innerJoin(issues, eq(issues.id, issueSessions.issueId))
+      .where(and(eq(issueSessions.workspaceId, viewer.workspaceId), visibleIssuesSql(viewer), mine, state))
+      .orderBy(desc(issueSessions.updatedAt))
+      .limit(limit);
+  const open = await query(inArray(issueSessions.state, [...OPEN]), 200);
+  const closed = await query(notInArray(issueSessions.state, [...OPEN]), 50);
+  const all = [...open, ...closed];
+  return toSessions(
+    deps,
+    all.map((x) => x.s),
+    new Map(all.map((x) => [x.s.issueId, { number: x.number, title: x.title }])),
+  );
+}

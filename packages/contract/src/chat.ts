@@ -156,7 +156,8 @@ export interface MessageMeta {
   delegation?: { agentId: string };
   /** The agent joined the conversation on its own (nobody called it: it came through `autoAnswer`). */
   joined?: boolean;
-  workedIssue?: { issueId: string; number: number };
+  /** The request of an agent session on an issue (`sessionId`: the session it opened). */
+  workedIssue?: { issueId: string; number: number; sessionId?: string };
   claimedIssue?: { issueId: string; number: number };
   bodyTemplate?: string;
   templateVars?: Record<string, string | number>;

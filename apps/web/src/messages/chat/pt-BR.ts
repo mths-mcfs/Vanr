@@ -84,6 +84,7 @@ export default {
   "template.harness.no_environment": "{harness} precisa antes de um runner pareado.",
   "template.run.assignmentBudgetExhausted": "Parei porque este assignment ficou sem orçamento.",
   "template.run.channelBudgetExhausted": "Parei porque este canal gastou o orçamento do mês.",
+  "template.run.sessionBudgetExhausted": "Parei porque o teto de gasto por sessão desta tarefa acabou.",
   "template.run.budgetExhausted": "Parei porque gastei meu orçamento do mês.",
   "template.run.failed": "Não consegui terminar isto ({code}).",
 
