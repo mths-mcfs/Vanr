@@ -59,7 +59,7 @@ const labels = z.array(z.string().trim().min(1).max(40)).max(20);
 /** A short number as the URL carries it: digits only, no sign, no leading zero. */
 const issueSeq = /^[1-9][0-9]{0,9}$/;
 /** The issue number is a Postgres integer: anything above it can't be one. */
-const ISSUE_SEQ_MAX = 2_147_483_647;
+export const ISSUE_SEQ_MAX = 2_147_483_647;
 
 export const createIssueBody = z
   .object({
