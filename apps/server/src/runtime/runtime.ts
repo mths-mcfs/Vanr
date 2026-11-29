@@ -247,7 +247,6 @@ export interface RunLimits {
    * with the same key and the same payload doesn't run again on the retry.
    */
   effectKey?: string;
-  /** A routine's test run or review mode (the tools read it; see `RoutineMode`). */
   mode?: RoutineMode;
 }
 

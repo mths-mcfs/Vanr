@@ -109,7 +109,6 @@ export interface ToolContext {
    * destination) with the same payload runs only once: the retry gets the recorded result.
    */
   effectKey?: string;
-  /** A routine's test run or review mode. */
   routineMode?: RoutineMode;
   /** Delegates to another agent (the runtime injects it, because it needs to call the model). */
   delegate(target: AgentRow, question: string): Promise<string>;
@@ -1090,7 +1089,6 @@ export interface RoutineMode {
 export const writesOrLeaves = (plan: { effect: EffectClass; destination: Destination }) =>
   plan.effect !== "K0" || plan.destination.kind === "external";
 
-/** The answer to the model in a test run: nothing was done, and what would happen in a real run. */
 function simulated(decision: GateDecision["kind"], title: string): string {
   const would =
     decision === "deny" ? "be refused" : decision === "ask" ? "wait for a person to approve, then do" : "do";

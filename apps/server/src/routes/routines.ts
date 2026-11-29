@@ -121,7 +121,6 @@ const testBody = z
   .strict() satisfies z.ZodType<RoutineTestBody>;
 const replayBody = z.object({ key: z.string().trim().min(1).max(200).optional() }).strict();
 
-/** The request's triggers: `triggers`, or `[trigger]`; neither, null. */
 const triggersFrom = (input: { trigger?: RoutineTrigger; triggers?: RoutineTrigger[] }) =>
   input.triggers ?? (input.trigger ? [input.trigger] : null);
 
@@ -290,7 +289,6 @@ const defaultName = (prompt: string) => {
   return line.length > 60 ? `${line.slice(0, 59)}…` : line || "Routine";
 };
 
-/** The content with the fields that came over it (triggers sent replace the whole list). */
 const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineContent => ({
   name: patch.name !== undefined ? patch.name || defaultName(patch.prompt ?? base.prompt) : base.name,
   prompt: patch.prompt ?? base.prompt,
@@ -300,7 +298,6 @@ const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineCon
   policy: patch.policy ? { ...base.policy, ...patch.policy } : base.policy,
 });
 
-/** The draft's content, without who saved it. */
 function draftContent(row: RoutineRow): RoutineContent | null {
   const d = draftOf(row);
   if (!d) return null;
@@ -425,7 +422,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
-  // The draft: keeps the edit without publishing it; a test run can run it.
   app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -449,7 +445,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
-  // Publishing the draft: it becomes the new version (the rules of turning on hold as in a PATCH).
+  // Publishing the draft follows a PATCH's rules for turning on.
   app.post(`${WORKSPACE}/routines/:routineId/publish`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -503,8 +499,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
-  // A test run: runs the draft (or the published version) with an example of what the trigger would bring; the
-  // writes don't run and the history shows what would be done.
+  // Runs the draft (or the published version) on an example payload; writes only become "would do".
   app.post(`${WORKSPACE}/routines/:routineId/test`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -529,7 +524,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     });
   });
 
-  // A replay: again, with the chosen run's payload, on the published version.
+  // Replays a run's payload on the published version.
   app.post(`${WORKSPACE}/routines/:routineId/runs/:runId/replay`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");

@@ -977,7 +977,6 @@ const updateRoutineTool = defineStored({
           { type: "agent", id: ctx.agent.id },
         );
       } catch (err) {
-        // On without a next time (a "once" that passed, a series that ended) it would never run.
         if (err instanceof HttpError && err.code.startsWith("rule."))
           throw new ToolInputError("That routine has no future run: give it a new schedule to turn it on");
         throw err;

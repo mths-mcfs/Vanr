@@ -133,7 +133,6 @@ describe("a test run and the draft against the published version", () => {
       expect(run?.channelId).toBe(await dmOf(workspaceId, ana.user.id, lia.id));
       // The example goes in marked as outside content, as a webhook's body would.
       expect(run?.payload).toMatchObject({ untrusted: expect.stringContaining("test sample") });
-      // The real run writes.
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       await settle();
       expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["Tested"]);

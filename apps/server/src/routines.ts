@@ -178,7 +178,7 @@ export const targetSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("conversation") }),
 ]) satisfies z.ZodType<RoutineTarget>;
 
-/** A timed trigger: only one per routine (the `nextFireAt` is its). */
+/** Only one per routine (`nextFireAt` is its). */
 export const isTimed = (t: RoutineTrigger): t is Extract<RoutineTrigger, { kind: "schedule" | "once" }> =>
   t.kind === "schedule" || t.kind === "once";
 
@@ -206,14 +206,12 @@ export function triggerOf(row: Pick<RoutineRow, "id" | "trigger">): RoutineTrigg
   return parsed.data;
 }
 
-/** All the saved triggers: the first and the others, each read through its schema. */
 export function triggersOf(row: Pick<RoutineRow, "id" | "trigger" | "extraTriggers">): RoutineTrigger[] {
   const parsed = z.array(triggerSchema).safeParse(row.extraTriggers ?? []);
   if (!parsed.success) throw new Error(`routine ${row.id} has an invalid trigger`);
   return [triggerOf(row), ...parsed.data];
 }
 
-/** The list as it is saved: the first in `trigger`, the rest in `extra_triggers`. */
 export function splitTriggers(list: RoutineTrigger[]): {
   trigger: Record<string, unknown>;
   extraTriggers: Record<string, unknown>[];
@@ -278,7 +276,6 @@ export function seriesRule(rule: RecurrenceRule, anchor: Date): RecurrenceRule {
 export const anchorOf = (row: Pick<RoutineRow, "createdAt" | "scheduleFrom">) =>
   row.scheduleFrom ?? row.createdAt;
 
-/** The routine's next time (its timed trigger's, if it has one). */
 export const nextRunOf = (list: RoutineTrigger[], after: Date, anchor: Date) => {
   const t = timedTrigger(list);
   return t ? nextRunFor(t, after, anchor) : null;
@@ -356,7 +353,6 @@ async function visiblyRunning(
   return new Set(rows.map((r) => r.routineId));
 }
 
-/** The triggers as the screen sees them: the email one says whether the mailbox is still connected. */
 async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, RoutineTrigger[]>> {
   const ids = rows.flatMap((r) => {
     const t = emailTrigger(triggersOf(r));
@@ -381,7 +377,6 @@ async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, R
   return out;
 }
 
-/** The published content of the routine (what a version holds). */
 export const contentOf = (row: RoutineRow): RoutineContent => ({
   name: row.name,
   prompt: row.prompt,
@@ -391,7 +386,7 @@ export const contentOf = (row: RoutineRow): RoutineContent => ({
   policy: policyOf(row),
 });
 
-/** The saved draft, its triggers, target and rules read through their schemas (a bad one reads as none). */
+/** The saved draft; one that fails its schemas reads as none. */
 export function draftOf(row: Pick<RoutineRow, "draft">): RoutineDraft | null {
   const d = row.draft as Partial<RoutineDraft> | null;
   if (!d) return null;
@@ -601,7 +596,6 @@ export interface Fire {
   scheduledFor?: Date | null;
   context?: RoutineContext;
   params?: Record<string, string | number>;
-  /** A replay: the execution the payload came from. */
   replayOf?: string;
 }
 
@@ -889,7 +883,6 @@ async function askedExplicitly(deps: AppDeps, run: ExecutionRow): Promise<boolea
   return trigger === "manual" || trigger === "once" || trigger === "test" || trigger === "replay";
 }
 
-/** The routine with the draft's content over it (a test run of the draft runs with it). */
 function withDraft(row: RoutineRow): RoutineRow {
   const d = draftOf(row);
   if (!d) return row;
@@ -1813,8 +1806,6 @@ export async function canSeeRoutine(deps: AppDeps, me: WorkspaceMember, row: Rou
   return target.kind === "file" || target.kind === "debate";
 }
 
-// ---- Editing, versions and the draft ----
-
 /**
  * Turning on needs a next time: a "once" that already passed and a series that ended (`until`, `count`) would stay
  * on without ever running. A routine without a timed trigger (event, email, webhook) has none.
@@ -1884,7 +1875,6 @@ export interface RoutineEdit {
   /** Different triggers were sent: the series starts again now (and so does the `count`). */
   restart: boolean;
   restoredFrom?: number | null;
-  /** Publishing the draft: it goes. */
   clearDraft?: boolean;
 }
 
@@ -1969,7 +1959,6 @@ export async function saveRoutine(
   });
 }
 
-/** A saved version's content, read through the schemas (the row is outside data for this code). */
 function versionContent(raw: Record<string, unknown>, routineId: string): RoutineContent {
   const d = draftOf({ draft: { ...raw, updatedBy: "", updatedAt: "" } });
   if (!d) throw new Error(`routine ${routineId} has an invalid version`);
@@ -2013,7 +2002,6 @@ export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<Rou
   return versionContent(v.content, row.id);
 }
 
-/** Saves the draft (it replaces the one before). */
 export async function saveDraft(deps: AppDeps, row: RoutineRow, content: RoutineContent, userId: string) {
   const draft: RoutineDraft = { ...content, updatedBy: userId, updatedAt: deps.now().toISOString() };
   const [updated] = await deps.db

@@ -243,7 +243,6 @@ export const routineVersions = pgTable(
       .references(() => routines.id, { onDelete: "cascade" }),
     n: integer("n").notNull(),
     content: jsonb("content").$type<Record<string, unknown>>().notNull(),
-    /** The person or agent that published it. */
     author: jsonb("author").$type<Actor>().notNull(),
     restoredFrom: integer("restored_from"),
     createdAt: createdAt(),

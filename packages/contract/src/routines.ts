@@ -211,7 +211,6 @@ export interface RoutineRun {
 }
 
 export interface RoutineWouldDo {
-  /** What the gate would decide: run, ask a person, or refuse. */
   decision: "allow" | "ask" | "deny";
   effect: "K0" | "K1" | "K2" | "K3";
   title: string;

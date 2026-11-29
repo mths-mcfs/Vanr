@@ -1,7 +1,7 @@
 // A routine's fire and an edit of the routine at the same time on a real Postgres, and an event filter's expression
-// cut by its time cap. The fire reads the routine's
-// definition under the routine's row lock (FOR NO KEY UPDATE) in the transaction that claims it: an edit or a pause
-// that commits while the fire starts is seen by the fire, never run over with the definition from before.
+// cut by its time cap. The fire reads the routine's definition under the routine's row lock (FOR NO KEY UPDATE) in
+// the transaction that claims it: an edit or a pause that commits while the fire starts is seen by the fire, never
+// run over with the definition from before.
 //
 // The "forced" test doesn't count on the scheduler: the database double of lock-double.ts holds the edit's
 // transaction right after its UPDATE (its row lock is held then) until the fire is seen waiting on that lock or
