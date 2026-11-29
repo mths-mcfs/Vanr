@@ -688,14 +688,23 @@ export class FakeWork {
         if (Object.keys(edit).length === 0) return reply(200, this.viewRoutine(routine));
         if (params.version !== undefined && params.version !== routine.version)
           return fail(409, "routine.changed", "The routine changed since it was opened");
+        if (params.draftRevision !== undefined && routine.draft?.revision !== params.draftRevision)
+          return fail(409, "routine.changed", "The draft changed since it was opened");
         this.publish(routine, { ...contentOf(routine), ...edit }, scope.user.id, null);
+        if (params.draftRevision !== undefined) routine.draft = null;
         return reply(200, this.viewRoutine(routine));
       }, true),
       saveRoutineDraft: withRoutine((scope, routine, params) => {
+        if (
+          (params.version !== undefined && params.version !== routine.version) ||
+          (params.draftRevision !== undefined && (routine.draft?.revision ?? null) !== params.draftRevision)
+        )
+          return fail(409, "routine.changed", "The routine changed since it was opened");
         routine.draft = {
           ...(routine.draft ?? contentOf(routine)),
           ...editOf(params),
           baseVersion: routine.draft?.baseVersion ?? routine.version,
+          revision: this.host.id("rdr"),
           updatedAt: this.host.now().toISOString(),
           updatedBy: scope.user.id,
         };
@@ -709,7 +718,13 @@ export class FakeWork {
         if (routine.draft === null) return fail(400, "routine.no_draft", "There is no draft to publish");
         if (routine.draft.baseVersion !== routine.version)
           return fail(409, "routine.changed", "The routine changed since the draft was saved");
-        const { updatedAt: _at, updatedBy: _by, baseVersion: _base, ...content } = routine.draft;
+        const {
+          updatedAt: _at,
+          updatedBy: _by,
+          baseVersion: _base,
+          revision: _rev,
+          ...content
+        } = routine.draft;
         this.publish(routine, content, scope.user.id, null);
         routine.draft = null;
         return reply(200, this.viewRoutine(routine));

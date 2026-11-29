@@ -109,10 +109,18 @@ const routineInput = z
   .object({ ...routineFields, active: z.boolean().optional() })
   .strict() satisfies z.ZodType<RoutineInput>;
 const routinePatch = z
-  .object({ ...routineFields, active: z.boolean().optional(), version: z.number().int().min(1).optional() })
+  .object({
+    ...routineFields,
+    active: z.boolean().optional(),
+    version: z.number().int().min(1).optional(),
+    draftRevision: z.string().optional(),
+  })
   .partial()
   .strict() satisfies z.ZodType<RoutinePatch>;
-const draftBody = z.object(routineFields).partial().strict() satisfies z.ZodType<RoutineDraftBody>;
+const draftBody = z
+  .object({ ...routineFields, version: z.number().int().min(1), draftRevision: z.string().nullable() })
+  .partial()
+  .strict() satisfies z.ZodType<RoutineDraftBody>;
 const testBody = z
   .object({
     key: z.string().trim().min(1).max(200).optional(),
@@ -305,7 +313,7 @@ const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineCon
 function draftContent(row: RoutineRow): RoutineContent | null {
   const d = draftOf(row);
   if (!d) return null;
-  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, ...content } = d;
+  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, revision: _rev, ...content } = d;
   return content;
 }
 
@@ -322,6 +330,20 @@ async function lockedRoutine(deps: AppDeps, me: WorkspaceMember, id: string): Pr
   if (!row) throw notFound("Routine not found");
   requireEditor(me, row);
   return row;
+}
+
+const changed = () =>
+  new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
+
+/** A5: an editor who can't read the draft (where it answers) can't test, save over, publish or discard it. */
+async function draftHidden(deps: AppDeps, me: WorkspaceMember, row: RoutineRow): Promise<boolean> {
+  const d = draftOf(row);
+  return !!d && !(await readsContent(deps, me, row, d.target));
+}
+
+async function requireReadableDraft(deps: AppDeps, me: WorkspaceMember, row: RoutineRow) {
+  if (await draftHidden(deps, me, row))
+    throw new HttpError(409, "routine.draft_hidden", "Someone else is editing a draft of this routine");
 }
 
 function ruleInfo(rule: RecurrenceRule | null, now: Date): RuleInfo {
@@ -406,9 +428,11 @@ export function registerRoutines(app: Hono<AppEnv>) {
       const scoped = { ...deps, db: tx };
       const row = await lockedRoutine(scoped, me, id);
       // The screen sends the version it edited: publishing over another edit asks to reload.
-      if (patch.version !== undefined && patch.version !== row.version)
-        throw new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
-      const { version: _v, active, ...fields } = patch;
+      if (patch.version !== undefined && patch.version !== row.version) throw changed();
+      // Publishing from the draft the screen opened clears it here, not in a second request a save could slip into.
+      if (patch.draftRevision !== undefined && draftOf(row)?.revision !== patch.draftRevision)
+        throw changed();
+      const { version: _v, draftRevision, active, ...fields } = patch;
       const content = merged(contentOf(row), fields);
       // The screen sends the triggers on every publication: only different triggers start the series again (the
       // `count` and a "once" that already ran stay as they were).
@@ -419,7 +443,13 @@ export function registerRoutines(app: Hono<AppEnv>) {
       return saveRoutine(
         scoped,
         row,
-        { content, active: active ?? row.active, paused: active === false, restart },
+        {
+          content,
+          active: active ?? row.active,
+          paused: active === false,
+          restart,
+          clearDraft: draftRevision !== undefined,
+        },
         personOf(me),
       );
     });
@@ -431,11 +461,15 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const id = param(c, "routineId");
     await routineOf(c, me, { edit: true });
-    const patch = await readJson(c, draftBody);
+    const { version, draftRevision, ...patch } = await readJson(c, draftBody);
     // Read, merged and saved under the row lock: two partial edits at once both stay.
     const updated = await deps.db.transaction(async (tx) => {
       const scoped = { ...deps, db: tx };
       const row = await lockedRoutine(scoped, me, id);
+      await requireReadableDraft(scoped, me, row);
+      // A screen saves over what it opened: a newer version or another draft asks to reload.
+      if (version !== undefined && version !== row.version) throw changed();
+      if (draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== draftRevision) throw changed();
       const content = merged(draftContent(row) ?? contentOf(row), patch);
       await checkInput(scoped, me, content, row.createdBy, row);
       return saveDraft(scoped, row, content, me.userId);
@@ -447,6 +481,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await routineOf(c, me, { edit: true });
+    await requireReadableDraft(deps, me, row);
     const [updated] = await deps.db
       .update(routines)
       .set({ draft: null })
@@ -467,8 +502,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
       const row = await lockedRoutine(scoped, me, id);
       const draft = draftContent(row);
       if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
-      if (draftOf(row)?.baseVersion !== row.version)
-        throw new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
+      await requireReadableDraft(scoped, me, row);
+      if (draftOf(row)?.baseVersion !== row.version) throw changed();
       await checkInput(scoped, me, draft, row.createdBy, row);
       const restart = !sameTriggers(draft.triggers, triggersOf(row));
       return saveRoutine(
@@ -503,6 +538,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
       const scoped = { ...deps, db: tx };
       const row = await lockedRoutine(scoped, me, id);
       const content = await versionOf(tx, row, n);
+      if (!(await readsContent(scoped, me, row, content.target))) throw notFound("Version not found");
       await checkInput(scoped, me, content, row.createdBy, row);
       const restart = !sameTriggers(content.triggers, triggersOf(row));
       return saveRoutine(
@@ -521,8 +557,11 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await routineOf(c, me, { edit: true });
     const input = await readJson(c, testBody);
-    const useDraft = input.draft ?? !!row.draft;
+    const hidden = await draftHidden(deps, me, row);
+    const useDraft = input.draft ?? (!!row.draft && !hidden);
     if (useDraft && !draftOf(row)) throw new HttpError(400, "routine.no_draft", "There is no draft to test");
+    if (useDraft) await requireReadableDraft(deps, me, row);
+    const content = useDraft ? draftContent(row) : contentOf(row);
     const reg = await registerFire(deps, row.id, {
       trigger: "test",
       key: input.key ? `test:${input.key}` : null,
@@ -530,8 +569,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
       ...(input.sample
         ? { context: { text: `Sample payload:\n${input.sample}`, untrusted: `test sample ${row.name}` } }
         : {}),
-      // The draft runs as it is now, even if it changes or goes while the test waits; its sample goes to the tester.
-      params: { by: me.userId, ...(useDraft ? { draft: JSON.stringify(draftContent(row)) } : {}) },
+      // What was chosen runs as it is now, even if it changes while the test waits; its sample goes to the tester.
+      params: { by: me.userId, content: JSON.stringify(content), version: row.version },
     });
     if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.test");
     return c.json<RoutineStarted>({

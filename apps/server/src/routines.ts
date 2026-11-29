@@ -401,6 +401,7 @@ export function draftOf(row: Pick<RoutineRow, "draft">): RoutineDraft | null {
     triggers: triggers.data,
     policy: policyOf({ policy: (d.policy ?? {}) as Record<string, unknown> }),
     baseVersion: Number(d.baseVersion ?? 0),
+    revision: String(d.revision ?? ""),
     updatedBy: String(d.updatedBy ?? ""),
     updatedAt: String(d.updatedAt ?? ""),
   };
@@ -802,9 +803,11 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
       .where(eq(routines.id, mine.routineId))
       .for("no key update");
     if (!fresh) return { kind: "gone" as const };
-    // A test run of the draft runs with the draft's content; everything else, with the published version.
-    const snapshot = mine.trigger === "test" ? mine.summaryVars?.draft : undefined;
-    const definition = typeof snapshot === "string" ? withDraft(fresh, snapshot) : fresh;
+    // A test runs the content (draft or published) and version chosen when it was asked; everything else, the
+    // published version.
+    const vars = mine.trigger === "test" ? mine.summaryVars : null;
+    const definition = typeof vars?.content === "string" ? withContent(fresh, vars.content) : fresh;
+    const version = typeof vars?.version === "number" ? vars.version : fresh.version;
     const policy = policyOf(definition);
     // A fire from before a person's pause doesn't run any more, and the key goes (the sender delivers again once
     // it is turned on). A routine whose series ended isn't paused: the fire recorded before the end (in the same
@@ -831,7 +834,7 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
     const running = await updateRun(
       scoped,
       mine.id,
-      { status: "running", startedAt: lock.at, deadlineAt: lock.until, version: fresh.version },
+      { status: "running", startedAt: lock.at, deadlineAt: lock.until, version },
       ["pending", "queued"],
     );
     if (!running) await release(scoped, fresh.id, lock.at);
@@ -895,8 +898,8 @@ async function askedExplicitly(deps: AppDeps, run: ExecutionRow): Promise<boolea
   return trigger === "manual" || trigger === "once" || trigger === "test" || trigger === "replay";
 }
 
-/** The routine with the draft content the test was asked for, as it was then (`snapshot`, saved with the fire). */
-function withDraft(row: RoutineRow, snapshot: string): RoutineRow {
+/** The routine with the content the test was asked for, as it was then (`snapshot`, saved with the fire). */
+function withContent(row: RoutineRow, snapshot: string): RoutineRow {
   const d = draftOf({ draft: JSON.parse(snapshot) });
   if (!d) return row;
   return {
@@ -1990,7 +1993,7 @@ export async function saveRoutine(
 function versionContent(raw: Record<string, unknown>, routineId: string): RoutineContent {
   const d = draftOf({ draft: { ...raw, updatedBy: "", updatedAt: "" } });
   if (!d) throw new Error(`routine ${routineId} has an invalid version`);
-  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, ...content } = d;
+  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, revision: _rev, ...content } = d;
   return content;
 }
 
@@ -2047,6 +2050,7 @@ export async function saveDraft(deps: AppDeps, row: RoutineRow, content: Routine
   const draft: RoutineDraft = {
     ...content,
     baseVersion: draftOf(row)?.baseVersion ?? row.version,
+    revision: newId("rdr"),
     updatedBy: userId,
     updatedAt: deps.now().toISOString(),
   };
@@ -2064,8 +2068,8 @@ function testerOf(row: RoutineRow, vars: Record<string, string | number> | null 
   return typeof vars?.by === "string" ? vars.by : row.createdBy;
 }
 
-/** A run's summary variables without what the fire kept for itself (the tested draft, who tested). */
+/** A run's summary variables without what the fire kept for itself (the tested content and version, who tested). */
 function publicVars(vars: Record<string, string | number>): Record<string, string | number> {
-  const { draft: _draft, by: _by, ...rest } = vars;
+  const { content: _content, version: _version, by: _by, ...rest } = vars;
   return rest;
 }

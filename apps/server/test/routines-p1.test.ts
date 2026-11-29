@@ -1091,3 +1091,109 @@ describe("review round 1", () => {
     SERVER_TEST_MS,
   );
 });
+
+describe("review round 2", () => {
+  test(
+    "a queued test of what's published runs the version it was asked on, not one published while it waits",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[slow:1500]] Busy",
+        policy: { overlap: "queue" },
+      });
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      ok(await call(ana, "PATCH", routine(r.id), { prompt: issueTool("Asked version"), version: 1 }));
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, { draft: false }));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "queued"),
+      );
+      ok(await call(ana, "PATCH", routine(r.id), { prompt: issueTool("Later version"), version: 2 }));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && ["ok", "failed"].includes(x.status)),
+      );
+      await settle();
+      const test = (await runsOf(r.id)).find((x) => x.trigger === "test");
+      expect(test?.version).toBe(2);
+      expect(test?.wouldDo?.[0]).toMatchObject({ title: expect.stringContaining("Asked version") });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a draft saved from a screen opened on an older version is refused; publishing clears only the draft it opened",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, name: "Opened name" });
+      ok(await call(ana, "PATCH", routine(r.id), { name: "Newer name", version: 1 }));
+      const stale = await call(ana, "PUT", `${routine(r.id)}/draft`, {
+        name: "Opened name",
+        version: 1,
+        draftRevision: null,
+      });
+      expect([stale.status, stale.body.error?.code]).toEqual([409, "routine.changed"]);
+      const first = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "First", version: 2 }));
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Saved meanwhile" }));
+      // The editor opened the first draft: publishing it doesn't drop the one saved since.
+      const publish = await call(ana, "PATCH", routine(r.id), {
+        prompt: "First",
+        version: 2,
+        draftRevision: first.draft.revision,
+      });
+      expect([publish.status, publish.body.error?.code]).toEqual([409, "routine.changed"]);
+      const current = (await listed(ana, r.id))?.draft;
+      expect(current?.prompt).toBe("Saved meanwhile");
+      ok(
+        await call(ana, "PATCH", routine(r.id), {
+          prompt: "Saved meanwhile",
+          version: 2,
+          draftRevision: current?.revision,
+        }),
+      );
+      expect(await listed(ana, r.id)).toMatchObject({ version: 3, prompt: "Saved meanwhile", draft: null });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an editor who can't read the draft can't test, save over, publish or discard it, nor restore what they can't read",
+    async () => {
+      const { workspaceId, ana, lia, general, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "PRIVATE-V1", target: { kind: "dm" } });
+      ok(
+        await call(ana, "PATCH", routine(r.id), {
+          prompt: "Public v2",
+          target: { kind: "channel", channelId: general },
+        }),
+      );
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "HIDDEN-DRAFT", target: { kind: "dm" } }),
+      );
+      const refused = async (method: string, path: string, body?: unknown) => {
+        const res = await call(carla, method, `${routine(r.id)}${path}`, body);
+        return [res.status, res.body.error?.code];
+      };
+      expect(await refused("POST", "/test", { draft: true })).toEqual([409, "routine.draft_hidden"]);
+      expect(await refused("PUT", "/draft", { target: { kind: "channel", channelId: general } })).toEqual([
+        409,
+        "routine.draft_hidden",
+      ]);
+      expect(await refused("POST", "/publish")).toEqual([409, "routine.draft_hidden"]);
+      expect(await refused("DELETE", "/draft")).toEqual([409, "routine.draft_hidden"]);
+      expect(await refused("POST", "/versions/1/restore")).toEqual([404, "not_found"]);
+      // A test with no choice runs what's published, in Carla's DM.
+      ok(await call(carla, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      const dm = await dmOf(workspaceId, carla.user.id, lia.id);
+      const posted = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.channelId, dm));
+      expect(JSON.stringify(posted)).not.toContain("HIDDEN-DRAFT");
+      expect(posted.some((m) => m.body.includes("Public v2"))).toBe(true);
+      expect(await listed(ana, r.id)).toMatchObject({ version: 2, draft: { prompt: "HIDDEN-DRAFT" } });
+    },
+    SERVER_TEST_MS,
+  );
+});

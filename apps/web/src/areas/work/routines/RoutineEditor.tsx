@@ -175,8 +175,9 @@ export function RoutineEditor({
         ? startTarget.kind
         : "dm",
   );
-  // Published over the version the editor opened (a draft's base), even if the list reads a newer one meanwhile.
+  // Saved and published over the version and draft the editor opened, even if the list reads newer ones meanwhile.
   const [baseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
+  const [draftRevision] = useState(routine?.draft?.revision ?? null);
   const [channelId, setChannelId] = useState(
     startTarget?.kind === "channel"
       ? startTarget.channelId
@@ -330,7 +331,7 @@ export function RoutineEditor({
     const routineId = routine.id;
     if (how === "draft") {
       saveDraft.mutate(
-        { workspaceId, routineId, body },
+        { workspaceId, routineId, body: { ...body, version: baseVersion, draftRevision } },
         {
           onSuccess: (saved) => {
             outcome.done(t("recur.form.draftSaved", { name: saved.name }));
@@ -340,17 +341,18 @@ export function RoutineEditor({
       );
       return;
     }
-    // Published over the version this screen opened: another publication in between asks to reload.
+    // Published over the version this screen opened, clearing the draft it opened in the same request: another
+    // publication or draft save in between asks to reload.
     publish.mutate(
-      { workspaceId, routineId, body: { ...body, version: baseVersion } },
+      {
+        workspaceId,
+        routineId,
+        body: { ...body, version: baseVersion, ...(draftRevision === null ? {} : { draftRevision }) },
+      },
       {
         onSuccess: (saved) => {
-          const done = () => {
-            outcome.done(t("recur.form.published", { name: saved.name, n: saved.version }));
-            onClose();
-          };
-          if (routine.draft === null) done();
-          else discard.mutate({ workspaceId, routineId }, { onSuccess: done });
+          outcome.done(t("recur.form.published", { name: saved.name, n: saved.version }));
+          onClose();
         },
       },
     );
@@ -395,7 +397,7 @@ export function RoutineEditor({
             {routine?.draft != null && (
               <Button
                 variant="ghost"
-                loading={discard.isPending && !publish.isSuccess}
+                loading={discard.isPending}
                 disabled={busy}
                 onClick={() =>
                   discard.mutate(
@@ -432,7 +434,7 @@ export function RoutineEditor({
                   type="submit"
                   form="work-routine-editor"
                   disabled={!ready}
-                  loading={publish.isPending || discard.isPending}
+                  loading={publish.isPending}
                 >
                   {t("recur.form.publish")}
                 </Button>

@@ -116,6 +116,8 @@ export interface RoutineContent {
 export interface RoutineDraft extends RoutineContent {
   /** The published version the draft was edited over: publishing it after another version answers 409. */
   baseVersion: number;
+  /** Changes on every save: an editor saves or publishes over the draft it opened, or gets 409. */
+  revision: string;
   updatedAt: string;
   updatedBy: string;
 }
@@ -177,11 +179,17 @@ export interface RoutineInput extends RoutineFields {
   active?: boolean;
 }
 
-/** An edit. `version`: the one the screen edited; if another edit published first, 409 `routine.changed`. */
-export type RoutinePatch = Partial<RoutineInput> & { version?: number };
+/**
+ * An edit. `version`: the one the screen edited; if another edit published first, 409 `routine.changed`.
+ * `draftRevision`: the draft the screen opened, published and cleared in the same request (another draft: 409).
+ */
+export type RoutinePatch = Partial<RoutineInput> & { version?: number; draftRevision?: string };
 
-/** A draft: the fields that change, over the current draft (or the published content). */
-export type RoutineDraftBody = Partial<RoutineFields>;
+/**
+ * A draft: the fields that change, over the current draft (or the published content). `version` and
+ * `draftRevision` are what the screen opened (`null`: no draft); a newer version or another draft answers 409.
+ */
+export type RoutineDraftBody = Partial<RoutineFields> & { version?: number; draftRevision?: string | null };
 
 export interface RoutineRun {
   id: string;

@@ -45,8 +45,13 @@ describe("editing a routine", () => {
     expect(digest()?.triggers).toEqual([
       { kind: "schedule", rule: { freq: "daily", times: ["09:00"], timezone: "UTC" } },
     ]);
+    // Each request says what the editor opened; publishing clears that draft in the same request.
+    const saved = app.server.calls.find((call) => call.method === "saveRoutineDraft");
+    expect([saved?.params.version, saved?.params.draftRevision]).toEqual([1, null]);
     const publish = app.server.calls.find((call) => call.method === "updateRoutine");
     expect(publish?.params.version).toBe(1);
+    expect(publish?.params.draftRevision).toBeString();
+    expect(app.server.calls.some((call) => call.method === "discardRoutineDraft")).toBe(false);
     await waitFor(() => expect(card("Morning digest").queryByText("Draft") === null).toBe(true));
   });
 
@@ -65,6 +70,21 @@ describe("editing a routine", () => {
     expect(digest?.name).toBe("Morning digest");
   });
 
+  test("a draft saved from an editor opened before a publication is refused, not based on the newer one", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) digest.version = 2;
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    expect(
+      await dialog.findByText(
+        "Someone published this routine while you were editing. Close and open it again.",
+      ),
+    ).toBeDefined();
+    expect(digest?.draft).toBeNull();
+  });
+
   test("a draft is discarded without touching what's published", async () => {
     const server = newServer();
     const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
@@ -75,6 +95,7 @@ describe("editing a routine", () => {
         updatedAt: "2026-11-14T10:00:00.000Z",
         updatedBy: "usr_ana",
         baseVersion: 1,
+        revision: "rdr_1",
       };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const dialog = await openEditor(app, "Morning digest");
@@ -248,6 +269,7 @@ describe("testing, replaying and restoring", () => {
         updatedAt: "2026-11-14T10:00:00.000Z",
         updatedBy: "usr_ana",
         baseVersion: 1,
+        revision: "rdr_1",
       };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     await screen.findByRole("article", { name: "Morning digest" });
