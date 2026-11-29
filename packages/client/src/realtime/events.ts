@@ -104,11 +104,24 @@ export const BROWSER_EVENTS = {
   "connector.scope": s.object({ connectionId: opt(id), messageId: opt(id) }),
 
   // The agent's browser, seen live.
+  // A binary frame on the wire (`@vanr/engine/live-frame`): the JPEG arrives raw, in `image`.
   "live_view.frame": s.object({
     agentId: id,
-    data: s.string,
+    image: s.bytes,
     seq: s.number,
     metadata: s.object({ deviceWidth: s.number, deviceHeight: s.number, url: s.nullable(s.string) }),
+  }),
+  /** A native dialog waiting for the person in control (`null`: it closed). */
+  "live_view.dialog": s.object({
+    agentId: id,
+    dialog: s.nullable(
+      s.object({
+        id,
+        type: s.literal("alert", "confirm", "prompt", "beforeunload"),
+        message: s.string,
+        defaultPrompt: opt(s.string),
+      }),
+    ),
   }),
   "live_view.status": s.object({
     agentId: id,

@@ -38,6 +38,11 @@ export class FakeSocket implements SocketLike {
     this.onmessage?.({ data: typeof frame === "string" ? frame : JSON.stringify(frame) });
   }
 
+  /** A binary frame, as a WebSocket with `binaryType = "arraybuffer"` hands it over. */
+  pushBinary(bytes: Uint8Array): void {
+    this.onmessage?.({ data: bytes.slice().buffer });
+  }
+
   /** The server (or the network) closed it. */
   drop(code = 1006, reason = ""): void {
     this.readyState = 3;

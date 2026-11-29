@@ -61,6 +61,7 @@
     "job.done",
     "job.event",
     "job.updated",
+    "live_view.dialog",
     "live_view.ended",
     "live_view.frame",
     "live_view.input",

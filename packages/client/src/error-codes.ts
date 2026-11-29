@@ -71,6 +71,7 @@ export const SERVER_ERROR_CODES = [
   "browser.disabled",
   "browser.in_control",
   "browser.intervention_closed",
+  "browser.intervention_not_taken",
   "browser.no_environment",
   "browser_not_running",
   "calendar.end_before_start",

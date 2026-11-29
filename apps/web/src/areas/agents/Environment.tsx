@@ -599,7 +599,7 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
               loading={complete.isPending}
               onClick={() =>
                 complete.mutate(
-                  { workspaceId, interventionId: current.id },
+                  { workspaceId, interventionId: current.id, body: {} },
                   { onSuccess: () => outcome.done(t("takeover.done")), onError: outcome.failed },
                 )
               }

@@ -1,9 +1,11 @@
 // The live view of the agent's browser. Who watches gets 1 frame per second; who took the control through an
 // active intervention gets 15 and sends mouse and keyboard. The runner only streams while someone watches; the
 // last one to leave ends the stream a moment later. Both directions are rate limited here: frames past the
-// stream's rate are dropped before they fan out to the watchers, and so is input past `INPUT_RATE`.
+// stream's rate are dropped before they fan out to the watchers, and so is input past `INPUT_RATE`. A frame
+// goes binary (`@vanr/contract`'s live frame), one buffer for every watcher; a watcher on a slow network
+// skips frames instead of piling up a queue, and gets the latest once its socket drains.
 
-import type { RunnerAccess } from "@vanr/contract";
+import { encodeLiveFrame, type RunnerAccess } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
@@ -21,6 +23,17 @@ const CONTROL_FPS = 15;
 const UNWATCH_GRACE_MS = 1500;
 /** Input messages a socket may send per second to the stream it controls (each one up to 100 events). */
 const INPUT_RATE = 30;
+/** Bytes queued for a watcher from which a new frame is skipped for them. */
+const WATCHER_BACKLOG = 1024 * 1024;
+/** How often a watcher who fell behind is checked, to get the latest frame. */
+const CATCH_UP_MS = 250;
+
+export interface LiveDialog {
+  id: string;
+  type: "alert" | "confirm" | "prompt" | "beforeunload";
+  message: string;
+  defaultPrompt?: string;
+}
 
 /** A token bucket: `rate` tokens a second, at most `burst` kept. */
 interface Bucket {
@@ -53,7 +66,12 @@ interface Stream {
    * The last frame sent. The screencast only sends a frame when the page changes: who starts watching a page
    * that stands still gets this one, or they would have no image.
    */
-  lastFrame: Record<string, unknown> | null;
+  lastFrame: Uint8Array | null;
+  /** Who skipped the last frame because their queue was full. */
+  behind: Set<BrowserSocket>;
+  catchUp: ReturnType<typeof setTimeout> | null;
+  /** A native dialog waiting for the person who drives; whoever starts watching gets it too. */
+  dialog: LiveDialog | null;
   /** The runner's frames: a runner sending faster than the stream's rate doesn't flood the watchers. */
   frames: Bucket;
   /**
@@ -77,6 +95,36 @@ const send = (ws: BrowserSocket, frame: Record<string, unknown>) => {
     // the socket is closing
   }
 };
+
+/** A frame for one watcher: with their queue full, it is skipped and they are marked to get the latest. */
+function sendFrame(s: Stream, ws: BrowserSocket, frame: Uint8Array) {
+  if (ws.getBufferedAmount() > WATCHER_BACKLOG) {
+    s.behind.add(ws);
+    if (!s.catchUp) s.catchUp = setTimeout(() => catchUp(s), CATCH_UP_MS);
+    return;
+  }
+  s.behind.delete(ws);
+  try {
+    ws.sendBinary(frame);
+  } catch {
+    // the socket is closing
+  }
+}
+
+function catchUp(s: Stream) {
+  s.catchUp = null;
+  const frame = s.lastFrame;
+  for (const ws of [...s.behind]) {
+    if (!s.watchers.has(ws) || !frame) s.behind.delete(ws);
+    else sendFrame(s, ws, frame);
+  }
+}
+
+function clearCatchUp(s: Stream) {
+  if (s.catchUp) clearTimeout(s.catchUp);
+  s.catchUp = null;
+  s.behind.clear();
+}
 
 /** Who has the control now: the person of the active intervention. */
 async function controllerOf(db: Db, agentId: string, now: Date): Promise<string | null> {
@@ -127,6 +175,9 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
       seq: 0,
       stopTimer: null,
       lastFrame: null,
+      behind: new Set(),
+      catchUp: null,
+      dialog: null,
       frames: bucket(frameBurst(WATCH_FPS), deps.now().getTime()),
       held: null,
       heldTimer: null,
@@ -140,7 +191,8 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
   }
   s.watchers.add(ws);
   send(ws, await status(deps, agentId));
-  if (s.lastFrame) send(ws, s.lastFrame);
+  if (s.lastFrame) sendFrame(s, ws, s.lastFrame);
+  if (s.dialog) send(ws, { type: "live_view.dialog", agentId, dialog: s.dialog });
   await refreshStream(deps, agentId);
 }
 
@@ -148,10 +200,12 @@ export function liveViewUnsubscribe(deps: AppDeps, ws: BrowserSocket, agentId: s
   const s = streams.get(agentId);
   if (!s) return;
   s.watchers.delete(ws);
+  s.behind.delete(ws);
   if (s.watchers.size > 0 || s.stopTimer) return;
   s.stopTimer = setTimeout(() => {
     if (s.watchers.size > 0) return;
     dropHeld(s);
+    clearCatchUp(s);
     streams.delete(agentId);
     void deps.runners
       .call(s.runnerId, "live_view.stop", {}, { agent: { id: agentId, handle: "" }, timeoutMs: 10_000 })
@@ -229,15 +283,17 @@ type LiveFrame = { agentId: string; data: string; width: number; height: number;
 
 function emitFrame(s: Stream, frame: LiveFrame) {
   s.seq += 1;
-  const out = {
-    type: "live_view.frame",
-    agentId: frame.agentId,
-    seq: s.seq,
-    data: frame.data,
-    metadata: { deviceWidth: frame.width, deviceHeight: frame.height, url: frame.url ?? null },
-  };
+  const out = encodeLiveFrame(
+    {
+      type: "live_view.frame",
+      agentId: frame.agentId,
+      seq: s.seq,
+      metadata: { deviceWidth: frame.width, deviceHeight: frame.height, url: frame.url ?? null },
+    },
+    Buffer.from(frame.data, "base64"),
+  );
   s.lastFrame = out;
-  for (const w of s.watchers) send(w, out);
+  for (const w of s.watchers) sendFrame(s, w, out);
 }
 
 function dropHeld(s: Stream) {
@@ -265,6 +321,19 @@ export function onLiveViewFrame(deps: AppDeps, runnerId: string, frame: LiveFram
   }, wait);
 }
 
+/** The runner opened or closed a native dialog with a person driving (`null`: it closed). */
+export function onLiveViewDialog(
+  _deps: AppDeps,
+  runnerId: string,
+  frame: { agentId: string; dialog: LiveDialog | null },
+) {
+  const s = streams.get(frame.agentId);
+  if (!s || s.runnerId !== runnerId) return;
+  s.dialog = frame.dialog;
+  for (const w of s.watchers)
+    send(w, { type: "live_view.dialog", agentId: frame.agentId, dialog: frame.dialog });
+}
+
 export function onLiveViewStreamEnded(
   _deps: AppDeps,
   runnerId: string,
@@ -275,6 +344,9 @@ export function onLiveViewStreamEnded(
   s.fps = 0;
   s.lastFrame = null;
   dropHeld(s);
+  clearCatchUp(s);
+  // A closed browser takes the dialog with it; a stopped stream doesn't (the runner sends it again on restart).
+  if (frame.reason !== "stopped") s.dialog = null;
   for (const w of s.watchers)
     send(w, { type: "live_view.ended", agentId: frame.agentId, reason: frame.reason });
 }
@@ -287,6 +359,7 @@ export function dropAllLiveViews() {
   for (const s of streams.values()) {
     if (s.stopTimer) clearTimeout(s.stopTimer);
     dropHeld(s);
+    clearCatchUp(s);
   }
   streams.clear();
 }
@@ -297,6 +370,7 @@ export function endLiveView(deps: AppDeps, agentId: string) {
   if (!s) return;
   if (s.stopTimer) clearTimeout(s.stopTimer);
   dropHeld(s);
+  clearCatchUp(s);
   streams.delete(agentId);
   for (const w of s.watchers) send(w, { type: "live_view.ended", agentId, reason: "closed" });
   if (deps.runners.isOnline(s.runnerId))
@@ -317,6 +391,7 @@ export function resetLiveViewsOf(runnerId: string) {
       if (s.fps !== 0) s.fps = null;
       s.lastFrame = null;
       dropHeld(s);
+      clearCatchUp(s);
     }
 }
 

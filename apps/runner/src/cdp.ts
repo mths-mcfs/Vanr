@@ -882,7 +882,8 @@ export class CdpBrowser implements BrowserDriver {
     const left = s.asking;
     s.asking = [];
     this.showDialog(s);
-    for (const d of left) this.answerForAgent(s, d.type, sensitiveCategory(d.host) ? "" : d.message, d.sessionId);
+    for (const d of left)
+      this.answerForAgent(s, d.type, sensitiveCategory(d.host) ? "" : d.message, d.sessionId);
   }
 
   private onEvent(
@@ -1677,7 +1678,10 @@ export class CdpBrowser implements BrowserDriver {
         await s.cdp
           .send(
             "Page.handleJavaScriptDialog",
-            { accept: e.accept, ...(d.type === "prompt" && e.accept ? { promptText: e.promptText ?? "" } : {}) },
+            {
+              accept: e.accept,
+              ...(d.type === "prompt" && e.accept ? { promptText: e.promptText ?? "" } : {}),
+            },
             d.sessionId,
           )
           .catch(() => {});

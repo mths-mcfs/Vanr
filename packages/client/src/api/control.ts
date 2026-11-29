@@ -133,12 +133,13 @@ export const control = {
     "POST",
     "/api/v1/workspaces/:workspaceId/browser-interventions/:interventionId/complete",
     C.BrowserIntervention,
-  ),
+  ).body<{ note?: string }>(),
+  /** "I couldn't": the reason tells the agent what to do next (`other` when left out). */
   failBrowserIntervention: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/browser-interventions/:interventionId/fail",
     C.BrowserIntervention,
-  ).body<{ note?: string }>(),
+  ).body<{ note?: string; reason?: T.InterventionFailReason }>(),
   cancelBrowserIntervention: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/browser-interventions/:interventionId/cancel",

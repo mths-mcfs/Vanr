@@ -7,7 +7,13 @@
 // The log keeps each step of the agent in the browser: time, tool, what it asked for, URL, result and the
 // page thumbnail. The table only grows (a database trigger) and the thumbnail stays in the server's blobs,
 // outside the Drive: no agent tool reaches it.
-import type { AgentBrowserSettings, BrowserLevel, BrowserLogEntry, SiteRule } from "@vanr/contract";
+import type {
+  AgentBrowserSettings,
+  BrowserLevel,
+  BrowserLogEntry,
+  InjectionSignal,
+  SiteRule,
+} from "@vanr/contract";
 import { type BrowserDriver, type BrowserPolicy, DEFAULT_BROWSER_LEVEL } from "@vanr/engine/browser-policy";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -133,6 +139,8 @@ interface StepInput {
   outcome: BrowserLogEntryRow["outcome"];
   message: string | null;
   blocked: BlockedLoad[];
+  /** What the prompt-injection detector found in what the action returned (`@vanr/engine/injection`). */
+  signals?: InjectionSignal[];
   /** JPEG thumbnail in base64, from the runner. */
   shot?: string;
 }
@@ -159,6 +167,7 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<void>
       outcome: input.outcome,
       message: input.message ? (clipValue(input.message) as string) : null,
       blocked: input.blocked.slice(0, 10),
+      signals: input.signals ?? [],
       shotKey,
       at: deps.now(),
     });
@@ -179,6 +188,7 @@ export function toBrowserLogEntry(row: BrowserLogEntryRow): BrowserLogEntry {
     outcome: row.outcome,
     message: row.message,
     blocked: row.blocked,
+    signals: row.signals,
     hasShot: !!row.shotKey,
     at: row.at.toISOString(),
   };

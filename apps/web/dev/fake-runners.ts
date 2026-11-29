@@ -389,8 +389,10 @@ export class FakeRunners {
           instructions: "",
           kind: "intervention",
           note: null,
+          reason: null,
           runnerId: this.targets.get(agent.id) ?? null,
           status: "active",
+          takenAt: at.toISOString(),
           targetUserId: scope.user.id,
           url: null,
         };

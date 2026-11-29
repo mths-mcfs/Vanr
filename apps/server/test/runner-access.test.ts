@@ -11,6 +11,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { log } from "../src/logger";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { revalidateBrowsers } from "../src/realtime/browser-socket";
+import { interventionResult } from "../src/runners/agent-tools";
 import { MAX_TRANSITIONS } from "../src/runners/hub";
 import { publishIntervention, publishSecret, waitIntervention } from "../src/runners/requests";
 import type { RunningServer } from "../src/server";
@@ -842,6 +843,93 @@ describe("requests to a person", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "a request to a person: the deadline counts from the takeover and the end comes back structured",
+    async () => {
+      const t = await team();
+      const shared = await agent(t, t.ana.user.id, "hand");
+      // Beto pairs the runner: taking over its browser needs to be allowed to use it.
+      const paired = await pairOverHttp(t, t.beto);
+      const runner = await online(paired, { browser: true });
+      await lend(shared.id, paired.runnerId);
+      const now = server.deps.now().getTime();
+      /** The agent's request, which already waited 14 of its 15 minutes in the queue. */
+      const ask = async () => {
+        const [row] = await server.deps.db
+          .insert(schema.browserInterventions)
+          .values({
+            id: newId("bi"),
+            workspaceId: t.workspaceId,
+            agentId: shared.id,
+            runnerId: paired.runnerId,
+            kind: "login",
+            instructions: "Sign in to the shop",
+            targetUserId: t.beto.user.id,
+            createdAt: new Date(now - 14 * 60_000),
+            expiresAt: new Date(now + 60_000),
+          })
+          .returning();
+        if (!row) throw new Error("no row");
+        return row.id;
+      };
+      const route = (id: string, path: string) => `${t.ws}/browser-interventions/${id}/${path}`;
+      const beto = (id: string, path: string, payload?: unknown) =>
+        api(t.beto.browser, "POST", route(id, path), payload);
+
+      // "Done" without having taken over would tell the agent the person did something without touching the browser.
+      const first = await ask();
+      expect((await beto(first, "complete", {})).body.error.code).toBe("browser.intervention_not_taken");
+      // Taking over starts the deadline again: 15 minutes from now, not the minute left from the queue.
+      const taken = (await beto(first, "control")).body;
+      expect(taken.status).toBe("active");
+      expect(Date.parse(taken.expiresAt) - Date.parse(taken.takenAt)).toBe(15 * 60_000);
+      expect(Date.parse(taken.expiresAt)).toBeGreaterThan(now + 14 * 60_000);
+      expect((await beto(first, "complete", { note: "  signed in " })).body).toMatchObject({
+        status: "done",
+        note: "signed in",
+        reason: null,
+      });
+
+      // "I couldn't" carries the reason; without one, "other"; a reason off the list is 400.
+      const second = await ask();
+      expect((await beto(second, "fail", { note: "x", reason: "nope" })).status).toBe(400);
+      expect(
+        (await beto(second, "fail", { note: "it asked for a code by SMS", reason: "needs_info" })).body,
+      ).toMatchObject({ status: "failed", reason: "needs_info", note: "it asked for a code by SMS" });
+      expect((await beto(await ask(), "fail", {})).body).toMatchObject({ status: "failed", reason: "other" });
+
+      // What the model reads: one JSON line and what to do with it.
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.browserInterventions)
+        .where(eq(schema.browserInterventions.id, second));
+      if (!row) throw new Error("no row");
+      const text = interventionResult(row);
+      expect(JSON.parse(text.split("\n")[0]?.replace("Handoff result: ", "") ?? "")).toEqual({
+        result: "not_done",
+        status: "failed",
+        reason: "needs_info",
+        note: "it asked for a code by SMS",
+      });
+      expect(text).toContain("ask the person for it");
+      expect(interventionResult({ ...row, status: "done", reason: null, note: null })).toBe(
+        'Handoff result: {"result":"done","status":"done"}\nThe person finished.',
+      );
+      expect(interventionResult({ ...row, status: "expired", reason: null, note: null })).toContain(
+        "Nobody finished in time.",
+      );
+
+      // Taking over with no request also starts with the whole deadline of whoever took over.
+      const takeover = (
+        await api(t.beto.browser, "POST", `${t.ws}/agents/${shared.id}/browser/interventions/start`, {})
+      ).body;
+      expect(takeover).toMatchObject({ kind: "intervention", status: "active" });
+      expect(Date.parse(takeover.expiresAt) - Date.parse(takeover.takenAt)).toBe(15 * 60_000);
+      expect(runner.invalid).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("intervention regressions", () => {
@@ -1326,7 +1414,7 @@ describe("live view regressions", () => {
         socket.send({ type: "live_view.subscribe", agentId: t.lia.id });
         await runner.request("live_view.start");
         for (const close of [true, false]) {
-          runner.send({ type: "live_view.frame", agentId: t.lia.id, data: "OLD", width: 1, height: 1 });
+          runner.send({ type: "live_view.frame", agentId: t.lia.id, data: "T0xE", width: 1, height: 1 });
           await socket.event("live_view.frame");
           if (close) {
             await runner.close();
@@ -1335,8 +1423,8 @@ describe("live view regressions", () => {
           runner = await online(paired, { browser: true });
           await revalidateBrowsers(server.deps);
           await runner.request("live_view.start");
-          runner.send({ type: "live_view.frame", agentId: t.lia.id, data: "NEW", width: 1, height: 1 });
-          expect((await socket.event("live_view.frame")).event.data).toBe("NEW");
+          runner.send({ type: "live_view.frame", agentId: t.lia.id, data: "TkVX", width: 1, height: 1 });
+          expect((await socket.event("live_view.frame")).event.data).toBe("TkVX");
         }
       } finally {
         socket.close();
@@ -1357,14 +1445,15 @@ describe("live view regressions", () => {
         ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
         await runner.request("live_view.start");
         // Watching is 1 frame a second (and one of slack): a burst of 50 doesn't reach the watcher whole.
+        const jpeg = (i: number) => Buffer.from(`F${i}`).toString("base64");
         for (let i = 0; i < 50; i++)
-          runner.send({ type: "live_view.frame", agentId: t.lia.id, data: `F${i}`, width: 1, height: 1 });
+          runner.send({ type: "live_view.frame", agentId: t.lia.id, data: jpeg(i), width: 1, height: 1 });
         // The newest frame of the burst still arrives once the rate allows: the page may stand still after it.
-        await ana.next((f) => isEvent(f, "live_view.frame") && f.event.data === "F49");
+        await ana.next((f) => isEvent(f, "live_view.frame") && f.event.data === jpeg(49));
         runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "stopped" });
         await ana.event("live_view.ended");
         const shown = ana.frames.filter((f) => isEvent(f, "live_view.frame")).map((f) => f.event.data);
-        expect(shown[0]).toBe("F0");
+        expect(shown[0]).toBe(jpeg(0));
         expect(shown.length).toBeLessThan(5);
 
         // In control: input past 30 messages a second is turned away (a burst of 300 at once can't all fit).
@@ -1465,6 +1554,52 @@ describe("live view", () => {
       expect(intruder.invalid).toEqual([]);
       ana.close();
       beto.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "frames go binary and smaller than JSON; a dialog reaches the watchers and a late one, and closing the browser clears it",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(t.lia.id, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      const jpeg = Buffer.from(Array.from({ length: 6000 }, (_, i) => i % 251)).toString("base64");
+      runner.send({ type: "live_view.frame", agentId: t.lia.id, data: jpeg, width: 800, height: 600 });
+      const frame = (await ana.event("live_view.frame")).event;
+      expect(frame).toMatchObject({ seq: 1, data: jpeg, metadata: { deviceWidth: 800, deviceHeight: 600 } });
+      // Without the base64, the frame on the wire is smaller than the same frame in JSON.
+      const json = JSON.stringify({ type: "event", event: { ...frame, bytes: undefined } }).length;
+      expect(Number(frame.bytes) / json).toBeLessThan(0.8);
+
+      // The runner opens a dialog with a person driving: it reaches whoever watches, and whoever starts watching.
+      const dialog = { id: "dlg_1", type: "confirm", message: "Delete the account?" };
+      const intruder = await online(await pairOverHttp(t, t.ana), { browser: true });
+      intruder.send({ type: "live_view.dialog", agentId: t.lia.id, dialog: { ...dialog, message: "EVIL" } });
+      runner.send({ type: "live_view.dialog", agentId: t.lia.id, dialog });
+      expect((await ana.event("live_view.dialog")).event).toMatchObject({ dialog });
+      const late = await TestSocket.open(t.ana.browser, t.workspaceId);
+      late.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      expect((await late.event("live_view.dialog")).event).toMatchObject({ dialog });
+      expect((await late.event("live_view.frame")).event).toMatchObject({ seq: 1 });
+      // A stopped stream keeps the dialog (the runner sends it again); a closed browser takes it along.
+      runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "closed" });
+      await ana.event("live_view.ended");
+      const third = await TestSocket.open(t.ana.browser, t.workspaceId);
+      third.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await third.event("live_view.status");
+      third.send({ type: "ping" });
+      await third.next((f) => f.type === "pong");
+      expect(third.frames.some((f) => isEvent(f, "live_view.dialog"))).toBe(false);
+      expect(
+        ana.frames.some((f) => isEvent(f, "live_view.dialog") && JSON.stringify(f).includes("EVIL")),
+      ).toBe(false);
+      expect(runner.invalid).toEqual([]);
+      for (const socket of [ana, late, third]) socket.close();
     },
     SERVER_TEST_MS,
   );

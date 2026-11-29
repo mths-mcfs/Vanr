@@ -18,7 +18,10 @@ export type SecretRequestRow = typeof secretPrompts.$inferSelect;
 export type InterventionRow = typeof browserInterventions.$inferSelect;
 
 export const SECRET_TTL_MS = 30 * 60 * 1000;
+/** How long the agent's request waits for someone to take over. */
 export const INTERVENTION_TTL_MS = 15 * 60 * 1000;
+/** The time of whoever took over, counted from the takeover: waiting in the queue doesn't eat into it. */
+export const INTERVENTION_TAKEN_MS = 15 * 60 * 1000;
 
 export function toSecretRequest(row: SecretRequestRow): SecretRequest {
   return {
@@ -96,7 +99,9 @@ export function toIntervention(row: InterventionRow): BrowserIntervention {
     url: row.url,
     channelId: row.channelId,
     note: row.note,
+    reason: row.reason,
     createdAt: row.createdAt.toISOString(),
+    takenAt: row.takenAt?.toISOString() ?? null,
     expiresAt: row.expiresAt.toISOString(),
     handledAt: row.handledAt?.toISOString() ?? null,
   };
@@ -282,7 +287,12 @@ export async function moveIntervention(
   deps: AppDeps,
   id: string,
   from: InterventionRow["status"][],
-  set: Partial<Pick<InterventionRow, "status" | "controllingUserId" | "note" | "handledAt">>,
+  set: Partial<
+    Pick<
+      InterventionRow,
+      "status" | "controllingUserId" | "note" | "reason" | "handledAt" | "takenAt" | "expiresAt"
+    >
+  >,
   auth: { controller?: string; sessionId?: string } = {},
 ): Promise<InterventionRow | null> {
   const change = async (db: Db) => {

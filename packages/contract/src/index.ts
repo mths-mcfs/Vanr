@@ -289,6 +289,8 @@ export type {
   IssuePriority,
   IssueStage,
 } from "./issues.ts";
+export type { LiveFrameHeader } from "./live-frame.ts";
+export { decodeLiveFrame, encodeLiveFrame } from "./live-frame.ts";
 export type {
   ConsolidatedMemoryItem,
   Memory,

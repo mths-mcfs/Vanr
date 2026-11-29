@@ -16,7 +16,13 @@ import {
 import { eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
-import { onLiveViewFrame, onLiveViewStreamEnded, resetLiveViewsOf, updateRunnerAccess } from "./browser-live";
+import {
+  onLiveViewDialog,
+  onLiveViewFrame,
+  onLiveViewStreamEnded,
+  resetLiveViewsOf,
+  updateRunnerAccess,
+} from "./browser-live";
 import { CONNECTION_MAX_MS, consumeSession } from "./credentials";
 import type { RunnerSocket, RunnerSocketData } from "./hub";
 import { applyJobEvent, finishJob } from "./jobs";
@@ -138,6 +144,9 @@ export async function runnerMessage(deps: AppDeps, ws: RunnerSocket, raw: string
       return;
     case "live_view.stream_ended":
       onLiveViewStreamEnded(deps, runnerId, frame);
+      return;
+    case "live_view.dialog":
+      onLiveViewDialog(deps, runnerId, frame);
       return;
   }
 }

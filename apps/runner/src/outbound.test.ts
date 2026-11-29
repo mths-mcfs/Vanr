@@ -194,7 +194,7 @@ test("schema-driven, in the three states: what the runner does not know as safe 
     console.log(
       `[schema:${knowing}] ${frames} frames, ${wire} on the wire, ${held} held; positions by type ${JSON.stringify(counts)}; kept: ${[...leaked].sort().join(", ")}`,
     );
-    expect(Object.keys(counts).length).toBe(14);
+    expect(Object.keys(counts).length).toBe(15);
     const ids = [...Object.keys(EXEMPT_IDS), ...[...PROTOCOL_KEYS].map((k) => `${k}{key}`)];
     if (knowing === "known") {
       // What kept the secret is exactly the list of ids (and the keys of an op's result), nothing else.
@@ -301,6 +301,11 @@ test("every frame type, invalid, becomes its minimal valid form or is dropped, a
     [
       "live_view.stream_ended",
       { type: "live_view.stream_ended", agentId: "agt_1", reason: "gone" },
+      "minimal",
+    ],
+    [
+      "live_view.dialog",
+      { type: "live_view.dialog", agentId: "agt_1", dialog: { id: "dlg_1", type: "popup", message: "" } },
       "minimal",
     ],
   ];

@@ -30,7 +30,7 @@ import { RunnerCallError } from "../runners/hub";
 import { withPlanOwner } from "../runners/plans";
 import {
   expireRunnerRequests,
-  INTERVENTION_TTL_MS,
+  INTERVENTION_TAKEN_MS,
   type InterventionRow,
   interventionSession,
   moveIntervention,
@@ -118,6 +118,15 @@ const UNSURE: ReadonlySet<string> = new Set(["offline", "timeout", "canceled"]);
 const runnerOffline = () => conflict("runner.offline", "The runner is offline");
 const closed = () => conflict("browser.intervention_closed", "This request is already finished");
 const inControl = () => conflict("browser.in_control", "Someone else has control");
+/** Who took over, and their deadline, counted from now. */
+const takenBy = (deps: AppDeps, userId: string) => {
+  const now = deps.now();
+  return {
+    controllingUserId: userId,
+    takenAt: now,
+    expiresAt: new Date(now.getTime() + INTERVENTION_TAKEN_MS),
+  };
+};
 /** A closed secret request: an expired one has its own code so the page doesn't say "someone answered". */
 const secretClosed = (status: string) =>
   status === "expired"
@@ -581,7 +590,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       ["pending"],
       {
         status: "active",
-        controllingUserId: me.userId,
+        ...takenBy(deps, me.userId),
       },
       { sessionId: c.get("sessionId") ?? undefined },
     );
@@ -595,28 +604,40 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toIntervention(next));
   });
 
-  // The person ends the intervention: `complete` closes it as done, `fail` as failed (with an optional note).
+  // The person ends the intervention with a structured result: `complete` (Done, with what they did) or
+  // `fail` (I couldn't, with the reason), each with an optional note for the agent.
+  const finishBody = {
+    done: z.object({ note: z.string().trim().max(500).optional() }),
+    failed: z.object({
+      note: z.string().trim().max(500).optional(),
+      reason: z.enum(schema.INTERVENTION_FAIL_REASONS).default("other"),
+    }),
+  };
   const finish = (status: "done" | "failed", path: "complete" | "fail") =>
     app.post(`${WORKSPACE}/browser-interventions/:interventionId/${path}`, async (c) => {
       const me = requireMember(c);
       const deps = c.get("deps");
       const { row } = await interventionIn(deps, me, param(c, "interventionId"), "end");
-      const note =
-        status === "failed"
-          ? (await readJson(c, z.object({ note: z.string().trim().max(500).optional() }))).note
-          : undefined;
+      const body: { note?: string; reason?: InterventionRow["reason"] } = await readJson(
+        c,
+        finishBody[status],
+      );
       if (row.status !== "pending" && row.status !== "active") throw closed();
       const mine =
         row.controllingUserId === me.userId ||
         (!row.controllingUserId && (!row.targetUserId || row.targetUserId === me.userId));
       if (!mine) throw forbidden("Someone else has control");
+      // "Done" with nobody having taken over would tell the agent the person signed in without touching the browser.
+      if (status === "done" && row.status !== "active")
+        throw conflict("browser.intervention_not_taken", "Take control before marking it done");
       const next = await moveIntervention(
         deps,
         row.id,
         [row.status],
         {
           status,
-          note: note ?? null,
+          note: body.note || null,
+          reason: status === "failed" ? (body.reason ?? "other") : null,
           handledAt: deps.now(),
         },
         row.status === "active" ? { controller: me.userId } : {},
@@ -718,7 +739,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           throw forbidden("This request is for someone else");
         const [taken] = await tx
           .update(browserInterventions)
-          .set({ status: "active", controllingUserId: me.userId })
+          .set({ status: "active", ...takenBy(deps, me.userId) })
           .where(
             and(
               eq(browserInterventions.id, open.id),
@@ -746,7 +767,8 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           threadId: run?.threadId ?? null,
           runId: run ? runId : null,
           createdAt: now,
-          expiresAt: new Date(now.getTime() + INTERVENTION_TTL_MS),
+          takenAt: now,
+          expiresAt: new Date(now.getTime() + INTERVENTION_TAKEN_MS),
         })
         .returning();
       if (!created) throw new Error("intervention insert failed");

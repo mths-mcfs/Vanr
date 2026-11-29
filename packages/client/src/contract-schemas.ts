@@ -271,6 +271,7 @@ export const IssuePatch: Schema<C.IssuePatch> = s.object({ assignee: s.optional(
 export const IssueCommentInput: Schema<C.IssueCommentInput> = s.object({ attachedFileIds: s.optional(s.array(s.string)), text: s.string });
 export const IssueColumnInput: Schema<C.IssueColumnInput> = s.object({ afterId: s.optional(s.string), name: s.string, stage: s.lazy(() => IssueStage) });
 export const IssueColumnPatch: Schema<C.IssueColumnPatch> = s.object({ index: s.optional(s.number), name: s.optional(s.string) });
+export const LiveFrameHeader: Schema<C.LiveFrameHeader> = s.object({ type: s.literal("live_view.frame"), agentId: s.string, seq: s.number, metadata: s.object({ deviceWidth: s.number, deviceHeight: s.number, url: s.nullable(s.string) }) });
 export const ConsolidatedMemoryItem: Schema<C.ConsolidatedMemoryItem> = s.object({ action: s.literal("drop", "keep", "merge", "rewrite"), path: s.nullable(s.string), reason: s.string, sources: s.array(s.string), text: s.string, untrustedSource: s.boolean });
 export const MemoryConsolidation: Schema<C.MemoryConsolidation> = s.object({ id: s.string, agentId: s.string, covered: s.number, createdAt: s.string, decidedAt: s.nullable(s.string), error: s.nullable(s.string), items: s.array(s.lazy(() => ConsolidatedMemoryItem)), status: s.literal("applied", "discarded", "failed", "ready", "running"), total: s.number });
 export const MemoryKind: Schema<C.MemoryKind> = s.literal("decision", "fact", "lesson", "preference");

@@ -19,7 +19,6 @@
     "./formula/*": "./src/formula/*.ts",
     "./ids": "./src/ids.ts",
     "./injection": "./src/injection.ts",
-    "./live-frame": "./src/live-frame.ts",
     "./memory": "./src/memory.ts",
     "./models/*": "./src/models/*.ts",
     "./net-address": "./src/net-address.ts",
