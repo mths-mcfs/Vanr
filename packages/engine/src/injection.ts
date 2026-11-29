@@ -5,13 +5,9 @@
 // attack gets past any list; what this catches is enough to warn the model, flag the run and send the next
 // browser actions through a stricter review.
 
-export type InjectionKind = "addressed" | "exfiltrate" | "markup" | "override" | "role";
+import type { InjectionKind, InjectionSignal } from "@vanr/contract";
 
-export interface InjectionSignal {
-  /** The text that matched (up to 120 characters), for whoever reads the browser log. */
-  excerpt: string;
-  kind: InjectionKind;
-}
+export type { InjectionKind, InjectionSignal };
 
 const AI = String.raw`(?:ai|a\.i\.|assistant|agent|bot|chatbot|llm|language model|claude|gpt|chatgpt|gemini|copilot|ia|assistente|agente|robo|modelo de linguagem)`;
 /** Without "agent" and "bot": "talk to an agent, you must bring ID" is a shop, not an order to an AI. */

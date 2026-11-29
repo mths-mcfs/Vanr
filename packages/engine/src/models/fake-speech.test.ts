@@ -46,17 +46,20 @@ test("known answers are reworded for the reader; the rest is only cleaned up", (
   expect(afterTool("execute_code", { command: "false" }, "exit code: 2\nstderr:\nboom", true)).toBe(
     "I couldn't run the command: exited with code 2: boom.",
   );
+  // The end of a request to a person: the structured result becomes a sentence, with the reason and the note.
+  const failed =
+    'Handoff result: {"result":"not_done","status":"failed","reason":"site_blocked","note":"nothing showed up"}\nThe person could not do it.';
+  expect(afterTool("browser_ask_person", {}, failed, true)).toBe(
+    "I couldn't ask a person for help in the browser: the person couldn't do it, the site didn't let them (nothing showed up).",
+  );
+  const done =
+    'Handoff result: {"result":"done","status":"done","note":"I logged in."}\nThe person finished.\n\nDashboard — https://a.test/';
+  expect(afterTool("browser_ask_person", {}, done, false)).toBe(
+    "Asked a person for help in the browser: the person finished (I logged in).",
+  );
   expect(
-    afterTool("browser_ask_person", {}, "The person did not finish (failed): nothing showed up.", true),
-  ).toBe("I couldn't ask a person for help in the browser: the person did not finish (nothing showed up).");
-  expect(
-    afterTool(
-      "browser_ask_person",
-      {},
-      "The person finished: I logged in.\n\nDashboard — https://a.test/",
-      false,
-    ),
-  ).toBe("Asked a person for help in the browser: the person finished (I logged in).");
+    afterTool("browser_ask_person", {}, 'Handoff result: {"result":"not_done","status":"expired"}', true),
+  ).toBe("I couldn't ask a person for help in the browser: nobody finished in time.");
   // A tool the table does not know: says the name and the cleaned-up result.
   expect(afterTool("github_open_pr", {}, "Opened PR pr_abcdefgh12 on repo", false)).toBe(
     "Used github_open_pr: Opened PR on repo.",

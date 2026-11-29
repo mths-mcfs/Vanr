@@ -257,6 +257,23 @@ export const runnerFrame = z.discriminatedUnion("type", [
     height: z.number().int(),
     url: z.string().max(4000).optional(),
   }),
+  /**
+   * A native dialog opened while a person drives: the page waits for their answer through the live view
+   * (`live_view.input` with `{type: "dialog"}`). `null` when it closes.
+   */
+  z.object({
+    type: z.literal("live_view.dialog"),
+    agentId: z.string().max(64),
+    dialog: z
+      .object({
+        /** The person's answer carries the id: with two tabs, each can have its own dialog. */
+        id: z.string().max(64),
+        type: z.enum(["alert", "confirm", "prompt", "beforeunload"]),
+        message: z.string().max(1000),
+        defaultPrompt: z.string().max(1000).optional(),
+      })
+      .nullable(),
+  }),
   z.object({
     type: z.literal("live_view.stream_ended"),
     agentId: z.string().max(64),

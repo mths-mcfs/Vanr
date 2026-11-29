@@ -26,6 +26,8 @@ export class FrameGate<F> {
     private fps: number,
     private readonly emit: (frame: F) => void,
     private readonly clock: Clock = realClock,
+    /** A held frame a newer one replaced, or that was left behind on stop (its ack). */
+    private readonly dropped: (frame: F) => void = () => {},
   ) {}
 
   setFps(fps: number): void {
@@ -39,6 +41,7 @@ export class FrameGate<F> {
       this.send(frame);
       return;
     }
+    if (this.held !== null) this.dropped(this.held);
     this.held = frame;
     if (this.timer !== null) return;
     this.timer = this.clock.setTimeout(
@@ -66,6 +69,7 @@ export class FrameGate<F> {
     this.stopped = true;
     if (this.timer !== null) this.clock.clearTimeout(this.timer);
     this.timer = null;
+    if (this.held !== null) this.dropped(this.held);
     this.held = null;
   }
 
