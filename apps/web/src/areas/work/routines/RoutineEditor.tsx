@@ -176,8 +176,10 @@ export function RoutineEditor({
         : "dm",
   );
   // Saved and published over the version and draft the editor opened, even if the list reads newer ones meanwhile.
-  const [baseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
+  // A draft that a publication overtook moves to the current version only when the person keeps it.
+  const [baseVersion, setBaseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
   const [draftRevision] = useState(routine?.draft?.revision ?? null);
+  const overtaken = routine !== undefined && draftRevision !== null && baseVersion !== routine.version;
   const [channelId, setChannelId] = useState(
     startTarget?.kind === "channel"
       ? startTarget.channelId
@@ -251,10 +253,14 @@ export function RoutineEditor({
           : undefined;
       case "event": {
         const labels = listOf(row.labels);
+        // A field left as it opened goes back exactly as saved (a label with a comma, a match with spaces).
+        const kept = row.saved?.kind === "event" ? row.saved.filter : undefined;
         const filter: RoutineEventFilter = {
           ...(row.authors.length > 0 && { authors: row.authors }),
           ...(labels.length > 0 && { labels }),
           ...(row.match.trim() !== "" && { match: row.match.trim() }),
+          ...(kept?.labels !== undefined && row.labels === kept.labels.join(", ") && { labels: kept.labels }),
+          ...(kept?.match !== undefined && row.match === kept.match && { match: kept.match }),
         };
         return { kind: "event", event: row.event, ...(Object.keys(filter).length > 0 && { filter }) };
       }
@@ -295,6 +301,7 @@ export function RoutineEditor({
     triggers !== undefined &&
     target !== undefined &&
     limitsValid &&
+    !overtaken &&
     !busy;
   const content = () =>
     triggers === undefined || target === undefined
@@ -394,14 +401,14 @@ export function RoutineEditor({
             <Button variant="ghost" onClick={onClose}>
               {common("action.cancel")}
             </Button>
-            {routine?.draft != null && (
+            {routine !== undefined && draftRevision !== null && (
               <Button
                 variant="ghost"
                 loading={discard.isPending}
                 disabled={busy}
                 onClick={() =>
                   discard.mutate(
-                    { workspaceId, routineId: routine.id },
+                    { workspaceId, routineId: routine.id, query: { revision: draftRevision } },
                     {
                       onSuccess: () => {
                         outcome.done(t("recur.form.draftDiscarded", { name: routine.name }));
@@ -451,8 +458,23 @@ export function RoutineEditor({
             submit(routine === undefined ? "create" : "publish");
           }}
         >
-          {routine?.draft != null && (
-            <Callout tone="info">{t("recur.form.draftOver", { n: baseVersion ?? routine.version })}</Callout>
+          {routine !== undefined && overtaken ? (
+            <Callout
+              tone="warning"
+              actions={
+                <Button size="sm" onClick={() => setBaseVersion(routine.version)}>
+                  {t("recur.form.keepDraft")}
+                </Button>
+              }
+            >
+              {t("recur.form.draftOvertaken", { base: baseVersion ?? 1, n: routine.version })}
+            </Callout>
+          ) : (
+            routine?.draft != null && (
+              <Callout tone="info">
+                {t("recur.form.draftOver", { n: baseVersion ?? routine.version })}
+              </Callout>
+            )
           )}
           <div className="work-form__row">
             <Field label={t("recur.form.name")} required>

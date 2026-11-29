@@ -1197,3 +1197,160 @@ describe("review round 2", () => {
     SERVER_TEST_MS,
   );
 });
+
+describe("review round 3", () => {
+  test(
+    "attack: an editor who stopped reading the draft can't clear it by publishing from the screen they opened",
+    async () => {
+      const { workspaceId, ana, lia, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const secret = await seedChannel(server, workspaceId, {
+        name: "secret",
+        visibility: "private",
+        members: [ana, carla],
+      });
+      await addToChannel(server, secret, { type: "agent", id: lia.id });
+      const r = await create({ trigger: { kind: "webhook" } });
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          prompt: "SECRET-DRAFT",
+          target: { kind: "channel", channelId: secret },
+        }),
+      );
+      const opened = (await listed(carla, r.id))?.draft?.revision;
+      expect(opened).toBeString();
+      await server.deps.db
+        .delete(schema.channelMemberships)
+        .where(
+          and(
+            eq(schema.channelMemberships.channelId, secret),
+            eq(schema.channelMemberships.memberId, carla.user.id),
+          ),
+        );
+      const publish = await call(carla, "PATCH", routine(r.id), {
+        name: "Carla's",
+        version: 1,
+        draftRevision: opened,
+      });
+      expect([publish.status, publish.body.error?.code]).toEqual([409, "routine.draft_hidden"]);
+      expect((await listed(ana, r.id))?.draft?.prompt).toBe("SECRET-DRAFT");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a Discard that reads the routine before a new hidden draft is saved doesn't remove it",
+    async () => {
+      const { workspaceId, ana, general, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const r = await create({ trigger: { kind: "webhook" } });
+      const first = ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          prompt: "Shared draft",
+          target: { kind: "channel", channelId: general },
+        }),
+      );
+      // Carla's Discard is held right after it reads the routine; Ana saves a draft only Ana reads meanwhile.
+      const { db } = server.deps;
+      const select = db.select.bind(db);
+      let release = () => {};
+      let held = () => {};
+      const reached = new Promise<void>((done) => {
+        held = done;
+      });
+      db.select = ((...args: Parameters<typeof select>) =>
+        wrapQuery(select(...args), async (q: { toSQL?: () => { sql: string } }) => {
+          if (!q.toSQL?.().sql.includes('from "routines"')) return;
+          db.select = select;
+          held();
+          await new Promise<void>((done) => {
+            release = done;
+          });
+        })) as typeof db.select;
+      const discard = call(carla, "DELETE", `${routine(r.id)}/draft?revision=${first.draft.revision}`);
+      await reached;
+      const draft = { prompt: "ANA-PRIVATE", target: { kind: "dm" }, draftRevision: first.draft.revision };
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, draft));
+      release();
+      const res = await discard;
+      expect([res.status, res.body.error?.code]).toEqual([409, "routine.draft_hidden"]);
+      expect((await listed(ana, r.id))?.draft?.prompt).toBe("ANA-PRIVATE");
+      // The draft's own author discarding what they opened before a newer save: the newer one stays.
+      const second = (await listed(ana, r.id))?.draft?.revision;
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Newest", draftRevision: second }));
+      const stale = await call(ana, "DELETE", `${routine(r.id)}/draft?revision=${second}`);
+      expect([stale.status, stale.body.error?.code]).toEqual([409, "routine.changed"]);
+      expect((await listed(ana, r.id))?.draft?.prompt).toBe("Newest");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a draft overtaken by a publication is kept over the current version, then saved and published",
+    async () => {
+      const { workspaceId, ana, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const r = await create({ trigger: { kind: "webhook" } });
+      const opened = ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          prompt: "Ana's draft",
+          version: 1,
+          draftRevision: null,
+        }),
+      ).draft;
+      ok(await call(carla, "PATCH", routine(r.id), { name: "Carla's v2", version: 1 }));
+      const stale = await call(ana, "PUT", `${routine(r.id)}/draft`, {
+        prompt: "Ana's draft",
+        version: opened.baseVersion,
+        draftRevision: opened.revision,
+      });
+      expect([stale.status, stale.body.error?.code]).toEqual([409, "routine.changed"]);
+      // "Keep my draft": the screen sends the version it now knows of.
+      const kept = ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          prompt: "Ana's draft",
+          version: 2,
+          draftRevision: opened.revision,
+        }),
+      ).draft;
+      expect(kept.baseVersion).toBe(2);
+      ok(await call(ana, "POST", `${routine(r.id)}/publish`));
+      expect(await listed(ana, r.id)).toMatchObject({ version: 3, prompt: "Ana's draft", draft: null });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a test answers in the tester's DM with the agent it tests; one with no DM stays off others' cards",
+    async () => {
+      const { workspaceId, w, ana, lia, general, routine, create, listed } = await team();
+      const mia = await seedAgent(server, workspaceId, ana, "mia", [general]);
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const r = await create({ trigger: { kind: "webhook" } });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ archivedAt: new Date() })
+        .where(eq(schema.agents.id, lia.id));
+      // No DM with the archived agent: the test fails, and Bob's card shows nothing of it.
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      expect((await runsOf(r.id)).map((x) => [x.status, x.channelId])).toEqual([["failed", null]]);
+      expect((await listed(bob, r.id))?.lastRun).toBeNull();
+      // A file draft on another agent: the run is in Ana's DM with that agent, not in the workspace's runs.
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          name: "PRIVATE-DRAFT-NAME",
+          agentId: mia.id,
+          target: { kind: "file" },
+        }),
+      );
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, { draft: true, key: "file" }));
+      await settle();
+      const run = (await runsOf(r.id)).find((x) => x.dedupeKey === "test:file");
+      expect(run?.channelId).toBe(await dmOf(workspaceId, ana.user.id, mia.id));
+      const seen = ok(await call(bob, "GET", `${w}/runs?agentId=${mia.id}`));
+      expect(JSON.stringify(seen)).not.toContain("PRIVATE-DRAFT-NAME");
+    },
+    SERVER_TEST_MS,
+  );
+});

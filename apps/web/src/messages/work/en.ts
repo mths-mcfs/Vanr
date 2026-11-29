@@ -587,6 +587,9 @@ export default {
   "recur.form.reviewNoTool": "A routine that writes a document or opens a debate can't ask first.",
   "recur.form.draftOver":
     "Editing a draft over version {n}. What's published keeps running until you publish.",
+  "recur.form.draftOvertaken":
+    "Version {n} was published after this draft, which started from version {base}. Keep the draft to save or publish it over version {n}, or discard it.",
+  "recur.form.keepDraft": "Keep my draft",
   "recur.form.saveDraft": "Save draft",
   "recur.form.draftSaved": "Draft of {name} saved",
   "recur.form.publish": "Publish",

@@ -342,4 +342,48 @@ describe("testing, replaying and restoring", () => {
     await new Promise((done) => setTimeout(done, RUNNING_REFRESH_MS + 500));
     expect(reads()).toBe(settled);
   }, 20_000);
+
+  test("a name-only edit sends each event filter field back exactly as it was saved", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const trigger = {
+      kind: "event" as const,
+      event: "issue.created",
+      filter: { labels: ["purchases, urgent"], match: " paper " },
+    };
+    if (digest !== undefined) digest.triggers = [trigger];
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    await waitFor(() =>
+      expect(app.server.calls.some((call) => call.method === "saveRoutineDraft")).toBe(true),
+    );
+    const saved = app.server.calls.find((call) => call.method === "saveRoutineDraft");
+    expect(saved?.params.triggers).toEqual([trigger]);
+  });
+
+  test("a draft a publication overtook is kept over the new version, then published", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) {
+      digest.draft = {
+        ...digest,
+        prompt: "My draft.",
+        updatedAt: "2026-11-14T10:00:00.000Z",
+        updatedBy: "usr_ana",
+        baseVersion: 1,
+        revision: "rdr_1",
+      };
+      digest.version = 2;
+    }
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getByText(/^Version 2 was published after this draft/)).toBeDefined();
+    expect((dialog.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
+    await app.user.click(dialog.getByRole("button", { name: "Keep my draft" }));
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 3")).toBeDefined();
+    expect([digest?.prompt, digest?.draft]).toEqual(["My draft.", null]);
+  });
 });

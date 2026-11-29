@@ -325,6 +325,7 @@ async function recentFires(
       and(
         inArray(routineExecutions.routineId, ids),
         sql`${routineExecutions.id} in (select id from routine_executions r2 where r2.routine_id = ${routineExecutions.routineId}
+          and (r2.trigger is distinct from 'test' or r2.channel_id is not null)
           and ${visibleRunsSql(db, viewer, { channelId: sql.raw("r2.channel_id"), runId: sql.raw("r2.run_id") })} order by r2.at desc limit ${RECENT})`,
       ),
     )
@@ -347,6 +348,7 @@ async function visiblyRunning(
       and(
         inArray(routineExecutions.routineId, ids),
         eq(routineExecutions.status, "running"),
+        sql`(${routineExecutions.trigger} is distinct from 'test' or ${routineExecutions.channelId} is not null)`,
         visibleRunsSql(db, viewer),
       ),
     );
@@ -639,15 +641,17 @@ export async function registerFire(
  * The channel a fire answers in, as the routine's target says now: the run keeps it from the start, so a run that
  * ends early, or a skipped one, stays with that channel's readers after the target moves (`visibleRunsSql`). A DM
  * routine's run is in its creator's DM with the agent; a file or a debate has none. A test run answers in the
- * tester's DM (the target channel sees nothing of it).
+ * tester's DM with the agent of the content it tests (the target channel sees nothing of it).
  */
 async function fireChannel(
   db: Db,
-  row: RoutineRow,
+  published: RoutineRow,
   fire?: Pick<Fire, "trigger" | "params">,
 ): Promise<string | null> {
-  const target = targetOf(row);
   const test = fire?.trigger === "test";
+  const tested = test ? fire?.params?.content : undefined;
+  const row = typeof tested === "string" ? withContent(published, tested) : published;
+  const target = targetOf(row);
   if (target.kind === "channel" && !test) return target.channelId;
   if (test || target.kind === "dm" || target.kind === "conversation" || target.kind === "channel") {
     const dm = {
@@ -1297,6 +1301,13 @@ async function execute(
   else if (policy.review) limits.mode = { review: true };
 
   if (target.kind === "file") {
+    // A test with no DM to be read in doesn't run: its model run would show to the whole workspace.
+    if (test && !run.channelId)
+      return fail(
+        "routines.run.channel_gone",
+        "The tester has no conversation with the agent",
+        "channel_gone",
+      );
     const result = await deps.runtime.complete({
       agent,
       initiatedBy: row.createdBy,
@@ -2046,10 +2057,17 @@ export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<Rou
   return versionContent(v.content, row.id);
 }
 
-export async function saveDraft(deps: AppDeps, row: RoutineRow, content: RoutineContent, userId: string) {
+/** Saves the draft over `baseVersion` when the screen sent the version it is on, else over the draft's base. */
+export async function saveDraft(
+  deps: AppDeps,
+  row: RoutineRow,
+  content: RoutineContent,
+  userId: string,
+  baseVersion?: number,
+) {
   const draft: RoutineDraft = {
     ...content,
-    baseVersion: draftOf(row)?.baseVersion ?? row.version,
+    baseVersion: baseVersion ?? draftOf(row)?.baseVersion ?? row.version,
     revision: newId("rdr"),
     updatedBy: userId,
     updatedAt: deps.now().toISOString(),

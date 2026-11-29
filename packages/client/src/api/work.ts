@@ -52,7 +52,12 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
     C.Routine,
   ).body<T.RoutineDraftBody>(),
-  discardRoutineDraft: e("DELETE", "/api/v1/workspaces/:workspaceId/routines/:routineId/draft", C.Routine),
+  /** Discards the draft the screen opened (`revision`): one saved since stays (409). */
+  discardRoutineDraft: e(
+    "DELETE",
+    "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
+    C.Routine,
+  ).query<{ revision?: string }>(),
   publishRoutineDraft: e("POST", "/api/v1/workspaces/:workspaceId/routines/:routineId/publish", C.Routine),
   listRoutineVersions: e(
     "GET",

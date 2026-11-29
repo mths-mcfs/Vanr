@@ -703,14 +703,19 @@ export class FakeWork {
         routine.draft = {
           ...(routine.draft ?? contentOf(routine)),
           ...editOf(params),
-          baseVersion: routine.draft?.baseVersion ?? routine.version,
+          baseVersion:
+            typeof params.version === "number"
+              ? params.version
+              : (routine.draft?.baseVersion ?? routine.version),
           revision: this.host.id("rdr"),
           updatedAt: this.host.now().toISOString(),
           updatedBy: scope.user.id,
         };
         return reply(200, this.viewRoutine(routine));
       }, true),
-      discardRoutineDraft: withRoutine((_scope, routine) => {
+      discardRoutineDraft: withRoutine((_scope, routine, params) => {
+        if (params.revision !== undefined && routine.draft?.revision !== params.revision)
+          return fail(409, "routine.changed", "The draft changed since it was opened");
         routine.draft = null;
         return reply(200, this.viewRoutine(routine));
       }, true),

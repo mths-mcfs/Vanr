@@ -317,21 +317,6 @@ function draftContent(row: RoutineRow): RoutineContent | null {
   return content;
 }
 
-/**
- * The routine read again under its row lock, for an edit that reads, decides and writes in one transaction: a fire
- * claiming the routine at the same time waits, and so does another edit.
- */
-async function lockedRoutine(deps: AppDeps, me: WorkspaceMember, id: string): Promise<RoutineRow> {
-  const [row] = await deps.db
-    .select()
-    .from(routines)
-    .where(and(eq(routines.id, id), eq(routines.workspaceId, me.workspaceId)))
-    .for("no key update");
-  if (!row) throw notFound("Routine not found");
-  requireEditor(me, row);
-  return row;
-}
-
 const changed = () =>
   new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
 
@@ -344,6 +329,39 @@ async function draftHidden(deps: AppDeps, me: WorkspaceMember, row: RoutineRow):
 async function requireReadableDraft(deps: AppDeps, me: WorkspaceMember, row: RoutineRow) {
   if (await draftHidden(deps, me, row))
     throw new HttpError(409, "routine.draft_hidden", "Someone else is editing a draft of this routine");
+}
+
+/**
+ * The one way to change a routine's draft (save it, publish with it, discard it) and to publish: in one
+ * transaction under the routine's row lock (a fire claiming it and another edit wait), it reads the routine and
+ * its draft, checks that the caller reads the draft it touches (A5) and is still on the version and draft
+ * revision it opened, and only then writes.
+ */
+async function lockedEdit(
+  c: Ctx,
+  /** What the screen opened (the version, the draft revision or null); `draft`: this edit writes or clears it. */
+  opened: { version?: number | undefined; draftRevision?: string | null | undefined; draft: boolean },
+  write: (scoped: AppDeps, row: RoutineRow, me: WorkspaceMember) => Promise<RoutineRow>,
+) {
+  const me = requireMember(c);
+  const deps = c.get("deps");
+  await routineOf(c, me, { edit: true });
+  const updated = await deps.db.transaction(async (tx) => {
+    const scoped = { ...deps, db: tx };
+    const [row] = await tx
+      .select()
+      .from(routines)
+      .where(and(eq(routines.id, param(c, "routineId")), eq(routines.workspaceId, me.workspaceId)))
+      .for("no key update");
+    if (!row) throw notFound("Routine not found");
+    requireEditor(me, row);
+    if (opened.draft) await requireReadableDraft(scoped, me, row);
+    if (opened.version !== undefined && opened.version !== row.version) throw changed();
+    if (opened.draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== opened.draftRevision)
+      throw changed();
+    return write(scoped, row, me);
+  });
+  return c.json<Routine>(await toRoutine(deps, me, updated));
 }
 
 function ruleInfo(rule: RecurrenceRule | null, now: Date): RuleInfo {
@@ -417,22 +435,12 @@ export function registerRoutines(app: Hono<AppEnv>) {
   });
 
   // One PATCH pauses/resumes and edits (only the fields that came). New content publishes a new version; the
-  // draft, if there is one, stays. It reads, decides and writes under the routine's row lock.
+  // draft stays, unless the screen publishes from the draft it opened (`draftRevision`): then it goes in the same
+  // locked write, not in a second request a save could slip into.
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
-    const me = requireMember(c);
-    const deps = c.get("deps");
-    const id = param(c, "routineId");
-    await routineOf(c, me, { edit: true });
-    const patch = await readJson(c, routinePatch);
-    const updated = await deps.db.transaction(async (tx) => {
-      const scoped = { ...deps, db: tx };
-      const row = await lockedRoutine(scoped, me, id);
-      // The screen sends the version it edited: publishing over another edit asks to reload.
-      if (patch.version !== undefined && patch.version !== row.version) throw changed();
-      // Publishing from the draft the screen opened clears it here, not in a second request a save could slip into.
-      if (patch.draftRevision !== undefined && draftOf(row)?.revision !== patch.draftRevision)
-        throw changed();
-      const { version: _v, draftRevision, active, ...fields } = patch;
+    const { version, draftRevision, active, ...fields } = await readJson(c, routinePatch);
+    const draft = draftRevision !== undefined;
+    return lockedEdit(c, { version, draftRevision, draft }, async (scoped, row, me) => {
       const content = merged(contentOf(row), fields);
       // The screen sends the triggers on every publication: only different triggers start the series again (the
       // `count` and a "once" that already ran stay as they were).
@@ -443,66 +451,41 @@ export function registerRoutines(app: Hono<AppEnv>) {
       return saveRoutine(
         scoped,
         row,
-        {
-          content,
-          active: active ?? row.active,
-          paused: active === false,
-          restart,
-          clearDraft: draftRevision !== undefined,
-        },
+        { content, active: active ?? row.active, paused: active === false, restart, clearDraft: draft },
         personOf(me),
       );
     });
-    return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
+  // Two partial saves at once both stay. A screen that keeps a draft published over sends the current version,
+  // which becomes the draft's base.
   app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
-    const me = requireMember(c);
-    const deps = c.get("deps");
-    const id = param(c, "routineId");
-    await routineOf(c, me, { edit: true });
     const { version, draftRevision, ...patch } = await readJson(c, draftBody);
-    // Read, merged and saved under the row lock: two partial edits at once both stay.
-    const updated = await deps.db.transaction(async (tx) => {
-      const scoped = { ...deps, db: tx };
-      const row = await lockedRoutine(scoped, me, id);
-      await requireReadableDraft(scoped, me, row);
-      // A screen saves over what it opened: a newer version or another draft asks to reload.
-      if (version !== undefined && version !== row.version) throw changed();
-      if (draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== draftRevision) throw changed();
+    return lockedEdit(c, { version, draftRevision, draft: true }, async (scoped, row, me) => {
       const content = merged(draftContent(row) ?? contentOf(row), patch);
       await checkInput(scoped, me, content, row.createdBy, row);
-      return saveDraft(scoped, row, content, me.userId);
+      return saveDraft(scoped, row, content, me.userId, version);
     });
-    return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
-  app.delete(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
-    const me = requireMember(c);
-    const deps = c.get("deps");
-    const row = await routineOf(c, me, { edit: true });
-    await requireReadableDraft(deps, me, row);
-    const [updated] = await deps.db
-      .update(routines)
-      .set({ draft: null })
-      .where(eq(routines.id, row.id))
-      .returning();
-    if (!updated) throw notFound("Routine not found");
-    return c.json<Routine>(await toRoutine(deps, me, updated));
-  });
+  // Discards the draft the screen opened (`?revision=`): one saved since stays.
+  app.delete(`${WORKSPACE}/routines/:routineId/draft`, (c) =>
+    lockedEdit(c, { draftRevision: c.req.query("revision"), draft: true }, async (scoped, row) => {
+      const [cleared] = await scoped.db
+        .update(routines)
+        .set({ draft: null })
+        .where(eq(routines.id, row.id))
+        .returning();
+      if (!cleared) throw notFound("Routine not found");
+      return cleared;
+    }),
+  );
 
   // Publishing the draft follows a PATCH's rules for turning on.
-  app.post(`${WORKSPACE}/routines/:routineId/publish`, async (c) => {
-    const me = requireMember(c);
-    const deps = c.get("deps");
-    const id = param(c, "routineId");
-    await routineOf(c, me, { edit: true });
-    const updated = await deps.db.transaction(async (tx) => {
-      const scoped = { ...deps, db: tx };
-      const row = await lockedRoutine(scoped, me, id);
+  app.post(`${WORKSPACE}/routines/:routineId/publish`, (c) =>
+    lockedEdit(c, { draft: true }, async (scoped, row, me) => {
       const draft = draftContent(row);
       if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
-      await requireReadableDraft(scoped, me, row);
       if (draftOf(row)?.baseVersion !== row.version) throw changed();
       await checkInput(scoped, me, draft, row.createdBy, row);
       const restart = !sameTriggers(draft.triggers, triggersOf(row));
@@ -512,9 +495,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
         { content: draft, active: row.active, restart, clearDraft: true },
         personOf(me),
       );
-    });
-    return c.json<Routine>(await toRoutine(deps, me, updated));
-  });
+    }),
+  );
 
   app.get(`${WORKSPACE}/routines/:routineId/versions`, async (c) => {
     const me = requireMember(c);
@@ -528,16 +510,10 @@ export function registerRoutines(app: Hono<AppEnv>) {
 
   // Restoring publishes a new version with the old one's content (the history isn't rewritten).
   app.post(`${WORKSPACE}/routines/:routineId/versions/:n/restore`, async (c) => {
-    const me = requireMember(c);
-    const deps = c.get("deps");
-    const id = param(c, "routineId");
-    await routineOf(c, me, { edit: true });
     const n = Number(param(c, "n"));
     if (!Number.isInteger(n) || n < 1) throw notFound("Version not found");
-    const updated = await deps.db.transaction(async (tx) => {
-      const scoped = { ...deps, db: tx };
-      const row = await lockedRoutine(scoped, me, id);
-      const content = await versionOf(tx, row, n);
+    return lockedEdit(c, { draft: false }, async (scoped, row, me) => {
+      const content = await versionOf(scoped.db, row, n);
       if (!(await readsContent(scoped, me, row, content.target))) throw notFound("Version not found");
       await checkInput(scoped, me, content, row.createdBy, row);
       const restart = !sameTriggers(content.triggers, triggersOf(row));
@@ -548,7 +524,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
         personOf(me),
       );
     });
-    return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
   // Runs the draft (or the published version) on an example payload; writes only become "would do".

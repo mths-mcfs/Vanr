@@ -586,6 +586,9 @@ export default {
     "Uma rotina que escreve um documento ou abre um debate não consegue perguntar antes.",
   "recur.form.draftOver":
     "Editando um rascunho sobre a versão {n}. O que está publicado continua rodando até você publicar.",
+  "recur.form.draftOvertaken":
+    "A versão {n} foi publicada depois deste rascunho, que partiu da versão {base}. Mantenha o rascunho para salvar ou publicar sobre a versão {n}, ou descarte-o.",
+  "recur.form.keepDraft": "Manter meu rascunho",
   "recur.form.saveDraft": "Salvar rascunho",
   "recur.form.draftSaved": "Rascunho de {name} salvo",
   "recur.form.publish": "Publicar",
