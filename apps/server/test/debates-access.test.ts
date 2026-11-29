@@ -319,6 +319,37 @@ describe("a leave retried after its seats weren't let go", () => {
 
 describe("someone removed from the workspace", () => {
   test(
+    "the round they held goes on even when the live wiki's recheck fails",
+    async () => {
+      const { workspaceId, base, ana } = await team();
+      const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
+      const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
+      const made = await call(ana, "POST", base, {
+        title: "Recheck",
+        goal: "g",
+        agentIds: [lia.id],
+        rounds: 0,
+        speakers: [
+          { type: "person", id: caio.user.id },
+          { type: "agent", id: lia.id },
+        ],
+      });
+      const seen = async () => (await call(ana, "GET", `${base}/${made.body.id}`)).body;
+      await waitFor(async () => (await seen()).phase === "human_turn");
+      const live = server.deps.wikiLive;
+      const recheckUser = live.recheckUser;
+      live.recheckUser = () => Promise.reject(new Error("recheck failed"));
+      try {
+        await call(ana, "DELETE", `${ws(workspaceId)}/members/${caio.user.id}`);
+      } finally {
+        live.recheckUser = recheckUser;
+      }
+      await waitFor(async () => (await seen()).status === "done");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "who asked for the debate gets no notice of its conclusion",
     async () => {
       const { workspaceId, base, ana } = await team();
