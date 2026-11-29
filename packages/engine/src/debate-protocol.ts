@@ -5,10 +5,14 @@
 //
 // No Bun or database dependency: the server, the benchmark and the web app import from here.
 import type {
+  DebateCalibration,
   DebateClaim,
+  DebateDestinationDraft,
   DebateEndReason,
+  DebateEvidenceCheck,
   DebateMajority,
   DebateMajorityGroup,
+  DebateRole,
   DebateSynthesis,
 } from "@vanr/contract";
 
@@ -246,10 +250,13 @@ export function afterRound(input: {
   previous: ReadonlyMap<string, string> | null;
   /** Some turn of this round ran out of the debate's budget. */
   budgetHit: boolean;
+  dissent?: readonly string[];
 }): { next: true } | { next: false; reason: DebateEndReason } {
   if (input.budgetHit) return { next: false, reason: "budget" };
   const keys = new Set(input.current.values());
-  if (keys.size <= 1) return { next: false, reason: "unanimous" };
+  const contested =
+    input.round === 0 && input.roundLimit > 0 && (input.dissent ?? []).some((k) => k && !keys.has(k));
+  if (keys.size <= 1 && !contested) return { next: false, reason: "unanimous" };
   if (input.previous) {
     let changed = false;
     for (const [who, key] of input.current) {
@@ -267,14 +274,40 @@ export function afterRound(input: {
 /** The structured part of a debate synthesis (`DebateSynthesis.structured`). */
 export type DivergenceSynthesis = DebateSynthesis["structured"];
 
+export const DESTINATIONS_MAX = 5;
+export const DESTINATION_TITLE_MAX = 200;
+export const DESTINATION_BODY_MAX = 20_000;
+
+const DESTINATIONS_SHAPE =
+  ', "destinations": [{"kind": "wiki" | "issue", "title": string, "body": string}] (optional: what ' +
+  "should become a wiki page or an issue; a person approves each one before it is created)";
+
 export const SYNTHESIS_SHAPE = {
   decision:
     '{"summary": string, "decision": string, "agreements": string[], "disagreements": [{"point": string, ' +
-    '"sides": [{"position": string, "mustProve": string}]}]}',
+    `"sides": [{"position": string, "mustProve": string}]}]${DESTINATIONS_SHAPE}}`,
   plan:
     '{"summary": string, "items": [{"title": string, "owner"?: string, "step"?: string}], "agreements": ' +
-    'string[], "disagreements": [{"point": string, "sides": [{"position": string, "mustProve": string}]}]}',
+    `string[], "disagreements": [{"point": string, "sides": [{"position": string, "mustProve": string}]}]${DESTINATIONS_SHAPE}}`,
 } as const;
+
+export function parseDestinations(v: unknown): DebateDestinationDraft[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v
+    .flatMap((d): DebateDestinationDraft[] => {
+      if (!isRecord(d)) return [];
+      if (
+        (d.kind !== "wiki" && d.kind !== "issue") ||
+        typeof d.title !== "string" ||
+        typeof d.body !== "string"
+      )
+        return [];
+      const title = d.title.trim().slice(0, DESTINATION_TITLE_MAX);
+      const body = d.body.trim().slice(0, DESTINATION_BODY_MAX);
+      return title && body ? [{ kind: d.kind, title, body }] : [];
+    })
+    .slice(0, DESTINATIONS_MAX);
+}
 
 const strings = (v: unknown, max = 30): string[] | undefined =>
   Array.isArray(v)
@@ -326,6 +359,7 @@ export function parseDivergenceSynthesis(text: string): DivergenceSynthesis {
           : undefined;
         const agreements = strings(v.agreements);
         const dissent = strings(v.dissent);
+        const destinations = parseDestinations(v.destinations);
         return {
           summary: v.summary,
           ...(typeof v.decision === "string" ? { decision: v.decision } : {}),
@@ -333,6 +367,7 @@ export function parseDivergenceSynthesis(text: string): DivergenceSynthesis {
           ...(agreements ? { agreements } : {}),
           ...(disagreements ? { disagreements } : {}),
           ...(dissent ? { dissent } : {}),
+          ...(destinations?.length ? { destinations } : {}),
         };
       }
     } catch {
@@ -409,4 +444,106 @@ export const BENCHMARK_MIN_ITEMS = 30;
  */
 export function benchmarkDefault(debateVsVote: PairedComparison): "debate" | "vote" {
   return debateVsVote.n >= BENCHMARK_MIN_ITEMS && debateVsVote.ci95[0] > 0 ? "debate" : "vote";
+}
+
+export const LENSES = [
+  "Start from first principles: define the terms and derive the answer step by step.",
+  "Start from the strongest counterexample or failure case you can think of, then decide.",
+  "Start from base rates and comparable past cases, then adjust for what is specific here.",
+  "Work backwards from the goal: what would have to be true for each answer to be right?",
+  "Start from costs, risks and what is hard to undo, then weigh the benefits.",
+  "Check the question itself first: hidden assumptions, ambiguous words, missing data.",
+  "Estimate the answer quickly, then try to prove that estimate wrong before committing.",
+  "Take the perspective of the people affected by the decision and what they would need.",
+] as const;
+
+/**
+ * Each agent's lens follows its pseudonym, which stays secret while the debate is anonymous. Dealing them by the
+ * agents' listed order would let a reader recompute who started from which lens and link the round-0 posts.
+ */
+export function lensesFor(
+  debateId: string,
+  agentIds: readonly string[],
+  pseudonyms: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const order = shuffled(LENSES, seededRng(`${debateId}:lens`));
+  const label = (id: string) => pseudonyms[id] ?? `~${id}`;
+  const dealt = [...new Set(agentIds)].sort((a, b) => label(a).localeCompare(label(b)));
+  return Object.fromEntries(dealt.map((id, i) => [id, order[i % order.length] as string]));
+}
+
+export const CALIBRATION_BINS = 5;
+export const CALIBRATION_PRIOR = 4;
+
+const binOf = (confidence: number) =>
+  Math.min(CALIBRATION_BINS - 1, Math.floor(confidence * CALIBRATION_BINS));
+
+export function calibrationTable(
+  history: readonly { confidence: number | null; correct: boolean }[],
+): DebateCalibration {
+  const table: DebateCalibration = Array.from({ length: CALIBRATION_BINS }, () => ({ n: 0, hits: 0 }));
+  for (const h of history) {
+    if (h.confidence === null || !Number.isFinite(h.confidence)) continue;
+    const bin = table[binOf(Math.min(1, Math.max(0, h.confidence)))];
+    if (!bin) continue;
+    bin.n++;
+    if (h.correct) bin.hits++;
+  }
+  return table;
+}
+
+/**
+ * Calibrated confidence: the hit rate seen in the stated confidence's band, pulled towards the stated one when the
+ * band has little history. Without a table, the stated one; without a stated one, null.
+ */
+export function calibrated(confidence: number | null, table: DebateCalibration | undefined): number | null {
+  if (confidence === null || !Number.isFinite(confidence)) return null;
+  const c = Math.min(1, Math.max(0, confidence));
+  const bin = table?.[binOf(c)];
+  if (!bin || bin.n === 0) return Math.round(c * 100) / 100;
+  return Math.round(((bin.hits + c * CALIBRATION_PRIOR) / (bin.n + CALIBRATION_PRIOR)) * 100) / 100;
+}
+
+export const calibrationSize = (table: DebateCalibration | undefined) =>
+  (table ?? []).reduce((n, b) => n + b.n, 0);
+
+export const votesInMajority = (role: DebateRole | undefined) => role === undefined || role === "debater";
+
+export const CHECK_VERDICTS = ["supported", "refuted", "unverified"] as const;
+export const CHECKS_MAX = 20;
+
+export const CHECKS_FORMAT =
+  'Reply with JSON only: {"summary": string, "checks": [{"participant": string (the label, like "A"), ' +
+  '"claim": string, "verdict": "supported" | "refuted" | "unverified", "source": string (where you ' +
+  "checked it; empty if you could not)}]}";
+
+export function parseChecks(text: string): { summary: string; checks: DebateEvidenceCheck[] } {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  let raw: unknown = null;
+  if (start >= 0 && end > start) {
+    try {
+      raw = JSON.parse(text.slice(start, end + 1));
+    } catch {
+      raw = null;
+    }
+  }
+  if (!isRecord(raw)) return { summary: clip(text.trim(), 2000), checks: [] };
+  const checks = (Array.isArray(raw.checks) ? raw.checks : [])
+    .flatMap((c): DebateEvidenceCheck[] => {
+      if (!isRecord(c)) return [];
+      const said = CHECK_VERDICTS.find((v) => v === c.verdict);
+      if (typeof c.participant !== "string" || typeof c.claim !== "string" || !said) return [];
+      const source = typeof c.source === "string" ? clip(c.source.trim(), 500) : "";
+      return [
+        {
+          participant: clip(c.participant.trim(), 40),
+          claim: clip(c.claim.trim(), 500),
+          verdict: source ? said : "unverified",
+          source,
+        },
+      ];
+    })
+    .slice(0, CHECKS_MAX);
+  return { summary: typeof raw.summary === "string" ? clip(raw.summary.trim(), 2000) : "", checks };
 }

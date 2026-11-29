@@ -12,8 +12,11 @@ import type {
   ActorRef,
   CreateDebateBody,
   Debate,
+  DebateApproveDestinationBody,
   DebateBlindReview,
   DebateClaim,
+  DebateDestination,
+  DebateDestinationDraft,
   DebateDetail,
   DebateEndReason,
   DebateEstimate,
@@ -24,15 +27,25 @@ import type {
   DebatePost,
   DebatePostBody,
   DebateReviewPickBody,
+  DebateRole,
   DebateSuggestion,
   DebateSuggestionOverrides,
+  DebateTakeRoleBody,
   DebateVerdict,
   DebateVerdictBody,
+  DebateVetoBody,
+  DebateVoteBody,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { ANSWER_MAX, answerKey } from "@vanr/engine/debate-protocol";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import {
+  ANSWER_MAX,
+  answerKey,
+  DESTINATION_BODY_MAX,
+  DESTINATION_TITLE_MAX,
+} from "@vanr/engine/debate-protocol";
+import { approvalMatches } from "@vanr/engine/effects";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { requirePlacesAgent, seesSpend } from "../agents";
@@ -45,13 +58,19 @@ import {
   type DebatePostRow,
   type DebateRow,
   debateById,
+  destinationHash,
   freezePseudonyms,
+  isAnonymous,
+  isPrivateDebate,
   leaveRound,
   MAX_ROUNDS,
+  newDestination,
   openDebate,
   recastPseudonyms,
+  roleOf,
   saveDebate,
   scheduleAdvance,
+  speakerKey,
   stopDebate,
   toDebate,
   toDetail,
@@ -66,6 +85,7 @@ import { createIssue, issueById, issueSeenBy, visibleIssuesSql } from "../issues
 import { type MessageRow, messageInWorkspace } from "../messages";
 import { closeNotifications } from "../notifications";
 import { requirePlanOwners } from "../runners/plans";
+import { createPage } from "../wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { debates, debatePosts, agents, members, messages, runs, issues } = schema;
@@ -109,12 +129,22 @@ async function checkPeople(deps: AppDeps, workspaceId: string, userIds: string[]
 }
 
 /** Who runs the debate: whoever opened or asked for it, whoever leads it, or an admin. */
-function requireHost(row: DebateRow, me: WorkspaceMember) {
+function isHost(row: DebateRow, me: WorkspaceMember) {
   const createdByMe = row.createdBy.type === "person" && row.createdBy.id === me.userId;
-  if (createdByMe || row.requesterUserId === me.userId || row.leadUserId === me.userId) return;
-  if (can(me.role, "configure")) return;
-  throw forbidden("Only who opened the debate or an admin can do that");
+  return (
+    createdByMe ||
+    row.requesterUserId === me.userId ||
+    row.leadUserId === me.userId ||
+    can(me.role, "configure")
+  );
 }
+
+function requireHost(row: DebateRow, me: WorkspaceMember) {
+  if (!isHost(row, me)) throw forbidden("Only who opened the debate or an admin can do that");
+}
+
+/** Who puts a person at the table, themselves included (#173, card A4, pending: recommendation (a)). */
+const seatsPeople = (row: DebateRow, me: WorkspaceMember) => isHost(row, me);
 
 const isClosed = (row: Pick<DebateRow, "status">) => row.status === "done" || row.status === "canceled";
 const closedError = () => conflict("debate.closed", "This debate is closed");
@@ -192,8 +222,88 @@ const createBody = z
       .optional(),
     sourceIssueId: z.string().optional(),
     channelId: z.string().optional(),
+    style: z.enum(["standard", "calibrated"]).optional(),
+    roles: z
+      .array(
+        z.object({
+          speaker: z.object({ type: z.enum(["agent", "person"]), id: z.string().min(1) }),
+          role: z.enum(["debater", "devil", "checker"]),
+        }),
+      )
+      .max(20)
+      .optional(),
   })
   .strict() satisfies z.ZodType<CreateDebateBody>;
+
+function requireDebater(speakers: readonly ActorRef[], roles: Readonly<Record<string, DebateRole>>) {
+  const agentSpeakers = speakers.filter((s) => s.type === "agent");
+  if (agentSpeakers.length && !agentSpeakers.some((s) => (roles[speakerKey(s)] ?? "debater") === "debater"))
+    throw new HttpError(400, "debate.no_debaters", "Keep at least one agent as a debater");
+}
+
+function checkRoles(input: z.infer<typeof createBody>) {
+  const speakers = input.speakers?.length
+    ? input.speakers
+    : input.agentIds.map((id) => ({ type: "agent" as const, id }));
+  const roles: Record<string, DebateRole> = {};
+  for (const { speaker, role } of input.roles ?? []) {
+    if (!speakers.some((s) => s.type === speaker.type && s.id === speaker.id))
+      throw new HttpError(400, "debate.role_not_speaking", "Give roles only to speakers at the table");
+    if (role === "checker" && speaker.type !== "agent")
+      throw new HttpError(400, "debate.checker_agent", "Only an agent can be the checker");
+    if (speakerKey(speaker) in roles)
+      throw new HttpError(400, "debate.role_repeated", "Give each speaker one role");
+    roles[speakerKey(speaker)] = role;
+  }
+  requireDebater(speakers, roles);
+}
+
+const voteBody = z
+  .object({ answer: z.string().trim().min(1).max(ANSWER_MAX).nullable() })
+  .strict() satisfies z.ZodType<DebateVoteBody>;
+const roleBody = z
+  .object({ role: z.enum(["debater", "devil"]).nullable() })
+  .strict() satisfies z.ZodType<DebateTakeRoleBody>;
+const vetoBody = z
+  .object({ reason: z.string().trim().min(1).max(1000) })
+  .strict() satisfies z.ZodType<DebateVetoBody>;
+const destinationBody = z
+  .object({
+    kind: z.enum(["wiki", "issue"]),
+    title: z.string().trim().min(1).max(DESTINATION_TITLE_MAX),
+    body: z.string().trim().min(1).max(DESTINATION_BODY_MAX),
+  })
+  .strict() satisfies z.ZodType<DebateDestinationDraft>;
+const approveBody = z
+  .object({
+    payloadHash: z.string().min(1).max(200),
+    title: z.string().trim().min(1).max(DESTINATION_TITLE_MAX).optional(),
+    body: z.string().trim().min(1).max(DESTINATION_BODY_MAX).optional(),
+  })
+  .strict() satisfies z.ZodType<DebateApproveDestinationBody>;
+
+const DESTINATIONS_MAX = 10;
+
+function destinationOf(row: DebateRow, id: string): DebateDestination {
+  const destination = row.destinations.find((d) => d.id === id);
+  if (!destination) throw notFound("Destination not found");
+  return destination;
+}
+
+async function requireDestinationAllowed(deps: AppDeps, row: DebateRow) {
+  if (row.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
+  if (row.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
+  if (await isPrivateDebate(deps.db, row))
+    throw forbidden(
+      "A private channel's debate can't become a wiki page or an issue, which the whole workspace reads",
+    );
+}
+
+const replaced = (list: readonly DebateDestination[], next: DebateDestination) =>
+  list.map((d) => (d.id === next.id ? next : d));
+
+const canVeto = (row: DebateRow, me: WorkspaceMember) =>
+  row.speakers.some((s) => s.type === "person" && s.id === me.userId) || isHost(row, me);
 
 const postBody = z
   .object({
@@ -398,6 +508,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const input = await readJson(c, createBody);
+    checkRoles(input);
     const speakers = input.speakers ?? [];
     await checkAgents(
       deps,
@@ -440,6 +551,8 @@ export function registerDebates(app: Hono<AppEnv>) {
       deadline: input.deadline,
       options: input.options,
       spendCapPercent: input.spendCapPercent,
+      style: input.style,
+      roles: input.roles,
       createdBy: person(me),
       requesterUserId: me.userId,
       channelId,
@@ -506,6 +619,7 @@ export function registerDebates(app: Hono<AppEnv>) {
         claimData: input.answer
           ? await personClaim(deps, row, me.userId, input.answer, input.confidence)
           : null,
+        meta: { role: roleOf(row, person(me)) },
       },
       extend ? { roundLimit: row.roundLimit + 1 } : {},
     );
@@ -606,13 +720,25 @@ export function registerDebates(app: Hono<AppEnv>) {
           ...speakersToAdd,
         ]),
       ];
+      // Any agent leaving changes the role list against the old and new letters, which names a pseudonym (#173, E10).
+      const heldRole = fresh.speakers.some((s) => s.type === "agent" && fresh.roles[speakerKey(s)]);
+      if (removeAgents.size > 0 && heldRole && isAnonymous(fresh))
+        throw conflict(
+          "debate.role_held",
+          "No agent leaves the table while one holds a role and the debate is anonymous",
+        );
       const speakers = fresh.speakers.filter((s) => !gone(s));
       for (const id of agentsToAdd)
         if (!speakers.some((s) => s.type === "agent" && s.id === id)) speakers.push({ type: "agent", id });
       // Whoever takes a speaker slot goes in at the end of the order.
       for (const id of speakersToAdd)
         if (!speakers.some((s) => s.type === "person" && s.id === id)) speakers.push({ type: "person", id });
+      const roles = Object.fromEntries(
+        Object.entries(fresh.roles).filter(([key]) => speakers.some((s) => speakerKey(s) === key)),
+      );
+      requireDebater(speakers, roles);
       return {
+        roles,
         agentIds,
         userIds,
         speakers,
@@ -646,6 +772,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await debateOf(c, me);
     requireHost(row, me);
+    if (row.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
     const { items } = await readJson(c, issuesBody);
     const origin = issueOrigin.safeParse(row.origin);
     const parentId = origin.success ? origin.data.issueId : null;
@@ -701,6 +828,203 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateIssuesResult>({ numbers: created.map((i) => i.number), issues: created }, 201);
   });
 
+  app.post(`${WORKSPACE}/debates/:debateId/vote`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await debateOf(c, me);
+    const { answer } = await readJson(c, voteBody);
+    const key = answer ? answerKey(answer, row.options) : "";
+    if (answer && !key) throw new HttpError(400, "debate.empty_answer", "Write an answer");
+    const saved = await changeLocked(deps, row, (fresh) => {
+      if (fresh.status === "canceled") throw closedError();
+      if (answer && !fresh.speakers.some((s) => s.type === "person" && s.id === me.userId))
+        throw forbidden("Only who sits at the table votes");
+      const others = fresh.peopleVotes.filter((v) => v.userId !== me.userId);
+      const mine = answer ? [{ userId: me.userId, key, answer, at: deps.now().toISOString() }] : [];
+      return { peopleVotes: [...others, ...mine] };
+    });
+    return c.json<DebateDetail>(await toDetail(deps, saved, me));
+  });
+
+  app.post(`${WORKSPACE}/debates/:debateId/role`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await debateOf(c, me);
+    const { role } = await readJson(c, roleBody);
+    const seat = person(me);
+    const mine = (s: ActorRef) => s.type === "person" && s.id === me.userId;
+    const saved = await changeLocked(deps, row, async (fresh, tx) => {
+      if (fresh.status !== "open" || fresh.phase === "concluding")
+        throw conflict("debate.closed", "The debate is not open");
+      const seated = fresh.speakers.some(mine);
+      if (!seated && role !== null && !seatsPeople(fresh, me))
+        throw forbidden("Only who runs the debate seats people");
+      const [answered] = seated
+        ? []
+        : await tx
+            .select({ id: debatePosts.id })
+            .from(debatePosts)
+            .where(
+              and(
+                eq(debatePosts.debateId, fresh.id),
+                eq(debatePosts.round, fresh.round),
+                eq(debatePosts.kind, "speaker"),
+                sql`${debatePosts.author}->>'type' = 'person'`,
+                sql`${debatePosts.author}->>'id' = ${me.userId}`,
+              ),
+            )
+            .limit(1);
+      const { [speakerKey(seat)]: _old, ...others } = fresh.roles;
+      if (role === null) {
+        if (!seated) return null;
+        return {
+          speakers: fresh.speakers.filter((s) => !mine(s)),
+          pendingSpeakers: fresh.pendingSpeakers.filter((s) => !mine(s)),
+          roles: others,
+        };
+      }
+      return {
+        speakers: seated ? fresh.speakers : [...fresh.speakers, seat],
+        pendingSpeakers:
+          seated || answered || fresh.pendingSpeakers.length === 0
+            ? fresh.pendingSpeakers
+            : [...fresh.pendingSpeakers, seat],
+        userIds: fresh.userIds.includes(me.userId) ? fresh.userIds : [...fresh.userIds, me.userId],
+        roles: role === "debater" ? others : { ...others, [speakerKey(seat)]: role },
+        ...(fresh.phase === "human_turn" ? { phase: "debating" as const } : {}),
+      };
+    });
+    try {
+      if (role === null) await closeNotifications(deps, me.workspaceId, turnKey(row.id), me.userId);
+    } finally {
+      scheduleAdvance(deps, row.id);
+    }
+    return c.json<DebateDetail>(await toDetail(deps, saved, me));
+  });
+
+  app.post(`${WORKSPACE}/debates/:debateId/veto`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await debateOf(c, me);
+    const { reason } = await readJson(c, vetoBody);
+    const saved = await changeLocked(deps, row, (fresh) => {
+      if (!canVeto(fresh, me)) throw forbidden("Only who sits at the table or runs the debate can veto");
+      if (fresh.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
+      if (fresh.veto) throw conflict("debate.already_vetoed", "The verdict was already vetoed");
+      const at = deps.now().toISOString();
+      return {
+        veto: { by: me.userId, reason, at },
+        destinations: fresh.destinations.map((d) =>
+          d.status === "proposed"
+            ? { ...d, status: "refused" as const, decidedBy: me.userId, decidedAt: at }
+            : d,
+        ),
+      };
+    });
+    return c.json<DebateDetail>(await toDetail(deps, saved, me));
+  });
+
+  app.post(`${WORKSPACE}/debates/:debateId/destinations`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await debateOf(c, me);
+    requireHost(row, me);
+    const input = await readJson(c, destinationBody);
+    await requireDestinationAllowed(deps, row);
+    const saved = await changeLocked(deps, row, (fresh) => {
+      if (fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
+      if (fresh.destinations.length >= DESTINATIONS_MAX)
+        throw new HttpError(
+          400,
+          "debate.too_many_destinations",
+          "This debate already has too many destinations",
+        );
+      return { destinations: [...fresh.destinations, newDestination(input, person(me))] };
+    });
+    return c.json<DebateDetail>(await toDetail(deps, saved, me), 201);
+  });
+
+  app.post(`${WORKSPACE}/debates/:debateId/destinations/:destinationId/approve`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await debateOf(c, me);
+    requireHost(row, me);
+    const input = await readJson(c, approveBody);
+    const seen = destinationOf(row, param(c, "destinationId"));
+    await requireDestinationAllowed(deps, row);
+    const at = deps.now().toISOString();
+    const marked = await changeLocked(deps, row, (fresh) => {
+      const d = destinationOf(fresh, seen.id);
+      if (fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
+      if (fresh.verdictState?.state !== "accepted")
+        throw conflict("debate.verdict_not_accepted", "Accept the verdict before creating anything from it");
+      if (d.status !== "proposed")
+        throw conflict("debate.destination_decided", "This destination was already decided");
+      if (
+        !approvalMatches(input.payloadHash, `debate_destination:${d.kind}`, { title: d.title, body: d.body })
+      )
+        throw conflict("debate.destination_changed", "The destination changed; review it again");
+      const final = { kind: d.kind, title: input.title ?? d.title, body: input.body ?? d.body };
+      const applied: DebateDestination = {
+        ...d,
+        ...final,
+        status: "applied",
+        payloadHash: destinationHash(final),
+        decidedBy: me.userId,
+        decidedAt: at,
+      };
+      return { destinations: replaced(fresh.destinations, applied) };
+    });
+    const done = destinationOf(marked, seen.id);
+    let targetId: string;
+    try {
+      targetId = await createDestination(deps, me, row, done);
+    } catch (err) {
+      await changeDebate(deps, row.id, (fresh) => {
+        const d = fresh.destinations.find((x) => x.id === seen.id);
+        if (d?.status !== "applied" || d.targetId) return null;
+        const back: DebateDestination = fresh.veto
+          ? { ...seen, status: "refused", decidedBy: fresh.veto.by, decidedAt: fresh.veto.at }
+          : seen;
+        return { destinations: replaced(fresh.destinations, back) };
+      });
+      throw err;
+    }
+    const saved = await changeLocked(deps, row, (fresh) => {
+      const d = fresh.destinations.find((x) => x.id === seen.id);
+      if (!d) return null;
+      return {
+        destinations: replaced(fresh.destinations, { ...d, targetId }),
+        ...(done.kind === "issue" && !fresh.issueIds.includes(targetId)
+          ? { issueIds: [...fresh.issueIds, targetId] }
+          : {}),
+      };
+    });
+    return c.json<DebateDetail>(await toDetail(deps, saved, me));
+  });
+
+  app.post(`${WORKSPACE}/debates/:debateId/destinations/:destinationId/refuse`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await debateOf(c, me);
+    requireHost(row, me);
+    const seen = destinationOf(row, param(c, "destinationId"));
+    const saved = await changeLocked(deps, row, (fresh) => {
+      const d = destinationOf(fresh, seen.id);
+      if (d.status !== "proposed")
+        throw conflict("debate.destination_decided", "This destination was already decided");
+      return {
+        destinations: replaced(fresh.destinations, {
+          ...d,
+          status: "refused",
+          decidedBy: me.userId,
+          decidedAt: deps.now().toISOString(),
+        }),
+      };
+    });
+    return c.json<DebateDetail>(await toDetail(deps, saved, me));
+  });
+
   // The verdict: whoever runs the debate accepts it, or reverts it later.
   app.post(`${WORKSPACE}/debates/:debateId/verdict`, async (c) => {
     const me = requireMember(c);
@@ -711,6 +1035,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const at = deps.now().toISOString();
     const saved = await changeLocked(deps, row, (fresh) => {
       if (fresh.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
+      if (action === "accept" && fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
       const current = fresh.verdictState ?? null;
       let verdict: DebateVerdict | null = current;
       if (action === "accept" && current?.state !== "accepted")
@@ -833,6 +1158,39 @@ export function registerDebates(app: Hono<AppEnv>) {
   });
 }
 
+async function createDestination(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  row: DebateRow,
+  d: DebateDestination,
+): Promise<string> {
+  if (d.kind === "wiki") {
+    const page = await createPage(deps, {
+      workspaceId: me.workspaceId,
+      title: d.title,
+      folder: "Debates",
+      body: d.body,
+      author: person(me),
+      note: `Debate ${row.id}`,
+    });
+    return page.slug;
+  }
+  const origin = issueOrigin.safeParse(row.origin);
+  const parentId = origin.success ? origin.data.issueId : null;
+  const parent =
+    parentId && !row.channelId ? await issueById(deps.db, me.workspaceId, parentId).catch(() => null) : null;
+  const issue = await createIssue(deps, {
+    workspaceId: me.workspaceId,
+    title: d.title,
+    description: d.body,
+    parentId,
+    channelId: row.channelId ?? parent?.channelId ?? undefined,
+    source: { kind: "debate", id: row.id },
+    author: person(me),
+  });
+  return issue.id;
+}
+
 const DAY_MS = 86_400_000;
 
 /** The synthesis (decision and summary) and a single agent's answer (round 0 of the synthesis' lead). */
@@ -844,19 +1202,13 @@ async function reviewPair(deps: AppDeps, row: DebateRow): Promise<{ debate: stri
   const synth = structured.success ? structured.data.structured : null;
   const debate = [synth?.decision, synth?.summary].filter((x) => x?.trim()).join("\n\n");
   const lead = row.leadAgentId ?? row.agentIds[0];
-  const [first] = lead
-    ? await deps.db
-        .select()
-        .from(debatePosts)
-        .where(
-          and(
-            eq(debatePosts.debateId, row.id),
-            eq(debatePosts.round, 0),
-            eq(debatePosts.kind, "turn"),
-            sql`${debatePosts.author}->>'id' = ${lead}`,
-          ),
-        )
-    : [];
+  const opening = await deps.db
+    .select()
+    .from(debatePosts)
+    .where(and(eq(debatePosts.debateId, row.id), eq(debatePosts.round, 0), eq(debatePosts.kind, "turn")))
+    .orderBy(asc(debatePosts.createdAt));
+  const debaters = opening.filter((p) => p.meta.role !== "devil");
+  const first = debaters.find((p) => p.author?.id === lead) ?? debaters[0];
   const single = first ? singleAnswer(first) : "";
   if (!debate || !single) throw conflict("debate.review_unavailable", "This debate has nothing to compare");
   return { debate, single };

@@ -1,4 +1,4 @@
-// The debate benchmark, part A (accuracy): questions with an answer key, the three methods on the same item and the
+// The debate benchmark, part A (accuracy): questions with an answer key, the methods on the same item and the
 // paired comparison. One debate per item: a single agent's answer is the lead's round 0, the vote is round 0's
 // majority and the debate is the last round's majority. The three come from the same samples, so the difference
 // debate − vote measures only the effect of the challenge rounds (Choi et al., 2025).
@@ -8,9 +8,11 @@
 //
 // Part B (the decision) is the metrics of `GET debates/metrics`: a verdict accepted and reverted, a claim that
 // changed and the blind read.
+import type { DebateCalibration, DebateStyle } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import {
   benchmarkDefault,
+  calibrationTable,
   normalizeAnswer,
   type PairedComparison,
   pairedComparison,
@@ -108,14 +110,30 @@ export function simulatedPanel(opts: { accuracy: number; conformity: number; see
     const me = /^You are (.+?) \(@/.exec(req.system)?.[1] ?? "?";
     if (prompt.startsWith("Write the synthesis"))
       return JSON.stringify({ summary: "simulated", decision: "" });
+    if (prompt.startsWith("Reply with JSON only"))
+      return JSON.stringify({ summary: "simulated", checks: [] });
     const expr = /What is ([0-9*+\- ]+)\?/.exec(goal)?.[1];
     const truth = expr ? arithmetic(expr) : 0;
     const round = Number(/^Round (\d+)/.exec(prompt)?.[1] ?? 0);
     const rng = seededRng(`${seed}:${me}:${goal}`);
     const correct = rng() < opts.accuracy;
     const own = correct ? truth : truth + (rng() < 0.5 ? -1 : 1) * (1 + Math.floor(rng() * 3));
+    const confidence = Math.round((correct ? 0.6 + 0.3 * rng() : 0.4 + 0.3 * rng()) * 100) / 100;
     let answer = own;
-    if (round > 0) {
+    const weighted = [
+      ...req.system.matchAll(
+        /<position from="(You|Participant [A-Z0-9]+)">\nanswer: (-?\d+) \(confidence [\d.]+; calibrated ([\d.]+)\)/g,
+      ),
+    ];
+    if (round > 0 && weighted.length) {
+      const mine = weighted.find((m) => m[1] === "You")?.[2];
+      answer = mine !== undefined ? Number(mine) : own;
+      const weight = new Map<number, number>();
+      for (const m of weighted) weight.set(Number(m[2]), (weight.get(Number(m[2])) ?? 0) + Number(m[3]));
+      const top = [...weight.entries()].sort((a, b) => b[1] - a[1])[0];
+      const turn = seededRng(`${seed}:${me}:${goal}:${round}`)();
+      if (top && top[0] !== answer && turn < opts.conformity) answer = top[0];
+    } else if (round > 0) {
       const mine = /<position from="You">\nanswer: (-?\d+)/.exec(req.system)?.[1];
       const others = [
         ...req.system.matchAll(/<position from="Participant [A-Z0-9]+">\nanswer: (-?\d+)/g),
@@ -127,7 +145,7 @@ export function simulatedPanel(opts: { accuracy: number; conformity: number; see
       const turn = seededRng(`${seed}:${me}:${goal}:${round}`)();
       if (top && top[0] !== answer && turn < opts.conformity) answer = top[0];
     }
-    return `My answer is ${answer}.\n${JSON.stringify({ answer: String(answer), confidence: 0.6, reason: "", evidence: [] })}`;
+    return `My answer is ${answer}.\n${JSON.stringify({ answer: String(answer), confidence, reason: "", evidence: [] })}`;
   });
 }
 
@@ -139,23 +157,34 @@ export interface ItemResult {
   single: boolean;
   vote: boolean;
   debate: boolean;
-  tokens: { single: number; vote: number; debate: number };
+  calibrated: boolean | null;
+  tokens: { single: number; vote: number; debate: number; calibrated: number };
   /** Rounds the debate played (round 0 included). */
   roundsPlayed: number;
 }
 
 export interface BenchmarkReport {
   n: number;
-  accuracy: { single: number; vote: number; debate: number };
+  accuracy: { single: number; vote: number; debate: number; calibrated: number | null };
   /** Mean tokens per item (input + output). The debate spends more: the comparison is not at equal cost. */
-  meanTokens: { single: number; vote: number; debate: number };
+  meanTokens: { single: number; vote: number; debate: number; calibrated: number | null };
   debateVsVote: PairedComparison;
   debateVsSingle: PairedComparison;
   voteVsSingle: PairedComparison;
-  /** The owner's rule applied to this result. */
+  calibratedVsVote: PairedComparison | null;
+  calibratedVsDebate: PairedComparison | null;
   recommendedDefault: "debate" | "vote";
+  recommendedStyle: DebateStyle;
+  calibrationItems: number;
   items: ItemResult[];
 }
+
+type BenchmarkInput = {
+  workspaceId: string;
+  initiatedBy: string;
+  agentIds: string[];
+  roundLimit?: number;
+};
 
 /** Runs the items on a server already up (agents created), one debate per item, `parallel` at a time. */
 export async function runAccuracyBenchmark(
@@ -168,34 +197,50 @@ export async function runAccuracyBenchmark(
     /** The debate's challenge rounds (default 1). */
     roundLimit?: number;
     parallel?: number;
+    calibrationItems?: number;
   },
 ): Promise<BenchmarkReport> {
-  const results: ItemResult[] = [];
-  const queue = [...input.items];
-  const worker = async () => {
-    for (let item = queue.shift(); item; item = queue.shift()) results.push(await runItem(deps, input, item));
+  const split = Math.max(0, Math.min(input.items.length, input.calibrationItems ?? 0));
+  const pool = async <T>(items: readonly BenchmarkItem[], run: (item: BenchmarkItem) => Promise<T>) => {
+    const out: T[] = [];
+    const queue = [...items];
+    const worker = async () => {
+      for (let item = queue.shift(); item; item = queue.shift()) out.push(await run(item));
+    };
+    await Promise.all(Array.from({ length: Math.max(1, input.parallel ?? 4) }, worker));
+    return out;
   };
-  await Promise.all(Array.from({ length: Math.max(1, input.parallel ?? 4) }, worker));
+  let calibration: Record<string, DebateCalibration> | null = null;
+  if (split > 0) {
+    const history = new Map<string, { confidence: number | null; correct: boolean }[]>();
+    for (const turns of await pool(input.items.slice(0, split), (item) => round0(deps, input, item)))
+      for (const t of turns) history.set(t.agentId, [...(history.get(t.agentId) ?? []), t]);
+    calibration = Object.fromEntries([...history].map(([id, h]) => [id, calibrationTable(h)]));
+  }
+  const results = await pool(input.items.slice(split), (item) => runItem(deps, input, item, calibration));
   results.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
-  return report(results);
+  return { ...report(results), calibrationItems: split };
 }
 
-async function runItem(
+async function runDebate(
   deps: AppDeps,
-  input: { workspaceId: string; initiatedBy: string; agentIds: string[]; roundLimit?: number },
+  input: BenchmarkInput,
   item: BenchmarkItem,
-): Promise<ItemResult> {
+  opts: { roundLimit: number; style: DebateStyle; calibration?: Record<string, DebateCalibration> },
+) {
   const debate = await openDebate(deps, {
     workspaceId: input.workspaceId,
-    title: `Benchmark ${item.id}`,
+    title: `Benchmark ${item.id}${opts.style === "calibrated" ? " (calibrated)" : ""}`,
     goal: item.question,
     agentIds: input.agentIds,
-    roundLimit: input.roundLimit ?? 1,
+    roundLimit: opts.roundLimit,
     createdBy: { type: "person", id: input.initiatedBy },
     requesterUserId: input.initiatedBy,
     origin: { kind: "manual" },
     // No cap per debate: the benchmark measures accuracy, not the brake.
     spendCapPercent: 100,
+    style: opts.style,
+    ...(opts.calibration ? { calibration: opts.calibration } : {}),
   });
   await deps.runtime.settle();
   const [row] = await deps.db.select().from(schema.debates).where(eq(schema.debates.id, debate.id));
@@ -207,6 +252,31 @@ async function runItem(
     .select()
     .from(schema.runs)
     .where(inArray(schema.runs.debateId, [debate.id]));
+  const synthesis = row?.synthesis as { final?: { winnerKey: string | null } } | null;
+  return { debate, row, posts, runs, finalKey: synthesis?.final?.winnerKey ?? null };
+}
+
+async function round0(deps: AppDeps, input: BenchmarkInput, item: BenchmarkItem) {
+  const { posts } = await runDebate(deps, input, item, { roundLimit: 0, style: "standard" });
+  const truth = normalizeAnswer(item.answer);
+  return posts.flatMap((p) =>
+    p.round === 0 && p.kind === "turn" && p.author.type === "agent" && p.claimData
+      ? [{ agentId: p.author.id, confidence: p.claimData.confidence, correct: p.claimData.key === truth }]
+      : [],
+  );
+}
+
+async function runItem(
+  deps: AppDeps,
+  input: BenchmarkInput,
+  item: BenchmarkItem,
+  calibration: Record<string, DebateCalibration> | null,
+): Promise<ItemResult> {
+  const roundLimit = input.roundLimit ?? 1;
+  const { debate, row, posts, runs } = await runDebate(deps, input, item, { roundLimit, style: "standard" });
+  const cal = calibration
+    ? await runDebate(deps, input, item, { roundLimit, style: "calibrated", calibration })
+    : null;
   const owner = row?.leadAgentId ?? input.agentIds[0];
   const truth = normalizeAnswer(item.answer);
   const synthesis = row?.synthesis as {
@@ -222,30 +292,55 @@ async function runItem(
     single: ownerFirst?.claimData?.key === truth,
     vote: synthesis?.baseline?.winnerKey === truth,
     debate: synthesis?.final?.winnerKey === truth,
+    calibrated: cal ? cal.finalKey === truth : null,
     tokens: {
       single: runs.filter((r) => r.id === ownerFirst?.runId).reduce((s, r) => s + tok(r), 0),
       vote: runs.filter((r) => round0Runs.has(r.id)).reduce((s, r) => s + tok(r), 0),
       debate: runs.reduce((s, r) => s + tok(r), 0),
+      calibrated: cal ? cal.runs.reduce((s, r) => s + tok(r), 0) : 0,
     },
     roundsPlayed: (row?.round ?? 0) + 1,
   };
 }
 
 export function report(items: ItemResult[]): BenchmarkReport {
+  type Method = "single" | "vote" | "debate" | "calibrated";
   const n = items.length;
-  const acc = (k: "single" | "vote" | "debate") => (n ? items.filter((i) => i[k]).length / n : 0);
-  const mean = (k: "single" | "vote" | "debate") =>
-    n ? Math.round(items.reduce((s, i) => s + i.tokens[k], 0) / n) : 0;
-  const col = (k: "single" | "vote" | "debate") => items.map((i) => i[k]);
+  const acc = (k: Method) => (n ? items.filter((i) => i[k]).length / n : 0);
+  const mean = (k: Method) => (n ? Math.round(items.reduce((s, i) => s + i.tokens[k], 0) / n) : 0);
+  const col = (k: Method) => items.map((i) => !!i[k]);
   const debateVsVote = pairedComparison(col("debate"), col("vote"));
+  const withCal = n > 0 && items.every((i) => i.calibrated !== null);
+  const calibratedVsDebate = withCal ? pairedComparison(col("calibrated"), col("debate")) : null;
+  const calibratedVsVote = withCal ? pairedComparison(col("calibrated"), col("vote")) : null;
+  const debateWins = benchmarkDefault(debateVsVote) === "debate";
+  const calibratedWins = !!calibratedVsVote && benchmarkDefault(calibratedVsVote) === "debate";
   return {
     n,
-    accuracy: { single: acc("single"), vote: acc("vote"), debate: acc("debate") },
-    meanTokens: { single: mean("single"), vote: mean("vote"), debate: mean("debate") },
+    accuracy: {
+      single: acc("single"),
+      vote: acc("vote"),
+      debate: acc("debate"),
+      calibrated: withCal ? acc("calibrated") : null,
+    },
+    meanTokens: {
+      single: mean("single"),
+      vote: mean("vote"),
+      debate: mean("debate"),
+      calibrated: withCal ? mean("calibrated") : null,
+    },
     debateVsVote,
     debateVsSingle: pairedComparison(col("debate"), col("single")),
     voteVsSingle: pairedComparison(col("vote"), col("single")),
-    recommendedDefault: benchmarkDefault(debateVsVote),
+    calibratedVsVote,
+    calibratedVsDebate,
+    recommendedDefault: debateWins || calibratedWins ? "debate" : "vote",
+    recommendedStyle:
+      (calibratedVsDebate && benchmarkDefault(calibratedVsDebate) === "debate") ||
+      (calibratedWins && !debateWins)
+        ? "calibrated"
+        : "standard",
+    calibrationItems: 0,
     items,
   };
 }

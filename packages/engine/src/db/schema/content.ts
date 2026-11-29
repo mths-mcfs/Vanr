@@ -1,6 +1,14 @@
 // Workspace content: files (with versions and trash), wiki and debates.
 
-import type { DebateClaim } from "@vanr/contract";
+import type {
+  DebateCalibration,
+  DebateClaim,
+  DebateDestination,
+  DebatePersonVote,
+  DebateRole,
+  DebateStyle,
+  DebateVeto,
+} from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -455,6 +463,16 @@ export const debates = pgTable(
       >()
       .notNull()
       .default([]),
+    veto: jsonb("veto").$type<DebateVeto>(),
+    style: text("style", { enum: ["standard", "calibrated"] })
+      .$type<DebateStyle>()
+      .notNull()
+      .default("standard"),
+    calibration: jsonb("calibration").$type<Record<string, DebateCalibration>>(),
+    roles: jsonb("roles").$type<Record<string, DebateRole>>().notNull().default({}),
+    checkedRound: integer("checked_round"),
+    peopleVotes: jsonb("people_votes").$type<DebatePersonVote[]>().notNull().default([]),
+    destinations: jsonb("destinations").$type<DebateDestination[]>().notNull().default([]),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -470,7 +488,7 @@ export const debatePosts = pgTable(
       .references(() => debates.id, { onDelete: "cascade" }),
     author: jsonb("author").$type<Actor>().notNull(),
     kind: text("kind", {
-      enum: ["turn", "free", "speaker", "comment", "synthesis", "out_of_budget"],
+      enum: ["turn", "free", "speaker", "comment", "synthesis", "out_of_budget", "check"],
     }).notNull(),
     round: integer("round").notNull(),
     body: text("body").notNull(),

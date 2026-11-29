@@ -73,7 +73,8 @@ export class FakeDebates {
       if (
         ids.includes(post.id) &&
         post.claimData !== null &&
-        (post.kind === "turn" || post.kind === "speaker")
+        (post.kind === "turn" || post.kind === "speaker") &&
+        post.meta.role !== "devil"
       ) {
         const hit = groups.get(post.claimData.key) ?? { answer: post.claimData.answer, count: 0 };
         groups.set(post.claimData.key, { answer: hit.answer, count: hit.count + 1 });
@@ -374,8 +375,15 @@ export class FakeDebates {
       updatedAt: at,
       userIds: [],
       verdictState: null,
+      veto: null,
+      style: "standard",
+      roles: [],
+      peopleVotes: [],
+      destinations: [],
       waitingUserIds: [],
       issues: [],
+      peopleMajority: null,
+      calibration: null,
       posts: [],
       sealedCount: 0,
       spentUsd: 0,
@@ -472,6 +480,8 @@ export class FakeDebates {
       spentUsd: _spentUsd,
       synthesis: _synthesis,
       track: _track,
+      peopleMajority: _peopleMajority,
+      calibration: _calibration,
       ...debate
     } = row;
     const blind = isBlind(row);
@@ -504,6 +514,16 @@ export class FakeDebates {
       synthesis: row.synthesis,
       track: row.track,
       spentUsd: can(scope.role, "view_usage") ? row.spent : null,
+      peopleMajority:
+        row.peopleVotes.length === 0
+          ? null
+          : this.majority(
+              [...new Set(row.peopleVotes.map((v) => v.key))].map((key): [string, number] => {
+                const same = row.peopleVotes.filter((v) => v.key === key);
+                return [same[0]?.answer ?? key, same.length];
+              }),
+            ),
+      calibration: blind ? null : row.calibration,
     };
   }
 
@@ -553,6 +573,10 @@ export class FakeDebates {
           turn && answer !== null ? this.claim(answer, confidence) : null,
           turn ? "speaker" : "comment",
         );
+        const devil = row.roles.some(
+          (r) => r.role === "devil" && r.speaker?.type === "person" && r.speaker.id === scope.user.id,
+        );
+        if (turn && devil) post.meta = { role: "devil" };
         if (turn) {
           // The position stays sealed until the round closes.
           row.sealed.push(post);
@@ -630,10 +654,131 @@ export class FakeDebates {
         }
         return changed(scope, row);
       }, "host"),
+      voteDebate: withOne((scope, row, params) => {
+        if (row.status === "canceled") return fail(409, "debate.closed", "This debate is closed");
+        const answer = typeof params.answer === "string" ? params.answer.trim() : null;
+        if (answer && !row.speakers.some((s) => s.type === "person" && s.id === scope.user.id))
+          return fail(403, "forbidden", "Only who sits at the table votes");
+        row.peopleVotes = [
+          ...row.peopleVotes.filter((v) => v.userId !== scope.user.id),
+          ...(answer
+            ? [
+                {
+                  userId: scope.user.id,
+                  answer,
+                  key: answer.toLowerCase(),
+                  at: this.host.now().toISOString(),
+                },
+              ]
+            : []),
+        ];
+        return changed(scope, row);
+      }),
+      takeDebateRole: withOne((scope, row, params) => {
+        if (row.status !== "open" || row.phase === "concluding")
+          return fail(409, "debate.closed", "The debate is not open");
+        const me = scope.user.id;
+        const mine = (s: T.DebateSpeaker) => s.type === "person" && s.id === me;
+        const others = row.roles.filter((r) => !(r.speaker !== null && mine(r.speaker)));
+        if (params.role === null) {
+          row.speakers = row.speakers.filter((s) => !mine(s));
+          row.waitingUserIds = row.waitingUserIds.filter((id) => id !== me);
+          row.roles = others;
+        } else {
+          if (!row.speakers.some(mine) && !this.steers(scope, row))
+            return fail(403, "forbidden", "Only who runs the debate seats people");
+          if (!row.speakers.some(mine)) {
+            row.speakers = [...row.speakers, { type: "person", id: me }];
+            row.waitingUserIds = [...row.waitingUserIds, me];
+            if (!row.userIds.includes(me)) row.userIds = [...row.userIds, me];
+          }
+          row.roles =
+            params.role === "devil"
+              ? [...others, { speaker: { type: "person", id: me }, pseudonym: null, role: "devil" }]
+              : others;
+        }
+        row.awaitedUserId = row.waitingUserIds[0] ?? null;
+        return changed(scope, row);
+      }),
+      vetoDebate: withOne((scope, row, params) => {
+        const seated = row.speakers.some((s) => s.type === "person" && s.id === scope.user.id);
+        if (!seated && !this.steers(scope, row))
+          return fail(403, "forbidden", "Only who sits at the table or runs the debate can veto");
+        if (row.status !== "done") return fail(409, "debate.not_done", "The debate has no verdict yet");
+        if (row.veto !== null) return fail(409, "debate.already_vetoed", "The verdict was already vetoed");
+        const at = this.host.now().toISOString();
+        row.veto = { by: scope.user.id, reason: typeof params.reason === "string" ? params.reason : "", at };
+        row.destinations = row.destinations.map((d) =>
+          d.status === "proposed" ? { ...d, status: "refused", decidedBy: scope.user.id, decidedAt: at } : d,
+        );
+        return changed(scope, row);
+      }),
+      proposeDebateDestination: withOne((scope, row, params) => {
+        if (row.status !== "done") return fail(409, "debate.not_done", "The debate has no verdict yet");
+        if (row.veto !== null) return fail(409, "debate.vetoed", "The verdict was vetoed");
+        const kind = params.kind === "issue" ? "issue" : "wiki";
+        const title = typeof params.title === "string" ? params.title.trim() : "";
+        const body = typeof params.body === "string" ? params.body.trim() : "";
+        if (title === "" || body === "") return invalid("A destination has a title and a text");
+        row.destinations = [
+          ...row.destinations,
+          {
+            id: this.host.id("ddest"),
+            kind,
+            title,
+            body,
+            status: "proposed",
+            proposedBy: { type: "person", id: scope.user.id },
+            payloadHash: `${kind}:${title}:${body}`,
+          },
+        ];
+        return changed(scope, row, 201);
+      }, "host"),
+      approveDebateDestination: withOne((scope, row, params) => {
+        const d = row.destinations.find((each) => each.id === params.destinationId);
+        if (d === undefined) return missing();
+        if (row.veto !== null) return fail(409, "debate.vetoed", "The verdict was vetoed");
+        if (row.verdictState?.state !== "accepted")
+          return fail(
+            409,
+            "debate.verdict_not_accepted",
+            "Accept the verdict before creating anything from it",
+          );
+        if (d.status !== "proposed")
+          return fail(409, "debate.destination_decided", "This destination was already decided");
+        if (params.payloadHash !== d.payloadHash)
+          return fail(409, "debate.destination_changed", "The destination changed; review it again");
+        const title = typeof params.title === "string" ? params.title : d.title;
+        const body = typeof params.body === "string" ? params.body : d.body;
+        const applied: T.DebateDestination = {
+          ...d,
+          title,
+          body,
+          status: "applied",
+          decidedBy: scope.user.id,
+          decidedAt: this.host.now().toISOString(),
+          targetId: this.host.id(d.kind === "wiki" ? "page" : "iss"),
+        };
+        row.destinations = row.destinations.map((each) => (each.id === d.id ? applied : each));
+        return changed(scope, row);
+      }, "host"),
+      refuseDebateDestination: withOne((scope, row, params) => {
+        const d = row.destinations.find((each) => each.id === params.destinationId);
+        if (d === undefined) return missing();
+        if (d.status !== "proposed")
+          return fail(409, "debate.destination_decided", "This destination was already decided");
+        row.destinations = row.destinations.map((each) =>
+          each.id === d.id
+            ? { ...d, status: "refused", decidedBy: scope.user.id, decidedAt: this.host.now().toISOString() }
+            : each,
+        );
+        return changed(scope, row);
+      }, "host"),
       createDebateIssue: withOne((scope, row, params) => {
         const items = Array.isArray(params.items)
           ? (params.items as { title?: unknown; owner?: unknown; step?: unknown; description?: unknown }[])
           : [];
+        if (row.veto !== null) return fail(409, "debate.vetoed", "The verdict was vetoed");
         if (items.length < 1 || items.length > 30) return invalid("Send 1 to 30 items");
         const text = (value: unknown) => (typeof value === "string" ? value : undefined);
         for (const item of items) {
@@ -788,6 +933,15 @@ export class FakeDebates {
           return fail(400, "debate.deadline_past", "The deadline must be in the future");
         const rounds = typeof params.rounds === "number" ? params.rounds : 1;
         const format = params.format === "plan" ? "plan" : "decision";
+        const style = params.style === "calibrated" ? "calibrated" : "standard";
+        const roles = Array.isArray(params.roles)
+          ? (params.roles as { speaker?: T.DebateSpeaker; role?: unknown }[]).flatMap(
+              (r): T.DebateRoleEntry[] =>
+                r.speaker !== undefined && (r.role === "devil" || r.role === "checker")
+                  ? [{ speaker: r.speaker, pseudonym: null, role: r.role }]
+                  : [],
+            )
+          : [];
         const row = this.make(scope.workspaceId, {
           id: this.host.id("deb"),
           title,
@@ -807,6 +961,8 @@ export class FakeDebates {
           requesterUserId: scope.user.id,
           engagedAgentIds: agentIds,
           pseudonyms: null,
+          style,
+          roles,
         });
         this.debates.push(row);
         this.host.emit(scope.workspaceId, { type: "debate.updated", debateId: row.id });

@@ -4,14 +4,23 @@ import {
   answerKey,
   assignPseudonyms,
   benchmarkDefault,
+  CALIBRATION_PRIOR,
+  calibrated,
+  calibrationTable,
+  DESTINATIONS_MAX,
+  LENSES,
+  lensesFor,
   majority,
   normalizeAnswer,
   pairedComparison,
+  parseChecks,
+  parseDestinations,
   parseDivergenceSynthesis,
   parsePosition,
   seededRng,
   shuffled,
   voteSynthesis,
+  votesInMajority,
 } from "./debate-protocol";
 
 describe("draw", () => {
@@ -326,5 +335,123 @@ describe("benchmark: paired accuracy", () => {
 
   test("samples of different sizes are an error", () => {
     expect(() => pairedComparison([true], [])).toThrow();
+  });
+});
+
+describe("calibrated style: diverse first answers and calibrated confidence", () => {
+  test("a different lens per agent, drawn per debate", () => {
+    const ids = ["a1", "a2", "a3", "a4", "a5"];
+    const letters = { a1: "C", a2: "A", a3: "E", a4: "B", a5: "D" };
+    const lenses = lensesFor("d1", ids, letters);
+    expect(new Set(Object.values(lenses)).size).toBe(5);
+    expect(lensesFor("d1", ids, letters)).toEqual(lenses);
+    const orders = new Set(Array.from({ length: 20 }, (_, i) => lensesFor(`d${i}`, ids, letters).a1));
+    expect(orders.size).toBeGreaterThan(2);
+    const many = Array.from({ length: LENSES.length + 2 }, (_, i) => `x${i}`);
+    expect(Object.keys(lensesFor("d", many, {})).length).toBe(many.length);
+  });
+
+  test("the lens follows the secret pseudonym, so the listed agents and the debate id don't give it away", () => {
+    const ids = ["a1", "a2", "a3"];
+    const one = lensesFor("d1", ids, { a1: "A", a2: "B", a3: "C" });
+    const other = lensesFor("d1", ids, { a1: "C", a2: "B", a3: "A" });
+    expect(other.a1).toBe(one.a3 as string);
+    expect(other.a3).toBe(one.a1 as string);
+    expect(other.a1 === one.a1).toBe(false);
+  });
+
+  test("a table per confidence band; confidence outside 0–1 and null don't break it", () => {
+    const t = calibrationTable([
+      { confidence: 0.9, correct: true },
+      { confidence: 0.95, correct: false },
+      { confidence: 1, correct: false },
+      { confidence: 0.1, correct: true },
+      { confidence: null, correct: true },
+      { confidence: 7, correct: true },
+      { confidence: Number.NaN, correct: true },
+    ]);
+    expect(t.map((b) => b.n)).toEqual([1, 0, 0, 0, 4]);
+    expect(t[4]?.hits).toBe(2);
+  });
+
+  test("calibrated: the band's hit rate, pulled towards the stated one with little history", () => {
+    expect(calibrated(0.9, undefined)).toBe(0.9);
+    expect(calibrated(null, undefined)).toBeNull();
+    const overconfident = calibrationTable(
+      Array.from({ length: 20 }, (_, i) => ({ confidence: 0.9, correct: i < 2 })),
+    );
+    expect(calibrated(0.9, overconfident)).toBe(Math.round(((2 + 0.9 * CALIBRATION_PRIOR) / 24) * 100) / 100);
+    expect(calibrated(0.9, overconfident)).toBeLessThan(0.3);
+    expect(calibrated(0.9, calibrationTable([{ confidence: 0.9, correct: false }]))).toBe(0.72);
+  });
+});
+
+describe("roles", () => {
+  test("a devil's advocate against round 0's unanimity guarantees one challenge, and only one", () => {
+    const one = new Map([["a", "x"]]);
+    const base = { current: one, previous: null, budgetHit: false };
+    expect(afterRound({ ...base, round: 0, roundLimit: 2, dissent: ["y"] })).toEqual({ next: true });
+    expect(afterRound({ ...base, round: 0, roundLimit: 2, dissent: ["x"] })).toEqual({
+      next: false,
+      reason: "unanimous",
+    });
+    expect(afterRound({ ...base, round: 0, roundLimit: 0, dissent: ["y"] })).toEqual({
+      next: false,
+      reason: "unanimous",
+    });
+    expect(afterRound({ ...base, round: 1, roundLimit: 2, previous: one, dissent: ["y"] })).toEqual({
+      next: false,
+      reason: "unanimous",
+    });
+  });
+
+  test("only a debater votes", () => {
+    expect(votesInMajority(undefined)).toBe(true);
+    expect(votesInMajority("debater")).toBe(true);
+    expect(votesInMajority("devil")).toBe(false);
+    expect(votesInMajority("checker")).toBe(false);
+  });
+
+  test("the checker's checks: what doesn't fit the format stays out, and a verdict without a source is unverified", () => {
+    const text = `ok ${JSON.stringify({
+      summary: "checked",
+      checks: [
+        { participant: "A", claim: "p95 fell 40%", verdict: "supported", source: "wiki/Perf" },
+        { participant: "B", claim: "x", verdict: "maybe" },
+        { participant: 3, claim: "y", verdict: "refuted" },
+        { participant: "C", claim: "z", verdict: "refuted" },
+      ],
+    })}`;
+    expect(parseChecks(text)).toEqual({
+      summary: "checked",
+      checks: [
+        { participant: "A", claim: "p95 fell 40%", verdict: "supported", source: "wiki/Perf" },
+        { participant: "C", claim: "z", verdict: "unverified", source: "" },
+      ],
+    });
+    expect(parseChecks("no json").checks).toEqual([]);
+    expect(parseChecks('{"checks": "nope"}')).toEqual({ summary: "", checks: [] });
+  });
+});
+
+describe("verdict destinations", () => {
+  test("the synthesis' destinations: known kinds with a title and a body, cut to the limit", () => {
+    const parsed = parseDivergenceSynthesis(
+      JSON.stringify({
+        summary: "s",
+        destinations: [
+          { kind: "wiki", title: " Saturdays ", body: "Open 9 to 1." },
+          { kind: "page", title: "x", body: "y" },
+          { kind: "issue", title: "", body: "y" },
+          ...Array.from({ length: 8 }, (_, i) => ({ kind: "issue", title: `t${i}`, body: "b" })),
+        ],
+      }),
+    );
+    expect(parsed.destinations?.[0]).toEqual({ kind: "wiki", title: "Saturdays", body: "Open 9 to 1." });
+    expect(parsed.destinations).toHaveLength(DESTINATIONS_MAX);
+    expect(parseDestinations("nope")).toBeUndefined();
+    expect(
+      parseDivergenceSynthesis(JSON.stringify({ summary: "s", destinations: [] })).destinations,
+    ).toBeUndefined();
   });
 });

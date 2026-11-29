@@ -1,0 +1,92 @@
+{
+  "extensions": [],
+  "tables": [],
+  "columns": [
+    {
+      "table": "debates",
+      "name": "calibration",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "checked_round",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "destinations",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "people_votes",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "roles",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "style",
+      "type": "text",
+      "notNull": true,
+      "default": "'standard'::text",
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "veto",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "debates",
+      "name": "debates_destinations_not_null",
+      "type": "n",
+      "definition": "NOT NULL destinations"
+    },
+    {
+      "table": "debates",
+      "name": "debates_people_votes_not_null",
+      "type": "n",
+      "definition": "NOT NULL people_votes"
+    },
+    {
+      "table": "debates",
+      "name": "debates_roles_not_null",
+      "type": "n",
+      "definition": "NOT NULL roles"
+    },
+    {
+      "table": "debates",
+      "name": "debates_style_not_null",
+      "type": "n",
+      "definition": "NOT NULL style"
+    }
+  ],
+  "indexes": [],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}
