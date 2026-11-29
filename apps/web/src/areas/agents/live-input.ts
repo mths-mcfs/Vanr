@@ -70,6 +70,12 @@ export function applyLive(view: LiveView, event: AnyRealtimeEvent, agentId: stri
       const reason = p.reason ?? "unavailable";
       return { ...view, unavailable: UNAVAILABLE.has(reason) ? (reason as Unavailable) : "unavailable" };
     }
+    case "live_view.dialog_waiting": {
+      // The screen asks for the text; the dialog shown until then is no longer the one waiting.
+      const p = event.payload;
+      if (p.agentId !== agentId || p.dialogId === view.dialog?.id) return view;
+      return { ...view, dialog: null };
+    }
     case "live_view.dialog": {
       const p = event.payload;
       if (p.agentId !== agentId) return view;

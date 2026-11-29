@@ -152,6 +152,35 @@ describe("the agent's environment", () => {
     expect(presses).toEqual(["down:left", "down:right", "up:right", "up:left"]);
   });
 
+  test("a dialog waiting on the page: the screen asks for its text, and the driver answers it", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByText("Nobody is driving the agent's browser.");
+    const emit = (event: { type: string } & Record<string, unknown>) =>
+      act(async () => app.server.emit("workspace_birchwood", { ...event, agentId: "agt_scout" }));
+    const sent = (type: string) =>
+      app.server
+        .openSockets()
+        .flatMap((socket) => socket.sent)
+        .filter((frame) => frame.type === type);
+    await emit({
+      type: "live_view.status",
+      mode: "control",
+      controllingUserId: "usr_iris",
+      intervention: null,
+    });
+    await emit({ type: "live_view.dialog_waiting", dialogId: "dlg_1" });
+    expect(sent("live_view.fetch_dialog")).toEqual([
+      { type: "live_view.fetch_dialog", agentId: "agt_scout" },
+    ]);
+    await emit({ type: "live_view.dialog", dialog: { id: "dlg_1", type: "confirm", message: "Pay now?" } });
+    const dialog = await screen.findByRole("alertdialog", { name: "The page asks you to confirm" });
+    expect(within(dialog).getByText("Pay now?")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "OK" }));
+    expect(sent("live_view.input").flatMap((frame) => frame.events as unknown[])).toEqual([
+      { type: "dialog", id: "dlg_1", accept: true },
+    ]);
+  });
+
   test("handing the browser back unfinished says why, for the agent to read", async () => {
     const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
     await app.user.click(await screen.findByRole("button", { name: "Take over the browser" }));

@@ -118,6 +118,8 @@ interface Session {
   active: number;
   /** `unsent`: the ack of a frame the socket refused, sent when the server starts the stream again. */
   stream: { fps: number; sessionId: string; gate: FrameGate<StreamFrame>; unsent?: number } | null;
+  /** The server's watch that started the stream last (`live_view.start`'s `view`). */
+  view: number;
   send: (frame: RunnerFrame) => boolean;
   lock: Promise<unknown>;
   /**
@@ -402,8 +404,10 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "live_view.stop": {
         const s = this.sessions.get(agent.id);
-        if (s?.stream) await this.stopStream(s, "stopped");
-        return { streaming: false };
+        const { view } = args as OpArgs<"live_view.stop">;
+        // A stop for an older watch came after the next one started: that one keeps streaming.
+        if (s?.stream && (view === undefined || view >= s.view)) await this.stopStream(s, "stopped");
+        return { streaming: !!s?.stream };
       }
       case "browser.policy": {
         const s = this.sessions.get(agent.id);
@@ -423,6 +427,7 @@ export class CdpBrowser implements BrowserDriver {
         const s = await this.session(agent, send, a.policy);
         // Aborted while the browser started: the stream does not start (the browser stays open).
         if (signal?.aborted) throw canceled();
+        if (a.view !== undefined) s.view = a.view;
         this.setPolicy(s, a.policy);
         return this.startStream(s, a.fps);
       }
@@ -642,6 +647,7 @@ export class CdpBrowser implements BrowserDriver {
         pages: [],
         active: 0,
         stream: null,
+        view: 0,
         send,
         lock: Promise.resolve(),
         policy,

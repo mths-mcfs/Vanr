@@ -328,6 +328,8 @@ export type ServerFrame = z.infer<typeof serverFrame>;
 
 // ---- ops ----
 
+const watch = z.number().int().optional();
+
 export const opArgs = {
   exec: z.object({
     command: z.string().min(1).max(20_000),
@@ -454,8 +456,9 @@ export const opArgs = {
   }),
   /** `agent`: the runner rejects it if a person is in control. Without `driver`, it was a person. */
   "browser.close": z.object({ driver: z.literal("agent").optional() }),
-  "live_view.start": z.object({ fps: z.number().int().min(1).max(15), policy: browserPolicy }),
-  "live_view.stop": z.object({}),
+  /** `view`: the server's watch. A stop older than the last start changes nothing (none: an older server). */
+  "live_view.start": z.object({ fps: z.number().int().min(1).max(15), policy: browserPolicy, view: watch }),
+  "live_view.stop": z.object({ view: watch }),
   /** Valid only with the runner knowing (through `browser.policy`) that a person drives. */
   "live_view.input": z.object({
     events: z.array(z.record(z.string(), z.unknown())).max(100),

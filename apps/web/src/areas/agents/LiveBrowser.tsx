@@ -30,6 +30,7 @@ import {
 const LIVE_EVENTS: BrowserEventName[] = [
   "live_view.frame",
   "live_view.status",
+  "live_view.dialog_waiting",
   "live_view.dialog",
   "live_view.ended",
   "live_view.unavailable",
@@ -73,6 +74,13 @@ export function LiveBrowser({
         if (shown) URL.revokeObjectURL(shown);
         shown = src;
       }
+      // The signal carries no text: the screen asks for it, and the server checks this person first.
+      if (
+        event.type === "live_view.dialog_waiting" &&
+        event.payload.agentId === agentId &&
+        event.payload.dialogId
+      )
+        realtime.fetchLiveDialog(agentId);
       setView((v) => applyLive(v, event, agentId, src));
     };
     const offs = LIVE_EVENTS.map((type) => realtime.on(type, onEvent as never));

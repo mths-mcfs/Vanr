@@ -220,6 +220,11 @@ export class RealtimeClient {
     this.send({ type: "live_view.input", agentId, events });
   }
 
+  /** Asks for the text of the dialog waiting on a watched live view: it comes as `live_view.dialog`. */
+  fetchLiveDialog(agentId: string): void {
+    this.send({ type: "live_view.fetch_dialog", agentId });
+  }
+
   on<E extends BrowserEventName>(type: E, listener: (event: RealtimeEvent<E>) => void): () => void {
     let set = this.listeners.get(type);
     if (!set) {

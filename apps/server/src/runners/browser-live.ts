@@ -28,8 +28,8 @@ const INPUT_RATE = 30;
 const WATCHER_BACKLOG = 1024 * 1024;
 /** How often a watcher who fell behind is checked, to get the latest frame. */
 const CATCH_UP_MS = 250;
-/** A dialog's check that takes longer is dropped, so the dialogs behind it don't wait for it. */
-const DIALOG_CHECK_MS = 5000;
+/** Each stream's generation, named by every start and stop: the runner drops a stop for an older one. */
+let lastView = Date.now();
 
 type LiveDialog = NonNullable<Extract<RunnerFrame, { type: "live_view.dialog" }>["dialog"]>;
 
@@ -53,6 +53,7 @@ function take(b: Bucket, now: number, rate: number, burst: number): boolean {
 const frameBurst = (fps: number) => fps + 1;
 
 interface Stream {
+  view: number;
   runnerId: string;
   workspaceId: string;
   watchers: Set<BrowserSocket>;
@@ -68,10 +69,8 @@ interface Stream {
   /** Who skipped the last frame because their queue was full. */
   behind: Set<BrowserSocket>;
   catchUp: ReturnType<typeof setTimeout> | null;
-  /** A native dialog waiting for the person who drives; whoever starts watching gets it too. */
+  /** A native dialog waiting for the driver: the watchers hear it waits, its text goes to who fetches it. */
   dialog: LiveDialog | null;
-  /** The dialog events, one at a time and in order: each one is checked after it arrived, before it goes. */
-  dialogGate: Promise<void>;
   /** The runner's frames: a runner sending faster than the stream's rate doesn't flood the watchers. */
   frames: Bucket;
   /**
@@ -168,6 +167,7 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
     return send(ws, { type: "live_view.unavailable", agentId, reason: "no_environment" });
   if (!s) {
     s = {
+      view: ++lastView,
       runnerId: runner.id,
       workspaceId: runner.workspaceId,
       watchers: new Set(),
@@ -178,7 +178,6 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
       behind: new Set(),
       catchUp: null,
       dialog: null,
-      dialogGate: Promise.resolve(),
       frames: bucket(frameBurst(WATCH_FPS), deps.now().getTime()),
       held: null,
       heldTimer: null,
@@ -193,7 +192,7 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
   s.watchers.add(ws);
   send(ws, await status(deps, agentId));
   if (s.lastFrame) sendFrame(s, ws, s.lastFrame);
-  if (s.dialog) void queueDialog(deps, agentId, s, s.dialog, ws);
+  if (s.dialog) send(ws, waiting(agentId, s.dialog));
   await refreshStream(deps, agentId);
 }
 
@@ -208,10 +207,13 @@ export function liveViewUnsubscribe(deps: AppDeps, ws: BrowserSocket, agentId: s
     dropHeld(s);
     clearCatchUp(s);
     streams.delete(agentId);
-    void deps.runners
-      .call(s.runnerId, "live_view.stop", {}, { agent: { id: agentId, handle: "" }, timeoutMs: 10_000 })
-      .catch(() => {});
+    stop(deps, agentId, s);
   }, UNWATCH_GRACE_MS);
+}
+
+function stop(deps: AppDeps, agentId: string, s: Stream) {
+  const opts = { agent: { id: agentId, handle: "" }, timeoutMs: 10_000 };
+  void deps.runners.call(s.runnerId, "live_view.stop", { view: s.view }, opts).catch(() => {});
 }
 
 /** Takes the socket out of every stream (the tab closed). */
@@ -236,7 +238,7 @@ export async function refreshStream(deps: AppDeps, agentId: string) {
     await deps.runners.call(
       s.runnerId,
       "live_view.start",
-      { fps, policy },
+      { fps, policy, view: s.view },
       { agent: { id: agentId, handle: agent?.handle ?? "" }, timeoutMs: 20_000 },
     );
   } catch (err) {
@@ -322,53 +324,41 @@ export function onLiveViewFrame(deps: AppDeps, runnerId: string, frame: LiveFram
   }, wait);
 }
 
+/** That a dialog waits on the view (`null`: none), without its text. */
+const waiting = (agentId: string, dialog: LiveDialog | null) => ({
+  type: "live_view.dialog_waiting",
+  agentId,
+  dialogId: dialog?.id ?? null,
+});
+
 /** The runner opened or closed a native dialog with a person driving (`null`: it closed). */
 export function onLiveViewDialog(
-  deps: AppDeps,
+  _deps: AppDeps,
   runnerId: string,
   frame: { agentId: string; dialog: LiveDialog | null },
 ) {
   const s = streams.get(frame.agentId);
   if (!s || s.runnerId !== runnerId || s.fps === 0) return;
   s.dialog = frame.dialog;
-  return queueDialog(deps, frame.agentId, s, frame.dialog);
+  for (const w of s.watchers) send(w, waiting(frame.agentId, frame.dialog));
 }
 
 /**
- * A dialog waits its turn on its stream, then goes only to the watchers (or `only`, who just started watching)
- * that a check started after it arrived kept. A stream that ended or was replaced drops it; so does a newer
- * dialog, which takes its turn instead: a burst costs a few checks, not one each.
+ * A watcher asks for the dialog's text: it goes to them only if a check of them that started after they asked
+ * keeps them, and only if it is still the dialog that waited when they asked (a newer one has its own signal).
  */
-function queueDialog(
-  deps: AppDeps,
-  agentId: string,
-  s: Stream,
-  dialog: LiveDialog | null,
-  only?: BrowserSocket,
-) {
-  const open = () => streams.get(agentId) === s && s.fps !== 0 && s.dialog === dialog;
-  s.dialogGate = s.dialogGate.then(async () => {
-    if (!open()) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const kept = await Promise.race([
-        recheckStream(deps, agentId, s, only),
-        new Promise<never>((_, fail) => {
-          timer = setTimeout(() => fail(new Error("the check timed out")), DIALOG_CHECK_MS);
-        }),
-      ]);
-      if (open())
-        for (const w of kept) if (s.watchers.has(w)) send(w, { type: "live_view.dialog", agentId, dialog });
-    } catch (err) {
-      // Unchecked, the text stays here: the watchers are told and subscribe again.
-      log.warn("live_view.dialog_check_failed", { err, agentId });
-      for (const w of s.watchers)
-        if (!only || w === only) send(w, { type: "live_view.unavailable", agentId, reason: "unavailable" });
-    } finally {
-      clearTimeout(timer);
-    }
-  });
-  return s.dialogGate;
+export async function liveViewDialog(deps: AppDeps, ws: BrowserSocket, agentId: string) {
+  const s = streams.get(agentId);
+  if (!s?.watchers.has(ws)) return send(ws, { type: "error", code: "not_watching", agentId });
+  const dialog = s.dialog;
+  try {
+    await recheckStream(deps, agentId, s, ws);
+  } catch (err) {
+    log.warn("live_view.dialog_check_failed", { err, agentId });
+    return send(ws, { type: "live_view.unavailable", agentId, reason: "unavailable" });
+  }
+  if (streams.get(agentId) === s && s.watchers.has(ws) && s.dialog === dialog)
+    send(ws, { type: "live_view.dialog", agentId, dialog });
 }
 
 export function onLiveViewStreamEnded(
@@ -410,10 +400,7 @@ export function endLiveView(deps: AppDeps, agentId: string) {
   clearCatchUp(s);
   streams.delete(agentId);
   for (const w of s.watchers) send(w, { type: "live_view.ended", agentId, reason: "closed" });
-  if (deps.runners.isOnline(s.runnerId))
-    void deps.runners
-      .call(s.runnerId, "live_view.stop", {}, { agent: { id: agentId, handle: "" }, timeoutMs: 10_000 })
-      .catch(() => {});
+  if (deps.runners.isOnline(s.runnerId)) stop(deps, agentId, s);
 }
 
 /** Every live view streamed by this runner ends (it was revoked, removed or lost its browser). */
@@ -432,7 +419,7 @@ export function resetLiveViewsOf(runnerId: string) {
       // The runner sends the dialog again when the stream starts again, if it is still open.
       if (s.dialog !== null) {
         s.dialog = null;
-        for (const w of s.watchers) send(w, { type: "live_view.dialog", agentId, dialog: null });
+        for (const w of s.watchers) send(w, waiting(agentId, null));
       }
     }
 }
@@ -473,33 +460,27 @@ export async function recheckLiveViews(deps: AppDeps, only?: BrowserSocket) {
     if (!only || s.watchers.has(only)) await recheckStream(deps, agentId, s, only);
 }
 
-/** Returns the watchers it checked and kept. */
+/** What the check finds acts only on the stream it checked: one that replaced it meanwhile has its own checks. */
 async function recheckStream(deps: AppDeps, agentId: string, s: Stream, only?: BrowserSocket) {
-  const kept: BrowserSocket[] = [];
+  const current = () => streams.get(agentId) === s;
   const [agent] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
-  if (!agent || agent.environmentId !== s.runnerId) {
-    endLiveView(deps, agentId);
-    return kept;
-  }
+  if (!current()) return;
+  if (!agent || agent.environmentId !== s.runnerId) return endLiveView(deps, agentId);
   const [runner] = await deps.db.select().from(runners).where(eq(runners.id, s.runnerId));
-  if (!runner || runner.removedAt || runner.revokedAt || !runner.browser || !runner.access.tools.browser) {
-    endLiveView(deps, agentId);
-    return kept;
-  }
+  if (!current()) return;
+  if (!runner || runner.removedAt || runner.revokedAt || !runner.browser || !runner.access.tools.browser)
+    return endLiveView(deps, agentId);
   const talker = await withPlanOwner(deps.db, agent);
   for (const w of [...s.watchers]) {
     if (only && w !== only) continue;
-    if (
+    const allowed =
       w.data.workspaceId === agent.workspaceId &&
       canTalkTo(talker, w.data.userId) &&
-      (await personMayUseRunner(deps.db, w.data, runner))
-    ) {
-      kept.push(w);
-      continue;
-    }
+      (await personMayUseRunner(deps.db, w.data, runner));
+    if (!current()) return;
+    if (allowed) continue;
     liveViewUnsubscribe(deps, w, agentId);
     send(w, { type: "live_view.unavailable", agentId, reason: "forbidden" });
   }
   if (s.fps === null && deps.runners.isOnline(s.runnerId)) await refreshStream(deps, agentId);
-  return kept;
 }

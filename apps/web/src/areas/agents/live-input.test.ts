@@ -99,6 +99,21 @@ test("a frame, a dialog that comes and goes, and a closed browser takes the dial
   ).toBe("offline");
 });
 
+test("a signal for another dialog takes the one shown away until its text comes", () => {
+  const dialog = { id: "dlg_1", type: "confirm" as const, message: "Delete the account?" };
+  const v = applyLive(EMPTY_VIEW, ev("live_view.dialog", { agentId: "a", dialog }), "a");
+  expect(
+    applyLive(v, ev("live_view.dialog_waiting", { agentId: "a", dialogId: "dlg_1" }), "a").dialog,
+  ).toEqual(dialog);
+  expect(applyLive(v, ev("live_view.dialog_waiting", { agentId: "b", dialogId: null }), "a").dialog).toEqual(
+    dialog,
+  );
+  for (const dialogId of ["dlg_2", null])
+    expect(
+      applyLive(v, ev("live_view.dialog_waiting", { agentId: "a", dialogId }), "a").dialog === null,
+    ).toBe(true);
+});
+
 test("a dialog after a failed check shows: the server sends it only to whom it just checked", () => {
   const dialog = { id: "dlg_2", type: "confirm" as const, message: "Delete the account?" };
   let v = applyLive(EMPTY_VIEW, ev("live_view.unavailable", { agentId: "a", reason: "unavailable" }), "a");
