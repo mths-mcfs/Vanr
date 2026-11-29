@@ -20,7 +20,7 @@ import { canReadChannel } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { fileBytes, fileFor, versionOf } from "./drive";
 import { HttpError, notFound } from "./http";
-import { columnsOf, type IssueRow, visibleIssuesSql } from "./issues";
+import { columnsOf, type IssueRow } from "./issues";
 import { actorName } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
@@ -195,15 +195,22 @@ export async function draftSpec(
     }
     return name;
   };
-  // From the newest back, so a busy conversation keeps the part that was picked; then in reading order.
+  const lineOf = async (m: (typeof rows)[number]) =>
+    `${await nameOf({ type: m.authorKind, id: m.authorId })}: ${cut(m.body, 2000)}`;
+  // A thread's opener (its subject) always goes in; the rest of the budget fills from the newest back, so a busy
+  // conversation keeps the part that was picked; then in reading order.
+  const opener = input.threadId && rows[0]?.id === input.threadId ? rows[0] : undefined;
+  const head = opener ? [await lineOf(opener)] : [];
   const lines: string[] = [];
-  let total = 0;
+  let total = head[0]?.length ?? 0;
   for (const m of [...rows].reverse()) {
-    const text = `${await nameOf({ type: m.authorKind, id: m.authorId })}: ${cut(m.body, 2000)}`;
+    if (m === opener) break;
+    const text = await lineOf(m);
     if (total + text.length > SPEC_LIMITS.chars) break;
     total += text.length;
     lines.unshift(text);
   }
+  lines.unshift(...head);
   const { spec } = await callJson(deps, me, input.agentId, {
     system: SPEC_SYSTEM,
     prompt: `<conversation>\n${lines.join("\n")}\n</conversation>`,
@@ -212,6 +219,15 @@ export async function draftSpec(
     schema: specAnswer,
     channelId: input.channelId,
   });
+  // Access lost while the model wrote: the draft (made of the conversation) isn't handed over.
+  if (
+    !(await canReadChannel(deps.db, {
+      workspaceId: me.workspaceId,
+      userId: me.userId,
+      channelId: input.channelId,
+    }))
+  )
+    throw notFound("Channel not found");
   return {
     title: spec.title,
     description: spec.description.trim(),
@@ -254,12 +270,14 @@ export const CHECK_IMAGES = { max: 5, bytes: 5 * 1024 * 1024 } as const;
 async function screenshotOf(
   deps: AppDeps,
   me: WorkspaceMember,
+  issue: IssueRow,
   fileId: string,
 ): Promise<{ title: string; image: { mediaType: ImageMediaType; data: string } | null } | null> {
   const row = await fileFor(deps.db, me.workspaceId, fileId, { type: "person", id: me.userId }).catch(
     () => null,
   );
-  if (!row) return null;
+  // What the check writes is read by everyone who reads the issue: a file of another channel doesn't feed it.
+  if (!row || (row.channelId !== null && row.channelId !== issue.channelId)) return null;
   const v = await versionOf(deps.db, row).catch(() => null);
   const type = v?.detectedType ?? "";
   if (!v || !(IMAGE_MEDIA_TYPES as readonly string[]).includes(type) || (v.size ?? 0) > CHECK_IMAGES.bytes)
@@ -295,7 +313,9 @@ export async function checkCriteria(
         else if (e.kind === "test") ev.push(`Test output:\n${cut(e.text, 8000)}`);
         else {
           const shot =
-            e.fileId && images.length < CHECK_IMAGES.max ? await screenshotOf(deps, me, e.fileId) : null;
+            e.fileId && images.length < CHECK_IMAGES.max
+              ? await screenshotOf(deps, me, issue, e.fileId)
+              : null;
           if (shot?.image) images.push(shot.image);
           ev.push(
             shot?.image
@@ -399,12 +419,16 @@ export async function suggestTriage(
     .from(agents)
     .where(and(eq(agents.workspaceId, me.workspaceId), isNull(agents.archivedAt)));
   const cols = await columnsOf(db, me.workspaceId);
-  // The labels in use, the most used first (up to 100), from the issues the person sees: a private channel's
-  // labels don't reach the model through someone outside it.
+  // The labels in use, the most used first (up to 100), from the issues read by everyone who reads this one (the
+  // workspace's, and its own channel's): the suggestion is saved on the issue, so another channel's labels don't
+  // reach its readers.
+  const sameAudience = issue.channelId
+    ? sql`(${schema.issues.channelId} is null or ${schema.issues.channelId} = ${issue.channelId})`
+    : sql`${schema.issues.channelId} is null`;
   const labels = rowsOf(
     await db.execute(sql`
       select l.label from ${schema.issues}, jsonb_array_elements_text(${schema.issues.labels}) as l(label)
-      where ${schema.issues.workspaceId} = ${me.workspaceId} and ${visibleIssuesSql(me)}
+      where ${schema.issues.workspaceId} = ${me.workspaceId} and ${sameAudience}
       group by l.label order by count(*) desc, l.label limit 100`),
   ).map((r) => String(r.label));
   const allowed = [

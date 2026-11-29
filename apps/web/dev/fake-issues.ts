@@ -111,7 +111,7 @@ export class FakeIssueExtras {
       case "number":
         return typeof value === "number" && Number.isFinite(value);
       case "select":
-        return field.options.some((option) => option.id === value);
+        return field.options.some((option) => option.id === value && option.retired !== true);
       default:
         return typeof value === "string";
     }
@@ -410,17 +410,13 @@ export class FakeIssueExtras {
         }
         if (typeof params.name === "string") field.name = params.name.trim();
         if (asked !== null) {
-          field.options = asked.map((each) => ({
-            id: each.id ?? kit.id("opt"),
-            label: each.label,
-          }));
-          // As the server does: an issue whose option is gone loses its value in the field.
-          const kept = new Set(field.options.map((option) => option.id));
-          for (const issue of kit.issues()) {
-            const value = issue.fields[field.id];
-            if (issue.workspaceId === scope.workspaceId && typeof value === "string" && !kept.has(value))
-              delete issue.fields[field.id];
-          }
+          const listed = asked.map((each) => ({ id: each.id ?? kit.id("opt"), label: each.label }));
+          // As the server does: a removed option retires, and the issues that had it keep their value.
+          const ids = new Set(listed.map((option) => option.id));
+          const retired = field.options
+            .filter((option) => !ids.has(option.id))
+            .map((option) => ({ id: option.id, label: option.label, retired: true }));
+          field.options = [...listed, ...retired];
         }
         return fieldsOf(scope.workspaceId);
       }),

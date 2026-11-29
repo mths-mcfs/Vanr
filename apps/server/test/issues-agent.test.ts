@@ -104,6 +104,36 @@ async function team() {
 }
 
 const updated = (f: RealtimeFrame, id: string) => isEvent(f, "issue.updated") && f.event.issueId === id;
+const OPEN_STATES = ["pending", "active", "awaiting_input"];
+const openOf = (all: IssueSession[]) =>
+  all.filter((s) => OPEN_STATES.includes(s.state)).map((s) => s.agentId);
+
+/** Holds the request whose issue write matches right after that write commits, outside its transaction. */
+function holdAfterWrite(match: (row: { id: string; delegate: { id: string } | null }) => boolean) {
+  const db = server.deps.db as unknown as { transaction: (...args: unknown[]) => Promise<unknown> };
+  const original = db.transaction.bind(db);
+  let reached = () => {};
+  let release = () => {};
+  const at = new Promise<void>((r) => {
+    reached = r;
+  });
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  let armed = true;
+  db.transaction = async (...args: unknown[]) => {
+    const out = await original(...args);
+    const row = (out as { updated?: { id: string; delegate: { id: string } | null } } | undefined)?.updated;
+    if (armed && row && match(row)) {
+      armed = false;
+      Reflect.deleteProperty(db, "transaction");
+      reached();
+      await gate;
+    }
+    return out;
+  };
+  return { at, release: () => release() };
+}
 
 describe("issues with an agent", () => {
   test(
@@ -170,8 +200,6 @@ describe("issues with an agent", () => {
         by,
       });
       expect(lost).toBeNull();
-      const openOf = (all: IssueSession[]) =>
-        all.filter((s) => ["pending", "active", "awaiting_input"].includes(s.state)).map((s) => s.agentId);
       expect(openOf(await api(ana).sessions(issue.id))).toEqual([lia]);
       // The later delegation is saved and opens its session: Lia's ends with it.
       await server.deps.db
@@ -188,6 +216,49 @@ describe("issues with an agent", () => {
       const after = await api(ana).sessions(issue.id);
       expect(after.find((s) => s.agentId === lia)?.state).toBe("canceled");
       expect(openOf(after)).toEqual([leo]);
+      await settle(server);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an edit that lost the race to a newer one ends nothing of the newer delegate's session",
+    async () => {
+      const { ana, lia, agent, api } = await team();
+      const leo = await agent(`leo${n}`);
+      const issue = await api(ana).create({ title: "[[slow:3000]] Raced edits" });
+      const toLia = holdAfterWrite((row) => row.id === issue.id && row.delegate?.id === lia);
+      const older = api(ana).update(issue.id, { delegate: { type: "agent", id: lia } });
+      await toLia.at;
+      await api(ana).update(issue.id, { delegate: { type: "agent", id: leo } });
+      toLia.release();
+      await older;
+      expect(openOf(await api(ana).sessions(issue.id))).toEqual([leo]);
+      // Taken off by an edit that a newer delegation overtook: the newer session stays.
+      const off = holdAfterWrite((row) => row.id === issue.id && row.delegate === null);
+      const removal = api(ana).update(issue.id, { delegate: null });
+      await off.at;
+      await api(ana).update(issue.id, { delegate: { type: "agent", id: lia } });
+      off.release();
+      await removal;
+      expect(openOf(await api(ana).sessions(issue.id))).toEqual([lia]);
+      await settle(server);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a cap saved while a delegation is on its way is the new session's cap",
+    async () => {
+      const { ana, lia, api } = await team();
+      const issue = await api(ana).create({ title: "[[slow:3000]] Capped" });
+      const hold = holdAfterWrite((row) => row.id === issue.id && row.delegate?.id === lia);
+      const delegating = api(ana).update(issue.id, { delegate: { type: "agent", id: lia } });
+      await hold.at;
+      await api(ana).update(issue.id, { sessionCapUsd: 0.5 });
+      hold.release();
+      await delegating;
+      expect((await api(ana).sessions(issue.id)).map((s) => s.capUsd)).toEqual([0.5]);
       await settle(server);
     },
     SERVER_TEST_MS,
@@ -694,6 +765,28 @@ describe("an issue of a private channel and its sessions", () => {
       await ok(api(ana).block(open.id, hidden.id));
       // Sent again: the block is already there, so no second event.
       await ok(api(ana).block(open.id, hidden.id));
+      // Lia isn't in the channel: no path hands her the issue's text (asked, edited, created or mentioned).
+      const refused = await Promise.all([
+        failed(call(ana, workspaceId, "POST", `/issues/${hidden.id}/ask-agent`, { agentId: lia })),
+        failed(
+          call(ana, workspaceId, "PATCH", `/issues/${hidden.id}`, { delegate: { type: "agent", id: lia } }),
+        ),
+        failed(
+          call(ana, workspaceId, "POST", "/issues", {
+            title: "Second secret",
+            channelId: secret,
+            delegate: { type: "agent", id: lia },
+          }),
+        ),
+      ]);
+      expect(refused.map((r) => r.status)).toEqual([403, 403, 403]);
+      const lias = (await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia)))[0];
+      await api(ana).comment(hidden.id, `@${lias?.handle} take a look`);
+      await settle(server);
+      expect(await api(ana).sessions(hidden.id)).toEqual([]);
+      await server.deps.db
+        .insert(schema.channelMemberships)
+        .values({ channelId: secret, memberType: "agent", memberId: lia });
       await api(ana).ask(hidden.id, lia);
       await settle(server);
 

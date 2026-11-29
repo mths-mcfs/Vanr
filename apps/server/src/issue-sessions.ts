@@ -20,17 +20,19 @@ import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzl
 import type { AgentRow } from "./agents";
 import { canReadChannel, channelInWorkspace, openDm } from "./channels";
 import type { AppDeps } from "./context";
-import { conflict, notFound } from "./http";
+import { conflict, forbidden, notFound } from "./http";
 import {
   columnsOf,
   type IssueRow,
   type IssueViewer,
   peopleOf,
   publishIssue,
+  seesIssue,
   visibleIssuesSql,
 } from "./issues";
 import { log } from "./logger";
 import { postMessage } from "./messages";
+import { readableRuns } from "./run-access";
 import { requireCanTalk } from "./runners/plans";
 
 const { budgetCounters, issueSessions, issues, messageDispatches, runs, runEvents } = schema;
@@ -110,6 +112,7 @@ export async function startSession(
   const { issue, agent, by } = input;
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(db, agent, by.userId);
+  await requireInScope(db, issue, by.userId, agent.id);
   const cols = await columnsOf(db, issue.workspaceId);
   const stage = cols.find((c) => c.id === issue.columnId)?.stage;
   if (stage === "done" || stage === "canceled")
@@ -127,14 +130,17 @@ export async function startSession(
   // session, and it belongs to the delegate that was written last.
   const row = await db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}`}))`);
+    // The row locked as its edits lock it: the delegate and the cap read here are the saved ones.
+    const [saved] = await tx
+      .select({ assignee: issues.assignee, delegate: issues.delegate, capUsd: issues.sessionCapUsd })
+      .from(issues)
+      .where(eq(issues.id, issue.id))
+      .for("no key update");
+    if (!saved) throw notFound("Issue not found");
     // A mention asks an agent beside the delegate. Any other trigger works for the delegate: one that lost the
     // race to another delegation opens nothing, and the winner's session ends the others.
     if (input.trigger !== "mention") {
-      const [saved] = await tx
-        .select({ assignee: issues.assignee, delegate: issues.delegate })
-        .from(issues)
-        .where(eq(issues.id, issue.id));
-      if (!saved || peopleOf(saved).delegate?.id !== agent.id) return null;
+      if (peopleOf(saved).delegate?.id !== agent.id) return null;
       await tx
         .update(issueSessions)
         .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
@@ -168,7 +174,7 @@ export async function startSession(
         requestedBy: by.userId,
         channelId,
         brief,
-        capUsd: issue.sessionCapUsd,
+        capUsd: saved.capUsd,
         createdAt: at,
         updatedAt: at,
       })
@@ -317,23 +323,39 @@ export async function syncSessions(
   for (const issueId of new Set(changed.map((c) => c.issueId))) await publishIssue(deps, issueId);
 }
 
-/** The issue left the agent (delegate changed or taken away): its open sessions end. */
-export async function endSessionsOf(deps: AppDeps, issueId: string, keepAgentId: string | null) {
+/**
+ * The delegate was taken off: the issue's open sessions end, under the lock a delegation opens them with, and only
+ * while no newer delegation saved another delegate.
+ */
+export async function endSessionsIfUndelegated(deps: AppDeps, issueId: string) {
   const at = deps.now();
-  // Under the issue's lock, so a session a delegation is opening right now is seen and ended too.
   await deps.db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issueId}`}))`);
+    const [saved] = await tx
+      .select({ assignee: issues.assignee, delegate: issues.delegate })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .for("no key update");
+    if (!saved || peopleOf(saved).delegate !== null) return;
     await tx
       .update(issueSessions)
       .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
-      .where(
-        and(
-          eq(issueSessions.issueId, issueId),
-          inArray(issueSessions.state, [...OPEN]),
-          keepAgentId ? sql`${issueSessions.agentId} <> ${keepAgentId}` : undefined,
-        ),
-      );
+      .where(and(eq(issueSessions.issueId, issueId), inArray(issueSessions.state, [...OPEN])));
   });
+}
+
+/**
+ * The brief carries the issue's text into the person's DM with the agent: both have to be inside the issue's channel
+ * (the same rule as reading the issue), or the text would leave it.
+ */
+export async function requireInScope(
+  db: Db,
+  issue: Pick<IssueRow, "workspaceId" | "channelId">,
+  userId: string,
+  agentId: string,
+): Promise<void> {
+  if (!(await seesIssue(db, issue, { workspaceId: issue.workspaceId, userId, agentId })))
+    throw forbidden("The agent or you aren't in this issue's channel");
 }
 
 /**
@@ -534,10 +556,17 @@ async function activitiesFor(
   viewer: IssueViewer,
   s: IssueSession,
 ): Promise<IssueSession["activities"]> {
-  if (!s.channelId) return null;
+  // What the agent did shows only to whoever asked for the session, and only while they read its conversation and
+  // the run itself (the shared run rule). Anyone who reads the issue still sees the session's state.
+  if (!s.channelId || s.requestedBy !== viewer.userId) return null;
   const readable = await canReadChannel(deps.db, { ...viewer, channelId: s.channelId });
   if (!readable) return null;
   if (!s.runId) return [];
+  const [run] = await deps.db
+    .select({ id: runs.id })
+    .from(runs)
+    .where(and(eq(runs.id, s.runId), readableRuns(deps.db, viewer)));
+  if (!run) return null;
   const steps = await deps.db
     .select()
     .from(runEvents)

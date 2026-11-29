@@ -243,7 +243,11 @@ export function visibleIssuesSql(reader: IssueReader): SQL {
 }
 
 /** Whether the reader sees this issue (the same rule as `visibleIssuesSql`, for one row already read). */
-export async function seesIssue(db: Db, row: IssueRow, reader: IssueReader): Promise<boolean> {
+export async function seesIssue(
+  db: Db,
+  row: Pick<IssueRow, "workspaceId" | "channelId">,
+  reader: IssueReader,
+): Promise<boolean> {
   if (row.channelId === null) return true;
   if (row.workspaceId !== reader.workspaceId || (!reader.userId && !reader.agentId)) return false;
   const { channelId } = row;

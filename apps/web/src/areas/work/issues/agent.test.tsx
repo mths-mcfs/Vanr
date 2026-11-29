@@ -871,6 +871,10 @@ describe("the fake server's rules for issues", () => {
       await call("PATCH", "/issue-fields/ifld_kind", { options: [{ id: "opt_a", label: "Renamed" }] }),
     ).toBe(200);
     expect(issue.fields).toEqual({ ifld_kind: "opt_a", ifld_note: "kept" });
+    // Taken off the list, the option retires: the issue keeps it, and it can't be picked again.
+    expect(await call("PATCH", "/issue-fields/ifld_kind", { options: [{ label: "B" }] })).toBe(200);
+    expect(issue.fields).toEqual({ ifld_kind: "opt_a", ifld_note: "kept" });
+    expect(await call("PATCH", `/issues/${issue.id}`, { fields: { ifld_kind: "opt_a" } })).toBe(400);
   });
 
   test("a session's activities show only to who asked for it: the conversation is their DM with the agent", async () => {

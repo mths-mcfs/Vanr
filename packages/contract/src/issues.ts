@@ -130,8 +130,11 @@ export interface IssueField {
   id: string;
   kind: IssueFieldKind;
   name: string;
-  /** Only on a `select`: the stored value is the option's id. */
-  options: { id: string; label: string }[];
+  /**
+   * Only on a `select`: the stored value is the option's id. A retired option (taken off the list) can't be picked,
+   * but the issues that had it keep it.
+   */
+  options: { id: string; label: string; retired?: boolean }[];
 }
 
 /** A field's value: text, a `YYYY-MM-DD` date, an option's id, a link and a person's id go as text. */

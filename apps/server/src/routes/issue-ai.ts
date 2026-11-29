@@ -138,6 +138,8 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     const { agentId } = await readJson(c, agentBody);
     if (row.criteria.length === 0) return c.json(await toIssue(deps, me, row));
     const checked = await checkCriteria(deps, me, row, agentId);
+    // Still allowed to read the issue after the model answered: otherwise nothing is saved or returned.
+    await issueOf(c, me);
     const byId = new Map(checked.map((x) => [x.id, x]));
     const asAsked = new Map(row.criteria.map((x) => [x.id, JSON.stringify([x.text, x.evidence ?? []])]));
     let total = 0;
@@ -169,6 +171,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     const row = await issueOf(c, me);
     const { agentId } = await readJson(c, agentBody);
     const triage = await suggestTriage(c.get("deps"), me, row, agentId);
+    await issueOf(c, me);
     return save(c, me, row, { triage });
   });
 }

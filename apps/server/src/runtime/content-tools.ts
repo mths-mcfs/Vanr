@@ -8,6 +8,7 @@ import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
 import { and, asc, desc, eq, ilike, isNull, or } from "drizzle-orm";
 import { z } from "zod";
+import { agentInWorkspace } from "../agents";
 import { eventsInRange, expand } from "../calendar";
 import { channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
@@ -43,6 +44,7 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { anchorOf, canSeeRoutine, nextRunFor, type RoutineRow, targetOf } from "../routines";
+import { requireCanTalk } from "../runners/plans";
 import { createPage, MAX_BODY, pageBySlug, recordRead, savePage } from "../wiki";
 import { audienceWithin, type WikiViewer } from "../wiki-access";
 import { annotationsOf, MAX_HUNKS, createProposal as proposeWikiChanges } from "../wiki-annotations";
@@ -556,6 +558,23 @@ const createIssueTool = defineStored({
     assignToMe: z.boolean().optional(),
   }),
   async run(ctx, input) {
+    // Delegated to itself for someone: as of now (not as of the run's start) the person is still a member and the
+    // agent still talks to them, or nothing is written on their behalf. A run nobody asked for has no requester.
+    if (input.assignToMe && ctx.trigger) {
+      const { db } = ctx.deps;
+      const agent = await domain(agentInWorkspace(db, ctx.workspaceId, ctx.agent.id));
+      const [member] = await db
+        .select({ userId: schema.members.userId })
+        .from(schema.members)
+        .where(
+          and(
+            eq(schema.members.workspaceId, ctx.workspaceId),
+            eq(schema.members.userId, ctx.trigger.authorId),
+          ),
+        );
+      if (agent.archivedAt || !member) throw new ToolInputError("Nobody can delegate this issue to you now.");
+      await domain(requireCanTalk(db, agent, ctx.trigger.authorId));
+    }
     const row = await domain(
       createIssue(ctx.deps, {
         workspaceId: ctx.workspaceId,

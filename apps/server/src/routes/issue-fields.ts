@@ -19,6 +19,7 @@ import {
   toField,
   toView,
 } from "../issue-fields";
+import { visibleIssuesSql } from "../issues";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issueFields, issueViews, issues } = schema;
@@ -111,23 +112,17 @@ export function registerIssueFields(app: Hono<AppEnv>) {
         const known = new Set(field.options.map((o) => o.id));
         const bad = input.options.find((o) => o.id && !known.has(o.id));
         if (bad) throw new HttpError(400, "issue.field_options", "Unknown option", { option: bad.id ?? "" });
-        const next = withIds(input.options);
-        await tx.update(issueFields).set({ options: next }).where(eq(issueFields.id, field.id));
-        // A removed option: the issues that had it are left without a value (they don't point at what is gone).
-        const kept = next.map((o) => o.id);
+        const listed = withIds(input.options);
+        // A removed option retires: the issues that had it keep their value, including those of channels the
+        // editor doesn't read. Sent again, it comes back.
+        const ids = new Set(listed.map((o) => o.id));
+        const retired = field.options
+          .filter((o) => !ids.has(o.id))
+          .map((o) => ({ id: o.id, label: o.label, retired: true }));
         await tx
-          .update(issues)
-          .set({ fields: sql`${issues.fields} - ${field.id}::text` })
-          .where(
-            and(
-              eq(issues.workspaceId, me.workspaceId),
-              sql`${issues.fields} ? ${field.id}::text`,
-              sql`not (${issues.fields} ->> ${field.id}::text in (${sql.join(
-                kept.map((k) => sql`${k}`),
-                sql`, `,
-              )}))`,
-            ),
-          );
+          .update(issueFields)
+          .set({ options: [...listed, ...retired] })
+          .where(eq(issueFields.id, field.id));
       }
       if (input.index !== undefined) {
         const ordered = current.filter((f) => f.id !== field.id);
@@ -152,7 +147,14 @@ export function registerIssueFields(app: Hono<AppEnv>) {
       await tx
         .update(issues)
         .set({ fields: sql`${issues.fields} - ${field.id}::text` })
-        .where(and(eq(issues.workspaceId, me.workspaceId), sql`${issues.fields} ? ${field.id}::text`));
+        .where(
+          and(
+            eq(issues.workspaceId, me.workspaceId),
+            sql`${issues.fields} ? ${field.id}::text`,
+            // Only the issues the admin reads: a channel's issues they don't read aren't theirs to change.
+            visibleIssuesSql({ workspaceId: me.workspaceId, userId: me.userId }),
+          ),
+        );
       await tx.delete(issueFields).where(eq(issueFields.id, field.id));
     });
     return fieldsReply(c, me.workspaceId);

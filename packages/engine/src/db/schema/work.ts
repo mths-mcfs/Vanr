@@ -51,7 +51,10 @@ export const issueFields = pgTable(
       enum: ["text", "number", "date", "select", "checkbox", "url", "person"],
     }).notNull(),
     /** The options of a `select` (the stored value is the option's id, so a rename keeps what was picked). */
-    options: jsonb("options").$type<{ id: string; label: string }[]>().notNull().default([]),
+    options: jsonb("options")
+      .$type<{ id: string; label: string; retired?: boolean }[]>()
+      .notNull()
+      .default([]),
     position: integer("position").notNull(),
     createdAt: createdAt(),
   },

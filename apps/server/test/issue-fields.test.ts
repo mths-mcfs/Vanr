@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueField, IssueFilter, IssueView } from "@vanr/contract";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
-import { memberOf, type Person, seedWorkspace } from "./seed";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -140,9 +140,9 @@ describe("typed fields", () => {
   );
 
   test(
-    "a removed option leaves the issues, a renamed one stays; removing a field is an admin's and clears the values",
+    "a removed option retires and its issues keep it, a renamed one stays; removing a field is an admin's and clears the values the admin reads",
     async () => {
-      const { ana, beto, api } = await team();
+      const { workspaceId, ana, beto, api } = await team();
       const [phase] = await api(ana).addField({
         name: "Phase",
         kind: "select",
@@ -160,14 +160,32 @@ describe("typed fields", () => {
           }),
         )
       ).fields;
-      expect(renamed?.options.map((o) => o.label)).toEqual(["A renamed", "C"]);
+      expect(renamed?.options).toEqual([
+        { id: a?.id ?? "", label: "A renamed" },
+        { id: expect.any(String), label: "C" },
+        { id: b?.id ?? "", label: "B", retired: true },
+      ]);
       expect((await api(ana).get(one.number)).fields).toEqual({ [phase.id]: a?.id ?? "" });
-      expect((await api(ana).get(two.number)).fields).toEqual({});
+      // Retired, not erased: the issue keeps it (one in a channel the editor doesn't read too), none takes it anew.
+      expect((await api(ana).get(two.number)).fields).toEqual({ [phase.id]: b?.id ?? "" });
+      expect((await failed(api(ana).update(one.id, { fields: { [phase.id]: b?.id } }))).status).toBe(400);
+      const theirs = await seedChannel(server, workspaceId, {
+        name: "beto-only",
+        visibility: "private",
+        members: [beto],
+      });
+      const hidden = await api(beto).create({
+        title: "Hidden",
+        channelId: theirs,
+        fields: { [phase.id]: a?.id ?? "" },
+      });
       // The kind doesn't change.
       expect((await failed(api(ana).updateField(phase.id, { kind: "text" }))).status).toBe(400);
       expect((await failed(api(beto).deleteField(phase.id))).status).toBe(403);
       expect((await ok<{ fields: IssueField[] }>(api(ana).deleteField(phase.id))).fields).toEqual([]);
       expect((await api(ana).get(one.number)).fields).toEqual({});
+      // The admin doesn't read Beto's channel: that issue isn't theirs to change.
+      expect((await api(beto).get(hidden.number)).fields).toEqual({ [phase.id]: a?.id ?? "" });
     },
     SERVER_TEST_MS,
   );
@@ -236,7 +254,7 @@ describe("saved views", () => {
   test(
     "the filter's shape: three levels, over 30 rules, a key or an operation from outside answer 400",
     async () => {
-      const { ana, api } = await team();
+      const { workspaceId, ana, api } = await team();
       const deep: IssueFilter = {
         match: "all",
         rules: [{ match: "any", rules: [{ match: "all", rules: [] }] }],
@@ -253,6 +271,14 @@ describe("saved views", () => {
         { match: "xor", rules: [] },
       ])
         expect((await failed(api(ana).addView({ name: "V", filter }))).status).toBe(400);
+      // Nested 5,000 levels deep: refused by its shape (400), not by running out of stack while walking down.
+      const nested = `${'{"match":"all","rules":['.repeat(5000)}${"]}".repeat(5000)}`;
+      const res = await ana.browser.fetch(`/api/v1/workspaces/${workspaceId}/issue-views`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: `{"name":"V","filter":${nested}}`,
+      });
+      expect(res.status).toBe(400);
       const view = await ok<IssueView>(
         api(ana).addView({
           name: "Field",

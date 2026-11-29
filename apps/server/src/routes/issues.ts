@@ -26,9 +26,10 @@ import { PRIORITIES } from "../issue-ai";
 import { checkFieldPatch, fieldValuesSchema, mergeFieldValues } from "../issue-fields";
 import {
   cleanDelegation,
-  endSessionsOf,
+  endSessionsIfUndelegated,
   hasOpenSession,
   mySessions,
+  requireInScope,
   sessionsOfIssue,
   startSession,
 } from "../issue-sessions";
@@ -172,10 +173,23 @@ const columnPatch = z
  * The delegate: an active agent of the workspace the person can talk to (it starts working right away). The
  * agent's workspace is checked again in the transaction that writes (`checkLinks` in issues.ts).
  */
-async function checkDelegate(deps: AppDeps, me: WorkspaceMember, agentId: string): Promise<AgentRow> {
+async function checkDelegate(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  agentId: string,
+  /** The issue's channel: the agent has to be in it too, checked before anything is written. */
+  scope?: { channelId: string | null },
+): Promise<AgentRow> {
   const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(deps.db, agent, me.userId);
+  if (scope)
+    await requireInScope(
+      deps.db,
+      { workspaceId: me.workspaceId, channelId: scope.channelId },
+      me.userId,
+      agent.id,
+    );
   return agent;
 }
 
@@ -248,14 +262,16 @@ export function registerIssues(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const input = await readJson(c, createIssueBody);
     const { assignee, delegate } = splitPeople(input);
-    // Before creating: if the agent can't start, the issue isn't left halfway.
-    const agent = delegate ? await checkDelegate(deps, me, delegate.id) : null;
     if (input.channelId)
       await writableChannel(deps.db, {
         workspaceId: me.workspaceId,
         userId: me.userId,
         channelId: input.channelId,
       });
+    // Before creating: if the agent can't start, the issue isn't left halfway.
+    const agent = delegate
+      ? await checkDelegate(deps, me, delegate.id, { channelId: input.channelId ?? null })
+      : null;
     if (input.parentId) await checkParent(deps.db, me, input.parentId);
     if (agent && input.columnId) {
       const column = (await columnsOf(deps.db, me.workspaceId)).find((x) => x.id === input.columnId);
@@ -307,7 +323,7 @@ export function registerIssues(app: Hono<AppEnv>) {
     // Asking again for the agent already delegated starts its session if it has none open.
     const agent =
       delegate && (changesAgent || fromColumn || asked !== undefined)
-        ? await checkDelegate(deps, me, delegate.id)
+        ? await checkDelegate(deps, me, delegate.id, row)
         : null;
     // Before writing: an agent can't start on a closed issue, and the edit isn't left half done.
     if (agent && closedStage(target.stage)) throw closedForAgent();
@@ -328,9 +344,10 @@ export function registerIssues(app: Hono<AppEnv>) {
     if (rawFields !== undefined)
       change.fieldPatch = await checkFieldPatch(deps.db, me.workspaceId, rawFields);
     const updated = await updateIssue(deps, row, change, me$(me));
-    if (delegate === null) await endSessionsOf(deps, row.id, null);
+    // Ending the old sessions happens with the new one opening, under the issue's lock: an edit that lost a race
+    // to a newer delegation ends nothing of it.
+    if (delegate === null) await endSessionsIfUndelegated(deps, row.id);
     else if (agent) {
-      await endSessionsOf(deps, row.id, agent.id);
       // The same agent already working on it (moved to the column again): no second session.
       if (changesAgent || !(await hasOpenSession(deps.db, row.id, agent.id)))
         await startSession(deps, {
@@ -537,7 +554,7 @@ async function askAgent(
   rawDelegation: z.infer<typeof delegationSchema> | undefined,
 ) {
   const { db } = deps;
-  const agent = await checkDelegate(deps, me, agentId);
+  const agent = await checkDelegate(deps, me, agentId, row);
   const cols = await columnsOf(db, me.workspaceId);
   const current = cols.find((x) => x.id === row.columnId);
   if (current && closedStage(current.stage)) throw closedForAgent();
@@ -554,7 +571,6 @@ async function askAgent(
     },
     me$(me),
   );
-  await endSessionsOf(deps, row.id, agent.id);
   await startSession(deps, { issue: updated, agent, trigger: "ask", by: me });
   return updated;
 }

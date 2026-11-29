@@ -57,7 +57,8 @@ async function valueFor(db: Db, workspaceId: string, def: FieldRow, raw: unknown
       if (typeof raw !== "string" || !isDate(raw)) throw badValue(def);
       return raw;
     case "select":
-      if (typeof raw !== "string" || !def.options.some((o) => o.id === raw)) throw badValue(def);
+      if (typeof raw !== "string" || !def.options.some((o) => o.id === raw && !o.retired))
+        throw badValue(def);
       return raw;
     case "checkbox":
       if (typeof raw !== "boolean") throw badValue(def);
@@ -162,9 +163,6 @@ export const FILTER_KEYS = [
 export const FILTER_OPS = ["is", "is_not", "contains", "lt", "gt", "empty", "not_empty"] as const;
 /** The most rules in a whole filter, the groups' rules counted in. */
 export const FILTER_MAX_RULES = 30;
-/** A group inside a group: two levels at most ("(A and B) or C"). */
-export const FILTER_MAX_DEPTH = 2;
-
 const ruleSchema = z
   .object({
     key: z.union([z.enum(FILTER_KEYS), z.string().regex(/^field:[A-Za-z0-9_-]{1,64}$/)]),
@@ -173,40 +171,19 @@ const ruleSchema = z
   })
   .strict();
 
-type RawFilter = { match: "all" | "any"; rules: (z.infer<typeof ruleSchema> | RawFilter)[] };
-
-const groupSchema: z.ZodType<RawFilter> = z.lazy(() =>
-  z
-    .object({
-      match: z.enum(["all", "any"]),
-      rules: z.array(z.union([ruleSchema, groupSchema])).max(FILTER_MAX_RULES),
-    })
-    .strict(),
-);
-
-const isGroup = (r: unknown): r is RawFilter => typeof r === "object" && r !== null && "match" in r;
-
-function measure(f: RawFilter, depth = 1): { depth: number; rules: number } {
-  let deepest = depth;
-  let rules = 0;
-  for (const r of f.rules) {
-    if (isGroup(r)) {
-      const m = measure(r, depth + 1);
-      deepest = Math.max(deepest, m.depth);
-      rules += m.rules;
-    } else rules += 1;
-  }
-  return { depth: deepest, rules };
-}
+const match = z.enum(["all", "any"]);
+/** A group inside the filter holds only rules: two levels at most ("(A and B) or C"), in the shape itself. */
+const innerGroup = z.object({ match, rules: z.array(ruleSchema).max(FILTER_MAX_RULES) }).strict();
 
 /** A view's filter: its shape, two levels at most and 30 rules at most in all. */
-export const filterSchema = groupSchema.superRefine((f, ctx) => {
-  const m = measure(f);
-  if (m.depth > FILTER_MAX_DEPTH)
-    ctx.addIssue({ code: "custom", message: `At most ${FILTER_MAX_DEPTH} levels of groups` });
-  if (m.rules > FILTER_MAX_RULES)
-    ctx.addIssue({ code: "custom", message: `At most ${FILTER_MAX_RULES} rules` });
-}) as unknown as z.ZodType<IssueFilter>;
+export const filterSchema = z
+  .object({ match, rules: z.array(z.union([ruleSchema, innerGroup])).max(FILTER_MAX_RULES) })
+  .strict()
+  .superRefine((f, ctx) => {
+    const rules = f.rules.reduce((n, r) => n + ("rules" in r ? r.rules.length : 1), 0);
+    if (rules > FILTER_MAX_RULES)
+      ctx.addIssue({ code: "custom", message: `At most ${FILTER_MAX_RULES} rules` });
+  }) as unknown as z.ZodType<IssueFilter>;
 
 export const toView = (r: ViewRow): IssueView => ({
   id: r.id,

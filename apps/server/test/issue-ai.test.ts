@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueSpec } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { channelInWorkspace } from "../src/channels";
 import { createFile } from "../src/drive";
 import { cleanTriage } from "../src/issue-ai";
@@ -119,6 +119,21 @@ describe("a spec from the conversation", () => {
       );
       expect(spec.title).toBe("Quarterly stock count");
       expect(spec.criteria).toEqual(["counts every shelf"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "long replies don't push the thread's subject out of the draft",
+    async () => {
+      const { general, ana, beto, lia, say, api } = await team();
+      const root = await say(beto, general, "Quarterly stock count");
+      for (let i = 1; i <= 15; i++) await say(ana, general, `Note ${i} ${"x".repeat(1900)}`, root.id);
+      await say(beto, general, "Last one:\n- counts every shelf", root.id);
+      const { spec } = await ok<{ spec: IssueSpec }>(
+        api(beto).spec({ agentId: lia, channelId: general, threadId: root.id }),
+      );
+      expect([spec.title, spec.criteria]).toEqual(["Quarterly stock count", ["counts every shelf"]]);
     },
     SERVER_TEST_MS,
   );
@@ -387,6 +402,71 @@ describe("the evidence and the check of a criterion", () => {
   );
 
   test(
+    "attack: a screenshot of a private channel doesn't feed the check of an issue read more widely",
+    async () => {
+      const { workspaceId, ana, lia, api, image } = await team();
+      const secret = await seedChannel(server, workspaceId, {
+        name: `pay${n}`,
+        visibility: "private",
+        members: [ana],
+      });
+      const issue = await api(ana).create({ title: "Payroll screen", criteria: ["Shows the totals"] });
+      const crit = issue.criteria[0]?.id ?? "";
+      const hidden = await image(ana, "salaries", secret);
+      await ok(api(ana).evidence(issue.id, crit, [{ kind: "image", text: "the totals", fileId: hidden }]));
+      const checked = await api(ana).check(issue.id, lia);
+      expect(checked.criteria[0]?.check?.reason.includes("screenshot(s)")).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: whoever leaves the channel while the model works gets no draft, check or triage from it",
+    async () => {
+      const { workspaceId, ana, beto, lia, say, api } = await team();
+      const secret = await seedChannel(server, workspaceId, {
+        name: `deal${n}`,
+        visibility: "private",
+        members: [ana, beto],
+      });
+      await say(beto, secret, "Buy the rival\n- under two million");
+      const issue = await api(beto).create({ title: "Deal", criteria: ["Signed"], channelId: secret });
+      const crit = issue.criteria[0]?.id ?? "";
+      await ok(api(beto).evidence(issue.id, crit, [{ kind: "test", text: "ok" }]));
+      const membership = and(
+        eq(schema.channelMemberships.channelId, secret),
+        eq(schema.channelMemberships.memberId, beto.user.id),
+      );
+      const port = server.deps.runtime;
+      const complete = port.complete;
+      port.complete = async (input) => {
+        await server.deps.db.delete(schema.channelMemberships).where(membership);
+        return complete(input);
+      };
+      const statuses: number[] = [];
+      try {
+        for (const ask of [
+          () => api(beto).spec({ agentId: lia, channelId: secret }),
+          () => call(beto, workspaceId, "POST", `/issues/${issue.id}/criteria/check`, { agentId: lia }),
+          () => api(beto).triage(issue.id, lia),
+        ]) {
+          await server.deps.db
+            .insert(schema.channelMemberships)
+            .values({ channelId: secret, memberType: "person", memberId: beto.user.id })
+            .onConflictDoNothing();
+          statuses.push((await ask()).status);
+        }
+      } finally {
+        port.complete = complete;
+      }
+      expect(statuses).toEqual([404, 404, 404]);
+      const [saved] = await server.deps.db.select().from(schema.issues).where(eq(schema.issues.id, issue.id));
+      expect([saved?.criteria[0]?.check, saved?.triage]).toEqual([undefined, null]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "attack: an issue of a private channel answers 404 on the evidence, the check and the triage",
     async () => {
       const { workspaceId, ana, beto, lia, api } = await team();
@@ -464,7 +544,7 @@ describe("triage with a suggestion and its reason", () => {
   );
 
   test(
-    "attack: a private channel's labels don't reach the model through someone outside it",
+    "attack: a private channel's labels don't reach the model through someone outside it, nor a wider issue through someone inside",
     async () => {
       const { workspaceId, ana, beto, lia, api } = await team();
       const secret = await seedChannel(server, workspaceId, {
@@ -476,9 +556,14 @@ describe("triage with a suggestion and its reason", () => {
       const issue = await api(beto).create({ title: "Talk about layoffs" });
       const suggested = await ok<Issue>(api(beto).triage(issue.id, lia));
       expect(suggested.triage?.suggestion.labels).toBeUndefined();
-      // Ana reads the channel: the label is one she may be offered.
+      // Ana reads the channel, but the suggestion is saved on a workspace issue that everyone reads: still none.
       const hers = await api(ana).create({ title: "Talk about layoffs" });
-      expect((await ok<Issue>(api(ana).triage(hers.id, lia))).triage?.suggestion.labels).toEqual(["layoffs"]);
+      expect((await ok<Issue>(api(ana).triage(hers.id, lia))).triage?.suggestion.labels).toBeUndefined();
+      // An issue of the channel itself is read by the same people: its labels may be offered there.
+      const inside = await api(ana).create({ title: "Talk about layoffs", channelId: secret });
+      expect((await ok<Issue>(api(ana).triage(inside.id, lia))).triage?.suggestion.labels).toEqual([
+        "layoffs",
+      ]);
     },
     SERVER_TEST_MS,
   );

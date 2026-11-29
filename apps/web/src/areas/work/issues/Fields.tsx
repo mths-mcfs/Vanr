@@ -64,7 +64,12 @@ function FieldValue({
   );
   switch (field.kind) {
     case "select":
-      return choose(field.options.map((option) => ({ value: option.id, label: option.label })));
+      // A retired option isn't offered, but the issue that has it still shows it.
+      return choose(
+        field.options
+          .filter((option) => !option.retired || option.id === value)
+          .map((option) => ({ value: option.id, label: option.label })),
+      );
     case "person":
       return choose(actors.people.map((person) => ({ value: person.id, label: person.name })));
     case "checkbox":
@@ -177,6 +182,9 @@ const labelsOf = (text: string) =>
  * another in the same place, whose old label is gone, is that option renamed and keeps its id too. Either
  * way the issues keep their value in it. Only a label that is new in every sense gets a new option.
  */
+/** The options still on the list (a retired one only stays on the issues that had it). */
+const listed = (field: IssueField) => field.options.filter((option) => !option.retired);
+
 function editedOptions(before: readonly { id: string; label: string }[], labels: readonly string[]) {
   const byLabel = new Map(before.map((option) => [option.label, option.id]));
   const named = new Set(labels);
@@ -247,15 +255,17 @@ export function FieldsDialog({
               {field.kind === "select" && (
                 <Input
                   aria-label={t("fields.optionsOf", { name: field.name })}
-                  defaultValue={field.options.map((option) => option.label).join(", ")}
+                  defaultValue={listed(field)
+                    .map((option) => option.label)
+                    .join(", ")}
                   onBlur={(event) => {
                     const next = labelsOf(event.target.value);
-                    const before = field.options.map((option) => option.label);
+                    const before = listed(field).map((option) => option.label);
                     if (next.length === 0 || next.join("\u0000") === before.join("\u0000")) return;
                     change.mutate({
                       workspaceId,
                       fieldId: field.id,
-                      body: { options: editedOptions(field.options, next) },
+                      body: { options: editedOptions(listed(field), next) },
                     });
                   }}
                 />
