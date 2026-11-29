@@ -12,7 +12,7 @@ import { log } from "../src/logger";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { revalidateBrowsers } from "../src/realtime/browser-socket";
 import { interventionResult } from "../src/runners/agent-tools";
-import { recheckLiveViews } from "../src/runners/browser-live";
+import { onLiveViewDialog, onLiveViewStreamEnded, recheckLiveViews } from "../src/runners/browser-live";
 import { MAX_TRANSITIONS } from "../src/runners/hub";
 import { publishIntervention, publishSecret, waitIntervention } from "../src/runners/requests";
 import type { RunningServer } from "../src/server";
@@ -1801,6 +1801,103 @@ describe("live view", () => {
       await ana.event("live_view.ended", 2000);
       expect(await quiet()).toBe(true);
       ana.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  /** Runs `run` once, right after the next read of a member's role resolves: inside a dialog's check. */
+  const afterRoleRead = (run: () => unknown) => {
+    const select = server.deps.db.select;
+    server.deps.db.select = ((...args: Parameters<typeof select>) =>
+      wrapQuery(select.apply(server.deps.db, args), async (q) => {
+        if (server.deps.db.select === select || !q.toSQL().sql.includes('"members"')) return;
+        server.deps.db.select = select;
+        await run();
+      })) as typeof select;
+  };
+
+  test(
+    "a dialog after the runner ended the stream, or queued behind a check when it ends, never reaches the watchers",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(t.lia.id, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      const dialog = (id: string) => ({
+        type: "live_view.dialog",
+        agentId: t.lia.id,
+        dialog: { id, type: "confirm", message: id },
+      });
+      const ended = (reason: string) =>
+        ana.next((f) => isEvent(f, "live_view.ended") && f.event.reason === reason, 2000);
+
+      // The stream stops while the dialog's check runs: the runner sends it again when the stream restarts.
+      afterRoleRead(() =>
+        onLiveViewStreamEnded(server.deps, paired.runnerId, { agentId: t.lia.id, reason: "stopped" }),
+      );
+      runner.send(dialog("dlg_queued"));
+      await ended("stopped");
+      // Chrome reports a dialog while the browser closes, after the runner sent the end.
+      runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "closed" });
+      runner.send(dialog("dlg_late"));
+      runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "error" });
+      await ended("error");
+
+      // The stream starts again: its dialogs go out again.
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      runner.send(dialog("dlg_after"));
+      await ana.next((f) => isEvent(f, "live_view.dialog") && JSON.stringify(f).includes("dlg_after"));
+      expect(ana.frames.filter((f) => isEvent(f, "live_view.dialog"))).toEqual([]);
+      ana.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a dialog that arrives during another dialog's check gets its own: a watcher demoted meanwhile doesn't see it",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      const mia = (await agent(t, t.ana.user.id, "mia")).id;
+      await lend(mia, paired.runnerId);
+      const eva = await signedIn(server, "Eva", email("eva"));
+      await joinWorkspace(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: eva.user.id,
+        name: "Eva",
+        role: "admin",
+      });
+      const socket = await TestSocket.open(eva.browser, t.workspaceId);
+      socket.send({ type: "live_view.subscribe", agentId: mia });
+      await runner.request("live_view.start");
+      // The first dialog's check read Eva's role (admin). She is demoted, then the page asks for the PIN.
+      afterRoleRead(async () => {
+        await server.deps.db
+          .update(schema.members)
+          .set({ role: "member" })
+          .where(and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, eva.user.id)));
+        void onLiveViewDialog(server.deps, paired.runnerId, {
+          agentId: mia,
+          dialog: { id: "dlg_2", type: "prompt", message: "PIN 7731" },
+        });
+      });
+      runner.send({
+        type: "live_view.dialog",
+        agentId: mia,
+        dialog: { id: "dlg_1", type: "confirm", message: "Continue?" },
+      });
+      expect((await socket.event("live_view.unavailable", 2000)).event).toMatchObject({
+        reason: "forbidden",
+      });
+      socket.send({ type: "ping" });
+      await socket.next((f) => f.type === "pong");
+      expect(socket.frames.some((f) => JSON.stringify(f).includes("7731"))).toBe(false);
+      socket.close();
     },
     SERVER_TEST_MS,
   );

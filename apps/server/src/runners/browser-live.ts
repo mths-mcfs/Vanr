@@ -68,8 +68,8 @@ interface Stream {
   catchUp: ReturnType<typeof setTimeout> | null;
   /** A native dialog waiting for the person who drives; whoever starts watching gets it too. */
   dialog: LiveDialog | null;
-  /** A dialog's check is running: a dialog arriving meanwhile waits for it, and it sends the latest. */
-  checkingDialog: boolean;
+  /** The dialog events, one at a time and in order: each one is checked after it arrived, before it goes. */
+  dialogGate: Promise<void>;
   /** The runner's frames: a runner sending faster than the stream's rate doesn't flood the watchers. */
   frames: Bucket;
   /**
@@ -176,7 +176,7 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
       behind: new Set(),
       catchUp: null,
       dialog: null,
-      checkingDialog: false,
+      dialogGate: Promise.resolve(),
       frames: bucket(frameBurst(WATCH_FPS), deps.now().getTime()),
       held: null,
       heldTimer: null,
@@ -320,33 +320,34 @@ export function onLiveViewFrame(deps: AppDeps, runnerId: string, frame: LiveFram
   }, wait);
 }
 
-/** The runner opened or closed a native dialog with a person driving (`null`: it closed). */
-export async function onLiveViewDialog(
+/**
+ * The runner opened or closed a native dialog with a person driving (`null`: it closed). Its text goes only to
+ * the watchers who may still see the agent, read after it arrived. A stream that ended (or was replaced) drops it;
+ * so does a newer dialog, which takes its turn instead: a burst costs a few checks, not one each.
+ */
+export function onLiveViewDialog(
   deps: AppDeps,
   runnerId: string,
   frame: { agentId: string; dialog: LiveDialog | null },
 ) {
-  const s = streams.get(frame.agentId);
-  if (!s || s.runnerId !== runnerId) return;
-  s.dialog = frame.dialog;
-  // The dialog's text goes only to this view's watchers who may still see the agent, one check at a time: the
-  // check sends the latest dialog when it ends, so a burst of dialogs costs one check, not one each.
-  if (s.checkingDialog) return;
-  s.checkingDialog = true;
-  try {
-    await recheckStream(deps, frame.agentId, s);
-  } catch (err) {
-    // Unchecked, the text stays here: the watchers are told and subscribe again.
-    log.warn("live_view.dialog_check_failed", { err, agentId: frame.agentId });
-    for (const w of s.watchers)
-      send(w, { type: "live_view.unavailable", agentId: frame.agentId, reason: "unavailable" });
-    return;
-  } finally {
-    s.checkingDialog = false;
-  }
-  // The check may have ended this view (the agent left the runner): its watchers were told it ended.
-  if (streams.get(frame.agentId) !== s) return;
-  for (const w of s.watchers) send(w, { type: "live_view.dialog", agentId: frame.agentId, dialog: s.dialog });
+  const { agentId, dialog } = frame;
+  const s = streams.get(agentId);
+  if (!s || s.runnerId !== runnerId || s.fps === 0) return;
+  s.dialog = dialog;
+  const open = () => streams.get(agentId) === s && s.fps !== 0 && s.dialog === dialog;
+  s.dialogGate = s.dialogGate.then(async () => {
+    if (!open()) return;
+    try {
+      await recheckStream(deps, agentId, s);
+    } catch (err) {
+      // Unchecked, the text stays here: the watchers are told and subscribe again.
+      log.warn("live_view.dialog_check_failed", { err, agentId });
+      for (const w of s.watchers) send(w, { type: "live_view.unavailable", agentId, reason: "unavailable" });
+      return;
+    }
+    if (open()) for (const w of s.watchers) send(w, { type: "live_view.dialog", agentId, dialog });
+  });
+  return s.dialogGate;
 }
 
 export function onLiveViewStreamEnded(
