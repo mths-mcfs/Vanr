@@ -964,6 +964,10 @@
     margin-top: var(--vr-space-4);
   }
 
+  .browser-history[hidden] {
+    display: none;
+  }
+
   .browser-history__title {
     margin: 0;
     font-size: var(--vr-text-sm);

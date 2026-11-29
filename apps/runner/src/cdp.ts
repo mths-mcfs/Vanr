@@ -1580,6 +1580,8 @@ export class CdpBrowser implements BrowserDriver {
     if (s.stream && s.stream.sessionId === sessionId && !force) {
       s.stream.fps = fps;
       s.stream.gate.setFps(fps);
+      // The server may have lost the last dialog frame with a dropped connection: send where it stands.
+      this.showDialog(s);
       return { streaming: true, fps };
     }
     s.stream?.gate.stop();

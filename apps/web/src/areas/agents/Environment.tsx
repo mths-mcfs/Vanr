@@ -606,40 +606,39 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
                 : t(`takeover.status.${current.status}`)}
         </p>
         <LiveBrowser agentId={agent.id} agentName={agent.name} meId={rights.userId} />
-        {mine ? (
+        {mine && (
           <HandBack key={current.id} workspaceId={workspaceId} agentName={agent.name} current={current} />
-        ) : (
-          <div className="memory-note__actions">
-            {(current === null || forMe) && (
-              <Button
-                variant="primary"
-                loading={start.isPending || take.isPending}
-                onClick={() => {
-                  const done = {
-                    onSuccess: () => outcome.done(t("takeover.started")),
-                    onError: outcome.failed,
-                  };
-                  if (current === null) start.mutate({ ...args, body: {} }, done);
-                  else take.mutate({ workspaceId, interventionId: current.id }, done);
-                }}
-              >
-                {t("takeover.start")}
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              loading={stop.isPending}
-              onClick={() =>
-                stop.mutate(args, {
-                  onSuccess: () => outcome.done(t("takeover.stopped")),
-                  onError: outcome.failed,
-                })
-              }
-            >
-              {t("takeover.stop")}
-            </Button>
-          </div>
         )}
+        <div className="memory-note__actions">
+          {!mine && (current === null || forMe) && (
+            <Button
+              variant="primary"
+              loading={start.isPending || take.isPending}
+              onClick={() => {
+                const done = {
+                  onSuccess: () => outcome.done(t("takeover.started")),
+                  onError: outcome.failed,
+                };
+                if (current === null) start.mutate({ ...args, body: {} }, done);
+                else take.mutate({ workspaceId, interventionId: current.id }, done);
+              }}
+            >
+              {t("takeover.start")}
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            loading={stop.isPending}
+            onClick={() =>
+              stop.mutate(args, {
+                onSuccess: () => outcome.done(t("takeover.stopped")),
+                onError: outcome.failed,
+              })
+            }
+          >
+            {t("takeover.stop")}
+          </Button>
+        </div>
       </>
     );
   }

@@ -405,6 +405,8 @@ export class FakeRunners {
       controlBrowserIntervention: within((scope, params) => {
         const found = this.interventions.find((each) => each.id === text(params.interventionId));
         if (found === undefined) return fail(404, "not_found", "Not found");
+        if (found.status === "active" && found.controllingUserId === scope.user.id) return reply(200, found);
+        if (found.status !== "pending") return fail(409, "browser.intervention_closed", "Already handled");
         if (found.targetUserId !== null && found.targetUserId !== scope.user.id) return forbidden();
         const at = this.host.now();
         found.status = "active";
@@ -417,11 +419,15 @@ export class FakeRunners {
       failBrowserIntervention: within((scope, params) => this.finish(scope, params, "failed")),
       listAgentBrowserLog: withAgent((_scope, agent, params) => {
         const runId = text(params.runId);
-        const before = text(params.before);
+        // The cursor is the id of the last entry shown: the page goes on with the ones older than it.
+        const cursor = this.browserLog.find((each) => each.id === text(params.before));
         const limit = Number(params.limit ?? 50);
         const entries = this.browserLog
           .filter((each) => each.agentId === agent.id && (runId === undefined || each.runId === runId))
-          .filter((each) => before === undefined || each.at < before)
+          .filter(
+            (each) =>
+              cursor === undefined || each.at < cursor.at || (each.at === cursor.at && each.id < cursor.id),
+          )
           .slice(0, limit);
         return reply(200, { entries });
       }),

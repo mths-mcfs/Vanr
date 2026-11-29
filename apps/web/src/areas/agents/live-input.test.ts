@@ -44,6 +44,9 @@ test("pasted text goes in pieces of 2000", () => {
   expect(pasteEvents("x".repeat(4500)).map((e) => String(e.text).length)).toEqual([2000, 2000, 500]);
   expect(pasteEvents("")).toEqual([]);
   expect(pasteEvents("x".repeat(200_000))).toHaveLength(50);
+  // An emoji across the cut goes whole into the next piece.
+  const pieces = pasteEvents(`${"x".repeat(1999)}😀y`).map((e) => String(e.text));
+  expect(pieces).toEqual(["x".repeat(1999), "😀y"]);
 });
 
 test("a pointer on the shown frame lands on the same spot of the agent's page", () => {
@@ -56,6 +59,12 @@ test("a pointer on the shown frame lands on the same spot of the agent's page", 
     x: 0,
     y: 0,
   });
+  // A box wider than the frame: the frame sits in the middle, between empty bands that map to its edges.
+  const wide = { left: 0, top: 0, width: 1000, height: 400 };
+  const frame = { width: 800, height: 400 };
+  expect(pagePoint({ clientX: 100, clientY: 200 }, wide, frame)).toEqual({ x: 0, y: 200 });
+  expect(pagePoint({ clientX: 500, clientY: 200 }, wide, frame)).toEqual({ x: 400, y: 200 });
+  expect(pagePoint({ clientX: 990, clientY: 0 }, wide, frame)).toEqual({ x: 800, y: 0 });
 });
 
 test("a frame, a dialog that comes and goes, and a closed browser takes the dialog along", () => {

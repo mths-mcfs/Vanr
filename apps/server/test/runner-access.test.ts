@@ -1603,6 +1603,32 @@ describe("live view", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "a dialog kept when the runner's connection drops is cleared: the runner sends it again if it is still open",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(t.lia.id, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      const dialog = { id: "dlg_1", type: "confirm", message: "Delete the account?" };
+      runner.send({ type: "live_view.dialog", agentId: t.lia.id, dialog });
+      expect((await ana.event("live_view.dialog")).event).toMatchObject({ dialog });
+      await runner.close();
+      expect((await ana.event("live_view.dialog")).event.dialog).toBeNull();
+      const late = await TestSocket.open(t.ana.browser, t.workspaceId);
+      late.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await late.event("live_view.unavailable");
+      late.send({ type: "ping" });
+      await late.next((f) => f.type === "pong");
+      expect(late.frames.some((f) => isEvent(f, "live_view.dialog"))).toBe(false);
+      for (const socket of [ana, late]) socket.close();
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("the browser's real-time socket", () => {

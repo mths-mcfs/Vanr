@@ -146,6 +146,13 @@ test.skipIf(!chrome)(
     const opened = await until(() => dialogs(a).find((f) => f.dialog));
     expect(opened.dialog).toMatchObject({ type: "confirm", message: "Delete the account?" });
     const id = opened.dialog?.id;
+    // A reconnect starts the stream again on the same page: the open dialog goes out again.
+    await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
+    const seen = dialogs(a).length;
+    await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
+    expect(dialogs(a).length).toBe(seen + 1);
+    expect(dialogs(a).at(-1)?.dialog?.id).toBe(id);
+    await browser.handle("live_view.stop", a, {}, send);
     expect((await input(a, [{ type: "dialog", id, accept: true }])).applied).toBe(1);
     await noted("confirm=true");
     expect(dialogs(a).at(-1)?.dialog).toBeNull();
@@ -232,7 +239,8 @@ test.skipIf(!chrome)(
     await noted("touchstart");
     await noted("click");
 
-    for (const modifiers of [2, 4]) {
+    // On a Mac, Ctrl+A goes to the line's start (Cmd+A selects all): the Ctrl case is for the other systems.
+    for (const modifiers of process.platform === "darwin" ? [4] : [2, 4]) {
       await click(a, 150, 220);
       await input(a, [
         { type: "key", action: "down", key: "a", code: "KeyA", modifiers },

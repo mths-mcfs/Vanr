@@ -92,22 +92,31 @@ export function LiveBrowser({
     return m ? { modifiers: m } : {};
   };
   const fromTouch = () => performance.now() - lastTouch.current < TOUCH_MOUSE_MS;
+  const press = (action: "down" | "up", e: globalThis.MouseEvent | MouseEvent) => ({
+    type: "mouse",
+    action,
+    ...point(e),
+    button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left",
+    buttons: e.buttons,
+    clickCount: Math.min(Math.max(e.detail, 1), 3),
+    ...mods(e),
+  });
   const mouse = (action: "down" | "up") => (e: MouseEvent<HTMLDivElement>) => {
     if (!inControl || fromTouch()) return;
     e.preventDefault();
-    if (action === "down") e.currentTarget.focus({ preventScroll: true });
-    const button = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
-    send([
-      {
-        type: "mouse",
-        action,
-        ...point(e),
-        button,
-        buttons: e.buttons,
-        clickCount: Math.min(Math.max(e.detail, 1), 3),
-        ...mods(e),
-      },
-    ]);
+    if (action === "down") {
+      const screen = e.currentTarget;
+      screen.focus({ preventScroll: true });
+      // Let go outside the screen: the page still gets the release, or its button would stay held.
+      window.addEventListener(
+        "mouseup",
+        (up) => {
+          if (!(up.target instanceof Node && screen.contains(up.target))) send([press("up", up)]);
+        },
+        { once: true },
+      );
+    }
+    send([press(action, e)]);
   };
   const move = (e: MouseEvent) => {
     if (!inControl || fromTouch()) return;

@@ -948,7 +948,8 @@ const aligned = new WeakMap<object, "allow" | "ask" | null>();
  */
 interface AlignmentView {
   person: EffectPreview;
-  critic: EffectPreview;
+  /** null: the action doesn't fit what the reviewer reads, so a person confirms it. */
+  critic: EffectPreview | null;
 }
 
 /**
@@ -977,6 +978,7 @@ async function alignmentCheck(
       .join("\n"),
   };
   if (plan.effect === "K3") return { ...plan, preview };
+  if (view.critic === null) return { ...plan, preview, policy: "ask" };
   let verdict = aligned.get(input);
   if (verdict === undefined) {
     verdict = await ctx.review({
@@ -1229,9 +1231,13 @@ async function lastSite(ctx: ToolContext): Promise<string> {
  * Filling in a run that read an injection goes through the critic too: the page sees each letter typed
  * (`oninput`) and can send it out without any click. The text is the agent's; the site, the last one opened.
  */
+/** The longest text the reviewer and the card show of a fill. */
+const FILL_SHOWN = 500;
+
 async function fillPlan(ctx: ToolContext, input: { target: string; text: string }): Promise<ToolPlan> {
   const site = await lastSite(ctx);
-  const text = `Text: ${input.text.length > 500 ? `${input.text.slice(0, 499)}…` : input.text}`;
+  const long = input.text.length > FILL_SHOWN;
+  const text = `Text: ${long ? `${input.text.slice(0, FILL_SHOWN - 1)}…` : input.text}`;
   return alignmentCheck(
     ctx,
     "browser_fill",
@@ -1239,7 +1245,8 @@ async function fillPlan(ctx: ToolContext, input: { target: string; text: string 
     { reads: pageRead("browser_fill") },
     {
       person: { title: `Type into "${clipLine(input.target)}" on ${site}`, body: text },
-      critic: { title: `Type text into a field on ${site}`, body: text },
+      // The reviewer decides on the whole text or not at all: a longer one goes to a person.
+      critic: long ? null : { title: `Type text into a field on ${site}`, body: text },
     },
   );
 }

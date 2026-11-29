@@ -181,12 +181,14 @@ export function BrowserHistory({
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [next, setNext] = useState<string | undefined>();
   const [empty, setEmpty] = useState(false);
+  const more = next !== undefined && !cursors.includes(next);
+  // Off while the page it asked for loads, so the next end is watched afresh.
   const end = useSeen<HTMLLIElement>(() => {
-    if (next !== undefined && !cursors.includes(next)) setCursors((all) => [...all, next]);
-  }, next !== undefined);
-  if (empty) return null;
+    if (more) setCursors((all) => [...all, next]);
+  }, more);
+  // Hidden while there is nothing, but the first page stays asked: the first step makes it show.
   return (
-    <section className="browser-history" aria-label={t("browserLog.title")}>
+    <section className="browser-history" aria-label={t("browserLog.title")} hidden={empty}>
       <h3 className="browser-history__title">{t("browserLog.title")}</h3>
       <ol className="browser-history__list">
         {cursors.map((before, i) => (
@@ -197,12 +199,12 @@ export function BrowserHistory({
             runId={runId}
             before={before}
             onPage={(entries) => {
-              if (i === 0 && entries.length === 0) setEmpty(true);
+              if (i === 0) setEmpty(entries.length === 0);
               if (i === cursors.length - 1) setNext(nextBefore(entries));
             }}
           />
         ))}
-        {next !== undefined && !cursors.includes(next) && <li ref={end} className="browser-history__more" />}
+        {more && <li ref={end} className="browser-history__more" />}
       </ol>
     </section>
   );

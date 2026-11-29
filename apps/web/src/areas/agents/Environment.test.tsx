@@ -113,6 +113,8 @@ describe("the agent's environment", () => {
     await app.user.click(screen.getByRole("button", { name: "Take over the browser" }));
     expect(await screen.findByText("You are driving the agent's browser.")).toBeDefined();
     expect(await screen.findByText(/minutes? left to hand it back/)).toBeDefined();
+    // Whoever drives can also end the browser session without handing back first.
+    expect(screen.getByRole("button", { name: "End the browser session" })).toBeDefined();
     await app.user.type(screen.getByRole("textbox", { name: "Note for Scout (optional)" }), "Signed in");
     await app.user.click(screen.getByRole("button", { name: "Done, hand it back" }));
     expect(await screen.findByText("Nobody is driving the agent's browser.")).toBeDefined();
@@ -187,6 +189,49 @@ describe("the agent's environment", () => {
     await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
     expect(await screen.findByText("The agent asked another person to drive its browser.")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Take over the browser" }) === null).toBe(true);
+  });
+
+  test("the browser steps load older pages as the list's end comes into view, page after page", async () => {
+    // Every observed element is on screen at once: each page's end asks for the next.
+    const real = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class {
+      constructor(private readonly seen: IntersectionObserverCallback) {}
+      observe() {
+        queueMicrotask(() =>
+          this.seen([{ isIntersecting: true } as IntersectionObserverEntry], this as never),
+        );
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    } as unknown as typeof IntersectionObserver;
+    try {
+      const server = newServer();
+      for (let i = 0; i < 45; i += 1)
+        server.runnerWork.browserLog.push({
+          id: `ble_${String(99 - i).padStart(2, "0")}`,
+          action: {},
+          agentId: "agt_scout",
+          at: new Date(Date.UTC(2026, 10, 10, 9, 0, 59 - i)).toISOString(),
+          blocked: [],
+          channelId: null,
+          hasShot: false,
+          message: null,
+          outcome: "ok",
+          runId: "run_1",
+          signals: [],
+          tool: `browser_step_${i}`,
+          url: "https://shop.test/",
+        });
+      await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+      const steps = await screen.findByRole("region", { name: "Browser steps" });
+      expect(await within(steps).findByText("browser_step_44")).toBeDefined();
+      expect(within(steps).getAllByText(/^browser_step_/)).toHaveLength(45);
+    } finally {
+      globalThis.IntersectionObserver = real;
+    }
   });
 
   test("the browser steps mark the page that tried to give the agent orders", async () => {

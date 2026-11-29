@@ -130,20 +130,33 @@ export function keyEvents(e: Mods & { key: string; code: string }): Record<strin
 /** Pasted text in pieces that fit the input (2000 per event, at most 50 pieces). */
 export function pasteEvents(text: string): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
-  for (let i = 0; i < text.length && out.length < 50; i += 2000)
-    out.push({ type: "text", text: text.slice(i, i + 2000) });
+  for (let i = 0; i < text.length && out.length < 50; ) {
+    let end = Math.min(i + 2000, text.length);
+    // An emoji is two UTF-16 units: the cut never falls between them.
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end -= 1;
+    out.push({ type: "text", text: text.slice(i, end) });
+    i = end;
+  }
   return out;
 }
 
-/** The point on the agent's page under a pointer on the shown frame (scaled from the frame's box). */
+/**
+ * The point on the agent's page under a pointer on the shown frame. The frame is drawn whole and centered in
+ * its box (`object-fit: contain`), so a box of another shape has empty bands that are not the page.
+ */
 export function pagePoint(
   e: { clientX: number; clientY: number },
   rect: { left: number; top: number; width: number; height: number } | undefined,
   view: Pick<LiveView, "width" | "height">,
 ): { x: number; y: number } {
-  if (!rect || rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
+  if (!rect || rect.width === 0 || rect.height === 0 || view.width === 0 || view.height === 0)
+    return { x: 0, y: 0 };
+  const scale = Math.min(rect.width / view.width, rect.height / view.height);
+  const left = rect.left + (rect.width - view.width * scale) / 2;
+  const top = rect.top + (rect.height - view.height * scale) / 2;
+  const clamp = (v: number, max: number) => Math.min(max, Math.max(0, Math.round(v)));
   return {
-    x: Math.round(((e.clientX - rect.left) / rect.width) * view.width),
-    y: Math.round(((e.clientY - rect.top) / rect.height) * view.height),
+    x: clamp((e.clientX - left) / scale, view.width),
+    y: clamp((e.clientY - top) / scale, view.height),
   };
 }

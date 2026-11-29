@@ -382,12 +382,17 @@ export function endLiveViewsOf(deps: AppDeps, runnerId: string) {
 
 /** Only an active screencast needs resuming when its connection ends or is replaced. */
 export function resetLiveViewsOf(runnerId: string) {
-  for (const s of streams.values())
+  for (const [agentId, s] of streams)
     if (s.runnerId === runnerId) {
       if (s.fps !== 0) s.fps = null;
       s.lastFrame = null;
       dropHeld(s);
       clearCatchUp(s);
+      // The runner sends the dialog again when the stream starts again, if it is still open.
+      if (s.dialog !== null) {
+        s.dialog = null;
+        for (const w of s.watchers) send(w, { type: "live_view.dialog", agentId, dialog: null });
+      }
     }
 }
 
