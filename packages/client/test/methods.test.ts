@@ -32,6 +32,15 @@ const EXTRAS: Record<string, string> = {
   deleteWikiAnnotation: "deletes a wiki comment and its replies (P4); the route came after the table",
   decideWikiAnnotation:
     "accepts or rejects the changes of a wiki proposal (P4); the route came after the table",
+  voteDebate: "a person's vote in a debate, apart from the agents' (P28); the route came after the table",
+  takeDebateRole:
+    "a person takes or leaves a seat and role at a debate (P28); the route came after the table",
+  vetoDebate: "vetoes a debate's verdict with a reason (P28); the route came after the table",
+  proposeDebateDestination:
+    "proposes a wiki page or an issue from a debate's verdict (P28); the route came after the table",
+  approveDebateDestination:
+    "creates a proposed destination on the host's approval (P28); the route came after the table",
+  refuseDebateDestination: "refuses a proposed destination (P28); the route came after the table",
 };
 
 const rows: Row[] = table.methods;
