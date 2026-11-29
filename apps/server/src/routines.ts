@@ -400,6 +400,7 @@ export function draftOf(row: Pick<RoutineRow, "draft">): RoutineDraft | null {
     target: target.data,
     triggers: triggers.data,
     policy: policyOf({ policy: (d.policy ?? {}) as Record<string, unknown> }),
+    baseVersion: Number(d.baseVersion ?? 0),
     updatedBy: String(d.updatedBy ?? ""),
     updatedAt: String(d.updatedAt ?? ""),
   };
@@ -427,6 +428,11 @@ export async function toRoutines(
     rows.map((r) => r.id),
   );
   const triggers = await withMailStatus(deps.db, rows);
+  const drafts = new Map<string, RoutineDraft>();
+  for (const row of rows) {
+    const d = draftOf(row);
+    if (d && (await readsContent(deps, viewer, row, d.target))) drafts.set(row.id, d);
+  }
   const running = await visiblyRunning(
     deps.db,
     viewer,
@@ -445,7 +451,7 @@ export async function toRoutines(
       triggers: list,
       policy: policyOf(row),
       version: row.version,
-      draft: canEditRoutine(viewer, row) ? draftOf(row) : null,
+      draft: drafts.get(row.id) ?? null,
       active: row.active,
       pausedReason: row.pausedReason === "failures" ? "failures" : null,
       running: running.has(row.id),
@@ -494,7 +500,7 @@ export function toRun(r: ExecutionRow): RoutineRun {
     finishedAt: iso(r.finishedAt),
     summary: r.summary,
     summaryKey: r.summaryKey,
-    summaryVars: r.summaryVars ?? null,
+    summaryVars: r.summaryVars ? publicVars(r.summaryVars) : null,
     channelId: r.channelId,
     threadId: r.threadId,
     messageId: r.messageId,
@@ -611,7 +617,7 @@ export async function registerFire(
 ): Promise<{ run: ExecutionRow; duplicate: false } | { run: ExecutionRow | null; duplicate: true }> {
   const { db } = deps;
   const [routine] = await db.select().from(routines).where(eq(routines.id, routineId));
-  const channelId = routine ? await fireChannel(db, routine, fire.trigger) : null;
+  const channelId = routine ? await fireChannel(db, routine, fire) : null;
   const run = await insertFire(db, deps.now(), routineId, fire, channelId);
   if (run) return { run, duplicate: false };
   const [existing] = await db
@@ -631,16 +637,21 @@ export async function registerFire(
 /**
  * The channel a fire answers in, as the routine's target says now: the run keeps it from the start, so a run that
  * ends early, or a skipped one, stays with that channel's readers after the target moves (`visibleRunsSql`). A DM
- * routine's run is in its creator's DM with the agent; a file or a debate has none. A test run of a conversation
- * answers in the creator's DM (the target channel sees nothing of it).
+ * routine's run is in its creator's DM with the agent; a file or a debate has none. A test run answers in the
+ * tester's DM (the target channel sees nothing of it).
  */
-async function fireChannel(db: Db, row: RoutineRow, trigger?: RoutineRunTrigger): Promise<string | null> {
+async function fireChannel(
+  db: Db,
+  row: RoutineRow,
+  fire?: Pick<Fire, "trigger" | "params">,
+): Promise<string | null> {
   const target = targetOf(row);
-  if (target.kind === "channel" && trigger !== "test") return target.channelId;
-  if (target.kind === "dm" || target.kind === "conversation" || target.kind === "channel") {
+  const test = fire?.trigger === "test";
+  if (target.kind === "channel" && !test) return target.channelId;
+  if (test || target.kind === "dm" || target.kind === "conversation" || target.kind === "channel") {
     const dm = {
       workspaceId: row.workspaceId,
-      userId: row.createdBy,
+      userId: test ? testerOf(row, fire?.params) : row.createdBy,
       other: { type: "agent" as const, id: row.agentId },
     };
     // An archived agent's fire fails (`agent_gone`): it keeps a DM that exists and doesn't open a new one.
@@ -792,7 +803,8 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
       .for("no key update");
     if (!fresh) return { kind: "gone" as const };
     // A test run of the draft runs with the draft's content; everything else, with the published version.
-    const definition = mine.trigger === "test" && mine.summaryVars?.draft ? withDraft(fresh) : fresh;
+    const snapshot = mine.trigger === "test" ? mine.summaryVars?.draft : undefined;
+    const definition = typeof snapshot === "string" ? withDraft(fresh, snapshot) : fresh;
     const policy = policyOf(definition);
     // A fire from before a person's pause doesn't run any more, and the key goes (the sender delivers again once
     // it is turned on). A routine whose series ended isn't paused: the fire recorded before the end (in the same
@@ -883,8 +895,9 @@ async function askedExplicitly(deps: AppDeps, run: ExecutionRow): Promise<boolea
   return trigger === "manual" || trigger === "once" || trigger === "test" || trigger === "replay";
 }
 
-function withDraft(row: RoutineRow): RoutineRow {
-  const d = draftOf(row);
+/** The routine with the draft content the test was asked for, as it was then (`snapshot`, saved with the fire). */
+function withDraft(row: RoutineRow, snapshot: string): RoutineRow {
+  const d = draftOf({ draft: JSON.parse(snapshot) });
   if (!d) return row;
   return {
     ...row,
@@ -1027,21 +1040,27 @@ async function afterRun(
 
 /** Failed executions in a row up to this one (a retry chain counts once; a test run doesn't count). */
 async function failureStreak(deps: AppDeps, routineId: string): Promise<number> {
-  const last = await deps.db
-    .select({ status: routineExecutions.status })
+  const ended = sql`coalesce(${routineExecutions.finishedAt}, ${routineExecutions.at})`;
+  const counted = and(
+    eq(routineExecutions.routineId, routineId),
+    eq(routineExecutions.retried, false),
+    sql`coalesce(${routineExecutions.trigger}, '') <> 'test'`,
+  );
+  const [good] = await deps.db
+    .select({ at: sql<string | null>`max(${ended})` })
+    .from(routineExecutions)
+    .where(and(counted, inArray(routineExecutions.status, ["ok", "silent"])));
+  const [streak] = await deps.db
+    .select({ n: sql<number>`count(*)::int` })
     .from(routineExecutions)
     .where(
       and(
-        eq(routineExecutions.routineId, routineId),
-        inArray(routineExecutions.status, ["ok", "silent", "failed"]),
-        eq(routineExecutions.retried, false),
-        sql`coalesce(${routineExecutions.trigger}, '') <> 'test'`,
+        counted,
+        eq(routineExecutions.status, "failed"),
+        ...(good?.at ? [sql`${ended} > ${good.at}::timestamptz`] : []),
       ),
-    )
-    .orderBy(desc(sql`coalesce(${routineExecutions.finishedAt}, ${routineExecutions.at})`))
-    .limit(100);
-  const i = last.findIndex((r) => r.status !== "failed");
-  return i === -1 ? last.length : i;
+    );
+  return streak?.n ?? 0;
 }
 
 /**
@@ -1280,6 +1299,8 @@ async function execute(
       initiatedBy: row.createdBy,
       source: "routine",
       what: `Routine: ${row.name}`,
+      // A test run is read where it ran (the tester's DM), never by every member.
+      ...(test && run.channelId ? { sourceChannelId: run.channelId } : {}),
       system: fileRoutineSystem(agent),
       prompt,
       scopes: limits.scopes,
@@ -1375,19 +1396,19 @@ async function execute(
   }
 
   // A conversation: the routine posts the request in its creator's name, and the agent answers there. A test run
-  // runs in the creator's DM with the agent (the target channel sees nothing).
-  const dm = () =>
+  // runs in the tester's DM with the agent, in the tester's name (the target channel sees nothing).
+  const tester = test ? testerOf(row, run.summaryVars) : row.createdBy;
+  const dm = (userId: string) =>
     openDm(db, {
       workspaceId: row.workspaceId,
-      userId: row.createdBy,
+      userId,
       other: { type: "agent", id: agent.id },
     });
-  const channelId = target.kind === "channel" ? target.channelId : await dm();
+  const channelId = target.kind === "channel" ? target.channelId : await dm(row.createdBy);
   const channel = await channelInWorkspace(db, row.workspaceId, channelId);
   if (!channel || channel.archivedAt)
     return fail("routines.run.channel_gone", "The channel no longer exists", "channel_gone");
-  const room =
-    test && target.kind === "channel" ? await channelInWorkspace(db, row.workspaceId, await dm()) : channel;
+  const room = test ? await channelInWorkspace(db, row.workspaceId, await dm(tester)) : channel;
   if (!room) return fail("routines.run.channel_gone", "The channel no longer exists", "channel_gone");
   // The run is where it posts, from now on: its target may have moved since the fire, and whoever sees the run in
   // progress (`running`, the history) is whoever reads this channel.
@@ -1412,7 +1433,7 @@ async function execute(
   const { message } = await postMessage(deps, {
     workspaceId: row.workspaceId,
     channel: room,
-    author: { type: "person", id: row.createdBy },
+    author: { type: "person", id: tester },
     body: prompt,
     // One message per attempt: resending the same attempt doesn't post twice.
     clientId: `routine:${run.id}`,
@@ -1576,7 +1597,12 @@ export async function dueRoutines(deps: AppDeps): Promise<number> {
       const [claimed] = await tx
         .update(routines)
         // Without a next time ("once", a series that ended), the routine turns itself off: nothing more to run.
-        .set({ nextFireAt: next, ...(next ? {} : { active: false, pausedReason: SERIES_ENDED }) })
+        .set({
+          nextFireAt: next,
+          ...(next || triggersOf(row).some((t) => !isTimed(t))
+            ? {}
+            : { active: false, pausedReason: SERIES_ENDED }),
+        })
         .where(
           and(eq(routines.id, row.id), sql`${routines.nextFireAt} = ${first.toISOString()}::timestamptz`),
         )
@@ -1814,6 +1840,8 @@ export function nextRunToActivate(list: RoutineTrigger[], now: Date, anchor: Dat
   const t = timedTrigger(list);
   if (!t) return null;
   const next = nextRunFor(t, now, anchor);
+  // E12: another trigger (event, email, webhook) still runs it, so it turns on without a next time.
+  if (!next && list.some((each) => !isTimed(each))) return null;
   if (!next)
     throw t.kind === "once"
       ? new HttpError(400, "rule.past", "That time has passed", { code: "rule.past" })
@@ -1962,8 +1990,21 @@ export async function saveRoutine(
 function versionContent(raw: Record<string, unknown>, routineId: string): RoutineContent {
   const d = draftOf({ draft: { ...raw, updatedBy: "", updatedAt: "" } });
   if (!d) throw new Error(`routine ${routineId} has an invalid version`);
-  const { updatedBy: _by, updatedAt: _at, ...content } = d;
+  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, ...content } = d;
   return content;
+}
+
+/**
+ * A5 (pending card): an older version's or a draft's content is shown only to an editor who reads where it answers;
+ * other viewers see the version's number, author and date.
+ */
+export async function readsContent(
+  deps: AppDeps,
+  viewer: WorkspaceMember,
+  row: RoutineRow,
+  target: RoutineTarget,
+) {
+  return canEditRoutine(viewer, row) && canSeeRoutine(deps, viewer, { ...row, target: json(target) });
 }
 
 /** The versions, newest first (a routine from before versions shows the one in effect). */
@@ -2003,7 +2044,12 @@ export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<Rou
 }
 
 export async function saveDraft(deps: AppDeps, row: RoutineRow, content: RoutineContent, userId: string) {
-  const draft: RoutineDraft = { ...content, updatedBy: userId, updatedAt: deps.now().toISOString() };
+  const draft: RoutineDraft = {
+    ...content,
+    baseVersion: draftOf(row)?.baseVersion ?? row.version,
+    updatedBy: userId,
+    updatedAt: deps.now().toISOString(),
+  };
   const [updated] = await deps.db
     .update(routines)
     .set({ draft: json(draft) })
@@ -2011,4 +2057,15 @@ export async function saveDraft(deps: AppDeps, row: RoutineRow, content: Routine
     .returning();
   if (!updated) throw notFound("Routine not found");
   return updated;
+}
+
+/** Who asked for a test run (`by`, saved with the fire); its sample goes to their DM with the agent (A6). */
+function testerOf(row: RoutineRow, vars: Record<string, string | number> | null | undefined): string {
+  return typeof vars?.by === "string" ? vars.by : row.createdBy;
+}
+
+/** A run's summary variables without what the fire kept for itself (the tested draft, who tested). */
+function publicVars(vars: Record<string, string | number>): Record<string, string | number> {
+  const { draft: _draft, by: _by, ...rest } = vars;
+  return rest;
 }

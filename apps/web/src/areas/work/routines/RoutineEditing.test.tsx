@@ -74,6 +74,7 @@ describe("editing a routine", () => {
         prompt: "Something else.",
         updatedAt: "2026-11-14T10:00:00.000Z",
         updatedBy: "usr_ana",
+        baseVersion: 1,
       };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const dialog = await openEditor(app, "Morning digest");
@@ -242,7 +243,12 @@ describe("testing, replaying and restoring", () => {
     const server = newServer();
     const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
     if (digest !== undefined)
-      digest.draft = { ...digest, updatedAt: "2026-11-14T10:00:00.000Z", updatedBy: "usr_ana" };
+      digest.draft = {
+        ...digest,
+        updatedAt: "2026-11-14T10:00:00.000Z",
+        updatedBy: "usr_ana",
+        baseVersion: 1,
+      };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     await screen.findByRole("article", { name: "Morning digest" });
     await app.user.click(card("Morning digest").getByRole("button", { name: "Test" }));

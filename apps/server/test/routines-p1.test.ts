@@ -11,6 +11,7 @@ import { eventMatches, patternProblem } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
+import { wrapQuery } from "./lock-double";
 import { addToChannel, type Called, call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
@@ -842,6 +843,250 @@ describe("approval during the run (review mode)", () => {
           ),
         );
       expect(decisions.map((d) => d.decision).sort()).toEqual(["allow", "ask"]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("review round 1", () => {
+  test(
+    "publishing a draft saved over an older version answers 409 and keeps what was published since",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, name: "Old name", prompt: "Old prompt" });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Draft prompt" }));
+      ok(await call(ana, "PATCH", routine(r.id), { name: "New name", version: 1 }));
+      const res = await call(ana, "POST", `${routine(r.id)}/publish`);
+      expect([res.status, res.body.error?.code]).toEqual([409, "routine.changed"]);
+      // The web publishes a reopened draft with its base version: refused the same way.
+      const patch = await call(ana, "PATCH", routine(r.id), { prompt: "Draft prompt", version: 1 });
+      expect(patch.status).toBe(409);
+      expect(await listed(ana, r.id)).toMatchObject({
+        name: "New name",
+        version: 2,
+        draft: { baseVersion: 1 },
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "two partial draft saves at once both stay",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, name: "Name", prompt: "Prompt" });
+      // The first save is held right after it reads the routine; the second one saves meanwhile.
+      const { db } = server.deps;
+      const select = db.select.bind(db);
+      let release = () => {};
+      let held: () => void = () => {};
+      const reached = new Promise<void>((done) => {
+        held = done;
+      });
+      let once = false;
+      db.select = ((...args: Parameters<typeof select>) =>
+        wrapQuery(select(...args), async (q: { toSQL?: () => { sql: string } }) => {
+          if (once || !q.toSQL?.().sql.includes('from "routines"')) return;
+          once = true;
+          held();
+          await new Promise<void>((done) => {
+            release = done;
+          });
+        })) as typeof db.select;
+      try {
+        const first = call(ana, "PUT", `${routine(r.id)}/draft`, { name: "Edited name" });
+        await reached;
+        db.select = select;
+        ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Edited prompt" }));
+        release();
+        ok(await first);
+      } finally {
+        db.select = select;
+      }
+      expect((await listed(ana, r.id))?.draft).toMatchObject({
+        name: "Edited name",
+        prompt: "Edited prompt",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a queued test runs the draft as it was asked for, even if the draft changes while it waits",
+    async () => {
+      const { ana, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[slow:1500]] Published",
+        policy: { overlap: "queue" },
+      });
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: `Draft ${issueTool("Selected draft")}` }),
+      );
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "queued"),
+      );
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: `Draft ${issueTool("Replacement")}` }));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && ["ok", "failed"].includes(x.status)),
+      );
+      await settle();
+      const test = (await runsOf(r.id)).find((x) => x.trigger === "test");
+      expect(test?.wouldDo?.[0]).toMatchObject({ title: expect.stringContaining("Selected draft") });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "E11/E12: a spent one-off time keeps the routine on while another trigger remains, and it turns on again",
+    async () => {
+      const { ana, routine, create, listed, newIssue } = await team();
+      const at = new Date(Date.now() + skew + 30 * MIN).toISOString();
+      const once: RoutineTrigger = { kind: "once", at, timezone: "UTC" };
+      const r = await create({ triggers: [once, { kind: "event", event: "issue.created" }], active: true });
+      skew += HOUR;
+      await tick();
+      expect(await listed(ana, r.id)).toMatchObject({ active: true, nextFireAt: null });
+      ok(await newIssue(ana, { title: "After the time" }), 201);
+      await settle();
+      expect((await runsOf(r.id)).map((x) => x.trigger).sort()).toEqual(["event", "once"]);
+      // E12: paused after its time, it turns on with no next time; with only the time, it's refused.
+      ok(await call(ana, "PATCH", routine(r.id), { active: false }));
+      expect(ok(await call(ana, "PATCH", routine(r.id), { active: true }))).toMatchObject({
+        active: true,
+        nextFireAt: null,
+      });
+      const lone = await create({
+        triggers: [{ ...once, at: new Date(Date.now() + skew + MIN).toISOString() }],
+      });
+      skew += HOUR;
+      const refused = await call(ana, "PATCH", routine(lone.id), { active: true });
+      expect([refused.status, refused.body.error?.code]).toEqual([400, "rule.past"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the every-third alert keeps coming past 100 failures in a row",
+    async () => {
+      const { workspaceId, ana, lia, routine, create } = await team();
+      const r = await create({
+        trigger: { kind: "webhook" },
+        prompt: "[[fail]]",
+        target: { kind: "dm" },
+        policy: { retries: 0, pauseAfterFailures: 0, alert: "dm" },
+      });
+      const start = Date.now() + skew - 200 * MIN;
+      await server.deps.db.insert(schema.routineExecutions).values(
+        Array.from({ length: 104 }, (_, i) => ({
+          routineId: r.id,
+          at: new Date(start + i * MIN),
+          finishedAt: new Date(start + i * MIN),
+          status: "failed" as const,
+          trigger: "manual" as const,
+          id: `rex_old_${r.id}_${i}`,
+        })),
+      );
+      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      await settle();
+      const dm = await agentMessages(await dmOf(workspaceId, ana.user.id, lia.id));
+      expect(dm.map((m) => m.meta.routineAlert?.streak).filter(Boolean)).toEqual([105]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a test of a draft that writes a document leaves no run another member reads",
+    async () => {
+      const { workspaceId, w, ana, lia, routine, create } = await team();
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const r = await create({ trigger: { kind: "webhook" }, target: { kind: "dm" } });
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          name: "DRAFT-NAME-SECRET",
+          target: { kind: "file" },
+        }),
+      );
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      const runs = ok(await call(bob, "GET", `${w}/runs?agentId=${lia.id}`));
+      expect(JSON.stringify(runs)).not.toContain("DRAFT-NAME-SECRET");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "A6: an admin's test goes to the admin's own conversation with the agent, and the admin sees it",
+    async () => {
+      const { workspaceId, ana, lia, general, routine } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const r = ok(
+        await call(bob, "POST", `${ws(workspaceId)}/routines`, {
+          agentId: lia.id,
+          prompt: "Summary",
+          trigger: { kind: "webhook" },
+          target: { kind: "channel", channelId: general },
+        }),
+        201,
+      );
+      ok(await call(carla, "POST", `${routine(r.id)}/test`, { sample: "CARLA-SAMPLE" }));
+      await settle();
+      const [run] = await runsOf(r.id);
+      expect(run?.channelId).toBe(await dmOf(workspaceId, carla.user.id, lia.id));
+      const runs = ok(await call(carla, "GET", `${routine(r.id)}/runs`)).runs as { trigger: string }[];
+      expect(runs.map((x) => x.trigger)).toEqual(["test"]);
+      const bobDm = await dmOf(workspaceId, bob.user.id, lia.id);
+      const inBobDm = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.channelId, bobDm));
+      expect(inBobDm).toHaveLength(0);
+      expect(ana.user.id).not.toBe(carla.user.id);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "A5: an older version's and a draft's content only for editors who read where it answers",
+    async () => {
+      const { workspaceId, ana, general, routine, create, listed } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
+      const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "PRIVATE-V1", target: { kind: "dm" } });
+      ok(
+        await call(ana, "PATCH", routine(r.id), {
+          prompt: "Public v2",
+          target: { kind: "channel", channelId: general },
+        }),
+      );
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "PRIVATE-DRAFT", target: { kind: "dm" } }),
+      );
+      const versions = async (who: Person) =>
+        (
+          ok(await call(who, "GET", `${routine(r.id)}/versions`)).versions as {
+            n: number;
+            content: unknown;
+          }[]
+        ).map((v) => [v.n, v.content === null]);
+      // Bob only reads #general: numbers, authors and dates. Carla edits but doesn't read Ana's DM.
+      expect(await versions(bob)).toEqual([
+        [2, true],
+        [1, true],
+      ]);
+      expect(await versions(carla)).toEqual([
+        [2, false],
+        [1, true],
+      ]);
+      expect(await versions(ana)).toEqual([
+        [2, false],
+        [1, false],
+      ]);
+      expect((await listed(carla, r.id))?.draft).toBeNull();
+      expect((await listed(ana, r.id))?.draft?.prompt).toBe("PRIVATE-DRAFT");
     },
     SERVER_TEST_MS,
   );

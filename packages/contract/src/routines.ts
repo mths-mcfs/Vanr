@@ -114,13 +114,16 @@ export interface RoutineContent {
 
 /** An edit not published yet: a test run can run it. */
 export interface RoutineDraft extends RoutineContent {
+  /** The published version the draft was edited over: publishing it after another version answers 409. */
+  baseVersion: number;
   updatedAt: string;
   updatedBy: string;
 }
 
 export interface RoutineVersion {
   author: ActorRef;
-  content: RoutineContent;
+  /** Null for a viewer who may not read it (only editors who read where it answers do). */
+  content: RoutineContent | null;
   createdAt: string;
   n: number;
   /** Restoring publishes a new version with this one's content. */

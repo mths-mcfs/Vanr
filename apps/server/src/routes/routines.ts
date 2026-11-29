@@ -62,6 +62,7 @@ import {
   patternProblem,
   policySchema,
   type RoutineRow,
+  readsContent,
   registerFire,
   routineById,
   ruleSchema,
@@ -234,8 +235,11 @@ async function checkInput(
     await requirePlanOwners(deps.db, table, askedBy);
   }
   const kept = current ? triggersOf(current) : [];
+  // A kept inbox is checked again for a new agent: it reads the mailbox as the agent.
+  const newAgent = current !== undefined && current.agentId !== input.agentId;
   for (const trigger of input.triggers)
-    if (!kept.some((k) => sameTriggers([k], [trigger]))) await checkTrigger(deps, me, agent, trigger);
+    if (!kept.some((k) => sameTriggers([k], [trigger])) || (newAgent && trigger.kind === "email"))
+      await checkTrigger(deps, me, agent, trigger);
 }
 
 async function checkTrigger(deps: AppDeps, me: WorkspaceMember, agent: AgentRow, trigger: RoutineTrigger) {
@@ -301,7 +305,7 @@ const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineCon
 function draftContent(row: RoutineRow): RoutineContent | null {
   const d = draftOf(row);
   if (!d) return null;
-  const { updatedBy: _by, updatedAt: _at, ...content } = d;
+  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, ...content } = d;
   return content;
 }
 
@@ -425,11 +429,18 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await routineOf(c, me, { edit: true });
+    const id = param(c, "routineId");
+    await routineOf(c, me, { edit: true });
     const patch = await readJson(c, draftBody);
-    const content = merged(draftContent(row) ?? contentOf(row), patch);
-    await checkInput(deps, me, content, row.createdBy, row);
-    return c.json<Routine>(await toRoutine(deps, me, await saveDraft(deps, row, content, me.userId)));
+    // Read, merged and saved under the row lock: two partial edits at once both stay.
+    const updated = await deps.db.transaction(async (tx) => {
+      const scoped = { ...deps, db: tx };
+      const row = await lockedRoutine(scoped, me, id);
+      const content = merged(draftContent(row) ?? contentOf(row), patch);
+      await checkInput(scoped, me, content, row.createdBy, row);
+      return saveDraft(scoped, row, content, me.userId);
+    });
+    return c.json<Routine>(await toRoutine(deps, me, updated));
   });
 
   app.delete(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
@@ -456,6 +467,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
       const row = await lockedRoutine(scoped, me, id);
       const draft = draftContent(row);
       if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
+      if (draftOf(row)?.baseVersion !== row.version)
+        throw new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
       await checkInput(scoped, me, draft, row.createdBy, row);
       const restart = !sameTriggers(draft.triggers, triggersOf(row));
       return saveRoutine(
@@ -472,7 +485,10 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await routineOf(c, me);
-    return c.json<RoutineVersions>({ versions: await versionsOf(deps.db, row) });
+    const versions = await versionsOf(deps.db, row);
+    for (const v of versions)
+      if (v.content && !(await readsContent(deps, me, row, v.content.target))) v.content = null;
+    return c.json<RoutineVersions>({ versions });
   });
 
   // Restoring publishes a new version with the old one's content (the history isn't rewritten).
@@ -514,7 +530,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
       ...(input.sample
         ? { context: { text: `Sample payload:\n${input.sample}`, untrusted: `test sample ${row.name}` } }
         : {}),
-      ...(useDraft ? { params: { draft: 1 } } : {}),
+      // The draft runs as it is now, even if it changes or goes while the test waits; its sample goes to the tester.
+      params: { by: me.userId, ...(useDraft ? { draft: JSON.stringify(draftContent(row)) } : {}) },
     });
     if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.test");
     return c.json<RoutineStarted>({

@@ -695,6 +695,7 @@ export class FakeWork {
         routine.draft = {
           ...(routine.draft ?? contentOf(routine)),
           ...editOf(params),
+          baseVersion: routine.draft?.baseVersion ?? routine.version,
           updatedAt: this.host.now().toISOString(),
           updatedBy: scope.user.id,
         };
@@ -706,7 +707,9 @@ export class FakeWork {
       }, true),
       publishRoutineDraft: withRoutine((scope, routine) => {
         if (routine.draft === null) return fail(400, "routine.no_draft", "There is no draft to publish");
-        const { updatedAt: _at, updatedBy: _by, ...content } = routine.draft;
+        if (routine.draft.baseVersion !== routine.version)
+          return fail(409, "routine.changed", "The routine changed since the draft was saved");
+        const { updatedAt: _at, updatedBy: _by, baseVersion: _base, ...content } = routine.draft;
         this.publish(routine, content, scope.user.id, null);
         routine.draft = null;
         return reply(200, this.viewRoutine(routine));
@@ -721,7 +724,7 @@ export class FakeWork {
       restoreRoutineVersion: withRoutine((scope, routine, params) => {
         const n = Number(params.n);
         const old = this.versions.find((each) => each.routineId === routine.id && each.n === n);
-        if (old === undefined) return fail(404, "not_found", "Version not found");
+        if (old?.content == null) return fail(404, "not_found", "Version not found");
         this.publish(routine, old.content, scope.user.id, n);
         return reply(200, this.viewRoutine(routine));
       }, true),

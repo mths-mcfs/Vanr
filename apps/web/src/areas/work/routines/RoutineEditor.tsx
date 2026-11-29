@@ -175,8 +175,8 @@ export function RoutineEditor({
         ? startTarget.kind
         : "dm",
   );
-  // Published over the version the editor opened, even if the list reads a newer one meanwhile.
-  const [baseVersion] = useState(routine?.version);
+  // Published over the version the editor opened (a draft's base), even if the list reads a newer one meanwhile.
+  const [baseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
   const [channelId, setChannelId] = useState(
     startTarget?.kind === "channel"
       ? startTarget.channelId
