@@ -506,7 +506,7 @@ describe("one conversation, one admission", () => {
   test.each(["after", "before", "fails"] as const)(
     "an issue request admitted while the run closes (held %s the write) is worked by the next run or ends",
     async (when) => {
-      const { ana, workspaceId, lia, dm } = await dmTeam(server);
+      const { ana, workspaceId, lia, dm, say } = await dmTeam(server);
       const channel = await channelInWorkspace(server.deps.db, workspaceId, dm);
       if (!channel) throw new Error("no dm");
       const first = await postMessage(server.deps, {
@@ -570,6 +570,14 @@ describe("one conversation, one admission", () => {
       const [dispatch] = await dispatchesOf(server, [session?.messageId ?? ""]);
       if (when === "fails") {
         expect([session?.state, dispatch?.state]).toEqual(["error", "handled"]);
+        // The failed write admitted nothing: a later run in the DM doesn't read the request either.
+        const said = await say("an ordinary DM after the failed admission");
+        await waitFor(async () => (await dispatchesOf(server, [said.body.id]))[0]?.state === "handled");
+        await settle(server);
+        const ordinary = model.seen.find((text) =>
+          text.includes("an ordinary DM after the failed admission"),
+        );
+        expect(ordinary?.includes(title)).toBe(false);
         return;
       }
       expect({
@@ -597,6 +605,78 @@ describe("one conversation, one admission", () => {
       expect(model.seen.find((text) => text.includes("an ordinary DM meanwhile"))?.includes(title)).toBe(
         false,
       );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an ordinary DM run doesn't read an issue request taken back before any run took it",
+    async () => {
+      const { ana, workspaceId, lia, say } = await dmTeam(server);
+      const title = "capped work taken back";
+      const path = `${ws(workspaceId)}/issues`;
+      const issue = (await call(ana, "POST", path, { title, sessionCapUsd: 0.00001 })).body;
+      await delegateHeld(server, ana, `${path}/${issue.id}`, lia.id, async () => {
+        expect((await call(ana, "PATCH", `${path}/${issue.id}`, { delegate: null })).status).toBe(200);
+        const said = await say("an ordinary DM after the take-back");
+        await waitFor(async () => (await dispatchesOf(server, [said.body.id]))[0]?.state === "handled");
+      });
+      await settle(server);
+      expect({
+        session: (await sessionsOf(server, issue.id))[0]?.state,
+        sawBrief: model.seen
+          .find((text) => text.includes("an ordinary DM after the take-back"))
+          ?.includes(title),
+      }).toEqual({ session: "canceled", sawBrief: false });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an ask in flight when the issue is closed or canceled opens no session and calls no model",
+    async () => {
+      for (const stage of ["done", "canceled"] as const) {
+        const { ana, workspaceId, lia } = await dmTeam(server);
+        const title = `closed while asked, ${stage}`;
+        const path = `${ws(workspaceId)}/issues`;
+        const issue = (await call(ana, "POST", path, { title })).body;
+        const cols = (await call(ana, "GET", `${ws(workspaceId)}/issue-columns`)).body.columns as Any[];
+        const closing = cols.find((c) => c.stage === stage);
+        // The ask is held right before the session's transaction, after its own edit is saved.
+        const reached = gate();
+        const release = gate();
+        const real = server.deps.db;
+        server.deps.db = new Proxy(real, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+            return async (fn: Any, ...rest: unknown[]) => {
+              if (String(fn).includes("issue-session:") && String(fn).includes("keepOpen")) {
+                reached.open();
+                await release.opened;
+              }
+              return value.call(target, fn, ...rest);
+            };
+          },
+        });
+        const asking = call(ana, "POST", `${path}/${issue.id}/ask-agent`, { agentId: lia.id });
+        let close = 0;
+        try {
+          await reached.opened;
+          close = (await call(ana, "PATCH", `${path}/${issue.id}`, { columnId: closing.id })).status;
+        } finally {
+          release.open();
+          server.deps.db = real;
+        }
+        const asked = await asking;
+        await settle(server);
+        expect({
+          close,
+          ask: [asked.status, asked.body?.error?.code],
+          sessions: (await sessionsOf(server, issue.id)).length,
+          modelSaw: model.seen.some((text) => text.includes(title)),
+        }).toEqual({ close: 200, ask: [409, "issue.closed"], sessions: 0, modelSaw: false });
+      }
     },
     SERVER_TEST_MS,
   );

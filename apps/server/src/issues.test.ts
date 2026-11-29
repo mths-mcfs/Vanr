@@ -457,7 +457,8 @@ describe("the end of an agent's session", () => {
       const [row] = await server.deps.db.select().from(issueSessions).where(eq(issueSessions.id, id));
       return row && { state: row.state, reason: row.reason, runId: row.runId, ended: row.endedAt !== null };
     };
-    expect(await stateOf(open)).toEqual({ state: "error", reason: "budget", runId: "run_1", ended: true });
+    // It ends with the run, which never took it: only an admission ties a session to a run.
+    expect(await stateOf(open)).toEqual({ state: "error", reason: "budget", runId: null, ended: true });
     expect(await stateOf(replaced)).toEqual({
       state: "canceled",
       reason: "replaced",

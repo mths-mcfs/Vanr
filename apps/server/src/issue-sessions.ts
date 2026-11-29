@@ -16,7 +16,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { BudgetScope } from "@vanr/engine/usage";
 import { activitiesFromSteps, type StoredStep } from "@vanr/engine/work-state";
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { AgentRow } from "./agents";
 import { canReadChannel, channelInWorkspace, openDm } from "./channels";
 import type { AppDeps } from "./context";
@@ -35,7 +35,7 @@ import { postMessage } from "./messages";
 import { readableRuns } from "./run-access";
 import { requireCanTalk } from "./runners/plans";
 
-const { budgetCounters, issueSessions, issues, messageDispatches, runs, runEvents } = schema;
+const { boardColumns, budgetCounters, issueSessions, issues, messageDispatches, runs, runEvents } = schema;
 export type SessionRow = typeof issueSessions.$inferSelect;
 type StoredState = SessionRow["state"];
 
@@ -77,6 +77,9 @@ export function sessionBrief(issue: IssueRow, delegation: Record<string, string>
     .join("\n\n");
 }
 
+const isClosed = (stage: string | undefined) => stage === "done" || stage === "canceled";
+const closedIssue = () => conflict("issue.closed", "This issue is closed: reopen it before delegating");
+
 /**
  * The one way a session opens or attaches, whatever delegated (create, PATCH, a column, a mention, ask, or the agent's
  * own `create_issue`). Under the issue's lock and its row lock it reads the issue as saved, checks that this request's
@@ -103,9 +106,7 @@ export async function startSession(
   if (agent.archivedAt) throw notFound("Agent not found");
   if (by) await requireCanTalk(db, agent, by.userId);
   const cols = await columnsOf(db, issue.workspaceId);
-  const stage = cols.find((c) => c.id === issue.columnId)?.stage;
-  if (stage === "done" || stage === "canceled")
-    throw conflict("issue.closed", "This issue is closed: reopen it before delegating");
+  if (isClosed(cols.find((c) => c.id === issue.columnId)?.stage)) throw closedIssue();
   const at = deps.now();
   // The request goes in the person's DM with the agent; the agent's own run already has its conversation.
   let channel: Awaited<ReturnType<typeof channelInWorkspace>> = null;
@@ -124,6 +125,12 @@ export async function startSession(
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}`}))`);
     const [saved] = await tx.select().from(issues).where(eq(issues.id, issue.id)).for("no key update");
     if (!saved) throw notFound("Issue not found");
+    // Closed since this request read it (a close raced it): nothing opens and nothing is posted.
+    const [column] = await tx
+      .select({ stage: boardColumns.stage })
+      .from(boardColumns)
+      .where(eq(boardColumns.id, saved.columnId));
+    if (isClosed(column?.stage)) throw closedIssue();
     // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
     if (
       input.trigger !== "mention" &&
@@ -270,7 +277,10 @@ export async function admitIssueWork(
   return taken.length > 0;
 }
 
-/** The issue requests among these messages that no run took yet: they stay out of every other run's history. */
+/**
+ * The issue requests among these messages that no run admitted: pending, taken back or ended before a run took them.
+ * They stay out of every other run's history. Only admission writes a session's `runId`.
+ */
 export async function untakenRequests(
   db: Db,
   rows: { id: string; meta: { workedIssue?: { sessionId?: string } } }[],
@@ -279,11 +289,12 @@ export async function untakenRequests(
     rows.flatMap((r) => (r.meta.workedIssue?.sessionId ? [[r.meta.workedIssue.sessionId, r.id]] : [])),
   );
   if (asked.size === 0) return new Set();
-  const untaken = await db
+  const taken = await db
     .select({ id: issueSessions.id })
     .from(issueSessions)
-    .where(and(inArray(issueSessions.id, [...asked.keys()]), eq(issueSessions.state, "pending")));
-  return new Set(untaken.flatMap((s) => asked.get(s.id) ?? []));
+    .where(and(inArray(issueSessions.id, [...asked.keys()]), isNotNull(issueSessions.runId)));
+  for (const s of taken) asked.delete(s.id);
+  return new Set(asked.values());
 }
 
 export type RunPhase = "running" | "waiting" | "done" | "failed" | "canceled";
@@ -333,7 +344,6 @@ export async function syncSessions(
     .update(issueSessions)
     .set({
       state,
-      ...(input.runId ? { runId: input.runId } : {}),
       reason: input.reason ?? null,
       updatedAt: at,
       ...(ended ? { endedAt: at } : {}),
