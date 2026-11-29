@@ -140,7 +140,7 @@ describe("the agent's own mailbox", () => {
       const inbox = await ok(call(t.ana, "POST", t.path), 201);
       expect(inbox.address).toMatch(/^lia\d+-[a-z0-9]{6}@inbox\.test$/);
       expect(memoryInbox.inboxes.get(inbox.address)?.displayName).toBe("Lia");
-      expect((await call(t.ana, "POST", t.path)).body?.error?.code).toBe("agent_inbox.exists");
+      expect((await call(t.ana, "POST", t.path)).body?.error?.code).toBe("agent_mail_inbox.exists");
       expect(await t.view()).toMatchObject({
         available: true,
         inbox: { address: inbox.address, dailySendCap: 20 },
@@ -158,7 +158,7 @@ describe("the agent's own mailbox", () => {
     async () => {
       const t = await team(off);
       expect((await ok(call(t.ana, "GET", t.path))).available).toBe(false);
-      expect((await call(t.ana, "POST", t.path)).body?.error?.code).toBe("agent_inbox.unavailable");
+      expect((await call(t.ana, "POST", t.path)).body?.error?.code).toBe("agent_mail_inbox.unavailable");
       expect((await deliver(off, received("x@inbox.test", "m0"))).status).toBe(401);
     },
     SERVER_TEST_MS,

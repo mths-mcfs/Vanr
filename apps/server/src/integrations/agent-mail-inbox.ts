@@ -188,7 +188,7 @@ export async function receiveInboxWebhook(
   raw: string,
 ): Promise<InboxWebhookResult> {
   const provider = inboxProvider(deps);
-  if (!provider) return { status: 401, code: "agent_inbox.unavailable", message: "Agent mailboxes are off" };
+  if (!provider) return { status: 401, code: "agent_mail_inbox.unavailable", message: "Agent mailboxes are off" };
   const check = verifyWebhook(provider.webhookSecret, headers, raw, deps.now());
   if (!check.ok) return { status: 401, code: check.code, message: "Invalid webhook signature" };
   let body: unknown;
@@ -295,9 +295,9 @@ export async function createInbox(
   const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
   requireAgentEditor(me, agent);
   const provider = inboxProvider(deps);
-  if (!provider) throw new HttpError(409, "agent_inbox.unavailable", "Agent mailboxes are not configured");
+  if (!provider) throw new HttpError(409, "agent_mail_inbox.unavailable", "Agent mailboxes are not configured");
   if (await inboxOf(deps, agentId))
-    throw new HttpError(409, "agent_inbox.exists", "This agent has a mailbox");
+    throw new HttpError(409, "agent_mail_inbox.exists", "This agent has a mailbox");
   const id = newId("inb");
   const remote = await provider
     .create({
@@ -306,8 +306,8 @@ export async function createInbox(
       clientId: id,
     })
     .catch((err) => {
-      log.warn("agent_inbox.create_failed", { agentId, err });
-      throw new HttpError(502, "agent_inbox.provider_failed", "The mailbox provider did not answer");
+      log.warn("agent_mail_inbox.create_failed", { agentId, err });
+      throw new HttpError(502, "agent_mail_inbox.provider_failed", "The mailbox provider did not answer");
     });
   const [row] = await deps.db
     .insert(agentMailInboxes)
@@ -325,7 +325,7 @@ export async function createInbox(
   if (!row) {
     // Two creations at once: the other won; the mailbox left at the provider goes.
     await provider.remove(remote.remoteId).catch(() => {});
-    throw new HttpError(409, "agent_inbox.exists", "This agent has a mailbox");
+    throw new HttpError(409, "agent_mail_inbox.exists", "This agent has a mailbox");
   }
   return toInbox(row);
 }
@@ -341,7 +341,7 @@ export async function removeInbox(deps: AppDeps, me: WorkspaceMember, agentId: s
   if (provider?.kind === row.provider)
     await provider
       .remove(row.remoteId)
-      .catch((err) => log.warn("agent_inbox.remove_failed", { agentId, err }));
+      .catch((err) => log.warn("agent_mail_inbox.remove_failed", { agentId, err }));
 }
 
 // ---------------------------------------------------------------- the agent's tools
