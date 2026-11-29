@@ -1,8 +1,8 @@
 // The agent's browser, live, against the real server and a real runner whose browser is a real Chrome. The
 // agent opens a page that gives orders to an AI: the step is marked in the answer's browser steps, and its
-// next click on that page waits for a person. Then the owner watches the browser in the agent's
-// Environment tab, takes it over, opens a page, answers the page's own confirm dialog through the screen,
-// and hands the browser back unfinished, saying why.
+// next click on that page waits for a person. Then a run asks the owner for a hand and waits: the owner
+// watches the browser in the agent's Environment tab, takes it over, opens a page, answers the page's own
+// confirm dialog through the screen and hands the browser back unfinished, saying why, which the run reads.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -126,8 +126,18 @@ test("the agent's browser: a page giving it orders waits for a person, who watch
     await expect(steps.getByText(t("agents", "browserLog.injection")).first()).toBeVisible();
     await expect(steps.getByText("browser_click")).toBeVisible();
 
-    // The owner watches the browser, takes it over and opens another page through the address bar.
+    // A second run asks the owner for a hand in the browser, and waits for the result.
+    const asks = "Clear the old draft, then sign in";
+    await field.fill(`sign in [[tool:browser_ask_person {"kind":"other","instructions":"${asks}"}]]`);
+    await field.press("Enter");
+    const waiting = page.getByRole("region", { name: t("chat", "run.label", { agent: "Glaze" }) });
+    await expect(waiting.getByRole("button", { name: /browser_ask_person/ })).toBeVisible({
+      timeout: 60_000,
+    });
+
+    // The owner sees what it asks, watches the browser, takes it over and opens a page through the address bar.
     await page.goto(`/workspace/${owner.workspace.id}/agents/${agentId}?tab=environment`);
+    await expect(page.getByText(asks)).toBeVisible({ timeout: 60_000 });
     const live = page.getByRole("region", { name: t("agents", "live.label", { agent: "Glaze" }) });
     await expect(live.getByRole("img", { name: t("agents", "live.label", { agent: "Glaze" }) })).toBeVisible({
       timeout: 60_000,
@@ -157,17 +167,29 @@ test("the agent's browser: a page giving it orders waits for a person, who watch
     await expect(dialog).toHaveCount(0);
     await expect(bar).toHaveValue(`${pages.origin}/draft?deleted=1`, { timeout: 30_000 });
 
-    // Handed back unfinished, with why: the agent reads it, and nobody drives any more.
+    // Handed back unfinished, with why, and nobody drives any more.
+    const note = "The draft is gone, but the site wants a second sign-in";
     await page.getByRole("button", { name: t("agents", "takeover.cantDo") }).click();
     await page.getByRole("radio", { name: t("agents", "takeover.reason.site_blocked") }).check();
-    await page
-      .getByRole("textbox", { name: t("agents", "takeover.note", { agent: "Glaze" }) })
-      .fill("The draft is gone, but the site wants a second sign-in");
+    await page.getByRole("textbox", { name: t("agents", "takeover.note", { agent: "Glaze" }) }).fill(note);
     await page.getByRole("button", { name: t("agents", "takeover.failSubmit") }).click();
     await expect(page.getByText(t("agents", "takeover.idle"))).toBeVisible();
     await expect(live.getByText(t("agents", "live.watching", { agent: "Glaze" }))).toBeVisible();
     await page.getByRole("region", { name: t("agents", "browserLog.title") }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath("handed-back-1280.png") });
+
+    // The waiting run reads the structured result: not done, the site didn't let them, and the note.
+    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agentId}`);
+    const handed = log.getByRole("article").filter({ hasText: "the site didn't let them" });
+    await expect(handed).toBeVisible({ timeout: 60_000 });
+    await handed.getByRole("button", { name: t("chat", "steps.show", { count: 1 }) }).click();
+    const saved = handed.getByRole("list", { name: t("chat", "steps.label") });
+    await saved.getByRole("button", { name: /browser_ask_person/ }).click();
+    // Not done comes back to the agent as a failed tool call.
+    const result = saved.getByRole("region", { name: t("chat", "step.error") });
+    await expect(result).toContainText('"result":"not_done"');
+    await expect(result).toContainText('"reason":"site_blocked"');
+    await expect(result).toContainText(note);
   } finally {
     await Promise.all(started.map((cli) => cli.stop()));
     await new Promise((resolve) => pages.server.close(resolve));

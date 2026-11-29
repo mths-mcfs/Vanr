@@ -1605,6 +1605,86 @@ describe("live view", () => {
   );
 
   test(
+    "a lower role or leaving the agent's audience stops the live view at once: no frame and no dialog text after it",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      // An agent everyone may talk to, so the admins watch it.
+      const mia = (await agent(t, t.ana.user.id, "mia")).id;
+      await lend(mia, paired.runnerId);
+      const admin = async (name: string) => {
+        const who = await signedIn(server, name, email(name.toLowerCase()));
+        await joinWorkspace(server.deps.db, {
+          workspaceId: t.workspaceId,
+          userId: who.user.id,
+          name,
+          role: "admin",
+        });
+        const socket = await TestSocket.open(who.browser, t.workspaceId);
+        socket.send({ type: "live_view.subscribe", agentId: mia });
+        return { who, socket };
+      };
+      const cleo = await admin("Cleo");
+      const dora = await admin("Dora");
+      const eva = await admin("Eva");
+      await runner.request("live_view.start");
+      const jpeg = Buffer.from("frame").toString("base64");
+      runner.send({ type: "live_view.frame", agentId: mia, data: jpeg, width: 800, height: 600 });
+      await cleo.socket.event("live_view.frame");
+      await dora.socket.event("live_view.frame");
+      await eva.socket.event("live_view.frame");
+      // A role lowered where no route runs (straight in the database): a dialog's text checks before it goes.
+      await server.deps.db
+        .update(schema.members)
+        .set({ role: "member" })
+        .where(
+          and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, eva.who.user.id)),
+        );
+      runner.send({
+        type: "live_view.dialog",
+        agentId: mia,
+        dialog: { id: "dlg_8", type: "confirm", message: "Wire the payroll?" },
+      });
+      expect((await eva.socket.event("live_view.unavailable", 2000)).event).toMatchObject({
+        reason: "forbidden",
+      });
+      await cleo.socket.event("live_view.dialog");
+      await dora.socket.event("live_view.dialog");
+
+      // Cleo becomes a member: she didn't pair the runner, so she may not use it any more.
+      expect(
+        (await api(t.ana.browser, "PATCH", `${t.ws}/members/${cleo.who.user.id}`, { role: "member" })).status,
+      ).toBe(204);
+      expect((await cleo.socket.event("live_view.unavailable", 2000)).event).toMatchObject({
+        reason: "forbidden",
+      });
+      // The agent becomes its owner's only: Dora may no longer talk to it.
+      const audience = { audience: { mode: "owner", userIds: [] } };
+      expect((await api(t.ana.browser, "PATCH", `${t.ws}/agents/${mia}`, audience)).status).toBe(200);
+      expect((await dora.socket.event("live_view.unavailable", 2000)).event).toMatchObject({
+        reason: "forbidden",
+      });
+
+      runner.send({ type: "live_view.frame", agentId: mia, data: jpeg, width: 800, height: 600 });
+      runner.send({
+        type: "live_view.dialog",
+        agentId: mia,
+        dialog: { id: "dlg_9", type: "prompt", message: "Your bank PIN?" },
+      });
+      for (const { socket } of [cleo, dora, eva]) {
+        socket.send({ type: "ping" });
+        await socket.next((f) => f.type === "pong");
+        expect(
+          socket.frames.some((f) => isEvent(f, "live_view.frame") || isEvent(f, "live_view.dialog")),
+        ).toBe(false);
+        socket.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a dialog kept when the runner's connection drops is cleared: the runner sends it again if it is still open",
     async () => {
       const t = await team();

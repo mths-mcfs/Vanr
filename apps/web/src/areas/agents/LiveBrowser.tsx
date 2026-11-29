@@ -55,6 +55,9 @@ export function LiveBrowser({
   const [text, setText] = useState("");
   const [address, setAddress] = useState<string | null>(null);
   const img = useRef<HTMLImageElement>(null);
+  const screenRef = useRef<HTMLDivElement>(null);
+  /** The mouse buttons pressed on the screen and not yet let go. */
+  const held = useRef(new Set<number>());
   const lastMove = useRef(0);
   const lastTouch = useRef(0);
 
@@ -105,19 +108,22 @@ export function LiveBrowser({
     if (!inControl || fromTouch()) return;
     e.preventDefault();
     if (action === "down") {
-      const screen = e.currentTarget;
-      screen.focus({ preventScroll: true });
-      // Let go outside the screen: the page still gets the release, or its button would stay held.
-      window.addEventListener(
-        "mouseup",
-        (up) => {
-          if (!(up.target instanceof Node && screen.contains(up.target))) send([press("up", up)]);
-        },
-        { once: true },
-      );
-    }
+      e.currentTarget.focus({ preventScroll: true });
+      held.current.add(e.button);
+    } else held.current.delete(e.button);
     send([press(action, e)]);
   };
+  // A button let go outside the screen: the page still gets its release, once, or it would stay held.
+  const releaseOutside = useRef((_: globalThis.MouseEvent) => {});
+  releaseOutside.current = (up) => {
+    if (up.target instanceof Node && screenRef.current?.contains(up.target)) return;
+    if (held.current.delete(up.button)) send([press("up", up)]);
+  };
+  useEffect(() => {
+    const onUp = (up: globalThis.MouseEvent) => releaseOutside.current(up);
+    window.addEventListener("mouseup", onUp);
+    return () => window.removeEventListener("mouseup", onUp);
+  }, []);
   const move = (e: MouseEvent) => {
     if (!inControl || fromTouch()) return;
     const now = performance.now();
@@ -221,6 +227,7 @@ export function LiveBrowser({
       <div className="live__stage">
         {/* The screen relays the person's pointer and keys to the agent's browser, like the page it shows. */}
         <div
+          ref={screenRef}
           className="live__screen"
           role="application"
           style={{ aspectRatio: `${view.width} / ${view.height}` }}

@@ -54,7 +54,14 @@ const policy = (driver: "agent" | "person"): BrowserPolicy => ({
   sites: [],
   privateRanges: [SITE_RANGE],
 });
+/** A dropped connection: the socket refuses the frames. */
+let refusing = false;
+let refused = 0;
 const send = (f: RunnerFrame) => {
+  if (refusing && f.type === "live_view.frame") {
+    refused += 1;
+    return false;
+  }
   out.push(f);
   return true;
 };
@@ -115,7 +122,8 @@ test.skipIf(!chrome)(
     try {
       await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
       await until(() => frameCount(a) >= 5);
-      backlog = 10 * 1024 * 1024;
+      // A modest backlog, as on a slow link: nothing is acked until the socket wrote it all.
+      backlog = 64 * 1024;
       await Bun.sleep(300);
       const stalled = frameCount(a);
       await Bun.sleep(1000);
@@ -123,7 +131,17 @@ test.skipIf(!chrome)(
       expect(frameCount(a) - stalled).toBeLessThanOrEqual(1);
       backlog = 0;
       await until(() => frameCount(a) >= stalled + 5);
+      // The socket refuses a frame: its ack waits, so Chrome stops, until the server starts the stream again.
+      refusing = true;
+      await until(() => refused >= 1);
+      await Bun.sleep(500);
+      expect(refused).toBe(1);
+      refusing = false;
+      const resumed = frameCount(a);
+      await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
+      await until(() => frameCount(a) >= resumed + 3);
     } finally {
+      refusing = false;
       backlog = 0;
       await browser.handle("live_view.stop", a, {}, send);
     }

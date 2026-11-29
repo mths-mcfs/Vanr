@@ -21,6 +21,7 @@ import type { BlockedLoad } from "@vanr/engine/runner-protocol";
 import { and, desc, eq, gt, inArray, lt, or } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
+import { readableSteps } from "../run-access";
 
 const { agents, browserPolicies, browserInterventions, browserLogEntries } = schema;
 
@@ -146,14 +147,20 @@ interface StepInput {
 }
 
 /** Records the step. A failure to record doesn't undo the action, which already happened: it stays in the server log. */
-export async function recordStep(deps: AppDeps, input: StepInput): Promise<void> {
+/** Writes the step; false when it could not be stored. A thumbnail that fails to upload only loses the image. */
+export async function recordStep(deps: AppDeps, input: StepInput): Promise<boolean> {
   const id = newId("bs");
-  try {
-    let shotKey: string | null = null;
-    if (input.shot) {
-      shotKey = entryShotKey(input.workspaceId, input.agentId, id);
-      await deps.blobs.put(shotKey, new Uint8Array(Buffer.from(input.shot, "base64")), "image/jpeg");
+  let shotKey: string | null = null;
+  if (input.shot) {
+    try {
+      const key = entryShotKey(input.workspaceId, input.agentId, id);
+      await deps.blobs.put(key, new Uint8Array(Buffer.from(input.shot, "base64")), "image/jpeg");
+      shotKey = key;
+    } catch (err) {
+      log.error("browser.log_entry_shot_failed", { err, agentId: input.agentId, tool: input.tool });
     }
+  }
+  try {
     await deps.db.insert(browserLogEntries).values({
       id,
       workspaceId: input.workspaceId,
@@ -171,8 +178,10 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<void>
       shotKey,
       at: deps.now(),
     });
+    return true;
   } catch (err) {
     log.error("browser.log_entry_record_failed", { err, agentId: input.agentId, tool: input.tool });
+    return false;
   }
 }
 
@@ -201,8 +210,9 @@ export async function listSteps(
   db: Db,
   agentId: string,
   opts: { runId?: string; before?: string; limit: number },
+  viewer: { workspaceId: string; userId: string },
 ): Promise<BrowserLogEntryRow[]> {
-  const conds = [eq(browserLogEntries.agentId, agentId)];
+  const conds = [eq(browserLogEntries.agentId, agentId), readableSteps(db, viewer)];
   if (opts.runId) conds.push(eq(browserLogEntries.runId, opts.runId));
   if (opts.before) {
     const [ref] = await db

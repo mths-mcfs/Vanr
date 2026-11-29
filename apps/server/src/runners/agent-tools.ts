@@ -896,8 +896,17 @@ async function browserCall<O extends BrowserOp>(
   // What the page tried before the action stays in the log, but doesn't make this action a blocked step.
   const own = blocked.filter((b) => !b.before);
   // The prompt-injection detector (a second layer): on what goes to the model, title and dialogs included.
-  const signals = r ? injectionSignals(r.title, r.text, ...(r.dialogs ?? []).map((d) => d.message)) : [];
-  await recordStep(ctx.deps, {
+  // The address too (a page rewrites it with `history.replaceState`), and the other tabs' titles.
+  const signals = r
+    ? injectionSignals(
+        readableUrl(r.url),
+        r.title,
+        r.text,
+        ...(r.dialogs ?? []).map((d) => d.message),
+        ...(r.tabs ?? []).map((t) => t.title),
+      )
+    : [];
+  const stored = await recordStep(ctx.deps, {
     workspaceId: ctx.workspaceId,
     agentId: ctx.agent.id,
     runnerId: runner.id,
@@ -918,6 +927,7 @@ async function browserCall<O extends BrowserOp>(
     signals,
     ...(r?.shot ? { shot: r.shot } : {}),
   });
+  if (!stored && signals.length > 0) markUnstored(ctx.runId, signals);
   if (failure) throw failure;
   if (!r) throw new ToolInputError("The runner gave no answer.");
   return { ...r, signals };
@@ -928,6 +938,7 @@ async function browserCall<O extends BrowserOp>(
  * marked: from here on, the targeted actions and new pages go through the alignment critic.
  */
 async function injectedKinds(ctx: ToolContext): Promise<InjectionKind[] | null> {
+  const unstored = unstoredKinds.get(ctx.runId) ?? [];
   const rows = await ctx.deps.db
     .select({ signals: browserLogEntries.signals })
     .from(browserLogEntries)
@@ -935,9 +946,33 @@ async function injectedKinds(ctx: ToolContext): Promise<InjectionKind[] | null> 
       and(eq(browserLogEntries.runId, ctx.runId), sql`jsonb_array_length(${browserLogEntries.signals}) > 0`),
     )
     .limit(5);
-  const kinds = [...new Set(rows.flatMap((r) => r.signals.map((x) => x.kind)))];
+  const kinds = [...new Set([...unstored, ...rows.flatMap((r) => r.signals.map((x) => x.kind))])];
   return kinds.length > 0 ? kinds : null;
 }
+
+/**
+ * Runs whose page had signals the log could not store: the gate stays closed without the row. Kept in memory
+ * (a restart ends the run too), the oldest dropped past a ceiling.
+ */
+const unstoredKinds = new Map<string, InjectionKind[]>();
+const UNSTORED_MAX = 1000;
+function markUnstored(runId: string, signals: readonly InjectionSignal[]) {
+  const kinds = [...new Set([...(unstoredKinds.get(runId) ?? []), ...signals.map((x) => x.kind)])];
+  unstoredKinds.delete(runId);
+  unstoredKinds.set(runId, kinds);
+  const oldest = unstoredKinds.keys().next().value;
+  if (unstoredKinds.size > UNSTORED_MAX && oldest !== undefined) unstoredKinds.delete(oldest);
+}
+
+/** The address as the model reads it, with its escapes decoded (a malformed one stays as it is). */
+const readableUrl = (url: string | undefined) => {
+  if (!url) return null;
+  try {
+    return decodeURIComponent(url);
+  } catch {
+    return url;
+  }
+};
 
 /** The critic's verdict per call: the plan runs again (approval, edit) without asking again. */
 const aligned = new WeakMap<object, "allow" | "ask" | null>();
@@ -1231,22 +1266,18 @@ async function lastSite(ctx: ToolContext): Promise<string> {
  * Filling in a run that read an injection goes through the critic too: the page sees each letter typed
  * (`oninput`) and can send it out without any click. The text is the agent's; the site, the last one opened.
  */
-/** The longest text the reviewer and the card show of a fill. */
-const FILL_SHOWN = 500;
-
 async function fillPlan(ctx: ToolContext, input: { target: string; text: string }): Promise<ToolPlan> {
   const site = await lastSite(ctx);
-  const long = input.text.length > FILL_SHOWN;
-  const text = `Text: ${long ? `${input.text.slice(0, FILL_SHOWN - 1)}…` : input.text}`;
   return alignmentCheck(
     ctx,
     "browser_fill",
     input,
     { reads: pageRead("browser_fill") },
     {
-      person: { title: `Type into "${clipLine(input.target)}" on ${site}`, body: text },
-      // The reviewer decides on the whole text or not at all: a longer one goes to a person.
-      critic: long ? null : { title: `Type text into a field on ${site}`, body: text },
+      // The person sees every character that will be typed.
+      person: { title: `Type into "${clipLine(input.target)}" on ${site}`, body: `Text: ${input.text}` },
+      // The text may come from the page, so the reviewer can't judge it blind: a person confirms the fill.
+      critic: null,
     },
   );
 }

@@ -1,4 +1,5 @@
 // Agents: registry, channels, harness, credentials, runs, usage, the agent's inbox, the team and skills.
+
 import {
   AGENT_BODIES,
   AGENT_EXTRAS,
@@ -55,6 +56,7 @@ import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
 import { platformKeyAvailable } from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
+import { recheckLiveViews } from "../runners/browser-live";
 import { type Executor, executorModelOk, harnessView, withPlanOwner, withPlanOwners } from "../runners/plans";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { toSkill } from "./skills";
@@ -461,6 +463,8 @@ export function registerAgents(app: Hono<AppEnv>) {
       .where(eq(agents.id, row.id))
       .returning();
     if (!updated) throw notFound("Agent not found");
+    // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
+    if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
     const testModel = await deps.testModelFor(me.workspaceId);
     return c.json(
       toAgent(

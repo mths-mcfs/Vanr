@@ -53,7 +53,6 @@ const BLOCKED_MAX = 10;
 const DIALOGS_MAX = 5;
 const DIALOG_TYPES = new Set(["alert", "confirm", "prompt", "beforeunload"]);
 /** Over this many bytes waiting on the server's socket, the frame's ack waits (the network can't keep up). */
-const ACK_BACKLOG = 512 * 1024;
 const ACK_RETRY_MS = 50;
 const TOUCH = { start: "touchStart", move: "touchMove", end: "touchEnd", cancel: "touchCancel" } as const;
 /**
@@ -117,7 +116,8 @@ interface Session {
   cdp: Cdp;
   pages: Page[];
   active: number;
-  stream: { fps: number; sessionId: string; gate: FrameGate<StreamFrame> } | null;
+  /** `unsent`: the ack of a frame the socket refused, sent when the server starts the stream again. */
+  stream: { fps: number; sessionId: string; gate: FrameGate<StreamFrame>; unsent?: number } | null;
   send: (frame: RunnerFrame) => boolean;
   lock: Promise<unknown>;
   /**
@@ -370,8 +370,8 @@ export interface CdpBrowserOptions {
   /** Tests: told of each block when it is noted (a signal that it happened, instead of a wait). */
   onBlocked?: (agentId: string, load: BlockedLoad) => void;
   /**
-   * Bytes waiting on the server's socket. Over `ACK_BACKLOG`, the frame's ack waits: Chrome stops producing
-   * frames instead of a queue growing on a slow network.
+   * Bytes waiting on the server's socket. Until they are all written, the frame's ack waits: Chrome stops
+   * producing frames instead of a queue growing on a slow network, and the next frame is the latest.
    */
   backlog?: () => number;
 }
@@ -1582,6 +1582,9 @@ export class CdpBrowser implements BrowserDriver {
       s.stream.gate.setFps(fps);
       // The server may have lost the last dialog frame with a dropped connection: send where it stands.
       this.showDialog(s);
+      const unsent = s.stream.unsent;
+      s.stream.unsent = undefined;
+      if (unsent !== undefined) this.ackWhenDrained(s, s.stream, unsent);
       return { streaming: true, fps };
     }
     s.stream?.gate.stop();
@@ -1589,14 +1592,16 @@ export class CdpBrowser implements BrowserDriver {
     const gate = new FrameGate<StreamFrame>(
       fps,
       ({ ack, ...f }) => {
-        s.send({
+        const sent = s.send({
           type: "live_view.frame",
           agentId: s.agent.id,
           ...f,
           url: (s.pages[s.active] ?? s.pages[0])?.url,
         });
-        // A stopped gate doesn't emit: the stream now is this gate's.
-        if (ack !== undefined && s.stream) this.ackWhenDrained(s, s.stream, ack);
+        // A stopped gate doesn't emit: the stream now is this gate's. A frame the socket refused keeps its ack.
+        if (ack === undefined || !s.stream) return;
+        if (sent) this.ackWhenDrained(s, s.stream, ack);
+        else s.stream.unsent = ack;
       },
       undefined,
       // A frame that won't go out (replaced by a newer one, or the stream stopped): its ack goes now.
@@ -1634,10 +1639,10 @@ export class CdpBrowser implements BrowserDriver {
     return { streaming: true, fps };
   }
 
-  /** The frame's ack once the server's socket drains; a stream that stopped or restarted gets none. */
+  /** The frame's ack once the server's socket wrote everything; a stream that stopped or restarted gets none. */
   private ackWhenDrained(s: Session, stream: NonNullable<Session["stream"]>, ack: number) {
     if (s.stream !== stream) return;
-    if ((this.opts.backlog?.() ?? 0) > ACK_BACKLOG) {
+    if ((this.opts.backlog?.() ?? 0) > 0) {
       setTimeout(() => this.ackWhenDrained(s, stream, ack), ACK_RETRY_MS);
       return;
     }

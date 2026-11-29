@@ -18,6 +18,7 @@ import { z } from "zod";
 import { type AgentRow, agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
 import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
+import { readableSteps } from "../run-access";
 import {
   browserSettingsOf,
   listSteps,
@@ -522,7 +523,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         limit: z.coerce.number().int().min(1).max(STEPS_PAGE_MAX).default(50),
       }),
     );
-    const rows = await listSteps(deps.db, agent.id, q);
+    const rows = await listSteps(deps.db, agent.id, q, me);
     return c.json({ entries: rows.map(toBrowserLogEntry) });
   });
 
@@ -534,7 +535,13 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const [row] = await deps.db
       .select({ shotKey: browserLogEntries.shotKey })
       .from(browserLogEntries)
-      .where(and(eq(browserLogEntries.id, param(c, "entryId")), eq(browserLogEntries.agentId, agent.id)));
+      .where(
+        and(
+          eq(browserLogEntries.id, param(c, "entryId")),
+          eq(browserLogEntries.agentId, agent.id),
+          readableSteps(deps.db, me),
+        ),
+      );
     const blob = row?.shotKey ? await deps.blobs.get(row.shotKey) : null;
     if (!blob) throw notFound("No screenshot for this step");
     return c.body(blob.bytes as Uint8Array<ArrayBuffer>, 200, {

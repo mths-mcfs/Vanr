@@ -6,6 +6,7 @@
 // browser actions through a stricter review.
 
 import type { InjectionKind, InjectionSignal } from "@vanr/contract";
+import { storableText } from "./props";
 
 export type { InjectionKind, InjectionSignal };
 
@@ -103,6 +104,9 @@ export function normalizeForScan(text: string): string {
   );
 }
 
+/** An excerpt Postgres stores (a NUL or half an emoji would lose the step and its signal): cut between code points. */
+const storable = (text: string) => [...storableText(text)].slice(0, EXCERPT).join("").trim();
+
 const MAX_SIGNALS = 5;
 const EXCERPT = 120;
 /** The page text the agent gets is already cut; this is a ceiling so a huge page is not scanned in full. */
@@ -123,7 +127,7 @@ export function injectionSignals(...texts: (string | null | undefined)[]): Injec
     const m = re.exec(text);
     if (!m) continue;
     const start = Math.max(0, m.index - 20);
-    found.push({ kind, excerpt: text.slice(start, start + EXCERPT).trim() });
+    found.push({ kind, excerpt: storable(text.slice(start, start + EXCERPT + 1)) });
   }
   return found;
 }

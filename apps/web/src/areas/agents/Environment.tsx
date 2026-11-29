@@ -645,7 +645,8 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
   return (
     <Section title={t("takeover.title")} help={t("takeover.help")}>
       {body}
-      {agent.reachable && <BrowserHistory workspaceId={workspaceId} agentId={agent.id} />}
+      {/* The server's rule for the log: whoever may talk to the agent, or edits it. */}
+      {(agent.reachable || rights.editor) && <BrowserHistory workspaceId={workspaceId} agentId={agent.id} />}
     </Section>
   );
 }

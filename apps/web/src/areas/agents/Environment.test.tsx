@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { BrowserIntervention } from "@vanr/contract";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
@@ -122,6 +122,36 @@ describe("the agent's environment", () => {
     expect([done?.status, done?.note, done?.reason]).toEqual(["done", "Signed in", null]);
   });
 
+  test("each mouse button let go outside the live screen is released on the page once", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByText("Nobody is driving the agent's browser.");
+    await act(async () => {
+      app.server.emit("workspace_birchwood", {
+        type: "live_view.status",
+        agentId: "agt_scout",
+        mode: "control",
+        controllingUserId: "usr_iris",
+        intervention: null,
+      });
+    });
+    const live = await screen.findByRole("application", {
+      name: "The browser's screen. Click it, then type or scroll.",
+    });
+    fireEvent.mouseDown(live, { button: 0, buttons: 1 });
+    fireEvent.mouseDown(live, { button: 2, buttons: 3 });
+    fireEvent.mouseUp(document.body, { button: 2, buttons: 1 });
+    fireEvent.mouseUp(document.body, { button: 2, buttons: 1 });
+    fireEvent.mouseUp(document.body, { button: 0, buttons: 0 });
+    const presses = app.server
+      .openSockets()
+      .flatMap((socket) => socket.sent)
+      .filter((frame) => frame.type === "live_view.input")
+      .flatMap((frame) => frame.events as { type: string; action: string; button: string }[])
+      .filter((event) => event.type === "mouse")
+      .map((event) => `${event.action}:${event.button}`);
+    expect(presses).toEqual(["down:left", "down:right", "up:right", "up:left"]);
+  });
+
   test("handing the browser back unfinished says why, for the agent to read", async () => {
     const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
     await app.user.click(await screen.findByRole("button", { name: "Take over the browser" }));
@@ -232,6 +262,33 @@ describe("the agent's environment", () => {
     } finally {
       globalThis.IntersectionObserver = real;
     }
+  });
+
+  test("whoever edits the agent reads its browser steps even when they may not talk to it", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.reachable = false;
+    server.runnerWork.browserLog.push({
+      id: "ble_1",
+      action: {},
+      agentId: "agt_scout",
+      at: "2026-11-10T09:00:00.000Z",
+      blocked: [],
+      channelId: null,
+      hasShot: false,
+      message: null,
+      outcome: "ok",
+      runId: "run_1",
+      signals: [],
+      tool: "browser_read",
+      url: "https://shop.test/",
+    });
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    expect(
+      await screen.findByText("Only people who may talk to the agent take over its browser."),
+    ).toBeDefined();
+    const steps = await screen.findByRole("region", { name: "Browser steps" });
+    expect(await within(steps).findByText("browser_read")).toBeDefined();
   });
 
   test("the browser steps mark the page that tried to give the agent orders", async () => {

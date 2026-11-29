@@ -318,16 +318,18 @@ export function onLiveViewFrame(deps: AppDeps, runnerId: string, frame: LiveFram
 }
 
 /** The runner opened or closed a native dialog with a person driving (`null`: it closed). */
-export function onLiveViewDialog(
-  _deps: AppDeps,
+export async function onLiveViewDialog(
+  deps: AppDeps,
   runnerId: string,
   frame: { agentId: string; dialog: LiveDialog | null },
 ) {
   const s = streams.get(frame.agentId);
   if (!s || s.runnerId !== runnerId) return;
   s.dialog = frame.dialog;
-  for (const w of s.watchers)
-    send(w, { type: "live_view.dialog", agentId: frame.agentId, dialog: frame.dialog });
+  // The dialog's text goes only to watchers who may still see the agent; the state sent is the latest, so two
+  // dialogs whose checks finish out of order still leave each watcher with the current one.
+  await recheckLiveViews(deps);
+  for (const w of s.watchers) send(w, { type: "live_view.dialog", agentId: frame.agentId, dialog: s.dialog });
 }
 
 export function onLiveViewStreamEnded(

@@ -146,7 +146,7 @@ export async function runnerMessage(deps: AppDeps, ws: RunnerSocket, raw: string
       onLiveViewStreamEnded(deps, runnerId, frame);
       return;
     case "live_view.dialog":
-      onLiveViewDialog(deps, runnerId, frame);
+      void onLiveViewDialog(deps, runnerId, frame);
       return;
   }
 }
