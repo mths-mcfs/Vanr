@@ -153,8 +153,8 @@ function RuleRow({
         aria-label={t("filter.key")}
         value={rule.key}
         onValueChange={(key) => {
-          const ops = opsFor(valueKindOf(key, ctx.fields));
-          onChange({ key, op: ops.includes(rule.op) ? rule.op : (ops[0] ?? "is"), value: null });
+          // Each kind starts on its most common operation: "contains" for text, "is" for the rest.
+          onChange({ key, op: opsFor(valueKindOf(key, ctx.fields))[0] ?? "is", value: null });
         }}
       >
         {FIXED_KEYS.map((key) => (

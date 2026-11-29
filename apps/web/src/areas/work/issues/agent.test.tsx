@@ -160,11 +160,8 @@ describe("organising many issues", () => {
       within(dialog).getAllByRole("combobox", { name: "What" })[1] as HTMLElement,
       "Title",
     );
-    await chooseOption(
-      app,
-      within(dialog).getAllByRole("combobox", { name: "How" })[1] as HTMLElement,
-      "contains",
-    );
+    // A text key starts on "contains".
+    expect(within(dialog).getAllByRole("combobox", { name: "How" })[1]?.textContent).toContain("contains");
     await app.user.type(within(dialog).getByRole("textbox", { name: "Value" }), "release");
     await app.user.type(within(dialog).getByRole("textbox", { name: "Save as a view" }), "Hot or notes");
     await app.user.click(within(dialog).getByRole("button", { name: "Save the view" }));
