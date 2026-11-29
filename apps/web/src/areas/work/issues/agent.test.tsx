@@ -50,7 +50,11 @@ describe("an issue's agent", () => {
     const session = await screen.findByRole("region", { name: "Agent session" });
     expect(within(session).getByText("Working")).toBeDefined();
     expect(within(session).queryByText(/spent/) === null).toBe(true);
-    expect(within(session).getByText("Reading last month's changes.")).toBeDefined();
+    // The session ran in Ana's DM with the agent: Iris sees that it works, not what it did.
+    expect(within(session).queryByText("Reading last month's changes.") === null).toBe(true);
+    expect(
+      within(session).getByText("What the agent did is in a conversation you don't read."),
+    ).toBeDefined();
   });
 
   test("a delegation limit is saved with the delegate and its session reads it", async () => {
@@ -145,7 +149,15 @@ describe("related issues and criteria", () => {
     const panel = await screen.findByRole("region", { name: "Agent session" });
     expect(await within(panel).findByText("The sessions could not be loaded")).toBeDefined();
     await app.user.click(within(panel).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.queryByRole("region", { name: "Agent session" }) === null).toBe(true));
+    // The retry came back with no sessions (not still on its way): only then is the panel gone for good.
+    await waitFor(() => {
+      const sessions = app.runtime.queryClient
+        .getQueryCache()
+        .findAll()
+        .filter((query) => JSON.stringify(query.queryKey).includes("listIssueSessions"));
+      expect(sessions.length > 0 && sessions.every((query) => query.state.status === "success")).toBe(true);
+    });
+    expect(screen.queryByRole("region", { name: "Agent session" }) === null).toBe(true);
   });
 
   test("evidence on a criterion, then an agent checks the criteria against it", async () => {
@@ -480,6 +492,23 @@ describe("an issue from a conversation", () => {
       ["Renegotiate the paper contract", "ch_board"],
       ["Ask two suppliers", "ch_board"],
     ]);
+    // Iris is in the workspace but not in #board: neither issue reaches her.
+    const iris = newJar();
+    iris.session = app.server.sessionFor("usr_iris");
+    const seen = await Promise.all(
+      app.server.work.issues
+        .slice(3)
+        .map(
+          async (issue) =>
+            (
+              await app.server.fetch(iris)(
+                `/api/v1/workspaces/workspace_birchwood/issues/seq/${issue.number}`,
+                { method: "GET" },
+              )
+            ).status,
+        ),
+    );
+    expect(seen).toEqual([404, 404]);
   });
 
   test("the columns that did not load say so, and the draft waits for them", async () => {
@@ -531,7 +560,13 @@ describe("an issue from a conversation", () => {
       }),
     );
     const review = await screen.findByRole("dialog", { name: "New issue" });
+    const sending = app.server.hold("createIssue");
     await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
+    // While it is being made, what was sent can't change under it.
+    await waitFor(() =>
+      expect(within(review).getByRole("textbox", { name: /Title/ }).hasAttribute("disabled")).toBe(true),
+    );
+    sending.release();
     expect(await within(review).findByRole("alert")).toBeDefined();
     // The issue is made: its details lock, since sending again only makes the sub-issues left.
     expect(within(review).getByText(/#4 is made and keeps these details/)).toBeDefined();
@@ -575,7 +610,19 @@ describe("the fake server's rules for issues", () => {
       if (issue === undefined) throw new Error("no finished issue");
       return issue;
     };
-    return { server, call, done };
+    const open = () => {
+      const issue = server.work.issues.find((each) => each.status !== "done" && each.status !== "canceled");
+      if (issue === undefined) throw new Error("no open issue");
+      return issue;
+    };
+    const column = (stage: string) => {
+      const found = server.work.columns.find(
+        (each) => each.workspaceId === "workspace_birchwood" && each.stage === stage,
+      );
+      if (found === undefined) throw new Error(`no ${stage} column`);
+      return found;
+    };
+    return { server, call, jar, done, open, column };
   }
 
   test("an issue delegated in a finished column is refused and never made", async () => {
@@ -652,6 +699,114 @@ describe("the fake server's rules for issues", () => {
         messageId: "msg_night",
       }),
     ).toBe(404);
+  });
+
+  test("a delegation with no assignee makes whoever delegated the assignee", async () => {
+    const { server, call } = caller();
+    expect(
+      await call("POST", "/issues", { title: "Count", delegate: { type: "agent", id: "agt_scout" } }),
+    ).toBe(201);
+    expect(server.work.issues.at(-1)?.assignee).toEqual({ type: "person", id: "usr_ana" });
+  });
+
+  test("a column's agent takes the issue only on entering that open column, and never over the edit's own choice", async () => {
+    const { call, open, column } = caller();
+    const issue = open();
+    issue.delegate = null;
+    const here = column(issue.status);
+    here.agentId = "agt_scout";
+    // Reordering in place is no entrance.
+    expect(await call("PATCH", `/issues/${issue.id}`, { columnId: here.id, boardPosition: 7 })).toBe(200);
+    expect(issue.delegate).toBeNull();
+    // Entering with `delegate: null` keeps it with nobody.
+    const next = column(issue.status === "todo" ? "in_progress" : "todo");
+    next.agentId = "agt_scout";
+    expect(await call("PATCH", `/issues/${issue.id}`, { columnId: next.id, delegate: null })).toBe(200);
+    expect([issue.columnId, issue.delegate]).toEqual([next.id, null]);
+  });
+
+  test("another workspace's column is a missing column", async () => {
+    const { server, call, open } = caller();
+    server.work.columns.push({
+      id: "col_night",
+      workspaceId: "workspace_nightshift",
+      name: "",
+      position: 0,
+      stage: "todo",
+      agentId: null,
+    });
+    const issue = open();
+    const before = issue.columnId;
+    expect(await call("PATCH", `/issues/${issue.id}`, { columnId: "col_night" })).toBe(404);
+    expect(issue.columnId).toBe(before);
+  });
+
+  test("naming the current agent again on a finished issue is refused", async () => {
+    const { call, done } = caller();
+    const issue = done();
+    issue.delegate = { type: "agent", id: "agt_scout" };
+    expect(await call("PATCH", `/issues/${issue.id}`, { delegate: { type: "agent", id: "agt_scout" } })).toBe(
+      409,
+    );
+  });
+
+  test("a blocker's id comes from the JSON only, not the query", async () => {
+    const { server, call } = caller();
+    const [blocked, blocker] = server.work.issues;
+    if (blocked === undefined || blocker === undefined) throw new Error("no issues");
+    const blocks = server.work.extras.blocks.length;
+    expect(await call("POST", `/issues/${blocked.id}/blocked-by?issueId=${blocker.id}`, {})).toBe(404);
+    expect(server.work.extras.blocks.length).toBe(blocks);
+  });
+
+  test("a field's options are checked before anything changes, and a renamed option keeps its value", async () => {
+    const { server, call, open } = caller();
+    server.work.extras.fields.push(
+      {
+        id: "ifld_kind",
+        workspaceId: "workspace_birchwood",
+        kind: "select",
+        name: "Kind",
+        options: [{ id: "opt_a", label: "A" }],
+      },
+      { id: "ifld_note", workspaceId: "workspace_birchwood", kind: "text", name: "Note", options: [] },
+    );
+    const issue = open();
+    issue.fields = { ifld_kind: "opt_a", ifld_note: "kept" };
+    expect(
+      await Promise.all([
+        call("PATCH", "/issue-fields/ifld_kind", { name: "Gone", options: [] }),
+        call("PATCH", "/issue-fields/ifld_kind", { options: [{ id: "opt_nope", label: "B" }] }),
+        call("PATCH", "/issue-fields/ifld_note", { options: [{ label: "B" }] }),
+      ]),
+    ).toEqual([400, 400, 400]);
+    expect(server.work.extras.fields.find((field) => field.id === "ifld_kind")?.name).toBe("Kind");
+    expect(
+      await call("PATCH", "/issue-fields/ifld_kind", { options: [{ id: "opt_a", label: "Renamed" }] }),
+    ).toBe(200);
+    expect(issue.fields).toEqual({ ifld_kind: "opt_a", ifld_note: "kept" });
+  });
+
+  test("a session's activities show only to who asked for it: the conversation is their DM with the agent", async () => {
+    const { server, call, jar, open } = caller();
+    const issue = open();
+    issue.delegate = null;
+    expect(await call("PATCH", `/issues/${issue.id}`, { delegate: { type: "agent", id: "agt_scout" } })).toBe(
+      200,
+    );
+    const iris = newJar();
+    iris.session = server.sessionFor("usr_iris");
+    const path = `${WS}/issues/${issue.id}/sessions`;
+    const theirs = (await (await server.fetch(iris)(path, { method: "GET" })).json()) as {
+      sessions: { activities: unknown }[];
+    };
+    const mine = (await (await server.fetch(jar)(path, { method: "GET" })).json()) as {
+      sessions: { activities: unknown }[];
+    };
+    expect([mine.sessions[0]?.activities === null, theirs.sessions[0]?.activities === null]).toEqual([
+      false,
+      true,
+    ]);
   });
 
   test("an admin removes only a field of their own workspace", async () => {

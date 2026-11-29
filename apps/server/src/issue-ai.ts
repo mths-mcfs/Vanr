@@ -13,7 +13,7 @@ import type {
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
-import { and, asc, desc, eq, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace } from "./agents";
 import { canReadChannel } from "./channels";
@@ -134,13 +134,20 @@ async function conversationOf(deps: AppDeps, me: WorkspaceMember, input: IssueSp
   )
     throw notFound("Channel not found");
   const inChannel = and(eq(messages.workspaceId, me.workspaceId), eq(messages.channelId, input.channelId));
-  if (input.threadId)
-    return db
+  // A thread: its first message (the subject) and the newest replies, in reading order.
+  if (input.threadId) {
+    const root = await db
       .select()
       .from(messages)
-      .where(and(inChannel, or(eq(messages.id, input.threadId), eq(messages.threadId, input.threadId))))
-      .orderBy(asc(messages.createdAt))
-      .limit(SPEC_LIMITS.messages);
+      .where(and(inChannel, eq(messages.id, input.threadId)));
+    const replies = await db
+      .select()
+      .from(messages)
+      .where(and(inChannel, eq(messages.threadId, input.threadId)))
+      .orderBy(desc(messages.createdAt))
+      .limit(SPEC_LIMITS.messages - 1);
+    return [...root, ...replies.reverse()];
+  }
   let until: Date | null = null;
   if (input.messageId) {
     const [m] = await db

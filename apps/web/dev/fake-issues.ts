@@ -34,7 +34,7 @@ const reply = (status: number, body: unknown): FilesReply => ({ status, body });
 const fail = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 const missing = () => fail(404, "not_found", "Issue not found");
 const OPEN: T.IssueSessionState[] = ["pending", "active", "awaiting_input"];
-const isClosed = (stage: T.IssueStage) => stage === "done" || stage === "canceled";
+export const isClosed = (stage: T.IssueStage) => stage === "done" || stage === "canceled";
 
 export class FakeIssueExtras {
   sessions: FakeSession[] = [];
@@ -72,7 +72,7 @@ export class FakeIssueExtras {
       subIssues: refs([...this.parents].filter(([, p]) => p === issue.id).map(([child]) => child)),
       blockedBy: refs(this.blocks.filter((b) => b.blockedId === issue.id).map((b) => b.blockerId)),
       blocks: refs(this.blocks.filter((b) => b.blockerId === issue.id).map((b) => b.blockedId)),
-      session: session === null ? null : this.sessionView(session, scope, kit),
+      session: session === null ? null : this.sessionView(session, scope),
       work:
         session === null
           ? issue.work
@@ -88,15 +88,10 @@ export class FakeIssueExtras {
     };
   }
 
-  private sessionView<I extends T.Issue & { workspaceId: string }>(
-    session: FakeSession,
-    scope: Scope,
-    kit: IssueKit<I>,
-  ): T.IssueSession {
+  private sessionView(session: FakeSession, scope: Scope): T.IssueSession {
     const { workspaceId: _, ...rest } = session;
-    // Only who reads the session's conversation sees what the agent did there.
-    const reads =
-      session.channelId !== null && kit.readsChannel(scope.user.id, session.channelId, scope.workspaceId);
+    // The session's conversation is the requester's DM with the agent: only they see what the agent did there.
+    const reads = session.requestedBy === scope.user.id;
     // What it spent shows only to whoever sees the workspace's spend.
     const spends = scope.role === "admin" || scope.role === "owner";
     return {
@@ -152,7 +147,7 @@ export class FakeIssueExtras {
       agentId,
       brief,
       capUsd: issue.sessionCapUsd,
-      channelId: issue.channelId ?? "ch_general",
+      channelId: `dm_${agentId}_${scope.user.id}`,
       costUsd: 0.02,
       createdAt: at,
       endedAt: null,
@@ -195,7 +190,7 @@ export class FakeIssueExtras {
       });
     const viewOut = ({ workspaceId: _, ...view }: FakeView): T.IssueView => view;
     const sessionsOut = (scope: Scope, list: FakeSession[]) =>
-      reply(200, { sessions: [...list].reverse().map((each) => this.sessionView(each, scope, kit)) });
+      reply(200, { sessions: [...list].reverse().map((each) => this.sessionView(each, scope)) });
     const agentOf = (scope: Scope, params: Params) => {
       const agent = kit.talks(scope, String(params.agentId ?? ""));
       return agent === undefined ? fail(403, "forbidden", "You can't talk to this agent") : agent;
@@ -374,9 +369,22 @@ export class FakeIssueExtras {
           (each) => each.id === params.fieldId && each.workspaceId === scope.workspaceId,
         );
         if (field === undefined) return fail(404, "not_found", "Field not found");
+        // Checked before anything changes, as the server does.
+        const asked = Array.isArray(params.options)
+          ? (params.options as { id?: string; label: string }[])
+          : null;
+        if (asked !== null) {
+          if (field.kind !== "select")
+            return fail(400, "issue.field_options", "Only a select field has options");
+          if (asked.length === 0)
+            return fail(400, "issue.field_options", "A select field needs at least one option");
+          const known = new Set(field.options.map((option) => option.id));
+          if (asked.some((each) => each.id !== undefined && !known.has(each.id)))
+            return fail(400, "issue.field_options", "Unknown option");
+        }
         if (typeof params.name === "string") field.name = params.name.trim();
-        if (Array.isArray(params.options)) {
-          field.options = (params.options as { id?: string; label: string }[]).map((each) => ({
+        if (asked !== null) {
+          field.options = asked.map((each) => ({
             id: each.id ?? kit.id("opt"),
             label: each.label,
           }));

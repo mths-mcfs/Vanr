@@ -108,6 +108,22 @@ async function team() {
 
 describe("a spec from the conversation", () => {
   test(
+    "a long thread keeps its subject and its newest replies",
+    async () => {
+      const { general, ana, beto, lia, say, api } = await team();
+      const root = await say(beto, general, "Quarterly stock count");
+      for (let i = 1; i <= 65; i++) await say(ana, general, `Note ${i}`, root.id);
+      await say(beto, general, "Last one:\n- counts every shelf", root.id);
+      const { spec } = await ok<{ spec: IssueSpec }>(
+        api(beto).spec({ agentId: lia, channelId: general, threadId: root.id }),
+      );
+      expect(spec.title).toBe("Quarterly stock count");
+      expect(spec.criteria).toEqual(["counts every shelf"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a thread becomes a title, a description, criteria and sub-issues; the person creates with the draft",
     async () => {
       const { workspaceId, general, ana, beto, lia, say, api } = await team();

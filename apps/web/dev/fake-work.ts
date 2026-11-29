@@ -6,7 +6,7 @@
 // as only a routine's creator or an admin changes it. Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
-import { FakeIssueExtras, type IssueKit } from "./fake-issues.ts";
+import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
@@ -140,7 +140,7 @@ export class FakeWork {
       agentId: "agt_scout",
       brief: null,
       capUsd: null,
-      channelId: "ch_general",
+      channelId: "dm_agt_scout_usr_ana",
       costUsd: 0.04,
       createdAt: "2026-11-10T09:00:00.000Z",
       endedAt: null,
@@ -856,7 +856,8 @@ export class FakeWork {
           columnId: column.id,
           channelId,
           priority: (params.priority as T.IssuePriority | undefined) ?? "none",
-          assignee,
+          // Delegated with no assignee: whoever delegated becomes the assignee.
+          assignee: assignee ?? (delegate !== null ? me(scope) : null),
           delegate,
           delegation: delegate === null ? null : limitOf(params.delegation),
           fields: (params.fields as Record<string, T.IssueFieldValue> | undefined) ?? {},
@@ -873,9 +874,9 @@ export class FakeWork {
         const next = people(params, issue);
         const moveTo =
           typeof params.columnId === "string" && params.columnId !== issue.columnId ? params.columnId : null;
-        if (moveTo !== null && !this.columns.some((column) => column.id === moveTo)) {
-          return fail(404, "not_found", "Column not found");
-        }
+        const entered =
+          moveTo === null ? undefined : this.board(scope.workspaceId).find((column) => column.id === moveTo);
+        if (moveTo !== null && entered === undefined) return fail(404, "not_found", "Column not found");
         if (next.delegate !== null && next.delegate.id !== issue.delegate?.id) {
           if (talks(scope, next.delegate.id) === undefined)
             return fail(403, "forbidden", "You can't talk to this agent");
@@ -900,14 +901,18 @@ export class FakeWork {
           }
         }
         const columnId = moveTo ?? issue.columnId;
-        const target = this.columns.find((column) => column.id === columnId);
+        // The edit's own delegate (null included) wins over the column's agent.
+        const asked =
+          "delegate" in params || (params.assignee as T.ActorRef | null | undefined)?.type === "agent";
+        // Only entering another open column hands the issue to its agent; reordering in place doesn't.
         const columnAgent =
-          typeof params.columnId === "string" && target?.agentId
-            ? { type: "agent" as const, id: target.agentId }
+          !asked && entered?.agentId && !isClosed(entered.stage)
+            ? { type: "agent" as const, id: entered.agentId }
             : null;
         const delegate = columnAgent ?? next.delegate;
         const delegating = delegate !== null && delegate.id !== issue.delegate?.id;
-        if (delegating) {
+        // Naming the current agent again is a request too: a closed issue refuses it.
+        if (delegate !== null && (delegating || asked)) {
           const refused = extras.startRefusal(this.kit, scope, this.stageOf(columnId), delegate.id);
           if (refused !== null) return refused;
         }

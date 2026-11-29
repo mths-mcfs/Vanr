@@ -88,7 +88,8 @@ export function NewIssueDialog({
   const madeSubs = useRef(new Set<number>());
   // Once the issue is made its fields lock: sending again only makes the sub-issues left, never edits it.
   const [madeNumber, setMadeNumber] = useState<number | null>(null);
-  const locked = madeNumber !== null;
+  // Sending locks them too: what is being made is what was sent.
+  const locked = madeNumber !== null || making;
   const channel = initial?.channelId === undefined ? {} : { channelId: initial.channelId };
   const create = useApiMutation("createIssue", {
     invalidates: () => [

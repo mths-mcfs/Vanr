@@ -1084,6 +1084,7 @@ export class FakeServer {
     // An address outside the table gets the client fake's own "no such route".
     if (route === undefined) return this.inner.fetch(url, init);
     const params: Record<string, unknown> = Object.fromEntries(target.searchParams);
+    let json: Record<string, unknown> = {};
     if (typeof init.body === "string" && init.body !== "") {
       let body: unknown;
       try {
@@ -1091,12 +1092,16 @@ export class FakeServer {
       } catch {
         body = undefined;
       }
-      if (typeof body === "object" && body !== null) Object.assign(params, body);
+      if (typeof body === "object" && body !== null) {
+        json = body as Record<string, unknown>;
+        Object.assign(params, body);
+      }
     }
     const match = route.pattern.exec(target.pathname);
     route.names.forEach((name, index) => {
-      // A body field named like a path one (a blocker's `issueId`) stays readable as `body.<name>`.
-      if (name in params) params[`body.${name}`] = params[name];
+      // A JSON field named like a path one (a blocker's `issueId`) stays readable as `body.<name>`, and only
+      // from the JSON: a query value doesn't stand in for it.
+      if (name in json) params[`body.${name}`] = json[name];
       params[name] = decodeURIComponent(match?.[index + 1] ?? "");
     });
     this.calls.push({ method: route.name, params });

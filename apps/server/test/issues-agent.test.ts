@@ -9,6 +9,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { replaceGrants } from "../src/integrations/access";
+import { startSession } from "../src/issue-sessions";
 import type { RunningServer } from "../src/server";
 import {
   Browser,
@@ -138,6 +139,55 @@ describe("issues with an agent", () => {
       const events = (await api(ana).activity(solo.id)).map((a) => a.event);
       expect(events).toContain("delegated");
       expect(events).toContain("undelegated");
+      await settle(server);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a delegation that lost the race opens nothing, and the open session is the saved delegate's",
+    async () => {
+      const { workspaceId, ana, lia, agent, api } = await team();
+      const leo = await agent(`leo${n}`);
+      const issue = await api(ana).create({
+        title: "[[slow:300]] Raced",
+        delegate: { type: "agent", id: lia },
+      });
+      const one = <T>([row]: T[]) => {
+        if (!row) throw new Error("row not found");
+        return row;
+      };
+      const rowOf = async () =>
+        one(await server.deps.db.select().from(schema.issues).where(eq(schema.issues.id, issue.id)));
+      const agentRow = async (id: string) =>
+        one(await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, id)));
+      const by = { workspaceId, userId: ana.user.id };
+      // A PATCH that wrote Leo and was overtaken: the saved delegate is still Lia.
+      const lost = await startSession(server.deps, {
+        issue: await rowOf(),
+        agent: await agentRow(leo),
+        trigger: "assign",
+        by,
+      });
+      expect(lost).toBeNull();
+      const openOf = (all: IssueSession[]) =>
+        all.filter((s) => ["pending", "active", "awaiting_input"].includes(s.state)).map((s) => s.agentId);
+      expect(openOf(await api(ana).sessions(issue.id))).toEqual([lia]);
+      // The later delegation is saved and opens its session: Lia's ends with it.
+      await server.deps.db
+        .update(schema.issues)
+        .set({ delegate: { type: "agent", id: leo } })
+        .where(eq(schema.issues.id, issue.id));
+      const won = await startSession(server.deps, {
+        issue: await rowOf(),
+        agent: await agentRow(leo),
+        trigger: "assign",
+        by,
+      });
+      expect(won?.agentId).toBe(leo);
+      const after = await api(ana).sessions(issue.id);
+      expect(after.find((s) => s.agentId === lia)?.state).toBe("canceled");
+      expect(openOf(after)).toEqual([leo]);
       await settle(server);
     },
     SERVER_TEST_MS,
