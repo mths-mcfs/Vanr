@@ -996,6 +996,7 @@
   }
 
   .browser-history__row time {
+    grid-row: 1;
     grid-column: 3;
   }
 
