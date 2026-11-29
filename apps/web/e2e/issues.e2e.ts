@@ -195,7 +195,9 @@ test.describe("the issues board", () => {
     await builder.getByRole("textbox", { name: t("work", "filter.value") }).fill("toner");
     await builder.getByRole("textbox", { name: t("work", "views.saveAs") }).fill("Hot or toner");
     await builder.getByRole("button", { name: t("work", "views.save") }).click();
-    await expect(page.getByText(t("work", "views.saved", { name: "Hot or toner" }), { exact: true })).toBeVisible();
+    await expect(
+      page.getByText(t("work", "views.saved", { name: "Hot or toner" }), { exact: true }),
+    ).toBeVisible();
     await expect(card(todo, "Order the toner")).toBeVisible();
     await expect(card(todo, hot)).toBeVisible();
     await expect(card(todo, "Clean the rollers")).toHaveCount(0);
