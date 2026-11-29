@@ -217,7 +217,9 @@ describe("a channel", () => {
     );
     await open("/channel/ch_general", "usr_tomas", server);
     const post = (await screen.findByText("Price list is up")).closest("article, li");
-    await waitFor(() => expect(post?.querySelector('.vr-sigil[data-tone="clay"]') === null).toBe(false));
+    await waitFor(() =>
+      expect(post !== null && post.querySelector('.vr-sigil[data-tone="clay"]') !== null).toBe(true),
+    );
   });
 
   test("someone reading a public channel they have not joined gets a way in instead of the composer", async () => {
