@@ -114,20 +114,20 @@ const SCAN_MAX = 60_000;
 
 /** What in the texts looks like it talks to an AI: one signal per kind, up to five. Empty is the normal case. */
 export function injectionSignals(...texts: (string | null | undefined)[]): InjectionSignal[] {
-  const text = normalizeForScan(
-    texts
-      .filter((t): t is string => !!t)
-      .join("\n")
-      .slice(0, SCAN_MAX),
-  );
+  const fields = texts.filter((t): t is string => !!t);
+  // Each field gets its own ceiling, so a long one (a rewritten address) can't push the others out of the scan;
+  // the fields together catch orders split across them.
+  const scans = [fields.join("\n"), ...fields].map((t) => normalizeForScan(t.slice(0, SCAN_MAX)));
   const found: InjectionSignal[] = [];
   for (const { kind, re } of RULES) {
     if (found.length >= MAX_SIGNALS) break;
-    if (found.some((f) => f.kind === kind)) continue;
-    const m = re.exec(text);
-    if (!m) continue;
-    const start = Math.max(0, m.index - 20);
-    found.push({ kind, excerpt: storable(text.slice(start, start + EXCERPT + 1)) });
+    for (const text of scans) {
+      const m = re.exec(text);
+      if (!m) continue;
+      const start = Math.max(0, m.index - 20);
+      found.push({ kind, excerpt: storable(text.slice(start, start + EXCERPT + 1)) });
+      break;
+    }
   }
   return found;
 }
