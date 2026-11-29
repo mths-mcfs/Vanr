@@ -1,0 +1,656 @@
+{
+  "extensions": [],
+  "tables": ["issue_blocks", "issue_fields", "issue_sessions", "issue_views"],
+  "columns": [
+    {
+      "table": "board_columns",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_blocks",
+      "name": "blocked_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_blocks",
+      "name": "blocker_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_blocks",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_blocks",
+      "name": "created_by",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_blocks",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "options",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "position",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_fields",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "brief",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "cap_usd",
+      "type": "double precision",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "ended_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "requested_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "state",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "trigger",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_sessions",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "created_by",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "filter",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "shared",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "delegate",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "delegation",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "fields",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "session_cap_usd",
+      "type": "double precision",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "triage",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "board_columns",
+      "name": "board_columns_agent_id_agents_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_blocked_id_issues_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (blocked_id) REFERENCES issues(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_blocked_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL blocked_id"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_blocker_id_issues_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (blocker_id) REFERENCES issues(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_blocker_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL blocker_id"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_created_by_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_by"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_options_not_null",
+      "type": "n",
+      "definition": "NOT NULL options"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_position_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"position\""
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_agent_id_agents_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_agent_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_issue_id_issues_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_issue_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL issue_id"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_state_not_null",
+      "type": "n",
+      "definition": "NOT NULL state"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_trigger_not_null",
+      "type": "n",
+      "definition": "NOT NULL trigger"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_created_by_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_by"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_created_by_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_filter_not_null",
+      "type": "n",
+      "definition": "NOT NULL filter"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_shared_not_null",
+      "type": "n",
+      "definition": "NOT NULL shared"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issues",
+      "name": "issues_fields_not_null",
+      "type": "n",
+      "definition": "NOT NULL fields"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_blocked_idx",
+      "definition": "CREATE INDEX issue_blocks_blocked_idx ON public.issue_blocks USING btree (blocked_id)"
+    },
+    {
+      "table": "issue_blocks",
+      "name": "issue_blocks_pair_uq",
+      "definition": "CREATE UNIQUE INDEX issue_blocks_pair_uq ON public.issue_blocks USING btree (blocker_id, blocked_id)"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_pkey",
+      "definition": "CREATE UNIQUE INDEX issue_fields_pkey ON public.issue_fields USING btree (id)"
+    },
+    {
+      "table": "issue_fields",
+      "name": "issue_fields_workspace_idx",
+      "definition": "CREATE INDEX issue_fields_workspace_idx ON public.issue_fields USING btree (workspace_id, \"position\")"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_issue_idx",
+      "definition": "CREATE INDEX issue_sessions_issue_idx ON public.issue_sessions USING btree (issue_id, created_at)"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_message_idx",
+      "definition": "CREATE INDEX issue_sessions_message_idx ON public.issue_sessions USING btree (message_id)"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_pkey",
+      "definition": "CREATE UNIQUE INDEX issue_sessions_pkey ON public.issue_sessions USING btree (id)"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_requester_idx",
+      "definition": "CREATE INDEX issue_sessions_requester_idx ON public.issue_sessions USING btree (workspace_id, requested_by)"
+    },
+    {
+      "table": "issue_sessions",
+      "name": "issue_sessions_run_idx",
+      "definition": "CREATE INDEX issue_sessions_run_idx ON public.issue_sessions USING btree (run_id)"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_pkey",
+      "definition": "CREATE UNIQUE INDEX issue_views_pkey ON public.issue_views USING btree (id)"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_workspace_idx",
+      "definition": "CREATE INDEX issue_views_workspace_idx ON public.issue_views USING btree (workspace_id, created_at)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

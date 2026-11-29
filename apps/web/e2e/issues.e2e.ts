@@ -170,7 +170,7 @@ test.describe("the issues board", () => {
     await page.keyboard.press("j");
     await page.keyboard.press("Space");
     const peek = page.getByRole("complementary", { name: t("work", "peek.label") });
-    await expect(peek.getByRole("heading", { level: 2 })).toBeVisible();
+    await expect(peek.getByRole("heading", { level: 2, name: /^#\d+ / })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(peek).toHaveCount(0);
     await page.keyboard.press("?");

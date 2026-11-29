@@ -63,7 +63,9 @@ describe("the board", () => {
   test("Space picks a card up, the arrows carry it, Space drops it, and the server keeps it there", async () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     const grab = await screen.findByRole("button", { name: "Move #1" });
-    grab.focus();
+    await act(async () => grab.focus());
+    // Focusing the grip selects the card; the selection doesn't take the focus from the grip.
+    expect(document.activeElement === grab).toBe(true);
     fireEvent.keyDown(grab, { key: " " });
     expect(screen.getByRole("status").textContent).toBe("#1 picked up in To do, position 1 of 1.");
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });

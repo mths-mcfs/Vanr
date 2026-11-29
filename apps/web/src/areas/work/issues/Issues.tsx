@@ -180,9 +180,11 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [go, workspaceId]);
-  // The selection carries the focus (and the scroll) along.
+  // The selection carries the focus (and the scroll) along, unless the focus is already on the card (its grip
+  // or peek button): taking it from the grip would drop a card being moved from the keyboard.
   useEffect(() => {
     if (selected === null) return;
+    if (document.activeElement?.closest(`[data-issue="${selected}"]`)) return;
     const link = document.querySelector<HTMLElement>(`[data-issue="${selected}"] a`);
     link?.focus({ preventScroll: true });
     link?.scrollIntoView({ block: "nearest" });
