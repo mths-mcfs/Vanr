@@ -191,6 +191,32 @@ describe("typed fields", () => {
   );
 
   test(
+    "two option edits at the same time: the later one retires what the other added, it doesn't drop it",
+    async () => {
+      const { ana, api } = await team();
+      const [phase] = await api(ana).addField({ name: "Phase", kind: "select", options: [{ label: "A" }] });
+      if (!phase) throw new Error("no field");
+      const a = phase.options[0]?.id ?? "";
+      // The second edit read the field before the first one wrote: its transaction starts after the first commits.
+      const db = server.deps.db as unknown as { transaction: (...args: unknown[]) => Promise<unknown> };
+      const original = db.transaction.bind(db);
+      db.transaction = async (...args: unknown[]) => {
+        Reflect.deleteProperty(db, "transaction");
+        await ok(api(ana).updateField(phase.id, { options: [{ id: a, label: "A" }, { label: "C" }] }));
+        return original(...args);
+      };
+      const { fields } = await ok<{ fields: IssueField[] }>(
+        api(ana).updateField(phase.id, { options: [{ id: a, label: "A" }] }),
+      );
+      expect(fields[0]?.options.map((o) => [o.label, o.retired ?? false])).toEqual([
+        ["A", false],
+        ["C", true],
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "30 fields at most; a select with no option is refused",
     async () => {
       const { workspaceId, ana, api } = await team();

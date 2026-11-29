@@ -109,14 +109,17 @@ export function registerIssueFields(app: Hono<AppEnv>) {
           throw new HttpError(400, "issue.field_options", "Only a select field has options");
         if (input.options.length === 0)
           throw new HttpError(400, "issue.field_options", "A select field needs at least one option");
-        const known = new Set(field.options.map((o) => o.id));
+        // The options as saved now, the row locked: an edit at the same time doesn't drop the other's options.
+        const [saved] = await tx.select().from(issueFields).where(eq(issueFields.id, field.id)).for("update");
+        const options = saved?.options ?? [];
+        const known = new Set(options.map((o) => o.id));
         const bad = input.options.find((o) => o.id && !known.has(o.id));
         if (bad) throw new HttpError(400, "issue.field_options", "Unknown option", { option: bad.id ?? "" });
         const listed = withIds(input.options);
         // A removed option retires: the issues that had it keep their value, including those of channels the
         // editor doesn't read. Sent again, it comes back.
         const ids = new Set(listed.map((o) => o.id));
-        const retired = field.options
+        const retired = options
           .filter((o) => !ids.has(o.id))
           .map((o) => ({ id: o.id, label: o.label, retired: true }));
         await tx
