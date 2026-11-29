@@ -17,6 +17,7 @@ import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { Outcome } from "./Outcome.tsx";
 import { Positions } from "./Positions.tsx";
 import { DebateState, RoundRail, Table, useRoundLabel } from "./parts.tsx";
+import { PeopleVote, RolesLine, SeatChoice } from "./Roles.tsx";
 import {
   type Directory,
   debateKeys,
@@ -143,6 +144,7 @@ function DebatePage({
             <DebateState debate={debate} me={me.id} />
             <RoundRail debate={debate} />
             <span>{roundLabel(debate)}</span>
+            {debate.style === "calibrated" && <span>{t("page.calibrated")}</span>}
             {debate.deadline !== null && !finished && (
               <span>{t("page.deadline", { when: when(debate.deadline) })}</span>
             )}
@@ -155,6 +157,7 @@ function DebatePage({
         <Table debate={debate} directory={directory} />
         <Spend workspaceId={workspaceId} debate={debate} />
       </div>
+      <RolesLine debate={debate} directory={directory} />
       <Notices
         workspaceId={workspaceId}
         debate={debate}
@@ -163,7 +166,9 @@ function DebatePage({
         talk={talk.length}
       />
       <Positions debate={debate} directory={directory} />
+      <SeatChoice workspaceId={workspaceId} debate={debate} />
       <Talk workspaceId={workspaceId} debate={debate} directory={directory} posts={talk} />
+      <PeopleVote workspaceId={workspaceId} debate={debate} />
       <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
     </div>
   );

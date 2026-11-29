@@ -1,9 +1,9 @@
 // Starting a debate: the question and its goal, what should come out of it, how many rounds of
-// challenge, an optional deadline, the possible answers and a spending cap, then the table. The agents
-// speak first in the order they were picked, then the people. Before starting, the most it can cost.
-// It opens on the debate's own page.
+// challenge, how they argue, an optional deadline, the possible answers and a spending cap, then the
+// table and each seat's role. The agents speak first in the order they were picked, then the people.
+// Before starting, the most it can cost. It opens on the debate's own page.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { CreateDebateBody, DebateFormat } from "@vanr/contract";
+import type { CreateDebateBody, DebateFormat, DebateRole, DebateStyle } from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -45,6 +45,9 @@ import {
 } from "./shared.tsx";
 
 const FORMATS = ["decision", "plan"] as const satisfies readonly DebateFormat[];
+const STYLES = ["standard", "calibrated"] as const satisfies readonly DebateStyle[];
+const AGENT_ROLES = ["debater", "devil", "checker"] as const satisfies readonly DebateRole[];
+const PERSON_ROLES = ["debater", "devil"] as const satisfies readonly DebateRole[];
 /** The workspace's own number of rounds: one round of challenge at most, so the estimate takes one. */
 const DEFAULT_ROUNDS = "default";
 const DEFAULT_ESTIMATE_ROUNDS = 1;
@@ -88,6 +91,9 @@ export function NewDebateDialog({
   const [question, setQuestion] = useState("");
   const [goal, setGoal] = useState("");
   const [format, setFormat] = useState<DebateFormat>("decision");
+  const [style, setStyle] = useState<DebateStyle>("standard");
+  /** Each seat's role by `agent:<id>` / `person:<id>`; no entry is a debater. */
+  const [roles, setRoles] = useState<Record<string, DebateRole>>({});
   const [rounds, setRounds] = useState<string>(DEFAULT_ROUNDS);
   const [deadline, setDeadline] = useState("");
   const [optionText, setOptionText] = useState("");
@@ -121,6 +127,13 @@ export function NewDebateDialog({
     deadlineAt !== null && (Number.isNaN(deadlineAt.getTime()) || deadlineAt.getTime() <= clock.now());
   const roundCount = rounds === DEFAULT_ROUNDS ? null : Number(rounds);
   const seats = agentIds.length + userIds.length;
+  const roleOf = (key: string): DebateRole => roles[key] ?? "debater";
+  // The server's rule: with agents at the table, at least one of them votes.
+  const noDebater = agentIds.length > 0 && agentIds.every((id) => roleOf(`agent:${id}`) !== "debater");
+  const pickedRoles = [
+    ...agentIds.map((id) => ({ speaker: { type: "agent" as const, id }, role: roleOf(`agent:${id}`) })),
+    ...userIds.map((id) => ({ speaker: { type: "person" as const, id }, role: roleOf(`person:${id}`) })),
+  ].filter((each) => each.role !== "debater");
 
   const estimate = useApiQuery(
     "estimateDebate",
@@ -143,6 +156,7 @@ export function NewDebateDialog({
     !optionsBad &&
     !capBad &&
     !deadlineBad &&
+    !noDebater &&
     !create.isPending;
 
   const submit = () => {
@@ -163,6 +177,8 @@ export function NewDebateDialog({
       ...(deadlineAt !== null && { deadline: deadlineAt.toISOString() }),
       ...(options.length > 0 && { options }),
       ...(capValue !== null && { spendCapPercent: capValue }),
+      ...(style !== "standard" && { style }),
+      ...(pickedRoles.length > 0 && { roles: pickedRoles }),
     };
     // Two clicks before the button greys out would open two debates, each spending model calls.
     once((done) =>
@@ -280,6 +296,20 @@ export function NewDebateDialog({
                 ))}
               </Select>
             </Field>
+            <Field label={t("start.style")} hint={t("start.style.hint")}>
+              <Select
+                value={style}
+                onValueChange={(value) => setStyle(STYLES.find((each) => each === value) ?? "standard")}
+              >
+                {STYLES.map((each) => (
+                  <SelectItem key={each} value={each}>
+                    {t(`start.style.${each}`)}
+                  </SelectItem>
+                ))}
+              </Select>
+            </Field>
+          </div>
+          <div className="debate-form__row">
             <Field label={t("start.deadline")} error={deadlineBad ? t("start.deadline.past") : undefined}>
               <Input
                 type="datetime-local"
@@ -352,6 +382,46 @@ export function NewDebateDialog({
               );
             })}
           </SeatPicker>
+          <fieldset className="debate-form__seats">
+            <legend>{t("start.roles")}</legend>
+            <p className="debate-form__hint">{t("start.roles.hint")}</p>
+            {seats === 0 ? (
+              <p className="debate-form__hint">{t("start.roles.none")}</p>
+            ) : (
+              <div className="debate-form__roles">
+                {[
+                  ...agentIds.map((id) => ({ key: `agent:${id}`, id, choices: AGENT_ROLES })),
+                  ...userIds.map((id) => ({ key: `person:${id}`, id, choices: PERSON_ROLES })),
+                ].map(({ key, id, choices }) => {
+                  const name = names.current.get(id) ?? t("someone");
+                  return (
+                    <Field key={key} label={name}>
+                      <Select
+                        value={roleOf(key)}
+                        onValueChange={(value) =>
+                          setRoles((all) => ({
+                            ...all,
+                            [key]: choices.find((each) => each === value) ?? "debater",
+                          }))
+                        }
+                      >
+                        {choices.map((each) => (
+                          <SelectItem key={each} value={each}>
+                            {t(`role.${each}`)}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                    </Field>
+                  );
+                })}
+              </div>
+            )}
+            {noDebater && (
+              <p className="debate-form__hint" role="alert">
+                {t("start.roles.noDebater")}
+              </p>
+            )}
+          </fieldset>
           {dropped.length > 0 && (
             <Callout tone="warning" role="status">
               {t("start.dropped", { count: dropped.length, names: dropped.join(", ") })}

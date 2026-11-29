@@ -10,6 +10,7 @@ import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { Destinations, Veto, VetoNotice } from "./Destinations.tsx";
 import { useMajorityText } from "./Positions.tsx";
 import { type Directory, debateKeys, useDebateOutcome, useLatchedMutation, useOnce } from "./shared.tsx";
 
@@ -53,6 +54,7 @@ export function Outcome({ workspaceId, debate, directory, steers }: Props) {
       {debate.status === "done" && (
         <Verdict workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
       )}
+      <Destinations workspaceId={workspaceId} debate={debate} steers={steers} />
       {debate.status === "done" && debate.synthesis !== null && (
         <BlindRead workspaceId={workspaceId} debateId={debate.id} />
       )}
@@ -261,22 +263,29 @@ function Verdict({ workspaceId, debate, directory, steers }: Props) {
       : verdict?.state === "reverted" && verdict.revertedBy !== undefined && verdict.revertedAt !== undefined
         ? t("verdict.revertedBy", { name: person(verdict.revertedBy), when: when(verdict.revertedAt) })
         : t("verdict.pending");
-  // A reverted verdict can be accepted again, as the server allows.
+  // A reverted verdict can be accepted again, as the server allows; a vetoed one can't.
   const action = verdict?.state === "accepted" ? "revert" : "accept";
   return (
-    <div className="debate-verdict" data-state={verdict?.state ?? "pending"}>
+    <div
+      className="debate-verdict"
+      data-state={debate.veto !== null ? "vetoed" : (verdict?.state ?? "pending")}
+    >
       <p role="status">{status}</p>
-      {steers && (
-        <Button
-          variant={action === "accept" ? "primary" : "ghost"}
-          loading={act.isPending}
-          onClick={() =>
-            act.fire({ workspaceId, debateId: debate.id, body: { action } }, { onError: outcome.failed })
-          }
-        >
-          {t(action === "accept" ? "verdict.accept" : "verdict.revert")}
-        </Button>
-      )}
+      <div className="debate-verdict__actions">
+        <Veto workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
+        {steers && !(action === "accept" && debate.veto !== null) && (
+          <Button
+            variant={action === "accept" ? "primary" : "ghost"}
+            loading={act.isPending}
+            onClick={() =>
+              act.fire({ workspaceId, debateId: debate.id, body: { action } }, { onError: outcome.failed })
+            }
+          >
+            {t(action === "accept" ? "verdict.accept" : "verdict.revert")}
+          </Button>
+        )}
+      </div>
+      <VetoNotice debate={debate} directory={directory} />
     </div>
   );
 }

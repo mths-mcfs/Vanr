@@ -712,4 +712,112 @@
       align-self: start;
     }
   }
+
+  /* The roles at the table: words beside the name or the letter, never a color of their own. */
+  .debate-roles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1) var(--vr-space-4);
+    margin: var(--vr-space-2) 0 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .debate-form__roles {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+    gap: var(--vr-space-3) var(--vr-space-4);
+  }
+
+  .debate-checks {
+    margin: var(--vr-space-2) 0 0;
+    padding-inline-start: var(--vr-space-5);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .debate-checks li[data-verdict="refuted"] strong {
+    color: var(--vr-danger-fg);
+  }
+
+  .debate-checks li[data-verdict="supported"] strong {
+    color: var(--vr-success-fg);
+  }
+
+  .debate-checks__source {
+    display: block;
+    color: var(--vr-fg-muted);
+  }
+
+  .debate-vote__form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-3);
+    max-width: 40rem;
+    margin-block-start: var(--vr-space-3);
+  }
+
+  .debate-vote__form > :first-child {
+    flex: 1 1 16rem;
+  }
+
+  .debate-vote__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .debate-verdict__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .debate-verdict__veto {
+    flex-basis: 100%;
+  }
+
+  .debate-vote__tally {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .debate-verdict[data-state="vetoed"] {
+    border-color: var(--vr-danger-fg);
+  }
+
+  .debate-destinations__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .debate-destination {
+    padding-block: var(--vr-space-3);
+    border-block-start: var(--vr-border) solid var(--vr-line);
+  }
+
+  .debate-destination[data-status="refused"] .debate-post__body {
+    color: var(--vr-fg-muted);
+  }
+
+  .debate-destinations__new {
+    margin-block-start: var(--vr-space-4);
+  }
+
+  .debate-destinations__new summary {
+    cursor: pointer;
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .debate-destinations__new .debate-form {
+    margin-block-start: var(--vr-space-3);
+  }
 }

@@ -2,7 +2,7 @@
 // sure they are and their argument, or skip the round; otherwise they may comment, which never counts as
 // a position. Nothing can be posted once the debate has closed or while its synthesis is being written.
 import { isApiError } from "@vanr/client";
-import type { DebateDetail, DebatePost } from "@vanr/contract";
+import type { DebateDetail, DebateEvidenceCheck, DebatePost } from "@vanr/contract";
 import { Button, Callout, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -76,7 +76,7 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
   const speaker = useSpeaker(directory);
   const claim = post.claimData;
   const kind =
-    post.kind === "comment" || post.kind === "out_of_budget" || post.kind === "free"
+    post.kind === "comment" || post.kind === "out_of_budget" || post.kind === "free" || post.kind === "check"
       ? t(`talk.kind.${post.kind}`)
       : null;
   return (
@@ -94,6 +94,7 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
         <p className="debate-post__body">
           {post.kind === "out_of_budget" ? t("talk.outOfBudget") : post.body}
         </p>
+        {post.kind === "check" && <Checks post={post} />}
         {claim !== null && claim.evidence.length > 0 && (
           <div className="debate-post__evidence">
             <span>{t("talk.evidence")}</span>
@@ -106,6 +107,41 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
         )}
       </article>
     </li>
+  );
+}
+
+/** The checks a checker posted, read through their shape (the post's meta is the server's free field). */
+function checksOf(post: DebatePost): DebateEvidenceCheck[] {
+  const raw = post.meta.checks;
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((c): DebateEvidenceCheck[] => {
+    if (typeof c !== "object" || c === null) return [];
+    const { participant, claim, verdict, source } = c as Record<string, unknown>;
+    if (typeof participant !== "string" || typeof claim !== "string") return [];
+    if (verdict !== "supported" && verdict !== "refuted" && verdict !== "unverified") return [];
+    return [{ participant, claim, verdict, source: typeof source === "string" ? source : "" }];
+  });
+}
+
+function Checks({ post }: { post: DebatePost }) {
+  const t = useMessages("debates");
+  const checks = checksOf(post);
+  if (checks.length === 0) return null;
+  return (
+    <ul className="debate-checks">
+      {checks.map((check) => (
+        <li key={`${check.participant}:${check.claim}`} data-verdict={check.verdict}>
+          <strong>{t(`talk.check.${check.verdict}`)}</strong>{" "}
+          {t("talk.check.line", {
+            participant: t("pos.letter", { letter: check.participant }),
+            claim: check.claim,
+          })}
+          {check.source !== "" && (
+            <span className="debate-checks__source">{t("talk.check.source", { source: check.source })}</span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 

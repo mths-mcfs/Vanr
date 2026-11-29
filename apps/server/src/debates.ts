@@ -917,7 +917,8 @@ export function transcript(posts: DebatePostRow[], names: Map<string, string>): 
   const lines = posts
     .filter((p) => p.kind !== "out_of_budget" && p.body.trim())
     .map((p) => {
-      const kind = p.kind === "comment" ? ' kind="comment"' : p.kind === "check" ? ' kind="evidence check"' : "";
+      const kind =
+        p.kind === "comment" ? ' kind="comment"' : p.kind === "check" ? ' kind="evidence check"' : "";
       const role = p.meta.role === "devil" ? DEVIL_TAG : "";
       return `<post round="${p.round}" from="${asData(nameOf(names, p), NAME_CHARS)}"${kind}${role}>\n${claimLine(p.claimData)}${asData(p.body, POST_CHARS)}\n</post>`;
     });
@@ -1165,7 +1166,9 @@ async function step(deps: AppDeps, debateId: string): Promise<boolean> {
     return false;
   }
   if (row.pendingSpeakers.length === 0)
-    return checkerIds(row).length && row.checkedRound !== row.round ? checkRound(deps, row) : closeRound(deps, row);
+    return checkerIds(row).length && row.checkedRound !== row.round
+      ? checkRound(deps, row)
+      : closeRound(deps, row);
 
   const agentTurns = row.pendingSpeakers.filter((s) => s.type === "agent");
   if (agentTurns.length) {
@@ -1396,7 +1399,8 @@ export const CHECKER_SOURCE_CHARS = 1500;
  * The wiki pages the checker may quote into the debate, which everyone at the table reads (#173, card A1): open
  * pages only, never one restricted to some people or a channel.
  */
-const checkerPagesSql = (row: Pick<DebateRow, "workspaceId">) => readablePagesSql({ workspaceId: row.workspaceId });
+const checkerPagesSql = (row: Pick<DebateRow, "workspaceId">) =>
+  readablePagesSql({ workspaceId: row.workspaceId });
 
 const escapeLike = (term: string) => term.replace(/[%_\\]/g, "\\$&");
 
@@ -1485,7 +1489,9 @@ async function checkRound(deps: AppDeps, seen: DebateRow): Promise<boolean> {
   await publishRevealed(deps, seen, opened);
   const posts = await postsOf(deps.db, seen.id);
   const names = await promptNames(deps, seen, posts);
-  const moved = await Promise.allSettled(checkerIds(seen).map((id) => checkerTurn(deps, seen, id, posts, names)));
+  const moved = await Promise.allSettled(
+    checkerIds(seen).map((id) => checkerTurn(deps, seen, id, posts, names)),
+  );
   const failed = moved.find((m) => m.status === "rejected");
   if (failed) throw failed.reason;
   // A live attempt holds a check: the debate waits for it here.

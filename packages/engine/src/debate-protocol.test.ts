@@ -4,8 +4,8 @@ import {
   answerKey,
   assignPseudonyms,
   benchmarkDefault,
-  calibrated,
   CALIBRATION_PRIOR,
+  calibrated,
   calibrationTable,
   DESTINATIONS_MAX,
   LENSES,
@@ -19,8 +19,8 @@ import {
   parsePosition,
   seededRng,
   shuffled,
-  votesInMajority,
   voteSynthesis,
+  votesInMajority,
 } from "./debate-protocol";
 
 describe("draw", () => {
@@ -445,6 +445,8 @@ describe("verdict destinations", () => {
     expect(parsed.destinations?.[0]).toEqual({ kind: "wiki", title: "Saturdays", body: "Open 9 to 1." });
     expect(parsed.destinations).toHaveLength(DESTINATIONS_MAX);
     expect(parseDestinations("nope")).toBeUndefined();
-    expect(parseDivergenceSynthesis(JSON.stringify({ summary: "s", destinations: [] })).destinations).toBeUndefined();
+    expect(
+      parseDivergenceSynthesis(JSON.stringify({ summary: "s", destinations: [] })).destinations,
+    ).toBeUndefined();
   });
 });

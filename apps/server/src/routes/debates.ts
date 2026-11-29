@@ -12,8 +12,8 @@ import type {
   ActorRef,
   CreateDebateBody,
   Debate,
-  DebateBlindReview,
   DebateApproveDestinationBody,
+  DebateBlindReview,
   DebateClaim,
   DebateDestination,
   DebateDestinationDraft,
@@ -864,7 +864,9 @@ export function registerDebates(app: Hono<AppEnv>) {
         speakers: seated ? fresh.speakers : [...fresh.speakers, seat],
         // Sitting in the middle of a round: answers in this one, unless it is already closing.
         pendingSpeakers:
-          seated || fresh.pendingSpeakers.length === 0 ? fresh.pendingSpeakers : [...fresh.pendingSpeakers, seat],
+          seated || fresh.pendingSpeakers.length === 0
+            ? fresh.pendingSpeakers
+            : [...fresh.pendingSpeakers, seat],
         userIds: fresh.userIds.includes(me.userId) ? fresh.userIds : [...fresh.userIds, me.userId],
         roles: role === "debater" ? others : { ...others, [speakerKey(seat)]: role },
         ...(fresh.phase === "human_turn" ? { phase: "debating" as const } : {}),
@@ -893,7 +895,9 @@ export function registerDebates(app: Hono<AppEnv>) {
       return {
         veto: { by: me.userId, reason, at },
         destinations: fresh.destinations.map((d) =>
-          d.status === "proposed" ? { ...d, status: "refused" as const, decidedBy: me.userId, decidedAt: at } : d,
+          d.status === "proposed"
+            ? { ...d, status: "refused" as const, decidedBy: me.userId, decidedAt: at }
+            : d,
         ),
       };
     });
@@ -911,7 +915,11 @@ export function registerDebates(app: Hono<AppEnv>) {
     const saved = await changeLocked(deps, row, (fresh) => {
       if (fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
       if (fresh.destinations.length >= DESTINATIONS_MAX)
-        throw new HttpError(400, "debate.too_many_destinations", "This debate already has too many destinations");
+        throw new HttpError(
+          400,
+          "debate.too_many_destinations",
+          "This debate already has too many destinations",
+        );
       return { destinations: [...fresh.destinations, newDestination(input, person(me))] };
     });
     return c.json<DebateDetail>(await toDetail(deps, saved, me), 201);
@@ -939,7 +947,9 @@ export function registerDebates(app: Hono<AppEnv>) {
       if (d.status !== "proposed")
         throw conflict("debate.destination_decided", "This destination was already decided");
       // The hash is remade from what is stored: the proposal the person saw is the one approved.
-      if (!approvalMatches(input.payloadHash, `debate_destination:${d.kind}`, { title: d.title, body: d.body }))
+      if (
+        !approvalMatches(input.payloadHash, `debate_destination:${d.kind}`, { title: d.title, body: d.body })
+      )
         throw conflict("debate.destination_changed", "The destination changed; review it again");
       const final = { kind: d.kind, title: input.title ?? d.title, body: input.body ?? d.body };
       const applied: DebateDestination = {
@@ -962,7 +972,9 @@ export function registerDebates(app: Hono<AppEnv>) {
       // Nothing was created: the destination waits for approval again.
       await changeDebate(deps, row.id, (fresh) => {
         const d = fresh.destinations.find((x) => x.id === seen.id);
-        return d?.status === "applied" && !d.targetId ? { destinations: replaced(fresh.destinations, seen) } : null;
+        return d?.status === "applied" && !d.targetId
+          ? { destinations: replaced(fresh.destinations, seen) }
+          : null;
       });
       throw err;
     }

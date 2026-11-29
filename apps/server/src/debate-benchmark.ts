@@ -114,7 +114,8 @@ export function simulatedPanel(opts: { accuracy: number; conformity: number; see
     const me = /^You are (.+?) \(@/.exec(req.system)?.[1] ?? "?";
     if (prompt.startsWith("Write the synthesis"))
       return JSON.stringify({ summary: "simulated", decision: "" });
-    if (prompt.startsWith("Reply with JSON only")) return JSON.stringify({ summary: "simulated", checks: [] });
+    if (prompt.startsWith("Reply with JSON only"))
+      return JSON.stringify({ summary: "simulated", checks: [] });
     const expr = /What is ([0-9*+\- ]+)\?/.exec(goal)?.[1];
     const truth = expr ? arithmetic(expr) : 0;
     const round = Number(/^Round (\d+)/.exec(prompt)?.[1] ?? 0);
@@ -353,7 +354,8 @@ export function report(items: ItemResult[]): BenchmarkReport {
     // calibrated one becomes the style when it beats the standard one, or when only it beats the vote.
     recommendedDefault: debateWins || calibratedWins ? "debate" : "vote",
     recommendedStyle:
-      (calibratedVsDebate && benchmarkDefault(calibratedVsDebate) === "debate") || (calibratedWins && !debateWins)
+      (calibratedVsDebate && benchmarkDefault(calibratedVsDebate) === "debate") ||
+      (calibratedWins && !debateWins)
         ? "calibrated"
         : "standard",
     calibrationItems: 0,

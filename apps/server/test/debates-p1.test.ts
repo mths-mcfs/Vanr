@@ -8,7 +8,13 @@ import { payloadHash } from "@vanr/engine/effects";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelRequest } from "@vanr/engine/models/types";
 import { and, eq, inArray } from "drizzle-orm";
-import { arithmeticItems, report, runAccuracyBenchmark, simulatedPanel, textProvider } from "../src/debate-benchmark";
+import {
+  arithmeticItems,
+  report,
+  runAccuracyBenchmark,
+  simulatedPanel,
+  textProvider,
+} from "../src/debate-benchmark";
 import type { RunningServer } from "../src/server";
 import { isEvent, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
@@ -46,7 +52,9 @@ beforeAll(async () => {
   });
   const fake = fakeProvider();
   const debateCall = (req: ModelRequest) =>
-    /^(Round \d+ of|Write the synthesis|Reply with JSON only: \{"summary": string, "checks")/.test(lastText(req));
+    /^(Round \d+ of|Write the synthesis|Reply with JSON only: \{"summary": string, "checks")/.test(
+      lastText(req),
+    );
   server = await startTestServer({
     modelProvider: { kind: "fake", stream: (req) => (debateCall(req) ? scripted : fake).stream(req) },
   });
@@ -90,7 +98,8 @@ describe("calibrated debate", () => {
       const { ana, beto, agent, base } = await team();
       const [lia, rui, ze] = [await agent("lia"), await agent("rui"), await agent("ze")];
       // History: in a debate with options and an accepted verdict, Lia was right with 0.9 and Rui wrong with 0.9.
-      script = (c, round) => (round === null ? synthesis("Yes") : position(c.agent === "Lia" ? "Yes" : "No", 0.9));
+      script = (c, round) =>
+        round === null ? synthesis("Yes") : position(c.agent === "Lia" ? "Yes" : "No", 0.9);
       const past = (
         await call(ana, "POST", base, {
           title: "Open on Saturday?",
@@ -155,8 +164,13 @@ describe("calibrated debate", () => {
     async () => {
       const { workspaceId, ana, agent, base } = await team();
       const [lia, rui] = [await agent("lia"), await agent("rui")];
-      const board = await seedChannel(server, workspaceId, { name: "board", visibility: "private", members: [ana] });
-      script = (c, round) => (round === null ? synthesis("Yes") : position(c.agent === "Lia" ? "Yes" : "No", 0.9));
+      const board = await seedChannel(server, workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [ana],
+      });
+      script = (c, round) =>
+        round === null ? synthesis("Yes") : position(c.agent === "Lia" ? "Yes" : "No", 0.9);
       const past = (
         await call(ana, "POST", base, {
           title: "Secret",
@@ -212,12 +226,15 @@ describe("benchmark with the 4th method (calibrated debate)", () => {
   test(
     "the first items build the calibration; the rest run in the four methods, paired",
     async () => {
-      const sim = await startTestServer({ modelProvider: simulatedPanel({ accuracy: 0.5, conformity: 0.7 }) });
+      const sim = await startTestServer({
+        modelProvider: simulatedPanel({ accuracy: 0.5, conformity: 0.7 }),
+      });
       try {
         const owner = await signedIn(sim, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(sim, owner, "Benchmark P1");
         const ids: string[] = [];
-        for (const handle of ["c1", "c2", "c3"]) ids.push((await seedAgent(sim, workspaceId, owner, handle)).id);
+        for (const handle of ["c1", "c2", "c3"])
+          ids.push((await seedAgent(sim, workspaceId, owner, handle)).id);
         const r = await runAccuracyBenchmark(sim.deps, {
           workspaceId,
           initiatedBy: owner.user.id,
@@ -237,7 +254,10 @@ describe("benchmark with the 4th method (calibrated debate)", () => {
           expect(i.tokens.calibrated).toBeGreaterThan(0);
         }
         // The calibrated debates keep the table from the calibration items.
-        const rows = await sim.deps.db.select().from(schema.debates).where(eq(schema.debates.style, "calibrated"));
+        const rows = await sim.deps.db
+          .select()
+          .from(schema.debates)
+          .where(eq(schema.debates.style, "calibrated"));
         expect(rows).toHaveLength(20);
         expect(Object.keys(rows[0]?.calibration ?? {}).sort()).toEqual([...ids].sort());
         // Without calibration, the report stays as before (without the 4th method).
@@ -247,7 +267,11 @@ describe("benchmark with the 4th method (calibrated debate)", () => {
           agentIds: ids,
           items: arithmeticItems(4, "p1-plain"),
         });
-        expect(plain).toMatchObject({ calibratedVsDebate: null, recommendedStyle: "standard", calibrationItems: 0 });
+        expect(plain).toMatchObject({
+          calibratedVsDebate: null,
+          recommendedStyle: "standard",
+          calibrationItems: 0,
+        });
         expect(plain.accuracy.calibrated).toBeNull();
       } finally {
         await sim.stop();
@@ -283,7 +307,9 @@ describe("benchmark with the 4th method (calibrated debate)", () => {
       recommendedStyle: "standard",
     });
     // Few items: the rule doesn't decide for a debate.
-    expect(report(many({ vote: false, debate: false, calibrated: true }, 10)).recommendedDefault).toBe("vote");
+    expect(report(many({ vote: false, debate: false, calibrated: true }, 10)).recommendedDefault).toBe(
+      "vote",
+    );
   });
 });
 
@@ -301,7 +327,9 @@ describe("roles", () => {
         if (isCheck(c))
           return JSON.stringify({
             summary: "Checked the spreadsheet.",
-            checks: [{ participant: "A", claim: "12% surplus", verdict: "supported", source: "Quarterly budget" }],
+            checks: [
+              { participant: "A", claim: "12% surplus", verdict: "supported", source: "Quarterly budget" },
+            ],
           });
         if (round === null) return synthesis("cut");
         return c.agent === "Lia"
@@ -333,7 +361,9 @@ describe("roles", () => {
       const open = (await call(beto, "GET", `${base}/${t.id}`)).body;
       expect(open.status).toBe("open");
       expect(open.roles).toHaveLength(2);
-      expect(open.roles.every((r: { speaker: unknown; pseudonym: unknown }) => r.speaker === null)).toBe(true);
+      expect(open.roles.every((r: { speaker: unknown; pseudonym: unknown }) => r.speaker === null)).toBe(
+        true,
+      );
       expect(open.roles.every((r: { pseudonym: unknown }) => typeof r.pseudonym === "string")).toBe(true);
       const shown = open.roles.map((r: { pseudonym: string }) => r.pseudonym);
       expect(shown).toEqual([...shown].sort());
@@ -438,7 +468,8 @@ describe("the person takes part", () => {
       const ctx = await team();
       const { ana, beto, caio, base } = ctx;
       const { t } = await openWithBeto(ctx);
-      const vote = (who: Person, answer: string | null) => call(who, "POST", `${base}/${t.id}/vote`, { answer });
+      const vote = (who: Person, answer: string | null) =>
+        call(who, "POST", `${base}/${t.id}/vote`, { answer });
       await vote(caio, "Yes");
       await vote(ana, "No");
       let d = (await vote(caio, "b")).body;
@@ -468,21 +499,28 @@ describe("the person takes part", () => {
       let d = (await role(caio, "devil")).body;
       expect(d.speakers).toContainEqual({ type: "person", id: caio.user.id });
       expect([...d.waitingUserIds].sort()).toEqual([beto.user.id, caio.user.id].sort());
-      expect(d.roles).toContainEqual({ speaker: { type: "person", id: caio.user.id }, pseudonym: null, role: "devil" });
-      const post = (await call(caio, "POST", `${base}/${t.id}/posts`, { body: "Against", answer: "No" })).body;
+      expect(d.roles).toContainEqual({
+        speaker: { type: "person", id: caio.user.id },
+        pseudonym: null,
+        role: "devil",
+      });
+      const post = (await call(caio, "POST", `${base}/${t.id}/posts`, { body: "Against", answer: "No" }))
+        .body;
       expect(post.kind).toBe("speaker");
       // Beto changes his mind: debater again is the default (no entry).
       await role(beto, "devil");
       d = (await role(beto, "debater")).body;
-      expect(d.roles.some((r: { speaker: { id: string } | null }) => r.speaker?.id === beto.user.id)).toBe(false);
+      expect(d.roles.some((r: { speaker: { id: string } | null }) => r.speaker?.id === beto.user.id)).toBe(
+        false,
+      );
       await call(beto, "POST", `${base}/${t.id}/posts`, { body: "Yes from me", answer: "Yes" });
       await settle();
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       // Round 0: Ari (Yes), Bia (No), Beto (Yes) vote; Caio, the devil, doesn't.
       expect(d.track.roundLimit[0]?.majority).toMatchObject({ total: 3, winner: "Yes" });
-      expect(d.posts.find((p: { author: { id: string } | null }) => p.author?.id === caio.user.id)?.body).toBe(
-        "Against",
-      );
+      expect(
+        d.posts.find((p: { author: { id: string } | null }) => p.author?.id === caio.user.id)?.body,
+      ).toBe("Against");
     },
     SERVER_TEST_MS,
   );
@@ -498,7 +536,9 @@ describe("the person takes part", () => {
       await settle();
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(d.status).toBe("done");
-      expect(errorOf(await call(beto, "POST", `${base}/${t.id}/role`, { role: "devil" }))).toBe("debate.closed");
+      expect(errorOf(await call(beto, "POST", `${base}/${t.id}/role`, { role: "devil" }))).toBe(
+        "debate.closed",
+      );
     },
     SERVER_TEST_MS,
   );
@@ -531,7 +571,8 @@ describe("the person takes part", () => {
       const ctx = await team();
       const { ana, beto, base } = ctx;
       const { t } = await openWithBeto(ctx);
-      const comment = (await call(ana, "POST", `${base}/${t.id}/posts`, { body: "Remember the holiday" })).body;
+      const comment = (await call(ana, "POST", `${base}/${t.id}/posts`, { body: "Remember the holiday" }))
+        .body;
       const p = (
         await call(beto, "POST", `${base}/${t.id}/posts`, {
           body: "I agree with Ana",
@@ -572,11 +613,12 @@ async function doneWithDestinations(ctx: Team, channelId?: string) {
   return { t, a, b };
 }
 
-const hashOf = (d: DebateDestination) => payloadHash(`debate_destination:${d.kind}`, { title: d.title, body: d.body });
+const hashOf = (d: DebateDestination) =>
+  payloadHash(`debate_destination:${d.kind}`, { title: d.title, body: d.body });
 const pageTitles = async (who: Person, workspaceId: string) =>
-  ((await call(who, "GET", `${ws(workspaceId)}/wiki/pages`)).body.pages as { title: string; slug: string }[]).map(
-    (p) => p,
-  );
+  (
+    (await call(who, "GET", `${ws(workspaceId)}/wiki/pages`)).body.pages as { title: string; slug: string }[]
+  ).map((p) => p);
 
 describe("the verdict becomes a wiki page or an issue only on approval", () => {
   test(
@@ -606,7 +648,9 @@ describe("the verdict becomes a wiki page or an issue only on approval", () => {
       await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" });
       // Who doesn't run the debate doesn't approve; another proposal's hash doesn't approve.
       expect((await approve(beto, wiki.id, { payloadHash: wiki.payloadHash })).status).toBe(403);
-      expect(errorOf(await approve(ana, wiki.id, { payloadHash: "other" }))).toBe("debate.destination_changed");
+      expect(errorOf(await approve(ana, wiki.id, { payloadHash: "other" }))).toBe(
+        "debate.destination_changed",
+      );
       // Two clicks at once: a single page.
       const both = await Promise.all([
         approve(ana, wiki.id, { payloadHash: wiki.payloadHash, title: "Saturdays" }),
@@ -673,7 +717,9 @@ describe("the verdict becomes a wiki page or an issue only on approval", () => {
         ),
       ).toBe("debate.vetoed");
       expect(
-        errorOf(await call(ana, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "X", body: "Y" })),
+        errorOf(
+          await call(ana, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "X", body: "Y" }),
+        ),
       ).toBe("debate.vetoed");
     },
     SERVER_TEST_MS,
@@ -693,15 +739,21 @@ describe("the verdict becomes a wiki page or an issue only on approval", () => {
               ],
             })
           : position("Yes");
-      const t = (await call(ana, "POST", base, { title: "Q", goal: "G", agentIds: [a.id, b.id], rounds: 0 })).body;
+      const t = (await call(ana, "POST", base, { title: "Q", goal: "G", agentIds: [a.id, b.id], rounds: 0 }))
+        .body;
       await settle();
       await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" });
       let d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       const [o1, o2] = d.destinations as DebateDestination[];
       if (!o1 || !o2) throw new Error("no destinations");
-      await call(ana, "POST", `${base}/${t.id}/destinations/${o1.id}/approve`, { payloadHash: o1.payloadHash });
-      d = (await call(ana, "POST", `${base}/${t.id}/destinations/${o2.id}/approve`, { payloadHash: o2.payloadHash }))
-        .body;
+      await call(ana, "POST", `${base}/${t.id}/destinations/${o1.id}/approve`, {
+        payloadHash: o1.payloadHash,
+      });
+      d = (
+        await call(ana, "POST", `${base}/${t.id}/destinations/${o2.id}/approve`, {
+          payloadHash: o2.payloadHash,
+        })
+      ).body;
       const ids = d.destinations.map((x: DebateDestination) => x.targetId ?? "");
       const rows = await server.deps.db
         .select({ parentId: schema.issues.parentId })
@@ -746,7 +798,8 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
       expect(d.destinations).toEqual([]);
       await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" });
       expect(
-        (await call(ana, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "Cut", body: "x" })).status,
+        (await call(ana, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "Cut", body: "x" }))
+          .status,
       ).toBe(403);
       // Forced in the database: the approval refuses all the same.
       const forced: DebateDestination = {
@@ -758,9 +811,14 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
         proposedBy: { type: "person", id: ana.user.id },
         payloadHash: payloadHash("debate_destination:wiki", { title: "Cut", body: "x" }),
       };
-      await server.deps.db.update(schema.debates).set({ destinations: [forced] }).where(eq(schema.debates.id, t.id));
+      await server.deps.db
+        .update(schema.debates)
+        .set({ destinations: [forced] })
+        .where(eq(schema.debates.id, t.id));
       const approveForced = (who: Person) =>
-        call(who, "POST", `${base}/${t.id}/destinations/${forced.id}/approve`, { payloadHash: forced.payloadHash });
+        call(who, "POST", `${base}/${t.id}/destinations/${forced.id}/approve`, {
+          payloadHash: forced.payloadHash,
+        });
       expect((await approveForced(ana)).status).toBe(403);
       expect((await pageTitles(ana, workspaceId)).some((p) => p.title === "Cut")).toBe(false);
       // Beto isn't in the channel: everything 404, as if the debate didn't exist.
@@ -769,10 +827,13 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
         expect((await call(who, "POST", `${base}/${t.id}/role`, { role: "devil" })).status).toBe(404);
         expect((await call(who, "POST", `${base}/${t.id}/veto`, { reason: "no" })).status).toBe(404);
         expect(
-          (await call(who, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "a", body: "b" })).status,
+          (await call(who, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "a", body: "b" }))
+            .status,
         ).toBe(404);
         expect((await approveForced(who)).status).toBe(404);
-        expect((await call(who, "POST", `${base}/${t.id}/destinations/${forced.id}/refuse`)).status).toBe(404);
+        expect((await call(who, "POST", `${base}/${t.id}/destinations/${forced.id}/refuse`)).status).toBe(
+          404,
+        );
       };
       await outsider(beto);
       // Caio was in the channel and left it: the same as never having been.
@@ -780,11 +841,16 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(
-          and(eq(schema.channelMemberships.channelId, secret), eq(schema.channelMemberships.memberId, caio.user.id)),
+          and(
+            eq(schema.channelMemberships.channelId, secret),
+            eq(schema.channelMemberships.memberId, caio.user.id),
+          ),
         );
       await outsider(caio);
       d = (await call(ana, "POST", `${base}/${t.id}/vote`, { answer: "cut" })).body;
-      expect(d.peopleVotes.map((v: { userId: string }) => v.userId).sort()).toEqual([ana.user.id, caio.user.id].sort());
+      expect(d.peopleVotes.map((v: { userId: string }) => v.userId).sort()).toEqual(
+        [ana.user.id, caio.user.id].sort(),
+      );
       expect(betoWs.frames.some((f) => JSON.stringify(f).includes(t.id))).toBe(false);
       betoWs.close();
     },
@@ -796,7 +862,11 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
     async () => {
       const { ana, agent, base, workspaceId } = await team();
       const [lia, vera] = [await agent("lia"), await agent("vera")];
-      const board = await seedChannel(server, workspaceId, { name: "board", visibility: "private", members: [ana] });
+      const board = await seedChannel(server, workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [ana],
+      });
       const page = async (title: string, body: string, access?: object) => {
         const made = (await call(ana, "POST", `${ws(workspaceId)}/wiki/pages`, { title, body })).body;
         if (access) await call(ana, "PUT", `${ws(workspaceId)}/wiki/pages/${made.slug}/access`, { access });
@@ -808,7 +878,10 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
         userIds: [ana.user.id],
         agentIds: [],
       });
-      await page("Salaries board", "Board salaries rise 20% next year.", { kind: "channel", channelId: board });
+      await page("Salaries board", "Board salaries rise 20% next year.", {
+        kind: "channel",
+        channelId: board,
+      });
       const trashed = await page("Salaries trashed", "The bonus pool is 500000.");
       await call(ana, "DELETE", `${ws(workspaceId)}/wiki/pages/${trashed.slug}`);
       calls.length = 0;
@@ -877,7 +950,9 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
       for (const id of [a.id, b.id, v.id]) expect(json).not.toContain(id);
       for (const p of seen.posts) expect(p.author?.type === "agent").toBe(false);
       const frames = socket.frames
-        .map((f) => f.event as { type?: string; debate?: { id: string; roles?: unknown; pseudonyms?: unknown } })
+        .map(
+          (f) => f.event as { type?: string; debate?: { id: string; roles?: unknown; pseudonyms?: unknown } },
+        )
         .filter((e) => e.type === "debate.updated" && e.debate?.id === t.id);
       expect(frames.length).toBeGreaterThan(0);
       for (const e of frames) {
@@ -913,11 +988,16 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
       await settle();
       // The events reach the socket after the work settles: wait for the one that closes the debate.
       await socket.next(
-        (f) => isEvent(f, "debate.updated") && (f.event as { debate?: { status?: string } }).debate?.status === "done",
+        (f) =>
+          isEvent(f, "debate.updated") &&
+          (f.event as { debate?: { status?: string } }).debate?.status === "done",
       );
       const lists = socket.frames
-        .map((f) => f.event as { type?: string; debate?: { id: string; phase: string; engagedAgentIds: string[] } })
-        .filter((e) => e.type === "debate.updated" && e.debate?.id === t.id && e.debate.phase === "debating")
+        .map(
+          (f) =>
+            f.event as { type?: string; debate?: { id: string; phase: string; engagedAgentIds: string[] } },
+        )
+        .filter((e) => e.type === "debate.updated" && e.debate?.id === t.id && e.debate?.phase === "debating")
         .map((e) => [...(e.debate?.engagedAgentIds ?? [])].sort());
       expect(lists.length).toBeGreaterThan(0);
       const table = [lia.id, rui.id, vera.id].sort();

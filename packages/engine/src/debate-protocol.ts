@@ -10,9 +10,9 @@ import type {
   DebateDestinationDraft,
   DebateEndReason,
   DebateEvidenceCheck,
-  DebateRole,
   DebateMajority,
   DebateMajorityGroup,
+  DebateRole,
   DebateSynthesis,
 } from "@vanr/contract";
 
@@ -299,7 +299,11 @@ export function parseDestinations(v: unknown): DebateDestinationDraft[] | undefi
   return v
     .flatMap((d): DebateDestinationDraft[] => {
       if (!isRecord(d)) return [];
-      if ((d.kind !== "wiki" && d.kind !== "issue") || typeof d.title !== "string" || typeof d.body !== "string")
+      if (
+        (d.kind !== "wiki" && d.kind !== "issue") ||
+        typeof d.title !== "string" ||
+        typeof d.body !== "string"
+      )
         return [];
       const title = d.title.trim().slice(0, DESTINATION_TITLE_MAX);
       const body = d.body.trim().slice(0, DESTINATION_BODY_MAX);
@@ -473,7 +477,8 @@ export const CALIBRATION_BINS = 5;
 /** Weight of the stated confidence when its band has little history (pseudo-observations). */
 export const CALIBRATION_PRIOR = 4;
 
-const binOf = (confidence: number) => Math.min(CALIBRATION_BINS - 1, Math.floor(confidence * CALIBRATION_BINS));
+const binOf = (confidence: number) =>
+  Math.min(CALIBRATION_BINS - 1, Math.floor(confidence * CALIBRATION_BINS));
 
 /** A participant's calibration table from its history (stated confidence, whether it was right). */
 export function calibrationTable(
