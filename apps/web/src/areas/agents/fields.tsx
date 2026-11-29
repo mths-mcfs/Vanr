@@ -33,6 +33,9 @@ export function AppearanceFields({
   const t = useMessages("agents");
   const lookup = useLookup("agents");
   const look = normalizeLook(value);
+  // Shades and a mustache sit over the eyes and the mouth: those rows draw without them, so their options
+  // stay apart.
+  const bare = { ...look, adornment: "none", extra: "none" } as const;
   return (
     <fieldset className="agent-fieldset">
       <legend className="page__heading">{t("appearance.title")}</legend>
@@ -68,7 +71,10 @@ export function AppearanceFields({
                     >
                       <AgentSigil
                         agentId={option}
-                        appearance={{ ...look, [part]: option }}
+                        appearance={{
+                          ...(part === "eyes" || part === "mouth" ? bare : look),
+                          [part]: option,
+                        }}
                         name=""
                         aria-hidden="true"
                         size="lg"

@@ -29,6 +29,12 @@ export const AGENT_ADORNMENTS = [
   "ears",
   "propeller",
   "mortarboard",
+  "beret",
+  "detective",
+  "hardhat",
+  "horns",
+  "sprout",
+  "wizard",
 ] as const;
 export { AGENT_BODIES, AGENT_EXTRAS, AGENT_MOUTHS };
 

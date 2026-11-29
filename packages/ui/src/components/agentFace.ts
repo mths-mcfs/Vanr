@@ -83,6 +83,16 @@ const HEAD: Record<AgentAdornment, FacePart[]> = {
   ears: [patch("M2 5.5V0.5L7.5 4.5Z"), patch("M22 5.5V0.5L16.5 4.5Z")],
   propeller: [line("M12 4V2"), solid("M5.5 0.25L11.25 1V2.5L5.5 3.25ZM18.5 0.25L12.75 1V2.5L18.5 3.25Z")],
   mortarboard: [patch("M3 3L12 0.25L21 3L12 5.75Z"), line("M19 3.5V7.5")],
+  beret: [patch("M4 5L6 1.75H17.5L20.5 3.5L19.5 5Z"), solid(box(11.25, 0, 1.5, 1.75))],
+  detective: [patch("M6 5V1.25L12 0.25L18 1.25V5Z"), line("M1.5 3L6 5M22.5 3L18 5")],
+  hardhat: [patch("M5 5V3L8 0.75H16L19 3V5Z"), line("M2 5H22M12 0.75V5")],
+  horns: [line("M7.5 4L5 2.5V0.5M16.5 4L19 2.5V0.5")],
+  sprout: [
+    line("M12 4V1.75"),
+    patch("M12 1.75L9 0.25L6.5 1.75L9 3Z"),
+    patch("M12 1.75L15 0.25L17.5 1.75L15 3Z"),
+  ],
+  wizard: [line("M4 5H20"), patch("M7.5 5L14 0.25L16.5 5Z")],
 };
 
 /** The parts that draw a look, back to front, so each part covers the ones behind it. */

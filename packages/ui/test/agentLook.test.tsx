@@ -103,7 +103,7 @@ describe("randomLook", () => {
       body: "round",
       eyes: "visor",
       mouth: "cat",
-      adornment: "mortarboard",
+      adornment: "wizard",
       extra: "scarf",
     });
   });

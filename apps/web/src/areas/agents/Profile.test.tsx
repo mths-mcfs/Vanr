@@ -331,6 +331,25 @@ describe("the agent's settings", () => {
     expect(unsaved()).toBe(false);
   });
 
+  test("the eyes and mouth thumbnails leave out the sunglasses and mustache that would cover them", async () => {
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
+    const part = async (name: string) => within(await screen.findByRole("group", { name }));
+    const paths = (element: Element) => [...element.querySelectorAll("path")].map((p) => p.getAttribute("d"));
+    const preview = () => screen.getByRole("img", { name: "How the agent looks" });
+    const bare = new Set(paths(await screen.findByRole("img", { name: "How the agent looks" })));
+    const face = await part("Face and neck");
+    await app.user.click(face.getByRole("button", { name: "Sunglasses" }));
+    const shades = paths(preview()).filter((d) => !bare.has(d));
+    await app.user.click(face.getByRole("button", { name: "Mustache" }));
+    const mustache = paths(preview()).filter((d) => !bare.has(d));
+    expect(shades.length > 0 && mustache.length > 0).toBe(true);
+    for (const row of ["Eyes", "Mouth"]) {
+      for (const button of (await part(row)).getAllByRole("button")) {
+        expect(paths(button).some((d) => shades.includes(d) || mustache.includes(d))).toBe(false);
+      }
+    }
+  });
+
   test("Shuffle gives the agent another look", async () => {
     const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
     const preview = await screen.findByRole("img", { name: "How the agent looks" });
