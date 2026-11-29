@@ -190,9 +190,13 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     await removeMember(db, { workspaceId: me.workspaceId, actorId: me.userId, target, at: now() });
     // Whoever left loses their open connections, live wiki pages included, before anything else is sent.
     hub.dropUser(me.workspaceId, target);
-    await wikiLive.recheckUser(me.workspaceId, target);
-    // The debates whose round waited on them go on without them.
-    await releaseSeats(c.get("deps"), { workspaceId: me.workspaceId, userId: target });
+    try {
+      await wikiLive.recheckUser(me.workspaceId, target);
+    } finally {
+      // The debates whose round waited on them go on without them, also when the recheck failed: a retried
+      // removal is a 404 that never gets here.
+      await releaseSeats(c.get("deps"), { workspaceId: me.workspaceId, userId: target });
+    }
     return c.body(null, 204);
   });
 
