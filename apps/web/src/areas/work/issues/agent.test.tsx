@@ -266,8 +266,11 @@ describe("an issue from a conversation", () => {
       said({ id: "msg_root", body: "Restock the matte card", replyCount: 1 }),
       said({ id: "msg_reply", body: "* Ask for quotes", threadId: "msg_root" }),
     );
-    server.force("createIssue", { kind: "error", status: 503, code: "unavailable" }, 1, (params) =>
-      typeof params.parentId === "string",
+    server.force(
+      "createIssue",
+      { kind: "error", status: 503, code: "unavailable" },
+      1,
+      (params) => typeof params.parentId === "string",
     );
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/channel/ch_general",
