@@ -1191,7 +1191,8 @@ async function reviewPair(deps: AppDeps, row: DebateRow): Promise<{ debate: stri
     .from(debatePosts)
     .where(and(eq(debatePosts.debateId, row.id), eq(debatePosts.round, 0), eq(debatePosts.kind, "turn")))
     .orderBy(asc(debatePosts.createdAt));
-  const first = opening.find((p) => p.author?.id === lead) ?? opening.find((p) => p.meta.role !== "devil");
+  const debaters = opening.filter((p) => p.meta.role !== "devil");
+  const first = debaters.find((p) => p.author?.id === lead) ?? debaters[0];
   const single = first ? singleAnswer(first) : "";
   if (!debate || !single) throw conflict("debate.review_unavailable", "This debate has nothing to compare");
   return { debate, single };

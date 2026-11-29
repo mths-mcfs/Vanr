@@ -1556,6 +1556,19 @@ async function checkerTurn(
       .where(eq(agents.id, agentId))
       .for("share");
     if (!author || author.archivedAt) return null;
+    const [already] = await tx
+      .select({ id: debatePosts.id })
+      .from(debatePosts)
+      .where(
+        and(
+          eq(debatePosts.debateId, row.id),
+          eq(debatePosts.round, row.round),
+          eq(debatePosts.kind, "check"),
+          sql`${debatePosts.author}->>'id' = ${agentId}`,
+        ),
+      )
+      .limit(1);
+    if (already) return null;
     const [post] = await tx
       .insert(debatePosts)
       .values({

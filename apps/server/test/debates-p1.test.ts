@@ -473,6 +473,79 @@ describe("roles", () => {
   );
 
   test(
+    "with the lead as devil's advocate, the blind review compares a debater's opening answer",
+    async () => {
+      const { ana, agent, base } = await team();
+      const [devil, debater] = [await agent("dora"), await agent("dino")];
+      script = (c, round) =>
+        round === null ? synthesis("Yes") : position(c.agent === "Dora" ? "No" : "Yes");
+      const t = (
+        await call(ana, "POST", base, {
+          title: "Devil leads",
+          goal: "Decide",
+          agentIds: [devil.id, debater.id],
+          rounds: 0,
+          options: ["Yes", "No"],
+          roles: [{ speaker: { type: "agent", id: devil.id }, role: "devil" }],
+        })
+      ).body;
+      await settle();
+      const review = (await call(ana, "GET", `${base}/${t.id}/review`)).body;
+      const texts = [review.a, review.b].join("\n");
+      expect(texts).toContain("I argue for Yes.");
+      expect(texts).not.toContain("I argue for No.");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a check another run already posted for the round isn't posted twice",
+    async () => {
+      const { ana, agent, base } = await team();
+      const [checker, debater] = [await agent("cleo"), await agent("dani")];
+      script = (c, round) => {
+        if (!isCheck(c)) return round === null ? synthesis("Yes") : position("Yes");
+        const answer = JSON.stringify({ summary: "ok", checks: [] });
+        return (async () => {
+          const [row] = await server.deps.db
+            .select({ id: schema.debates.id })
+            .from(schema.debates)
+            .where(eq(schema.debates.title, "One check"));
+          const debateId = row?.id ?? "";
+          await server.deps.db.insert(schema.debatePosts).values({
+            id: `dpost_other_${debateId}`,
+            debateId,
+            createdAt: new Date(),
+            author: { type: "agent", id: checker.id },
+            kind: "check",
+            round: 0,
+            body: "posted by another run",
+            meta: { role: "checker" },
+          });
+          return answer;
+        })() as unknown as string;
+      };
+      const t = (
+        await call(ana, "POST", base, {
+          title: "One check",
+          goal: "Decide",
+          agentIds: [debater.id, checker.id],
+          rounds: 0,
+          options: ["Yes", "No"],
+          roles: [{ speaker: { type: "agent", id: checker.id }, role: "checker" }],
+        })
+      ).body;
+      await settle();
+      const checks = await server.deps.db
+        .select()
+        .from(schema.debatePosts)
+        .where(and(eq(schema.debatePosts.debateId, t.id), eq(schema.debatePosts.kind, "check")));
+      expect(checks).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "with a checker first at the table, the blind review compares a debater's opening answer",
     async () => {
       const { ana, agent, base } = await team();
