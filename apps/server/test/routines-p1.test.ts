@@ -1425,4 +1425,34 @@ describe("review round 3", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "a PATCH that publishes the draft it opened needs the version it opened",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const r = await create({ trigger: { kind: "webhook" } });
+      const d = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Drafted" })).draft;
+      const res = await call(ana, "PATCH", routine(r.id), { name: "Renamed", draftRevision: d.revision });
+      expect([res.status, res.body.error?.code]).toEqual([409, "routine.changed"]);
+      expect((await listed(ana, r.id))?.draft?.revision).toBe(d.revision);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a PATCH that publishes the draft it opened with a partial body starts from that draft",
+    async () => {
+      const { ana, routine, create, listed } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "Published" });
+      const d = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Drafted" })).draft;
+      ok(await call(ana, "PATCH", routine(r.id), { name: "Renamed", version: 1, draftRevision: d.revision }));
+      expect(await listed(ana, r.id)).toMatchObject({
+        version: 2,
+        name: "Renamed",
+        prompt: "Drafted",
+        draft: null,
+      });
+    },
+    SERVER_TEST_MS,
+  );
 });

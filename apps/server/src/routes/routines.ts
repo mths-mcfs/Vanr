@@ -452,8 +452,10 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
     const { version, draftRevision, active, ...fields } = await readJson(c, routinePatch);
     const draft = draftRevision !== undefined;
-    return lockedEdit(c, { version, draftRevision, draft }, async (scoped, row, me, kept) => {
-      const content = kept(merged(contentOf(row), fields));
+    // Publishing the draft it opened needs the version it opened (none: 0, which never matches), and starts from it.
+    const opened = { version: draft ? (version ?? 0) : version, draftRevision, draft };
+    return lockedEdit(c, opened, async (scoped, row, me, kept) => {
+      const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
       // The screen sends the triggers on every publication: only different triggers start the series again (the
       // `count` and a "once" that already ran stay as they were).
       const sent = triggersFrom(fields);
