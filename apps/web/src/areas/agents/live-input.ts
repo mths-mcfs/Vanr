@@ -73,7 +73,8 @@ export function applyLive(view: LiveView, event: AnyRealtimeEvent, agentId: stri
     case "live_view.dialog": {
       const p = event.payload;
       if (p.agentId !== agentId) return view;
-      return { ...view, dialog: p.dialog };
+      // The server sends a dialog only to whom it just checked: the view is live again.
+      return { ...view, dialog: p.dialog, unavailable: null };
     }
     case "live_view.ended": {
       const p = event.payload;

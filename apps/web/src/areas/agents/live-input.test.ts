@@ -98,3 +98,10 @@ test("a frame, a dialog that comes and goes, and a closed browser takes the dial
     applyLive(v, ev("live_view.unavailable", { agentId: "a", reason: "offline" }), "a").unavailable,
   ).toBe("offline");
 });
+
+test("a dialog after a failed check shows: the server sends it only to whom it just checked", () => {
+  const dialog = { id: "dlg_2", type: "confirm" as const, message: "Delete the account?" };
+  let v = applyLive(EMPTY_VIEW, ev("live_view.unavailable", { agentId: "a", reason: "unavailable" }), "a");
+  v = applyLive(v, ev("live_view.dialog", { agentId: "a", dialog }), "a");
+  expect([v.dialog?.id, v.unavailable]).toEqual(["dlg_2", null]);
+});

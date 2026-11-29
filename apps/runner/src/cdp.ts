@@ -841,6 +841,8 @@ export class CdpBrowser implements BrowserDriver {
 
   /** Shows whoever watches the first dialog in the queue, or none. */
   private showDialog(s: Session) {
+    // A closing Chrome still reports dialogs after its stream ended: they no longer go out.
+    if (this.sessions.get(s.agent.id) !== s) return;
     const d = s.asking[0];
     const dialog = d
       ? {

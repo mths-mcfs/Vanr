@@ -1451,7 +1451,7 @@ describe("live view regressions", () => {
           runner.send({ type: "live_view.frame", agentId: t.lia.id, data: jpeg(i), width: 1, height: 1 });
         // The newest frame of the burst still arrives once the rate allows: the page may stand still after it.
         await ana.next((f) => isEvent(f, "live_view.frame") && f.event.data === jpeg(49));
-        runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "stopped" });
+        runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "error" });
         await ana.event("live_view.ended");
         const shown = ana.frames.filter((f) => isEvent(f, "live_view.frame")).map((f) => f.event.data);
         expect(shown[0]).toBe(jpeg(0));
@@ -1834,17 +1834,18 @@ describe("live view", () => {
       const ended = (reason: string) =>
         ana.next((f) => isEvent(f, "live_view.ended") && f.event.reason === reason, 2000);
 
-      // The stream stops while the dialog's check runs: the runner sends it again when the stream restarts.
+      // The stream fails while the dialog's check runs: the runner sends it again when the stream restarts.
       afterRoleRead(() =>
-        onLiveViewStreamEnded(server.deps, paired.runnerId, { agentId: t.lia.id, reason: "stopped" }),
+        onLiveViewStreamEnded(server.deps, paired.runnerId, { agentId: t.lia.id, reason: "error" }),
       );
       runner.send(dialog("dlg_queued"));
-      await ended("stopped");
+      await ended("error");
       // Chrome reports a dialog while the browser closes, after the runner sent the end.
       runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "closed" });
       runner.send(dialog("dlg_late"));
       runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "error" });
       await ended("error");
+      await ended("closed");
 
       // The stream starts again: its dialogs go out again.
       ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
@@ -1853,6 +1854,121 @@ describe("live view", () => {
       await ana.next((f) => isEvent(f, "live_view.dialog") && JSON.stringify(f).includes("dlg_after"));
       expect(ana.frames.filter((f) => isEvent(f, "live_view.dialog"))).toEqual([]);
       ana.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a stop that answers an older stream doesn't end the one resumed after it: its dialog still shows",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(t.lia.id, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      // Ana leaves; after the grace the server asks for a stop. She comes back before the runner answers it.
+      ana.send({ type: "live_view.unsubscribe", agentId: t.lia.id });
+      await runner.request("live_view.stop");
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      runner.send({ type: "live_view.stream_ended", agentId: t.lia.id, reason: "stopped" });
+      runner.send({
+        type: "live_view.dialog",
+        agentId: t.lia.id,
+        dialog: { id: "dlg_7", type: "confirm", message: "Leave the page?" },
+      });
+      expect((await ana.event("live_view.dialog", 2000)).event.dialog).toMatchObject({ id: "dlg_7" });
+      ana.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a check that never ends holds back only its own dialog: the next one still shows",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(t.lia.id, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
+      await runner.request("live_view.start");
+      afterRoleRead(() => new Promise(() => {}));
+      for (const id of ["dlg_stuck", "dlg_next"])
+        runner.send({
+          type: "live_view.dialog",
+          agentId: t.lia.id,
+          dialog: { id, type: "confirm", message: id },
+        });
+      expect((await ana.event("live_view.unavailable", 8000)).event).toMatchObject({ reason: "unavailable" });
+      expect((await ana.event("live_view.dialog", 8000)).event.dialog).toMatchObject({ id: "dlg_next" });
+      ana.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: who starts watching gets the open dialog only after a check that started once they joined",
+    async () => {
+      const t = await team();
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      const mia = (await agent(t, t.ana.user.id, "mia")).id;
+      await lend(mia, paired.runnerId);
+      const ana = await TestSocket.open(t.ana.browser, t.workspaceId);
+      ana.send({ type: "live_view.subscribe", agentId: mia });
+      await runner.request("live_view.start");
+      const admin = async (name: string) => {
+        const who = await signedIn(server, name, email(name.toLowerCase()));
+        await joinWorkspace(server.deps.db, {
+          workspaceId: t.workspaceId,
+          userId: who.user.id,
+          name,
+          role: "admin",
+        });
+        return { who, socket: await TestSocket.open(who.browser, t.workspaceId) };
+      };
+      const demote = (userId: string) =>
+        server.deps.db
+          .update(schema.members)
+          .set({ role: "member" })
+          .where(and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, userId)));
+      const pin = (id: string) => ({
+        type: "live_view.dialog",
+        agentId: mia,
+        dialog: { id, type: "prompt", message: `PIN ${id}` },
+      });
+      const leaked = async (socket: TestSocket, id: string) => {
+        expect((await socket.event("live_view.unavailable", 2000)).event).toMatchObject({
+          reason: "forbidden",
+        });
+        socket.send({ type: "ping" });
+        await socket.next((f) => f.type === "pong");
+        return socket.frames.some((f) => JSON.stringify(f).includes(`PIN ${id}`));
+      };
+
+      // Eva's subscribe read her role (admin); she is demoted and the page asks for a PIN before she joins.
+      const eva = await admin("Eva");
+      afterRoleRead(async () => {
+        await demote(eva.who.user.id);
+        runner.send(pin("dlg_a"));
+        await ana.next((f) => isEvent(f, "live_view.dialog") && JSON.stringify(f).includes("dlg_a"));
+      });
+      eva.socket.send({ type: "live_view.subscribe", agentId: mia });
+      expect(await leaked(eva.socket, "dlg_a")).toBe(false);
+
+      // Finn joins while the PIN's check runs (it read only Ana), and is demoted before it ends.
+      const finn = await admin("Finn");
+      afterRoleRead(async () => {
+        finn.socket.send({ type: "live_view.subscribe", agentId: mia });
+        await finn.socket.event("live_view.status");
+        await demote(finn.who.user.id);
+      });
+      runner.send(pin("dlg_b"));
+      expect(await leaked(finn.socket, "dlg_b")).toBe(false);
+      for (const socket of [ana, eva.socket, finn.socket]) socket.close();
     },
     SERVER_TEST_MS,
   );
