@@ -1,6 +1,3 @@
-// Debates P1, ported from the source system's tests: the calibrated debate, the roles (devil's advocate and checker),
-// the person at the table (vote, role, veto) and the verdict's destinations on approval, with the attacks on private
-// channels, restricted wiki pages and anonymity. The model provider is scripted per agent (by the name in the system).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { DebateDestination } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -75,7 +72,6 @@ async function team() {
 }
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** The seated person passes their turn every round until the debate closes. */
 async function passUntilDone(who: Person, base: string, id: string) {
   for (let i = 0; i < 12; i++) {
     const d = (await call(who, "GET", `${base}/${id}`)).body;
@@ -97,7 +93,6 @@ describe("calibrated debate", () => {
     async () => {
       const { ana, beto, agent, base } = await team();
       const [lia, rui, ze] = [await agent("lia"), await agent("rui"), await agent("ze")];
-      // History: in a debate with options and an accepted verdict, Lia was right with 0.9 and Rui wrong with 0.9.
       script = (c, round) =>
         round === null ? synthesis("Yes") : position(c.agent === "Lia" ? "Yes" : "No", 0.9);
       const past = (
@@ -130,7 +125,6 @@ describe("calibrated debate", () => {
         })
       ).body;
       await settle();
-      // Beto sits at the table and hasn't answered: the debate stays anonymous.
       const open = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(open.status).toBe("open");
       expect(open.style).toBe("calibrated");
@@ -147,7 +141,6 @@ describe("calibrated debate", () => {
       for (const c of r1) {
         expect(c.system).not.toContain("# Your starting angle");
         expect(c.system).toContain("Weigh positions by calibrated confidence");
-        // Lia: (1 + 0.9·4)/(1 + 4) = 0.92; Rui: (0 + 0.9·4)/(1 + 4) = 0.72; Ze without history stays at 0.9.
         expect(c.system).toContain("calibrated 0.92");
         expect(c.system).toContain("calibrated 0.72");
       }
@@ -198,9 +191,7 @@ describe("calibrated debate", () => {
         await settle();
         return (await call(ana, "GET", `${base}/${d.id}`)).body;
       };
-      // Outside the channel: nothing of the private debate goes into the calibration.
       expect((await open()).calibration).toEqual({});
-      // In the same channel: its readers read that debate, so it counts.
       expect((await open(board)).calibration?.[lia.id]).toBeDefined();
     },
     SERVER_TEST_MS,
@@ -253,14 +244,12 @@ describe("benchmark with the 4th method (calibrated debate)", () => {
           expect(typeof i.calibrated).toBe("boolean");
           expect(i.tokens.calibrated).toBeGreaterThan(0);
         }
-        // The calibrated debates keep the table from the calibration items.
         const rows = await sim.deps.db
           .select()
           .from(schema.debates)
           .where(eq(schema.debates.style, "calibrated"));
         expect(rows).toHaveLength(20);
         expect(Object.keys(rows[0]?.calibration ?? {}).sort()).toEqual([...ids].sort());
-        // Without calibration, the report stays as before (without the 4th method).
         const plain = await runAccuracyBenchmark(sim.deps, {
           workspaceId,
           initiatedBy: owner.user.id,
@@ -291,22 +280,18 @@ describe("benchmark with the 4th method (calibrated debate)", () => {
     });
     const many = (k: { vote: boolean; debate: boolean; calibrated: boolean }, count = 40) =>
       Array.from({ length: count }, (_, i) => item(i, k));
-    // Only the calibrated one beats the vote.
     expect(report(many({ vote: false, debate: false, calibrated: true }))).toMatchObject({
       recommendedDefault: "debate",
       recommendedStyle: "calibrated",
     });
-    // The standard one beats the vote and the calibrated one ties it: the standard stays.
     expect(report(many({ vote: false, debate: true, calibrated: true }))).toMatchObject({
       recommendedDefault: "debate",
       recommendedStyle: "standard",
     });
-    // Nobody wins: a vote.
     expect(report(many({ vote: true, debate: true, calibrated: true }))).toMatchObject({
       recommendedDefault: "vote",
       recommendedStyle: "standard",
     });
-    // Few items: the rule doesn't decide for a debate.
     expect(report(many({ vote: false, debate: false, calibrated: true }, 10)).recommendedDefault).toBe(
       "vote",
     );
@@ -357,7 +342,6 @@ describe("roles", () => {
       ).body;
       expect(t.speakers).toHaveLength(4);
       await settle();
-      // Round 0 open (Beto hasn't answered): the checker isn't in the queue; the roles go out with the pseudonym only.
       const open = (await call(beto, "GET", `${base}/${t.id}`)).body;
       expect(open.status).toBe("open");
       expect(open.roles).toHaveLength(2);
@@ -379,7 +363,6 @@ describe("roles", () => {
 
       await passUntilDone(beto, base, t.id);
       const checks = calls.filter(isCheck);
-      // Round 0 and round 1: one check in each, with the wiki page as the source.
       expect(checks).toHaveLength(2);
       expect(checks.every((c) => c.agent === "Vera")).toBe(true);
       expect(checks[0]?.system).toContain("Quarterly budget");
@@ -393,12 +376,10 @@ describe("roles", () => {
 
       const done = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(done.status).toBe("done");
-      // Only Lia votes: the devil and the checker stay out of the majority.
       expect(done.track.roundLimit[0]?.majority).toMatchObject({ total: 1, winner: "cut" });
       const checkPosts = done.posts.filter((p: { kind: string }) => p.kind === "check");
       expect(checkPosts).toHaveLength(2);
       expect(checkPosts.every((p: { author: { id: string } }) => p.author.id === vera.id)).toBe(true);
-      // Closed: the role says who it is.
       expect(done.roles).toContainEqual(
         expect.objectContaining({ speaker: { type: "agent", id: vera.id }, role: "checker" }),
       );
@@ -439,7 +420,6 @@ describe("roles", () => {
   );
 });
 
-/** A debate held in round 0 waiting for Beto (seated), to act on it while open. */
 async function openWithBeto(ctx: Team) {
   const [a, b] = [await ctx.agent("ari"), await ctx.agent("bia")];
   script = (c, round) => (round === null ? synthesis("Yes") : position(c.agent === "Ari" ? "Yes" : "No"));
@@ -478,7 +458,6 @@ describe("the person takes part", () => {
       expect(d.peopleMajority).toMatchObject({ winner: "No", total: 2 });
       d = (await vote(caio, null)).body;
       expect(d.peopleVotes.map((v: { userId: string }) => v.userId)).toEqual([ana.user.id]);
-      // Two votes at once: none is lost.
       await Promise.all([vote(beto, "Yes"), vote(caio, "Yes")]);
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(d.peopleVotes.map((v: { userId: string }) => v.userId).sort()).toEqual(
@@ -507,7 +486,6 @@ describe("the person takes part", () => {
       const post = (await call(caio, "POST", `${base}/${t.id}/posts`, { body: "Against", answer: "No" }))
         .body;
       expect(post.kind).toBe("speaker");
-      // Beto changes his mind: debater again is the default (no entry).
       await role(beto, "devil");
       d = (await role(beto, "debater")).body;
       expect(d.roles.some((r: { speaker: { id: string } | null }) => r.speaker?.id === beto.user.id)).toBe(
@@ -516,7 +494,6 @@ describe("the person takes part", () => {
       await call(beto, "POST", `${base}/${t.id}/posts`, { body: "Yes from me", answer: "Yes" });
       await settle();
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;
-      // Round 0: Ari (Yes), Bia (No), Beto (Yes) vote; Caio, the devil, doesn't.
       expect(d.track.roundLimit[0]?.majority).toMatchObject({ total: 3, winner: "Yes" });
       expect(
         d.posts.find((p: { author: { id: string } | null }) => p.author?.id === caio.user.id)?.body,
@@ -553,7 +530,6 @@ describe("the person takes part", () => {
       expect(errorOf(await veto(beto, "too early"))).toBe("debate.not_done");
       await passUntilDone(beto, base, t.id);
       await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" });
-      // Caio sees the debate, but neither sits at the table nor runs it.
       expect((await veto(caio, "don't like it")).status).toBe(403);
       const d = (await veto(beto, "Sunday's cost is missing")).body;
       expect(d.veto).toMatchObject({ by: beto.user.id, reason: "Sunday's cost is missing" });
@@ -588,7 +564,6 @@ describe("the person takes part", () => {
   );
 });
 
-/** A closed debate whose synthesis proposes a page and an issue. */
 async function doneWithDestinations(ctx: Team, channelId?: string) {
   const [a, b] = [await ctx.agent("dora"), await ctx.agent("eli")];
   script = (_c, round) =>
@@ -632,26 +607,21 @@ describe("the verdict becomes a wiki page or an issue only on approval", () => {
         ["wiki", "proposed"],
         ["issue", "proposed"],
       ]);
-      // The synthesis itself no longer carries them: they live on the debate.
       expect(d.synthesis.structured.destinations).toBeUndefined();
-      // A proposal creates nothing.
       expect((await pageTitles(ana, workspaceId)).some((p) => p.title === "Saturday policy")).toBe(false);
       const [wiki, issue] = d.destinations as DebateDestination[];
       if (!wiki || !issue) throw new Error("no destinations");
       expect(wiki.payloadHash).toBe(hashOf(wiki));
       const approve = (who: Person, id: string, body: object) =>
         call(who, "POST", `${base}/${t.id}/destinations/${id}/approve`, body);
-      // Before the verdict is accepted, no approval.
       expect(errorOf(await approve(ana, wiki.id, { payloadHash: wiki.payloadHash }))).toBe(
         "debate.verdict_not_accepted",
       );
       await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" });
-      // Who doesn't run the debate doesn't approve; another proposal's hash doesn't approve.
       expect((await approve(beto, wiki.id, { payloadHash: wiki.payloadHash })).status).toBe(403);
       expect(errorOf(await approve(ana, wiki.id, { payloadHash: "other" }))).toBe(
         "debate.destination_changed",
       );
-      // Two clicks at once: a single page.
       const both = await Promise.all([
         approve(ana, wiki.id, { payloadHash: wiki.payloadHash, title: "Saturdays" }),
         approve(ana, wiki.id, { payloadHash: wiki.payloadHash, title: "Saturdays" }),
@@ -673,7 +643,6 @@ describe("the verdict becomes a wiki page or an issue only on approval", () => {
         title: "Saturdays",
         targetId: pages[0]?.slug,
       });
-      // Approved twice: refused.
       expect(errorOf(await approve(ana, issue.id, { payloadHash: issue.payloadHash }))).toBe(
         "debate.destination_decided",
       );
@@ -794,14 +763,12 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
       const betoWs = await TestSocket.open(beto.browser, workspaceId);
       let d = (await call(ana, "GET", `${base}/${t.id}`)).body;
       expect(d.status).toBe("done");
-      // A private debate's synthesis proposes no destination (the wiki and the issues the whole workspace reads).
       expect(d.destinations).toEqual([]);
       await call(ana, "POST", `${base}/${t.id}/verdict`, { action: "accept" });
       expect(
         (await call(ana, "POST", `${base}/${t.id}/destinations`, { kind: "wiki", title: "Cut", body: "x" }))
           .status,
       ).toBe(403);
-      // Forced in the database: the approval refuses all the same.
       const forced: DebateDestination = {
         id: "ddest_forced",
         kind: "wiki",
@@ -821,7 +788,6 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
         });
       expect((await approveForced(ana)).status).toBe(403);
       expect((await pageTitles(ana, workspaceId)).some((p) => p.title === "Cut")).toBe(false);
-      // Beto isn't in the channel: everything 404, as if the debate didn't exist.
       const outsider = async (who: Person) => {
         expect((await call(who, "POST", `${base}/${t.id}/vote`, { answer: "keep" })).status).toBe(404);
         expect((await call(who, "POST", `${base}/${t.id}/role`, { role: "devil" })).status).toBe(404);
@@ -836,7 +802,6 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
         );
       };
       await outsider(beto);
-      // Caio was in the channel and left it: the same as never having been.
       expect((await call(caio, "POST", `${base}/${t.id}/vote`, { answer: "keep" })).status).toBe(200);
       await server.deps.db
         .delete(schema.channelMemberships)
@@ -986,7 +951,6 @@ describe("attacks: private channel, restricted pages and anonymity", () => {
         })
       ).body;
       await settle();
-      // The events reach the socket after the work settles: wait for the one that closes the debate.
       await socket.next(
         (f) =>
           isEvent(f, "debate.updated") &&

@@ -92,7 +92,6 @@ export function NewDebateDialog({
   const [goal, setGoal] = useState("");
   const [format, setFormat] = useState<DebateFormat>("decision");
   const [style, setStyle] = useState<DebateStyle>("standard");
-  /** Each seat's role by `agent:<id>` / `person:<id>`; no entry is a debater. */
   const [roles, setRoles] = useState<Record<string, DebateRole>>({});
   const [rounds, setRounds] = useState<string>(DEFAULT_ROUNDS);
   const [deadline, setDeadline] = useState("");
@@ -128,7 +127,6 @@ export function NewDebateDialog({
   const roundCount = rounds === DEFAULT_ROUNDS ? null : Number(rounds);
   const seats = agentIds.length + userIds.length;
   const roleOf = (key: string): DebateRole => roles[key] ?? "debater";
-  // The server's rule: with agents at the table, at least one of them votes.
   const noDebater = agentIds.length > 0 && agentIds.every((id) => roleOf(`agent:${id}`) !== "debater");
   const pickedRoles = [
     ...agentIds.map((id) => ({ speaker: { type: "agent" as const, id }, role: roleOf(`agent:${id}`) })),

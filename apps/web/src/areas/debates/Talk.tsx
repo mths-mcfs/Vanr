@@ -110,7 +110,6 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
   );
 }
 
-/** The checks a checker posted, read through their shape (the post's meta is the server's free field). */
 function checksOf(post: DebatePost): DebateEvidenceCheck[] {
   const raw = post.meta.checks;
   if (!Array.isArray(raw)) return [];

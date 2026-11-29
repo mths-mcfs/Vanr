@@ -150,32 +150,22 @@ const same = (a: ActorRef, b: ActorRef) => a.type === b.type && a.id === b.id;
 export const isAnonymous = (row: Pick<DebateRow, "status">) =>
   row.status === "open" || row.status === "stalled";
 
-// ---- roles ----
-
-/** A speaker's key in `roles` (`agent:<id>`, `person:<id>`). */
 export const speakerKey = (s: ActorRef) => `${s.type}:${s.id}`;
 
-/** A speaker's role (no entry = debater). */
 export const roleOf = (row: Pick<DebateRow, "roles">, s: ActorRef): DebateRole =>
   row.roles[speakerKey(s)] ?? "debater";
 
-/** Who answers in each round: the table minus the checker, which checks after the round closes. */
 export const roundSpeakers = (row: Pick<DebateRow, "roles" | "speakers">) =>
   row.speakers.filter((s) => roleOf(row, s) !== "checker");
 
 const checkerIds = (row: Pick<DebateRow, "roles" | "speakers">) =>
   row.speakers.filter((s) => s.type === "agent" && roleOf(row, s) === "checker").map((s) => s.id);
 
-/** The role a post was written in (saved on the post), or the speaker's role now. */
 const postRole = (post: DebatePostRow, row: Pick<DebateRow, "roles">): DebateRole => {
   const saved = post.meta.role;
   return saved === "devil" || saved === "checker" || saved === "debater" ? saved : roleOf(row, post.author);
 };
 
-/**
- * The roles as they go out. While anonymous an agent's role comes only with its pseudonym and in pseudonym order:
- * with the name or the table's order, the role would say who each participant is.
- */
 function roleEntries(row: DebateRow): Debate["roles"] {
   const anonymous = isAnonymous(row);
   const out: Debate["roles"] = [];
@@ -192,6 +182,16 @@ const pendingPeople = (row: DebateRow) =>
   row.status === "open" && row.phase !== "concluding"
     ? row.pendingSpeakers.filter((s) => s.type === "person").map((s) => s.id)
     : [];
+
+const agentIdsOf = (speakers: readonly ActorRef[]) =>
+  speakers.filter((s) => s.type === "agent").map((s) => s.id);
+
+function engagedAgents(row: DebateRow): string[] {
+  if (row.status !== "open") return [];
+  if (row.phase === "concluding") return [leadOf(row)].filter((x): x is string => !!x);
+  if (row.phase !== "debating") return [];
+  return agentIdsOf(isAnonymous(row) ? row.speakers : row.pendingSpeakers);
+}
 
 /**
  * The stall as it goes out. While anonymous, a stalled turn in a round names neither the agent nor its pseudonym:
@@ -228,17 +228,7 @@ export function toDebate(row: DebateRow): Debate {
     userIds: row.userIds,
     speakers: row.speakers,
     leadAgentId: row.leadAgentId,
-    // Who is still thinking in this round. It doesn't say whose each post is: they show together, at the end. While
-    // anonymous it is the whole table of agents: one dropping off the list as it answers, or the checker left alone
-    // at the round's end, would tie a pseudonym to an agent.
-    engagedAgentIds:
-      row.status === "open" && row.phase === "debating"
-        ? isAnonymous(row)
-          ? row.speakers.filter((s) => s.type === "agent").map((s) => s.id)
-          : row.pendingSpeakers.filter((s) => s.type === "agent").map((s) => s.id)
-        : row.status === "open" && row.phase === "concluding"
-          ? [leadOf(row)].filter((x): x is string => !!x)
-          : [],
+    engagedAgentIds: engagedAgents(row),
     stallInfo: stallOf(row),
     awaitedUserId: waiting[0] ?? null,
     waitingUserIds: waiting,
@@ -360,12 +350,10 @@ export async function visibleDebateById(
   return row;
 }
 
-/** A debate of a private channel or a DM: what comes out of it (a wiki page, an issue) the whole workspace would read. */
 export async function isPrivateDebate(db: Db, row: DebateRow): Promise<boolean> {
   return (await audience(db, row)) !== "workspace";
 }
 
-/** A proposed destination, with the hash of the proposal the person approves. */
 export function newDestination(d: DebateDestinationDraft, proposedBy: ActorRef): DebateDestination {
   return {
     id: newId("ddest"),
@@ -436,7 +424,6 @@ function votesOf(posts: readonly DebatePostRow[], row: DebateRow, round: number)
     if (p.round !== round || !claim?.key) return [];
     const speaks =
       (p.kind === "turn" && p.author.type === "agent") || (p.kind === "speaker" && p.author.type !== "agent");
-    // The devil's advocate and the checker don't vote (the role at the time of the post, saved on it).
     if (!speaks || !votesInMajority(postRole(p, row))) return [];
     return [
       {
@@ -508,7 +495,6 @@ export async function toDetail(
           row.options,
         )
       : null,
-    // The calibration comes from each agent's track record: while anonymous it would say who is who.
     calibration: isAnonymous(row) ? null : (row.calibration ?? null),
   };
 }
@@ -885,7 +871,6 @@ const claimLine = (claim: DebateClaim | null, calibratedConfidence: number | nul
     ? `answer: ${asData(claim.answer, OPTION_CHARS)}${claim.confidence !== null ? ` (confidence ${claim.confidence}${calibratedConfidence !== null ? `; calibrated ${calibratedConfidence}` : ""})` : ""}\n`
     : "";
 
-/** How the devil's advocate's posts are marked in a prompt. */
 const DEVIL_TAG = ' role="devil\'s advocate; not a vote"';
 
 const checkSchema = z.object({
@@ -894,7 +879,6 @@ const checkSchema = z.object({
   verdict: z.enum(["supported", "refuted", "unverified"]),
   source: z.string(),
 });
-/** The checks a checker's post carries, read through their schema (the saved row is outside data). */
 const checksOf = (post: DebatePostRow): DebateEvidenceCheck[] => {
   const parsed = z.array(checkSchema).safeParse(post.meta.checks);
   return parsed.success ? parsed.data : [];
@@ -960,7 +944,6 @@ export function challengeContext(
   const lines = order.map((p) => {
     const claim = p.claimData;
     const who = p.author.type === "agent" && p.author.id === agentId ? "You" : nameOf(names, p);
-    // Calibrated style: beside the stated confidence, the one calibrated by the agent's track record.
     const cal =
       calibratedStyle && claim && p.author.type === "agent"
         ? calibrated(claim.confidence, row.calibration?.[p.author.id])
@@ -1000,15 +983,11 @@ export interface TurnParts {
   options: string;
   /** The previous round's positions and the comments (`challengeContext`); outside the blind round. */
   context: string;
-  /** The agent's role (the devil's advocate changes the prompt). */
   role?: DebateRole;
-  /** Round 0 lens of the calibrated style (absent outside it). */
   lens?: string;
-  /** Calibrated style: the challenge asks to weigh by calibrated confidence. */
   calibrated?: boolean;
 }
 
-/** What a role adds to the turn's prompt. */
 const ROLE_TEXT: Record<DebateRole, string> = {
   debater: "",
   devil:
@@ -1282,7 +1261,6 @@ async function agentTurn(deps: AppDeps, row: DebateRow, agentId: string): Promis
               context: blind ? "" : challengeContext(posts, row, row.round, agent.id, names),
               role,
               calibrated: calibratedStyle,
-              // Diverse first answers: in the calibrated style each agent starts from a different lens.
               lens: calibratedStyle && blind ? lensesFor(row.id, row.agentIds)[agent.id] : undefined,
             }),
           };
@@ -1347,7 +1325,6 @@ function recordedTurn(output: ClaimOutput | null): CompleteResult {
     : { ok: false, code: "failed", error: "The recorded answer of this turn is unreadable" };
 }
 
-/** A paid call of the debate (a turn, a check) under its claim: an answer is recorded; no answer lets the claim go. */
 async function callClaimed(
   deps: AppDeps,
   row: DebateRow,
@@ -1389,22 +1366,15 @@ async function callClaimed(
   return result;
 }
 
-// ---- the checker ----
-
-/** What the checker reads: the open wiki pages that match what was cited. */
 export const CHECKER_SOURCES = 5;
 export const CHECKER_SOURCE_CHARS = 1500;
 
-/**
- * The wiki pages the checker may quote into the debate, which everyone at the table reads (#173, card A1): open
- * pages only, never one restricted to some people or a channel.
- */
+/** Open pages only: whatever the checker quotes, the whole table reads (#173, card A1, still undecided). */
 const checkerPagesSql = (row: Pick<DebateRow, "workspaceId">) =>
   readablePagesSql({ workspaceId: row.workspaceId });
 
 const escapeLike = (term: string) => term.replace(/[%_\\]/g, "\\$&");
 
-/** Search terms: words of 5+ letters from the answers and the evidence, the most frequent first. */
 export function evidenceTerms(positions: readonly Pick<DebatePostRow, "claimData">[], max = 8): string[] {
   const counts = new Map<string, number>();
   for (const p of positions) {
@@ -1443,7 +1413,6 @@ async function checkerSources(deps: AppDeps, row: DebateRow, terms: readonly str
   return rows.map((r) => ({ title: r.title, excerpt: r.body.slice(0, CHECKER_SOURCE_CHARS) }));
 }
 
-/** The checker's prompt: the round's positions and the sources; it takes no side on the answer. */
 export function checkerPrompt(
   agent: Pick<AgentRow, "name">,
   row: PromptDebate,
@@ -1468,19 +1437,15 @@ export function checkerPrompt(
   };
 }
 
-/**
- * With a checker at the table, the round's evidence is checked before the round decides: its posts open, each
- * checker posts its checks, and `checkedRound` marks the round as checked. The checks go into the next challenge
- * and into the synthesis. A check already posted (a restart in between) isn't paid for again; a checker without
- * balance or that fails doesn't hold the debate up.
- */
+const closingUnchecked = (row: DebateRow | null, round: number): row is DebateRow =>
+  row?.status === "open" &&
+  row.phase !== "concluding" &&
+  row.round === round &&
+  !row.pendingSpeakers.length &&
+  row.checkedRound !== round;
+
 async function checkRound(deps: AppDeps, seen: DebateRow): Promise<boolean> {
-  const stillClosing = (row: DebateRow | null): row is DebateRow =>
-    row?.status === "open" &&
-    row.phase !== "concluding" &&
-    row.round === seen.round &&
-    !row.pendingSpeakers.length &&
-    row.checkedRound !== seen.round;
+  const stillClosing = (row: DebateRow | null): row is DebateRow => closingUnchecked(row, seen.round);
   const opened = await deps.db.transaction(async (tx) => {
     const row = await lockDebate(tx, seen.id);
     return stillClosing(row) ? revealHidden(tx, deps, row.id) : null;
@@ -1494,8 +1459,8 @@ async function checkRound(deps: AppDeps, seen: DebateRow): Promise<boolean> {
   );
   const failed = moved.find((m) => m.status === "rejected");
   if (failed) throw failed.reason;
-  // A live attempt holds a check: the debate waits for it here.
-  if (!moved.every((m) => m.status === "fulfilled" && m.value)) return false;
+  const heldElsewhere = moved.some((m) => m.status === "fulfilled" && !m.value);
+  if (heldElsewhere) return false;
   await changeDebate(deps, seen.id, (fresh) => (stillClosing(fresh) ? { checkedRound: seen.round } : null));
   return true;
 }
@@ -1549,10 +1514,9 @@ async function checkerTurn(
         }));
   if (!result.ok) return true;
   const { summary, checks } = parseChecks(result.text);
-  // Written under the debate's lock while the round still closes: a debate canceled or concluded meanwhile gets none.
   const done = await deps.db.transaction(async (tx) => {
     const locked = await lockDebate(tx, row.id);
-    if (locked?.status !== "open" || locked.phase === "concluding" || locked.round !== row.round) return null;
+    if (!closingUnchecked(locked, row.round)) return null;
     const [post] = await tx
       .insert(debatePosts)
       .values({
@@ -1618,7 +1582,6 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
   let runId: string | null = null;
   // Whether the text is the lead's own (it then signs it while it is still active).
   let leadWrote = false;
-  /** What the lead's synthesis proposes to turn into a wiki page or an issue. */
   let drafts: DebateDestinationDraft[] = [];
   if (lead) {
     const names = await promptNames(deps, row, posts);
@@ -1706,8 +1669,6 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
             break;
           }
     const synthesis = { ...buildSynthesis(fresh, posts, structured, fallback) };
-    // The destinations the lead's synthesis suggests stay proposed: each one becomes a page or an issue only when a
-    // person approves it. A private debate proposes none (a page and an issue are the whole workspace's).
     const proposals =
       lead && signer === lead.id && drafts.length && !privateDebate
         ? drafts.map((d) => newDestination(d, { type: "agent", id: lead.id }))
@@ -1848,11 +1809,8 @@ interface NewDebate {
   options?: string[];
   /** Cap in % of the monthly budget of the cheapest agent at the table. Default: DEBATE_CAP_PCT. */
   spendCapPercent?: number;
-  /** Default `standard`. */
   style?: DebateStyle;
-  /** Roles other than debater; a speaker off the table and a checker that isn't an agent stay out. */
   roles?: { speaker: ActorRef; role: DebateRole }[];
-  /** A ready calibration (the benchmark passes its calibration batch's); without it, the workspace's history. */
   calibration?: Record<string, DebateCalibration>;
   createdBy: ActorRef;
   requesterUserId: string | null;
@@ -1860,14 +1818,8 @@ interface NewDebate {
   origin: Record<string, unknown> | null;
 }
 
-/** Closed debates that go into the calibration history (the latest). */
 export const CALIBRATION_DEBATES = 200;
 
-/**
- * Each agent's calibration from the workspace's history: in closed debates with options, an accepted verdict and no
- * veto, did the agent's final position (as a debater) match the accepted decision? Only debates every reader of the
- * new debate may see go in: the workspace's, a public channel's, or the new debate's own channel.
- */
 export async function historyCalibration(
   deps: AppDeps,
   debate: { workspaceId: string; channelId: string | null },

@@ -105,7 +105,6 @@ describe("the checker's posts", () => {
     expect(inside.getByText(/Participant A: Northpaper delivers in two days\./)).toBeDefined();
     expect(inside.getByText("Source: Suppliers")).toBeDefined();
     expect(inside.getByText("Refuted")).toBeDefined();
-    // A verdict the client doesn't know is dropped, not shown raw.
     expect(inside.queryByText(/not a check/) === null).toBe(true);
   });
 });

@@ -346,7 +346,6 @@ describe("calibrated style: diverse first answers and calibrated confidence", ()
     expect(lensesFor("d1", ids)).toEqual(lenses);
     const orders = new Set(Array.from({ length: 20 }, (_, i) => lensesFor(`d${i}`, ids).a1));
     expect(orders.size).toBeGreaterThan(2);
-    // More agents than lenses: they repeat, without breaking.
     const many = Array.from({ length: LENSES.length + 2 }, (_, i) => `x${i}`);
     expect(Object.keys(lensesFor("d", many)).length).toBe(many.length);
   });
@@ -366,16 +365,13 @@ describe("calibrated style: diverse first answers and calibrated confidence", ()
   });
 
   test("calibrated: the band's hit rate, pulled towards the stated one with little history", () => {
-    // Without history, the stated one.
     expect(calibrated(0.9, undefined)).toBe(0.9);
     expect(calibrated(null, undefined)).toBeNull();
-    // An agent that says 0.9 and is right 2 times in 20: the calibrated one falls near 0.2.
     const overconfident = calibrationTable(
       Array.from({ length: 20 }, (_, i) => ({ confidence: 0.9, correct: i < 2 })),
     );
     expect(calibrated(0.9, overconfident)).toBe(Math.round(((2 + 0.9 * CALIBRATION_PRIOR) / 24) * 100) / 100);
     expect(calibrated(0.9, overconfident)).toBeLessThan(0.3);
-    // Little history barely moves it.
     expect(calibrated(0.9, calibrationTable([{ confidence: 0.9, correct: false }]))).toBe(0.72);
   });
 });
@@ -385,7 +381,6 @@ describe("roles", () => {
     const one = new Map([["a", "x"]]);
     const base = { current: one, previous: null, budgetHit: false };
     expect(afterRound({ ...base, round: 0, roundLimit: 2, dissent: ["y"] })).toEqual({ next: true });
-    // The devil agrees, or there is no challenge round, or round 0 is past: it stops.
     expect(afterRound({ ...base, round: 0, roundLimit: 2, dissent: ["x"] })).toEqual({
       next: false,
       reason: "unanimous",

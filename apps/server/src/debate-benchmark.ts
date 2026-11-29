@@ -3,10 +3,6 @@
 // majority and the debate is the last round's majority. The three come from the same samples, so the difference
 // debate − vote measures only the effect of the challenge rounds (Choi et al., 2025).
 //
-// The 4th method (the calibrated debate): with `calibrationItems`, the first items only build each agent's
-// calibration table (round 0 against the answer key), and each later item also runs in a calibrated debate (lenses
-// in round 0 and calibrated confidence in the challenge), paired with the other three.
-//
 // With the simulated provider (below), the number measures the plumbing and the simulation's model, not an LLM.
 // Every turn is a runtime `complete`.
 //
@@ -122,7 +118,6 @@ export function simulatedPanel(opts: { accuracy: number; conformity: number; see
     const rng = seededRng(`${seed}:${me}:${goal}`);
     const correct = rng() < opts.accuracy;
     const own = correct ? truth : truth + (rng() < 0.5 ? -1 : 1) * (1 + Math.floor(rng() * 3));
-    // The confidence signal: who is right tends to state more confidence (0.6 to 0.9) than who is wrong (0.4 to 0.7).
     const confidence = Math.round((correct ? 0.6 + 0.3 * rng() : 0.4 + 0.3 * rng()) * 100) / 100;
     let answer = own;
     const weighted = [
@@ -131,8 +126,6 @@ export function simulatedPanel(opts: { accuracy: number; conformity: number; see
       ),
     ];
     if (round > 0 && weighted.length) {
-      // Calibrated style: weighs each answer by its calibrated confidence and, with the conformity's odds, goes to
-      // the heaviest one (instead of the most common).
       const mine = weighted.find((m) => m[1] === "You")?.[2];
       answer = mine !== undefined ? Number(mine) : own;
       const weight = new Map<number, number>();
@@ -164,7 +157,6 @@ export interface ItemResult {
   single: boolean;
   vote: boolean;
   debate: boolean;
-  /** The calibrated debate on the same item (null without `calibrationItems`). */
   calibrated: boolean | null;
   tokens: { single: number; vote: number; debate: number; calibrated: number };
   /** Rounds the debate played (round 0 included). */
@@ -179,14 +171,10 @@ export interface BenchmarkReport {
   debateVsVote: PairedComparison;
   debateVsSingle: PairedComparison;
   voteVsSingle: PairedComparison;
-  /** The calibrated debate against the vote and against the standard debate (null without calibration). */
   calibratedVsVote: PairedComparison | null;
   calibratedVsDebate: PairedComparison | null;
-  /** The owner's rule applied to this result (either style of debate against the vote). */
   recommendedDefault: "debate" | "vote";
-  /** The same rule for the style: calibrated when it beats the standard one, or when only it beats the vote. */
   recommendedStyle: DebateStyle;
-  /** Items used only to build the calibration (out of the comparison). */
   calibrationItems: number;
   items: ItemResult[];
 }
@@ -195,7 +183,6 @@ type BenchmarkInput = {
   workspaceId: string;
   initiatedBy: string;
   agentIds: string[];
-  /** The debate's challenge rounds (default 1). */
   roundLimit?: number;
 };
 
@@ -210,7 +197,6 @@ export async function runAccuracyBenchmark(
     /** The debate's challenge rounds (default 1). */
     roundLimit?: number;
     parallel?: number;
-    /** How many of the first items build the calibration (0 = without the 4th method). */
     calibrationItems?: number;
   },
 ): Promise<BenchmarkReport> {
@@ -226,7 +212,6 @@ export async function runAccuracyBenchmark(
   };
   let calibration: Record<string, DebateCalibration> | null = null;
   if (split > 0) {
-    // The calibration: each agent's round 0 in the first items, against the answer key.
     const history = new Map<string, { confidence: number | null; correct: boolean }[]>();
     for (const turns of await pool(input.items.slice(0, split), (item) => round0(deps, input, item)))
       for (const t of turns) history.set(t.agentId, [...(history.get(t.agentId) ?? []), t]);
@@ -271,7 +256,6 @@ async function runDebate(
   return { debate, row, posts, runs, finalKey: synthesis?.final?.winnerKey ?? null };
 }
 
-/** Round 0 only (no challenge), for the calibration: each agent, its confidence and whether it was right. */
 async function round0(deps: AppDeps, input: BenchmarkInput, item: BenchmarkItem) {
   const { posts } = await runDebate(deps, input, item, { roundLimit: 0, style: "standard" });
   const truth = normalizeAnswer(item.answer);
@@ -350,8 +334,6 @@ export function report(items: ItemResult[]): BenchmarkReport {
     voteVsSingle: pairedComparison(col("vote"), col("single")),
     calibratedVsVote,
     calibratedVsDebate,
-    // The owner's rule: a debate only when one of the styles beats the vote with the interval above zero; the
-    // calibrated one becomes the style when it beats the standard one, or when only it beats the vote.
     recommendedDefault: debateWins || calibratedWins ? "debate" : "vote",
     recommendedStyle:
       (calibratedVsDebate && benchmarkDefault(calibratedVsDebate) === "debate") ||

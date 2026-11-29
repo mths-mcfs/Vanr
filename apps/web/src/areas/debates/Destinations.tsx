@@ -1,7 +1,3 @@
-// What a verdict leads to: the veto, which voids it, and its destinations. A destination is a proposal (from the
-// synthesis or from whoever runs the debate) that becomes a wiki page or an issue only when they create it, with
-// the hash of the proposal shown here; an edit made before creating goes on top of it. A vetoed verdict, or one of
-// a private channel's debate, creates nothing.
 import { useApiQuery } from "@vanr/client/react";
 import type { DebateDestination, DebateDetail } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
@@ -11,14 +7,12 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { type Directory, debateKeys, useDebateOutcome, useLatchedMutation, useMe } from "./shared.tsx";
 
-/** The server's limits on a destination. */
 const TITLE_MAX = 200;
 const BODY_MAX = 20_000;
 const REASON_MAX = 1000;
 
 type Props = { workspaceId: string; debate: DebateDetail; directory: Directory; steers: boolean };
 
-/** Who vetoed the verdict, when and why. */
 export function VetoNotice({ debate, directory }: Pick<Props, "debate" | "directory">) {
   const t = useMessages("debates");
   const when = useRelativeTime();
@@ -34,7 +28,6 @@ export function VetoNotice({ debate, directory }: Pick<Props, "debate" | "direct
   );
 }
 
-/** The way to veto, for a person at the table or whoever runs the debate, while the verdict isn't vetoed. */
 export function Veto({ workspaceId, debate, steers }: Props) {
   const t = useMessages("debates");
   const common = useMessages("common");
@@ -115,7 +108,6 @@ export function Veto({ workspaceId, debate, steers }: Props) {
   );
 }
 
-/** A debate of a private channel or a DM: the server refuses to turn it into a page or an issue. */
 function usePrivate(workspaceId: string, debate: DebateDetail): boolean {
   const channels = useApiQuery("listChannels", { workspaceId });
   if (debate.channelId === null) return false;
@@ -246,7 +238,6 @@ function Destination({
   );
 }
 
-/** The link to what an approved destination created: a page by its slug, an issue by its number. */
 function Target({ workspaceId, destination }: { workspaceId: string; destination: DebateDestination }) {
   const t = useMessages("debates");
   if (destination.kind === "wiki" && destination.targetId !== undefined)

@@ -1,6 +1,3 @@
-// The roles at the table, the person's own place at it and the people's vote. While the debate is blind a
-// role shows by the agent's letter only (the server sends no name); a person's role shows with their name.
-// The vote is counted apart from the agents' majority and decides nothing.
 import { isApiError } from "@vanr/client";
 import type { DebateDetail, DebateRole } from "@vanr/contract";
 import { Button, Field, Input, Select, SelectItem } from "@vanr/ui";
@@ -30,7 +27,6 @@ export function RolesLine({ debate, directory }: { debate: DebateDetail; directo
 
 type Seat = "none" | Extract<DebateRole, "debater" | "devil">;
 
-/** The person's place at an open table: not seated, a debater or the devil's advocate. */
 export function SeatChoice({ workspaceId, debate }: { workspaceId: string; debate: DebateDetail }) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
@@ -68,7 +64,6 @@ export function SeatChoice({ workspaceId, debate }: { workspaceId: string; debat
   );
 }
 
-/** The people's vote: one per person, changed or taken back; not on a canceled debate. */
 export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debate: DebateDetail }) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);

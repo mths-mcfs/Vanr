@@ -231,14 +231,12 @@ const createBody = z
   })
   .strict() satisfies z.ZodType<CreateDebateBody>;
 
-/** With an agent at the table, at least one of them votes: otherwise there is no majority among the agents. */
 function requireDebater(speakers: readonly ActorRef[], roles: Readonly<Record<string, DebateRole>>) {
   const agentSpeakers = speakers.filter((s) => s.type === "agent");
   if (agentSpeakers.length && !agentSpeakers.some((s) => (roles[speakerKey(s)] ?? "debater") === "debater"))
     throw new HttpError(400, "debate.no_debaters", "Keep at least one agent as a debater");
 }
 
-/** The roles of an opening: each one to a speaker at the table, the checker only to an agent, one agent debating. */
 function checkRoles(input: z.infer<typeof createBody>) {
   const speakers = input.speakers?.length
     ? input.speakers
@@ -286,7 +284,6 @@ function destinationOf(row: DebateRow, id: string): DebateDestination {
   return destination;
 }
 
-/** A destination only comes out of a closed debate without a veto, outside a private channel or a DM. */
 async function requireDestinationAllowed(deps: AppDeps, row: DebateRow) {
   if (row.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
   if (row.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
@@ -296,11 +293,9 @@ async function requireDestinationAllowed(deps: AppDeps, row: DebateRow) {
     );
 }
 
-/** The destinations with one of them replaced (the list read and written under the debate's lock). */
 const replaced = (list: readonly DebateDestination[], next: DebateDestination) =>
   list.map((d) => (d.id === next.id ? next : d));
 
-/** Who may veto the verdict: a person at the table, or whoever runs the debate. */
 const canVeto = (row: DebateRow, me: WorkspaceMember) =>
   row.speakers.some((s) => s.type === "person" && s.id === me.userId) || isHost(row, me);
 
@@ -725,7 +720,6 @@ export function registerDebates(app: Hono<AppEnv>) {
       // Whoever takes a speaker slot goes in at the end of the order.
       for (const id of speakersToAdd)
         if (!speakers.some((s) => s.type === "person" && s.id === id)) speakers.push({ type: "person", id });
-      // A role leaves with its speaker; the table keeps an agent that votes.
       const roles = Object.fromEntries(
         Object.entries(fresh.roles).filter(([key]) => speakers.some((s) => speakerKey(s) === key)),
       );
@@ -820,8 +814,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateIssuesResult>({ numbers: created.map((i) => i.number), issues: created }, 201);
   });
 
-  // The people's vote. Whoever sees the debate votes once (changes the vote; null takes it back). It stays apart from
-  // the agents' majority and decides nothing: whoever runs the debate decides.
   app.post(`${WORKSPACE}/debates/:debateId/vote`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -838,8 +830,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // The person takes a role at the table (debater or devil's advocate) and sits down if they weren't seated; null
-  // leaves the table. Only while the debate is open; whoever sits in the middle of a round answers in it.
   app.post(`${WORKSPACE}/debates/:debateId/role`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -862,7 +852,6 @@ export function registerDebates(app: Hono<AppEnv>) {
       }
       return {
         speakers: seated ? fresh.speakers : [...fresh.speakers, seat],
-        // Sitting in the middle of a round: answers in this one, unless it is already closing.
         pendingSpeakers:
           seated || fresh.pendingSpeakers.length === 0
             ? fresh.pendingSpeakers
@@ -880,8 +869,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // The veto: whoever sits at the table or runs the debate vetoes the verdict, with a reason. The veto counts over
-  // the acceptance and refuses the destinations still waiting for approval.
   app.post(`${WORKSPACE}/debates/:debateId/veto`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -904,7 +891,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // A destination of the verdict proposed by whoever runs the debate (the synthesis proposes too). Nothing is created here.
   app.post(`${WORKSPACE}/debates/:debateId/destinations`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -925,8 +911,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me), 201);
   });
 
-  // Approves a destination with the hash of the proposal the person saw. Only with the verdict accepted, without a
-  // veto and outside a private channel. A title and body edited on approval become the new proposal.
   app.post(`${WORKSPACE}/debates/:debateId/destinations/:destinationId/approve`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -936,8 +920,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     const seen = destinationOf(row, param(c, "destinationId"));
     await requireDestinationAllowed(deps, row);
     const at = deps.now().toISOString();
-    // Marked as applied before creating, under the lock and only while it is still proposed, without a veto and
-    // with the same hash: two clicks, or a veto in between, never create anything twice.
     const marked = await changeLocked(deps, row, (fresh) => {
       const d = destinationOf(fresh, seen.id);
       if (fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
@@ -945,7 +927,6 @@ export function registerDebates(app: Hono<AppEnv>) {
         throw conflict("debate.verdict_not_accepted", "Accept the verdict before creating anything from it");
       if (d.status !== "proposed")
         throw conflict("debate.destination_decided", "This destination was already decided");
-      // The hash is remade from what is stored: the proposal the person saw is the one approved.
       if (
         !approvalMatches(input.payloadHash, `debate_destination:${d.kind}`, { title: d.title, body: d.body })
       )
@@ -966,7 +947,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     try {
       targetId = await createDestination(deps, me, row, done);
     } catch (err) {
-      // Nothing was created: the destination waits for approval again.
       await changeDebate(deps, row.id, (fresh) => {
         const d = fresh.destinations.find((x) => x.id === seen.id);
         return d?.status === "applied" && !d.targetId
@@ -1143,10 +1123,6 @@ export function registerDebates(app: Hono<AppEnv>) {
   });
 }
 
-/**
- * Creates the approved destination: a wiki page open to the workspace, or an issue (a sub-issue of the issue the
- * debate came from, in the debate's channel or that issue's, as the synthesis' issues). Its page slug or issue id.
- */
 async function createDestination(
   deps: AppDeps,
   me: WorkspaceMember,

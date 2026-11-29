@@ -263,7 +263,6 @@ function Verdict({ workspaceId, debate, directory, steers }: Props) {
       : verdict?.state === "reverted" && verdict.revertedBy !== undefined && verdict.revertedAt !== undefined
         ? t("verdict.revertedBy", { name: person(verdict.revertedBy), when: when(verdict.revertedAt) })
         : t("verdict.pending");
-  // A reverted verdict can be accepted again, as the server allows; a vetoed one can't.
   const action = verdict?.state === "accepted" ? "revert" : "accept";
   return (
     <div

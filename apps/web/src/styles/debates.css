@@ -713,7 +713,6 @@
     }
   }
 
-  /* The roles at the table: words beside the name or the letter, never a color of their own. */
   .debate-roles {
     display: flex;
     flex-wrap: wrap;

@@ -250,12 +250,10 @@ export function afterRound(input: {
   previous: ReadonlyMap<string, string> | null;
   /** Some turn of this round ran out of the debate's budget. */
   budgetHit: boolean;
-  /** The answers of this round's speakers who don't vote (the devil's advocate). */
   dissent?: readonly string[];
 }): { next: true } | { next: false; reason: DebateEndReason } {
   if (input.budgetHit) return { next: false, reason: "budget" };
   const keys = new Set(input.current.values());
-  // Unanimity stops, except in round 0 with the devil's advocate against it: its challenge is heard once.
   const contested =
     input.round === 0 && input.roundLimit > 0 && (input.dissent ?? []).some((k) => k && !keys.has(k));
   if (keys.size <= 1 && !contested) return { next: false, reason: "unanimous" };
@@ -293,7 +291,6 @@ export const SYNTHESIS_SHAPE = {
     `string[], "disagreements": [{"point": string, "sides": [{"position": string, "mustProve": string}]}]${DESTINATIONS_SHAPE}}`,
 } as const;
 
-/** The synthesis' valid destinations: a known kind, a title and a body, cut to their limits. */
 export function parseDestinations(v: unknown): DebateDestinationDraft[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v
@@ -449,13 +446,6 @@ export function benchmarkDefault(debateVsVote: PairedComparison): "debate" | "vo
   return debateVsVote.n >= BENCHMARK_MIN_ITEMS && debateVsVote.ci95[0] > 0 ? "debate" : "vote";
 }
 
-// ---- the calibrated style: diverse first answers and calibrated confidence ----
-
-/**
- * Round 0 lenses of the calibrated style: each agent starts down a different path, so the first answers don't
- * come out the same (a debate without initial diversity loses to the plain majority). The lens changes the path,
- * not the conclusion.
- */
 export const LENSES = [
   "Start from first principles: define the terms and derive the answer step by step.",
   "Start from the strongest counterexample or failure case you can think of, then decide.",
@@ -467,20 +457,17 @@ export const LENSES = [
   "Take the perspective of the people affected by the decision and what they would need.",
 ] as const;
 
-/** One lens per agent, all different while lenses last, drawn per debate. */
 export function lensesFor(debateId: string, agentIds: readonly string[]): Record<string, string> {
   const order = shuffled(LENSES, seededRng(`${debateId}:lens`));
   return Object.fromEntries(agentIds.map((id, i) => [id, order[i % order.length] as string]));
 }
 
 export const CALIBRATION_BINS = 5;
-/** Weight of the stated confidence when its band has little history (pseudo-observations). */
 export const CALIBRATION_PRIOR = 4;
 
 const binOf = (confidence: number) =>
   Math.min(CALIBRATION_BINS - 1, Math.floor(confidence * CALIBRATION_BINS));
 
-/** A participant's calibration table from its history (stated confidence, whether it was right). */
 export function calibrationTable(
   history: readonly { confidence: number | null; correct: boolean }[],
 ): DebateCalibration {
@@ -507,25 +494,19 @@ export function calibrated(confidence: number | null, table: DebateCalibration |
   return Math.round(((bin.hits + c * CALIBRATION_PRIOR) / (bin.n + CALIBRATION_PRIOR)) * 100) / 100;
 }
 
-/** How many final positions the table holds (to show how much history it came from). */
 export const calibrationSize = (table: DebateCalibration | undefined) =>
   (table ?? []).reduce((n, b) => n + b.n, 0);
 
-// ---- roles ----
-
-/** Only a debater counts in the majority and in the stop rule. */
 export const votesInMajority = (role: DebateRole | undefined) => role === undefined || role === "debater";
 
 export const CHECK_VERDICTS = ["supported", "refuted", "unverified"] as const;
 export const CHECKS_MAX = 20;
 
-/** What the checker answers with. */
 export const CHECKS_FORMAT =
   'Reply with JSON only: {"summary": string, "checks": [{"participant": string (the label, like "A"), ' +
   '"claim": string, "verdict": "supported" | "refuted" | "unverified", "source": string (where you ' +
   "checked it; empty if you could not)}]}";
 
-/** Reads the checker's answer; what doesn't fit the format stays out. */
 export function parseChecks(text: string): { summary: string; checks: DebateEvidenceCheck[] } {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");

@@ -242,7 +242,6 @@ test.describe("the debates", () => {
       return pages.map((each) => each.title);
     };
 
-    // The first debate: Rivet argues as the devil's advocate, and the member sits at the table.
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
     await page
@@ -276,7 +275,6 @@ test.describe("the debates", () => {
     await expect(page.getByRole("region", { name: t("debates", "out.title") })).toBeVisible({
       timeout: 45_000,
     });
-    // The member's own vote, apart from the agents'.
     const vote = page.getByRole("region", { name: t("debates", "vote.title") });
     await vote.getByRole("combobox", { name: t("debates", "vote.answer") }).click();
     await page.getByRole("option", { name: "No", exact: true }).click();
@@ -295,7 +293,6 @@ test.describe("the debates", () => {
     await expect(page.getByText(/The regulars weren't asked\./)).toBeVisible();
     await expect(page.getByRole("button", { name: t("debates", "verdict.accept") })).toHaveCount(0);
     await expect(page.getByText(t("debates", "dest.new"))).toHaveCount(0);
-    // Nothing comes out of a vetoed verdict, even straight through the API.
     const refused = await api.post(`${base}/debates/${vetoedId}/destinations`, {
       data: { kind: "wiki", title: "Monday hours", body: "Closed on Mondays." },
     });
@@ -311,7 +308,6 @@ test.describe("the debates", () => {
     expect(first.issues).toEqual([]);
     expect(await pageTitles()).not.toContain("Monday hours");
 
-    // The second debate: the agents alone, a vote with no challenge.
     const opened = await api.post(`${base}/debates`, {
       data: {
         title: "Do we print a catalogue?",
@@ -343,7 +339,6 @@ test.describe("the debates", () => {
       name: `${t("debates", "dest.kind.wiki")}: Catalogue plan`,
     });
     await expect(proposal.getByText(t("debates", "dest.status.proposed"))).toBeVisible();
-    // Proposed is not created: no page until the owner approves.
     expect(await pageTitles()).not.toContain("Catalogue plan");
     await proposal.getByRole("button", { name: t("debates", "dest.create.wiki") }).click();
     await expect(proposal.getByRole("link", { name: t("debates", "dest.open") })).toBeVisible();
