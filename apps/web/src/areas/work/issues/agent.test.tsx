@@ -806,6 +806,20 @@ describe("the fake server's rules for issues", () => {
     expect(opened()).toBe(1);
   });
 
+  test("reopening a finished issue while naming its agent again starts the session", async () => {
+    const { server, call, done, column } = caller();
+    const issue = done();
+    issue.delegate = { type: "agent", id: "agt_scout" };
+    server.work.extras.endSessions(issue.id, null, TEST_NOW.toISOString());
+    expect(
+      await call("PATCH", `/issues/${issue.id}`, {
+        columnId: column("in_progress").id,
+        delegate: { type: "agent", id: "agt_scout" },
+      }),
+    ).toBe(200);
+    expect(server.work.extras.hasOpen(issue.id, "agt_scout")).toBe(true);
+  });
+
   test("a draft from a picked message reads the channel up to it, not what came after", async () => {
     const { server, call } = caller();
     server.state.messages.push(

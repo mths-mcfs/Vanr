@@ -982,7 +982,9 @@ export class FakeWork {
             );
           }
         } else if (asked && delegate !== null && !extras.hasOpen(issue.id, delegate.id)) {
-          // Asking again for the agent already delegated starts its session when it has none open.
+          // Asking again for the agent already delegated starts its session when it has none open (the issue
+          // may have just been reopened by this edit).
+          issue.status = this.stageOf(issue.columnId);
           extras.start(this.kit, scope, issue, delegate.id, "assign", issue.delegation);
         }
         if (typeof params.priority === "string") {
