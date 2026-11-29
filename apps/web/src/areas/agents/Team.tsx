@@ -111,6 +111,7 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
                       <li key={agent.id} className="listing__row">
                         <AgentSigil
                           agentId={agent.id}
+                          appearance={agent.appearance}
                           name=""
                           aria-hidden="true"
                           working={atWork.has(agent.id)}
@@ -194,7 +195,14 @@ function AgentCard({
   return (
     <Surface variant="card" className="team__card" role="region" aria-label={agent.name}>
       <header className="team__card-head">
-        <AgentSigil agentId={agent.id} name="" aria-hidden="true" size="lg" working={working} />
+        <AgentSigil
+          agentId={agent.id}
+          appearance={agent.appearance}
+          name=""
+          aria-hidden="true"
+          size="lg"
+          working={working}
+        />
         <div className="team__card-name">
           <h2 className="page__heading">{agent.name}</h2>
           <span className="listing__handle">@{agent.handle}</span>

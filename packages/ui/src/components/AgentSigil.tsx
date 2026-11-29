@@ -1,5 +1,8 @@
-import type { ComponentPropsWithRef } from "react";
+import type { AgentAppearance } from "@vanr/contract";
+import { type ComponentPropsWithRef, createContext, type ReactNode, useContext } from "react";
 import { cx } from "../internal/cx.ts";
+import { faceParts } from "./agentFace.ts";
+import { normalizeLook } from "./agentLook.ts";
 
 type Point = readonly [number, number];
 type Segment = readonly [Point, Point];
@@ -127,38 +130,65 @@ export function sigilPath(agentId: string): string {
   return [`M${M} ${L}V${R}`, ...strokes].join("");
 }
 
+type LookOf = (agentId: string) => AgentAppearance | undefined;
+
+const Looks = createContext<LookOf>(() => undefined);
+
+/**
+ * Where a sigil finds the look of an agent it is given only the id of: the app passes the agents it
+ * knows, so every sigil on a screen draws the same face for the same agent.
+ */
+export function AgentLookProvider({ lookOf, children }: { lookOf: LookOf; children: ReactNode }) {
+  return <Looks.Provider value={lookOf}>{children}</Looks.Provider>;
+}
+
 export type AgentSigilProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
-  /** Stable agent id. The drawing is derived from it. */
+  /** Stable agent id. Without a look, the rune is drawn from it. */
   agentId: string;
+  /**
+   * The agent's stored look. Left out, it comes from the nearest <AgentLookProvider />; an agent no one
+   * knows the look of (archived, still loading) is drawn as its rune.
+   */
+  appearance?: AgentAppearance;
   /** The agent's name, used as the accessible name. */
   name: string;
-  size?: "sm" | "md" | "lg";
+  /** `xl` is for a look being edited. */
+  size?: "sm" | "md" | "lg" | "xl";
   /**
-   * The agent is in the middle of a run: the tile is lit (filled with the accent). The name does
-   * not change, so say "working" in the text next to it or in `name`.
+   * The agent is in the middle of a run: the tile is lit (filled with the ink). The name does not
+   * change, so say "working" in the text next to it or in `name`.
    */
   working?: boolean;
 };
 
-/** An agent. A square tile with a rune-like mark; people use the round <Avatar /> instead. */
+/** An agent: its face, drawn from its look, or its rune; people use the round <Avatar /> instead. */
 export function AgentSigil({
   agentId,
+  appearance,
   name,
   size = "md",
   working = false,
   className,
   ...props
 }: AgentSigilProps) {
+  const lookOf = useContext(Looks);
+  const known = appearance ?? lookOf(agentId);
+  const look = known === undefined ? null : normalizeLook(known);
   return (
     <span
       {...props}
       role="img"
       aria-label={name}
       data-working={working || undefined}
-      className={cx("vr-sigil", `vr-sigil--${size}`, className)}
+      data-tone={look?.color}
+      className={cx("vr-sigil", `vr-sigil--${size}`, look !== null && "vr-sigil--face", className)}
     >
       <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-        <path d={sigilPath(agentId)} />
+        {look === null ? (
+          <path d={sigilPath(agentId)} />
+        ) : (
+          faceParts(look).map((part) => <path key={part.d} d={part.d} className={`vr-face-${part.paint}`} />)
+        )}
       </svg>
     </span>
   );

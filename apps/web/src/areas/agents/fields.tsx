@@ -1,11 +1,26 @@
-// The parts of an agent that both the creation and the profile's settings edit: its appearance and
-// who may talk to it.
+// The parts of an agent that both the creation and the profile's settings edit: its look and who may
+// talk to it.
 import type { AgentAppearance, AgentAudience, Member } from "@vanr/contract";
-import { Button, Checkbox, Field, Radio, RadioGroup, Select, SelectItem } from "@vanr/ui";
+import {
+  AgentSigil,
+  Button,
+  Checkbox,
+  LOOK_PARTS,
+  type LookPart,
+  normalizeLook,
+  Radio,
+  RadioGroup,
+  randomLook,
+} from "@vanr/ui";
 import { Shuffle } from "lucide-react";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
-import { ADORNMENTS, COLORS, EYES, randomAppearance } from "./shared.tsx";
 
+const PARTS = Object.keys(LOOK_PARTS) as LookPart[];
+
+/**
+ * The look: a preview, "Shuffle", and one row per part whose every option shows this agent with that
+ * option on. A stored part outside the lists reads as the first option of its row.
+ */
 export function AppearanceFields({
   value,
   onChange,
@@ -17,37 +32,54 @@ export function AppearanceFields({
 }) {
   const t = useMessages("agents");
   const lookup = useLookup("agents");
-  const part = (name: "color" | "eyes" | "adornment", options: readonly string[]) => (
-    <Field label={t(`appearance.${name}`)}>
-      <Select
-        value={value[name]}
-        disabled={disabled}
-        onValueChange={(next) => onChange({ ...value, [name]: next })}
-      >
-        {/* A part saved elsewhere, outside these lists, stays choosable. */}
-        {[...new Set([value[name], ...options])].map((option) => (
-          <SelectItem key={option} value={option}>
-            {lookup(`appearance.${name}.${option}`) ?? option}
-          </SelectItem>
-        ))}
-      </Select>
-    </Field>
-  );
+  const look = normalizeLook(value);
   return (
     <fieldset className="agent-fieldset">
       <legend className="page__heading">{t("appearance.title")}</legend>
-      <div className="agent-appearance">
-        {part("color", COLORS)}
-        {part("eyes", EYES)}
-        {part("adornment", ADORNMENTS)}
-        <Button
-          variant="secondary"
-          icon={<Shuffle size={16} />}
-          disabled={disabled}
-          onClick={() => onChange({ ...value, ...randomAppearance() })}
-        >
-          {t("appearance.random")}
-        </Button>
+      <div className="agent-look">
+        <div className="agent-look__preview">
+          <AgentSigil agentId="preview" appearance={look} name={t("appearance.preview")} size="xl" />
+          <Button
+            variant="secondary"
+            icon={<Shuffle size={16} />}
+            disabled={disabled}
+            onClick={() => onChange(randomLook())}
+          >
+            {t("appearance.random")}
+          </Button>
+        </div>
+        <div className="agent-look__parts">
+          {PARTS.map((part) => (
+            <fieldset key={part} className="agent-look__part">
+              <legend className="agent-look__label">{t(`appearance.${part}`)}</legend>
+              <div className="agent-look__options">
+                {LOOK_PARTS[part].map((option: string) => {
+                  const name = lookup(`appearance.${part}.${option}`) ?? option;
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      className="agent-look__option"
+                      aria-label={name}
+                      title={name}
+                      aria-pressed={look[part] === option}
+                      disabled={disabled}
+                      onClick={() => onChange({ ...look, [part]: option })}
+                    >
+                      <AgentSigil
+                        agentId={option}
+                        appearance={{ ...look, [part]: option }}
+                        name=""
+                        aria-hidden="true"
+                        size="lg"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </fieldset>
+          ))}
+        </div>
       </div>
     </fieldset>
   );
