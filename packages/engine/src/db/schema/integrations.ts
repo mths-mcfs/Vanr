@@ -352,6 +352,14 @@ export const connectorTasks = pgTable(
     toolLabel: text("tool_label").notNull(),
     label: text("label").notNull(),
     remoteTaskId: text("remote_task_id").notNull(),
+    /**
+     * The tool's access and whether a person approved the call, as it was planned: every answer and poll after it
+     * goes out only under the same (a tool moved to "ask for approval" since then stops the task).
+     */
+    access: text("access", { enum: ["read", "write", "approval", "off"] })
+      .$type<ToolAccessLevel>()
+      .notNull(),
+    asks: boolean("asks").notNull(),
     status: text("status", {
       enum: ["working", "input_required", "completed", "failed", "cancelled", "expired"],
     })

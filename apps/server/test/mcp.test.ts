@@ -22,8 +22,9 @@ const LOCAL = { allowPrivate: true, allowPlaintext: true };
 const mcp = startFakeMcp();
 const modern = startFakeMcp({ modern: true });
 const modernOnly = startFakeMcp({ modernOnly: true, taskPolls: 2 });
+const routed = startFakeMcp({ modern: true });
 afterAll(() => {
-  for (const m of [mcp, modern, modernOnly]) m.stop();
+  for (const m of [mcp, modern, modernOnly, routed]) m.stop();
 });
 beforeEach(() => resetMcpModes());
 const key = (m: { apiKey: string }) => ({ authorization: `Bearer ${m.apiKey}` });
@@ -144,6 +145,28 @@ describe("the 2026-07-28 mode", () => {
     }
   });
 
+  test("an argument the tool's schema marks with x-mcp-header goes in its Mcp-Param header, the sentinel's look-alike encoded", async () => {
+    const client = clientOf(routed.url, { headers: key(routed) });
+    const tools = await client.listTools();
+    const inputSchema = tools.find((t) => t.name === "find_item")?.inputSchema;
+    if (!inputSchema) throw new Error("find_item not listed");
+    // Without the schema the headers are missing: the server refuses the call (400, -32020), as the SDK does.
+    await expect(client.callTool("find_item", { sku: "A-1" })).rejects.toMatchObject({ code: -32020 });
+    expect(
+      await client.callTool("find_item", { sku: "A-1", place: { region: 7 } }, { inputSchema }),
+    ).toMatchObject({
+      text: "found: A-1",
+    });
+    // A plain value shaped like the sentinel would be decoded by the server: it goes encoded.
+    const lookalike = "=?base64?QUJD?=";
+    expect(await client.callTool("find_item", { sku: lookalike }, { inputSchema })).toMatchObject({
+      text: `found: ${lookalike}`,
+    });
+    expect(await client.callTool("find_item", { sku: " café " }, { inputSchema })).toMatchObject({
+      text: "found:  café ",
+    });
+  });
+
   test("probes server/discover, sends the version and capabilities in _meta and uses no session", async () => {
     const client = clientOf(modern.url, { headers: key(modern) });
     const tools = await client.listTools();
@@ -246,8 +269,10 @@ describe("the 2026-07-28 mode", () => {
       "archive_item",
       { name: "washer" },
       {
-        inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-        requestState: asked.requestState,
+        retry: {
+          inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+          requestState: asked.requestState,
+        },
       },
     );
     expect(done).toEqual({ kind: "complete", text: "archived: washer", isError: false });
@@ -256,7 +281,7 @@ describe("the 2026-07-28 mode", () => {
     const declined = await client.callTool(
       "archive_item",
       { name: "washer" },
-      { inputResponses: { confirm: { action: "decline" } }, requestState: asked.requestState },
+      { retry: { inputResponses: { confirm: { action: "decline" } }, requestState: asked.requestState } },
     );
     expect(declined).toMatchObject({ text: "did not archive washer" });
   });

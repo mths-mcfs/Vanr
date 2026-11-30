@@ -72,6 +72,10 @@ export interface FakeMcpOptions {
   taskPolls?: number;
   /** A slow server: each `tasks/get` answers after this many ms. */
   taskGetDelayMs?: number;
+  /** `tasks/update` takes the answer, then the reply is lost (a 502 from a proxy). */
+  updateReplyLost?: boolean;
+  /** The task's question is a form with no fields: the client declines it without asking, and it asks again. */
+  emptyQuestion?: boolean;
   /** Accepts CIMD (the client_id is the document's URL); `noDcr` removes dynamic registration. */
   cimd?: boolean;
   noDcr?: boolean;
@@ -283,12 +287,26 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           "tasks/cancel": "taskId",
         }[body.method];
         const named = field ? body.params?.[field] : undefined;
-        const raw = req.headers.get("mcp-name");
-        const sentinel = raw && /^=\?base64\?(.*)\?=$/.exec(raw);
-        const nameHeader = sentinel ? Buffer.from(sentinel[1] ?? "", "base64").toString("utf8") : raw;
+        const decode = (raw: string | null) => {
+          const sentinel = raw && /^=\?base64\?(.*)\?=$/.exec(raw);
+          return sentinel ? Buffer.from(sentinel[1] ?? "", "base64").toString("utf8") : raw;
+        };
+        // `Mcp-Param-*`: each argument the tool's schema marks with `x-mcp-header` comes in its header too.
+        const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+        const params =
+          body.method === "tools/call" && body.params?.name === "find_item"
+            ? [
+                ["mcp-param-sku", args.sku],
+                ["mcp-param-region", (args.place as { region?: unknown } | undefined)?.region],
+              ]
+            : [];
         if (
           req.headers.get("mcp-method") !== body.method ||
-          (typeof named === "string" && nameHeader !== named)
+          (typeof named === "string" && decode(req.headers.get("mcp-name")) !== named) ||
+          params.some(
+            ([header, value]) =>
+              value !== undefined && decode(req.headers.get(String(header))) !== String(value),
+          )
         )
           return Response.json(
             { jsonrpc: "2.0", id: body.id, error: { code: -32020, message: "Header mismatch" } },
@@ -343,6 +361,21 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
                     name: "count_stock",
                     description: "Counts the whole stock (slow)",
                     inputSchema: { type: "object", properties: { ask: { type: "boolean" } } },
+                  },
+                  {
+                    name: "find_item",
+                    description: "Finds an item by its code (routed by header)",
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        sku: { type: "string", "x-mcp-header": "Sku" },
+                        place: {
+                          type: "object",
+                          properties: { region: { type: "integer", "x-mcp-header": "Region" } },
+                        },
+                      },
+                      required: ["sku"],
+                    },
                   },
                 ],
                 ttlMs: 0,
@@ -438,6 +471,12 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
             return reply({ content: [{ type: "text", text: `did not archive ${target}` }] });
           return reply({ content: [{ type: "text", text: `archived: ${target}` }] });
         }
+        if (modern && name === "find_item")
+          return reply({
+            content: [
+              { type: "text", text: `found: ${String((body.params?.arguments as { sku?: unknown })?.sku)}` },
+            ],
+          });
         if (modern && name === "count_stock") {
           if (!caps.extensions?.["io.modelcontextprotocol/tasks"])
             return Response.json({
@@ -487,6 +526,7 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
             task.status = "working";
             task.pending = 0;
           }
+          if (opts.updateReplyLost) return new Response("Bad Gateway", { status: 502 });
           return reply({});
         }
         if (body.method === "tasks/cancel") {
@@ -519,11 +559,13 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
                 params: {
                   mode: "form",
                   message: "Which batch should be counted?",
-                  requestedSchema: {
-                    type: "object",
-                    properties: { batch: { type: "string", title: "Batch" } },
-                    required: ["batch"],
-                  },
+                  requestedSchema: opts.emptyQuestion
+                    ? { type: "object", properties: {} }
+                    : {
+                        type: "object",
+                        properties: { batch: { type: "string", title: "Batch" } },
+                        required: ["batch"],
+                      },
                 },
               },
             },

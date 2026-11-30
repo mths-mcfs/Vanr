@@ -15,7 +15,7 @@ import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "driz
 import { lockActiveAgent } from "../agent-memory";
 import { canReadChannel } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
-import { publishQuestion } from "../control";
+import { type Asked, answererNow, mayAnswer, publishQuestion } from "../control";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { postMessage } from "../messages";
@@ -23,8 +23,16 @@ import type { ToolContext } from "../runtime/tools";
 import type { ConnectionRow } from "./access";
 import { markNeedsReconnect, mcpFor } from "./connectors";
 import { askForms, contentOf, declinedResponses, formsOf } from "./elicit";
-import { McpAuthRequired, type McpClient, type McpInputResponses, type McpTask } from "./mcp";
-import { taskAllowed } from "./tools";
+import {
+  McpAuthRequired,
+  type McpClient,
+  McpError,
+  type McpInputResponses,
+  McpInsufficientScope,
+  type McpTask,
+  McpTimeout,
+} from "./mcp";
+import { type ToolAccess, type ToolUse, toolAccess } from "./tools";
 
 const { connectorTasks, connections, messages, channels, runs, agents, questions } = schema;
 /** A run that may still be waiting for the answer to a question. */
@@ -41,20 +49,23 @@ const MAX_FAILURES = 8;
 export const MAX_INPUT_ROUNDS = 3;
 const RESULT_MAX = 2000;
 const NO_TOOL = "the agent no longer has this tool";
+const CHANGED = "the tool's access changed";
+
+/** Why a task the access check stopped ends. */
+const stopped = (access: Exclude<ToolAccess, { ok: true }>) =>
+  access.why === "archived" ? "the agent was archived" : access.why === "changed" ? CHANGED : NO_TOOL;
 const OPEN: Status[] = ["working", "input_required"];
 
 const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
 const after = (now: Date, ms: number) => new Date(now.getTime() + ms);
 
-/** Who answers the task's questions: the person who asked, or the agent's owner when no person started the run. */
-async function answererOf(deps: AppDeps, row: ConnectorTaskRow): Promise<string | null> {
-  if (row.requestedBy) return row.requestedBy;
-  const [agent] = await deps.db
-    .select({ ownerUserId: agents.ownerUserId })
-    .from(agents)
-    .where(eq(agents.id, row.agentId));
-  return agent?.ownerUserId ?? null;
-}
+/** Who the task's questions wait on: the person who asked, or (rule A3) the agent's owner when no person did. */
+const askedOf = (row: ConnectorTaskRow): Asked => ({
+  agentId: row.agentId,
+  askedOwner: row.requestedBy === null,
+  askedUserId: row.requestedBy,
+});
+const answererOf = (deps: AppDeps, row: ConnectorTaskRow) => answererNow(deps.db, askedOf(row));
 
 /**
  * Rule A3 when the agent changes hands: the open questions asked of its owner, and the cards of its open tasks no
@@ -165,9 +176,8 @@ export async function followTask(
   ctx: ToolContext,
   conn: ConnectionRow,
   client: McpClient,
-  tool: { name: string; label: string },
+  tool: ToolUse & { label: string },
   first: McpTask,
-  stillOn: () => Promise<boolean>,
 ): Promise<{ content: string; isError: boolean }> {
   const { deps } = ctx;
   const inlineMs = deps.config.connectorTaskInlineMs;
@@ -187,10 +197,12 @@ export async function followTask(
       threadId: ctx.threadId,
       runId: ctx.runId,
       requestedBy,
-      tool: tool.name,
+      tool: tool.tool,
       toolLabel: tool.label,
       label: conn.label,
       remoteTaskId: first.taskId,
+      access: tool.access,
+      asks: tool.asks,
       // Open until the loop below applies what the server said, even a task that came back already done.
       status: "working",
       statusMessage: first.statusMessage,
@@ -256,17 +268,16 @@ export async function followTask(
           forms,
         );
         const unanswered = Object.values(responses).some((r) => r.action === "cancel");
-        if (unanswered || !(await stillOn())) {
+        // The answer goes out only under the access the call was planned with (the same check as the card's).
+        const access = unanswered ? null : await toolAccess(deps, created);
+        if (unanswered || (access && !access.ok)) {
+          const why = access && !access.ok ? stopped(access) : "no answer";
           await client.cancelTask(task.taskId).catch(() => {});
-          await update(deps, created.id, {
-            status: "cancelled",
-            statusMessage: unanswered ? "no answer" : "the agent no longer has this tool",
-            leaseUntil: null,
-          });
+          await update(deps, created.id, { status: "cancelled", statusMessage: why, leaseUntil: null });
           return {
             content: unanswered
               ? `Nobody answered ${title} in time. The task was cancelled.`
-              : `${title}: the agent no longer has this tool. The task was cancelled.`,
+              : `${title}: ${why}. The task was cancelled.`,
             isError: true,
           };
         }
@@ -407,15 +418,8 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
       if (next) await refreshCard(deps, next);
       return;
     }
-    if (forms.forms.length === 0) {
-      await client.updateTask(task.taskId, declinedResponses(forms.declined));
-      await update(deps, row.id, {
-        nextPollAt: after(now, pollDelay(task.pollIntervalMs)),
-        leaseUntil: null,
-      });
-      return;
-    }
-    // The same cap as the call's: a server that keeps asking on the card is stopped too.
+    // The same cap as the call's: a server that keeps asking on the card is stopped too, even when each round is
+    // one this workspace declines without asking.
     if (row.rounds >= MAX_INPUT_ROUNDS) {
       await client.cancelTask(task.taskId).catch(() => {});
       const next = await update(deps, row.id, {
@@ -425,6 +429,15 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
         leaseUntil: null,
       });
       if (next) await refreshCard(deps, next);
+      return;
+    }
+    if (forms.forms.length === 0) {
+      await client.updateTask(task.taskId, declinedResponses(forms.declined));
+      await update(deps, row.id, {
+        rounds: row.rounds + 1,
+        nextPollAt: after(now, pollDelay(task.pollIntervalMs)),
+        leaseUntil: null,
+      });
       return;
     }
     const next = await update(deps, row.id, {
@@ -469,18 +482,25 @@ async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> 
   if (!conn || conn.revokedAt) return finish("failed", "connection removed");
   try {
     const client = await mcpFor(deps, conn, { timeoutMs: POLL_TIMEOUT_MS });
-    // The call's own check, again: an archived agent, or a tool the agent no longer has, stops the task here.
-    const allowed = await taskAllowed(deps, row);
-    if (allowed !== "ok") {
+    // The call's own check, again: an archived agent, a tool the agent no longer has or whose access changed,
+    // stops the task here.
+    const access = await toolAccess(deps, row);
+    if (!access.ok) {
       await client.cancelTask(row.remoteTaskId).catch(() => {});
-      return finish("cancelled", allowed === "archived" ? "the agent was archived" : NO_TOOL);
+      return finish("cancelled", stopped(access));
     }
     await apply(deps, row, await client.getTask(row.remoteTaskId), client);
   } catch (err) {
     if (err instanceof McpAuthRequired) await markNeedsReconnect(deps, conn.id);
     log.warn("connector.task_poll_failed", { taskId: row.id, err });
-    const failures = row.failures + 1;
     if (row.expiresAt && row.expiresAt < now) return finish("expired", "the task expired on the server");
+    // A poll past the tick's short timeout is a missed poll, not a failure: a slow server that still answers runs
+    // until the task's own deadline.
+    if (err instanceof McpTimeout) {
+      await update(deps, row.id, { nextPollAt: after(now, row.pollIntervalMs), leaseUntil: null });
+      return;
+    }
+    const failures = row.failures + 1;
     // The service's own words stay in the log: they may echo the credential the request carried.
     if (failures >= MAX_FAILURES) return finish("failed", `could not reach ${conn.label}`);
     const backoff = Math.min(row.pollIntervalMs * 2 ** failures, 600_000);
@@ -563,15 +583,24 @@ export async function answerConnectorTask(
 ): Promise<ConnectorTaskCard> {
   const row = await taskFor(deps, me, id);
   // As with ask_user: only the person asked answers (the answer goes to the service in their name).
-  const answerer = await answererOf(deps, row);
-  if (answerer !== me.userId) throw forbidden("Only the person who was asked can answer");
+  if (!(await mayAnswer(deps.db, askedOf(row), me.userId)))
+    throw forbidden("Only the person who was asked can answer");
+  const answerer = me.userId;
   if (row.status !== "input_required" || !row.forms)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
-  // The call's own check, again: a tool the agent no longer has takes no answer, and the task ends.
-  if ((await taskAllowed(deps, row)) === "off") {
+  // The call's own check, again: a tool the agent no longer has, or whose access changed (one that now asks for
+  // approval), takes no answer, and the task ends. An archived agent's task is refused at the claim below.
+  const access = await toolAccess(deps, row);
+  if (!access.ok && access.why !== "archived") {
     const [ended] = await deps.db
       .update(connectorTasks)
-      .set({ status: "cancelled", statusMessage: NO_TOOL, isError: true, forms: null, updatedAt: deps.now() })
+      .set({
+        status: "cancelled",
+        statusMessage: stopped(access),
+        isError: true,
+        forms: null,
+        updatedAt: deps.now(),
+      })
       .where(and(eq(connectorTasks.id, row.id), eq(connectorTasks.status, "input_required")))
       .returning();
     if (!ended)
@@ -592,6 +621,9 @@ export async function answerConnectorTask(
     if (!content) throw new HttpError(400, "connector_task.invalid_answer", `Invalid answer for ${form.key}`);
     responses[form.key] = { action: "accept", content };
   }
+  // Opened before the claim: a connection gone, or a session that doesn't open, sent nothing.
+  const client = await clientOf(deps, row);
+  await client.init();
   // An archived agent's task takes no answer (it would carry on its work): the claim holds the agent's row, so an
   // archive either waits for it or is seen by it. Cancelling stays open.
   const [claimed] = await deps.db.transaction(async (tx) => {
@@ -605,12 +637,23 @@ export async function answerConnectorTask(
   if (!claimed)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
   try {
-    await (await clientOf(deps, row)).updateTask(row.remoteTaskId, responses);
+    await client.updateTask(row.remoteTaskId, responses);
   } catch (err) {
-    // The server didn't get it: the question goes back to the card.
-    await update(deps, row.id, { status: "input_required", forms: row.forms, leaseUntil: null }, ["working"]);
     log.warn("connector.task_answer_failed", { taskId: row.id, err });
-    throw new HttpError(502, "connector_task.update_failed", `${row.label} did not take the answer`);
+    // The server refused it (its own error, or the credential): the question goes back to the card.
+    const refused =
+      (err instanceof McpError && err.code !== null) ||
+      err instanceof McpAuthRequired ||
+      err instanceof McpInsufficientScope ||
+      err instanceof HttpError;
+    if (refused) {
+      await update(deps, row.id, { status: "input_required", forms: row.forms, leaseUntil: null }, [
+        "working",
+      ]);
+      throw new HttpError(502, "connector_task.update_failed", `${row.label} did not take the answer`);
+    }
+    // The reply was lost (a timeout, a proxy's 502) and the server may have acted: asking again could answer
+    // twice. The tick polls now and the card shows what the server says (the question again, if it never got it).
   }
   const next = await update(deps, row.id, { nextPollAt: deps.now(), leaseUntil: null });
   if (next) await refreshCard(deps, next);

@@ -172,8 +172,24 @@
     },
     {
       "table": "connector_tasks",
+      "name": "access",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
       "name": "agent_id",
       "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "asks",
+      "type": "boolean",
       "notNull": true,
       "default": null,
       "collation": null
@@ -628,6 +644,12 @@
     },
     {
       "table": "connector_tasks",
+      "name": "connector_tasks_access_not_null",
+      "type": "n",
+      "definition": "NOT NULL access"
+    },
+    {
+      "table": "connector_tasks",
       "name": "connector_tasks_agent_id_agents_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE"
@@ -637,6 +659,12 @@
       "name": "connector_tasks_agent_id_not_null",
       "type": "n",
       "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_asks_not_null",
+      "type": "n",
+      "definition": "NOT NULL asks"
     },
     {
       "table": "connector_tasks",

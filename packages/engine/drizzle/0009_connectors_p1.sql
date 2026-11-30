@@ -38,6 +38,8 @@ CREATE TABLE "connector_tasks" (
 	"tool_label" text NOT NULL,
 	"label" text NOT NULL,
 	"remote_task_id" text NOT NULL,
+	"access" text NOT NULL,
+	"asks" boolean NOT NULL,
 	"status" text NOT NULL,
 	"status_message" text,
 	"poll_interval_ms" integer NOT NULL,

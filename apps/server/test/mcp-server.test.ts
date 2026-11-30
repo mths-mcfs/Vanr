@@ -3,6 +3,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRODUCT } from "@vanr/product";
 import { and, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/pglite";
 import { createMcpToken, MCP_TOKENS_MAX } from "../src/mcp-server";
 import { joinWorkspace, removeMember } from "../src/members";
 import { reindex } from "../src/search-index";
@@ -284,6 +285,39 @@ describe("the product's MCP server", () => {
       .from(schema.mcpTokens)
       .where(eq(schema.mcpTokens.userId, t.beto.user.id));
     expect(tokens.length).toBe(0);
+  });
+
+  test("a token's creation locks the workspace's row before the member's, in a removal's order (no deadlock)", async () => {
+    const t = await team();
+    const locks: string[] = [];
+    // The same database, with the statements written down: PGlite has one connection, so the two transactions
+    // can't be run against each other here; the order they take their locks in is what keeps them apart.
+    const db = drizzle({
+      client: (server.deps.db as unknown as { $client: never }).$client,
+      schema,
+      logger: {
+        logQuery(query) {
+          const m = /from "(\w+)"[\s\S]* for (update|share|key share|no key update)$/.exec(query);
+          if (m) locks.push(`${m[1]} ${m[2]}`);
+        },
+      },
+    });
+    const [row] = await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, t.beto.user.id)));
+    if (!row) throw new Error("seed missing");
+    const me = { workspaceId: t.workspaceId, userId: t.beto.user.id, role: row.role, handle: row.handle };
+    await createMcpToken({ ...server.deps, db }, me, "ordered");
+    expect(locks).toEqual(["workspaces key share", "members update"]);
+    locks.length = 0;
+    await removeMember(db, {
+      workspaceId: t.workspaceId,
+      actorId: t.ana.user.id,
+      target: t.beto.user.id,
+      at: new Date(),
+    });
+    expect(locks[0]).toBe("workspaces update");
   });
 
   test("one workspace's token doesn't read another; the token cap; invalid bodies", async () => {

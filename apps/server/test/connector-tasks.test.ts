@@ -5,6 +5,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, eq } from "drizzle-orm";
 import { resetMcpModes } from "../src/integrations/mcp";
 import { toolsFor } from "../src/integrations/tools";
+import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
 import { startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, TestSocket } from "./harness";
@@ -16,18 +17,28 @@ import { memberOf, seedWorkspace } from "./seed";
 // and the answer goes back with the `requestState`; a long task (the Tasks extension) gives the result in the call
 // when it ends quickly, or becomes a durable task with a card that the tick polls.
 
-const { connectorTasks, messages, questions, runs, runEvents, members, gateDecisions, agents } = schema;
+const { connectorTasks, messages, questions, runs, runEvents, members, gateDecisions, agents, channels } =
+  schema;
 
 const mcp = startFakeMcp({ modern: true });
 const slow = startFakeMcp({ modern: true, taskPolls: 1 });
 const sluggish = startFakeMcp({ modern: true, taskPolls: 100, taskGetDelayMs: 400 });
+const lost = startFakeMcp({ modern: true, taskPolls: 1, updateReplyLost: true });
+const empty = startFakeMcp({ modern: true, taskPolls: 1, emptyQuestion: true });
 let inline: RunningServer;
 let durable: RunningServer;
 
 /** Holds the next `tasks/get` answer until `release` (to cancel in the middle of a poll). */
 let hold: { reached: () => void; release: Promise<void> } | null = null;
+/** The next `tasks/get` of this remote task times out before the server answers. */
+let timesOut: string | null = null;
 const gated = Object.assign(
   async (url: string | URL | Request, init?: RequestInit) => {
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (timesOut && body.includes('"tasks/get"') && body.includes(`"taskId":"${timesOut}"`)) {
+      timesOut = null;
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    }
     const res = await fetch(url, init);
     if (hold && typeof init?.body === "string" && init.body.includes('"tasks/get"')) {
       const h = hold;
@@ -54,6 +65,8 @@ afterAll(async () => {
   mcp.stop();
   slow.stop();
   sluggish.stop();
+  lost.stop();
+  empty.stop();
 }, SERVER_TEST_MS);
 
 const until = async <T>(fn: () => Promise<T | null | undefined | false>, ms = 5000): Promise<T> => {
@@ -828,6 +841,243 @@ describe("round 1 review: the background path, rule A3, the tick", () => {
         .where(eq(connectorTasks.id, taskId));
       await durable.runtime.tick();
       expect((await t.posted()).filter((m) => m.meta.connectorTask).length).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("round 2 review: one check of who answers, one of the tool's access", () => {
+  const tools = (t: Awaited<ReturnType<typeof team>>, access: "write" | "approval") =>
+    ok(
+      call(t.ana, "PUT", `${t.w}/connectors/custom/${t.conn}/tools`, {
+        label: "Stock",
+        tools: ["list_items", "archive_item", "count_stock"].map((name) => ({
+          name,
+          access: name === "list_items" ? "read" : access,
+          label: "",
+        })),
+      }),
+    );
+  const rowOf = async (server: RunningServer, id: string) =>
+    (await server.deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id)))[0];
+  const questionOf = async (server: RunningServer, id: string) =>
+    (await server.deps.db.select().from(questions).where(eq(questions.id, id)))[0];
+  const say = (t: Awaited<ReturnType<typeof team>>, who: Parameters<typeof call>[0], text: string) =>
+    ok(
+      call(who, "POST", `${t.w}/channels/${t.general}/messages`, {
+        body: `@${t.lia.handle} ${text}`,
+        clientId: newId("c"),
+      }),
+      201,
+    );
+  /** What the run's tools gave back, once it ended (other tests' runs may still be waiting: no `settle`). */
+  const toolResults = async (server: RunningServer, runId: string) => {
+    await until(async () => {
+      const [run] = await server.deps.db.select().from(runs).where(eq(runs.id, runId));
+      return run && !["queued", "running", "paused_for_input", "paused_for_approval"].includes(run.status);
+    });
+    return (await server.deps.db.select().from(runEvents).where(eq(runEvents.runId, runId)))
+      .filter((e) => e.kind === "tool_result")
+      .map((e) => String((e.data as { content: unknown }).content));
+  };
+  /** A routine's run (no person behind it) that calls `tool`: the server's question goes to the agent's owner. */
+  async function routineRun(server: RunningServer, t: Awaited<ReturnType<typeof team>>, tool: string) {
+    const [channel] = await server.deps.db.select().from(channels).where(eq(channels.id, t.general));
+    const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
+    if (!channel || !agent) throw new Error("missing rows");
+    const { message } = await postMessage(server.deps, {
+      workspaceId: t.workspaceId,
+      channel,
+      author: { type: "person", id: t.beto.user.id },
+      body: `[[tool:${tool}]]`,
+      clientId: newId("c"),
+      meta: { routine: { routineId: newId("rtn"), name: "Cleanup" } },
+    });
+    const [trigger] = await server.deps.db.select().from(messages).where(eq(messages.id, message.id));
+    if (!trigger) throw new Error("missing trigger");
+    const started = await server.deps.runtime.runFor({ agent, channel, trigger });
+    if (!started.ok) throw new Error(String(started.code));
+    const question = await until(
+      async () =>
+        (
+          await server.deps.db
+            .select()
+            .from(questions)
+            .where(and(eq(questions.runId, started.runId), eq(questions.status, "open")))
+        )[0],
+    );
+    const results = () => toolResults(server, started.runId);
+    return { question, results };
+  }
+
+  test(
+    "rule A3 on every way in: after a change of owner the former owner is refused and the new one answers",
+    async () => {
+      // A reply in the conversation, to a question a routine's call asked of the owner.
+      const t = await team(inline);
+      const chat = await routineRun(inline, t, 'mcp_stock__archive_item {"name":"bolt"}');
+      expect([chat.question.askedUserId, chat.question.askedOwner]).toEqual([t.ana.user.id, true]);
+      await ok(call(t.ana, "PATCH", `${t.w}/agents/${t.lia.id}`, { ownerUserId: t.caio.user.id }));
+      await say(t, t.ana, "Yes");
+      // The run still waits on its question (settling would wait for it): a moment for the reply to reach it.
+      await Bun.sleep(300);
+      expect((await questionOf(inline, chat.question.id))?.status).toBe("open");
+      await say(t, t.caio, "Yes");
+      await until(async () => (await questionOf(inline, chat.question.id))?.status === "answered");
+      expect((await questionOf(inline, chat.question.id))?.responderUserId).toBe(t.caio.user.id);
+      expect(await chat.results()).toEqual(["archived: bolt"]);
+
+      // The question's card (the route), with the owner set on the agent without the hand-over.
+      const card = await routineRun(inline, t, 'mcp_stock__archive_item {"name":"nut"}');
+      await inline.deps.db.update(agents).set({ ownerUserId: t.beto.user.id }).where(eq(agents.id, t.lia.id));
+      const answer = (who: Parameters<typeof call>[0]) =>
+        call(who, "POST", `${t.w}/questions/${card.question.id}/answer`, { choice: "Yes" });
+      expect((await answer(t.caio)).status).toBe(403);
+      expect((await answer(t.beto)).status).toBe(200);
+      expect(await card.results()).toEqual(["archived: nut"]);
+
+      // The task's card, in the background.
+      const u = await team(durable, slow);
+      await u.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const taskId = String((await u.card())?.taskId);
+      await durable.deps.db
+        .update(connectorTasks)
+        .set({ requestedBy: null })
+        .where(eq(connectorTasks.id, taskId));
+      await durable.deps.db
+        .update(agents)
+        .set({ ownerUserId: u.caio.user.id })
+        .where(eq(agents.id, u.lia.id));
+      const reply = { responses: { batch: { action: "accept", values: { batch: "B7" } } } };
+      expect((await u.answerTask(u.ana, taskId, reply)).status).toBe(403);
+      expect((await ok(u.answerTask(u.caio, taskId, reply))).status).toBe("working");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a tool moved to approval while the question waits: no answer goes out, inline or on the task's card",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const taskId = String((await t.card())?.taskId);
+      expect((await t.card())?.status).toBe("input_required");
+      await tools(t, "approval");
+      const reply = { responses: { batch: { action: "accept", values: { batch: "APPR-1" } } } };
+      const card = await ok(t.answerTask(t.beto, taskId, reply));
+      expect([card.status, card.statusMessage]).toEqual(["cancelled", "the tool's access changed"]);
+      expect([...slow.tasks.values()].at(-1)).toMatchObject({ status: "cancelled", answer: null });
+      await durable.runtime.tick();
+      expect((await t.posted()).some((m) => m.body.includes("APPR-1"))).toBe(false);
+
+      // The tick: a running task whose tool now asks for approval stops before it polls.
+      await tools(t, "write");
+      await t.ask("mcp_stock__count_stock", {});
+      const running = [...slow.tasks.values()].at(-1);
+      const cards = (await t.posted()).flatMap((m) => (m.meta.connectorTask ? [m.meta.connectorTask] : []));
+      const second = String((cards.at(-1) as ConnectorTaskCard | undefined)?.taskId);
+      await tools(t, "approval");
+      await durable.runtime.tick();
+      expect((await rowOf(durable, second))?.statusMessage).toBe("the tool's access changed");
+      expect([running?.status, running?.gets]).toEqual(["cancelled", 0]);
+
+      // Inline: the answer to the server's question is not sent either.
+      const u = await team(inline);
+      await u.ask("mcp_stock__archive_item", { name: "bolt" }, false);
+      const q = await until(async () => (await u.openQuestions())[0]);
+      await tools(u, "approval");
+      await u.answerQuestion(q.id, { choice: "Yes" });
+      expect(await toolResults(inline, String(q.runId))).toEqual([
+        'Stock: "archive_item" is no longer available to the agent. The answer was not sent.',
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the answer's reply lost after the server took it: the task goes on and the tick polls; a refusal asks again",
+    async () => {
+      const t = await team(durable, lost);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const taskId = String((await t.card())?.taskId);
+      const reply = { responses: { batch: { action: "accept", values: { batch: "L1" } } } };
+      const card = await ok(t.answerTask(t.beto, taskId, reply));
+      expect([card.status, card.forms]).toEqual(["working", []]);
+      expect((await rowOf(durable, taskId))?.nextPollAt.getTime()).toBeLessThanOrEqual(Date.now());
+      // A second answer finds nothing waiting: no 502, no second answer at the server.
+      expect((await t.answerTask(t.beto, taskId, reply)).status).toBe(409);
+      await durable.runtime.tick();
+      expect((await rowOf(durable, taskId))?.status).toBe("completed");
+      expect((await t.posted()).some((m) => m.body.includes("count: 42 in batch L1"))).toBe(true);
+
+      // The server refused it with its own error: the question goes back to the card.
+      const u = await team(durable, slow);
+      await u.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const refusedId = String((await u.card())?.taskId);
+      await durable.deps.db
+        .update(connectorTasks)
+        .set({ remoteTaskId: "task-unknown" })
+        .where(eq(connectorTasks.id, refusedId));
+      expect((await u.answerTask(u.beto, refusedId, reply)).status).toBe(502);
+      expect(await rowOf(durable, refusedId)).toMatchObject({ status: "input_required" });
+      expect((await rowOf(durable, refusedId))?.forms?.length).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a server whose every question is declined without asking is stopped after 3 rounds too",
+    async () => {
+      const t = await team(durable, empty);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      const taskId = String((await t.card())?.taskId);
+      for (let i = 0; i < 6; i++) {
+        await durable.deps.db
+          .update(connectorTasks)
+          .set({ nextPollAt: new Date(0) })
+          .where(eq(connectorTasks.id, taskId));
+        await durable.runtime.tick();
+      }
+      expect(await rowOf(durable, taskId)).toMatchObject({
+        status: "cancelled",
+        statusMessage: "too many questions",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a poll past the tick's timeout is a missed poll: a slow server that still answers isn't failed",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", {});
+      const taskId = String((await t.card())?.taskId);
+      // One failure short of the cap: a timeout counted as a failure would end the task here.
+      await durable.deps.db
+        .update(connectorTasks)
+        .set({ failures: 7, nextPollAt: new Date(0) })
+        .where(eq(connectorTasks.id, taskId));
+      timesOut = String((await rowOf(durable, taskId))?.remoteTaskId);
+      await durable.runtime.tick();
+      expect(timesOut).toBeNull();
+      expect(await rowOf(durable, taskId)).toMatchObject({ status: "working", failures: 7 });
+      // The server still answers: the next polls carry on until the task ends.
+      for (let i = 0; i < 2; i++) {
+        await durable.deps.db
+          .update(connectorTasks)
+          .set({ nextPollAt: new Date(0) })
+          .where(eq(connectorTasks.id, taskId));
+        await durable.runtime.tick();
+      }
+      expect((await rowOf(durable, taskId))?.status).toBe("completed");
     },
     SERVER_TEST_MS,
   );

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, asc, eq } from "drizzle-orm";
 import { MEMORY_INBOX_SECRET } from "../src/config";
+import { replaceGrants } from "../src/integrations/access";
 import { memoryInbox } from "../src/integrations/agent-mail-inbox";
 import { cancelQueued, deliverDue } from "../src/outbox";
 import type { RunningServer } from "../src/server";
@@ -418,6 +419,55 @@ describe("the agent's own mailbox", () => {
         .from(integrationUsage)
         .where(eq(integrationUsage.workspaceId, t.workspaceId));
       expect(usage.length).toBe(0);
+      expect(memoryInbox.sent.length).toBe(before);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: the channel turns the mailbox off, or inbox_send is denied, during the undo window: nothing goes out",
+    async () => {
+      const t = await team(windowed);
+      const box = await ok(call(t.ana, "POST", t.path), 201);
+      const before = memoryInbox.sent.length;
+      const res = await t.ask([
+        ["inbox_send", { to: ["colleague@workshop.test"], subject: "Hi", text: "Late" }],
+      ]);
+      expect(res.result).toContain("Queued");
+      await windowed.deps.db.insert(agentChannelAccess).values({
+        agentId: t.lia.id,
+        workspaceId: t.workspaceId,
+        channelId: t.general,
+        connectionId: String(box.id),
+        level: "off",
+      });
+      const mine = and(eq(outbox.workspaceId, t.workspaceId), eq(outbox.kind, "agent_mail"));
+      await windowed.deps.db
+        .update(outbox)
+        .set({ sendAt: new Date(0) })
+        .where(mine);
+      await deliverDue(windowed.deps);
+      const [row] = await windowed.deps.db.select().from(outbox).where(mine);
+      expect(row?.status).toBe("failed");
+      expect(memoryInbox.sent.length).toBe(before);
+
+      // The channel open again, the tool denied to the agent instead.
+      await windowed.deps.db.delete(agentChannelAccess).where(eq(agentChannelAccess.agentId, t.lia.id));
+      expect(
+        (await t.ask([["inbox_send", { to: ["colleague@workshop.test"], subject: "Re", text: "Again" }]]))
+          .result,
+      ).toContain("Queued");
+      await replaceGrants(windowed.deps.db, t.workspaceId, t.lia.id, (current) => [
+        ...current,
+        { connectionId: "", scope: "deny:inbox_send" },
+      ]);
+      await windowed.deps.db
+        .update(outbox)
+        .set({ sendAt: new Date(0) })
+        .where(and(mine, eq(outbox.status, "pending")));
+      await deliverDue(windowed.deps);
+      const statuses = (await windowed.deps.db.select().from(outbox).where(mine)).map((r) => r.status);
+      expect(statuses).toEqual(["failed", "failed"]);
       expect(memoryInbox.sent.length).toBe(before);
     },
     SERVER_TEST_MS,

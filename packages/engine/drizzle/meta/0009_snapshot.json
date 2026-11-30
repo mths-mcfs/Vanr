@@ -1,5 +1,5 @@
 {
-  "id": "b1753f75-33ec-45b1-9734-2daa03d1a9d5",
+  "id": "a39182d8-6264-4f03-bdaa-8a457dac3c05",
   "prevId": "7ae28f94-d58e-4aa7-a3e6-327f98fd46c4",
   "version": "7",
   "dialect": "postgresql",
@@ -8901,6 +8901,18 @@
         "remote_task_id": {
           "name": "remote_task_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "access": {
+          "name": "access",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "asks": {
+          "name": "asks",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": true
         },

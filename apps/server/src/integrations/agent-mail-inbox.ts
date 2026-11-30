@@ -22,7 +22,7 @@ import { readableChannelIds } from "../routes/search";
 import { linksIn } from "../runtime/preview";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import { verifyWebhook } from "../webhook-signature";
-import { channelRulesOf } from "./access";
+import { allowance, channelRulesOf, grantsOf } from "./access";
 import { classifyRecipients, workspaceDomains } from "./destinations";
 import { isAddress } from "./mail-rules";
 import { reserveUsage } from "./usage";
@@ -511,8 +511,9 @@ const inboxSend = define({
 });
 
 /**
- * The outbox's delivery of a queued send, when its window ends. The mailbox may have gone, or the agent been
- * archived, in the window: then nothing goes out. A failed send keeps its quota unit (E20): the provider may have
+ * The outbox's delivery of a queued send, when its window ends. The mailbox may have gone, the agent been archived
+ * or lost `inbox_send`, or the channel the send came from turned the mailbox off or read-only, in the window: then
+ * nothing goes out. A failed send keeps its quota unit (E20): the provider may have
  * sent it before the answer was lost.
  */
 export async function deliverAgentMail(
@@ -532,6 +533,10 @@ export async function deliverAgentMail(
   const provider = inboxProvider(deps);
   if (!box || !provider || provider.kind !== box.provider)
     throw new Error("The mailbox is no longer available to this agent");
+  const rules = await channelRulesOf(deps.db, row.workspaceId, row.agentId);
+  const level = effectiveLevel("write", rules, item.channelId, [box.id])?.level;
+  if (level !== "write" || allowance(await grantsOf(deps.db, row.agentId)).denied("inbox_send"))
+    throw new Error("The agent can no longer send email from this conversation");
   const sent = await provider.send(box.remoteId, item.mail);
   // Out already: a failure to keep the copy doesn't make the send fail.
   await deps.db

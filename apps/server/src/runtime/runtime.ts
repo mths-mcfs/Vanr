@@ -55,6 +55,7 @@ import { type ChannelRow, canReadChannel, channelBudgetScope, channelSpendScope 
 import type { AppDeps, CompleteInput, CompleteResult, RuntimePort } from "../context";
 import {
   DECISION_TTL_MS,
+  mayAnswer,
   publishActions,
   publishApproval,
   publishQuestion,
@@ -289,7 +290,7 @@ interface Live {
   lastPingAt: Date;
   done: Promise<void>;
   /** This run's open question: the asked person's next message answers it. */
-  waitingQuestion: { id: string; askedUserId: string | null } | null;
+  waitingQuestion: { id: string } | null;
   /** The run's A/B/C flags (seam 1): the gate reads them before each tool. */
   risk: RiskTracker;
   /** Extra meta on this run's answers (e.g. `fromRoutine`). */
@@ -765,8 +766,8 @@ export class AgentRuntime implements RuntimePort {
   }
 
   /**
-   * Answers an open question (on the card or with a message in the conversation) and wakes the run.
-   * null = the question was no longer open.
+   * Answers an open question (on the card or with a message in the conversation) and wakes the run, if the actor
+   * may answer it now (`mayAnswer`, rule A3). null = the question was no longer open.
    */
   async answerQuestion(
     questionId: string,
@@ -774,13 +775,23 @@ export class AgentRuntime implements RuntimePort {
     actorUserId: string,
     /** Called once the answer won, before the run wakes (a reply in the conversation joins its handles then). */
     won?: () => void,
-  ): Promise<QuestionRow | null> {
-    const [row] = await this.deps.db
-      .update(questions)
-      .set({ status: "answered", answer, responderUserId: actorUserId, answeredAt: this.deps.now() })
-      .where(and(eq(questions.id, questionId), eq(questions.status, "open")))
-      .returning();
-    if (!row) return null;
+  ): Promise<QuestionRow | "not_asked" | null> {
+    const out = await this.deps.db.transaction(async (tx) => {
+      const [open] = await tx
+        .select()
+        .from(questions)
+        .where(and(eq(questions.id, questionId), eq(questions.status, "open")));
+      if (!open) return null;
+      if (!(await mayAnswer(tx, open, actorUserId))) return "not_asked" as const;
+      const [row] = await tx
+        .update(questions)
+        .set({ status: "answered", answer, responderUserId: actorUserId, answeredAt: this.deps.now() })
+        .where(and(eq(questions.id, questionId), eq(questions.status, "open")))
+        .returning();
+      return row ?? null;
+    });
+    if (out === null || out === "not_asked") return out;
+    const row = out;
     won?.();
     // The run wakes on the saved answer, before the notice: a notice that fails doesn't hold the run.
     this.questionWaiters.get(questionId)?.({ answer, actorUserId });
@@ -1341,11 +1352,12 @@ export class AgentRuntime implements RuntimePort {
     }
     // The agent asked and is waiting: the asked person's message is the answer, not a new request. A message
     // from someone else, or an issue request (it asks for work of its own), joins the run as an ordinary message.
+    // Whether it is the asked person's is decided at this moment (`answerQuestion`): the owner may have changed.
     const q = live.waitingQuestion;
-    if (q && !row.meta.workedIssue && (q.askedUserId === null || q.askedUserId === row.authorId)) {
+    if (q && !row.meta.workedIssue) {
       const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
-      if (await this.answerQuestion(q.id, text, row.authorId, () => live.handles.push(row.id)))
-        return live.runId;
+      const answered = await this.answerQuestion(q.id, text, row.authorId, () => live.handles.push(row.id));
+      if (answered && answered !== "not_asked") return live.runId;
     }
     // An issue request joins only while its session is open, tied to this run at its phase in the same step.
     const waiting = live.status === "paused_for_input" || live.status === "paused_for_approval";
@@ -1853,7 +1865,7 @@ export class AgentRuntime implements RuntimePort {
           if (!row) throw new Error("question insert returned nothing");
           // Waiting before the card: an answer on the card may arrive before the next await.
           const waiting = this.wait(this.questionWaiters, row.id, live.controller.signal);
-          live.waitingQuestion = { id: row.id, askedUserId: row.askedUserId };
+          live.waitingQuestion = { id: row.id };
           try {
             // Outside text (an MCP server's question) is data: an `@name` in it notifies nobody.
             const card = await postCard(

@@ -179,8 +179,15 @@ export interface RuntimePort {
     approvalId: string,
     edits: Record<string, unknown>,
   ): Promise<RevisedApproval | { error: string; code?: string } | null>;
-  /** Answers an open question and wakes the run; null when it was no longer open. Caller: routes/control. */
-  answerQuestion(questionId: string, answer: string, actorUserId: string): Promise<QuestionRow | null>;
+  /**
+   * Answers an open question and wakes the run; null when it was no longer open, `not_asked` when the actor may
+   * not answer it now (rule A3). Caller: routes/control.
+   */
+  answerQuestion(
+    questionId: string,
+    answer: string,
+    actorUserId: string,
+  ): Promise<QuestionRow | "not_asked" | null>;
   /** Delivers the send queue at `at` without waiting for the next sweep. Caller: outbox. */
   wakeAt(at: Date): void;
 }

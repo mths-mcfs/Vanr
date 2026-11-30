@@ -20,7 +20,7 @@ import { ISSUE_SEQ_MAX, issueSeq } from "./routes/issues";
 import { readableChannelIds, searchAs, toApiHit } from "./routes/search";
 import { pageBySlug, viewerOf } from "./wiki";
 
-const { mcpTokens, members, channels, messages } = schema;
+const { mcpTokens, members, channels, messages, workspaces } = schema;
 
 /** A new token's lifetime; renewing is creating another. */
 const MCP_TOKEN_DAYS = 90;
@@ -67,8 +67,14 @@ export async function createMcpToken(
   const token = `${PREFIX}${randomId(32)}`;
   const now = deps.now();
   // The person's membership row, locked: a removal waits for this token (and revokes it), or this sees the row
-  // gone; two creations at once count one after the other.
+  // gone; two creations at once count one after the other. The workspace's row first, as a removal or a change of
+  // role takes them (`lockedRoles`): the other order deadlocks with them.
   const row = await deps.db.transaction(async (tx) => {
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, me.workspaceId))
+      .for("key share");
     const [member] = await tx
       .select({ userId: members.userId })
       .from(members)

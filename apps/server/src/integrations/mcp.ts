@@ -65,6 +65,9 @@ export class McpError extends Error {
   }
 }
 
+/** The server didn't answer within the request's time: it may still be working, or have acted. */
+export class McpTimeout extends McpError {}
+
 const toolSchema = z.object({
   name: z.string().min(1),
   title: z.string().optional(),
@@ -248,9 +251,47 @@ const NAME_SOURCE: Record<string, string> = {
   "tasks/cancel": "taskId",
 };
 
-/** A header value as is when it is plain visible ASCII; otherwise the spec's Base64 sentinel. */
-const headerValue = (v: string) =>
-  /^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(v) ? v : `=?base64?${Buffer.from(v).toString("base64")}?=`;
+/**
+ * A header value as is when it is plain visible ASCII; otherwise the spec's Base64 sentinel. A plain value shaped
+ * like the sentinel goes encoded too: the server would decode it.
+ */
+export const headerValue = (v: string) =>
+  /^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(v) && !(v.startsWith("=?base64?") && v.endsWith("?="))
+    ? v
+    : `=?base64?${Buffer.from(v).toString("base64")}?=`;
+
+/** An argument as its header carries it: strings as they are, numbers in decimal, booleans as words. */
+function headerPrimitive(v: unknown): string | undefined {
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number" && Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v)))
+    return String(v);
+  return undefined;
+}
+
+const HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * The `Mcp-Param-<Name>` headers of a `tools/call` (2026-07-28): each argument whose property in the tool's input
+ * schema says `"x-mcp-header": "<Name>"`, reached from the root by a chain of `properties`, goes in a header too.
+ */
+export function paramHeaders(inputSchema: unknown, args: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const visit = (node: unknown, value: unknown, root: boolean) => {
+    if (!node || typeof node !== "object") return;
+    const schema = node as Record<string, unknown>;
+    const name = schema["x-mcp-header"];
+    const carried = headerPrimitive(value);
+    if (!root && typeof name === "string" && HEADER_TOKEN.test(name) && carried !== undefined)
+      out[`mcp-param-${name.toLowerCase()}`] = headerValue(carried);
+    const properties = schema.properties;
+    if (!properties || typeof properties !== "object" || !value || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(properties))
+      if (Object.hasOwn(value, key)) visit(child, (value as Record<string, unknown>)[key], false);
+  };
+  visit(inputSchema, args, true);
+  return out;
+}
 
 /** The modern mode's routing headers: `Mcp-Method` on every request, `Mcp-Name` where the method names one. */
 function routingHeaders(method: string, params: Record<string, unknown>): Record<string, string> {
@@ -290,7 +331,7 @@ export class McpClient {
     try {
       for (;;) {
         const next = await Promise.race([reader.read(), late]);
-        if (next === "late") throw new McpError("MCP server did not answer in time");
+        if (next === "late") throw new McpTimeout("MCP server did not answer in time");
         if (next.done) break;
         size += next.value.byteLength;
         if (size > max) throw new McpError("MCP server sent a response that is too large");
@@ -334,6 +375,8 @@ export class McpClient {
     } catch (err) {
       // The address the guard rejected keeps its code (`blocked_host`, `invalid_url`, `unreachable`).
       if (err instanceof HttpError) throw err;
+      if (err instanceof Error && err.name === "TimeoutError")
+        throw new McpTimeout("MCP server did not answer in time");
       throw new McpError(
         `Could not reach the MCP server: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -360,14 +403,19 @@ export class McpClient {
     return { res, deadline };
   }
 
-  private async request(method: string, params: Record<string, unknown>, mode: McpMode): Promise<unknown> {
+  private async request(
+    method: string,
+    params: Record<string, unknown>,
+    mode: McpMode,
+    extra: Record<string, string> = {},
+  ): Promise<unknown> {
     const id = this.nextId++;
     const modern = mode === "modern";
     const body = { jsonrpc: "2.0", id, method, params: modern ? { ...params, _meta: META } : params };
     const { res, deadline } = await this.post(
       body,
       modern ? MCP_MODERN : MCP_PROTOCOL,
-      modern ? routingHeaders(method, params) : {},
+      modern ? { ...extra, ...routingHeaders(method, params) } : {},
     );
     const session = res.headers.get("mcp-session-id");
     if (session && !modern) this.sessionId = session;
@@ -473,14 +521,19 @@ export class McpClient {
    * Calls a tool. In the 2026-07-28 mode the server may ask the person for data (`input_required`) or return a
    * long task (`task`); `retry` repeats the call with the answers.
    */
-  async callTool(name: string, args: Record<string, unknown>, retry?: McpRetry): Promise<McpCallOutcome> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    opts: { retry?: McpRetry; inputSchema?: unknown } = {},
+  ): Promise<McpCallOutcome> {
     const mode = await this.init();
     const params: Record<string, unknown> = { name, arguments: args };
+    const { retry } = opts;
     if (retry && mode === "modern") {
       params.inputResponses = retry.inputResponses;
       if (retry.requestState !== null) params.requestState = retry.requestState;
     }
-    const raw = await this.request("tools/call", params, mode);
+    const raw = await this.request("tools/call", params, mode, paramHeaders(opts.inputSchema, args));
     if (mode === "legacy") return toCallResult(raw);
     const type = resultTypeOf(raw);
     if (type === "complete") return toCallResult(raw);
