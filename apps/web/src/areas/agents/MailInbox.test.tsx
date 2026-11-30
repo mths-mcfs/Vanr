@@ -63,7 +63,7 @@ describe("the agent's own mailbox", () => {
     const list = await within(part).findByRole("list", { name: "Mail" });
     expect(list.textContent).toContain("Your code");
     expect(list.textContent).toContain('<a href="https://evil.example">click</a>');
-    expect(list.querySelectorAll("a")).toHaveLength(0);
+    expect(list.querySelectorAll("a").length).toBe(0);
     expect(within(part).getByText("Sends up to 20 messages a day")).toBeDefined();
   });
 
@@ -71,7 +71,7 @@ describe("the agent's own mailbox", () => {
     const server = newServer();
     await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
     await screen.findByRole("list", { name: "The agent's own accounts" });
-    expect(screen.queryAllByRole("region", { name: "The agent's own mailbox" })).toHaveLength(0);
+    expect(screen.queryAllByRole("region", { name: "The agent's own mailbox" }).length).toBe(0);
   });
 
   test("without a mailbox provider the owner reads that it isn't set up", async () => {
@@ -80,6 +80,6 @@ describe("the agent's own mailbox", () => {
     await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
     const part = await section();
     expect(await within(part).findByText("Agent mailboxes are not set up on this server.")).toBeDefined();
-    expect(within(part).queryAllByRole("button", { name: /Create an address/ })).toHaveLength(0);
+    expect(within(part).queryAllByRole("button", { name: /Create an address/ }).length).toBe(0);
   });
 });

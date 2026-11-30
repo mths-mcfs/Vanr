@@ -88,7 +88,9 @@ export function McpAccessSection() {
           {tokens.data.map((token) => (
             <li key={token.id} className="mcp-access__row">
               <span className="mcp-access__who">
-                <strong>{token.name}</strong> <code>…{token.hint}</code>
+                <span>
+                  <strong>{token.name}</strong> <code>…{token.hint}</code>
+                </span>
                 <span className="control-note">
                   {t("mcpToken.expires", { date: date(token.expiresAt) })} ·{" "}
                   {token.lastUsedAt

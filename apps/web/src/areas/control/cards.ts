@@ -1,6 +1,8 @@
 // The control center's cards that live inside a conversation, for the chat area to place under the
 // message that carries them. Each one takes the workspace, the signed-in person (`useMe`) and the
-// names (`useDirectory`) from shared.tsx.
+// names (`useDirectory`) from shared.tsx. Their styles come along, so a conversation opened before the control
+// area still draws them as cards.
+import "../../styles/control.css";
 export { ActionReceipt } from "./actions/Receipt.tsx";
 export { ApprovalCard } from "./approvals/ApprovalCard.tsx";
 export { ConnectorScopeCard } from "./cards/ConnectorScope.tsx";

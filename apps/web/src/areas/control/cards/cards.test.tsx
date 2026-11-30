@@ -298,8 +298,8 @@ describe("a long task of an MCP connector", () => {
     ));
     const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
     expect(within(region).getByText("Waiting for Ana Beatriz Souza to answer.")).toBeDefined();
-    expect(within(region).queryAllByRole("button", { name: "Send answer" })).toHaveLength(0);
-    expect(within(region).queryAllByRole("button", { name: "Cancel task" })).toHaveLength(0);
+    expect(within(region).queryAllByRole("button", { name: "Send answer" }).length).toBe(0);
+    expect(within(region).queryAllByRole("button", { name: "Cancel task" }).length).toBe(0);
     expect(within(region).getByLabelText(/Batch/).hasAttribute("disabled")).toBe(true);
   });
 
@@ -332,8 +332,8 @@ describe("a long task of an MCP connector", () => {
     ));
     const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
     expect(within(region).getByText("Done")).toBeDefined();
-    expect(region.querySelectorAll("b, img")).toHaveLength(0);
+    expect(region.querySelectorAll("b, img").length).toBe(0);
     expect(region.textContent).toContain("<b>count: 42</b>");
-    expect(within(region).queryAllByRole("button", { name: "Cancel task" })).toHaveLength(0);
+    expect(within(region).queryAllByRole("button", { name: "Cancel task" }).length).toBe(0);
   });
 });
