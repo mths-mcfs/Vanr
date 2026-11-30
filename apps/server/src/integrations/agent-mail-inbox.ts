@@ -23,7 +23,7 @@ import { verifyWebhook } from "../webhook-signature";
 import { channelRulesOf } from "./access";
 import { classifyRecipients, workspaceDomains } from "./destinations";
 import { isAddress } from "./mail-rules";
-import { releaseUsage, reserveUsage } from "./usage";
+import { reserveUsage } from "./usage";
 
 const { agentMailInboxes, agentMailInboxMessages } = schema;
 type InboxRow = typeof agentMailInboxes.$inferSelect;
@@ -469,13 +469,8 @@ const inboxSend = define({
     });
     if (!reserved)
       throw new ToolInputError(`Daily limit of ${box.dailySendCap} emails reached for ${box.address}.`);
-    let sent: { remoteId: string };
-    try {
-      sent = await provider.send(box.remoteId, input);
-    } catch (err) {
-      await releaseUsage(ctx.deps, reserved);
-      throw err;
-    }
+    // A failed send keeps its unit: the provider may have sent it before the answer was lost.
+    const sent = await provider.send(box.remoteId, input);
     await ctx.deps.db
       .insert(agentMailInboxMessages)
       .values({

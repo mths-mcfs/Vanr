@@ -423,8 +423,11 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
               error: { code: -32021, message: "Missing required client capability" },
             });
           const taskId = `task-${tasks.size + 1}`;
-          const ask = (body.params?.arguments as { ask?: unknown })?.ask === true;
-          tasks.set(taskId, { status: "working", pending: opts.taskPolls ?? 1, ask, answer: null, gets: 0 });
+          const args = body.params?.arguments as { ask?: unknown; done?: unknown } | undefined;
+          const ask = args?.ask === true;
+          // `done`: the task comes back already completed.
+          const status = args?.done === true ? "completed" : "working";
+          tasks.set(taskId, { status, pending: opts.taskPolls ?? 1, ask, answer: null, gets: 0 });
           return Response.json({
             jsonrpc: "2.0",
             id: body.id,

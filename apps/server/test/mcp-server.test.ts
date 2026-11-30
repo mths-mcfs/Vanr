@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRODUCT } from "@vanr/product";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { MCP_TOKENS_MAX } from "../src/mcp-server";
 import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
@@ -113,14 +113,16 @@ describe("the product's MCP server", () => {
     });
     expect(
       (await rpc(token, "initialize", { protocolVersion: "1999-01-01" })).body.result.protocolVersion,
-    ).toBe("2026-07-28");
+    ).toBe("2025-11-25");
     const tools = (await rpc(token, "tools/list")).body.result.tools;
     expect(tools.map((x) => x.name)).toEqual(["search", "fetch", "list_channels"]);
     expect(tools.every((x) => x.annotations.readOnlyHint)).toBe(true);
     const note = await post(token, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
     expect(note.status).toBe(202);
     expect((await rpc(token, "resources/list")).body.error.code).toBe(-32601);
-    expect((await tool(token, "post_message", {})).isError).toBe(true);
+    expect((await rpc(token, "tools/call", { name: "post_message", arguments: {} })).body.error.code).toBe(
+      -32602,
+    );
     expect(
       (await fetch(`${server.url}/api/mcp`, { headers: { authorization: `Bearer ${token}` } })).status,
     ).toBe(405);
@@ -220,6 +222,8 @@ describe("the product's MCP server", () => {
     expect((await rpc(created.token, "tools/list")).status).toBe(200);
     const [listed] = await ok(call(t.beto, "GET", `${t.w}/mcp-tokens`));
     expect(listed.lastUsedAt).not.toBeNull();
+    const listing = await t.beto.browser.json(`${t.w}/mcp-tokens`, "GET");
+    expect(listing.headers.get("cache-control")).toBe("private, no-store");
 
     // Another person neither sees nor revokes Beto's token.
     expect(await ok(call(t.caio, "GET", `${t.w}/mcp-tokens`))).toEqual([]);
@@ -238,7 +242,15 @@ describe("the product's MCP server", () => {
     expect((await rpc(old.token, "tools/list")).status).toBe(401);
 
     const left = await newToken(t.beto, t.w, "left");
+    const isBeto = and(
+      eq(schema.members.workspaceId, t.workspaceId),
+      eq(schema.members.userId, t.beto.user.id),
+    );
+    const [membership] = await server.deps.db.select().from(schema.members).where(isBeto);
     await ok(call(t.ana, "DELETE", `${t.w}/members/${t.beto.user.id}`), 204);
+    expect((await rpc(left.token, "tools/list")).status).toBe(401);
+    // Back in the workspace, the old token stays dead.
+    if (membership) await server.deps.db.insert(schema.members).values(membership);
     expect((await rpc(left.token, "tools/list")).status).toBe(401);
   });
 
@@ -246,8 +258,13 @@ describe("the product's MCP server", () => {
     const a = await team();
     const b = await team();
     await message(b.workspaceId, b.general, b.ana, "the other workspace's zebra secret");
+    expect(await text((await newToken(b.ana, b.w, "b")).token, "search", { query: "zebra" })).toContain(
+      "zebra",
+    );
     const token = (await newToken(a.ana, a.w, "a")).token;
     expect(await text(token, "search", { query: "zebra" })).toBe("No results.");
+    // Search finds only what fetch opens.
+    expect((await tool(token, "search", { query: "zebra", kinds: ["file"] })).isError).toBe(true);
 
     for (let i = 1; i <= MCP_TOKENS_MAX; i++) await newToken(a.caio, a.w, `t${i}`);
     expect((await call(a.caio, "POST", `${a.w}/mcp-tokens`, { name: "too many" })).status).toBe(409);

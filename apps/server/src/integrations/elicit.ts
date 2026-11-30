@@ -89,7 +89,8 @@ function parseValue(field: FormField, raw: unknown): unknown {
     return undefined;
   }
   const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
-  if (field.kind === "choice") return field.choices.includes(text) ? text : undefined;
+  // The option as the server wrote it, spaces and all: the server compares it to its own list.
+  if (field.kind === "choice") return field.choices.find((c) => c === raw || c === text);
   if (field.kind === "number" || field.kind === "integer") {
     if (!/^-?\d+(\.\d+)?$/.test(text)) return undefined;
     const n = Number(text);
@@ -133,22 +134,17 @@ export async function askForms(ask: Ask, label: string, forms: Forms): Promise<M
   const out: McpInputResponses = declinedResponses(forms.declined);
   for (const form of forms.forms) {
     const values: Record<string, unknown> = {};
-    let action: "accept" | "decline" | "cancel" = "accept";
     for (const field of form.fields) {
       const text =
         form.fields.length === 1 ? `${label}: ${form.message}` : `${label}: ${form.message}\n${field.title}`;
       const choices = field.kind === "boolean" ? [YES, NO] : field.kind === "choice" ? field.choices : [];
       const res = await ask(text, choices);
-      if (!res) {
-        action = "cancel";
-        break;
-      }
+      // No answer in time ends the call: the next form isn't asked.
+      if (!res) return { ...out, [form.key]: { action: "cancel" } };
       values[field.key] = res.answer;
     }
-    const content = action === "accept" ? contentOf(form, values) : null;
-    out[form.key] = content
-      ? { action: "accept", content }
-      : { action: action === "cancel" ? "cancel" : "decline" };
+    const content = contentOf(form, values);
+    out[form.key] = content ? { action: "accept", content } : { action: "decline" };
   }
   return out;
 }

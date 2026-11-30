@@ -234,6 +234,9 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     if (!e.ANTHROPIC_API_KEY) throw new Error("MODEL_PROVIDER=anthropic requires ANTHROPIC_API_KEY");
     model = { provider: "anthropic", apiKey: e.ANTHROPIC_API_KEY };
   }
+  // The memory mailbox signs its webhook with a secret anyone can read in this code.
+  if (production && inbox === "memory")
+    throw new Error("AGENT_INBOX=memory is not accepted in production (use agentmail, or leave it off)");
   if (production && e.SEARCH_EMBEDDER === "fake")
     throw new Error("SEARCH_EMBEDDER=fake is not accepted in production (use voyage or off)");
   const embedderKind = e.SEARCH_EMBEDDER ?? (e.VOYAGE_API_KEY ? "voyage" : "off");

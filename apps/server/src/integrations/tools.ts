@@ -241,6 +241,16 @@ export function connectionTools(
             if (err instanceof McpAuthRequired) await markNeedsReconnect(deps, conn.id);
             return why;
           };
+          // The person may answer the server's question long after the call: each round goes out only while the
+          // agent still has the tool, under the same access.
+          const stillOn = () =>
+            stillAllowed(deps, agent, ctx.channel.id, conn.id, tool.name, name).then(
+              (again) => again.access === tool.access && !(again.ask && !asks),
+              (err) => {
+                if (err instanceof ToolInputError) return false;
+                throw err;
+              },
+            );
           let client: McpClient | undefined;
           try {
             client = await sessionFor(deps, clients, now.row);
@@ -268,7 +278,8 @@ export function connectionTools(
                   isError: true,
                 };
               const responses = await askForms(
-                (text, choices) => ctx.ask(text, choices, answerer),
+                (text, choices) =>
+                  ctx.ask(text, choices, { to: answerer, untrusted: `connector ${conn.label}` }),
                 conn.label,
                 forms,
               );
@@ -277,13 +288,18 @@ export function connectionTools(
                   content: `Nobody answered ${conn.label}'s question for "${label}" in time. Nothing was done.`,
                   isError: true,
                 };
+              if (!(await stillOn()))
+                return {
+                  content: `${conn.label}: "${label}" is no longer available to the agent. The answer was not sent.`,
+                  isError: true,
+                };
               res = await client.callTool(tool.name, input, {
                 inputResponses: responses,
                 requestState: res.requestState,
               });
             }
             if (res.kind === "task")
-              return followTask(ctx, conn, client, { name: tool.name, label }, res.task);
+              return followTask(ctx, conn, client, { name: tool.name, label }, res.task, stillOn);
             return { content: res.text || "(empty result)", isError: res.isError };
           } catch (err) {
             const out = await rejected(err);

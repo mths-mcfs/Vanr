@@ -666,7 +666,11 @@ export class FakeControl {
       answerConnectorTask: within((scope, params) => {
         const message = this.host
           .messages()
-          .find((each) => each.meta.connectorTask?.taskId === params.taskId);
+          .find(
+            (each) =>
+              each.meta.connectorTask?.taskId === params.taskId &&
+              this.inWorkspace(scope.workspaceId, each.channelId),
+          );
         const card = message?.meta.connectorTask;
         if (message === undefined || card === undefined) return fail(404, "not_found", "Task not found");
         if (card.answerer !== scope.user.id) return fail(403, "forbidden", "Only the answerer can answer");
@@ -679,7 +683,11 @@ export class FakeControl {
       cancelConnectorTask: within((scope, params) => {
         const message = this.host
           .messages()
-          .find((each) => each.meta.connectorTask?.taskId === params.taskId);
+          .find(
+            (each) =>
+              each.meta.connectorTask?.taskId === params.taskId &&
+              this.inWorkspace(scope.workspaceId, each.channelId),
+          );
         const card = message?.meta.connectorTask;
         if (message === undefined || card === undefined) return fail(404, "not_found", "Task not found");
         const allowed =

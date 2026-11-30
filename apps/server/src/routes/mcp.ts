@@ -11,7 +11,9 @@ const MAX_BODY = 64 * 1024;
 
 export function registerMcp(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/mcp-tokens`, async (c) =>
-    c.json(await listMcpTokens(c.get("deps"), requireMember(c))),
+    c.json(await listMcpTokens(c.get("deps"), requireMember(c)), 200, {
+      "cache-control": "private, no-store",
+    }),
   );
   app.post(`${WORKSPACE}/mcp-tokens`, async (c) => {
     const { name } = await readJson(c, z.object({ name: z.string().trim().min(1).max(80) }));

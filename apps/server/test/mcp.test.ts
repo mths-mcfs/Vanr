@@ -151,12 +151,14 @@ describe("the 2026-07-28 mode", () => {
 
   test("fallback: 400 or 405 without a modern error fall back to initialize; a modern error doesn't", async () => {
     const answers: Record<string, () => Response> = {};
+    const methods: string[] = [];
     let served = 0;
     const server = Bun.serve({
       port: 0,
       async fetch(req) {
         const body = (await req.json()) as { id?: number; method: string };
         served++;
+        methods.push(body.method);
         const preset = answers[body.method];
         if (preset) return preset();
         if (body.id === undefined) return new Response(null, { status: 202 });
@@ -170,9 +172,13 @@ describe("the 2026-07-28 mode", () => {
       for (const status of [400, 405]) {
         resetMcpModes();
         answers["server/discover"] = () => new Response("nope", { status });
+        methods.length = 0;
         const client = clientOf(url);
         expect(await client.listTools()).toEqual([]);
         expect(client.protocol).toBe("legacy");
+        // The legacy handshake ran before the call.
+        expect(methods.indexOf("initialize")).toBeGreaterThan(-1);
+        expect(methods.indexOf("initialize")).toBeLessThan(methods.indexOf("tools/list"));
       }
       resetMcpModes();
       answers["server/discover"] = () =>

@@ -27,7 +27,7 @@ const MCP_TOKEN_DAYS = 90;
 /** Live tokens per person and workspace. */
 export const MCP_TOKENS_MAX = 10;
 const PREFIX = `${PRODUCT.slug}mcp_`;
-const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
+const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_TEXT = 20_000;
 
 const hashOf = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -142,21 +142,14 @@ export async function memberForToken(
   return { workspaceId: row.workspaceId, userId: row.userId, role: row.role, handle: row.handle };
 }
 
-const KINDS = [
-  "message",
-  "wiki",
-  "issue",
-  "file",
-  "debate",
-  "db_row",
-  "event",
-] as const satisfies readonly SourceKind[];
+/** What fetch opens: search finds only these. */
+const KINDS = ["message", "wiki", "issue"] as const satisfies readonly SourceKind[];
 
 const TOOLS = [
   {
     name: "search",
     description:
-      'Search the workspace\'s chat messages, wiki pages, issues, files and debates that you can read. Supports operators: from:@handle, in:#channel, has:link, before:YYYY-MM-DD, after:YYYY-MM-DD, "exact phrase", -exclude. Returns ids to pass to fetch.',
+      'Search the workspace\'s chat messages, wiki pages and issues that you can read. Supports operators: from:@handle, in:#channel, has:link, before:YYYY-MM-DD, after:YYYY-MM-DD, "exact phrase", -exclude. Returns ids to pass to fetch.',
     inputSchema: {
       type: "object",
       properties: {
@@ -176,7 +169,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["message", "wiki", "issue"] },
+        kind: { type: "string", enum: KINDS },
         id: { type: "string" },
       },
       required: ["kind", "id"],
@@ -198,11 +191,13 @@ const searchInput = z.object({
   limit: z.number().int().min(1).max(25).default(10),
 });
 const fetchInput = z.object({
-  kind: z.enum(["message", "wiki", "issue"]),
+  kind: z.enum(KINDS),
   id: z.string().trim().min(1).max(200),
 });
 
 class ToolError extends Error {}
+/** A name that isn't a tool is a protocol error, not a tool's failed run. */
+class UnknownTool extends Error {}
 
 const cut = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT)}\n…(cut)` : s);
 
@@ -211,7 +206,7 @@ async function runTool(deps: AppDeps, me: WorkspaceMember, name: string, args: u
     const input = searchInput.safeParse(args ?? {});
     if (!input.success) throw new ToolError("query must have 2 to 500 characters");
     const hits = await searchAs(deps, me, input.data.query, {
-      kinds: input.data.kinds,
+      kinds: input.data.kinds ?? [...KINDS],
       limit: input.data.limit,
     });
     if (!hits.length) return "No results.";
@@ -242,7 +237,7 @@ async function runTool(deps: AppDeps, me: WorkspaceMember, name: string, args: u
       .orderBy(asc(channels.name));
     return rows.map((r) => `#${r.name} (${r.visibility})`).join("\n") || "No channels.";
   }
-  throw new ToolError(`Unknown tool ${name}`);
+  throw new UnknownTool(`Unknown tool: ${name}`);
 }
 
 const missing = () => new ToolError("Not found or not visible to you.");
@@ -355,6 +350,7 @@ export async function handleMcp(deps: AppDeps, me: WorkspaceMember, body: unknow
       } catch (err) {
         if (err instanceof ToolError)
           return ok(id, { content: [{ type: "text", text: err.message }], isError: true });
+        if (err instanceof UnknownTool) return fail(id, -32602, err.message);
         throw err;
       }
     }

@@ -133,6 +133,7 @@ export async function followTask(
   client: McpClient,
   tool: { name: string; label: string },
   first: McpTask,
+  stillOn: () => Promise<boolean>,
 ): Promise<{ content: string; isError: boolean }> {
   const { deps } = ctx;
   const inlineMs = deps.config.connectorTaskInlineMs;
@@ -155,7 +156,8 @@ export async function followTask(
       toolLabel: tool.label,
       label: conn.label,
       remoteTaskId: first.taskId,
-      status: first.status,
+      // Open until the loop below applies what the server said, even a task that came back already done.
+      status: "working",
       statusMessage: first.statusMessage,
       pollIntervalMs: pollDelay(first.pollIntervalMs),
       nextPollAt: after(now, inlineMs + LEASE_MS),
@@ -207,18 +209,24 @@ export async function followTask(
         if (!(await update(deps, created.id, { status: "input_required", forms: null, leaseUntil: null })))
           return gone(title);
         const responses = await askForms(
-          (text, choices) => ctx.ask(text, choices, answerer),
+          (text, choices) => ctx.ask(text, choices, { to: answerer, untrusted: `connector ${conn.label}` }),
           conn.label,
           forms,
         );
-        if (Object.values(responses).some((r) => r.action === "cancel")) {
+        const unanswered = Object.values(responses).some((r) => r.action === "cancel");
+        if (unanswered || !(await stillOn())) {
           await client.cancelTask(task.taskId).catch(() => {});
           await update(deps, created.id, {
             status: "cancelled",
-            statusMessage: "no answer",
+            statusMessage: unanswered ? "no answer" : "the agent no longer has this tool",
             leaseUntil: null,
           });
-          return { content: `Nobody answered ${title} in time. The task was cancelled.`, isError: true };
+          return {
+            content: unanswered
+              ? `Nobody answered ${title} in time. The task was cancelled.`
+              : `${title}: the agent no longer has this tool. The task was cancelled.`,
+            isError: true,
+          };
         }
         const back = await update(
           deps,
@@ -230,7 +238,8 @@ export async function followTask(
         await client.updateTask(task.taskId, responses);
       }
       if (Date.now() >= deadline || ctx.signal.aborted) break;
-      await sleep(pollDelay(task.pollIntervalMs), ctx.signal);
+      await sleep(Math.min(pollDelay(task.pollIntervalMs), deadline - Date.now()), ctx.signal);
+      if (Date.now() >= deadline || ctx.signal.aborted) break;
       task = await client.getTask(task.taskId);
     }
   } catch (err) {
@@ -242,11 +251,12 @@ export async function followTask(
     statusMessage: task.statusMessage,
     pollIntervalMs: pollDelay(task.pollIntervalMs),
     nextPollAt: deps.now(),
-    leaseUntil: null,
+    leaseUntil: after(deps.now(), LEASE_MS),
   });
   if (!row) return gone(title);
+  // The lease holds until the card is linked: a tick in between would post a second card.
   const card = await ctx.postCard(title, { connectorTask: cardOf(row, answerer) });
-  await update(deps, row.id, { messageId: card.id }, null);
+  await update(deps, row.id, { messageId: card.id, leaseUntil: null }, null);
   return {
     content: `${title} is still running (task ${created.id}). Its result will be posted in this conversation when it finishes. Do not call the tool again for this.`,
     isError: false,

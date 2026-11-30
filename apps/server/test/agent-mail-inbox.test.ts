@@ -258,6 +258,17 @@ describe("the agent's own mailbox", () => {
       await settle(server);
       expect(memoryInbox.sent.length).toBe(before + 1);
 
+      // A send the provider failed still counts: it may have gone out before the answer was lost.
+      await server.deps.db
+        .update(agentMailInboxes)
+        .set({ dailySendCap: 2 })
+        .where(eq(agentMailInboxes.id, id));
+      const kept = memoryInbox.inboxes.get(address);
+      memoryInbox.inboxes.delete(address);
+      await t.ask([["inbox_send", colleague]]);
+      if (kept) memoryInbox.inboxes.set(address, kept);
+      expect((await t.ask([["inbox_send", colleague]])).result).toContain("Daily limit of 2");
+
       // The quota: with 1 send a day, the second stops before the provider.
       await server.deps.db
         .update(agentMailInboxes)

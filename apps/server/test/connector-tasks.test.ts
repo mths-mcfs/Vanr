@@ -181,6 +181,9 @@ describe("the server's questions (MRTR)", () => {
       expect(question.text).toBe("Stock: Archive washer?");
       expect(question.choices).toEqual(["Yes", "No"]);
       expect(question.askedUserId).toBe(t.beto.user.id);
+      // The server wrote the question: the card reaches the model as outside data, not as the agent's speech.
+      const asked = await until(async () => (await t.posted()).find((m) => m.meta.question));
+      expect(asked.meta.untrusted).toBe("connector Stock");
       await t.answerQuestion(question.id, { choice: "Yes" });
       await settle(inline);
       const [run] = await inline.deps.db
@@ -250,14 +253,70 @@ describe("the server's questions (MRTR)", () => {
       const run = toolRun(inline.deps, agent, channel, {
         personId: null,
         decide: () => "approved",
-        async ask(_text, _choices, to) {
-          asked.push(to);
-          return { answer: "Yes", actorUserId: to ?? "" };
+        async ask(_text, _choices, opts) {
+          asked.push(opts?.to);
+          return { answer: "Yes", actorUserId: opts?.to ?? "" };
         },
       });
       const out = await run.run(tools, "mcp_stock__archive_item", { name: "bolt" });
       expect(out.content).toBe("archived: bolt");
       expect(asked).toEqual([t.ana.user.id]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: access removed while the person answers: the answer is not sent, inline or to a task",
+    async () => {
+      const t = await team(inline, slow);
+      const [agent] = await inline.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
+      const [channel] = await inline.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, t.general));
+      if (!agent || !channel) throw new Error("seed missing");
+      const tools = await toolsFor(inline.deps, agent, { channel, threadId: null });
+      // An admin turns the connection's write tools off while the person answers.
+      const writes = (access: "write" | "off") =>
+        ok(
+          call(t.ana, "PUT", `${t.w}/connectors/custom/${t.conn}/tools`, {
+            label: "Stock",
+            tools: ["list_items", "archive_item", "count_stock"].map((name) => ({
+              name,
+              access: name === "list_items" ? "read" : access,
+              label: "",
+            })),
+          }),
+        );
+      const run = toolRun(inline.deps, agent, channel, {
+        personId: t.beto.user.id,
+        decide: () => "approved",
+        async ask() {
+          await writes("off");
+          return { answer: "Yes", actorUserId: t.beto.user.id };
+        },
+      });
+      const before = slow.retries.length;
+      const out = await run.run(tools, "mcp_stock__archive_item", { name: "bolt" });
+      expect(out.isError).toBe(true);
+      expect(out.content).toContain("no longer available to the agent");
+      expect(slow.retries.length).toBe(before);
+
+      await writes("write");
+      const task = await run.run(tools, "mcp_stock__count_stock", { ask: true });
+      expect(task.content).toContain("no longer has this tool");
+      expect([...slow.tasks.values()].at(-1)).toMatchObject({ status: "cancelled", answer: null });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a task that comes back already completed gives its result",
+    async () => {
+      const t = await team(inline);
+      const res = await t.ask("mcp_stock__count_stock", { done: true });
+      expect(res?.failed).toBe(false);
+      expect((await t.card())?.status ?? "no card").toBe("no card");
     },
     SERVER_TEST_MS,
   );

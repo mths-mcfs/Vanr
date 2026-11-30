@@ -1731,7 +1731,7 @@ export class AgentRuntime implements RuntimePort {
             .returning();
           if (row) await publishApproval(this.deps, row, "approval.resolved");
         },
-        ask: async (text, choices, to) => {
+        ask: async (text, choices, opts) => {
           const [row] = await db
             .insert(questions)
             .values({
@@ -1741,7 +1741,7 @@ export class AgentRuntime implements RuntimePort {
               channelId: live.channel.id,
               threadId: live.threadId,
               runId: live.runId,
-              askedUserId: to ?? live.trigger.authorId,
+              askedUserId: opts?.to ?? live.trigger.authorId,
               text,
               choices,
             })
@@ -1751,7 +1751,10 @@ export class AgentRuntime implements RuntimePort {
           const waiting = this.wait(this.questionWaiters, row.id, live.controller.signal);
           live.waitingQuestion = { id: row.id, askedUserId: row.askedUserId };
           try {
-            const card = await postCard(text, { question: toQuestion(row) });
+            const card = await postCard(text, {
+              question: toQuestion(row),
+              ...(opts?.untrusted ? { untrusted: opts.untrusted } : {}),
+            });
             const [withCard] = await db
               .update(questions)
               .set({ messageId: card.id })
