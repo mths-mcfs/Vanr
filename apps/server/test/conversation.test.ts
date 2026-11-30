@@ -146,6 +146,27 @@ async function failNextInsert<T>(table: object, body: () => Promise<T>): Promise
   }
 }
 
+/** Holds the next database transaction until `release`; `begun` resolves when it is waiting. */
+function holdNextTransaction() {
+  const { db } = server.deps;
+  const transaction = db.transaction;
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = () => {};
+  const begun = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  db.transaction = (async (...args: Parameters<typeof transaction>) => {
+    db.transaction = transaction;
+    started();
+    await gate;
+    return transaction.apply(db, args);
+  }) as typeof transaction;
+  return { begun, release };
+}
+
 /** Holds every triage until `release`; `begun` resolves when the first one is waiting. */
 function holdTriage() {
   const { runtime } = server;
@@ -961,6 +982,45 @@ describe("the agent's private draft", () => {
       const posted = await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
       expect((await agentLines(ana, w, general)).map((m) => m.id)).toEqual([posted.id]);
       expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a discard that lands while another post is midway wins: that post writes nothing",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Monday hours?`, clientId: "x3" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      const id = String(draft?.id);
+      const status = async () =>
+        (
+          await server.deps.db
+            .select({ status: schema.agentDrafts.status })
+            .from(schema.agentDrafts)
+            .where(eq(schema.agentDrafts.id, id))
+        )[0]?.status;
+      // A first click closed the draft and is midway; a second click goes on to write the message.
+      await server.deps.db
+        .update(schema.agentDrafts)
+        .set({ status: "posted" })
+        .where(eq(schema.agentDrafts.id, id));
+      const held = holdNextTransaction();
+      const second = call(ana, "POST", `${w}/drafts/${id}/post`, {});
+      await held.begun;
+      // The first click fails and puts the draft back; the person discards it.
+      await server.deps.db
+        .update(schema.agentDrafts)
+        .set({ status: "pending" })
+        .where(eq(schema.agentDrafts.id, id));
+      expect((await call(ana, "POST", `${w}/drafts/${id}/discard`, {})).status).toBe(204);
+      held.release();
+      const late = await second;
+      expect([late.status, late.body?.error?.code]).toEqual([409, "draft.gone"]);
+      expect(await agentLines(ana, w, general)).toEqual([]);
+      expect(await status()).toBe("discarded");
     },
     SERVER_TEST_MS,
   );

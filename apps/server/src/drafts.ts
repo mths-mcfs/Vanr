@@ -104,6 +104,15 @@ export async function postDraft(
       body: text,
       // The same client id: a retry after a failure midway doesn't post twice.
       clientId: clientIdOf(row),
+      // The message goes in only while the draft is still being posted: a discard that came first wins.
+      guard: async (tx) => {
+        const [still] = await tx
+          .select({ id: agentDrafts.id })
+          .from(agentDrafts)
+          .where(and(eq(agentDrafts.id, row.id), eq(agentDrafts.status, "posted")))
+          .for("update");
+        if (!still) throw conflict("draft.gone", "This draft was already posted or discarded");
+      },
       threadId: row.threadId,
       meta: { ...(row.meta as MessageMeta), draft: { by: me.userId, edited: text !== row.body } },
       runId: row.runId,
@@ -113,7 +122,9 @@ export async function postDraft(
     await deps.db
       .update(agentDrafts)
       .set({ status: "pending", decidedAt: null })
-      .where(and(eq(agentDrafts.id, row.id), isNull(agentDrafts.messageId)));
+      .where(
+        and(eq(agentDrafts.id, row.id), eq(agentDrafts.status, "posted"), isNull(agentDrafts.messageId)),
+      );
     throw err;
   }
   // With the status: a concurrent click that failed and put the draft back to pending can't leave it there.
@@ -134,11 +145,21 @@ export async function discardDraft(deps: AppDeps, me: WorkspaceMember, draftId: 
   const row = await mine(deps, me, draftId);
   // A post that failed after the message went out leaves the draft pending with the message in the channel:
   // discarding it then finishes that post (the same client id) and answers that the draft is gone.
-  if (await byClientId(deps.db, row.channelId, row.agentId, clientIdOf(row))) {
+  const written = () => byClientId(deps.db, row.channelId, row.agentId, clientIdOf(row));
+  if (await written()) {
     await postDraft(deps, me, draftId, undefined);
     throw conflict("draft.gone", "This draft was already posted or discarded");
   }
   await close(deps, row, "discarded");
+  // A post that passed its check before the discard and wrote right after: the message is out, so the draft is too.
+  const late = await written();
+  if (late) {
+    await deps.db
+      .update(agentDrafts)
+      .set({ status: "posted", messageId: late.id })
+      .where(eq(agentDrafts.id, row.id));
+    throw conflict("draft.gone", "This draft was already posted or discarded");
+  }
   deps.hub.toUser(me.workspaceId, me.userId, {
     type: "draft.updated",
     draftId: row.id,

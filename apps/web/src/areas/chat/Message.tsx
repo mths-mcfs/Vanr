@@ -258,7 +258,8 @@ function EditBox({ message, onClose }: { message: Message; onClose: () => void }
   const body = text.trim();
   const empty = body === "" && (message.meta.files ?? []).length === 0;
   const save = () => {
-    if (empty) return;
+    // One save at a time: a second one could land first and be overwritten by the earlier text.
+    if (empty || edit.isPending) return;
     if (body === message.body.trim()) return onClose();
     edit.mutate({ workspaceId, messageId: message.id, body: { body } }, { onSuccess: onClose });
   };
@@ -279,6 +280,7 @@ function EditBox({ message, onClose }: { message: Message; onClose: () => void }
         value={text}
         rows={Math.min(8, Math.max(2, text.split("\n").length))}
         autoFocus
+        disabled={edit.isPending}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={onKeyDown}
       />

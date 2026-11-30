@@ -369,6 +369,11 @@ export interface PostMessageInput {
   usage?: MessageRow["usage"];
   /** The caller's part of the post (a person's join and routing): see `PostEffects`. */
   then?: PostEffects;
+  /**
+   * Checked in the insert's transaction, before the row goes in: it throws to refuse the post (a draft
+   * discarded meanwhile). A resend of a message already written doesn't run it.
+   */
+  guard?: (tx: Tx) => Promise<void>;
   /** Outside text (a connector's result): an `@name` in it is neither a mention nor a notice. */
   mentions?: boolean;
 }
@@ -435,14 +440,17 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
       return inserted;
     };
     const thread = root;
+    const { guard } = input;
     // A reply's count on the root goes in with the reply: the one effect that isn't safe to run twice.
-    row = thread
-      ? await db.transaction(async (tx) => {
-          const inserted = await insert(tx);
-          await countReply(tx, thread, deps.now());
-          return inserted;
-        })
-      : await insert(db);
+    row =
+      thread || guard
+        ? await db.transaction(async (tx) => {
+            await guard?.(tx);
+            const inserted = await insert(tx);
+            if (thread) await countReply(tx, thread, deps.now());
+            return inserted;
+          })
+        : await insert(db);
   } catch (err) {
     // Two sends of the same clientId at once: the unique index picks one and the other returns it.
     if (input.clientId && isUniqueViolation(err)) {

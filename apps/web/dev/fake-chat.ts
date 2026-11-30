@@ -261,6 +261,10 @@ export class FakeChat {
           body,
           editedAt: this.host.now().toISOString(),
         }));
+        if (edited !== undefined)
+          this.pins = this.pins.map((pin) =>
+            pin.messageId === edited.id ? { ...pin, message: edited } : pin,
+          );
         this.host.emit(scope.workspaceId, { type: "message.updated", message: edited });
         return reply(200, edited);
       }),
