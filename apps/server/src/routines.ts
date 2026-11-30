@@ -439,7 +439,7 @@ export async function toRoutines(
   const running = await visiblyRunning(
     deps.db,
     viewer,
-    rows.filter((r) => r.runningSince).map((r) => r.id),
+    rows.map((r) => r.id),
   );
   return rows.map((row) => {
     const recent = (byRoutine.get(row.id) ?? []).map((r) => ({ at: r.at.toISOString(), status: r.status }));
@@ -754,9 +754,12 @@ async function claim(
   deps: AppDeps,
   row: RoutineRow,
   policy: RoutinePolicy,
+  test: boolean,
 ): Promise<{ at: Date; until: Date } | null> {
   const at = deps.now();
   const until = new Date(at.getTime() + policy.maxMinutes * 60_000);
+  // A test doesn't hold the routine: "skip if already running" counts real runs only, so none is lost to a test.
+  if (test) return { at, until };
   const expired = new Date(at.getTime() - STALE_GRACE_MS);
   const [claimed] = await deps.db
     .update(routines)
@@ -833,7 +836,7 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
       );
       return { kind: "skipped" as const, row: skipped ?? mine };
     }
-    const lock = await claim(scoped, fresh, policy);
+    const lock = await claim(scoped, fresh, policy, mine.trigger === "test");
     if (!lock) return { kind: "busy" as const, policy };
     const running = await updateRun(
       scoped,
@@ -841,7 +844,7 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
       { status: "running", startedAt: lock.at, deadlineAt: lock.until, version },
       ["pending", "queued"],
     );
-    if (!running) await release(scoped, fresh.id, lock.at);
+    if (!running && mine.trigger !== "test") await release(scoped, fresh.id, lock.at);
     return { kind: "claimed" as const, routine: definition, policy, running };
   });
   if (decided.kind === "gone") return run;
@@ -969,7 +972,7 @@ async function completeRun(
     const scoped = { ...deps, db: tx };
     const done = await finishRun(scoped, run, outcome);
     if (!done) return null;
-    if (run.startedAt) await release(scoped, routine.id, run.startedAt);
+    if (run.startedAt && run.trigger !== "test") await release(scoped, routine.id, run.startedAt);
     return { done, after: await afterRun(scoped, routine, policy, done) };
   });
   if (result?.after?.notice) await notify(deps, result.after.notice);

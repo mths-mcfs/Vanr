@@ -914,22 +914,14 @@ describe("review round 1", () => {
   );
 
   test(
-    "a queued test runs the draft as it was asked for, even if the draft changes while it waits",
+    "a test runs the draft as it was asked for, even if the draft changes after it was asked",
     async () => {
       const { ana, routine, create } = await team();
-      const r = await create({
-        trigger: { kind: "webhook" },
-        prompt: "[[slow:1500]] Published",
-        policy: { overlap: "queue" },
-      });
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "Published" });
       ok(
         await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: `Draft ${issueTool("Selected draft")}` }),
       );
-      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
-      await waitFor(async () =>
-        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "queued"),
-      );
       ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: `Draft ${issueTool("Replacement")}` }));
       await waitFor(async () =>
         (await runsOf(r.id)).some((x) => x.trigger === "test" && ["ok", "failed"].includes(x.status)),
@@ -1096,20 +1088,12 @@ describe("review round 1", () => {
 
 describe("review round 2", () => {
   test(
-    "a queued test of what's published runs the version it was asked on, not one published while it waits",
+    "a test of what's published runs the version it was asked on, not one published after it was asked",
     async () => {
       const { ana, routine, create } = await team();
-      const r = await create({
-        trigger: { kind: "webhook" },
-        prompt: "[[slow:1500]] Busy",
-        policy: { overlap: "queue" },
-      });
-      ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
+      const r = await create({ trigger: { kind: "webhook" }, prompt: "Published" });
       ok(await call(ana, "PATCH", routine(r.id), { prompt: issueTool("Asked version"), version: 1 }));
       ok(await call(ana, "POST", `${routine(r.id)}/test`, { draft: false }));
-      await waitFor(async () =>
-        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "queued"),
-      );
       ok(await call(ana, "PATCH", routine(r.id), { prompt: issueTool("Later version"), version: 2 }));
       await waitFor(async () =>
         (await runsOf(r.id)).some((x) => x.trigger === "test" && ["ok", "failed"].includes(x.status)),
@@ -1452,6 +1436,28 @@ describe("review round 3", () => {
         prompt: "Drafted",
         draft: null,
       });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a scheduled fire during a test run still runs: a test doesn't count as already running",
+    async () => {
+      const { routine, create, ana } = await team();
+      const at = new Date(Date.now() + skew + 2 * MIN).toISOString();
+      const r = await create({ trigger: { kind: "once", at, timezone: "UTC" }, active: true });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "[[slow:1500]] Draft" }));
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "running"),
+      );
+      skew += 5 * MIN;
+      await tick();
+      const runs = await runsOf(r.id);
+      expect(runs.map((x) => [x.trigger, x.status]).sort()).toEqual([
+        ["once", "ok"],
+        ["test", "ok"],
+      ]);
     },
     SERVER_TEST_MS,
   );
