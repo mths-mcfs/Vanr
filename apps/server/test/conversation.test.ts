@@ -1,0 +1,912 @@
+// The conversation layer through the real routes and runtime (the engine's fake model): edit and delete, when the
+// agent speaks (reply modes, the no-@ triage, muting in a thread), the queue and "send now", the 👀 ack, the activity
+// contract for whoever joins mid-run, the recap with sources, and the agent's private draft, whose run stays the
+// requester's until the posted message exists (a slow and a failed post included).
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { ActiveRun, Message, Recap, ReplyDraft, Run, ThreadInfo } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { and, eq, inArray } from "drizzle-orm";
+import type { RunningServer } from "../src/server";
+import {
+  isEvent,
+  type RealtimeFrame,
+  SERVER_TEST_MS,
+  settle,
+  signedIn,
+  startTestServer,
+  TestSocket,
+} from "./harness";
+import { addToChannel, call, seedAgent, ws } from "./route-calls";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
+
+let server: RunningServer;
+beforeAll(async () => {
+  server = await startTestServer();
+}, SERVER_TEST_MS);
+afterAll(() => server?.stop(), SERVER_TEST_MS);
+
+let n = 0;
+const email = (who: string) => `${who}${++n}@conversation.test`;
+const done = () => settle(server);
+
+/** A workspace with Ana (owner), Beto (member) and the agent Lia in #general. */
+async function team() {
+  const ana = await signedIn(server, "Ana", email("ana"));
+  const { workspaceId, general } = await seedWorkspace(server, ana, "Garage");
+  const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+  const lia = await seedAgent(server, workspaceId, ana, `lia${n}`, [general]);
+  return { workspaceId, w: ws(workspaceId), general, ana, beto, lia };
+}
+
+async function ok<T>(p: Promise<{ status: number; body: unknown }>): Promise<T> {
+  const res = await p;
+  if (res.status >= 300) throw new Error(`HTTP ${res.status}: ${JSON.stringify(res.body)}`);
+  return res.body as T;
+}
+
+const post = (who: Person, w: string, channelId: string, body: Record<string, unknown>) =>
+  ok<Message>(call(who, "POST", `${w}/channels/${channelId}/messages`, body));
+const list = async (who: Person, w: string, channelId: string, threadId?: string) =>
+  (
+    await ok<{ messages: Message[] }>(
+      call(who, "GET", `${w}/channels/${channelId}/messages${threadId ? `?threadId=${threadId}` : ""}`),
+    )
+  ).messages;
+const runsOf = async (who: Person, w: string, agentId: string) =>
+  (await ok<{ runs: Run[] }>(call(who, "GET", `${w}/runs?agentId=${agentId}`))).runs;
+const agentLines = async (who: Person, w: string, channelId: string, threadId?: string) =>
+  (await list(who, w, channelId, threadId)).filter((m) => m.author.type === "agent");
+const setChannels = (who: Person, w: string, agentId: string, channels: object[]) =>
+  ok(call(who, "PUT", `${w}/agents/${agentId}/channels`, { channels }));
+const drafts = async (who: Person, w: string, channelId: string) =>
+  (await ok<{ drafts: ReplyDraft[] }>(call(who, "GET", `${w}/channels/${channelId}/drafts`))).drafts;
+const eventFor = (
+  s: TestSocket,
+  type: string,
+  match: (e: RealtimeFrame) => boolean = () => true,
+  timeoutMs?: number,
+) => s.next((f) => isEvent(f, type) && match(f.event), timeoutMs).then((f) => f.event as RealtimeFrame);
+const started = (s: TestSocket, messageId: string, agentId?: string) =>
+  eventFor(
+    s,
+    "run.status_changed",
+    (e) => e.sourceMessageId === messageId && e.status === "running" && (!agentId || e.agentId === agentId),
+    8000,
+  );
+
+/**
+ * Holds the draft's `messageId` write until `release`: the posted message is written and nothing points at it yet,
+ * the window between the two writes of a post.
+ */
+async function holdDraftLink<T>(body: (hold: { begun: Promise<void>; release: () => void }) => Promise<T>) {
+  const { db } = server.deps;
+  const update = db.update;
+  let begun!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((r) => {
+    begun = r;
+  });
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  db.update = ((table: Parameters<typeof update>[0]) => {
+    const query = update.call(db, table);
+    if (table !== schema.agentDrafts) return query;
+    const set = query.set.bind(query);
+    return Object.assign(query, {
+      set: (values: Parameters<typeof set>[0]) => {
+        const where = set(values);
+        if (!("messageId" in values)) return where;
+        db.update = update;
+        begun();
+        const run = where.where.bind(where);
+        return Object.assign(where, {
+          where: (cond: Parameters<typeof run>[0]) => gate.then(() => run(cond)),
+        });
+      },
+    });
+  }) as typeof update;
+  try {
+    return await body({ begun: started, release });
+  } finally {
+    db.update = update;
+    release();
+  }
+}
+
+/** The next "unread" announcement throws: the post's message is written and its effects fail midway. */
+async function failNextPostEffect<T>(body: () => Promise<T>): Promise<T> {
+  const { hub } = server.deps;
+  const toUser = hub.toUser;
+  hub.toUser = (...args: Parameters<typeof toUser>) => {
+    if (args[2].type !== "channel.unread") return toUser.apply(hub, args);
+    hub.toUser = toUser;
+    throw new Error("effects down");
+  };
+  try {
+    return await body();
+  } finally {
+    hub.toUser = toUser;
+  }
+}
+
+describe("edit and delete", () => {
+  test(
+    "editing changes the text without calling the agent again; only the author edits",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} what time on Saturday?`,
+        clientId: "e1",
+      });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+
+      const edited = await ok<Message>(
+        call(ana, "PATCH", `${w}/messages/${asked.id}`, { body: `@${lia.handle} what time on Sunday?` }),
+      );
+      expect(edited).toMatchObject({ body: `@${lia.handle} what time on Sunday?`, deletedAt: null });
+      expect(edited.editedAt).not.toBeNull();
+      const ev = await eventFor(socket, "message.updated", (e) => (e.message as Message).id === asked.id);
+      expect(ev.message).toMatchObject({ body: `@${lia.handle} what time on Sunday?` });
+      await done();
+      // No new run and no new answer: an edit doesn't run again.
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+      expect(await agentLines(ana, w, general)).toHaveLength(1);
+
+      // Beto doesn't edit Ana's message; nobody edits the agent's answer.
+      expect((await call(beto, "PATCH", `${w}/messages/${asked.id}`, { body: "other" })).status).toBe(403);
+      const [reply] = await agentLines(ana, w, general);
+      expect((await call(ana, "PATCH", `${w}/messages/${reply?.id}`, { body: "swapped" })).status).toBe(403);
+      // Empty text without a file: 400.
+      expect((await call(ana, "PATCH", `${w}/messages/${asked.id}`, { body: "   " })).status).toBe(400);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "delete: author or admin; the mark stays, and it leaves search, pins and reactions; a later edit is 409",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const mine = await post(beto, w, general, { body: "secret-word-xyz from Beto", clientId: "d1" });
+      const anas = await post(ana, w, general, { body: "Ana's message", clientId: "d2" });
+      await ok(call(beto, "POST", `${w}/messages/${mine.id}/reactions`, { reaction: "👍" }));
+      await ok(call(ana, "POST", `${w}/channels/${general}/pinned-messages/${mine.id}`));
+      const found = async () =>
+        (await ok<{ hits: unknown[] }>(call(ana, "GET", `${w}/search?q=secret-word-xyz`))).hits;
+      expect((await found()).length).toBeGreaterThan(0);
+
+      // A plain member doesn't delete someone else's message.
+      expect((await call(beto, "DELETE", `${w}/messages/${anas.id}`)).status).toBe(403);
+      // The owner (an admin) deletes Beto's.
+      expect((await call(ana, "DELETE", `${w}/messages/${mine.id}`)).status).toBe(204);
+      const ev = await eventFor(socket, "message.deleted", (e) => e.messageId === mine.id);
+      expect(ev).toMatchObject({ channelId: general, threadId: null });
+      const gone = (await list(beto, w, general)).find((m) => m.id === mine.id);
+      expect(gone).toMatchObject({ body: "", reactions: [], meta: {} });
+      expect(gone?.deletedAt).not.toBeNull();
+      expect(await found()).toEqual([]);
+      const pins = await ok<{ pins: { messageId: string }[] }>(
+        call(ana, "GET", `${w}/channels/${general}/pinned-messages`),
+      );
+      expect(pins.pins.map((p) => p.messageId)).not.toContain(mine.id);
+      const late = await call(beto, "PATCH", `${w}/messages/${mine.id}`, { body: "back" });
+      expect([late.status, late.body.error.code]).toEqual([409, "message.deleted"]);
+      // Nor can a deleted message take a reaction or a pin again.
+      expect(
+        (await call(beto, "POST", `${w}/messages/${mine.id}/reactions`, { reaction: "👍" })).status,
+      ).toBe(409);
+      expect((await call(ana, "POST", `${w}/channels/${general}/pinned-messages/${mine.id}`)).status).toBe(
+        409,
+      );
+      // Deleting twice changes nothing.
+      expect((await call(ana, "DELETE", `${w}/messages/${mine.id}`)).status).toBe(204);
+      // The author deletes their own.
+      expect((await call(ana, "DELETE", `${w}/messages/${anas.id}`)).status).toBe(204);
+      expect((await list(ana, w, general)).find((m) => m.id === anas.id)?.deletedAt).not.toBeNull();
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a queued message edited before the agent reads it: it reads the new text; a deleted one it never reads",
+    async () => {
+      const { workspaceId, w, ana, lia } = await team();
+      const { channelId: dm } = await ok<{ channelId: string }>(
+        call(ana, "POST", `${w}/dms`, { agentId: lia.id }),
+      );
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(dm);
+      const first = await post(ana, w, dm, {
+        body: "[[slow:60]] tell me a long story about engines and valves",
+        clientId: "q1",
+      });
+      await started(socket, first.id);
+      const queued = await post(ana, w, dm, {
+        body: "talk about old-tyres",
+        clientId: "q2",
+        delivery: "queue",
+      });
+      await eventFor(socket, "message.queued", (e) => e.messageId === queued.id);
+      const dropped = await post(ana, w, dm, {
+        body: "talk about wipers-xyz",
+        clientId: "q3",
+        delivery: "queue",
+      });
+      await eventFor(socket, "message.queued", (e) => e.messageId === dropped.id);
+      await ok(call(ana, "PATCH", `${w}/messages/${queued.id}`, { body: "talk about new-tyres" }));
+      expect((await call(ana, "DELETE", `${w}/messages/${dropped.id}`)).status).toBe(204);
+      await done();
+      const answers = (await agentLines(ana, w, dm)).map((m) => m.body);
+      expect(answers.some((b) => b.includes("new-tyres"))).toBe(true);
+      expect(answers.some((b) => b.includes("old-tyres"))).toBe(false);
+      expect(answers.some((b) => b.includes("wipers-xyz"))).toBe(false);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("the queue and send now", () => {
+  test(
+    "delivery queue waits for the end; send now joins the run; only the author sends it now",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const first = await post(ana, w, general, {
+        body: `@${lia.handle} [[slow:300]] tell a long story about gearboxes and clutches`,
+        clientId: "f1",
+      });
+      const run = await started(socket, first.id);
+      const later = await post(ana, w, general, {
+        body: `@${lia.handle} and about tyres`,
+        clientId: "f2",
+        delivery: "queue",
+      });
+      expect(await eventFor(socket, "message.queued", (e) => e.messageId === later.id)).toMatchObject({
+        agentId: lia.id,
+        runId: run.runId,
+      });
+      expect((await list(ana, w, general)).find((m) => m.id === later.id)?.receipts.queuedBy).toEqual([
+        lia.id,
+      ]);
+      // It didn't join the run: no steer for it.
+      expect(socket.frames.some((f) => isEvent(f, "run.steered") && f.event.messageId === later.id)).toBe(
+        false,
+      );
+
+      expect((await call(beto, "POST", `${w}/messages/${later.id}/steer`)).status).toBe(403);
+      expect(await ok(call(ana, "POST", `${w}/messages/${later.id}/steer`))).toEqual({ steered: true });
+      expect(await eventFor(socket, "run.steered", (e) => e.messageId === later.id)).toMatchObject({
+        runId: run.runId,
+      });
+      // Again: it no longer waits.
+      expect(await ok(call(ana, "POST", `${w}/messages/${later.id}/steer`))).toEqual({ steered: false });
+      await done();
+      const receipts = (await list(ana, w, general)).find((m) => m.id === later.id)?.receipts;
+      expect(receipts?.handled).toEqual([{ agentId: lia.id, runId: String(run.runId), status: "answered" }]);
+      expect(receipts?.queuedBy ?? []).toEqual([]);
+      // One run only: the message went into the one running.
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "send now joins the run of every agent the message waits on",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`, [general]);
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const first = await post(ana, w, general, {
+        body: `@${lia.handle} @${rui.handle} [[slow:300]] tell a long story about gearboxes`,
+        clientId: "m1",
+      });
+      const liaRun = await started(socket, first.id, lia.id);
+      const ruiRun = await started(socket, first.id, rui.id);
+      const later = await post(ana, w, general, {
+        body: `@${lia.handle} @${rui.handle} and about tyres`,
+        clientId: "m2",
+        delivery: "queue",
+      });
+      await eventFor(socket, "message.queued", (e) => e.messageId === later.id && e.agentId === lia.id);
+      await eventFor(socket, "message.queued", (e) => e.messageId === later.id && e.agentId === rui.id);
+      expect(await ok(call(ana, "POST", `${w}/messages/${later.id}/steer`))).toEqual({ steered: true });
+      await eventFor(socket, "run.steered", (e) => e.messageId === later.id && e.runId === liaRun.runId);
+      await eventFor(socket, "run.steered", (e) => e.messageId === later.id && e.runId === ruiRun.runId);
+      await done();
+      expect((await list(ana, w, general)).find((m) => m.id === later.id)?.receipts.queuedBy ?? []).toEqual(
+        [],
+      );
+      // Neither opened a new run for it.
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+      expect(await runsOf(ana, w, rui.id)).toHaveLength(1);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "queued without send now: it becomes the next request after the end",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const first = await post(ana, w, general, {
+        body: `@${lia.handle} [[slow:40]] a story about brakes`,
+        clientId: "n1",
+      });
+      await started(socket, first.id);
+      const later = await post(ana, w, general, {
+        body: `@${lia.handle} and about oil`,
+        clientId: "n2",
+        delivery: "queue",
+      });
+      await eventFor(socket, "message.queued", (e) => e.messageId === later.id);
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(2);
+      const handled = (await list(ana, w, general)).find((m) => m.id === later.id)?.receipts.handled;
+      expect(handled?.map((h) => h.status)).toEqual(["answered"]);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("when the agent speaks", () => {
+  test(
+    "mention only by default; auto answers without an @; silent doesn't speak even when mentioned",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      const detail = await ok<{ channels: unknown[] }>(call(ana, "GET", `${w}/agents/${lia.id}`));
+      expect(detail.channels).toEqual([{ id: general, replyMode: "mention", draftFirst: false }]);
+      await post(ana, w, general, { body: "good morning everyone", clientId: "m1" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(0);
+
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      await post(ana, w, general, { body: "anyone knows the opening hours?", clientId: "m2" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "silent" }]);
+      const asked = await post(ana, w, general, { body: `@${lia.handle} are you there?`, clientId: "m3" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+      expect((await list(ana, w, general)).find((m) => m.id === asked.id)?.receipts.blocked).toEqual([
+        { agentId: lia.id, reason: "silent" },
+      ]);
+      // The DM doesn't follow the channel's mode.
+      const { channelId: dm } = await ok<{ channelId: string }>(
+        call(ana, "POST", `${w}/dms`, { agentId: lia.id }),
+      );
+      await post(ana, w, dm, { body: "hi", clientId: "m4" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(2);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the no-@ triage: SKIP keeps the agent quiet and costs only the triage; a mention skips it",
+    async () => {
+      const { w, workspaceId, general, ana, lia } = await team();
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      // The test provider answers exactly the [[reply:...]] text in a call without tools.
+      const chatter = await post(ana, w, general, { body: "morning, folks [[reply:SKIP]]", clientId: "g1" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(0);
+      expect((await list(ana, w, general)).find((m) => m.id === chatter.id)?.receipts.blocked).toEqual([
+        { agentId: lia.id, reason: "triage" },
+      ]);
+      const triaged = () =>
+        server.deps.db
+          .select()
+          .from(schema.usageLines)
+          .where(and(eq(schema.usageLines.agentId, lia.id), eq(schema.usageLines.source, "triage")));
+      const lines = await triaged();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ model: "claude-haiku-5-5", runId: null, channelId: general });
+
+      // An answer out of format: the agent answers (the auto mode of before). In another channel, because the
+      // triage rereads the latest messages and the SKIP above would be among them.
+      const shop = await seedChannel(server, workspaceId, { name: "shop", members: [ana] });
+      await addToChannel(server, shop, { type: "agent", id: lia.id });
+      await setChannels(ana, w, lia.id, [
+        { channelId: general, replyMode: "auto" },
+        { channelId: shop, replyMode: "auto" },
+      ]);
+      await post(ana, w, shop, { body: "anyone knows how to change the filter?", clientId: "g2" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+      // With a mention there is no triage, even with SKIP in the text.
+      await post(ana, w, general, { body: `@${lia.handle} and you? [[reply:SKIP]]`, clientId: "g3" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(2);
+      expect(await triaged()).toHaveLength(2);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "muting in a thread: without a mention the agent doesn't carry on; with one, it does",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      const root = await post(ana, w, general, { body: "the service's quote", clientId: "t0" });
+      await post(ana, w, general, { body: `@${lia.handle} how much?`, clientId: "t1", threadId: root.id });
+      await done();
+      await post(ana, w, general, { body: "and with an oil change?", clientId: "t2", threadId: root.id });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(2);
+
+      const mute = `${w}/threads/${root.id}/muted-agents/${lia.id}`;
+      expect((await ok<ThreadInfo>(call(beto, "PUT", mute))).mutedAgentIds).toEqual([lia.id]);
+      // Again doesn't repeat it.
+      expect((await ok<ThreadInfo>(call(beto, "PUT", mute))).mutedAgentIds).toEqual([lia.id]);
+      await post(ana, w, general, { body: "and the alignment?", clientId: "t3", threadId: root.id });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(2);
+      await post(ana, w, general, {
+        body: `@${lia.handle} and the alignment?`,
+        clientId: "t4",
+        threadId: root.id,
+      });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(3);
+
+      expect((await ok<ThreadInfo>(call(beto, "DELETE", mute))).mutedAgentIds).toEqual([]);
+      await post(ana, w, general, { body: "and the balancing?", clientId: "t5", threadId: root.id });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(4);
+
+      // Another workspace's agent: 404.
+      const zed = await signedIn(server, "Zed", email("zed"));
+      const other = await seedWorkspace(server, zed, "Other");
+      const stranger = await seedAgent(server, other.workspaceId, zed, `zeca${n}`);
+      expect((await call(ana, "PUT", `${w}/threads/${root.id}/muted-agents/${stranger.id}`)).status).toBe(
+        404,
+      );
+      // A reply isn't a thread root: 404.
+      const [reply] = (await list(ana, w, general, root.id)).filter((m) => m.id !== root.id);
+      expect((await call(ana, "PUT", `${w}/threads/${reply?.id}/muted-agents/${lia.id}`)).status).toBe(404);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a private channel's thread: whoever doesn't read it can't mute its agent",
+    async () => {
+      const { workspaceId, w, ana, beto, lia } = await team();
+      const board = await seedChannel(server, workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [ana],
+      });
+      await addToChannel(server, board, { type: "agent", id: lia.id });
+      const root = await post(ana, w, board, { body: "salaries", clientId: "p0" });
+      expect((await call(beto, "PUT", `${w}/threads/${root.id}/muted-agents/${lia.id}`)).status).toBe(404);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("ack and activity", () => {
+  test(
+    "the agent's 👀 arrives before the first piece of the answer, without waiting for the model, and leaves when it ends",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} [[slow:200]] explain the full service to me`,
+        clientId: "a1",
+      });
+      const ack = await eventFor(
+        socket,
+        "message.reactions_updated",
+        (e) =>
+          e.messageId === asked.id &&
+          (e.reactions as { reaction: string; agentIds: string[] }[]).some(
+            (r) => r.reaction === "👀" && r.agentIds.includes(lia.id),
+          ),
+      );
+      expect(ack).toBeTruthy();
+      // The ack comes before the first piece of the answer: it doesn't wait for the model. The order proves it; a
+      // clock changes with the machine's load and stays out of the test.
+      expect(socket.frames.some((f) => isEvent(f, "run.text_delta"))).toBe(false);
+      await done();
+      expect((await list(ana, w, general)).find((m) => m.id === asked.id)?.reactions).toEqual([]);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "whoever opens the conversation mid-run gets the stored activities and the plan",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const plan = JSON.stringify({
+        steps: [
+          { text: "Read the request", status: "done" },
+          { text: "Note the payment method", status: "in_progress" },
+        ],
+      });
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} [[tool:update_plan ${plan}]] [[tool:react {"emoji":"👍"}]] [[slow:300]] noted, I'll answer calmly and with plenty of detail`,
+        clientId: "p1",
+      });
+      const run = await started(socket, asked.id);
+      // The test provider calls the tools at the end of turn 0; turn 1 writes slowly.
+      await eventFor(socket, "run.text_delta", (e) => e.runId === run.runId && Number(e.turn) >= 1, 8000);
+      const active = await ok<{ runs: ActiveRun[] }>(
+        call(beto, "GET", `${w}/channels/${general}/active-runs`),
+      );
+      const mine = active.runs.find((r) => r.runId === run.runId);
+      expect(mine?.plan).toEqual([
+        { text: "Read the request", status: "done" },
+        { text: "Note the payment method", status: "in_progress" },
+      ]);
+      const actions = (mine?.activities ?? []).filter((a) => a.kind === "action");
+      expect(actions.map((a) => [a.tool, a.ok, a.output])).toEqual([["react", true, "Reacted with 👍."]]);
+      expect(actions[0]?.toolUseId).toBeTruthy();
+      // The plan doesn't become a tool line.
+      expect((mine?.activities ?? []).some((a) => a.tool === "update_plan")).toBe(false);
+      await done();
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("recap with sources", () => {
+  test(
+    "channel and thread: the sources point at messages read, a deleted one stays out; without a key it is a marked sample",
+    async () => {
+      const { w, general, ana, beto } = await team();
+      const first = await post(ana, w, general, {
+        body: "Shall we change the tyre supplier?",
+        clientId: "r1",
+      });
+      const gone = await post(beto, w, general, { body: "deleted-text-qwe", clientId: "r2" });
+      await post(beto, w, general, { body: "Done, Beto calls tomorrow.", clientId: "r3" });
+      expect((await call(beto, "DELETE", `${w}/messages/${gone.id}`)).status).toBe(204);
+      await post(ana, w, general, { body: "a reply in the thread", clientId: "r4", threadId: first.id });
+
+      const recap = await ok<Recap>(call(beto, "POST", `${w}/channels/${general}/recap`, {}));
+      expect(recap.testModel).toBe(true);
+      // Only the main conversation: the thread's reply and the deleted one stay out.
+      expect(recap.covered).toBe(2);
+      expect(recap.sources.map((s) => s.excerpt)).toEqual([
+        "Shall we change the tyre supplier?",
+        "Done, Beto calls tomorrow.",
+      ]);
+      expect(recap.sources[0]).toMatchObject({ n: 1, messageId: first.id, author: { type: "person" } });
+      for (const p of recap.points) {
+        expect(p.sources.length).toBeGreaterThan(0);
+        for (const k of p.sources) expect(recap.sources.some((s) => s.n === k)).toBe(true);
+      }
+      expect(JSON.stringify(recap)).not.toContain("deleted-text-qwe");
+
+      const thread = await ok<Recap>(
+        call(ana, "POST", `${w}/channels/${general}/recap`, { threadId: first.id }),
+      );
+      expect(thread.sources.map((s) => s.messageId)).toEqual([
+        first.id,
+        ...(await list(ana, w, general, first.id)).filter((m) => m.id !== first.id).map((m) => m.id),
+      ]);
+      expect(thread.covered).toBe(2);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "whoever doesn't read the channel gets no recap; another channel's thread is 404; the per-person cap is 429",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const board = await seedChannel(server, workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [ana],
+      });
+      await post(ana, w, board, { body: "the team's salaries", clientId: "s1" });
+      expect((await call(beto, "POST", `${w}/channels/${board}/recap`, {})).status).toBe(404);
+      const root = await post(ana, w, board, { body: "secret root", clientId: "s2" });
+      // The private channel's thread asked through #general doesn't leak.
+      expect((await call(beto, "POST", `${w}/channels/${general}/recap`, { threadId: root.id })).status).toBe(
+        404,
+      );
+
+      await post(ana, w, general, { body: "hi", clientId: "s3" });
+      for (let i = 0; i < 10; i++) await ok(call(ana, "POST", `${w}/channels/${general}/recap`, {}));
+      const limited = await call(ana, "POST", `${w}/channels/${general}/recap`, {});
+      expect([limited.status, limited.body.error.code]).toEqual([429, "recap.limit"]);
+      // The cap is each person's.
+      expect((await ok<Recap>(call(beto, "POST", `${w}/channels/${general}/recap`, {}))).covered).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("the agent's private draft", () => {
+  const draftFirst = (who: Person, w: string, agentId: string, channels: string[]) =>
+    setChannels(
+      who,
+      w,
+      agentId,
+      channels.map((channelId) => ({ channelId, replyMode: "mention", draftFirst: true })),
+    );
+
+  test(
+    "only the requester sees the draft and the run; it posts once, with the edit mark",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const anaSocket = await TestSocket.open(ana.browser, workspaceId);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      await betoSocket.subscribe(general);
+      await post(ana, w, general, { body: `@${lia.handle} what time on Saturday?`, clientId: "d1" });
+      await done();
+
+      const [run] = await runsOf(ana, w, lia.id);
+      const created = await eventFor(anaSocket, "draft.created");
+      const [draft] = await drafts(ana, w, general);
+      expect(created.draft).toMatchObject({ id: draft?.id });
+      expect(draft).toMatchObject({ agentId: lia.id, runId: run?.id, threadId: null });
+      expect(draft?.body.length).toBeGreaterThan(0);
+      // Nothing in the channel: no agent message, and no live text for Beto.
+      expect(await agentLines(beto, w, general)).toHaveLength(0);
+      const seen = betoSocket.frames
+        .filter((f) => f.type === "event" && (f.event as RealtimeFrame).runId === run?.id)
+        .map((f) => (f.event as RealtimeFrame).type);
+      // Only the receipt (who picked the message up); nothing of the run itself.
+      expect(seen).toEqual(["message.claimed"]);
+      expect(await drafts(beto, w, general)).toEqual([]);
+      expect((await call(beto, "POST", `${w}/drafts/${draft?.id}/post`, {})).status).toBe(404);
+      expect((await call(beto, "POST", `${w}/drafts/${draft?.id}/discard`)).status).toBe(404);
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      expect((await ok<{ run: Run }>(call(ana, "GET", `${w}/runs/${run?.id}`))).run.id).toBe(String(run?.id));
+
+      const posted = await ok<Message>(
+        call(ana, "POST", `${w}/drafts/${draft?.id}/post`, { body: "Saturday we open 8 to 12." }),
+      );
+      expect(posted).toMatchObject({
+        author: { type: "agent", id: lia.id },
+        body: "Saturday we open 8 to 12.",
+        runId: run?.id,
+        meta: { draft: { by: ana.user.id, edited: true } },
+      });
+      await eventFor(betoSocket, "message.posted", (e) => (e.message as Message).id === posted.id);
+      const again = await call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {});
+      expect(again.body.error.code).toBe("draft.gone");
+      expect(await drafts(ana, w, general)).toEqual([]);
+      // Posted, the run is no longer a secret.
+      expect((await ok<{ run: Run }>(call(beto, "GET", `${w}/runs/${run?.id}`))).run.id).toBe(
+        String(run?.id),
+      );
+      expect(await agentLines(beto, w, general)).toHaveLength(1);
+
+      // Discarding: it leaves the list and never posts afterwards.
+      await post(ana, w, general, { body: `@${lia.handle} and Sunday?`, clientId: "d2" });
+      await done();
+      const [second] = await drafts(ana, w, general);
+      expect((await call(ana, "POST", `${w}/drafts/${second?.id}/discard`)).status).toBe(204);
+      expect(await drafts(ana, w, general)).toEqual([]);
+      expect((await call(ana, "POST", `${w}/drafts/${second?.id}/post`, {})).status).toBe(409);
+      expect(await agentLines(beto, w, general)).toHaveLength(1);
+      // A discarded draft's run stays the requester's.
+      expect((await call(beto, "GET", `${w}/runs/${second?.runId}`)).status).toBe(404);
+      anaSocket.close();
+      betoSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the draft doesn't leak through a card or the runs list",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const sales = await seedChannel(server, workspaceId, { name: "sales", members: [ana, beto] });
+      await draftFirst(ana, w, lia.id, [general]);
+      // A question and an approval become cards in the channel, in everyone's sight: in a draft, neither goes out.
+      await post(ana, w, general, {
+        body: `@${lia.handle} [[tool:ask_user {"question":"Ana, do you confirm the 40% discount for client X?","choices":["yes","no"]}]]`,
+        clientId: "v1",
+      });
+      await done();
+      await post(ana, w, general, {
+        body: `@${lia.handle} tell sales [[tool:post_message {"channel":"sales","text":"40% discount for client X"}]]`,
+        clientId: "v2",
+      });
+      await done();
+      expect(await agentLines(beto, w, general)).toEqual([]);
+      expect(await agentLines(beto, w, sales)).toEqual([]);
+      const { db } = server.deps;
+      const runIds = (await runsOf(ana, w, lia.id)).map((r) => r.id);
+      expect(runIds).toHaveLength(2);
+      expect(await db.select().from(schema.questions).where(inArray(schema.questions.runId, runIds))).toEqual(
+        [],
+      );
+      expect(await db.select().from(schema.approvals).where(inArray(schema.approvals.runId, runIds))).toEqual(
+        [],
+      );
+      const mine = await drafts(ana, w, general);
+      expect(mine).toHaveLength(2);
+
+      // The runs list keeps the secret until the draft becomes a message, and so do the live runs.
+      expect(await runsOf(beto, w, lia.id)).toEqual([]);
+      await ok(call(ana, "POST", `${w}/drafts/${mine[0]?.id}/post`, {}));
+      expect((await runsOf(beto, w, lia.id)).map((r) => r.id)).toEqual([String(mine[0]?.runId)]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a draft run's live state stays the requester's: the channel's live runs and the working list leave it out",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const anaSocket = await TestSocket.open(ana.browser, workspaceId);
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} [[slow:300]] client X's margin?`,
+        clientId: "l1",
+      });
+      const run = await started(anaSocket, asked.id);
+      const live = async (who: Person) =>
+        (await ok<{ runs: ActiveRun[] }>(call(who, "GET", `${w}/channels/${general}/active-runs`))).runs.map(
+          (r) => r.runId,
+        );
+      const working = async (who: Person) =>
+        (await ok<{ runs: { runId: string }[] }>(call(who, "GET", `${w}/active-runs`))).runs.map(
+          (r) => r.runId,
+        );
+      expect(await live(ana)).toEqual([String(run.runId)]);
+      expect(await live(beto)).toEqual([]);
+      expect(await working(beto)).toEqual([]);
+      await done();
+      anaSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "another person's request during a draft run gets its own run and draft",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const anaSocket = await TestSocket.open(ana.browser, workspaceId);
+      const first = await post(ana, w, general, {
+        body: `@${lia.handle} [[slow:300]] client X's margin?`,
+        clientId: "s1",
+      });
+      await started(anaSocket, first.id);
+      await post(beto, w, general, { body: `@${lia.handle} the price of an oil change?`, clientId: "s2" });
+      await done();
+      expect(await drafts(ana, w, general)).toHaveLength(1);
+      const [betoDraft] = await drafts(beto, w, general);
+      expect(betoDraft).toBeDefined();
+      // Two runs, one each: Ana's didn't read Beto's question, and each sees only their own.
+      const anaRuns = await runsOf(ana, w, lia.id);
+      const betoRuns = await runsOf(beto, w, lia.id);
+      expect(anaRuns).toHaveLength(1);
+      expect(betoRuns.map((r) => r.id)).toEqual([String(betoDraft?.runId)]);
+      expect(anaRuns[0]?.id).not.toBe(betoRuns[0]?.id);
+      anaSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "posting again a draft left posted without a message posts once",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Saturday hours?`, clientId: "r1" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      const crash = () =>
+        server.deps.db
+          .update(schema.agentDrafts)
+          .set({ status: "posted", decidedAt: new Date(), messageId: null })
+          .where(eq(schema.agentDrafts.id, String(draft?.id)));
+      // The process fell between closing the draft and posting: it stayed `posted` without a message. Posting again posts.
+      await crash();
+      // Meanwhile the run is still the requester's: `posted` alone doesn't open it.
+      expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(404);
+      const posted = await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
+      expect(await agentLines(beto, w, general)).toHaveLength(1);
+      // It fell after posting and before keeping the message: posting again returns the same one, without a copy.
+      await crash();
+      expect((await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}))).id).toBe(posted.id);
+      expect(await agentLines(beto, w, general)).toHaveLength(1);
+      expect((await call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {})).body.error.code).toBe(
+        "draft.gone",
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a slow post: another member can't read the run until the posted message exists",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Saturday hours?`, clientId: "w1" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      const runPath = `${w}/runs/${draft?.runId}`;
+      const posted = await holdDraftLink(async (hold) => {
+        const sent = call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {});
+        await hold.begun;
+        // Midway: the draft is closed and the message is being written, but nothing points at it yet.
+        const [row] = await server.deps.db
+          .select()
+          .from(schema.agentDrafts)
+          .where(eq(schema.agentDrafts.id, String(draft?.id)));
+        expect([row?.status, row?.messageId]).toEqual(["posted", null]);
+        expect((await call(beto, "GET", runPath)).status).toBe(404);
+        expect(await runsOf(beto, w, lia.id)).toEqual([]);
+        hold.release();
+        return ok<Message>(sent);
+      });
+      expect(posted.runId).toBe(String(draft?.runId));
+      expect((await call(beto, "GET", runPath)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a failed post: the draft waits again and the run stays the requester's; a retry posts once",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Saturday hours?`, clientId: "x1" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      const failed = await failNextPostEffect(() => call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
+      expect(failed.status).toBe(500);
+      expect((await drafts(ana, w, general)).map((d) => d.id)).toEqual([String(draft?.id)]);
+      expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(404);
+      expect(await runsOf(beto, w, lia.id)).toEqual([]);
+      // The retry finishes the same message instead of writing another.
+      const posted = await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
+      expect((await agentLines(ana, w, general)).map((m) => m.id)).toEqual([posted.id]);
+      expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a private channel and a DM answer directly, even with draft-first on",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      const board = await seedChannel(server, workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [ana],
+      });
+      await addToChannel(server, board, { type: "agent", id: lia.id });
+      await draftFirst(ana, w, lia.id, [general, board]);
+      await post(ana, w, board, { body: `@${lia.handle} the month's summary?`, clientId: "p1" });
+      const { channelId: dm } = await ok<{ channelId: string }>(
+        call(ana, "POST", `${w}/dms`, { agentId: lia.id }),
+      );
+      await post(ana, w, dm, { body: "hi", clientId: "p2" });
+      await done();
+      expect(await agentLines(ana, w, board)).toHaveLength(1);
+      expect(await agentLines(ana, w, dm)).toHaveLength(1);
+      expect(await drafts(ana, w, board)).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+});
