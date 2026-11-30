@@ -92,10 +92,11 @@ export async function startJob(
     const deny = (await storedPolicy(deps, input.agent.id)).rules
       .filter((rule) => rule.kind === "command" && rule.action === "deny")
       .map((rule) => rule.prefix);
-    // A shell job runs its command as is, with no rule read: an agent with a deny rule gets none.
-    if (deny.length && input.executor === "shell")
+    // Only Claude Code takes the deny list (`--disallowedTools`): a shell job runs its command as is and Codex has
+    // no per-command list, so an agent with a deny rule gets neither.
+    if (deny.length && input.executor !== "claude_code")
       throw new ToolInputError(
-        "Not run: a deny rule on your environment holds, and a shell job can't keep it.",
+        `Not run: a deny rule on your environment holds, and a ${input.executor === "codex" ? "Codex" : "shell"} job can't keep it. Use Claude Code, or ask a person to remove the rule.`,
       );
     // A runner from before the rules would drop `deny` and run the job without it: it gets no such job.
     if (deny.length && !deps.runners.has(input.runnerId, JOB_DENY_FEATURE))

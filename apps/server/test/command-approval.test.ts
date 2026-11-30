@@ -385,6 +385,32 @@ describe("the agent's command approval", () => {
   );
 
   test(
+    "a Codex or shell job, which can't keep a deny rule, isn't started for an agent with one",
+    async () => {
+      const t = await setup(sandboxOn());
+      await t.policy("auto", [{ kind: "command", prefix: "git push", action: "deny" }]);
+      const call = spyOn(server.deps.runners, "call");
+      try {
+        for (const executor of ["codex", "shell"] as const)
+          await expect(
+            startJob(server.deps, {
+              workspaceId: t.workspaceId,
+              runnerId: t.config.runnerId,
+              agent: { id: t.lia.id, handle: t.lia.handle },
+              executor,
+              title: "Job",
+              prompt: "do it",
+            }),
+          ).rejects.toThrow("can't keep it");
+        expect(call.mock.calls.filter(([, op]) => op === "job.start")).toEqual([]);
+      } finally {
+        call.mockRestore();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a deny rule goes in job.start and becomes --disallowedTools for Claude Code",
     async () => {
       const t = await setup(sandboxOn());

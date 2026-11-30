@@ -82,6 +82,11 @@ async function setup(on = server) {
   return { workspaceId, w, env, ana, beto, lia, say, eventsOf, ask, settings, toCloud, usage };
 }
 
+/** Waits until the machine's command started, so the clock moves while it runs. */
+const execStarted = (before: number) =>
+  waitFor(async () => cloud.log.filter((l) => l.startsWith("exec ")).length > before);
+const execCount = () => cloud.log.filter((l) => l.startsWith("exec ")).length;
+
 const machineOf = async (agentId: string) =>
   (await server.deps.db.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId)))[0]
     ?.cloudSandboxId ?? "";
@@ -178,8 +183,9 @@ describe("the cloud environment", () => {
         await t.ask("execute_code", { command: "true" });
       }
       expect(cloud.stateOf(id)).toBe("paused");
+      const before = execCount();
       const last = t.ask("execute_code", { command: "sleep 0.5" });
-      await Bun.sleep(200);
+      await execStarted(before);
       clock += 5 * MIN;
       await last;
       const out = await t.ask("execute_code", { command: "echo no > x.txt" });
@@ -190,8 +196,9 @@ describe("the cloud environment", () => {
       // Back to the workspace's default (600): it runs again. A day's limit of 20: refused for the day, back tomorrow.
       await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: null });
       await t.settings({ minutesPerDay: 20 });
+      const twoBefore = execCount();
       const two = t.ask("execute_code", { command: "sleep 0.5; echo two" });
-      await Bun.sleep(200);
+      await execStarted(twoBefore);
       clock += 6 * MIN;
       expect((await two).isError).toBe(false);
       expect((await t.ask("execute_code", { command: "echo three" })).result).toContain("today's 20 minutes");
@@ -343,9 +350,18 @@ describe("the cloud environment, review attacks", () => {
       });
       try {
         const op = exec(t, "true");
-        await Bun.sleep(50);
+        await waitFor(async () => cloud.waitingToCreate === 1);
         const stop = call(t.ana, "POST", `${t.env}/stop`);
-        await Bun.sleep(50);
+        // The stop wrote `stopped` and now waits for the machine's id in the agent's turn.
+        await waitFor(
+          async () =>
+            (
+              await server.deps.db
+                .select()
+                .from(agentEnvironments)
+                .where(eq(agentEnvironments.agentId, t.lia.id))
+            )[0]?.status === "stopped",
+        );
         open();
         await Promise.allSettled([op]);
         expect((await stop).status).toBe(200);
@@ -397,16 +413,18 @@ describe("the cloud environment, review attacks", () => {
       await t.settings({ enabled: true, cloudIdleMinutes: 10 });
       await t.toCloud();
       await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: 15 });
+      const firstBefore = execCount();
       const first = exec(t, "sleep 0.3", 60 * MIN);
-      await Bun.sleep(100);
+      await execStarted(firstBefore);
       const id = await machineOf(t.lia.id);
       // Asked for an hour with 15 minutes left: the machine pauses at the budget's end.
       expect(cloud.vms.get(id)?.pauseAt).toBe(clock + 15 * MIN);
       await first;
 
       await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: null });
-      const long = exec(t, "sleep 0.5", 30 * MIN);
-      await Bun.sleep(100);
+      const longBefore = execCount();
+      const long = exec(t, "sleep 1", 30 * MIN);
+      await execStarted(longBefore);
       await exec(t, "true");
       // The short op that came during the long one didn't move the pause closer.
       expect(cloud.vms.get(id)?.pauseAt).toBeGreaterThanOrEqual(clock + 30 * MIN);
