@@ -6,6 +6,7 @@ import {
   COMMAND_APPROVAL_MODES,
   COMMAND_RULE_ACTIONS,
   COMMAND_RULE_KINDS,
+  COMMAND_RULES_MAX,
   type CommandApprovalMode,
   type CommandRule,
 } from "@vanr/contract";
@@ -16,8 +17,6 @@ import { z } from "zod";
 import type { AppDeps } from "../context";
 
 const { agentCommandPolicies, sandboxPolicies } = schema;
-
-const COMMAND_RULES_MAX = 100;
 
 export const commandPolicyInput = z.object({
   mode: z.enum(COMMAND_APPROVAL_MODES),

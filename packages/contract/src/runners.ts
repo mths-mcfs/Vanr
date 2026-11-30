@@ -133,6 +133,8 @@ export const COMMAND_APPROVAL_MODES = [
 ] as const satisfies readonly CommandApprovalMode[];
 export const COMMAND_RULE_ACTIONS = ["allow", "ask", "deny"] as const satisfies readonly CommandRuleAction[];
 export const COMMAND_RULE_KINDS = ["command", "path"] as const satisfies readonly CommandRuleKind[];
+/** How many command rules an agent may have. */
+export const COMMAND_RULES_MAX = 100;
 
 export interface CommandRule {
   action: CommandRuleAction;

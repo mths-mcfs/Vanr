@@ -8,6 +8,7 @@ import {
   COMMAND_APPROVAL_MODES,
   COMMAND_RULE_ACTIONS,
   COMMAND_RULE_KINDS,
+  COMMAND_RULES_MAX,
   type CommandApprovalMode,
   type CommandRule,
   type CommandRuleAction,
@@ -18,9 +19,6 @@ import { Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
-
-/** The server's cap on rules (`COMMAND_RULES_MAX`). */
-const RULES_MAX = 100;
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
@@ -62,7 +60,7 @@ function ApprovalForm({ saved, agent, workspaceId, rights }: Props & { saved: Ag
   const editable = rights.editLook && !save.isPending;
   const prefix = typed.trim();
   const dirty = mode !== saved.mode || JSON.stringify(rules) !== JSON.stringify(saved.rules);
-  const tooMany = rules.length > RULES_MAX;
+  const tooMany = rules.length > COMMAND_RULES_MAX;
   const name = agent.name;
 
   return (
@@ -112,7 +110,7 @@ function ApprovalForm({ saved, agent, workspaceId, rights }: Props & { saved: Ag
       )}
       {tooMany && (
         <p className="agent-error" role="alert">
-          {t("approval.tooMany", { max: RULES_MAX })}
+          {t("approval.tooMany", { max: COMMAND_RULES_MAX })}
         </p>
       )}
       {editable && (

@@ -384,7 +384,12 @@ export type {
   RunnerSandbox,
   SandboxSettings,
 } from "./runners.ts";
-export { COMMAND_APPROVAL_MODES, COMMAND_RULE_ACTIONS, COMMAND_RULE_KINDS } from "./runners.ts";
+export {
+  COMMAND_APPROVAL_MODES,
+  COMMAND_RULE_ACTIONS,
+  COMMAND_RULE_KINDS,
+  COMMAND_RULES_MAX,
+} from "./runners.ts";
 export type { ActiveRun, Run, RunStatus, RunStep, RunStepKind } from "./runs.ts";
 export type { AskAnswer, AskSource, PaletteResult, SearchHit, SearchKind } from "./search.ts";
 export type { SealedBox, SecretBinding } from "./secret-box.ts";
