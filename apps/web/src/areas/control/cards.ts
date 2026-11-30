@@ -3,6 +3,7 @@
 // names (`useDirectory`) from shared.tsx. Their styles come along, so a conversation opened before the control
 // area still draws them as cards.
 import "../../styles/control.css";
+
 export { ActionReceipt } from "./actions/Receipt.tsx";
 export { ApprovalCard } from "./approvals/ApprovalCard.tsx";
 export { ConnectorScopeCard } from "./cards/ConnectorScope.tsx";
