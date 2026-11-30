@@ -1,6 +1,7 @@
 // Anthropic provider: the Messages API streamed, with tools and caching of the prefix (tools + system).
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
+import { COMPUTER_OFF, COMPUTER_TOOLSET } from "./computer";
 import { TOOL_SEARCH_TOOL } from "./tool-tokens";
 import {
   type AdvisorSpec,
@@ -41,15 +42,32 @@ function toParam(m: ModelMessage): Anthropic.MessageParam {
       case "text":
         return { type: "text", text: c.text };
       case "tool_use":
-        return { type: "tool_use", id: c.id, name: c.name, input: c.input };
+        return {
+          type: "tool_use",
+          id: c.id,
+          name: c.name,
+          input: c.input,
+          ...(c.toolset ? { toolset_name: c.toolset } : {}),
+        };
       case "tool_result":
         return {
           type: "tool_result",
           tool_use_id: c.toolUseId,
           content: c.searchResults?.length
             ? [{ type: "text", text: c.content }, ...c.searchResults.map(searchResultParam)]
-            : c.content,
+            : c.images?.length
+              ? [
+                  ...(c.content ? [{ type: "text" as const, text: c.content }] : []),
+                  ...c.images.map(
+                    (i): Anthropic.ImageBlockParam => ({
+                      type: "image",
+                      source: { type: "base64", media_type: i.mediaType, data: i.data },
+                    }),
+                  ),
+                ]
+              : c.content,
           is_error: c.isError,
+          ...(c.toolset ? { toolset_name: c.toolset } : {}),
         };
       case "search_result":
         return searchResultParam(c);
@@ -105,6 +123,8 @@ const ApiToolUse = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   input: z.unknown().optional(),
+  /** A toolset's action (`computer`): the name is the action and the family comes here. */
+  toolset_name: z.string().min(1).nullish(),
 });
 
 const ApiUsage = z.object({
@@ -172,7 +192,13 @@ function contentOf(blocks: readonly Block[]): ModelContent[] {
       );
     } else if (block.type === "tool_use") {
       const tool = parse(ApiToolUse, block, "tool block");
-      out.push({ type: "tool_use", id: tool.id, name: tool.name, input: tool.input });
+      out.push({
+        type: "tool_use",
+        id: tool.id,
+        name: tool.name,
+        input: tool.input,
+        ...(tool.toolset_name ? { toolset: tool.toolset_name } : {}),
+      });
     }
   }
   return out;
@@ -465,17 +491,22 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
   return {
     kind: "anthropic",
     async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
-      const tools: Anthropic.ToolUnion[] = req.tools.map((t) =>
-        t.builtin === "memory_20250818"
-          ? { type: "memory_20250818", name: "memory" }
-          : {
-              name: t.name,
-              description: t.description,
-              input_schema: t.inputSchema as Anthropic.Tool.InputSchema,
-              eager_input_streaming: true,
-              ...(t.deferLoading ? { defer_loading: true } : {}),
-            },
-      );
+      const tools: Anthropic.ToolUnion[] = req.tools.map((t): Anthropic.ToolUnion => {
+        if (t.builtin === "memory_20250818") return { type: "memory_20250818", name: "memory" };
+        // The screen toolset: no name nor screen size; what the machine can't do goes turned off.
+        if (t.builtin === COMPUTER_TOOLSET)
+          return {
+            type: COMPUTER_TOOLSET,
+            configs: Object.fromEntries(COMPUTER_OFF.map((a) => [a, { enabled: false }])),
+          };
+        return {
+          name: t.name,
+          description: t.description,
+          input_schema: t.inputSchema as Anthropic.Tool.InputSchema,
+          eager_input_streaming: true,
+          ...(t.deferLoading ? { defer_loading: true } : {}),
+        };
+      });
       // On-demand loading: with deferred tools, the API's search finds and loads them.
       if (req.tools.some((t) => t.deferLoading)) tools.push({ ...TOOL_SEARCH_TOOL });
       // Advisor: a server tool in beta, outside the SDK's stable types. Its result (`advisor_tool_result`,

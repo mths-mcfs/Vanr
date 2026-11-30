@@ -337,6 +337,10 @@ export const opArgs = {
     timeoutSeconds: z.number().int().min(1).max(3600).optional(),
     /** Without it, no network. */
     network: networkPolicy.optional(),
+    /** Live terminal: runs in a PTY of this size and streams the raw output. */
+    pty: z
+      .object({ cols: z.number().int().min(20).max(400), rows: z.number().int().min(5).max(200) })
+      .optional(),
   }),
   read: z.object({
     path: z.string().min(1).max(1024),
@@ -360,6 +364,8 @@ export const opArgs = {
     timeoutSeconds: z.number().int().min(10).max(86_400).optional(),
     /** Commands allowed without asking (the assignment's rules, e.g. `npm test *`). */
     allow: z.array(z.string().min(1).max(300)).max(100).optional(),
+    /** Command starts the agent's "deny" rules refuse; they win over `allow`. */
+    deny: z.array(z.string().min(1).max(300)).max(100).optional(),
     network: networkPolicy.optional(),
   }),
   /**

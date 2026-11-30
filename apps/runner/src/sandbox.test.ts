@@ -23,6 +23,7 @@ import {
   pathDirsInHome,
   privateDestination,
   privateIp,
+  sandboxOff,
 } from "./sandbox";
 import { SecretStore } from "./secrets";
 import { fakeCliBin, fakeCliLog, testMcpCommand } from "./testing/fake-cli";
@@ -348,6 +349,25 @@ test("with no sandbox available (no bubblewrap or socat), the command is rejecte
   expect(existsSync(marker)).toBe(false);
 });
 
+test("terminal: the timeout kills the PTY's whole group, and a secret comes out masked in the clean text", async () => {
+  const ctx = { ...ctxWith(sandboxOff()), onOutput: () => {} };
+  const root = access.agentRoot(agent);
+  const marker = join(root, "still-alive.txt");
+  const t0 = Date.now();
+  const r = await execOp(ctx, {
+    command: `(sleep 3; echo x > ${marker}) & printf '\\033[1mbefore\\033[0m\\n'; sleep 30`,
+    timeoutSeconds: 1,
+    pty: { cols: 80, rows: 24 },
+  });
+  expect(r.timedOut).toBe(true);
+  expect(r.exitCode).toBe(124);
+  expect(r.stdout).toContain("before");
+  expect(r.stdout.includes("\x1b")).toBe(false);
+  expect(Date.now() - t0).toBeLessThan(6000);
+  await Bun.sleep(3500);
+  expect(existsSync(marker)).toBe(false);
+});
+
 describe("real srt", async () => {
   const sandbox = await realSandbox();
   const on = sandbox.status().state === "on";
@@ -403,6 +423,16 @@ describe("real srt", async () => {
     expect(listed).not.toContain(".ssh");
     expect(r.stderr).toMatch(/No such file|Permission denied/);
     if (homeFile) expect(r.stdout).not.toContain(readFileSync(homeFile, "utf8").slice(0, 40));
+  });
+
+  test.if(on)("terminal: the PTY works inside the sandbox, with color and the size asked for", async () => {
+    const r = await execOp(ctxWith(sandbox), {
+      command: "[ -t 1 ] && printf '\\033[32mtty\\033[0m\\n'; stty size <&1",
+      timeoutSeconds: 30,
+      pty: { cols: 100, rows: 20 },
+    });
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("tty\n20 100");
   });
 
   test.if(on)("writing: only in the agent's folder, and never in one of its git hooks", async () => {

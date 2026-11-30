@@ -3,7 +3,9 @@
 // Reads the last message of the conversation:
 //   - if it carries tool results, says what it did with each one (fake-speech.ts);
 //   - otherwise, looks for directives in the person's text:
-//       [[tool:name {"field":"value"}]]  calls the tool (several directives = parallel calls)
+//       [[tool:name {"field":"value"}]]  calls the tool (several directives = parallel calls); with the
+//                                       screen toolset in the request, an action (`left_click`,
+//                                       `screenshot`...) comes with `toolset: "computer"`, as in the API
 //       [[slow:300]]                    waits 300 ms between pieces of the text (to test stopping)
 //       [[fail]]                        fails the turn with ModelError("fake_failure") (also works in
 //                                       the system prompt, to simulate an agent that always fails)
@@ -26,6 +28,7 @@
 // The speech has no ids or directives: without an Anthropic key, this provider is the one answering the
 // people who use the product.
 // Token usage is estimated at 4 characters per token.
+import { COMPUTER_TOOL, COMPUTER_TOOLSET, isComputerAction } from "./computer";
 import { aboutToUse, afterTool, echo } from "./fake-speech";
 import { toolPromptChars, usedTools } from "./tool-tokens";
 import {
@@ -99,7 +102,7 @@ interface Plan {
   text: string;
   /** Ready text blocks (with citations), when the answer is not just `text`. */
   blocks?: Extract<ModelContent, { type: "text" }>[];
-  calls: { name: string; input: unknown }[];
+  calls: { name: string; input: unknown; toolset?: string }[];
   delayMs: number;
   fail: boolean;
 }
@@ -263,6 +266,7 @@ function planFor(req: ModelRequest, defaultDelay: number): Plan {
   const reply = req.tools.length === 0 ? REPLY_RE.exec(text) : null;
   if (reply) return { text: reply[1] as string, calls: [], delayMs, fail: false };
   const calls: Plan["calls"] = [];
+  const screen = req.tools.some((t) => t.builtin === COMPUTER_TOOLSET);
   for (const m of text.matchAll(TOOL_RE)) {
     let input: unknown = {};
     if (m[2]) {
@@ -272,7 +276,8 @@ function planFor(req: ModelRequest, defaultDelay: number): Plan {
         input = { invalid: m[2] };
       }
     }
-    calls.push({ name: m[1] as string, input });
+    const name = m[1] as string;
+    calls.push(screen && isComputerAction(name) ? { name, input, toolset: COMPUTER_TOOL } : { name, input });
   }
   const advice = req.advisor ? Math.min(text.match(ADVISE_RE)?.length ?? 0, req.advisor.maxUses) : 0;
   if (calls.length > 0) {
@@ -301,7 +306,13 @@ export function fakeProvider(opts: FakeOptions = {}): ModelProvider {
       if (plan.blocks) content.push(...plan.blocks);
       else if (plan.text) content.push({ type: "text", text: plan.text });
       for (const call of plan.calls) {
-        content.push({ type: "tool_use", id: `toolu_fake_${nextId++}`, name: call.name, input: call.input });
+        content.push({
+          type: "tool_use",
+          id: `toolu_fake_${nextId++}`,
+          name: call.name,
+          input: call.input,
+          ...(call.toolset ? { toolset: call.toolset } : {}),
+        });
       }
       const usage: Usage = {
         inputTokens: tokens(promptChars(req)),
