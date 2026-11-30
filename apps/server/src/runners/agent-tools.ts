@@ -67,7 +67,7 @@ import {
   toSecretRequest,
   waitIntervention,
 } from "./requests";
-import { cloudComputer, emitEnvironment, personMayUseRunner, type RunnerRow } from "./runners";
+import { emitEnvironment, personMayUseRunner, type RunnerRow } from "./runners";
 
 const {
   agents,
@@ -127,36 +127,6 @@ async function runnerOf(
       );
   }
   return ready(ctx, m, opts);
-}
-
-/**
- * Whether the person the run answers may use the agent's cloud computer (`canUseRunner`, the computer being its
- * owner's); null when no person asked (a routine, an assignment). An environment one of them stopped starts again
- * only for one of them.
- */
-export async function requesterMayUseCloud(ctx: ToolContext): Promise<boolean | null> {
-  const personId = ctx.personId ?? ctx.trigger?.authorId ?? null;
-  if (!personId) return null;
-  const [agent] = await ctx.deps.db
-    .select({ ownerUserId: agents.ownerUserId })
-    .from(agents)
-    .where(eq(agents.id, ctx.agent.id));
-  return (
-    !!agent &&
-    personMayUseRunner(ctx.deps.db, { workspaceId: ctx.workspaceId, userId: personId }, cloudComputer(agent))
-  );
-}
-
-/** `environment_start`: an environment the agent's owner or an admin stopped waits for one of them. */
-export async function requireMayStart(ctx: ToolContext): Promise<void> {
-  const [state] = await ctx.deps.db
-    .select({ stoppedBy: agentEnvironments.stoppedBy })
-    .from(agentEnvironments)
-    .where(eq(agentEnvironments.agentId, ctx.agent.id));
-  if (state?.stoppedBy && (await requesterMayUseCloud(ctx)) !== true)
-    throw new ToolInputError(
-      "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
-    );
 }
 
 /** The checked runner can take a call now: the agent didn't stop it and it is connected. */
@@ -701,11 +671,9 @@ const setEnvironment = (status: "running" | "stopped") =>
       input: z.object({}),
       readiness: { allowStopped: true },
       async run(ctx) {
-        if (status === "running") await requireMayStart(ctx);
         await ctx.deps.db.transaction(async (tx) => {
           // Starting is a write an archived agent refuses, as `POST /environment/start` does; stopping stays open.
           if (status === "running") await lockActiveAgent(tx, ctx.agent.id);
-          // The agent's own stop holds nobody back; starting lifts a person's stop.
           await tx
             .insert(agentEnvironments)
             .values({
@@ -716,11 +684,7 @@ const setEnvironment = (status: "running" | "stopped") =>
             })
             .onConflictDoUpdate({
               target: agentEnvironments.agentId,
-              set: {
-                status,
-                updatedAt: ctx.deps.now(),
-                ...(status === "running" ? { stoppedBy: null } : {}),
-              },
+              set: { status, updatedAt: ctx.deps.now() },
             });
         });
         await emitEnvironment(ctx.deps, ctx.workspaceId, ctx.agent.id);

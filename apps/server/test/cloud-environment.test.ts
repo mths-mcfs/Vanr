@@ -10,13 +10,12 @@ import type { ModelContent, ModelProvider, ModelRequest } from "@vanr/engine/mod
 import { asc, eq } from "drizzle-orm";
 import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
 import { pngSize } from "../src/runners/cloud-provider";
-import { cloudToolsFor } from "../src/runners/cloud-tools";
 import type { RunningServer } from "../src/server";
 import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
-import { seedAgent, toolRun } from "./tool-run";
+import { seedAgent } from "./tool-run";
 
 const { agentEnvironments, cloudUsage, runEvents, runs } = schema;
 const MIN = 60_000;
@@ -316,32 +315,90 @@ describe("who uses the agent's cloud computer (card A15)", () => {
   );
 
   test(
-    "a stop by the owner holds: a run no person asked can't start the computer again, and the owner can",
+    "a member who posts into the owner's live run doesn't reach the cloud through it: their message opens its own run, checked for them",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      expect(
+        (await t.ask("write_file", { path: "owner-notes.txt", content: "owner-only-content" })).isError,
+      ).toBe(false);
+      expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200);
+      const runOf = async (messageId: string) =>
+        (await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, messageId)))[0];
+      const long = await t.say(`@${t.lia.handle} [[slow:300]] tell me a long story about bread`, false);
+      await waitFor(async () => server.deps.runtime.isBusy(t.lia.id));
+      const own = await t.say(
+        `@${t.lia.handle} [[tool:environment_start {}]] [[tool:read_file {"path":"owner-notes.txt"}]]`,
+        false,
+        t.beto,
+      );
+      await settle(server);
+      const results = async (messageId: string) =>
+        (await t.eventsOf(messageId))
+          .filter((e) => e.kind === "tool_result")
+          .map((e) => String(e.data.content));
+      expect(await results(long)).toEqual([]);
+      expect((await runOf(own))?.id).not.toBe((await runOf(long))?.id);
+      expect(await results(own)).toEqual([
+        expect.stringContaining("may not use your cloud computer"),
+        expect.stringContaining("may not use your cloud computer"),
+      ]);
+      // The owner's stop holds: Beto's start, posted into her run, didn't lift it.
+      expect((await call(t.ana, "GET", t.env)).body.status).toBe("stopped");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a stop by the owner holds: her own routine, posting as her, can't start the computer again, and she can",
     async () => {
       const t = await setup();
       await t.settings({ enabled: true });
       await t.toCloud();
       expect((await t.ask("execute_code", { command: "true" })).isError).toBe(false);
       expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200);
-      // A routine's run (no person): environment_start is refused, and the environment stays stopped.
-      const routine = await toolRun(server, {
-        workspaceId: t.workspaceId,
-        agent: t.lia,
-        channelId: t.general,
-        asker: null,
-        tools: await cloudToolsFor({ deps: server.deps, agent: t.lia }),
-      });
-      const refused = await routine.call("environment_start", {});
-      expect(refused).toMatchObject({
+      const base = `${t.w}/routines`;
+      const routine = (
+        await call(t.ana, "POST", base, {
+          agentId: t.lia.id,
+          prompt: "[[tool:environment_start {}]]",
+          target: { kind: "channel", channelId: t.general },
+          trigger: { kind: "webhook" },
+        })
+      ).body;
+      const runIds = async () =>
+        (await server.deps.db.select({ id: runs.id }).from(runs).where(eq(runs.agentId, t.lia.id))).map(
+          (r) => r.id,
+        );
+      const fire = async () => {
+        const before = await runIds();
+        expect((await call(t.ana, "POST", `${base}/${routine.id}/run`, {})).status).toBe(200);
+        await settle(server);
+        const [run] = (await runIds()).filter((id) => !before.includes(id));
+        const events = await server.deps.db
+          .select()
+          .from(runEvents)
+          .where(eq(runEvents.runId, run ?? ""))
+          .orderBy(asc(runEvents.seq));
+        return events.findLast((e) => e.kind === "tool_result")?.data;
+      };
+      // The routine's message is Ana's, but no person asked: environment_start is refused, the stop holds.
+      expect(await fire()).toMatchObject({
         isError: true,
         content: expect.stringContaining("only your owner or an admin"),
       });
       expect((await call(t.ana, "GET", t.env)).body.status).toBe("stopped");
-      // The agent's own stop doesn't hold: after Ana starts it and the agent stops itself, the routine starts it.
+      // Ana asking herself starts it; after the agent stops itself (no person's stop), the routine starts it.
       expect((await t.ask("environment_start", {})).result).toContain("ready");
-      expect((await routine.call("environment_stop", {})).isError).toBeFalsy();
-      expect((await routine.call("environment_start", {})).isError).toBeFalsy();
+      expect((await t.ask("environment_stop", {})).isError).toBe(false);
+      expect(await fire()).toMatchObject({ isError: false });
       expect((await call(t.ana, "GET", t.env)).body.status).toBe("running");
+      // An editor choosing the target again starts it clean: Ana's earlier stop no longer holds it.
+      expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200);
+      expect((await t.toCloud()).status).toBe(200);
+      expect((await t.ask("environment_stop", {})).isError).toBe(false);
+      expect(await fire()).toMatchObject({ isError: false });
     },
     SERVER_TEST_MS,
   );

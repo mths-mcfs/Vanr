@@ -1,6 +1,22 @@
 import { expect, test } from "bun:test";
+import { createReadStream, existsSync } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import { solidPng } from "../../test/fake-cloud";
 import {
+  APPEND_MAX,
   cursorText,
   E2BProvider,
   type E2BSandbox,
@@ -424,5 +440,70 @@ test("an append that would pass 5 MB is refused before the file is read back", a
   await expect(
     p.call("sbx_1", "write", { path: "huge.log", content: "x", encoding: "utf8", append: true }, {}),
   ).rejects.toThrow("larger than 5 MB");
-  expect(pulled.bytes).toBe(0);
+  // Only the room left was read, never the file.
+  expect(pulled.bytes).toBeLessThan(APPEND_MAX + 2 * 64 * 1024);
+});
+
+/**
+ * The machine's files on a real disk, as E2B's filesystem answers: `getInfo` is the path's own (a link's size and
+ * where it points, as lstat), reading follows the link.
+ */
+function diskFiles(root: string): E2BSandbox["files"] {
+  const at = (path: string) => join(root, path);
+  return {
+    read: (async (path: string, opts: { format: "bytes" | "stream" }) =>
+      opts.format === "bytes"
+        ? new Uint8Array(await readFile(at(path)))
+        : Readable.toWeb(createReadStream(at(path)))) as E2BSandbox["files"]["read"],
+    async getInfo(path) {
+      const info = await lstat(at(path));
+      return info.isSymbolicLink()
+        ? { size: info.size, symlinkTarget: await readlink(at(path)) }
+        : { size: info.size };
+    },
+    async write(path, data) {
+      await writeFile(at(path), typeof data === "string" ? data : new Uint8Array(data));
+    },
+    async list() {
+      return [];
+    },
+    async exists(path) {
+      return existsSync(at(path));
+    },
+  };
+}
+
+test("through a link, an append and a cut read count the file it points to, not the link", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cloud-link-"));
+  try {
+    const { sdk } = fakeSdk();
+    const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+    await p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} });
+    Object.assign(await sdk.Sandbox.connect("sbx_1", {}), { files: diskFiles(root) });
+    const home = join(root, "home", "user");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "big.log"), "");
+    await truncate(join(home, "big.log"), 64 * 1024 * 1024);
+    await symlink("big.log", join(home, "link.log"));
+    await symlink("link.log", join(home, "chain.log"));
+    for (const path of ["link.log", "chain.log"]) {
+      await expect(
+        p.call("sbx_1", "write", { path, content: "x", encoding: "utf8", append: true }, {}),
+      ).rejects.toThrow("larger than 5 MB");
+      const r = await p.call("sbx_1", "read", { path, maxBytes: 1000 }, {});
+      expect({ path, truncated: r.truncated, size: r.size }).toEqual({
+        path,
+        truncated: true,
+        size: 64 * 1024 * 1024,
+      });
+    }
+    expect((await lstat(join(home, "big.log"))).size).toBe(64 * 1024 * 1024);
+    // A small file through a link still takes the append.
+    await writeFile(join(home, "small.log"), "a");
+    await symlink("small.log", join(home, "s.log"));
+    await p.call("sbx_1", "write", { path: "s.log", content: "b", encoding: "utf8", append: true }, {});
+    expect(await readFile(join(home, "small.log"), "utf8")).toBe("ab");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

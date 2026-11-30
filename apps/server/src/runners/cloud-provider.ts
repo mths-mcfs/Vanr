@@ -300,6 +300,20 @@ export async function readUpTo(stream: ReadableStream<Uint8Array>, max: number):
   return out.subarray(0, total);
 }
 
+/** How many links `targetSize` follows before it gives up (as the kernel's ELOOP). */
+const MAX_LINKS = 40;
+
+/** The size of what the path names, following its links: E2B's `getInfo` gives a link's own size. */
+async function targetSize(files: E2BSandbox["files"], path: string): Promise<number> {
+  let at = path;
+  for (let hops = 0; hops <= MAX_LINKS; hops++) {
+    const info = await files.getInfo(at);
+    if (!info.symlinkTarget) return info.size;
+    at = posix.resolve(posix.dirname(at), info.symlinkTarget);
+  }
+  throw new ToolInputError(`Too many links to follow from ${path}.`);
+}
+
 /** The largest file an append reads back to write it again (E2B has no append). */
 export const APPEND_MAX = 5_000_000;
 
@@ -355,7 +369,8 @@ export interface E2BSandbox {
   files: {
     read(path: string, opts: { format: "bytes" }): Promise<Uint8Array>;
     read(path: string, opts: { format: "stream" }): Promise<ReadableStream<Uint8Array>>;
-    getInfo(path: string): Promise<{ size: number }>;
+    /** Of the path itself (a link is not followed): `symlinkTarget` says where a link points. */
+    getInfo(path: string): Promise<{ size: number; symlinkTarget?: string }>;
     write(path: string, data: string | ArrayBuffer): Promise<unknown>;
     list(path: string): Promise<{ name: string; type?: string; size?: number }[]>;
     exists(path: string): Promise<boolean>;
@@ -618,7 +633,7 @@ export class E2BProvider implements ComputerProvider {
       const max = a.maxBytes ?? 1_000_000;
       // One byte past the cap says it was cut; only then is the size asked.
       const bytes = await readUpTo(await sbx.files.read(path, { format: "stream" }), max + 1);
-      const size = bytes.length > max ? (await sbx.files.getInfo(path)).size : bytes.length;
+      const size = bytes.length > max ? await targetSize(sbx.files, path) : bytes.length;
       return readResult(path, bytes, max, size);
     }
     if (op === "write") {
@@ -632,9 +647,12 @@ export class E2BProvider implements ComputerProvider {
       // once don't both start from the same old content.
       return this.onePerFile(`${sbx.sandboxId}\n${path}`, async () => {
         if (a.append && (await sbx.files.exists(path))) {
-          if ((await sbx.files.getInfo(path)).size + bytes.length > APPEND_MAX)
+          // What is there is counted as it is read (one byte past the room says it is too big), not by its stated
+          // size: through a link, that size is the link's.
+          const room = Math.max(0, APPEND_MAX - bytes.length);
+          const before = await readUpTo(await sbx.files.read(path, { format: "stream" }), room + 1);
+          if (bytes.length > APPEND_MAX || before.length > room)
             throw new ToolInputError("Not written: appending would make the file larger than 5 MB.");
-          const before = await sbx.files.read(path, { format: "bytes" });
           const joined = new Uint8Array(before.length + bytes.length);
           joined.set(before);
           joined.set(bytes, before.length);

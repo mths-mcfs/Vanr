@@ -8,12 +8,17 @@
 // Deleting always asks, in every mode and even with an "allow" rule. A "deny" rule by prefix refuses
 // without running, also inside `sh -c`, `sudo`, `xargs`, `find -exec`.
 //
-// Reading the command approximates the shell and errs on the side of asking: command substitution, `eval`
-// and code passed inline to an interpreter (`python -c`, `node -e`) count as opaque. What the reader can't
-// follow to the program that runs (a program name from a variable or `env -S`, a script built at run time, a
-// shell reading its script from its input, a wrapper's option it doesn't know, a command too long or too
-// nested) is unread: it asks in every mode, Skip included, and a deny rule refuses it. A script the agent
-// wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
+// The reader takes as read only what fits a closed grammar: simple commands whose program is named literally
+// (with the wrappers it knows, each read by its table of options), pipelines, lists (`&&`, `||`, `;`), the
+// shell's `if`/`for`/`while`/`case` and groups, redirections to files, plain variable assignments, `$(…)` whose
+// text is read the same way, and a shell's literal `-c` text. Everything else is unread: it asks in every mode,
+// Skip included, and a deny rule refuses it. That covers a program name from a variable or a pattern, process
+// substitution, the builtins that run text or change what a name runs (`eval`, `trap`, `alias`, `source`,
+// `hash`, `exec`...), a function definition, an assignment the shell runs as code (`PS4`, `BASH_ENV`...), a
+// shell whose code comes from a file, its input or a substitution, an unknown wrapper option and a command too
+// long or too nested. A backstop then looks at every word, inside quotes too: the name of a program that deletes
+// or that a deny rule names never lets the command run. Code passed inline to an interpreter (`python -c`) is
+// opaque (Auto asks), and a script the agent wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
 
 import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 
@@ -216,7 +221,46 @@ const RESERVED = new Set([
   "esac",
 ]);
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "busybox-sh"]);
+/** A shell: any name ending in `sh` (`sh`, `bash`, `rbash`, `dash`, `zsh`, `ksh`, `mksh`, `bash5.2`...) but `ssh`. */
+const isShell = (name: string) => /sh[\d.]*$/.test(name) && !/ssh[\d.]*$/.test(name) && name !== "hash";
+const SHELL_LIKE = new Set(["fish", "busybox-sh"]);
+/** Builtins that run text as code or change what a later name runs: what follows them isn't read. */
+const CODE_BUILTINS = new Set([
+  "eval",
+  "trap",
+  "alias",
+  "source",
+  ".",
+  "hash",
+  "exec",
+  "enable",
+  "builtin",
+  "fc",
+  "bind",
+  "complete",
+  "compgen",
+  "mapfile",
+  "readarray",
+]);
+/** Variables the shell runs or reads as code, and the ones that change how words split. */
+const CODE_VARIABLES = new Set([
+  "PS0",
+  "PS1",
+  "PS2",
+  "PS3",
+  "PS4",
+  "PROMPT_COMMAND",
+  "BASH_ENV",
+  "ENV",
+  "IFS",
+]);
+/** Builtins whose `NAME=value` operands are assignments. */
+const DECLARERS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+/** An assignment the shell runs as code (`PS4='$(…)'`, `BASH_ENV=…`, an exported function), or null. */
+const codeAssignment = (word: string) => {
+  const name = /^([A-Za-z_][A-Za-z0-9_]*(?:%%)?)\+?=/.exec(word)?.[1];
+  return name && (CODE_VARIABLES.has(name) || name.startsWith("BASH_FUNC_")) ? `${name}=` : null;
+};
 /** Interpreters and the options that carry code on the command line. */
 const INLINE: Record<string, string[]> = {
   python: ["-c"],
@@ -353,7 +397,6 @@ const WRAPPERS: Record<string, Options & { operands?: number }> = {
   },
   taskset: { flags: "ac", long: ["all-tasks", "cpu-list"], operands: 1 },
   nohup: {},
-  builtin: {},
   setsid: { flags: "cfw", long: ["ctty", "fork", "wait"] },
   stdbuf: { values: "ioe", longValues: ["input", "output", "error"] },
   time: {
@@ -362,7 +405,6 @@ const WRAPPERS: Record<string, Options & { operands?: number }> = {
     long: ["portability", "verbose", "append", "quiet"],
     longValues: ["format", "output"],
   },
-  exec: { flags: "cl", values: "a" },
   timeout: {
     flags: "v",
     values: "ks",
@@ -398,6 +440,10 @@ const UNFOLLOWED = new Set([
   "schroot",
   "sg",
   "parallel",
+  "setpriv",
+  "capsh",
+  "chpst",
+  "start-stop-daemon",
 ]);
 
 /** `-c cmd`, `-qc cmd`, `--command cmd`, `--command=cmd`: the command a `script`, `su` or `runuser` runs. */
@@ -450,6 +496,7 @@ function analyze(src: string, ctx: Ctx) {
   }
   const { tokens, subs } = scan(src);
   if (subs.length) ctx.facts.opaque.push("$(…)");
+  if (tokens.some((t) => t.t === "word" && t.v === "<(…)")) unread(ctx, "process substitution");
   for (const s of subs) analyze(s, { ...ctx, depth: ctx.depth + 1 });
   let argv: string[] = [];
   let dyn: boolean[] = [];
@@ -471,6 +518,9 @@ function analyze(src: string, ctx: Ctx) {
         i += 2;
         continue;
       }
+      // `name() { …; }`: a function, which changes what that name runs from then on.
+      if (tok.v === "(" && argv.length === 1 && tokens[i + 1]?.t === "op" && tokens[i + 1]?.v === ")")
+        unread(ctx, "function definition");
       if (SEPARATORS.has(tok.v)) end();
       i++;
       continue;
@@ -479,8 +529,9 @@ function analyze(src: string, ctx: Ctx) {
       i++;
       continue;
     }
-    // `function f { …; }`: the name is not a command; the body is read like the rest.
+    // `function f { …; }`: a function, which changes what that name runs from then on; the body is read too.
     if (argv.length === 0 && tok.v === "function") {
+      unread(ctx, "function definition");
       i += 2;
       continue;
     }
@@ -504,11 +555,16 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
     return;
   }
   let at = 0;
-  while (at < rawArgv.length && ASSIGN.test(rawArgv[at] as string)) at++;
+  while (at < rawArgv.length && ASSIGN.test(rawArgv[at] as string)) {
+    const code = codeAssignment(rawArgv[at] as string);
+    if (code) unread(ctx, code);
+    at++;
+  }
   let argv = rawArgv.slice(at);
   let dyn = rawDyn.slice(at);
   // Wrappers that run the rest as a command.
-  for (let guard = 0; guard < 20 && argv.length; guard++) {
+  let guard = 0;
+  for (; guard < 20 && argv.length; guard++) {
     const name = base(argv[0] as string);
     let next: number | null = null;
     const spec = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
@@ -531,7 +587,11 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
       if (k === null) unread(ctx, "env option");
       k ??= pastDashes(argv);
       if (argv[k] === "-") k++;
-      while (k < argv.length && ASSIGN.test(argv[k] as string)) k++;
+      while (k < argv.length && ASSIGN.test(argv[k] as string)) {
+        const code = codeAssignment(argv[k] as string);
+        if (code) unread(ctx, code);
+        k++;
+      }
       next = k;
     } else if (name === "command") {
       const k = readOptions(argv, 1, { flags: "pvV" });
@@ -591,9 +651,11 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
       next = pastDashes(argv);
     }
     if (next === null) break;
+    if ((name === "sudo" || name === "doas") && next >= argv.length) unread(ctx, `${name} runs a shell`);
     argv = argv.slice(next);
     dyn = dyn.slice(next);
   }
+  if (guard >= 20) unread(ctx, "too many wrappers");
   if (!argv.length) return;
   // `{rm,-rf,x}` alone in the command position: bash expands it into the words `rm -rf x`.
   const brace = /^\{([^{}]*,[^{}]*)\}$/.exec(argv[0] as string);
@@ -623,12 +685,18 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   }
   const name = base(head);
   facts.commands.push(argv);
-  if (name === "eval") {
-    facts.opaque.push("eval");
-    script(argv.slice(1).join(" "), dyn.slice(1).some(Boolean), ctx);
+  if (CODE_BUILTINS.has(name)) {
+    unread(ctx, name);
+    // What it would run is still read, so a delete in it shows on the card.
+    script(argv.slice(1).join(" "), false, ctx);
     return;
   }
-  if (SHELLS.has(name)) {
+  if (DECLARERS.has(name))
+    for (const w of argv.slice(1)) {
+      const code = codeAssignment(w);
+      if (code) unread(ctx, code);
+    }
+  if (isShell(name) || SHELL_LIKE.has(name)) {
     shell(name, argv, dyn, ctx);
     return;
   }
@@ -673,9 +741,8 @@ function script(text: string, dynamic: boolean, ctx: Ctx) {
 }
 
 /**
- * A shell: its options (`-e`, `-o errexit`, `--`), then with `-c` the first word left is the script. Without
- * `-c` and without a file (`curl … | sh`, `bash <<< …`, `sh -s`), the script comes from its input: unread. An
- * option the reader doesn't know is unread too. A script file is not read (the sandbox limits it).
+ * A shell: its options (`-e`, `-o errexit`, `--`), then with `-c` the first word left is the script, read when it
+ * is literal. Anything else (a file, `/dev/stdin`, `<(…)`, its input, an option the reader doesn't know) is unread.
  */
 function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
   let c = false;
@@ -707,7 +774,8 @@ function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
     if (i >= argv.length) return unread(ctx, `${name} -c without a script`);
     return script(argv[i] as string, dyn[i] ?? true, ctx);
   }
-  if (stdin || i >= argv.length) unread(ctx, `${name} reads its input`);
+  // No literal `-c`: the code comes from a file, `/dev/stdin`, a substitution or the input. None of it is read.
+  unread(ctx, stdin || i >= argv.length ? `${name} reads its input` : `${name} runs a script file`);
 }
 
 const GLOB = /[*?[\]{}]/;
@@ -913,9 +981,27 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
   if (name === "mkfs" || name.startsWith("mkfs.")) out.push(name);
 }
 
+/**
+ * Every word of the command, inside quotes and substitutions too, with the quotes and escapes taken out
+ * (`'r''m'`, `"r"m`, `\rm` are `rm`): for the backstop, which doesn't need to know what runs what.
+ */
+export function wordsOf(src: string): string[] {
+  return src
+    .replace(/['"\\]/g, "")
+    .split(/[\s;&|()<>`${}=,]+/)
+    .filter(Boolean);
+}
+
 export function analyzeCommand(src: string): CommandFacts {
   const facts: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
   analyze(src, { facts, depth: 0 });
+  // Backstop: a program that deletes named anywhere (an unknown wrapper, `setpriv rm -rf x`) asks as a delete.
+  if (!facts.deletes.length) {
+    const named = wordsOf(src)
+      .map(base)
+      .find((w) => DELETERS.has(w));
+    if (named) facts.deletes.push(`${named} (named in the command)`);
+  }
   facts.deletes = [...new Set(facts.deletes)];
   facts.opaque = [...new Set(facts.opaque)];
   facts.unread = [...new Set(facts.unread)];
@@ -987,6 +1073,10 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   const denying = ruleFor(rules, "command", "deny");
   for (const r of denying)
     if (facts.commands.some((c) => commandMatches(c, r.prefix))) return { kind: "deny", rule: r };
+  // Backstop: the denied program named anywhere, read or not, as a word followed by the rule's other words.
+  const all = wordsOf(command);
+  for (const r of denying)
+    if (all.some((_, k) => commandMatches(all.slice(k), r.prefix))) return { kind: "deny", rule: r };
   // What the reader didn't follow may hide a denied program: with a deny rule, refused.
   const [anyDeny] = denying;
   if (facts.unread.length && anyDeny) return { kind: "deny", rule: anyDeny, unread: facts.unread };

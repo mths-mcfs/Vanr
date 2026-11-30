@@ -92,7 +92,7 @@ import {
   withPlanOwners,
 } from "../runners/plans";
 import { expireRunnerRequests } from "../runners/requests";
-import { personMayUseRunner, type RunnerRow } from "../runners/runners";
+import { cloudComputer, personMayUseRunner, type RunnerRow } from "../runners/runners";
 import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
@@ -143,6 +143,7 @@ const {
   assignmentCommands,
   gateDecisions,
   runners,
+  agentEnvironments,
 } = schema;
 
 type Answer = { answer: string; actorUserId: string } | null;
@@ -1234,20 +1235,19 @@ export class AgentRuntime implements RuntimePort {
   /**
    * Whether the live run puts this message off to the next run instead of taking it: the run is ending, it runs
    * on the plan of whoever paired (not even someone else's "stop" touches it), it is pinned to another person,
-   * or the agent has a runner the message's author may not use (the run's tools act with its starter's access).
-   * A "stop" from whoever may stop the run (`stopsRun`) is taken past the last two: it ends the run, it doesn't
-   * talk to it.
+   * or the agent has a runner or a cloud computer the message's author may not use (the run's tools act with its
+   * starter's access). A "stop" from whoever may stop the run (`stopsRun`) is taken past the last two: it ends
+   * the run, it doesn't talk to it.
    */
   private async defers(live: Live, row: MessageRow, stop?: boolean): Promise<boolean> {
     const who = personOf(row);
     // The awaits first, so the checks below read the run as it is now.
     const stops = stop ?? (await this.stopsRun(live, row));
-    const barred =
-      who !== null &&
-      live.runner !== null &&
-      who !== requesterOf(live.trigger) &&
-      !stops &&
-      !(await this.mayUseRunner(live.workspaceId, who, live.runner));
+    let barred = false;
+    if (who !== null && who !== requesterOf(live.trigger) && !stops) {
+      const machine = await this.machineOf(live);
+      barred = machine !== null && !(await this.mayUseRunner(live.workspaceId, who, machine));
+    }
     if (ending(live)) return true;
     if (live.plan && !canUsePlan(who, live.plan)) return true;
     if (!stops && who !== null && who !== live.person.id && live.person.pinned) return true;
@@ -1268,8 +1268,25 @@ export class AgentRuntime implements RuntimePort {
     return !!member && mayStopRun({ userId: who, role: member.role }, stopInfo(live));
   }
 
-  private mayUseRunner(workspaceId: string, userId: string, runner: RunnerRow): Promise<boolean> {
+  private mayUseRunner(
+    workspaceId: string,
+    userId: string,
+    runner: { pairedByUserId: string | null },
+  ): Promise<boolean> {
     return personMayUseRunner(this.deps.db, { workspaceId, userId }, runner);
+  }
+
+  /**
+   * The machine the run's tools act on: the runner lent when it started, or else the agent's cloud computer while
+   * the cloud is chosen for it (read now: the cloud can be chosen mid-run). Null = none.
+   */
+  private async machineOf(live: Live): Promise<{ pairedByUserId: string | null } | null> {
+    if (live.runner) return live.runner;
+    const [env] = await this.deps.db
+      .select({ cloud: agentEnvironments.cloud })
+      .from(agentEnvironments)
+      .where(eq(agentEnvironments.agentId, live.agent.id));
+    return env?.cloud ? cloudComputer(live.agent) : null;
   }
 
   /**

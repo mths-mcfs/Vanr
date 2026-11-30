@@ -28,8 +28,6 @@ import {
   FILE_MAX,
   gated,
   pathPlan,
-  requesterMayUseCloud,
-  requireMayStart,
   sandboxOf,
   saveToDrive,
   touch,
@@ -45,9 +43,46 @@ import {
   type ScreenAction,
   screenProblem,
 } from "./cloud-provider";
-import { emitEnvironment } from "./runners";
+import { cloudComputer, emitEnvironment, personMayUseRunner } from "./runners";
 
 const { agents, agentEnvironments, sandboxPolicies } = schema;
+
+/**
+ * Whether this person may use the agent's cloud computer: `canUseRunner`, the computer being its owner's.
+ */
+async function mayUseCloud(ctx: ToolContext, userId: string): Promise<boolean> {
+  const [agent] = await ctx.deps.db
+    .select({ ownerUserId: agents.ownerUserId })
+    .from(agents)
+    .where(eq(agents.id, ctx.agent.id));
+  return (
+    !!agent && personMayUseRunner(ctx.deps.db, { workspaceId: ctx.workspaceId, userId }, cloudComputer(agent))
+  );
+}
+
+/**
+ * Whether the person the run answers may use the cloud computer; null when no person asked (an assignment). A
+ * routine's run answers the person it posts as.
+ */
+async function requesterMayUseCloud(ctx: ToolContext): Promise<boolean | null> {
+  const personId = ctx.personId ?? ctx.trigger?.authorId ?? null;
+  return personId ? mayUseCloud(ctx, personId) : null;
+}
+
+/**
+ * `environment_start`: an environment a person stopped starts again only on the direct ask of someone who may use
+ * it (the run's own requester). A routine, a schedule or a run without a person's message doesn't lift the stop.
+ */
+async function requireMayStart(ctx: ToolContext): Promise<void> {
+  const [state] = await ctx.deps.db
+    .select({ stoppedBy: agentEnvironments.stoppedBy })
+    .from(agentEnvironments)
+    .where(eq(agentEnvironments.agentId, ctx.agent.id));
+  if (state?.stoppedBy && !(ctx.personId && (await mayUseCloud(ctx, ctx.personId))))
+    throw new ToolInputError(
+      "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
+    );
+}
 
 /** On the cloud the isolation is the machine itself: for the approval, a sandbox that is on. */
 const CLOUD_SANDBOXED = true;

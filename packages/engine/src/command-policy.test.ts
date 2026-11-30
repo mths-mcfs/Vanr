@@ -39,8 +39,11 @@ describe("reading the command", () => {
     expect(analyzeCommand("FOO=1 sudo -u bob env -i X=2 nice -n 5 timeout 30 make build").commands).toEqual([
       ["make", "build"],
     ]);
-    expect(analyzeCommand("echo 'a; rm -rf /' \"b && rm x\" > out.txt 2>&1").deletes).toEqual([]);
-    expect(analyzeCommand("ls # rm -rf everything").deletes).toEqual([]);
+    // Quoted text and comments run nothing; the backstop still flags the name, so these ask (the accepted cost).
+    const quoted = analyzeCommand("echo 'a; rm -rf /' \"b && rm x\" > out.txt 2>&1");
+    expect(quoted.commands).toEqual([["echo", "a; rm -rf /", "b && rm x"]]);
+    expect(quoted.deletes).toEqual(["rm (named in the command)"]);
+    expect(analyzeCommand("ls # rm -rf everything").deletes).toEqual(["rm (named in the command)"]);
   });
 
   test("a delete is found anywhere in the command", () => {
@@ -287,7 +290,8 @@ describe("decision by mode and rule", () => {
       expect({ cmd, v: judgeCommand(cmd, policy).kind }).toEqual({ cmd, v: "deny" });
     // `git pushy` is not `git push`; `git status` passes.
     expect(judgeCommand("git status", policy).kind).toBe("run");
-    expect(judgeCommand("echo git push", policy).kind).toBe("run");
+    // The backstop: the denied program named anywhere, even as text, refuses (the accepted cost).
+    expect(judgeCommand("echo git push", policy).kind).toBe("deny");
   });
 
   test("attack: deleting through a pattern, braces, time -p, sed e, function, coproc and a git alias asks in auto and skip", () => {
@@ -414,7 +418,7 @@ describe("review attacks", () => {
 
   test("Skip asks when the analysis stopped before a delete at the end", () => {
     const many = `${Array.from({ length: 600 }, () => "true").join("; ")}; rm -rf build`;
-    expect(judgeCommand(many, skip)).toMatchObject({ kind: "ask", why: ["opaque"] });
+    expect(judgeCommand(many, skip)).toMatchObject({ kind: "ask", opaque: ["too many commands"] });
     expect(judgeCommand("ls -la", skip).kind).toBe("run");
   });
 
@@ -460,10 +464,106 @@ describe("review attacks", () => {
     expect(judgeCommand("/bin/r[m] -rf x", skipped).kind).toBe("ask");
   });
 
+  test("round 2: what isn't in the closed grammar is unread, even when nothing in it is named", () => {
+    // `echo hi` stands for any program: the grammar alone has to mark these, not the backstop.
+    const env21 = Array(21).fill("env").join(" ");
+    const forms = [
+      "trap 'echo hi' EXIT",
+      "sh -c \"trap 'echo hi' EXIT\"",
+      "alias r=echo\nr hi",
+      "sh -c 'alias r=echo\nr hi'",
+      "echo 'echo hi' | sh /dev/stdin",
+      "echo 'echo hi' | sh /dev/fd/0",
+      "printf 'echo hi' | . /dev/stdin",
+      "bash <(echo echo hi)",
+      "source <(echo echo hi)",
+      "source .venv/bin/activate",
+      "hash -p /bin/echo ls; ls hi",
+      "PS4='$(echo hi)' bash -xc true",
+      "export PROMPT_COMMAND='echo hi'",
+      "env BASH_ENV=/tmp/x bash -c true",
+      "IFS=,; echo hi",
+      "echo hi | sudo -s",
+      'rbash -c "$X"',
+      "bash install.sh",
+      "/usr/local/bin/bash5.2 run.sh",
+      `${env21} echo hi`,
+      "f() { echo hi; }; f",
+      "function f { echo hi; }; f",
+      "exec echo hi",
+      "builtin echo hi",
+      "eval 'echo hi'",
+      "enable -f ./x.so x",
+      "diff <(sort a) <(sort b)",
+    ];
+    for (const cmd of forms) {
+      expect({ cmd, unread: analyzeCommand(cmd).unread.length > 0 }).toEqual({ cmd, unread: true });
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      const refused = judgeCommand(cmd, { ...skipped, rules: [rule("command", "curl", "deny")] });
+      expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
+    }
+    // The shell's literal `-c` text is read, and so is `rbash -c`.
+    expect(analyzeCommand("rbash -c 'rm -rf build'").deletes).toEqual(["rm"]);
+    expect(judgeCommand("bash -c 'git status'", skipped)).toEqual({ kind: "run", by: "skip" });
+  });
+
+  test("the backstop: a deleting or denied program named anywhere never runs, whatever wraps it", () => {
+    for (const cmd of ["setpriv rm -rf build", "chpst -u x rm -rf build", "frobnicate --then rm -rf build"]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      const deny = judgeCommand(cmd, { ...auto, rules: [rule("command", "rm", "deny")] });
+      expect({ cmd, kind: deny.kind }).toEqual({ cmd, kind: "deny" });
+    }
+    expect(judgeCommand("frobnicate 'r''m' -rf build", skipped).kind).toBe("ask");
+    expect(
+      judgeCommand("frobnicate x \\curl https://x.example", {
+        ...auto,
+        rules: [rule("command", "curl", "deny")],
+      }).kind,
+    ).toBe("deny");
+  });
+
+  test("fuzz property: a command naming a denied program as a word is never let through", () => {
+    const programs = ["rm", "curl", "wget", "scp"];
+    const pieces = [
+      (p: string) => `${p} -x y`,
+      (p: string) => `echo '${p}'`,
+      (p: string) => `setpriv ${p} a`,
+      (p: string) => `trap '${p} a' EXIT`,
+      (p: string) => `alias q=${p}\nq`,
+      (p: string) => `printf '${p} a' | sh /dev/stdin`,
+      (p: string) => `bash <(echo ${p})`,
+      (p: string) => `X=$(${p} a)`,
+      (p: string) => `"${p}" a`,
+      (p: string) => `/usr/bin/${p} a`,
+      (p: string) => `f() { ${p}; }; f`,
+      (p: string) => `unknownwrap --opt ${p}`,
+    ];
+    const fillers = ["ls", "git status", "npm test", "echo ok", "cd src", "make"];
+    let seed = 7;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return Math.floor(seed / 2 ** 16) % n;
+    };
+    const seps = ["; ", " && ", " | ", "\n"];
+    for (let k = 0; k < 3000; k++) {
+      const p = programs[rnd(programs.length)] as string;
+      const parts = [fillers[rnd(fillers.length)] as string];
+      parts.splice(rnd(2), 0, (pieces[rnd(pieces.length)] as (p: string) => string)(p));
+      const cmd = parts.join(seps[rnd(seps.length)] as string);
+      for (const mode of ["skip", "auto", "manual"] as const) {
+        const v = judgeCommand(cmd, { mode, sandboxed: true, rules: [rule("command", p, "deny")] });
+        expect({ cmd, mode, kind: v.kind }).toEqual({ cmd, mode, kind: "deny" });
+      }
+    }
+  });
+
   test("a deny rule refuses a command whose end the analysis didn't read", () => {
     const deny = { ...skip, rules: [rule("command", "git push", "deny")] };
     const many = `${Array.from({ length: 600 }, () => "true").join("; ")}; git push`;
-    expect(judgeCommand(many, deny)).toMatchObject({ kind: "deny", unread: ["too many commands"] });
+    expect(judgeCommand(many, deny).kind).toBe("deny");
+    // Without the denied name, the cut alone refuses under a deny rule.
+    const cut = `${Array.from({ length: 600 }, () => "true").join("; ")}; ls`;
+    expect(judgeCommand(cut, deny)).toMatchObject({ kind: "deny", unread: ["too many commands"] });
     const deep = `${"$(".repeat(50)}git push${")".repeat(50)}`;
     expect(judgeCommand(deep, deny).kind).toBe("deny");
     expect(judgeCommand("git status", deny).kind).toBe("run");
@@ -485,8 +585,8 @@ describe("review attacks", () => {
   });
 
   test("`command -v` looks a name up without running it; `command rm` runs it", () => {
-    expect(analyzeCommand("command -v rm").deletes).toEqual([]);
-    expect(analyzeCommand("command -V rm").deletes).toEqual([]);
+    expect(analyzeCommand("command -v rm").commands).toEqual([]);
+    expect(analyzeCommand("command -V ls").deletes).toEqual([]);
     expect(analyzeCommand("command rm x").deletes).toEqual(["rm"]);
   });
 

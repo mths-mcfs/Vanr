@@ -107,7 +107,8 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
         .values({ agentId, workspaceId: agent.workspaceId, status: "running", cloud, lastUsedAt: deps.now() })
         .onConflictDoUpdate({
           target: agentEnvironments.agentId,
-          set: { status: "running", cloud, updatedAt: deps.now() },
+          // A new target starts clean: a person's stop of the old one doesn't hold it.
+          set: { status: "running", cloud, stoppedBy: null, updatedAt: deps.now() },
         });
     else
       await tx

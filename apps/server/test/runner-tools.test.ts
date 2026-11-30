@@ -143,6 +143,11 @@ describe("the agent's runner", () => {
       expect((await t.ask("environment_stop", {})).result).toBe("Your runner is stopped.");
       expect((await t.ask("execute_code", { command: "echo x" })).result).toContain("environment_start");
       expect((await t.ask("environment_start", {})).result).toBe("Your runner is ready.");
+      // A paired runner keeps its rule after a person's stop: a run without a person starts it again.
+      expect((await api(t.ana, "POST", `${t.ws}/agents/${t.lia.id}/environment/stop`)).status).toBe(200);
+      expect((await t.ask("environment_start", {}, { personId: null, trigger: null })).result).toBe(
+        "Your runner is ready.",
+      );
 
       // A workspace that requires approval for commands: the call waits for the person's decision.
       const asked: ApprovalRequest[] = [];
