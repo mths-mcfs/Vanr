@@ -202,6 +202,7 @@ export default {
   "overview.noChannels": "It is not in any channel yet.",
   "overview.privateChannel": "A private channel",
   "overview.autoAnswer": "answers every message",
+  "overview.silent": "stays silent",
   "overview.owner": "Owner: {name}",
   "overview.forYou": "Lately",
   "overview.forYouEmpty": "Nothing waiting and nothing done lately.",

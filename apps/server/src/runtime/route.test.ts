@@ -19,7 +19,7 @@ describe("routing", () => {
     const r = route({
       authorUserId: "ana",
       mentioned: [lia, rui],
-      inChannel: [{ agent: lia, autoAnswer: false }],
+      inChannel: [{ agent: lia, mode: "mention" as const }],
       isDm: false,
       threadAgentIds: [],
     });
@@ -27,21 +27,21 @@ describe("routing", () => {
     expect(r.blocked.map((b) => [b.agent.id, b.reason])).toEqual([["rui", "not_in_channel"]]);
   });
 
-  test("no mention: autoAnswer in the channel, follow-up in the thread, DM with an agent", () => {
+  test("no mention: the auto mode in the channel, follow-up in the thread, DM with an agent", () => {
     const inChannel = [
-      { agent: lia, autoAnswer: true },
-      { agent: rui, autoAnswer: false },
+      { agent: lia, mode: "auto" as const },
+      { agent: rui, mode: "mention" as const },
     ];
     const base = { authorUserId: "ana", mentioned: [], inChannel, isDm: false, threadAgentIds: [] };
     expect(ids(route(base).targets)).toEqual(["lia"]);
     expect(ids(route({ ...base, threadAgentIds: ["rui"] }).targets)).toEqual(["rui"]);
     expect(
-      ids(route({ ...base, isDm: true, inChannel: [{ agent: rui, autoAnswer: false }] }).targets),
+      ids(route({ ...base, isDm: true, inChannel: [{ agent: rui, mode: "mention" as const }] }).targets),
     ).toEqual(["rui"]);
   });
 
   test("visibility: owner and list of people", () => {
-    const inChannel = [{ agent: theo, autoAnswer: false }];
+    const inChannel = [{ agent: theo, mode: "mention" as const }];
     const r = route({ authorUserId: "ana", mentioned: [theo], inChannel, isDm: false, threadAgentIds: [] });
     expect(r.targets).toEqual([]);
     expect(r.blocked[0]?.reason).toBe("audience");
@@ -57,7 +57,7 @@ describe("routing", () => {
     const r2 = route({
       authorUserId: "ana",
       mentioned: [people],
-      inChannel: [{ agent: people, autoAnswer: false }],
+      inChannel: [{ agent: people, mode: "mention" as const }],
       isDm: false,
       threadAgentIds: [],
     });
@@ -67,14 +67,14 @@ describe("routing", () => {
   test("personal plan: only whoever paired talks to the agent, whatever the visibility", () => {
     // Open visibility, but the agent's harness runs on Bia's plan: Ana is left out, even the agent's owner.
     const plan = agent("plan", { planOwnerUserId: "bia" });
-    const inChannel = [{ agent: plan, autoAnswer: true }];
+    const inChannel = [{ agent: plan, mode: "auto" as const }];
     const base = { mentioned: [plan], inChannel, isDm: false, threadAgentIds: [] };
     const ana = route({ ...base, authorUserId: "ana" });
     expect(ana.targets).toEqual([]);
     expect(ana.blocked.map((b) => [b.agent.id, b.reason])).toEqual([["plan", "personal_plan"]]);
     expect(route({ ...base, authorUserId: "owner" }).blocked[0]?.reason).toBe("personal_plan");
     expect(ids(route({ ...base, authorUserId: "bia" }).targets)).toEqual(["plan"]);
-    // Without a mention (autoAnswer, DM, thread) the same applies.
+    // Without a mention (auto, DM, thread) the same applies.
     expect(route({ ...base, mentioned: [], authorUserId: "ana" }).blocked[0]?.reason).toBe("personal_plan");
     expect(route({ ...base, mentioned: [], isDm: true, authorUserId: "ana" }).targets).toEqual([]);
     // The plan also wins over a closed visibility: Bia talks even outside the list.
@@ -83,11 +83,37 @@ describe("routing", () => {
     expect(canTalkTo(closed, "owner")).toBe(false);
   });
 
+  test("when the agent speaks: silent doesn't speak even when mentioned; a muted thread only with a mention", () => {
+    const inChannel = [
+      { agent: lia, mode: "auto" as const },
+      { agent: rui, mode: "silent" as const },
+    ];
+    const base = { authorUserId: "ana", inChannel, isDm: false, threadAgentIds: [] as string[] };
+    const silenced = route({ ...base, mentioned: [rui] });
+    expect(silenced.targets).toEqual([]);
+    expect(silenced.blocked.map((b) => [b.agent.id, b.reason])).toEqual([["rui", "silent"]]);
+    // In a DM the channel's mode doesn't apply.
+    const [ruiSilent] = inChannel.slice(1);
+    expect(
+      ids(route({ ...base, inChannel: ruiSilent ? [ruiSilent] : [], mentioned: [], isDm: true }).targets),
+    ).toEqual(["rui"]);
+    // A thread muted for Lia: without a mention she doesn't carry on (nor through auto); with a mention, she does.
+    const thread = { ...base, mentioned: [], threadAgentIds: ["lia"], mutedAgentIds: ["lia"] };
+    expect(route(thread).targets).toEqual([]);
+    expect(route({ ...base, mentioned: [], mutedAgentIds: ["lia"] }).targets).toEqual([]);
+    expect(ids(route({ ...thread, mentioned: [lia] }).targets)).toEqual(["lia"]);
+    // Silent in the channel, it doesn't carry on a thread it already spoke in either.
+    expect(route({ ...base, mentioned: [], threadAgentIds: ["rui"] }).targets).toEqual([]);
+    // Why the targets answer: the triage reads only `auto`.
+    expect(route({ ...base, mentioned: [] }).reason).toBe("auto");
+    expect(route({ ...base, mentioned: [lia] }).reason).toBe("mention");
+  });
+
   test("a repeated mention counts once", () => {
     const r = route({
       authorUserId: "ana",
       mentioned: [lia, lia],
-      inChannel: [{ agent: lia, autoAnswer: true }],
+      inChannel: [{ agent: lia, mode: "auto" as const }],
       isDm: false,
       threadAgentIds: [],
     });

@@ -11,6 +11,8 @@ import {
   type InstructionVersion,
   type Model,
   type Run,
+  type RunActivity,
+  type RunPlanStep,
   type RunStep,
   type Team,
   type WorkingRun,
@@ -25,8 +27,10 @@ import {
   findModel,
   MODELS,
 } from "@vanr/engine/models/catalog";
+import { ANSWER_MODES } from "@vanr/engine/reply-rule";
 import { keyPreview } from "@vanr/engine/seal";
 import { HANDLE_RE } from "@vanr/engine/text";
+import { activitiesFromSteps, planFromSteps, type StoredStep } from "@vanr/engine/work-state";
 import { and, asc, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -248,6 +252,25 @@ async function busyFor(deps: AppDeps, me: WorkspaceMember): Promise<Set<string>>
   const active = deps.runtime.activeRuns({ workspaceId: me.workspaceId });
   const shown = await revealedRuns(deps.db, me, active);
   return new Set(active.filter((a) => shown.has(a.runId)).map((a) => a.agentId));
+}
+
+/**
+ * What a live run already did, by the activity contract over its events: whoever opens the conversation mid-run
+ * sees the steps and the plan instead of an empty screen. Only for a run the caller already found readable.
+ */
+async function timelineOf(
+  db: Db,
+  runId: string,
+): Promise<{ activities: RunActivity[]; plan: RunPlanStep[] | null }> {
+  const steps: StoredStep[] = (
+    await db.select().from(runEvents).where(eq(runEvents.runId, runId)).orderBy(asc(runEvents.seq))
+  ).map((s) => ({
+    seq: s.seq,
+    kind: s.kind,
+    at: s.createdAt.toISOString(),
+    data: s.data as StoredStep["data"],
+  }));
+  return { activities: activitiesFromSteps(runId, steps), plan: planFromSteps(steps) };
 }
 
 /** A run as the person reads it: its spend (cost and tokens) only with view_usage (`seesSpend`). */
@@ -493,7 +516,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json({ channels: await agentChannels(db, row.id, channelViewer(me)) });
   });
 
-  // Replaces the whole channel list (DMs stay out) and the autoAnswer of each one.
+  // Replaces the whole channel list (DMs stay out) and the reply mode of each one.
   app.put(`${WORKSPACE}/agents/:agentId/channels`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -504,11 +527,24 @@ export function registerAgents(app: Hono<AppEnv>) {
       c,
       z.object({
         channels: z
-          .array(z.object({ channelId: z.string().min(1).max(64), autoAnswer: z.boolean() }).strict())
+          .array(
+            z
+              .object({
+                channelId: z.string().min(1).max(64),
+                replyMode: z.enum(ANSWER_MODES),
+                draftFirst: z.boolean().optional(),
+              })
+              .strict(),
+          )
           .max(200),
       }),
     );
-    const wanted = new Map(input.channels.map((ch) => [ch.channelId, ch.autoAnswer]));
+    const wanted = new Map(
+      input.channels.map((ch) => [
+        ch.channelId,
+        { replyMode: ch.replyMode, draftFirst: ch.draftFirst ?? false },
+      ]),
+    );
     await workspaceChannelIds(db, me.workspaceId, [...wanted.keys()]);
     const viewer = channelViewer(me);
     await db.transaction(async (tx) => {
@@ -521,7 +557,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       const visible = new Set((await agentChannels(tx, row.id, viewer)).map((ch) => ch.id));
       const added = [...wanted.keys()].filter((id) => !visible.has(id));
       // Stricter than the source: an owner without manage_agents only adds a private channel they belong to, so
-      // they can't put their agent where they can't read. Removing one, and changing autoAnswer, stay open.
+      // they can't put their agent where they can't read. Removing one, and changing its reply mode, stay open.
       if (!viewer.seesAll && added.length && (await privateChannelsOutside(tx, me.userId, added)).length)
         throw forbidden();
       const drop = [...visible].filter((id) => !wanted.has(id));
@@ -536,12 +572,12 @@ export function registerAgents(app: Hono<AppEnv>) {
             ),
           );
       }
-      for (const [channelId, autoAnswer] of wanted) {
-        // A link that was there only changes its autoAnswer: one removed in the meantime is not brought back.
+      for (const [channelId, mode] of wanted) {
+        // A link that was there only changes its mode: one removed in the meantime is not brought back.
         if (visible.has(channelId)) {
           await tx
             .update(channelMemberships)
-            .set({ autoAnswer })
+            .set(mode)
             .where(
               and(
                 eq(channelMemberships.channelId, channelId),
@@ -553,14 +589,14 @@ export function registerAgents(app: Hono<AppEnv>) {
         }
         await tx
           .insert(channelMemberships)
-          .values({ channelId, memberType: "agent", memberId: row.id, autoAnswer })
+          .values({ channelId, memberType: "agent", memberId: row.id, ...mode })
           .onConflictDoUpdate({
             target: [
               channelMemberships.channelId,
               channelMemberships.memberType,
               channelMemberships.memberId,
             ],
-            set: { autoAnswer },
+            set: mode,
           });
       }
     });
@@ -813,7 +849,10 @@ export function registerAgents(app: Hono<AppEnv>) {
     });
     const active = runtime.activeRuns({ workspaceId: me.workspaceId, channelId: channel.id });
     const shown = await revealedRuns(db, me, active);
-    return c.json({ runs: active.filter((a) => shown.has(a.runId)) });
+    const runsShown = active.filter((a) => shown.has(a.runId));
+    return c.json({
+      runs: await Promise.all(runsShown.map(async (r) => ({ ...r, ...(await timelineOf(db, r.runId)) }))),
+    });
   });
 
   // "Working now": the live runs in the conversations the person can read.

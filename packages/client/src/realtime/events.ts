@@ -77,6 +77,13 @@ export const BROWSER_EVENTS = {
   "message.handled": s.object({ messageId: id, agentId: id, runId: id, status: C.HandledStatus }),
   "message.memories_updated": s.object({ messageId: id, memories: s.array(C.MessageMemory) }),
   "message.actions_updated": s.object({ messageId: id, actions: s.array(C.AgentAction) }),
+  "message.updated": s.object({ message: C.Message }),
+  "message.deleted": s.object({ messageId: id, channelId: opt(id), threadId: opt(s.nullable(id)) }),
+  // The message waits for the agent's run to end (the queue); "send now" takes it in.
+  "message.queued": s.object({ messageId: id, agentId: id, runId: opt(id) }),
+  // To the requester alone: a draft-first run's answer waits as their draft.
+  "draft.created": s.object({ draft: C.ReplyDraft }),
+  "draft.updated": s.object({ draftId: id, channelId: id, status: s.literal("posted", "discarded") }),
   "thread.info_changed": s.object({ threadId: id, channelId: opt(id), replyCount: opt(s.number) }),
   "channel.unread": s.object({ channelId: opt(id), unreadCount: opt(s.number) }),
   "channel.budget": s.object({

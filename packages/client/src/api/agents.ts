@@ -69,7 +69,7 @@ export const agents = {
     "PUT",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/channels",
     s.field("channels", s.array(C.AgentChannel)),
-  ).body<{ channels: { channelId: string; autoAnswer: boolean }[] }>(),
+  ).body<{ channels: { channelId: string; replyMode: T.ReplyMode; draftFirst?: boolean }[] }>(),
   getAgentRuntime: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId/runtime", C.AgentHarness),
   setAgentRuntime: e("PUT", "/api/v1/workspaces/:workspaceId/agents/:agentId/runtime", C.AgentHarness).body<{
     harness: T.HarnessKind;

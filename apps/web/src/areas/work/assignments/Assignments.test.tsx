@@ -322,7 +322,9 @@ describe("an assignment's states, as each person sees them", () => {
     });
     // The agents are in #press: the server takes an assignment only where its agent is.
     for (const agent of server.agents)
-      server.agentWork.extra(agent).channels.push({ id: "ch_press", autoAnswer: false });
+      server.agentWork
+        .extra(agent)
+        .channels.push({ id: "ch_press", replyMode: "mention", draftFirst: false });
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "New assignment" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New assignment" }));

@@ -3,7 +3,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, ilike, inArray, isNotNull, isNull, or, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { readableChannel, readableChannelsSql } from "../channels";
+import { readableChannel, readableChannelsSql, writableChannel } from "../channels";
 import type { AppEnv, Ctx } from "../context";
 import { badRequest, conflict, forbidden, notFound, param, readJson, readQuery } from "../http";
 import { ensureThread, messageInWorkspace } from "../messages";
@@ -18,7 +18,7 @@ import {
 } from "../threads";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { threads, messages, threadSubscriptions } = schema;
+const { threads, messages, threadSubscriptions, agents } = schema;
 
 const id = z.string().min(1).max(64);
 const ThreadQuery = z.object({
@@ -260,6 +260,44 @@ export function registerThreads(app: Hono<AppEnv>) {
     });
     return c.body(null, 204);
   });
+
+  // Muting an agent in the thread: whoever writes in the channel may; a mention still calls it. The thread is born
+  // here if it has no state yet (muting before the first reply).
+  const setMute = async (c: Ctx, muted: boolean) => {
+    const viewer = requireMember(c);
+    const deps = c.get("deps");
+    const root = await messageInWorkspace(deps.db, viewer.workspaceId, param(c, "threadId"));
+    if (!root || root.threadId !== null) throw notFound("Thread not found");
+    await writableChannel(deps.db, {
+      workspaceId: viewer.workspaceId,
+      userId: viewer.userId,
+      channelId: root.channelId,
+    });
+    const [agent] = await deps.db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.id, param(c, "agentId")), eq(agents.workspaceId, viewer.workspaceId)));
+    if (!agent) throw notFound("Agent not found");
+    await ensureThread(deps.db, {
+      root,
+      by: { type: "person", id: viewer.userId },
+      at: deps.now(),
+      title: "",
+    });
+    // Without reading and writing the list back: two clicks at once don't lose each other.
+    await deps.db
+      .update(threads)
+      .set({
+        mutedAgentIds: muted
+          ? sql`(select coalesce(jsonb_agg(distinct x), '[]'::jsonb) from jsonb_array_elements_text(${threads.mutedAgentIds} || ${JSON.stringify([agent.id])}::jsonb) as x)`
+          : sql`coalesce((select jsonb_agg(x) from jsonb_array_elements_text(${threads.mutedAgentIds}) as x where x <> ${agent.id}), '[]'::jsonb)`,
+      })
+      .where(eq(threads.id, root.id));
+    await publishThread(deps, root.id);
+    return c.json(await infoOf(c, viewer, root.id));
+  };
+  app.put(`${WORKSPACE}/threads/:threadId/muted-agents/:agentId`, (c) => setMute(c, true));
+  app.delete(`${WORKSPACE}/threads/:threadId/muted-agents/:agentId`, (c) => setMute(c, false));
 
   app.post(`${WORKSPACE}/threads/:threadId/:action`, async (c) => {
     const action = z

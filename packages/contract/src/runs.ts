@@ -49,7 +49,34 @@ export interface RunStep {
   seq: number;
 }
 
+/** What a run did, from its stored steps: what the conversation shows to whoever joins mid-run. */
+export interface RunActivity {
+  approvalId?: string;
+  at: string;
+  detail?: string;
+  kind: "action" | "elicitation" | "error" | "response" | "thought";
+  ok?: boolean;
+  /** action: the start of the tool's result (up to 2,000 characters). */
+  output?: string;
+  questionId?: string;
+  runId: string;
+  seq: number;
+  text?: string;
+  tool?: string;
+  toolUseId?: string;
+}
+
+/** A step of the agent's short plan (`update_plan`). */
+export interface RunPlanStep {
+  status: "canceled" | "done" | "in_progress" | "pending";
+  text: string;
+}
+
 export interface ActiveRun {
+  /**
+   * What the run already did, for whoever joins mid-run: only in a channel's list, for whoever may see the run.
+   */
+  activities?: RunActivity[];
   agentId: string;
   /** The agent used the browser in this run and did not close it. */
   browser: boolean;
@@ -57,6 +84,8 @@ export interface ActiveRun {
   /** Person who asked for this work; null when it came from a routine (schedule, event, email). */
   initiatedBy: string | null;
   lastPingAt: string;
+  /** The agent's latest `update_plan` (null without a plan); with `activities` only. */
+  plan?: RunPlanStep[] | null;
   runId: string;
   sourceMessageId: string | null;
   startedAt: string;

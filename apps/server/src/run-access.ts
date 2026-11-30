@@ -1,17 +1,19 @@
 // Who sees a run: the rule lives in one place, for the lists (runs, inbox, live runs, the team) and the detail.
 import { can, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, type SQL, sql } from "drizzle-orm";
 import { readableChannelsSql } from "./channels";
 import { revealedDebateIds } from "./debates";
 import { notFound } from "./http";
 
-const { runs, browserLogEntries } = schema;
+const { runs, browserLogEntries, agentDrafts } = schema;
 
 /**
  * The workspace's runs the person may see: of a channel they read (or none), a delegation only to whoever reads
  * the channel it came from (the run shows the question), and a debate's turn only once the debate revealed who
- * spoke (a debate's run would say who wrote while it stays anonymous).
+ * spoke (a debate's run would say who wrote while it stays anonymous). A draft-first run is the requester's alone
+ * until one of its drafts is posted: it opens only once the posted message is written (`messageId`), so a post
+ * that is slow or fails never shows the run early.
  */
 export function readableRuns(db: Db, viewer: { workspaceId: string; userId: string }): SQL {
   const readable = readableChannelsSql(viewer);
@@ -20,6 +22,17 @@ export function readableRuns(db: Db, viewer: { workspaceId: string; userId: stri
     or(isNull(runs.channelId), sql`${runs.channelId} in ${readable}`),
     or(isNull(runs.sourceChannelId), sql`${runs.sourceChannelId} in ${readable}`),
     or(isNull(runs.debateId), inArray(runs.debateId, revealedDebateIds(db, viewer))),
+    or(
+      isNull(runs.draftForUserId),
+      eq(runs.draftForUserId, viewer.userId),
+      inArray(
+        runs.id,
+        db
+          .select({ id: agentDrafts.runId })
+          .from(agentDrafts)
+          .where(and(eq(agentDrafts.status, "posted"), isNotNull(agentDrafts.messageId))),
+      ),
+    ),
   )}`;
 }
 

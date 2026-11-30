@@ -331,7 +331,11 @@ export function visibleAgentChannel(db: Db, viewer?: ChannelViewer) {
 /** The agent's channels, as `visibleAgentChannel` lets the viewer see them (archived ones stay out). */
 export async function agentChannels(db: Db, agentId: string, viewer?: ChannelViewer) {
   return db
-    .select({ id: channelMemberships.channelId, autoAnswer: channelMemberships.autoAnswer })
+    .select({
+      id: channelMemberships.channelId,
+      replyMode: channelMemberships.replyMode,
+      draftFirst: channelMemberships.draftFirst,
+    })
     .from(channelMemberships)
     .innerJoin(channels, eq(channels.id, channelMemberships.channelId))
     .where(

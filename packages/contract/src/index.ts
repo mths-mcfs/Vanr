@@ -175,6 +175,11 @@ export type {
   MessagesQuery,
   MessageUsage,
   ReactionCount,
+  Recap,
+  RecapPoint,
+  RecapSource,
+  ReplyDraft,
+  ReplyMode,
   ReplyRef,
   ThreadInfo,
   ThreadState,
@@ -388,7 +393,7 @@ export type {
   RunnerSandbox,
   SandboxSettings,
 } from "./runners.ts";
-export type { ActiveRun, Run, RunStatus, RunStep, RunStepKind } from "./runs.ts";
+export type { ActiveRun, Run, RunActivity, RunPlanStep, RunStatus, RunStep, RunStepKind } from "./runs.ts";
 export type { AskAnswer, AskSource, PaletteResult, SearchHit, SearchKind } from "./search.ts";
 export type { SealedBox, SecretBinding } from "./secret-box.ts";
 export {

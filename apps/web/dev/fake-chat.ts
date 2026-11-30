@@ -83,6 +83,7 @@ export class FakeChat {
       lastMessage: null,
       lastTouchedAt: at,
       manageable: false,
+      mutedAgentIds: [],
       opener: root?.author ?? { type: "person", id: by },
       openingText: root?.body ?? "",
       participants: [],
@@ -376,7 +377,7 @@ export class FakeChat {
             type: "agent",
             name: agent.name,
             handle: agent.handle,
-            autoAnswer: false,
+            replyMode: "mention" as const,
           }));
         return reply(200, { members: [...agents, ...people] });
       }),

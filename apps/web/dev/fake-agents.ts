@@ -177,7 +177,7 @@ export class FakeAgents {
     let found = this.extras.get(agent.id);
     if (found === undefined) {
       found = {
-        channels: [{ id: "ch_general", autoAnswer: false }],
+        channels: [{ id: "ch_general", replyMode: "mention", draftFirst: false }],
         versions: [this.version(agent.id, 1, agent.instructions, "initial", null, "")],
         fallback: false,
         skills: new Map(),
@@ -427,7 +427,11 @@ export class FakeAgents {
         };
         this.host.agents().push(agent);
         const extra = this.extra(agent);
-        extra.channels = words(params.channelIds).map((id) => ({ id, autoAnswer: false }));
+        extra.channels = words(params.channelIds).map((id) => ({
+          id,
+          replyMode: "mention",
+          draftFirst: false,
+        }));
         for (const skill of this.skills) {
           if (skill.workspaceId === scope.workspaceId && skill.autoGrantNewAgents)
             extra.skills.set(skill.id, true);

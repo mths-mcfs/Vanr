@@ -10,21 +10,23 @@ import type {
   ReactionCount,
   ReplyRef,
 } from "@vanr/contract";
+import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { parseMentions } from "@vanr/engine/text";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { ChannelRow } from "./channels";
-import type { AppDeps } from "./context";
+import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
-import { badRequest } from "./http";
+import { badRequest, conflict, forbidden } from "./http";
 import { notifyForMessage } from "./notify-sources";
-import { reindex } from "./search-index";
+import { reindex, unindex } from "./search-index";
 import { publishThread } from "./threads";
 
 const {
   messages,
   emojiReactions,
+  pins,
   members,
   users,
   threads,
@@ -115,6 +117,7 @@ export function toMessage(row: MessageRow, extras: MessageExtras = {}): Message 
     author: { type: row.authorKind, id: row.authorId },
     body: shownBody(row),
     createdAt: row.createdAt.toISOString(),
+    deletedAt: row.deletedAt?.toISOString() ?? null,
     editedAt: row.editedAt?.toISOString() ?? null,
     meta: retracted ? retractedMeta(metaOf(row)) : metaOf(row),
     reactions: extras.reactions ?? [],
@@ -244,6 +247,7 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
       continue;
     }
     rec.viewedBy.push(r.agentId);
+    if (r.state === "queued") rec.queuedBy = [...(rec.queuedBy ?? []), r.agentId];
     if (r.state === "claimed" || r.state === "handled") rec.claimedBy.push(r.agentId);
     if (r.state === "handled" && r.runId && r.status) {
       rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
@@ -400,33 +404,10 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
   const meta: MessageMeta = { ...(input.meta ?? {}) };
   if (input.replyTo) meta.replyTo = await replyRef(db, workspaceId, channel.id, input.replyTo);
 
-  const handles = input.mentions === false ? [] : parseMentions(input.body);
-  const agentMentionIds = handles.length
-    ? (
-        await db
-          .select({ id: agents.id })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.workspaceId, workspaceId),
-              inArray(agents.handle, handles),
-              isNull(agents.archivedAt),
-            ),
-          )
-      )
-        .map((r) => r.id)
-        .filter((id) => !(author.type === "agent" && id === author.id))
-    : [];
-  const mentionedUserIds = handles.length
-    ? (
-        await db
-          .select({ userId: members.userId })
-          .from(members)
-          .where(and(eq(members.workspaceId, workspaceId), inArray(members.handle, handles)))
-      )
-        .map((r) => r.userId)
-        .filter((id) => !(author.type === "person" && id === author.id))
-    : [];
+  const { agentMentionIds, mentionedUserIds } =
+    input.mentions === false
+      ? { agentMentionIds: [], mentionedUserIds: [] }
+      : await mentionsOf(db, workspaceId, input.body, author);
 
   let row: MessageRow;
   try {
@@ -691,4 +672,101 @@ export async function listMessages(
     .orderBy(sql`${messages.createdAt} desc, ${messages.id} desc`)
     .limit(input.limit);
   return rows.reverse();
+}
+
+/** Agents and people mentioned in the text (the author left out). */
+async function mentionsOf(db: Db, workspaceId: string, body: string, author: ActorRef) {
+  const handles = parseMentions(body);
+  if (!handles.length) return { agentMentionIds: [], mentionedUserIds: [] };
+  const agentMentionIds = (
+    await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(
+        and(eq(agents.workspaceId, workspaceId), inArray(agents.handle, handles), isNull(agents.archivedAt)),
+      )
+  )
+    .map((r) => r.id)
+    .filter((id) => !(author.type === "agent" && id === author.id));
+  const mentionedUserIds = (
+    await db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, workspaceId), inArray(members.handle, handles)))
+  )
+    .map((r) => r.userId)
+    .filter((id) => !(author.type === "person" && id === author.id));
+  return { agentMentionIds, mentionedUserIds };
+}
+
+/**
+ * Edits the text of one's own message. Only the text changes: it doesn't route to an agent, doesn't notify anyone
+ * again and doesn't redo what the message already set off; a new request is a new message. A run that hasn't read
+ * the message yet (it waits in the run's queue) reads the new text.
+ */
+export async function editMessage(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  row: MessageRow,
+  body: string,
+): Promise<Message> {
+  const { db } = deps;
+  if (row.authorKind !== "person" || row.authorId !== me.userId)
+    throw forbidden("Only who wrote the message can edit it");
+  if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
+  const text = body.trim();
+  if (!text && !metaOf(row).files?.length) throw badRequest("Message is empty", { field: "body" });
+  if (text === row.body) return hydrateOne(db, row);
+  const mentions = await mentionsOf(db, row.workspaceId, text, { type: "person", id: me.userId });
+  const [updated] = await db
+    .update(messages)
+    .set({ body: text, editedAt: deps.now(), ...mentions })
+    .where(and(eq(messages.id, row.id), isNull(messages.deletedAt)))
+    .returning();
+  if (!updated) throw conflict("message.deleted", "This message was deleted");
+  await reindex(deps, { kind: "message", id: row.id });
+  deps.runtime.messageChanged(updated);
+  const message = await hydrateOne(db, updated);
+  deps.hub.toChannel(row.channelId, { type: "message.updated", message });
+  return message;
+}
+
+/**
+ * Deletes the message: its author or an admin. The "message deleted" mark stays in its place (the thread and its
+ * replies stay); the text, files, quote, mentions, reactions and pin go, and search stops finding it. A run that
+ * already read the message carries on; one that hasn't doesn't read it.
+ */
+export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: MessageRow): Promise<void> {
+  const { db } = deps;
+  const own = row.authorKind === "person" && row.authorId === me.userId;
+  if (!own && !can(me.role, "configure"))
+    throw forbidden("Only who wrote the message or an admin can delete it");
+  const { files: _files, replyTo: _quote, ...meta } = metaOf(row);
+  const gone = await db.transaction(async (tx) => {
+    const [updated] = await tx
+      .update(messages)
+      .set({
+        body: "",
+        meta,
+        agentMentionIds: [],
+        mentionedUserIds: [],
+        deletedAt: deps.now(),
+        deletedBy: me.userId,
+      })
+      .where(and(eq(messages.id, row.id), isNull(messages.deletedAt)))
+      .returning();
+    if (!updated) return null;
+    await tx.delete(emojiReactions).where(eq(emojiReactions.messageId, row.id));
+    await tx.delete(pins).where(eq(pins.messageId, row.id));
+    await unindex(tx, deps, { kind: "message", id: row.id });
+    return updated;
+  });
+  if (!gone) return;
+  deps.runtime.messageChanged(gone);
+  deps.hub.toChannel(row.channelId, {
+    type: "message.deleted",
+    messageId: row.id,
+    channelId: row.channelId,
+    threadId: row.threadId,
+  });
 }

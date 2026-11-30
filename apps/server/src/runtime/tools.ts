@@ -37,6 +37,7 @@ import { contentSha256, memoryWriteNeedsReview, untrustedSources } from "@vanr/e
 import type { SearchResultBlock, ToolSpec } from "@vanr/engine/models/types";
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
+import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -1004,12 +1005,34 @@ const proposeContext = define({
   },
 });
 
+/**
+ * The short plan of the work: the whole list replaces the previous one and shows above the run's steps, for whoever
+ * follows along (and whoever joins mid-run). No effect outside the screen.
+ */
+const updatePlan = define({
+  name: PLAN_TOOL,
+  description:
+    "Show a short plan of the work you are doing (up to 8 steps) above your steps, for the person following along. Send the whole list each time with each step's status. Use it only for work with several steps.",
+  effect: "K0",
+  input: z.object({
+    steps: z
+      .array(z.object({ text: z.string().trim().min(1).max(200), status: z.enum(PLAN_STEP_STATUSES) }))
+      .min(1)
+      .max(8),
+  }),
+  async run(_ctx, input) {
+    const done = input.steps.filter((s) => s.status === "done").length;
+    return `Plan updated (${done}/${input.steps.length} done).`;
+  },
+});
+
 export const BUILTIN_TOOLS: readonly ToolDef<unknown>[] = [
   remember,
   updateMemory,
   forget,
   search,
   react,
+  updatePlan,
   scheduleReminder,
   listReminders,
   cancelReminder,

@@ -36,6 +36,8 @@ import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, 
 import { log } from "../logger";
 import {
   byClientId,
+  deleteMessage,
+  editMessage,
   ensureThread,
   hydrate,
   listMessages,
@@ -134,7 +136,7 @@ async function directoryOf(db: Db, workspaceId: string, channelId: string): Prom
     .select({
       type: channelMemberships.memberType,
       id: channelMemberships.memberId,
-      autoAnswer: channelMemberships.autoAnswer,
+      replyMode: channelMemberships.replyMode,
       name: users.name,
       handle: members.handle,
     })
@@ -162,7 +164,7 @@ async function directoryOf(db: Db, workspaceId: string, channelId: string): Prom
           id: r.id,
           name: agentInfo.get(r.id)?.name ?? "",
           handle: agentInfo.get(r.id)?.handle ?? null,
-          autoAnswer: r.autoAnswer,
+          replyMode: r.replyMode,
         },
   );
 }
@@ -221,6 +223,7 @@ async function reactableMessage(c: Ctx, messageId: string) {
   const row = await readableMessage(c, messageId);
   if (!(await isChannelMember(c.get("deps").db, row.channelId, { type: "person", id: me.userId })))
     throw forbidden("Join the channel to react");
+  if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
   return row;
 }
 
@@ -594,6 +597,8 @@ export function registerChat(app: Hono<AppEnv>) {
         replyTo: z.string().min(1).max(64).optional(),
         attachments: z.array(z.string().min(1).max(64)).max(10).optional(),
         spawnsThread: z.boolean().optional(),
+        /** With the agent at work in this conversation: `now` joins the run, `queue` waits for its end. */
+        delivery: z.enum(["now", "queue"]).optional(),
       }),
     );
     const body = input.body.trim();
@@ -610,7 +615,12 @@ export function registerChat(app: Hono<AppEnv>) {
     const then: PostEffects = async (message) => {
       if (!isMember) await joinChannel(deps.db, channel.id, me.userId);
       try {
-        await deps.runtime.onPersonMessage({ workspaceId: me.workspaceId, channel, message });
+        await deps.runtime.onPersonMessage({
+          workspaceId: me.workspaceId,
+          channel,
+          message,
+          delivery: input.delivery ?? "now",
+        });
         return true;
       } catch (err) {
         log.error("runtime.route_failed", { messageId: message.id, err });
@@ -646,6 +656,35 @@ export function registerChat(app: Hono<AppEnv>) {
       then,
     });
     return c.json(message, created ? 201 : 200);
+  });
+
+  app.patch(`${WORKSPACE}/messages/:messageId`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await readableMessage(c, param(c, "messageId"));
+    const input = await readJson(c, z.object({ body: z.string().max(MAX_BODY) }).strict());
+    await writableChannel(deps.db, {
+      workspaceId: me.workspaceId,
+      userId: me.userId,
+      channelId: row.channelId,
+    });
+    return c.json(await editMessage(deps, me, row, input.body));
+  });
+
+  app.delete(`${WORKSPACE}/messages/:messageId`, async (c) => {
+    const me = requireMember(c);
+    const row = await readableMessage(c, param(c, "messageId"));
+    await deleteMessage(c.get("deps"), me, row);
+    return c.body(null, 204);
+  });
+
+  // A message that waited for the run's end (delivery "queue") joins it now. Only its author.
+  app.post(`${WORKSPACE}/messages/:messageId/steer`, async (c) => {
+    const me = requireMember(c);
+    const row = await readableMessage(c, param(c, "messageId"));
+    if (row.authorKind !== "person" || row.authorId !== me.userId)
+      throw forbidden("Only who wrote the message can send it now");
+    return c.json({ steered: await c.get("deps").runtime.steerNow(row.id) });
   });
 
   app.get(`${WORKSPACE}/messages/:messageId/reactions`, async (c) => {
@@ -816,6 +855,7 @@ export function registerChat(app: Hono<AppEnv>) {
     });
     const row = await messageInWorkspace(db, me.workspaceId, param(c, "messageId"));
     if (!row || row.channelId !== channel.id) throw notFound("Message not found");
+    if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
     await db
       .insert(pins)
       .values({ channelId: channel.id, messageId: row.id, pinnedBy: me.userId })

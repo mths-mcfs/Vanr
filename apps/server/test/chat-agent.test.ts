@@ -472,7 +472,7 @@ describe("who answers a post", () => {
       // Auto answer: every post in the channel reaches her, as one who joined on her own.
       await server.deps.db
         .update(schema.channelMemberships)
-        .set({ autoAnswer: true })
+        .set({ replyMode: "auto" })
         .where(eq(schema.channelMemberships.memberId, lia.id));
       const anyone = await answered(ana, general, "Anyone?");
       expect(anyone.by).toEqual([lia.id]);
@@ -514,7 +514,7 @@ describe("who answers a post", () => {
       await addToChannel(server, open, { type: "agent", id: lia.id });
       await server.deps.db
         .update(schema.channelMemberships)
-        .set({ autoAnswer: true })
+        .set({ replyMode: "auto" })
         .where(eq(schema.channelMemberships.memberId, lia.id));
       const again = await call(beto, "POST", `${w}/channels/${open}/messages`, {
         body: "hi all",

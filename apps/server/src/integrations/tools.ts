@@ -477,8 +477,19 @@ export async function toolsFor(
   for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
   for (const t of await environmentToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
-  for (const t of await assignmentToolsFor(deps, agent, where.threadId))
-    if (!allow.denied(t.name)) tools.push(t);
-  if (await hasDatabases(run)) tools.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
-  return tools;
+  // In an assignment's conversation, the plan is the assignment's (`update_plan` with deliverables): it takes the
+  // place of the run's short plan, which has the same name.
+  const assignment = (await assignmentToolsFor(deps, agent, where.threadId)).filter(
+    (t) => !allow.denied(t.name),
+  );
+  const assignmentNames = new Set(assignment.map((t) => t.name));
+  const out = [...tools.filter((t) => !assignmentNames.has(t.name)), ...assignment];
+  if (await hasDatabases(run)) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
+  // Two tools with one name: the model's API refuses the whole request, and the run would fail on every call.
+  const seen = new Set<string>();
+  for (const t of out) {
+    if (seen.has(t.name)) throw new Error(`duplicate tool name: ${t.name}`);
+    seen.add(t.name);
+  }
+  return out;
 }

@@ -228,7 +228,12 @@ function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: str
                       {channels.isPending ? "…" : t("overview.privateChannel")}
                     </span>
                   )}
-                  {channel.autoAnswer && <span className="page__muted"> · {t("overview.autoAnswer")}</span>}
+                  {channel.replyMode === "auto" && (
+                    <span className="page__muted"> · {t("overview.autoAnswer")}</span>
+                  )}
+                  {channel.replyMode === "silent" && (
+                    <span className="page__muted"> · {t("overview.silent")}</span>
+                  )}
                 </li>
               );
             })}

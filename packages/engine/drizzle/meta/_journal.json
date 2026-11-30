@@ -71,6 +71,20 @@
       "when": 1796014702169,
       "tag": "0009_connectors_p1",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796075938442,
+      "tag": "0010_conversation",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796075939272,
+      "tag": "0011_reply_mode_backfill",
+      "breakpoints": true
     }
   ]
 }

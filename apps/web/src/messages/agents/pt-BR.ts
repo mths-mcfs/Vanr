@@ -201,6 +201,7 @@ export default {
   "overview.noChannels": "Ainda não está em nenhum canal.",
   "overview.privateChannel": "Um canal privado",
   "overview.autoAnswer": "responde toda mensagem",
+  "overview.silent": "fica em silêncio",
   "overview.owner": "Responsável: {name}",
   "overview.forYou": "Recentemente",
   "overview.forYouEmpty": "Nada aguardando e nada feito recentemente.",
