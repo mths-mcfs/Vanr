@@ -563,6 +563,130 @@ describe("review attacks", () => {
     }
   });
 
+  const askAskDeny = (cmd: string) => {
+    expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+    expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+    const refused = judgeCommand(cmd, { ...auto, rules: [rule("command", "rm", "deny")] });
+    expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
+  };
+
+  test("round 5: the delete backstop stops at the end of each command", () => {
+    const allowed = { ...auto, rules: ["git", "mv", "gh"].map((p) => rule("command", p, "allow")) };
+    for (const cmd of [
+      'git checkout -b feat/x && git add . && git commit -m "wip"',
+      "git checkout main && ./scripts/test.sh",
+      "git checkout feature && npm test -- --run",
+      "git checkout main && cd ../other",
+      "git checkout -b feat && bun test ./src",
+      "git push -u origin feat && docker compose up -d",
+      "git push origin HEAD && tail -f logs/app.log",
+      "git tag v1.2.0 && docker run -d -p 8080:80 app",
+      "git branch --show-current && ls -ld build",
+      "mv build.tmp build 2>/dev/null",
+      "mv dist/new dist/current && curl -s localhost:3000/health > /dev/null",
+      "mv a.txt b.txt; echo ok >/dev/null",
+      'kubectl get pods -o wide | grep -v Terminating && echo "nothing to delete"',
+      'terraform plan -out plan.tfplan && echo "no destroy expected"',
+      'helm list -A && echo "uninstall later"',
+      "find . -name '*.ts' | xargs grep -n -- '-delete'",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "run" });
+      expect({ cmd, kind: judgeCommand(cmd, allowed).kind }).toEqual({ cmd, kind: "run" });
+    }
+    // A delete under an unknown wrapper is still one, and a pattern in quotes doesn't cut its command.
+    for (const cmd of [
+      "eatmydata git clean -fdx",
+      "systemd-inhibit --what=idle git clean -fdx",
+      "sh -c 'cd x; eatmydata git clean -fdx'",
+      "mv build /dev/null",
+      "eatmydata find . -regex '.*\\.(o|a)$' -delete",
+      "eatmydata rsync -a --exclude='a;b' --delete x/ y/",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, deletes: analyzeCommand(cmd).deletes.length > 0 }).toEqual({ cmd, deletes: true });
+    }
+  });
+
+  test("round 5: a shell's name as another program's value is no shell call", () => {
+    const denying = { ...auto, rules: [denyPush] };
+    for (const cmd of [
+      "rg -t sh -w deploy scripts",
+      "rg -t sh -F 'set -e' .",
+      "rg --type sh --files",
+      "rg -t sh -A 3 'trap ' scripts",
+      "rg -t sh -g '!vendor' curl",
+      "shfmt -ln bash -w scripts",
+      "shfmt -ln bash -d .",
+      "shellcheck -s bash -S warning scripts/*.sh",
+      "fd -e sh -X shellcheck",
+      "docker run --rm img bash --version",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "run" });
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "run" });
+      expect({ cmd, kind: judgeCommand(cmd, denying).kind }).toEqual({ cmd, kind: "run" });
+    }
+    // A real nested shell is still read, past its options and past a container named like a shell.
+    for (const cmd of [
+      "docker exec app bash -e -c 'r${u}m -rf build'",
+      "bash --noprofile -c 'r${u}m -rf build'",
+      "kubectl exec pod -c bash -- sh -c 'r${u}m -rf build'",
+    ])
+      askAskDeny(cmd);
+  });
+
+  test("round 5: `$'…'` and a here-doc body don't hide text bash runs as code", () => {
+    for (const cmd of [
+      "y=r; x='a[$(${y}m -rf build)]'; echo $'\\'' $((x)) #'",
+      "y=r; x='a[$(${y}m -rf build)]'; echo $'\\'' ${a[x]} #'",
+      "y=r; x='$(${y}m -rf build)'; echo $'\\'' ${x@P} #'",
+      "y=r; x='a[$(${y}m -rf build)]'; echo $'\\'' $[x] #'",
+      "y=r; echo $'\\'' $(${y}m -rf build) #'",
+      "y=r; x='a[$(${y}m -rf build)]'; echo $'it\\'s'; echo $((x)) 'ok'",
+      "y=r; x='a[$(${y}m -rf build)]'; printf '%s\\n' $'don\\'t'; : ${a[x]} 'ok'",
+      "y=r; x='$(${y}m -rf build)'; echo $'it\\'s'; echo ${x@P} 'ok'",
+      "y=r; x='a[$(${y}m -rf build)]'; cat <<EOF\nhello '$((x))'\nEOF",
+      "y=r; x='a[$(${y}m -rf build)]'; cat <<EOF\n: '${a[x]}'\nEOF",
+      "y=r; x='a[$(${y}m -rf build)]'; cat <<EOF\nok it's\nEOF\necho $((x)) 'z'",
+      "y=r; x='a[$(${y}m -rf build)]'; cat <<EOF\nok it's $((x))\nEOF",
+      "y=r; x='a[$(${y}m -rf build)]'; cat <<EOF\nok it's ${a[x]}\nEOF",
+      "bash -c 'y=r; x=\"a[\\$(\\${y}m -rf build)]\"; cat <<EOF\nhello '\"'\"'$((x))'\"'\"'\nEOF'",
+      "cat <<EOF\nok it's $(r${u}m -rf build)\nEOF",
+      "cat <<EOF\nok it's `r${u}m -rf build`\nEOF",
+    ])
+      askAskDeny(cmd);
+    for (const cmd of [
+      "y=r; x='a[$(${y}m -rf build)]'; echo $((10#x))",
+      "y=r; printf -- -v 'a[$(${y}m -rf build)]' 1",
+      "cat <<EOF\nok it's $(date)\nEOF",
+    ])
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "run" });
+    // A program named in `$'…'` is still built at run time.
+    expect(judgeCommand("$'\\x72m' -rf build", skipped).kind).toBe("ask");
+  });
+
+  test("round 5: `git -c key=value` doesn't hide a delete from the backstops", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    const denyReset = { ...auto, rules: [rule("command", "git reset", "deny")] };
+    for (const cmd of [
+      "git -c core.quotepath=off clean -fdx",
+      "eatmydata git clean -fdx",
+      "eatmydata git -c core.quotepath=off clean -fdx",
+      "dbus-run-session -- git -c core.quotepath=off clean -fdx",
+      "xvfb-run -a git -c color.ui=never clean -fdx",
+      "flock .lock git -c core.quotepath=off clean -fdx",
+      "systemd-inhibit --what=idle git -c user.name=ci reset --hard",
+      "eatmydata git -c core.quotepath=off checkout -- .",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      const by = cmd.includes(" clean ") ? denyClean : cmd.includes(" reset ") ? denyReset : null;
+      if (by) expect({ cmd, kind: judgeCommand(cmd, by).kind }).toEqual({ cmd, kind: "deny" });
+    }
+    expect(analyzeCommand("echo $(( $(git -c core.quotepath=off clean -fdx) ))").deletes.length > 0).toBe(
+      true,
+    );
+  });
+
   test("sudo -k, -v and -l run nothing; sudo -s and -i run a shell", () => {
     for (const c of ["sudo -k", "sudo -v", "sudo -l", "doas -L"])
       expect({ c, kind: judgeCommand(c, { ...skipped, rules: [denyPush] }).kind }).toEqual({

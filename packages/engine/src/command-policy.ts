@@ -163,6 +163,16 @@ function scan(src: string): Scan {
       i += 2;
       continue;
     }
+    // `$'…'`: a backslash escapes the next character, `\'` included.
+    if (c === "$" && src[i + 1] === "'") {
+      let j = i + 2;
+      while (j < src.length && src[j] !== "'") j += src[j] === "\\" ? 2 : 1;
+      word += src.slice(i + 2, j);
+      dyn = true;
+      inWord = true;
+      i = j + 1;
+      continue;
+    }
     if (c === "'") {
       const end = src.indexOf("'", i + 1);
       const stop = end < 0 ? src.length : end;
@@ -587,6 +597,26 @@ function analyze(src: string, ctx: Ctx) {
   }
   const { tokens, subs, evaluated } = scan(src);
   for (const why of evaluated) unread(ctx, why);
+  // A here-doc body expands `$((x))` and `$(…)` past a `'`, which the lexer takes for a quote: every `$` and
+  // backquote of the raw text is read again.
+  if (/(?<!<)<<(?!<)/.test(src))
+    for (let k = 0; k < src.length; k++) {
+      const deeper = { ...ctx, depth: ctx.depth + 1 };
+      if (src[k] === "`") {
+        const end = src.indexOf("`", k + 1);
+        if (end < 0) break;
+        analyze(src.slice(k + 1, end), deeper);
+        k = end;
+      } else if (src[k] === "$") {
+        const why = evaluatedAt(src, k);
+        if (why) unread(ctx, why);
+        if (src[k + 1] === "(" && src[k + 2] !== "(") {
+          const end = closeParen(src, k + 2);
+          analyze(src.slice(k + 2, end - 1), deeper);
+          k = end - 1;
+        }
+      }
+    }
   if (subs.length) ctx.facts.opaque.push("$(…)");
   if (tokens.some((t) => t.t === "word" && t.v === "<(…)")) unread(ctx, "process substitution");
   for (const s of subs) analyze(s, { ...ctx, depth: ctx.depth + 1 });
@@ -828,8 +858,10 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   }
   if (evaluatesText(name, argv.slice(1))) unread(ctx, `${name} evaluates text`);
   // A program that takes a command (`docker exec app bash -e -c '…'`): its shell's `-c` text is read.
-  const inner = argv.findIndex((w, k) => k > 0 && isShell(base(w)) && (argv[k + 1] ?? "").startsWith("-"));
-  if (inner > 0) shell(base(argv[inner] as string), argv.slice(inner), dyn.slice(inner), ctx, true);
+  argv.forEach((w, k) => {
+    if (k > 0 && isShell(base(w)) && (argv[k + 1] ?? "").startsWith("-"))
+      shell(base(w), argv.slice(k), dyn.slice(k), ctx, true);
+  });
   const inline = Object.hasOwn(INLINE, name) ? INLINE[name] : undefined;
   if (inline) {
     const args = argv.slice(1);
@@ -909,7 +941,8 @@ function script(text: string, dynamic: boolean, ctx: Ctx) {
 /**
  * A shell: its options (`-e`, `-o errexit`, `--`), then with `-c` the first word left is the script, read when it
  * is literal. A script file runs as `./file` would. The rest (`/dev/stdin`, `<(…)`, its input, a startup file, an
- * option the reader doesn't know) is unread. `nested`: a shell in another program's arguments, read for its `-c`.
+ * option the reader doesn't know) is unread. `nested`: a shell in another program's arguments, read for its `-c`;
+ * an option it doesn't know means the word is that program's value (`rg -t sh -w x`), not a shell.
  */
 function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx, nested = false) {
   let c = false;
@@ -924,7 +957,7 @@ function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx, nested = 
     }
     if (w.startsWith("--")) {
       if (SHELL_LONG_VALUES.has(w)) return unread(ctx, `${name} ${w}`);
-      if (!SHELL_LONG.has(w)) return unread(ctx, `${name} option`);
+      if (!SHELL_LONG.has(w)) return nested ? undefined : unread(ctx, `${name} option`);
       continue;
     }
     if (!/^[-+]./.test(w)) break;
@@ -933,7 +966,7 @@ function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx, nested = 
       if (l === "c" && w.startsWith("-")) c = true;
       else if (l === "s") stdin = true;
       else if (SHELL_VALUES.includes(l)) values++;
-      else if (!SHELL_FLAGS.includes(l)) return unread(ctx, `${name} option`);
+      else if (!SHELL_FLAGS.includes(l)) return nested ? undefined : unread(ctx, `${name} option`);
     }
     i += values;
   }
@@ -1166,16 +1199,45 @@ export function wordsOf(src: string): string[] {
     .filter(Boolean);
 }
 
+/**
+ * The text cut where a command ends (`;`, `&`, `|`, a newline, parentheses, redirections). Inside quotes only at a
+ * newline or next to a space (`'cd x; rm y'`), so a pattern such as `'(o|a)'` stays whole.
+ */
+function commandParts(src: string): string[] {
+  const parts: string[] = [];
+  let quote = "";
+  let from = 0;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i] as string;
+    if (c === "\\" && quote !== "'") i++;
+    else if (quote ? c === quote : c === "'" || c === '"') quote = quote ? "" : c;
+    else if (/[;&|\n()<>]/.test(c) && (!quote || c === "\n" || /\s/.test(`${src[i - 1]}${src[i + 1]}`))) {
+      parts.push(src.slice(from, i));
+      from = i + 1;
+    }
+  }
+  return [...parts, src.slice(from)];
+}
+
+/** The same words with `key=value` kept whole: `git -c a=b clean` reaches `gitSub` as git spells it. */
+const wordsWithValues = (src: string) =>
+  src
+    .replace(/['"\\]/g, "")
+    .split(/[\s;&|()<>`]+/)
+    .filter(Boolean);
+
 export function analyzeCommand(src: string): CommandFacts {
   const facts: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
   analyze(src, { facts, depth: 0 });
   // Backstop: a delete the reader knows, started anywhere (an unknown wrapper: `eatmydata git clean -fdx`,
   // `setpriv rm -rf x`), asks as a delete. Each word is read as a program, without following what it runs.
+  // Each window stops at the end of its command: `git checkout -b x && git add .` is no checkout of files.
   if (!facts.deletes.length) {
-    const all = wordsOf(src);
     const found: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
-    for (let k = 0; k < all.length; k++)
-      deletes(base(all[k] as string), all.slice(k, k + 200), [], { facts: found, depth: MAX_DEPTH });
+    for (const part of commandParts(src))
+      for (const all of [wordsOf(part), wordsWithValues(part)])
+        for (let k = 0; k < all.length; k++)
+          deletes(base(all[k] as string), all.slice(k, k + 200), [], { facts: found, depth: MAX_DEPTH });
     facts.deletes.push(...found.deletes.map((d) => `${d} (named in the command)`));
   }
   facts.deletes = [...new Set(facts.deletes)];
@@ -1250,9 +1312,9 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   for (const r of denying)
     if (facts.commands.some((c) => commandMatches(c, r.prefix))) return { kind: "deny", rule: r };
   // Backstop: the denied program named anywhere, read or not, as a word followed by the rule's other words.
-  const all = wordsOf(command);
-  for (const r of denying)
-    if (all.some((_, k) => commandMatches(all.slice(k), r.prefix))) return { kind: "deny", rule: r };
+  for (const all of [wordsOf(command), wordsWithValues(command)])
+    for (const r of denying)
+      if (all.some((_, k) => commandMatches(all.slice(k), r.prefix))) return { kind: "deny", rule: r };
   // What the reader didn't follow may hide a denied program: with a deny rule, refused.
   const [anyDeny] = denying;
   if (facts.unread.length && anyDeny) return { kind: "deny", rule: anyDeny, unread: facts.unread };
