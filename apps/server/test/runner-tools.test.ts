@@ -17,7 +17,7 @@ import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runti
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
-import { seedAgent, toolRun } from "./tool-run";
+import { seedAgent, skipCommandApproval, toolRun } from "./tool-run";
 
 let server: RunningServer;
 const clients: RunnerClient[] = [];
@@ -77,6 +77,7 @@ async function setup() {
     runnerId: config.runnerId,
   });
   expect(lent.status).toBe(200);
+  await skipCommandApproval(server, workspaceId, lia.id);
 
   /** Caio asks Lia for one tool, with the tools the runtime would give her now. */
   const ask = async (tool: string, input: unknown, over: Partial<ToolContext> = {}) => {
@@ -153,7 +154,7 @@ describe("the agent's runner", () => {
         { command: "echo approved" },
         { requestApproval: approve(asked) },
       );
-      expect(asked[0]?.preview.title).toBe("Run a command on the runner");
+      expect(asked[0]?.preview.title).toBe("Run a command in your environment");
       expect(approved.result).toContain("approved");
 
       // Without a runner, the tools leave the agent. The notice goes out in the shape of every `environment.updated`.

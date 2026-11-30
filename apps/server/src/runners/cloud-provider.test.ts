@@ -1,0 +1,312 @@
+import { expect, test } from "bun:test";
+import { solidPng } from "../../test/fake-cloud";
+import {
+  cursorText,
+  E2BProvider,
+  type E2BSandbox,
+  type E2BSdk,
+  e2bNetwork,
+  ScreenActionError,
+  screenCommand,
+  screenProblem,
+  shellQuote,
+} from "./cloud-provider";
+
+// The E2B adapter with a fake SDK in the real one's shape: without the key, the real E2B stays unverified; here we
+// prove what the adapter does with what the SDK returns.
+function fakeSdk() {
+  const calls: { fn: string; args: unknown[] }[] = [];
+  const files = new Map<string, Uint8Array>();
+  // The machine's screen: Xvfb and XFCE answer only after they start in the background.
+  const up = { x: false, desk: false };
+  const shell: string[] = [];
+  const killed: string[] = [];
+  const run = (async (
+    cmd: string,
+    opts: {
+      cwd?: string;
+      timeoutMs?: number;
+      background?: boolean;
+      envs?: Record<string, string>;
+      onStdout?: (d: string) => void;
+    },
+  ) => {
+    if (opts.background) {
+      const handle = { disconnect: async () => {}, kill: async () => true };
+      if (cmd.startsWith("Xvfb") || cmd === "startxfce4") {
+        shell.push(`bg ${cmd}`);
+        if (cmd.startsWith("Xvfb")) up.x = true;
+        if (cmd === "startxfce4") up.desk = opts.envs?.DISPLAY === ":0";
+        return { ...handle, wait: async () => ({ exitCode: 0, stdout: "", stderr: "" }) };
+      }
+      // `endless`: prints 1 MB every 5 ms until someone kills it (like `yes`).
+      if (cmd === "endless") {
+        let alive = true;
+        const done = (async () => {
+          while (alive) {
+            opts.onStdout?.("y\n".repeat(512 * 1024));
+            await Bun.sleep(5);
+          }
+        })();
+        return {
+          ...handle,
+          kill: async () => {
+            killed.push(cmd);
+            alive = false;
+            return true;
+          },
+          wait: async () => {
+            await done;
+            throw Object.assign(new Error("killed"), { exitCode: -1, stdout: "", stderr: "" });
+          },
+        };
+      }
+      return { ...handle, wait: () => run(cmd, { ...opts, background: false }) };
+    }
+    if (cmd.includes("xdpyinfo") || cmd.includes("pgrep")) {
+      const ok = cmd.includes("xdpyinfo") ? up.x : up.desk;
+      return { exitCode: 0, stdout: ok ? "up\n" : "down\n", stderr: "" };
+    }
+    if (cmd.includes("scrot")) {
+      shell.push(cmd);
+      files.set("/tmp/agent-screen.png", solidPng(1280, 800));
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.startsWith("xdotool") || cmd.startsWith("sleep")) {
+      shell.push(cmd);
+      if (opts.envs?.DISPLAY !== ":0") throw new Error("no DISPLAY");
+      if (cmd.includes(" nokey"))
+        throw Object.assign(new Error("exit"), {
+          exitCode: 1,
+          stdout: "",
+          stderr: "(symbol) No such key name 'nokey'",
+        });
+      if (cmd.includes("getmouselocation"))
+        return { exitCode: 0, stdout: "X=5\nY=7\nSCREEN=0\nWINDOW=1\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    calls.push({ fn: "run", args: [cmd, opts.cwd, opts.timeoutMs] });
+    opts.onStdout?.("output\n");
+    if (cmd === "fails")
+      throw Object.assign(new Error("exit"), { exitCode: 3, stdout: "output\n", stderr: "error\n" });
+    if (cmd === "slow") throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+    return { exitCode: 0, stdout: "output\n", stderr: "" };
+  }) as E2BSandbox["commands"]["run"];
+  const sbx: E2BSandbox = {
+    sandboxId: "sbx_1",
+    commands: { run },
+    files: {
+      async read(path) {
+        const b = files.get(path);
+        if (!b) throw new Error("not found");
+        return b;
+      },
+      async write(path, data) {
+        files.set(path, new Uint8Array(typeof data === "string" ? new TextEncoder().encode(data) : data));
+      },
+      async list() {
+        return [
+          { name: "a.txt", type: "file", size: 3 },
+          { name: "src", type: "dir" },
+          { name: "l", type: "symlink" },
+        ];
+      },
+      async exists(path) {
+        return files.has(path);
+      },
+    },
+  };
+  const sdk: E2BSdk = {
+    ALL_TRAFFIC: "0.0.0.0/0",
+    Sandbox: {
+      async create(template, opts) {
+        calls.push({ fn: "create", args: [template, opts] });
+        return sbx;
+      },
+      async connect(id, opts) {
+        calls.push({ fn: "connect", args: [id, opts] });
+        if (id === "gone") throw Object.assign(new Error("gone"), { name: "NotFoundError" });
+        return sbx;
+      },
+      async setTimeout(id, ms) {
+        calls.push({ fn: "setTimeout", args: [id, ms] });
+      },
+      async updateNetwork(id, network) {
+        calls.push({ fn: "updateNetwork", args: [id, network] });
+      },
+      async betaPause(id) {
+        calls.push({ fn: "pause", args: [id] });
+        return true;
+      },
+      async kill(id) {
+        calls.push({ fn: "kill", args: [id] });
+        return true;
+      },
+    },
+  };
+  return { sdk, calls, files, shell, up, killed };
+}
+
+test("creates it pausing when idle (not deleting), with the workspace's network and the key", async () => {
+  const { sdk, calls } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  expect(
+    await p.create({
+      idleMs: 600_000,
+      network: { mode: "allowlist", domains: ["github.com"] },
+      metadata: { agentId: "a" },
+    }),
+  ).toBe("sbx_1");
+  expect(calls[0]).toEqual({
+    fn: "create",
+    args: [
+      "desktop",
+      {
+        apiKey: "k",
+        timeoutMs: 600_000,
+        metadata: { agentId: "a" },
+        lifecycle: { onTimeout: "pause", autoResume: false },
+        network: { allowOut: ["github.com"], denyOut: ["0.0.0.0/0"] },
+      },
+    ],
+  });
+  expect(e2bNetwork({ mode: "off", domains: [] }, "ALL")).toEqual({ allowOut: [], denyOut: ["ALL"] });
+  expect(e2bNetwork({ mode: "open", domains: [] }, "ALL")).toEqual({ allowOut: [], denyOut: [] });
+  expect(await p.resume("gone", 1000)).toBe(false);
+  expect(await p.resume("sbx_1", 1000)).toBe(true);
+});
+
+test("exec: exit code, timeout and live output; a relative path starts at /home/user", async () => {
+  const { sdk, calls } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "base" });
+  await p.create({ idleMs: 1, network: { mode: "open", domains: [] }, metadata: {} });
+  const live: string[] = [];
+  const ok = await p.call(
+    "sbx_1",
+    "exec",
+    { command: "ls", cwd: "src", timeoutSeconds: 5 },
+    { onOutput: (c) => live.push(c) },
+  );
+  expect(ok).toMatchObject({ exitCode: 0, stdout: "output\n", timedOut: false, blocked: [] });
+  expect(live).toEqual(["output\n"]);
+  expect(calls.find((c) => c.fn === "run")?.args).toEqual(["ls", "/home/user/src", 5000]);
+  expect(await p.call("sbx_1", "exec", { command: "fails" }, {})).toMatchObject({ exitCode: 3, stderr: "" });
+  expect(await p.call("sbx_1", "exec", { command: "slow" }, {})).toMatchObject({
+    exitCode: 124,
+    timedOut: true,
+  });
+});
+
+test("attack: stopping the run kills the command at once, and the live and the kept output have a cap", async () => {
+  const { sdk, killed } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "base" });
+  const ac = new AbortController();
+  let streamed = 0;
+  setTimeout(() => ac.abort(), 100);
+  const r = await p.call(
+    "sbx_1",
+    "exec",
+    { command: "endless", timeoutSeconds: 3600 },
+    { signal: ac.signal, onOutput: (d) => (streamed += d.length) },
+  );
+  // It ended through the cancel (130, the command killed), not the 3,600 s deadline (124): without the abort it
+  // wouldn't come back at all.
+  expect(killed).toEqual(["endless"]);
+  expect(r).toMatchObject({ exitCode: 130, timedOut: false, truncated: true });
+  expect(streamed).toBeLessThanOrEqual(1_000_000);
+  expect(r.stdout.length).toBeLessThanOrEqual(2_000_000);
+});
+
+test("files: binary in base64, append joins, ../ doesn't leave the machine's root but the whole machine is the agent's", async () => {
+  const { sdk, files } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "base" });
+  await p.create({ idleMs: 1, network: { mode: "open", domains: [] }, metadata: {} });
+  await p.call("sbx_1", "write", { path: "a.txt", content: "one", encoding: "utf8", append: false }, {});
+  expect(
+    await p.call("sbx_1", "write", { path: "a.txt", content: "two", encoding: "utf8", append: true }, {}),
+  ).toEqual({
+    path: "/home/user/a.txt",
+    bytes: 6,
+  });
+  expect(new TextDecoder().decode(files.get("/home/user/a.txt"))).toBe("onetwo");
+  files.set("/home/user/b.bin", new Uint8Array([1, 0, 2]));
+  expect(await p.call("sbx_1", "read", { path: "b.bin", maxBytes: 10 }, {})).toMatchObject({
+    encoding: "base64",
+    content: "AQAC",
+  });
+  expect(await p.call("sbx_1", "read", { path: "a.txt", maxBytes: 2 }, {})).toMatchObject({
+    content: "on",
+    truncated: true,
+    size: 6,
+  });
+  expect((await p.call("sbx_1", "list", { path: "." }, {})).entries.map((e) => e.kind)).toEqual([
+    "file",
+    "dir",
+    "link",
+  ]);
+});
+
+test("screen: starts Xvfb and XFCE once, a PNG shot of the screen's size, actions through xdotool", async () => {
+  const { sdk, shell } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  expect(p.hasScreen).toBe(true);
+  expect(new E2BProvider(sdk, { apiKey: "k", template: "base" }).hasScreen).toBe(false);
+  await p.create({ idleMs: 1, network: { mode: "open", domains: [] }, metadata: {} });
+  const shot = await p.screen("sbx_1", { action: "screenshot" });
+  expect(shot.text).toBe("Screenshot 1280x800");
+  expect(shot.image).toMatchObject({ mediaType: "image/png", width: 1280, height: 800 });
+  expect(
+    Buffer.from(shot.image?.data ?? "", "base64")
+      .subarray(1, 4)
+      .toString(),
+  ).toBe("PNG");
+  expect(await p.screen("sbx_1", { action: "left_click", coordinate: [10, 20], text: "ctrl" })).toEqual({
+    text: "OK",
+  });
+  expect(await p.screen("sbx_1", { action: "cursor_position" })).toEqual({ text: "[5, 7]" });
+  // The screen starts only once: the rest doesn't start it again.
+  expect(shell.filter((c) => c.startsWith("bg "))).toEqual([
+    "bg Xvfb :0 -ac -screen 0 1280x800x24 -retro -dpi 96 -nolisten tcp -nolisten unix",
+    "bg startxfce4",
+  ]);
+  expect(shell).toContain(
+    "xdotool keydown ctrl mousemove --sync 10 20 click --repeat 1 --delay 80 1 keyup ctrl",
+  );
+  // An xdotool failure becomes the action's error (the model reads it), not the server's.
+  const err = await p.screen("sbx_1", { action: "key", text: "nokey" }).catch((e) => e);
+  expect(err).toBeInstanceOf(ScreenActionError);
+  expect(String(err.message)).toContain("No such key name");
+});
+
+test("screen: typed text never becomes a command, and a key or coordinate out of shape doesn't run", () => {
+  // Attack: text with quotes and a semicolon to break out of xdotool type.
+  const evil = "x'; rm -rf ~ #";
+  const cmd = screenCommand({ action: "type", text: evil });
+  expect(cmd).toBe(`xdotool type --delay 12 -- ${shellQuote(evil)}`);
+  expect(cmd).toBe("xdotool type --delay 12 -- 'x'\\''; rm -rf ~ #'");
+  // The shell gives the text back unchanged, running nothing.
+  const echoed = Bun.spawnSync(["/bin/sh", "-c", `printf %s ${shellQuote(evil)}`]).stdout.toString();
+  expect(echoed).toBe(evil);
+  // Long text goes in pieces, all quoted.
+  expect(screenCommand({ action: "type", text: "a".repeat(250) }).split(" && ")).toHaveLength(3);
+  expect(screenProblem({ action: "key", text: "Return; reboot" })).toContain("is not a key name");
+  expect(screenProblem({ action: "key", text: "-ctrl" })).toContain("is not a key name");
+  expect(screenProblem({ action: "left_click", text: "ctrl; reboot" })).toContain("is not a modifier");
+  expect(screenProblem({ action: "left_click", coordinate: [1280, 10] })).toContain(
+    "outside the 1280x800 screen",
+  );
+  expect(screenProblem({ action: "left_click", coordinate: [-1, 10] })).toContain("outside");
+  expect(screenProblem({ action: "mouse_move" })).toBe("mouse_move needs coordinate.");
+  expect(screenProblem({ action: "zoom", region: [0, 0, 10, 10] })).toContain("zoom is off");
+  expect(screenProblem({ action: "key", text: "ctrl+s" })).toBeNull();
+  expect(screenCommand({ action: "key", text: "Tab", repeat: 4 })).toBe(
+    "xdotool key --repeat 4 --delay 50 Tab",
+  );
+  expect(
+    screenCommand({ action: "scroll", coordinate: [5, 6], scroll_direction: "up", scroll_amount: 3 }),
+  ).toBe("xdotool mousemove --sync 5 6 click --repeat 3 --delay 50 4");
+  expect(screenCommand({ action: "left_click_drag", start_coordinate: [1, 2], coordinate: [3, 4] })).toBe(
+    "xdotool mousemove --sync 1 2 mousedown 1 mousemove --sync 3 4 mouseup 1",
+  );
+  expect(cursorText("X=12\nY=34\n")).toBe("[12, 34]");
+});

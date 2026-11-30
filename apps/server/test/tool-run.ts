@@ -16,7 +16,18 @@ import { type RanTool, runTool, type ToolContext, type ToolDef } from "../src/ru
 import type { RunningServer } from "../src/server";
 import type { Person } from "./seed";
 
-const { agents, channels, channelMemberships, reversibleActions } = schema;
+const { agents, agentCommandPolicies, channels, channelMemberships, reversibleActions } = schema;
+
+/**
+ * The test runner runs without a sandbox: in Auto every command would ask a person, so the agent runs in Skip
+ * (deleting still asks, and a workspace that requires approval still puts it in Manual).
+ */
+export async function skipCommandApproval(server: RunningServer, workspaceId: string, agentId: string) {
+  await server.deps.db
+    .insert(agentCommandPolicies)
+    .values({ agentId, workspaceId, mode: "skip" })
+    .onConflictDoUpdate({ target: agentCommandPolicies.agentId, set: { mode: "skip" } });
+}
 
 let n = 0;
 

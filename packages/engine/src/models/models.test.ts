@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ADVISOR_BETA, anthropicProvider, usageOf } from "./anthropic";
 import { advisorPairOk, callCostUsd } from "./catalog";
+import { COMPUTER_TOOLSET } from "./computer";
 import { chunksOf, FAKE_ADVICE_TOKENS, fakeProvider } from "./fake";
 import type { ModelEvent, ModelRequest } from "./types";
 
@@ -309,5 +310,157 @@ describe("advisor", () => {
     expect(capped.usage.iterations?.filter((i) => i.type === "advisor_message")).toHaveLength(2);
     // The directive does not show up in the speech.
     expect(once.content).toEqual([{ type: "text", text: expect.not.stringContaining("advise") }]);
+  });
+});
+
+/** An SSE answer with two actions of the screen toolset in the same turn (as the API sends a batch). */
+function sseWithScreen(): string {
+  const use = (index: number, id: string, name: string, json: string): [string, unknown][] => [
+    [
+      "content_block_start",
+      {
+        type: "content_block_start",
+        index,
+        content_block: { type: "tool_use", id, name, toolset_name: "computer", input: {} },
+      },
+    ],
+    [
+      "content_block_delta",
+      { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json } },
+    ],
+    ["content_block_stop", { type: "content_block_stop", index }],
+  ];
+  const events: [string, unknown][] = [
+    [
+      "message_start",
+      {
+        type: "message_start",
+        message: {
+          id: "msg_2",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 1 },
+        },
+      },
+    ],
+    ...use(0, "toolu_a", "left_click", '{"coordinate":[10,20]}'),
+    ...use(1, "toolu_b", "screenshot", "{}"),
+    [
+      "message_delta",
+      {
+        type: "message_delta",
+        delta: { stop_reason: "tool_use", stop_sequence: null },
+        usage: { input_tokens: 10, output_tokens: 8 },
+      },
+    ],
+    ["message_stop", { type: "message_stop" }],
+  ];
+  return events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+}
+
+describe("the cloud screen", () => {
+  test("on the wire: the toolset with no name and zoom off; the batch comes back with the family; the result repeats the family and carries the shot", async () => {
+    const bodies: { tools: unknown[]; messages: { role: string; content: unknown }[] }[] = [];
+    const fakeFetch = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return new Response(sseWithScreen(), { headers: { "content-type": "text/event-stream" } });
+    }) as unknown as typeof fetch;
+    const provider = anthropicProvider("sk-test", { fetch: fakeFetch });
+    const tools = [
+      { name: "computer", description: "screen", inputSchema: { type: "object" }, builtin: COMPUTER_TOOLSET },
+    ] as const;
+    const events = await collect(provider.stream(req("open the site", { tools: [...tools] })));
+    expect(bodies[0]?.tools).toEqual([
+      { type: "computer_toolset_20260801", configs: { zoom: { enabled: false } } },
+    ]);
+    const turn = events.find((e) => e.type === "turn");
+    if (turn?.type !== "turn") throw new Error("no turn");
+    expect(turn.stop).toBe("tool_use");
+    expect(turn.content).toEqual([
+      {
+        type: "tool_use",
+        id: "toolu_a",
+        name: "left_click",
+        input: { coordinate: [10, 20] },
+        toolset: "computer",
+      },
+      { type: "tool_use", id: "toolu_b", name: "screenshot", input: {}, toolset: "computer" },
+    ]);
+
+    // Back: the assistant untouched (raw) and one result per action, each with the family.
+    await collect(
+      provider.stream(
+        req("open the site", {
+          tools: [...tools],
+          messages: [
+            { role: "user", content: [{ type: "text", text: "open the site" }] },
+            { role: "assistant", content: turn.content, raw: turn.raw },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  toolUseId: "toolu_a",
+                  content: "OK",
+                  isError: false,
+                  toolset: "computer",
+                },
+                {
+                  type: "tool_result",
+                  toolUseId: "toolu_b",
+                  content: "",
+                  isError: false,
+                  toolset: "computer",
+                  images: [{ mediaType: "image/png", data: "iVBORw0KGgo=" }],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    const [assistant, results] = (bodies[1]?.messages ?? []).slice(1);
+    expect(JSON.stringify(assistant)).toContain('"toolset_name":"computer"');
+    expect(results?.content).toEqual([
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_a",
+        content: "OK",
+        is_error: false,
+        toolset_name: "computer",
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_b",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } },
+        ],
+        is_error: false,
+        toolset_name: "computer",
+      },
+    ]);
+  });
+
+  test("fake provider: a screen action becomes a toolset call only with the toolset in the request", async () => {
+    const provider = fakeProvider();
+    const turnOf = async (r: ModelRequest) => {
+      const t = (await collect(provider.stream(r))).find((e) => e.type === "turn");
+      if (t?.type !== "turn") throw new Error("no turn");
+      return t;
+    };
+    const tools = [
+      { name: "computer", description: "screen", inputSchema: {}, builtin: COMPUTER_TOOLSET },
+    ] as const;
+    const on = await turnOf(req('[[tool:left_click {"coordinate":[1,2]}]]', { tools: [...tools] }));
+    expect(on.content.find((c) => c.type === "tool_use")).toMatchObject({
+      name: "left_click",
+      toolset: "computer",
+    });
+    const off = await turnOf(req('[[tool:left_click {"coordinate":[1,2]}]]'));
+    expect(off.content.find((c) => c.type === "tool_use")).not.toHaveProperty("toolset");
   });
 });

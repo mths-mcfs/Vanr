@@ -15,6 +15,7 @@ const TABLES = [
   "memoryVersions",
   "instructionVersions",
   "agentEnvironments",
+  "agentCommandPolicies",
   "agentGrants",
   "approvalRules",
   "connections",
@@ -194,6 +195,16 @@ const WRITES: Record<string, How> = {
   "routes/memories.ts POST /messages/:messageId/feedback: update(memories)": {
     locked: "the lesson it just wrote through createMemory",
   },
+  "routes/runners.ts PUT /agents/:agentId/environment/approval: insert(agentCommandPolicies)": {
+    guarded: "the archived-agent guard",
+  },
+  "routes/runners.ts PUT /agents/:agentId/environment/cloud: insert(agentEnvironments)": {
+    guarded: "the archived-agent guard",
+  },
+  "routes/runners.ts PUT /agents/:agentId/environment/target: insert(agentEnvironments)": {
+    guarded: "the archived-agent guard, choosing the cloud refused",
+  },
+  "routes/runners.ts leaveCloud: update(agentEnvironments)": { ends: "deletes the cloud machine" },
   "routes/runners.ts DELETE /runners/:runnerId: update(agents)": { ends: "takes a removed runner away" },
   "routes/runners.ts POST /runners/:runnerId/move-agents: update(agents)": {
     guarded: "moves only active agents",
@@ -206,6 +217,14 @@ const WRITES: Record<string, How> = {
   "runners/agent-tools.ts setEnvironment: insert(agentEnvironments)": { locked: "lockActiveAgent to start" },
   "runners/agent-tools.ts touch: update(agentEnvironments)": {
     books: "last use, from a tool runTool let through",
+  },
+  "runners/cloud-tools.ts setEnvironment: insert(agentEnvironments)": { locked: "lockActiveAgent to start" },
+  "runners/cloud.ts closeCloud: update(agentEnvironments)": { ends: "pauses or deletes the cloud machine" },
+  "runners/cloud.ts closeSession: update(agentEnvironments)": {
+    books: "closes and charges a session's minutes",
+  },
+  "runners/cloud.ts withCloud: update(agentEnvironments)": {
+    books: "the machine and its session, from a tool runTool let through",
   },
   "runtime/runtime.ts notifyBudget: update(agents)": { books: "the month's budget notice" },
   "standing-rules.ts matchRule: update(approvalRules)": { books: "a rule's use counter" },

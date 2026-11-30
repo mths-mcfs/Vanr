@@ -1,0 +1,404 @@
+// The cloud environment behind the ComputerProvider, with the fake provider and the test's clock: the machine
+// opens on first use, pauses by itself after the idle time and comes back with its files; the minutes count per
+// day, and the day's limit and the month's budget refuse before anything runs.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { schema } from "@vanr/engine/db";
+import { COMPUTER_HALTED, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
+import { fakeProvider } from "@vanr/engine/models/fake";
+import type { ModelContent, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
+import { asc, eq } from "drizzle-orm";
+import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
+import { pngSize } from "../src/runners/cloud-provider";
+import type { RunningServer } from "../src/server";
+import { FakeCloud } from "./fake-cloud";
+import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
+import { call, ws } from "./route-calls";
+import { memberOf, seedWorkspace } from "./seed";
+import { seedAgent } from "./tool-run";
+
+const { agentEnvironments, cloudUsage, runEvents, runs } = schema;
+const MIN = 60_000;
+let clock = Date.parse("2026-10-22T10:00:00.000Z");
+const cloud = new FakeCloud(() => clock);
+let server: RunningServer;
+let bare: RunningServer;
+
+// The usual fake provider, keeping each request (a copy of the history: the runtime keeps changing it).
+const requests: ModelRequest[] = [];
+const fake = fakeProvider();
+const recording: ModelProvider = {
+  kind: "fake",
+  stream(req) {
+    requests.push({ ...req, messages: [...req.messages] });
+    return fake.stream(req);
+  },
+};
+
+beforeAll(async () => {
+  server = await startTestServer({ now: () => new Date(clock), cloud, modelProvider: recording });
+  bare = await startTestServer();
+}, SERVER_TEST_MS);
+afterAll(async () => {
+  await server.stop();
+  await bare.stop();
+}, SERVER_TEST_MS);
+
+let n = 0;
+const email = (who: string) => `${who}${++n}@cloud.test`;
+
+/** Ana owns the workspace and Lia; Beto, a member, talks to Lia. */
+async function setup(on = server) {
+  const ana = await signedIn(on, "Ana", email("ana"));
+  const { workspaceId, general } = await seedWorkspace(on, ana, "Workshop");
+  const w = ws(workspaceId);
+  const beto = await memberOf(on, workspaceId, "Beto", email("beto"));
+  const lia = await seedAgent(on, workspaceId, ana, { name: "Lia", channels: [general] });
+  const env = `${w}/agents/${lia.id}/environment`;
+  let seq = 0;
+  /** Beto posts the text as it is (several directives = several calls in the same turn); the run it opened. */
+  const say = async (body: string, wait = true) => {
+    const posted = await call(beto, "POST", `${w}/channels/${general}/messages`, {
+      body,
+      clientId: `c${++seq}`,
+    });
+    if (wait) await settle(on);
+    return posted.body.id as string;
+  };
+  const eventsOf = async (messageId: string) => {
+    const [run] = await on.deps.db.select().from(runs).where(eq(runs.sourceMessageId, messageId));
+    if (!run) return [];
+    return on.deps.db.select().from(runEvents).where(eq(runEvents.runId, run.id)).orderBy(asc(runEvents.seq));
+  };
+  const ask = async (tool: string, input: unknown) => {
+    const events = await eventsOf(await say(`@${lia.handle} [[tool:${tool} ${JSON.stringify(input)}]]`));
+    const step = events.findLast((e) => e.kind === "tool_result");
+    return { result: String(step?.data.content ?? ""), isError: step?.data.isError === true };
+  };
+  const settings = (payload?: object) =>
+    payload ? call(ana, "PUT", `${w}/sandbox-settings`, payload) : call(ana, "GET", `${w}/sandbox-settings`);
+  const toCloud = () => call(ana, "PUT", `${env}/target`, { runnerId: null, cloud: true });
+  const usage = async () => (await call(ana, "GET", `${env}/cloud`)).body;
+  return { workspaceId, w, env, ana, beto, lia, say, eventsOf, ask, settings, toCloud, usage };
+}
+
+const machineOf = async (agentId: string) =>
+  (await server.deps.db.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId)))[0]
+    ?.cloudSandboxId ?? "";
+
+describe("the cloud environment", () => {
+  test(
+    "no provider, no cloud; with one, only with the workspace's sandbox on and by whoever edits the agent",
+    async () => {
+      const off = await setup(bare);
+      expect((await off.settings()).body.available).toBe(false);
+      expect((await off.toCloud()).body.error.code).toBe("sandbox.not_set_up");
+
+      const t = await setup();
+      expect((await t.settings()).body.available).toBe(true);
+      expect((await t.toCloud()).body.error.code).toBe("sandbox.disabled");
+      await t.settings({ enabled: true });
+      expect((await call(t.beto, "PUT", `${t.env}/target`, { runnerId: null, cloud: true })).status).toBe(
+        403,
+      );
+      expect((await t.toCloud()).body).toEqual({ kind: "cloud", runnerId: null, name: null, online: true });
+      expect((await call(t.ana, "GET", t.env)).body.target?.kind).toBe("cloud");
+      // No secrets and no browser on the cloud: those tools aren't there.
+      expect((await t.ask("request_secret", { name: "TOKEN", purpose: "x" })).result).toContain(
+        "Unknown tool request_secret",
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "commands and files on the machine; idle pauses it and counts the minutes; coming back starts it with the files",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await t.toCloud();
+      expect((await t.usage()).state).toBe("none");
+
+      // In Auto, the machine counts as sandboxed: it runs without asking a person.
+      const ran = await t.ask("execute_code", { command: "echo cloud > a.txt && cat a.txt && pwd" });
+      expect(ran).toEqual({ result: expect.stringContaining("cloud"), isError: false });
+      const id = await machineOf(t.lia.id);
+      expect(cloud.vms.get(id)?.network).toEqual({ mode: "off", domains: [] });
+      expect(cloud.vms.get(id)?.metadata).toEqual({ workspaceId: t.workspaceId, agentId: t.lia.id });
+      expect((await t.ask("write_file", { path: "notes/b.md", content: "# B" })).isError).toBe(false);
+      expect(readFileSync(cloud.local(id, "notes/b.md"), "utf8")).toBe("# B");
+      expect((await t.ask("read_file", { path: "notes/b.md" })).result).toContain("# B");
+      expect((await t.ask("list_files", { path: "." })).result).toContain("notes");
+      expect((await t.ask("environment_status", {})).result).toContain("a cloud machine");
+
+      // 30 minutes still: the machine paused at 10; the session counts 10 minutes.
+      clock += 30 * MIN;
+      expect(await t.usage()).toMatchObject({
+        state: "paused",
+        usedMonthMinutes: 10,
+        usedTodayMinutes: 10,
+        idleMinutes: 10,
+      });
+      expect(cloud.stateOf(id)).toBe("paused");
+
+      expect((await t.ask("execute_code", { command: "cat a.txt" })).result).toContain("cloud");
+      expect(cloud.log.filter((l) => l.endsWith(id) && /^(create|resume)/.test(l))).toEqual([
+        `create ${id}`,
+        `resume ${id}`,
+      ]);
+
+      // Stopping pauses it now and stops counting.
+      clock += 2 * MIN;
+      expect((await t.ask("environment_stop", {})).result).toBe("Your environment is stopped.");
+      expect(cloud.stateOf(id)).toBe("paused");
+      clock += 60 * MIN;
+      expect((await t.usage()).usedMonthMinutes).toBe(12);
+      expect((await t.ask("execute_code", { command: "ls" })).result).toContain("environment_start");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack on the wallet: the agent's month budget and the day's limit refuse before running",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10, minutesPerDay: 120 });
+      await t.toCloud();
+      expect((await call(t.beto, "PUT", `${t.env}/cloud`, { monthlyMinutes: 999 })).status).toBe(403);
+      expect((await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: 15 })).body).toMatchObject({
+        monthlyMinutes: 15,
+        agentMonthlyMinutes: 15,
+      });
+      expect((await t.ask("execute_code", { command: "echo one" })).isError).toBe(false);
+      const id = await machineOf(t.lia.id);
+      // A command every 5 minutes keeps the machine on; at 15 the budget runs out.
+      for (let i = 0; i < 3; i++) {
+        clock += 5 * MIN;
+        await t.ask("execute_code", { command: "true" });
+      }
+      const out = await t.ask("execute_code", { command: "echo no > x.txt" });
+      expect(out).toEqual({ result: expect.stringContaining("this month's 15 minutes"), isError: true });
+      expect(existsSync(cloud.local(id, "x.txt"))).toBe(false);
+      expect(cloud.stateOf(id)).toBe("paused");
+
+      // Back to the workspace's default (600): it runs again. A day's limit of 20: refused for the day, back tomorrow.
+      await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: null });
+      await t.settings({ minutesPerDay: 20 });
+      expect((await t.ask("execute_code", { command: "echo two" })).isError).toBe(false);
+      clock += 6 * MIN;
+      await t.ask("execute_code", { command: "true" });
+      expect((await t.ask("execute_code", { command: "echo three" })).result).toContain("today's 20 minutes");
+      clock = Date.parse("2026-10-24T08:00:00.000Z");
+      expect((await t.ask("execute_code", { command: "echo four" })).result).toContain("four");
+      expect((await t.usage()).usedTodayMinutes).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: reads and commands at the same time charge the session once and open one machine",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      const exec = () =>
+        cloudCall(server.deps, {
+          workspaceId: t.workspaceId,
+          agentId: t.lia.id,
+          op: "exec",
+          args: { command: "true" },
+        });
+      // Two calls with no session open: one machine.
+      const creates = () => cloud.log.filter((l) => l.startsWith("create")).length;
+      const before = creates();
+      await Promise.all([exec(), exec()]);
+      expect(creates() - before).toBe(1);
+
+      // 30 minutes still: three reads at the same time close the session once (10 minutes, not 30).
+      clock += 30 * MIN;
+      const reads = await Promise.all(
+        [1, 2, 3].map(() => cloudUsageOf(server.deps, t.workspaceId, t.lia.id)),
+      );
+      expect(reads.map((r) => r.usedMonthMinutes)).toEqual([10, 10, 10]);
+      const [used] = await server.deps.db.select().from(cloudUsage).where(eq(cloudUsage.agentId, t.lia.id));
+      expect(used?.seconds).toBe(600);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a machine the provider lost is made again with a note; swapping it for nothing deletes the machine",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      await t.ask("execute_code", { command: "echo x > a.txt" });
+      const first = await machineOf(t.lia.id);
+      await t.ask("environment_stop", {});
+      await t.ask("environment_start", {});
+      cloud.lose(first);
+      const again = await t.ask("execute_code", { command: "ls a.txt || echo gone" });
+      expect(again.result).toContain("made again: the files from before are gone");
+      expect(again.result).toContain("gone");
+      const second = await machineOf(t.lia.id);
+      expect(second).not.toBe(first);
+
+      expect((await call(t.ana, "DELETE", t.env)).status).toBe(204);
+      expect(cloud.log).toContain(`kill ${second}`);
+      expect((await call(t.ana, "GET", t.env)).body.target).toBeNull();
+      expect((await t.ask("execute_code", { command: "ls" })).result).toContain("Unknown tool execute_code");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+type Result = Extract<ModelContent, { type: "tool_result" }>;
+/** The tool results of the last request that took results to the model. */
+const lastResults = (): Result[] =>
+  (
+    requests
+      .findLast((r) => r.messages.at(-1)?.content.some((c) => c.type === "tool_result"))
+      ?.messages.at(-1)?.content ?? []
+  ).filter((c): c is Result => c.type === "tool_result");
+
+describe("the cloud environment's screen", () => {
+  async function onCloud() {
+    const t = await setup();
+    await t.settings({ enabled: true });
+    await t.toCloud();
+    return t;
+  }
+
+  test(
+    "only with the workspace turning it on: the toolset goes to the model, the actions run on the machine and the shot comes back as an image",
+    async () => {
+      const t = await onCloud();
+      // Off (the default): no toolset in the request, the action is a tool that doesn't exist.
+      expect((await t.ask("screenshot", {})).result).toContain("Unknown tool screenshot");
+      expect(requests.at(-1)?.tools.some((x) => x.builtin === COMPUTER_TOOLSET)).toBe(false);
+      expect((await call(t.beto, "PUT", `${t.w}/sandbox-settings`, { cloudScreen: true })).status).toBe(403);
+      expect((await t.settings({ cloudScreen: true })).body).toMatchObject({
+        cloudScreen: true,
+        screenAvailable: true,
+      });
+
+      // One turn with four actions, as the API sends them: each one with the "computer" toolset.
+      const message = await t.say(
+        `@${t.lia.handle} [[tool:screenshot {}]] [[tool:left_click {"coordinate":[100,200]}]] [[tool:type {"text":"olá"}]] [[tool:key {"text":"Return"}]]`,
+      );
+      expect(requests.at(-1)?.tools.filter((x) => x.builtin === COMPUTER_TOOLSET)).toHaveLength(1);
+      const results = lastResults();
+      expect(results.map((r) => [r.toolset, r.isError, r.content])).toEqual([
+        ["computer", false, "Screenshot 1280x800"],
+        ["computer", false, "OK"],
+        ["computer", false, "OK"],
+        ["computer", false, "OK"],
+      ]);
+      const image = results[0]?.images?.[0];
+      expect(image?.mediaType).toBe("image/png");
+      expect(pngSize(new Uint8Array(Buffer.from(image?.data ?? "", "base64")))).toEqual({
+        width: 1280,
+        height: 800,
+      });
+      expect(results[1]?.images).toBeUndefined();
+      expect(cloud.screenOf(await machineOf(t.lia.id))).toMatchObject({
+        clicks: ["left_click 100,200"],
+        typed: "olá",
+        keys: ["Return"],
+      });
+
+      // In the run's steps the action shows as `computer`, and the image doesn't go into the database.
+      const events = await t.eventsOf(message);
+      const calls = events.filter((x) => x.kind === "tool_call").map((x) => x.data);
+      expect(calls.map((d) => [d.name, (d.input as { action: string }).action])).toEqual([
+        ["computer", "screenshot"],
+        ["computer", "left_click"],
+        ["computer", "type"],
+        ["computer", "key"],
+      ]);
+      expect(JSON.stringify(events.map((x) => x.data))).not.toContain(image?.data.slice(0, 40) ?? "-");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the batch stops at the first action that fails: the next ones come back as not done and don't touch the screen",
+    async () => {
+      const t = await onCloud();
+      await t.settings({ cloudScreen: true });
+      await t.say(`@${t.lia.handle} [[tool:left_click {"coordinate":[5000,1]}]] [[tool:type {"text":"no"}]]`);
+      expect(lastResults().map((r) => [r.toolset, r.isError, r.content])).toEqual([
+        ["computer", true, expect.stringContaining("outside the 1280x800 screen")],
+        ["computer", true, COMPUTER_HALTED],
+      ]);
+      cloud.badKeys.add("nokey");
+      await t.say(
+        `@${t.lia.handle} [[tool:type {"text":"one"}]] [[tool:key {"text":"nokey"}]] [[tool:type {"text":"two"}]]`,
+      );
+      const r = lastResults();
+      expect(r.map((x) => x.isError)).toEqual([false, true, true]);
+      expect(r[1]?.content).toContain("no such key nokey");
+      expect(r[2]?.content).toBe(COMPUTER_HALTED);
+      expect(cloud.screenOf(await machineOf(t.lia.id)).typed).toBe("one");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "manual approval: looking runs by itself; touching the screen waits for a person, and 'remember' frees the rest",
+    async () => {
+      const t = await onCloud();
+      await t.settings({ cloudScreen: true });
+      expect((await call(t.ana, "PUT", `${t.env}/approval`, { mode: "manual", rules: [] })).status).toBe(200);
+      const pending = async () =>
+        (await call(t.ana, "GET", `${t.w}/approvals?status=pending`)).body.approvals as {
+          id: string;
+          tool: string;
+          rememberLabel: string | null;
+          payloadHash: string | null;
+        }[];
+      expect(await t.ask("screenshot", {})).toEqual({ result: "Screenshot 1280x800", isError: false });
+      expect(await pending()).toEqual([]);
+      const id = await machineOf(t.lia.id);
+
+      await t.say(`@${t.lia.handle} [[tool:type {"text":"hunter2"}]]`, false);
+      await waitFor(async () => (await pending()).length > 0);
+      const [req] = await pending();
+      expect(req).toMatchObject({
+        tool: "computer",
+        rememberLabel: "Control the screen of the cloud environment",
+      });
+      // Nothing was typed while nobody decides.
+      expect(cloud.screenOf(id).typed).toBe("");
+      expect(
+        (
+          await call(t.ana, "POST", `${t.w}/approvals/${req?.id}/approve`, {
+            payloadHash: String(req?.payloadHash),
+            remember: true,
+          })
+        ).status,
+      ).toBe(200);
+      await settle(server);
+      expect(cloud.screenOf(id).typed).toBe("hunter2");
+      expect(await t.ask("left_click", { coordinate: [1, 1] })).toEqual({ result: "OK", isError: false });
+      expect(await pending()).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a provider without a screen doesn't offer the toolset, even with the workspace turning it on",
+    async () => {
+      const t = await onCloud();
+      await t.settings({ cloudScreen: true });
+      cloud.hasScreen = false;
+      try {
+        expect((await t.settings()).body.screenAvailable).toBe(false);
+        expect((await t.ask("screenshot", {})).result).toContain("Unknown tool screenshot");
+      } finally {
+        cloud.hasScreen = true;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+});
