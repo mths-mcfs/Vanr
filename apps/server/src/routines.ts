@@ -36,7 +36,7 @@ import { createFile } from "./drive";
 import { HttpError, notFound } from "./http";
 import { addressOrDomain } from "./integrations/mail-rules";
 import { log } from "./logger";
-import { postMessage } from "./messages";
+import { ensureThread, postMessage } from "./messages";
 import { notify } from "./notifications";
 import { readableRuns } from "./run-access";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "./runners/plans";
@@ -1469,6 +1469,8 @@ async function execute(
   };
   const [trigger] = await db.select().from(messages).where(eq(messages.id, message.id));
   if (!trigger) return { ...fail("routines.run.error", "Message not saved", "error"), ...session };
+  // A test's thread exists from its opener on: the run history links to it even when the agent stays silent.
+  if (test) await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
   const started = await deps.runtime.runFor({
     agent,
     channel: room,

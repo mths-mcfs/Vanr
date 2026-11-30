@@ -5,9 +5,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { MessageMeta, Routine, RoutineInput, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { fakeProvider } from "@vanr/engine/models/fake";
+import type { ModelRequest } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import { openDm } from "../src/channels";
 import { eventMatches, patternProblem } from "../src/routines";
+import { personSaid } from "../src/runtime/reviewer";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
@@ -19,8 +22,20 @@ let skew = 0;
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 let server: RunningServer;
+/** Every request the model got: what each run reads of its conversation. */
+const seen: ModelRequest[] = [];
 beforeAll(async () => {
-  server = await startTestServer({ now: () => new Date(Date.now() + skew) });
+  const fake = fakeProvider();
+  server = await startTestServer({
+    now: () => new Date(Date.now() + skew),
+    modelProvider: {
+      kind: "fake",
+      stream: (req) => {
+        seen.push({ ...req, messages: [...req.messages] });
+        return fake.stream(req);
+      },
+    },
+  });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
@@ -1488,6 +1503,65 @@ describe("review round 3", () => {
       ]);
       const [row] = await server.deps.db.select().from(schema.routines).where(eq(schema.routines.id, r.id));
       expect([row?.active, row?.pausedReason]).toEqual([true, null]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a test's opener stays in its thread: neither the DM's feed nor a real run there reads the draft",
+    async () => {
+      const { workspaceId, w, routine, create, ana, lia } = await team();
+      const at = new Date(Date.now() + skew + 2 * MIN).toISOString();
+      const r = await create({
+        triggers: [{ kind: "once", at, timezone: "UTC" }, { kind: "webhook" }],
+        target: { kind: "dm" },
+        prompt: "Published request",
+        active: true,
+      });
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "[[slow:1500]] Draft-only instruction" }),
+      );
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "running"),
+      );
+      skew += 5 * MIN;
+      await tick();
+      await settle();
+      const real = seen.filter((req) => JSON.stringify(req.messages).includes("Published request"));
+      expect(real.length > 0).toBe(true);
+      expect(real.some((req) => JSON.stringify(req.messages).includes("Draft-only"))).toBe(false);
+      const dm = await dmOf(workspaceId, ana.user.id, lia.id);
+      const feed = ok(await call(ana, "GET", `${w}/channels/${dm}/messages`)).messages as { body: string }[];
+      expect(feed.some((m) => m.body.includes("Draft-only"))).toBe(false);
+      // What a reviewer of the real run reads as the person's words in the DM.
+      const [request] = (
+        await server.deps.db.select().from(schema.messages).where(eq(schema.messages.channelId, dm))
+      ).filter((m) => m.body === "Published request");
+      const asked = request?.createdAt ?? new Date(0);
+      const said = await personSaid(server.deps.db, {
+        channelId: dm,
+        threadId: null,
+        requesterId: ana.user.id,
+        requestAt: asked,
+        upTo: asked,
+      });
+      expect(said).toEqual(["Published request"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a test that ends without a reply still opens its thread",
+    async () => {
+      const { w, routine, create, ana } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, target: { kind: "dm" } });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "[[silent]] Draft" }));
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      const [run] = await runsOf(r.id);
+      expect([run?.status, run?.threadId === null]).toEqual(["silent", false]);
+      expect((await call(ana, "GET", `${w}/threads/${run?.threadId}`)).status).toBe(200);
     },
     SERVER_TEST_MS,
   );

@@ -130,6 +130,27 @@ describe("a channel", () => {
     expect((field as HTMLTextAreaElement).value).toBe("");
   });
 
+  test("a routine test's opener posted live stays in its thread, out of the feed", async () => {
+    const server = newServer();
+    await open("/channel/ch_general", "usr_ana", server);
+    const log = await screen.findByRole("log", { name: "Messages" });
+    const opener = message({
+      id: "msg_test",
+      body: "Draft-only instruction",
+      meta: { routine: { routineId: "rtn_1", name: "Digest", test: true }, spawnsThread: true },
+    });
+    await act(async () => {
+      server.emit(WS, { type: "message.posted", message: opener }, "ch_general");
+      server.emit(
+        WS,
+        { type: "message.posted", message: message({ id: "msg_after", body: "Later post" }) },
+        "ch_general",
+      );
+    });
+    expect(await within(log).findByText("Later post")).toBeDefined();
+    expect(within(log).queryByText("Draft-only instruction") === null).toBe(true);
+  });
+
   test("text that is only spaces is not sent", async () => {
     const app = await open("/channel/ch_general");
     const field = await screen.findByRole("textbox", { name: "Write in #general" });

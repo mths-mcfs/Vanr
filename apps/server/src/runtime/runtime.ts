@@ -76,7 +76,7 @@ import {
   untakenRequests,
 } from "../issue-sessions";
 import { log } from "../logger";
-import { type MessageRow, postMessage, shownBody } from "../messages";
+import { inMainFeed, type MessageRow, postMessage, shownBody } from "../messages";
 import { closeNotifications, notificationTick } from "../notifications";
 import { deliverDue } from "../outbox";
 import { drainQueues, dueRoutines } from "../routines";
@@ -2344,7 +2344,7 @@ export class AgentRuntime implements RuntimePort {
           eq(messages.channelId, live.channel.id),
           or(eq(messages.threadId, live.threadId), eq(messages.id, live.threadId)),
         )
-      : and(eq(messages.channelId, live.channel.id), isNull(messages.threadId));
+      : and(eq(messages.channelId, live.channel.id), inMainFeed);
     const rows = (
       await db
         .select()

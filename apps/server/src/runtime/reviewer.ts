@@ -7,7 +7,8 @@
 // agent until the window passes. Turned on per workspace (Settings), off by default.
 import { type Db, schema } from "@vanr/engine/db";
 import { REVIEW_BREAKER } from "@vanr/engine/effects";
-import { and, desc, eq, gt, gte, isNull, lte, or } from "drizzle-orm";
+import { and, desc, eq, gt, gte, lte, or } from "drizzle-orm";
+import { inMainFeed } from "../messages";
 import type { ReviewRequest } from "./tools";
 
 const { messages, gateDecisions } = schema;
@@ -72,7 +73,7 @@ export async function personSaid(
         eq(messages.channelId, q.channelId),
         or(eq(messages.threadId, q.threadId), eq(messages.id, q.threadId)),
       )
-    : and(eq(messages.channelId, q.channelId), isNull(messages.threadId));
+    : and(eq(messages.channelId, q.channelId), inMainFeed);
   const rows = await db
     .select({ body: messages.body, meta: messages.meta })
     .from(messages)
