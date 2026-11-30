@@ -200,6 +200,7 @@ test("running a command on the paired runner: a live terminal, and a wrapped del
     await expect.poll(() => existsSync(join(folder, "build")), { timeout: 60_000 }).toBe(false);
   } finally {
     await Promise.all(started.map((cli) => cli.stop()));
-    await rm(runnerHome, { recursive: true, force: true });
+    // The runner's browser profile may still be closing its files right after the runner stops.
+    await rm(runnerHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

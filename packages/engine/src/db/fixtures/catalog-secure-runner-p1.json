@@ -1,0 +1,286 @@
+{
+  "extensions": [],
+  "tables": ["agent_command_policies", "cloud_usage"],
+  "columns": [
+    {
+      "table": "agent_command_policies",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "mode",
+      "type": "text",
+      "notNull": true,
+      "default": "'auto'::text",
+      "collation": null
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "rules",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "updated_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_environments",
+      "name": "cloud",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "agent_environments",
+      "name": "cloud_sandbox_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_environments",
+      "name": "cloud_seen_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_environments",
+      "name": "cloud_since",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_environments",
+      "name": "monthly_minutes",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "cloud_usage",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "cloud_usage",
+      "name": "day",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "cloud_usage",
+      "name": "seconds",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "cloud_usage",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sandbox_policies",
+      "name": "cloud_idle_minutes",
+      "type": "integer",
+      "notNull": true,
+      "default": "10",
+      "collation": null
+    },
+    {
+      "table": "sandbox_policies",
+      "name": "cloud_monthly_minutes",
+      "type": "integer",
+      "notNull": true,
+      "default": "600",
+      "collation": null
+    },
+    {
+      "table": "sandbox_policies",
+      "name": "cloud_screen",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_agent_id_agents_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_agent_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_mode_not_null",
+      "type": "n",
+      "definition": "NOT NULL mode"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (agent_id)"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_rules_not_null",
+      "type": "n",
+      "definition": "NOT NULL rules"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "agent_environments",
+      "name": "agent_environments_cloud_not_null",
+      "type": "n",
+      "definition": "NOT NULL cloud"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_agent_id_agents_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_agent_id_day_pk",
+      "type": "p",
+      "definition": "PRIMARY KEY (agent_id, day)"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_agent_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_day_not_null",
+      "type": "n",
+      "definition": "NOT NULL day"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_seconds_not_null",
+      "type": "n",
+      "definition": "NOT NULL seconds"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "sandbox_policies",
+      "name": "sandbox_policies_cloud_idle_minutes_not_null",
+      "type": "n",
+      "definition": "NOT NULL cloud_idle_minutes"
+    },
+    {
+      "table": "sandbox_policies",
+      "name": "sandbox_policies_cloud_monthly_minutes_not_null",
+      "type": "n",
+      "definition": "NOT NULL cloud_monthly_minutes"
+    },
+    {
+      "table": "sandbox_policies",
+      "name": "sandbox_policies_cloud_screen_not_null",
+      "type": "n",
+      "definition": "NOT NULL cloud_screen"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "agent_command_policies",
+      "name": "agent_command_policies_pkey",
+      "definition": "CREATE UNIQUE INDEX agent_command_policies_pkey ON public.agent_command_policies USING btree (agent_id)"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_agent_id_day_pk",
+      "definition": "CREATE UNIQUE INDEX cloud_usage_agent_id_day_pk ON public.cloud_usage USING btree (agent_id, day)"
+    },
+    {
+      "table": "cloud_usage",
+      "name": "cloud_usage_workspace_day",
+      "definition": "CREATE INDEX cloud_usage_workspace_day ON public.cloud_usage USING btree (workspace_id, day)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}
