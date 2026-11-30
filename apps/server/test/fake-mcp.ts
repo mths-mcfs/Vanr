@@ -70,6 +70,8 @@ export interface FakeMcpOptions {
   modernOnly?: boolean;
   /** Long task: how many `tasks/get` in `working` before it moves on (default 1). */
   taskPolls?: number;
+  /** A slow server: each `tasks/get` answers after this many ms. */
+  taskGetDelayMs?: number;
   /** Accepts CIMD (the client_id is the document's URL); `noDcr` removes dynamic registration. */
   cimd?: boolean;
   noDcr?: boolean;
@@ -272,6 +274,27 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           },
           { status: 400 },
         );
+      // A modern request carries its routing headers, checked against the body as the official SDK server does.
+      if (modern && meta?.["io.modelcontextprotocol/protocolVersion"]) {
+        const field = {
+          "tools/call": "name",
+          "tasks/get": "taskId",
+          "tasks/update": "taskId",
+          "tasks/cancel": "taskId",
+        }[body.method];
+        const named = field ? body.params?.[field] : undefined;
+        const raw = req.headers.get("mcp-name");
+        const sentinel = raw && /^=\?base64\?(.*)\?=$/.exec(raw);
+        const nameHeader = sentinel ? Buffer.from(sentinel[1] ?? "", "base64").toString("utf8") : raw;
+        if (
+          req.headers.get("mcp-method") !== body.method ||
+          (typeof named === "string" && nameHeader !== named)
+        )
+          return Response.json(
+            { jsonrpc: "2.0", id: body.id, error: { code: -32020, message: "Header mismatch" } },
+            { status: 400 },
+          );
+      }
       const result = (r: Record<string, unknown>) => (modern ? { resultType: "complete", ...r } : r);
       const reply = (r: Record<string, unknown>, headers: Record<string, string> = {}) =>
         Response.json({ jsonrpc: "2.0", id: body.id, result: result(r) }, { headers });
@@ -446,6 +469,7 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
             error: { code: -32602, message: "Unknown task" },
           });
         if (body.method === "tasks/get") {
+          if (opts.taskGetDelayMs) await Bun.sleep(opts.taskGetDelayMs);
           task.gets++;
           if (task.status === "working" && --task.pending < 0)
             task.status = task.ask && task.answer === null ? "input_required" : "completed";
@@ -455,6 +479,9 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           const r = (
             body.params?.inputResponses as Record<string, { action?: string; content?: { batch?: unknown } }>
           )?.batch;
+          // The batch "again": a server that answers each answer with another question.
+          if (task.status === "input_required" && r?.action === "accept" && r.content?.batch === "again")
+            return reply({});
           if (task.status === "input_required" && r?.action === "accept") {
             task.answer = r.content?.batch ?? null;
             task.status = "working";

@@ -115,6 +115,35 @@ test("SSE: joins data lines and ignores what is not JSON", () => {
 });
 
 describe("the 2026-07-28 mode", () => {
+  test("every request names its method in Mcp-Method; a tool call names the tool in Mcp-Name, Base64 when not plain ASCII", async () => {
+    const seen: [string, string | null, string | null][] = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id: number; method: string };
+        seen.push([body.method, req.headers.get("mcp-method"), req.headers.get("mcp-name")]);
+        const result =
+          body.method === "server/discover"
+            ? { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } }
+            : { resultType: "complete", content: [{ type: "text", text: "ok" }] };
+        return Response.json({ jsonrpc: "2.0", id: body.id, result });
+      },
+    });
+    try {
+      resetMcpModes();
+      const client = clientOf(`http://localhost:${server.port}/mcp`);
+      await client.callTool("count", {});
+      await client.callTool("café", {});
+      expect(seen).toEqual([
+        ["server/discover", "server/discover", null],
+        ["tools/call", "tools/call", "count"],
+        ["tools/call", "tools/call", `=?base64?${Buffer.from("café").toString("base64")}?=`],
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("probes server/discover, sends the version and capabilities in _meta and uses no session", async () => {
     const client = clientOf(modern.url, { headers: key(modern) });
     const tools = await client.listTools();
@@ -149,7 +178,7 @@ describe("the 2026-07-28 mode", () => {
     expect((err as McpError).code).toBe(-32022);
   });
 
-  test("fallback: 400 or 405 without a modern error fall back to initialize; a modern error doesn't", async () => {
+  test("fallback: 400 or 405 without a modern error, or a header mismatch, fall back to initialize; a missing capability doesn't", async () => {
     const answers: Record<string, () => Response> = {};
     const methods: string[] = [];
     let served = 0;
@@ -180,16 +209,27 @@ describe("the 2026-07-28 mode", () => {
         expect(methods.indexOf("initialize")).toBeGreaterThan(-1);
         expect(methods.indexOf("initialize")).toBeLessThan(methods.indexOf("tools/list"));
       }
+      // A server that speaks both versions and can't match the headers (-32020) still takes `initialize`.
       resetMcpModes();
       answers["server/discover"] = () =>
         Response.json(
           { jsonrpc: "2.0", id: 1, error: { code: -32020, message: "Header mismatch" } },
           { status: 400 },
         );
+      const dual = clientOf(url);
+      expect(await dual.listTools()).toEqual([]);
+      expect(dual.protocol).toBe("legacy");
+      // A missing client capability (-32021) is the modern server's answer: no fallback.
+      resetMcpModes();
+      answers["server/discover"] = () =>
+        Response.json(
+          { jsonrpc: "2.0", id: 1, error: { code: -32021, message: "Missing required client capability" } },
+          { status: 400 },
+        );
       const err = await clientOf(url)
         .listTools()
         .catch((e: unknown) => e);
-      expect((err as McpError).code).toBe(-32020);
+      expect((err as McpError).code).toBe(-32021);
       expect(served).toBeGreaterThan(0);
     } finally {
       server.stop(true);

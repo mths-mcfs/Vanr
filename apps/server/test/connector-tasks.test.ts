@@ -20,6 +20,7 @@ const { connectorTasks, messages, questions, runs, runEvents, members, gateDecis
 
 const mcp = startFakeMcp({ modern: true });
 const slow = startFakeMcp({ modern: true, taskPolls: 1 });
+const sluggish = startFakeMcp({ modern: true, taskPolls: 100, taskGetDelayMs: 400 });
 let inline: RunningServer;
 let durable: RunningServer;
 
@@ -52,6 +53,7 @@ afterAll(async () => {
   await durable.stop();
   mcp.stop();
   slow.stop();
+  sluggish.stop();
 }, SERVER_TEST_MS);
 
 const until = async <T>(fn: () => Promise<T | null | undefined | false>, ms = 5000): Promise<T> => {
@@ -254,13 +256,14 @@ describe("the server's questions (MRTR)", () => {
         personId: null,
         decide: () => "approved",
         async ask(_text, _choices, opts) {
-          asked.push(opts?.to);
-          return { answer: "Yes", actorUserId: opts?.to ?? "" };
+          asked.push(opts?.toOwner ? "owner" : opts?.to);
+          return { answer: "Yes", actorUserId: t.ana.user.id };
         },
       });
       const out = await run.run(tools, "mcp_stock__archive_item", { name: "bolt" });
       expect(out.content).toBe("archived: bolt");
-      expect(asked).toEqual([t.ana.user.id]);
+      // Whoever owns the agent when the question is asked: the runtime reads it then.
+      expect(asked).toEqual(["owner"]);
     },
     SERVER_TEST_MS,
   );
@@ -636,6 +639,195 @@ describe("long tasks (the Tasks extension)", () => {
       await durable.runtime.tick();
       expect(remote?.gets).toBe(gets + 1);
       expect((await t.posted()).filter((m) => m.meta.connectorTask)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("round 1 review: the background path, rule A3, the tick", () => {
+  /** An admin sets the connection's write tools on or off. */
+  const writes = (t: Awaited<ReturnType<typeof team>>, access: "write" | "off") =>
+    ok(
+      call(t.ana, "PUT", `${t.w}/connectors/custom/${t.conn}/tools`, {
+        label: "Stock",
+        tools: ["list_items", "archive_item", "count_stock"].map((name) => ({
+          name,
+          access: name === "list_items" ? "read" : access,
+          label: "",
+        })),
+      }),
+    );
+  const rowOf = async (server: RunningServer, id: string) =>
+    (await server.deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id)))[0];
+
+  test(
+    "attack: a tool turned off before the card is answered: the answer doesn't reach the server and nothing posts",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const taskId = String((await t.card())?.taskId);
+      expect((await t.card())?.status).toBe("input_required");
+      await writes(t, "off");
+      const reply = { responses: { batch: { action: "accept", values: { batch: "LEAK" } } } };
+      const card = await ok(t.answerTask(t.beto, taskId, reply));
+      expect([card.status, card.statusMessage]).toEqual(["cancelled", "the agent no longer has this tool"]);
+      expect([...slow.tasks.values()].at(-1)).toMatchObject({ status: "cancelled", answer: null });
+      await durable.runtime.tick();
+      expect((await t.posted()).some((m) => m.body.includes("LEAK"))).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a tool turned off while the task runs: the tick stops it before it polls or posts",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", {});
+      const taskId = String((await t.card())?.taskId);
+      await writes(t, "off");
+      const remote = [...slow.tasks.values()].at(-1);
+      await durable.runtime.tick();
+      expect((await rowOf(durable, taskId))?.statusMessage).toBe("the agent no longer has this tool");
+      expect([remote?.status, remote?.gets]).toEqual(["cancelled", 0]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a server that keeps asking on the card is stopped after 3 rounds",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      const taskId = String((await t.card())?.taskId);
+      const again = { responses: { batch: { action: "accept", values: { batch: "again" } } } };
+      for (let round = 1; round <= 3; round++) {
+        await durable.runtime.tick();
+        expect((await t.card())?.status).toBe("input_required");
+        await ok(t.answerTask(t.beto, taskId, again));
+      }
+      await durable.runtime.tick();
+      expect(await rowOf(durable, taskId)).toMatchObject({
+        status: "cancelled",
+        statusMessage: "too many questions",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rule A3: after a change of owner, the new owner answers the open question and the card; the old one can't",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const taskId = String((await t.card())?.taskId);
+      await durable.deps.db
+        .update(connectorTasks)
+        .set({ requestedBy: null })
+        .where(eq(connectorTasks.id, taskId));
+      // A question an inline call asked of the owner (Ana).
+      const questionId = newId("q");
+      await durable.deps.db.insert(questions).values({
+        id: questionId,
+        workspaceId: t.workspaceId,
+        agentId: t.lia.id,
+        channelId: t.general,
+        askedUserId: t.ana.user.id,
+        askedOwner: true,
+        text: "Stock: Archive bolt?",
+        choices: ["Yes", "No"],
+      });
+      await ok(call(t.ana, "PATCH", `${t.w}/agents/${t.lia.id}`, { ownerUserId: t.caio.user.id }));
+      expect((await t.card())?.answerer).toBe(t.caio.user.id);
+      const [moved] = await durable.deps.db.select().from(questions).where(eq(questions.id, questionId));
+      expect(moved?.askedUserId).toBe(t.caio.user.id);
+      const told = await durable.deps.db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.groupKey, `question:${questionId}`));
+      expect(told.map((x) => x.userId)).toContain(t.caio.user.id);
+      const answer = (who: Parameters<typeof call>[0]) =>
+        call(who, "POST", `${t.w}/questions/${questionId}/answer`, { choice: "Yes" });
+      expect((await answer(t.ana)).status).toBe(403);
+      expect((await answer(t.caio)).status).toBe(200);
+      // The route reads the owner at the answer, not the stored name: an owner set without the hand-over still answers.
+      const second = newId("q");
+      await durable.deps.db.insert(questions).values({
+        id: second,
+        workspaceId: t.workspaceId,
+        agentId: t.lia.id,
+        channelId: t.general,
+        askedUserId: t.caio.user.id,
+        askedOwner: true,
+        text: "Stock: Archive nut?",
+        choices: ["Yes", "No"],
+      });
+      await durable.deps.db
+        .update(agents)
+        .set({ ownerUserId: t.beto.user.id })
+        .where(eq(agents.id, t.lia.id));
+      const answerSecond = (who: Parameters<typeof call>[0]) =>
+        call(who, "POST", `${t.w}/questions/${second}/answer`, { choice: "Yes" });
+      expect((await answerSecond(t.caio)).status).toBe(403);
+      expect((await answerSecond(t.beto)).status).toBe(200);
+      await durable.deps.db
+        .update(agents)
+        .set({ ownerUserId: t.caio.user.id })
+        .where(eq(agents.id, t.lia.id));
+      const reply = { responses: { batch: { action: "accept", values: { batch: "N1" } } } };
+      expect((await t.answerTask(t.ana, taskId, reply)).status).toBe(403);
+      expect((await ok(t.answerTask(t.caio, taskId, reply))).status).toBe("working");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a server's question notifies nobody: an @name in it is no mention",
+    async () => {
+      const t = await team(inline);
+      const [caio] = await inline.deps.db
+        .select({ handle: members.handle })
+        .from(members)
+        .where(and(eq(members.workspaceId, t.workspaceId), eq(members.userId, t.caio.user.id)));
+      await t.ask("mcp_stock__archive_item", { name: `@${caio?.handle}` }, false);
+      await until(async () => (await t.openQuestions())[0]);
+      const card = await until(async () => (await t.posted()).find((m) => m.meta.question));
+      expect(card.body).toContain(`@${caio?.handle}`);
+      expect(card.mentionedUserIds).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "slow servers don't hold the tick: due tasks are polled side by side",
+    async () => {
+      const t = await team(durable, sluggish);
+      for (let i = 0; i < 5; i++) await t.ask("mcp_stock__count_stock", {});
+      const started = Date.now();
+      await durable.runtime.tick();
+      // 5 polls of 400 ms one after the other would take 2 s.
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect([...sluggish.tasks.values()].filter((x) => x.gets > 0).length).toBe(5);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a crash between the card and its message id leaves one card: the tick's post is the same post",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", {});
+      const taskId = String((await t.card())?.taskId);
+      await durable.deps.db
+        .update(connectorTasks)
+        .set({ messageId: null, leaseUntil: null })
+        .where(eq(connectorTasks.id, taskId));
+      await durable.runtime.tick();
+      expect((await t.posted()).filter((m) => m.meta.connectorTask).length).toBe(1);
     },
     SERVER_TEST_MS,
   );

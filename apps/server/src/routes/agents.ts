@@ -52,6 +52,7 @@ import { archiveAgent, waitingForMe } from "../control";
 import { isUniqueViolation } from "../db-errors";
 import { importInstructions, parseGithubUrl } from "../github";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
+import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
 import { platformKeyAvailable } from "../models";
@@ -465,6 +466,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (!updated) throw notFound("Agent not found");
     // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
     if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
+    if (input.ownerUserId !== undefined && input.ownerUserId !== row.ownerUserId)
+      await followOwner(deps, row.id);
     const testModel = await deps.testModelFor(me.workspaceId);
     return c.json(
       toAgent(

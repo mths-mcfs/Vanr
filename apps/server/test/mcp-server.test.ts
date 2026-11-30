@@ -3,7 +3,8 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRODUCT } from "@vanr/product";
 import { and, eq } from "drizzle-orm";
-import { MCP_TOKENS_MAX } from "../src/mcp-server";
+import { createMcpToken, MCP_TOKENS_MAX } from "../src/mcp-server";
+import { joinWorkspace, removeMember } from "../src/members";
 import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -252,6 +253,37 @@ describe("the product's MCP server", () => {
     // Back in the workspace, the old token stays dead.
     if (membership) await server.deps.db.insert(schema.members).values(membership);
     expect((await rpc(left.token, "tools/list")).status).toBe(401);
+  });
+
+  test("attack: a token request that passed the membership check before a removal makes no token", async () => {
+    const t = await team();
+    const isBeto = and(
+      eq(schema.members.workspaceId, t.workspaceId),
+      eq(schema.members.userId, t.beto.user.id),
+    );
+    const [row] = await server.deps.db.select().from(schema.members).where(isBeto);
+    if (!row) throw new Error("seed missing");
+    // What the request read before the removal committed.
+    const stale = { workspaceId: t.workspaceId, userId: t.beto.user.id, role: row.role, handle: row.handle };
+    await removeMember(server.deps.db, {
+      workspaceId: t.workspaceId,
+      actorId: t.ana.user.id,
+      target: t.beto.user.id,
+      at: new Date(),
+    });
+    const late = await createMcpToken(server.deps, stale, "during removal").catch((e: unknown) => e);
+    expect(late instanceof Error && "status" in late ? late.status : late).toBe(404);
+    await joinWorkspace(server.deps.db, {
+      workspaceId: t.workspaceId,
+      userId: t.beto.user.id,
+      name: "Beto",
+      role: "member",
+    });
+    const tokens = await server.deps.db
+      .select()
+      .from(schema.mcpTokens)
+      .where(eq(schema.mcpTokens.userId, t.beto.user.id));
+    expect(tokens.length).toBe(0);
   });
 
   test("one workspace's token doesn't read another; the token cap; invalid bodies", async () => {

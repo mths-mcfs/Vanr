@@ -264,7 +264,8 @@ export function connectionTools(
           try {
             let res = await client.callTool(tool.name, input);
             // MRTR (2026-07-28): the server asks the person for data; the answer goes back with the `requestState`.
-            const answerer = ctx.personId ?? agent.ownerUserId;
+            // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
+            const to = ctx.personId ? { to: ctx.personId } : { toOwner: true as const };
             for (let round = 1; res.kind === "input_required"; round++) {
               const forms = formsOf(res.inputRequests);
               if (forms.unsupported.length > 0)
@@ -278,8 +279,7 @@ export function connectionTools(
                   isError: true,
                 };
               const responses = await askForms(
-                (text, choices) =>
-                  ctx.ask(text, choices, { to: answerer, untrusted: `connector ${conn.label}` }),
+                (text, choices) => ctx.ask(text, choices, { ...to, untrusted: `connector ${conn.label}` }),
                 conn.label,
                 forms,
               );
@@ -416,7 +416,7 @@ async function stillAllowed(
   channelId: string,
   connectionId: string,
   tool: string,
-  exposed: string,
+  exposed?: string,
 ): Promise<{ row: ConnectionRow; access: schema.ToolAccessLevel; ask: boolean }> {
   const allow = allowance(await grantsOf(deps.db, agent.id));
   const rules = await channelRulesOf(deps.db, agent.workspaceId, agent.id);
@@ -428,13 +428,32 @@ async function stillAllowed(
   const on =
     now?.confirmed &&
     now.access !== "off" &&
-    !allow.denied(exposed) &&
+    !allow.denied(exposed ?? (conn ? exposedName(conn, tool) : tool)) &&
     !allow.denied(tool) &&
     (level === "write" || (level === "read" && now.access === "read"));
   if (!conn || !now || !eff || !on)
     throw new ToolInputError("This connection or tool is no longer available to the agent.");
   const { key: _, ...row } = conn;
   return { row, access: now.access, ask: eff.ask };
+}
+
+/**
+ * A long task's agent, connection and tool as the call would find them now (the card's answer and the tick run
+ * long after it): `archived`, `off` (the grant, the tool's level or the channel rule no longer cover it) or `ok`.
+ */
+export async function taskAllowed(
+  deps: AppDeps,
+  task: { agentId: string; channelId: string; connectionId: string; tool: string },
+): Promise<"ok" | "archived" | "off"> {
+  const [agent] = await deps.db.select().from(schema.agents).where(eq(schema.agents.id, task.agentId));
+  if (!agent || agent.archivedAt) return "archived";
+  return stillAllowed(deps, agent, task.channelId, task.connectionId, task.tool).then(
+    () => "ok" as const,
+    (err) => {
+      if (err instanceof ToolInputError) return "off" as const;
+      throw err;
+    },
+  );
 }
 
 /**

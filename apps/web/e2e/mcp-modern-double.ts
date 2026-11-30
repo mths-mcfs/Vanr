@@ -1,5 +1,6 @@
 // An MCP server on a local port that speaks the 2026-07-28 protocol, for the journeys: it answers
-// `server/discover` (not `initialize`), puts `resultType` in its results, and its one tool asks a question
+// `server/discover` (not `initialize`), requires the `Mcp-Method` and `Mcp-Name` headers, puts `resultType` in its
+// results, and its one tool asks a question
 // before it acts (`input_required` with a `requestState`, answered on the repeated call). Nothing leaves the
 // machine. The legacy double (mcp-double.ts) covers the fallback to `initialize`.
 import { createServer, type IncomingMessage } from "node:http";
@@ -52,6 +53,22 @@ export async function startMcpModernDouble(): Promise<McpModernDouble> {
     methods.push(String(message.method));
     if (message.id === undefined) {
       response.writeHead(202).end();
+      return;
+    }
+    // The routing headers the spec requires, checked as the official SDK server does: a mismatch is 400/-32020.
+    const named = message.method === "tools/call" ? message.params?.name : undefined;
+    if (
+      request.headers["mcp-method"] !== message.method ||
+      (typeof named === "string" && request.headers["mcp-name"] !== named)
+    ) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32020, message: "Header mismatch" },
+        }),
+      );
       return;
     }
     const send = (body: unknown) => {

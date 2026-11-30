@@ -238,6 +238,27 @@ export function parseSse(text: string): unknown[] {
   return out;
 }
 
+/** The body field each method's `Mcp-Name` mirrors (2026-07-28 Streamable HTTP, with the Tasks binding). */
+const NAME_SOURCE: Record<string, string> = {
+  "tools/call": "name",
+  "prompts/get": "name",
+  "resources/read": "uri",
+  "tasks/get": "taskId",
+  "tasks/update": "taskId",
+  "tasks/cancel": "taskId",
+};
+
+/** A header value as is when it is plain visible ASCII; otherwise the spec's Base64 sentinel. */
+const headerValue = (v: string) =>
+  /^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(v) ? v : `=?base64?${Buffer.from(v).toString("base64")}?=`;
+
+/** The modern mode's routing headers: `Mcp-Method` on every request, `Mcp-Name` where the method names one. */
+function routingHeaders(method: string, params: Record<string, unknown>): Record<string, string> {
+  const field = Object.hasOwn(NAME_SOURCE, method) ? NAME_SOURCE[method] : undefined;
+  const name = field ? params[field] : undefined;
+  return { "mcp-method": method, ...(typeof name === "string" ? { "mcp-name": headerValue(name) } : {}) };
+}
+
 export class McpClient {
   private sessionId: string | null = null;
   private nextId = 1;
@@ -287,11 +308,16 @@ export class McpClient {
     return Buffer.concat(chunks, size).toString("utf8");
   }
 
-  private async post(body: unknown, version: string): Promise<{ res: Response; deadline: number }> {
+  private async post(
+    body: unknown,
+    version: string,
+    routing: Record<string, string> = {},
+  ): Promise<{ res: Response; deadline: number }> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       "mcp-protocol-version": version,
+      ...routing,
       ...this.opts.headers,
     };
     if (this.sessionId && version === MCP_PROTOCOL) headers["mcp-session-id"] = this.sessionId;
@@ -338,7 +364,11 @@ export class McpClient {
     const id = this.nextId++;
     const modern = mode === "modern";
     const body = { jsonrpc: "2.0", id, method, params: modern ? { ...params, _meta: META } : params };
-    const { res, deadline } = await this.post(body, modern ? MCP_MODERN : MCP_PROTOCOL);
+    const { res, deadline } = await this.post(
+      body,
+      modern ? MCP_MODERN : MCP_PROTOCOL,
+      modern ? routingHeaders(method, params) : {},
+    );
     const session = res.headers.get("mcp-session-id");
     if (session && !modern) this.sessionId = session;
     const type = res.headers.get("content-type") ?? "";
@@ -371,11 +401,13 @@ export class McpClient {
       return { mode: "legacy", ttlMs: MODE_TTL_MS };
     } catch (err) {
       if (!(err instanceof McpError)) throw err;
-      // A refused version (-32022), an unknown method (-32601) or HTTP 400/404/405 without a modern error.
-      const modernError = err.code === -32020 || err.code === -32021;
+      // A refused version (-32022), an unknown method (-32601), headers the server can't match (-32020: a server
+      // that speaks both versions may still take `initialize`) or HTTP 400/404/405 without a modern error.
+      const modernError = err.code === -32021;
       const fallback =
         err.code === -32022 ||
         err.code === -32601 ||
+        err.code === -32020 ||
         (!modernError && err.status !== null && [400, 404, 405].includes(err.status));
       if (fallback) return { mode: "legacy", ttlMs: MODE_TTL_MS };
       throw err;

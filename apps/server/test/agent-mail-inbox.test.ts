@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { MEMORY_INBOX_SECRET } from "../src/config";
 import { memoryInbox } from "../src/integrations/agent-mail-inbox";
+import { cancelQueued, deliverDue } from "../src/outbox";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { type Called, call, ws } from "./route-calls";
-import { memberOf, seedWorkspace } from "./seed";
+import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 // The agent's own mailbox with the in-memory provider: creating and seeing it is for the agent's editors; mail
 // arrives through the signed webhook (Svix) and a repeat isn't stored twice; the agent reads it as outside data and
@@ -15,17 +16,30 @@ import { memberOf, seedWorkspace } from "./seed";
 // turn the mailbox off or leave it read-only (card A2). The attacks: a wrong signature, outside the time window,
 // no signature, a huge body.
 
-const { agentMailInboxes, agentChannelAccess, gateDecisions, runs, runEvents } = schema;
+const {
+  agentMailInboxes,
+  agentMailInboxMessages,
+  agentChannelAccess,
+  channelMemberships,
+  gateDecisions,
+  integrationUsage,
+  outbox,
+  runs,
+  runEvents,
+} = schema;
 
 let server: RunningServer;
 let off: RunningServer;
+let windowed: RunningServer;
 beforeAll(async () => {
   server = await startTestServer({ env: { AGENT_INBOX: "memory" } });
   off = await startTestServer();
+  windowed = await startTestServer({ env: { AGENT_INBOX: "memory", UNDO_SEND_SECONDS: "30" } });
 }, SERVER_TEST_MS);
 afterAll(async () => {
   await server.stop();
   await off.stop();
+  await windowed.stop();
 }, SERVER_TEST_MS);
 
 const until = async <T>(fn: () => Promise<T | null | undefined | false>, ms = 5000): Promise<T> => {
@@ -243,7 +257,10 @@ describe("the agent's own mailbox", () => {
       // A colleague of the workspace (a member's domain): K2, goes out without asking and is recorded as sent.
       const before = memoryInbox.sent.length;
       const colleague = { to: ["colleague@workshop.test"], subject: "Hi", text: "Internal" };
-      expect((await t.ask([["inbox_send", colleague]])).result).toContain(`Sent from ${address}`);
+      expect((await t.ask([["inbox_send", colleague]])).result).toContain(
+        `Queued: the email from ${address}`,
+      );
+      await deliverDue(server.deps);
       expect(memoryInbox.sent.slice(before).map((s) => [s.inbox, s.mail.to])).toEqual([
         [address, ["colleague@workshop.test"]],
       ]);
@@ -266,6 +283,7 @@ describe("the agent's own mailbox", () => {
       const kept = memoryInbox.inboxes.get(address);
       memoryInbox.inboxes.delete(address);
       await t.ask([["inbox_send", colleague]]);
+      await deliverDue(server.deps);
       if (kept) memoryInbox.inboxes.set(address, kept);
       expect((await t.ask([["inbox_send", colleague]])).result).toContain("Daily limit of 2");
 
@@ -374,6 +392,70 @@ describe("the agent's own mailbox", () => {
       const res = await t.ask([["inbox_list", {}]]);
       expect(res.result).not.toContain("Mailbox ");
       expect(res.result).not.toContain("No emails yet");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a send waits in the outbox for the undo window (E19); undone, nothing goes out and the unit comes back",
+    async () => {
+      const t = await team(windowed);
+      const { address } = await ok(call(t.ana, "POST", t.path), 201);
+      const before = memoryInbox.sent.length;
+      const res = await t.ask([
+        ["inbox_send", { to: ["colleague@workshop.test"], subject: "Hi", text: "Hold on" }],
+      ]);
+      expect(res.result).toContain(`Queued: the email from ${address}`);
+      const [queued] = await windowed.deps.db
+        .select()
+        .from(outbox)
+        .where(and(eq(outbox.workspaceId, t.workspaceId), eq(outbox.kind, "agent_mail")));
+      expect(queued?.status).toBe("pending");
+      expect(memoryInbox.sent.length).toBe(before);
+      await cancelQueued(windowed.deps, t.workspaceId, String(queued?.id), t.beto.user.id);
+      const usage = await windowed.deps.db
+        .select()
+        .from(integrationUsage)
+        .where(eq(integrationUsage.workspaceId, t.workspaceId));
+      expect(usage.length).toBe(0);
+      expect(memoryInbox.sent.length).toBe(before);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: mail the agent sent from a private channel stays with that channel's readers",
+    async () => {
+      const t = await team();
+      await ok(call(t.ana, "POST", t.path), 201);
+      // Ana, the agent's owner, is not in #board.
+      const caio = await memberOf(server, t.workspaceId, "Caio", `caio${++n}@workshop.test`);
+      const board = await seedChannel(server, t.workspaceId, {
+        name: `board${n}`,
+        visibility: "private",
+        members: [t.beto, caio],
+      });
+      await server.deps.db
+        .insert(channelMemberships)
+        .values({ channelId: board, memberType: "agent", memberId: t.lia.id });
+      const minutes = { to: [caio.user.email], subject: "Board minutes", text: "SECRET minutes" };
+      expect((await t.ask([["inbox_send", minutes]], board)).result).toContain("Queued");
+      await deliverDue(server.deps);
+      const [sent] = await until(async () => {
+        const rows = await server.deps.db
+          .select()
+          .from(agentMailInboxMessages)
+          .where(
+            and(eq(agentMailInboxMessages.direction, "out"), eq(agentMailInboxMessages.channelId, board)),
+          );
+        return rows.length ? rows : null;
+      });
+      const panel = (await t.view()).messages as { text: string }[];
+      expect(panel.some((m) => m.text.includes("SECRET"))).toBe(false);
+      const id = String(sent?.id);
+      expect((await t.ask([["inbox_list", {}]])).result).not.toContain("Board minutes");
+      expect((await t.ask([["inbox_read", { id }]])).result).not.toContain("SECRET");
+      expect((await t.ask([["inbox_read", { id }]], board)).result).toContain("SECRET minutes");
     },
     SERVER_TEST_MS,
   );

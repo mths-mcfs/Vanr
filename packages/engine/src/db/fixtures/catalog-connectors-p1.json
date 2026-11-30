@@ -20,6 +20,14 @@
     },
     {
       "table": "agent_mail_inbox_messages",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
       "name": "direction",
       "type": "text",
       "notNull": true,
@@ -308,6 +316,14 @@
     },
     {
       "table": "connector_tasks",
+      "name": "rounds",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
       "name": "run_id",
       "type": "text",
       "notNull": false,
@@ -448,6 +464,14 @@
       "type": "text",
       "notNull": true,
       "default": null,
+      "collation": null
+    },
+    {
+      "table": "questions",
+      "name": "asked_owner",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
       "collation": null
     }
   ],
@@ -688,6 +712,12 @@
     },
     {
       "table": "connector_tasks",
+      "name": "connector_tasks_rounds_not_null",
+      "type": "n",
+      "definition": "NOT NULL rounds"
+    },
+    {
+      "table": "connector_tasks",
       "name": "connector_tasks_status_not_null",
       "type": "n",
       "definition": "NOT NULL status"
@@ -781,6 +811,12 @@
       "name": "mcp_tokens_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "questions",
+      "name": "questions_asked_owner_not_null",
+      "type": "n",
+      "definition": "NOT NULL asked_owner"
     }
   ],
   "indexes": [

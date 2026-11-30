@@ -103,6 +103,7 @@ import { pinnedTools, withLoading } from "./tool-loading";
 import {
   type ApprovalOutcome,
   type ApprovalRequest,
+  type CardOptions,
   cut,
   type DecisionBy,
   type ReviewRequest,
@@ -1508,15 +1509,16 @@ export class AgentRuntime implements RuntimePort {
     };
     let cards = 0;
     let currentCall: { toolUseId: string; tool: string; turn: number } | null = null;
-    const postCard = async (body: string, meta: MessageMeta) => {
+    const postCard = async (body: string, meta: MessageMeta, opts?: CardOptions) => {
       const { message } = await postMessage(this.deps, {
         workspaceId: live.workspaceId,
         channel: live.channel,
         author: { type: "agent", id: live.agent.id },
         body,
-        clientId: `${live.runId}:card:${cards++}`,
+        clientId: opts?.clientId ?? `${live.runId}:card:${cards++}`,
         threadId: live.threadId,
         meta,
+        ...(opts?.mentions === false ? { mentions: false } : {}),
       });
       return message;
     };
@@ -1732,6 +1734,9 @@ export class AgentRuntime implements RuntimePort {
           if (row) await publishApproval(this.deps, row, "approval.resolved");
         },
         ask: async (text, choices, opts) => {
+          const [owner] = opts?.toOwner
+            ? await db.select({ id: agents.ownerUserId }).from(agents).where(eq(agents.id, live.agent.id))
+            : [];
           const [row] = await db
             .insert(questions)
             .values({
@@ -1741,7 +1746,8 @@ export class AgentRuntime implements RuntimePort {
               channelId: live.channel.id,
               threadId: live.threadId,
               runId: live.runId,
-              askedUserId: opts?.to ?? live.trigger.authorId,
+              askedUserId: owner?.id ?? opts?.to ?? live.trigger.authorId,
+              askedOwner: opts?.toOwner === true,
               text,
               choices,
             })
@@ -1751,10 +1757,12 @@ export class AgentRuntime implements RuntimePort {
           const waiting = this.wait(this.questionWaiters, row.id, live.controller.signal);
           live.waitingQuestion = { id: row.id, askedUserId: row.askedUserId };
           try {
-            const card = await postCard(text, {
-              question: toQuestion(row),
-              ...(opts?.untrusted ? { untrusted: opts.untrusted } : {}),
-            });
+            // Outside text (an MCP server's question) is data: an `@name` in it notifies nobody.
+            const card = await postCard(
+              text,
+              { question: toQuestion(row), ...(opts?.untrusted ? { untrusted: opts.untrusted } : {}) },
+              opts?.untrusted ? { mentions: false } : undefined,
+            );
             const [withCard] = await db
               .update(questions)
               .set({ messageId: card.id })

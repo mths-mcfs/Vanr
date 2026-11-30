@@ -367,6 +367,8 @@ export const connectorTasks = pgTable(
     declined: jsonb("declined").$type<string[]>(),
     result: text("result"),
     isError: boolean("is_error").notNull().default(false),
+    /** Rounds of questions the server asked, inline and on the card; past the cap, the task is cancelled. */
+    rounds: integer("rounds").notNull().default(0),
     /** Polls in a row that failed (network, server down); past the cap, the task fails. */
     failures: integer("failures").notNull().default(0),
     /** The card's message in the conversation. */
@@ -419,6 +421,8 @@ export const agentMailInboxMessages = pgTable(
     /** The message's id at the provider: the same delivery repeated is stored once. */
     remoteId: text("remote_id").notNull(),
     direction: text("direction", { enum: ["in", "out"] }).notNull(),
+    /** The conversation an `out` mail was sent from: only that channel's readers see it. Null for incoming mail. */
+    channelId: text("channel_id"),
     from: text("from").notNull(),
     to: jsonb("to").$type<string[]>().notNull(),
     cc: jsonb("cc").$type<string[]>().notNull().default([]),

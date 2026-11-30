@@ -12,9 +12,10 @@ import { type ConnectorTaskCard, type ConnectorTaskInput, can } from "@vanr/cont
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
-import { requireActiveAgent } from "../agents";
+import { lockActiveAgent } from "../agent-memory";
 import { canReadChannel } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
+import { publishQuestion } from "../control";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { postMessage } from "../messages";
@@ -23,19 +24,23 @@ import type { ConnectionRow } from "./access";
 import { markNeedsReconnect, mcpFor } from "./connectors";
 import { askForms, contentOf, declinedResponses, formsOf } from "./elicit";
 import { McpAuthRequired, type McpClient, type McpInputResponses, type McpTask } from "./mcp";
+import { taskAllowed } from "./tools";
 
-const { connectorTasks, connections, messages, channels, runs, agents } = schema;
+const { connectorTasks, connections, messages, channels, runs, agents, questions } = schema;
 /** A run that may still be waiting for the answer to a question. */
 const LIVE_RUN = ["queued", "running", "paused_for_input", "paused_for_approval"] as const;
 type ConnectorTaskRow = typeof connectorTasks.$inferSelect;
 type Status = schema.ConnectorTaskStatus;
 
 const BATCH = 10;
+/** Each request of a poll: the tick's polls run side by side, so one slow server holds it this long at most. */
+const POLL_TIMEOUT_MS = 5_000;
 const LEASE_MS = 60_000;
 const MAX_FAILURES = 8;
 /** Rounds of questions (MRTR) per call: a server that asks without end doesn't hold the run. */
 export const MAX_INPUT_ROUNDS = 3;
 const RESULT_MAX = 2000;
+const NO_TOOL = "the agent no longer has this tool";
 const OPEN: Status[] = ["working", "input_required"];
 
 const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
@@ -49,6 +54,35 @@ async function answererOf(deps: AppDeps, row: ConnectorTaskRow): Promise<string 
     .from(agents)
     .where(eq(agents.id, row.agentId));
   return agent?.ownerUserId ?? null;
+}
+
+/**
+ * Rule A3 when the agent changes hands: the open questions asked of its owner, and the cards of its open tasks no
+ * person asked for, go to the new owner.
+ */
+export async function followOwner(deps: AppDeps, agentId: string): Promise<void> {
+  const [agent] = await deps.db
+    .select({ ownerUserId: agents.ownerUserId })
+    .from(agents)
+    .where(eq(agents.id, agentId));
+  if (!agent) return;
+  const moved = await deps.db
+    .update(questions)
+    .set({ askedUserId: agent.ownerUserId })
+    .where(and(eq(questions.agentId, agentId), eq(questions.askedOwner, true), eq(questions.status, "open")))
+    .returning();
+  for (const q of moved) await publishQuestion(deps, q, "question.raised");
+  const open = await deps.db
+    .select()
+    .from(connectorTasks)
+    .where(
+      and(
+        eq(connectorTasks.agentId, agentId),
+        isNull(connectorTasks.requestedBy),
+        inArray(connectorTasks.status, OPEN),
+      ),
+    );
+  for (const row of open) await refreshCard(deps, row);
 }
 
 function cardOf(row: ConnectorTaskRow, answerer: string | null): ConnectorTaskCard {
@@ -140,7 +174,8 @@ export async function followTask(
   const now = deps.now();
   const title = `${conn.label}: ${tool.label}`;
   const requestedBy = ctx.personId ?? null;
-  const answerer = requestedBy ?? ctx.agent.ownerUserId;
+  // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
+  const to = requestedBy ? { to: requestedBy } : { toOwner: true as const };
   const [created] = await deps.db
     .insert(connectorTasks)
     .values({
@@ -206,10 +241,17 @@ export async function followTask(
         }
         // The question goes through the conversation and the call waits without a deadline: `input_required`
         // without a form holds the task (the tick only takes `working`), and the card doesn't ask the same again.
-        if (!(await update(deps, created.id, { status: "input_required", forms: null, leaseUntil: null })))
+        if (
+          !(await update(deps, created.id, {
+            status: "input_required",
+            forms: null,
+            rounds,
+            leaseUntil: null,
+          }))
+        )
           return gone(title);
         const responses = await askForms(
-          (text, choices) => ctx.ask(text, choices, { to: answerer, untrusted: `connector ${conn.label}` }),
+          (text, choices) => ctx.ask(text, choices, { ...to, untrusted: `connector ${conn.label}` }),
           conn.label,
           forms,
         );
@@ -255,7 +297,14 @@ export async function followTask(
   });
   if (!row) return gone(title);
   // The lease holds until the card is linked: a tick in between would post a second card.
-  const card = await ctx.postCard(title, { connectorTask: cardOf(row, answerer) });
+  // The same client id as the tick's `ensureCard`: a crash before `messageId` is saved can't leave two cards.
+  const card = await ctx.postCard(
+    title,
+    { connectorTask: cardOf(row, await answererOf(deps, row)) },
+    {
+      clientId: `connector-task:${row.id}`,
+    },
+  );
   await update(deps, row.id, { messageId: card.id, leaseUntil: null }, null);
   return {
     content: `${title} is still running (task ${created.id}). Its result will be posted in this conversation when it finishes. Do not call the tool again for this.`,
@@ -366,11 +415,24 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
       });
       return;
     }
+    // The same cap as the call's: a server that keeps asking on the card is stopped too.
+    if (row.rounds >= MAX_INPUT_ROUNDS) {
+      await client.cancelTask(task.taskId).catch(() => {});
+      const next = await update(deps, row.id, {
+        status: "cancelled",
+        statusMessage: "too many questions",
+        isError: true,
+        leaseUntil: null,
+      });
+      if (next) await refreshCard(deps, next);
+      return;
+    }
     const next = await update(deps, row.id, {
       status: "input_required",
       statusMessage: task.statusMessage,
       forms: forms.forms,
       declined: forms.declined,
+      rounds: row.rounds + 1,
       failures: 0,
       leaseUntil: null,
     });
@@ -406,7 +468,13 @@ async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> 
   };
   if (!conn || conn.revokedAt) return finish("failed", "connection removed");
   try {
-    const client = await mcpFor(deps, conn);
+    const client = await mcpFor(deps, conn, { timeoutMs: POLL_TIMEOUT_MS });
+    // The call's own check, again: an archived agent, or a tool the agent no longer has, stops the task here.
+    const allowed = await taskAllowed(deps, row);
+    if (allowed !== "ok") {
+      await client.cancelTask(row.remoteTaskId).catch(() => {});
+      return finish("cancelled", allowed === "archived" ? "the agent was archived" : NO_TOOL);
+    }
     await apply(deps, row, await client.getTask(row.remoteTaskId), client);
   } catch (err) {
     if (err instanceof McpAuthRequired) await markNeedsReconnect(deps, conn.id);
@@ -449,9 +517,12 @@ export async function pollConnectorTasks(deps: AppDeps): Promise<number> {
     .returning();
   for (const row of stale) await refreshCard(deps, row);
   const due = await claimDue(deps);
-  for (const row of due) {
-    await pollOne(deps, row).catch((err) => log.warn("connector.task_poll_failed", { taskId: row.id, err }));
-  }
+  // Side by side, each request under POLL_TIMEOUT_MS: a slow server doesn't hold the tick the routines share.
+  await Promise.all(
+    due.map((row) =>
+      pollOne(deps, row).catch((err) => log.warn("connector.task_poll_failed", { taskId: row.id, err })),
+    ),
+  );
   return due.length;
 }
 
@@ -496,12 +567,19 @@ export async function answerConnectorTask(
   if (answerer !== me.userId) throw forbidden("Only the person who was asked can answer");
   if (row.status !== "input_required" || !row.forms)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
-  // An archived agent's task takes no answer: the answer would carry on its work. Cancelling it stays open.
-  const [agent] = await deps.db
-    .select({ archivedAt: agents.archivedAt })
-    .from(agents)
-    .where(eq(agents.id, row.agentId));
-  if (agent) requireActiveAgent(agent);
+  // The call's own check, again: a tool the agent no longer has takes no answer, and the task ends.
+  if ((await taskAllowed(deps, row)) === "off") {
+    const [ended] = await deps.db
+      .update(connectorTasks)
+      .set({ status: "cancelled", statusMessage: NO_TOOL, isError: true, forms: null, updatedAt: deps.now() })
+      .where(and(eq(connectorTasks.id, row.id), eq(connectorTasks.status, "input_required")))
+      .returning();
+    if (!ended)
+      throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
+    await (await clientOf(deps, row)).cancelTask(row.remoteTaskId).catch(() => {});
+    await refreshCard(deps, ended);
+    return cardOf(ended, answerer);
+  }
   const responses: McpInputResponses = declinedResponses(row.declined ?? []);
   for (const form of row.forms) {
     const answer = input.responses[form.key];
@@ -514,11 +592,16 @@ export async function answerConnectorTask(
     if (!content) throw new HttpError(400, "connector_task.invalid_answer", `Invalid answer for ${form.key}`);
     responses[form.key] = { action: "accept", content };
   }
-  const [claimed] = await deps.db
-    .update(connectorTasks)
-    .set({ status: "working", forms: null, leaseUntil: after(deps.now(), LEASE_MS), updatedAt: deps.now() })
-    .where(and(eq(connectorTasks.id, row.id), eq(connectorTasks.status, "input_required")))
-    .returning();
+  // An archived agent's task takes no answer (it would carry on its work): the claim holds the agent's row, so an
+  // archive either waits for it or is seen by it. Cancelling stays open.
+  const [claimed] = await deps.db.transaction(async (tx) => {
+    await lockActiveAgent(tx, row.agentId);
+    return tx
+      .update(connectorTasks)
+      .set({ status: "working", forms: null, leaseUntil: after(deps.now(), LEASE_MS), updatedAt: deps.now() })
+      .where(and(eq(connectorTasks.id, row.id), eq(connectorTasks.status, "input_required")))
+      .returning();
+  });
   if (!claimed)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
   try {

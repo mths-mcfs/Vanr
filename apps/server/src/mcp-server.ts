@@ -10,7 +10,7 @@ import { schema } from "@vanr/engine/db";
 import { newId, randomId } from "@vanr/engine/ids";
 import type { SourceKind } from "@vanr/engine/search";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { HttpError, notFound } from "./http";
@@ -64,23 +64,45 @@ export async function createMcpToken(
   me: WorkspaceMember,
   name: string,
 ): Promise<McpTokenCreated> {
-  if ((await listMcpTokens(deps, me)).length >= MCP_TOKENS_MAX)
-    throw new HttpError(409, "mcp.too_many_tokens", `At most ${MCP_TOKENS_MAX} tokens`);
   const token = `${PREFIX}${randomId(32)}`;
   const now = deps.now();
-  const [row] = await deps.db
-    .insert(mcpTokens)
-    .values({
-      id: newId("mcpt"),
-      workspaceId: me.workspaceId,
-      userId: me.userId,
-      name,
-      tokenHash: hashOf(token),
-      hint: token.slice(-4),
-      createdAt: now,
-      expiresAt: new Date(now.getTime() + MCP_TOKEN_DAYS * 86_400_000),
-    })
-    .returning();
+  // The person's membership row, locked: a removal waits for this token (and revokes it), or this sees the row
+  // gone; two creations at once count one after the other.
+  const row = await deps.db.transaction(async (tx) => {
+    const [member] = await tx
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, me.userId)))
+      .for("update");
+    if (!member) throw notFound("Workspace not found");
+    const [live] = await tx
+      .select({ n: count() })
+      .from(mcpTokens)
+      .where(
+        and(
+          eq(mcpTokens.workspaceId, me.workspaceId),
+          eq(mcpTokens.userId, me.userId),
+          isNull(mcpTokens.revokedAt),
+          gt(mcpTokens.expiresAt, now),
+        ),
+      );
+    if ((live?.n ?? 0) >= MCP_TOKENS_MAX)
+      throw new HttpError(409, "mcp.too_many_tokens", `At most ${MCP_TOKENS_MAX} tokens`);
+    const [inserted] = await tx
+      .insert(mcpTokens)
+      .values({
+        id: newId("mcpt"),
+        workspaceId: me.workspaceId,
+        userId: me.userId,
+        name,
+        tokenHash: hashOf(token),
+        hint: token.slice(-4),
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + MCP_TOKEN_DAYS * 86_400_000),
+      })
+      .returning();
+    return inserted;
+  });
   if (!row) throw new Error("mcp token insert returned nothing");
   return { ...toApi(row), token };
 }

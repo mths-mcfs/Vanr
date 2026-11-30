@@ -11,12 +11,14 @@ import { effectiveLevel } from "@vanr/engine/action-credential";
 import { schema } from "@vanr/engine/db";
 import type { Preview } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace, requireAgentEditor } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { HttpError, notFound } from "../http";
 import { log } from "../logger";
+import { type AgentMailItem, queueSend } from "../outbox";
+import { readableChannelIds } from "../routes/search";
 import { linksIn } from "../runtime/preview";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import { verifyWebhook } from "../webhook-signature";
@@ -25,7 +27,7 @@ import { classifyRecipients, workspaceDomains } from "./destinations";
 import { isAddress } from "./mail-rules";
 import { reserveUsage } from "./usage";
 
-const { agentMailInboxes, agentMailInboxMessages } = schema;
+const { agentMailInboxes, agentMailInboxMessages, agents } = schema;
 type InboxRow = typeof agentMailInboxes.$inferSelect;
 type MessageRow = typeof agentMailInboxMessages.$inferSelect;
 
@@ -244,14 +246,29 @@ async function inboxOf(deps: AppDeps, agentId: string): Promise<InboxRow | null>
   return row ?? null;
 }
 
-async function recent(deps: AppDeps, inboxId: string, limit: number): Promise<MessageRow[]> {
+/**
+ * The latest messages, with each sent one only where its channel may be seen (`channels`): mail the agent sent from
+ * a private channel stays with that channel's readers. Incoming mail is unchanged.
+ */
+async function recent(
+  deps: AppDeps,
+  inboxId: string,
+  limit: number,
+  channels: readonly string[],
+): Promise<MessageRow[]> {
   return deps.db
     .select()
     .from(agentMailInboxMessages)
-    .where(eq(agentMailInboxMessages.inboxId, inboxId))
+    .where(and(eq(agentMailInboxMessages.inboxId, inboxId), seenIn(channels)))
     .orderBy(desc(agentMailInboxMessages.at))
     .limit(limit);
 }
+
+const seenIn = (channels: readonly string[]) =>
+  or(
+    eq(agentMailInboxMessages.direction, "in"),
+    channels.length ? inArray(agentMailInboxMessages.channelId, [...channels]) : sql`false`,
+  );
 
 /** What the tab shows: whether the feature is on, the mailbox and the latest messages. Only for the agent's editors. */
 export async function inboxView(
@@ -264,7 +281,9 @@ export async function inboxView(
   return {
     available: inboxProvider(deps) !== null,
     inbox: row ? toInbox(row) : null,
-    messages: row ? (await recent(deps, row.id, 20)).map(toMessage) : [],
+    messages: row
+      ? (await recent(deps, row.id, 20, await readableChannelIds(deps.db, me))).map(toMessage)
+      : [],
   };
 }
 
@@ -368,7 +387,7 @@ const inboxList = define({
   },
   async run(ctx, input) {
     const { box } = await ownInbox(ctx, "read");
-    const rows = await recent(ctx.deps, box.id, input.limit);
+    const rows = await recent(ctx.deps, box.id, input.limit, [ctx.channel.id]);
     if (rows.length === 0) return `No emails yet in ${box.address}.`;
     const lines = rows.map((r) => `${r.id}\t${r.at.toISOString()}\t${r.direction}\t${r.from}\t${r.subject}`);
     return `Mailbox ${box.address}\nid\tdate\tdirection\tfrom\tsubject\n${lines.join("\n")}`;
@@ -388,7 +407,13 @@ const inboxRead = define({
     const [row] = await ctx.deps.db
       .select()
       .from(agentMailInboxMessages)
-      .where(and(eq(agentMailInboxMessages.id, input.id), eq(agentMailInboxMessages.inboxId, box.id)));
+      .where(
+        and(
+          eq(agentMailInboxMessages.id, input.id),
+          eq(agentMailInboxMessages.inboxId, box.id),
+          seenIn([ctx.channel.id]),
+        ),
+      );
     if (!row) throw new ToolInputError(`No email ${input.id} in your mailbox.`);
     return [
       `From: ${row.from}`,
@@ -469,27 +494,65 @@ const inboxSend = define({
     });
     if (!reserved)
       throw new ToolInputError(`Daily limit of ${box.dailySendCap} emails reached for ${box.address}.`);
-    // A failed send keeps its unit: the provider may have sent it before the answer was lost.
-    const sent = await provider.send(box.remoteId, input);
-    await ctx.deps.db
-      .insert(agentMailInboxMessages)
-      .values({
-        id: newId("aim"),
-        workspaceId: box.workspaceId,
+    // E19: the same undo window as the workspace's mailboxes; the outbox sends it when the window ends.
+    await queueSend(ctx, {
+      kind: "agent_mail",
+      payload: {
         inboxId: box.id,
-        remoteId: sent.remoteId,
-        direction: "out",
-        from: box.address,
-        to: input.to,
-        cc: input.cc,
-        subject: input.subject,
-        text: input.text.slice(0, MAX_TEXT),
-        at: ctx.deps.now(),
-      })
-      .onConflictDoNothing();
-    return `Sent from ${box.address} to ${input.to.join(", ")}.`;
+        channelId: ctx.channel.id,
+        mail: { to: input.to, cc: input.cc, subject: input.subject, text: input.text },
+        usageId: reserved,
+      },
+      title: input.to.join(", "),
+    });
+    const seconds = Math.round(ctx.deps.config.undoSendMs / 1000);
+    return `Queued: the email from ${box.address} to ${input.to.join(", ")} goes out in ${seconds} s; the person who asked can undo it until then.`;
   },
 });
+
+/**
+ * The outbox's delivery of a queued send, when its window ends. The mailbox may have gone, or the agent been
+ * archived, in the window: then nothing goes out. A failed send keeps its quota unit (E20): the provider may have
+ * sent it before the answer was lost.
+ */
+export async function deliverAgentMail(
+  deps: AppDeps,
+  row: { workspaceId: string; agentId: string },
+  item: AgentMailItem,
+): Promise<void> {
+  const [agent] = await deps.db
+    .select({ archivedAt: agents.archivedAt })
+    .from(agents)
+    .where(and(eq(agents.id, row.agentId), eq(agents.workspaceId, row.workspaceId)));
+  if (!agent || agent.archivedAt) throw new Error("The agent can no longer send email");
+  const [box] = await deps.db
+    .select()
+    .from(agentMailInboxes)
+    .where(and(eq(agentMailInboxes.id, item.inboxId), eq(agentMailInboxes.agentId, row.agentId)));
+  const provider = inboxProvider(deps);
+  if (!box || !provider || provider.kind !== box.provider)
+    throw new Error("The mailbox is no longer available to this agent");
+  const sent = await provider.send(box.remoteId, item.mail);
+  // Out already: a failure to keep the copy doesn't make the send fail.
+  await deps.db
+    .insert(agentMailInboxMessages)
+    .values({
+      id: newId("aim"),
+      workspaceId: box.workspaceId,
+      inboxId: box.id,
+      remoteId: sent.remoteId,
+      direction: "out",
+      channelId: item.channelId,
+      from: box.address,
+      to: item.mail.to,
+      cc: item.mail.cc,
+      subject: item.mail.subject,
+      text: item.mail.text.slice(0, MAX_TEXT),
+      at: deps.now(),
+    })
+    .onConflictDoNothing()
+    .catch((err) => log.warn("agent_mail_inbox.sent_copy_failed", { inboxId: box.id, err }));
+}
 
 export async function inboxToolsFor(run: InboxRun): Promise<ToolDef<unknown>[]> {
   if (!inboxProvider(run.deps)) return [];

@@ -4,6 +4,7 @@ CREATE TABLE "agent_mail_inbox_messages" (
 	"inbox_id" text NOT NULL,
 	"remote_id" text NOT NULL,
 	"direction" text NOT NULL,
+	"channel_id" text,
 	"from" text NOT NULL,
 	"to" jsonb NOT NULL,
 	"cc" jsonb DEFAULT '[]'::jsonb NOT NULL,
@@ -47,6 +48,7 @@ CREATE TABLE "connector_tasks" (
 	"declined" jsonb,
 	"result" text,
 	"is_error" boolean DEFAULT false NOT NULL,
+	"rounds" integer DEFAULT 0 NOT NULL,
 	"failures" integer DEFAULT 0 NOT NULL,
 	"message_id" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -66,6 +68,7 @@ CREATE TABLE "mcp_tokens" (
 	"revoked_at" timestamp with time zone
 );
 --> statement-breakpoint
+ALTER TABLE "questions" ADD COLUMN "asked_owner" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 ALTER TABLE "agent_mail_inbox_messages" ADD CONSTRAINT "agent_mail_inbox_messages_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "agent_mail_inbox_messages" ADD CONSTRAINT "agent_mail_inbox_messages_inbox_id_agent_mail_inboxes_id_fk" FOREIGN KEY ("inbox_id") REFERENCES "public"."agent_mail_inboxes"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "agent_mail_inboxes" ADD CONSTRAINT "agent_mail_inboxes_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

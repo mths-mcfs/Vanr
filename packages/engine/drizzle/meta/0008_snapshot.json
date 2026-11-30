@@ -1,5 +1,5 @@
 {
-  "id": "88c7ddd7-c8d0-498b-b585-51bf9ed6a435",
+  "id": "21e6454c-91df-403a-9ccb-ec4a5c0402a0",
   "prevId": "bdba9816-7a2e-4062-89d6-a94edb38f609",
   "version": "7",
   "dialect": "postgresql",
@@ -7824,6 +7824,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "asked_owner": {
+          "name": "asked_owner",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "text": {
           "name": "text",
           "type": "text",
@@ -8300,6 +8307,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "channel_id": {
+          "name": "channel_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "from": {
           "name": "from",
@@ -8951,6 +8964,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "rounds": {
+          "name": "rounds",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "failures": {
           "name": "failures",

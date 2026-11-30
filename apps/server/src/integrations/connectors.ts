@@ -415,7 +415,11 @@ async function liveSecret(deps: AppDeps, row: ConnectionRow): Promise<ConnSecret
 }
 
 /** The connection's MCP client; refreshes the OAuth token when it is about to expire. */
-export async function mcpFor(deps: AppDeps, row: ConnectionRow): Promise<McpClient> {
+export async function mcpFor(
+  deps: AppDeps,
+  row: ConnectionRow,
+  opts: { timeoutMs?: number } = {},
+): Promise<McpClient> {
   if (!row.serverUrl) throw new McpError("Connection has no server address");
   const secret = await liveSecret(deps, row);
   const client = new McpClient({
@@ -423,6 +427,7 @@ export async function mcpFor(deps: AppDeps, row: ConnectionRow): Promise<McpClie
     fetch: deps.fetchExternal,
     policy: netPolicy(deps.config.integrations),
     headers: headersFor(secret),
+    ...opts,
   });
   sentBy.set(client, [...secretsOf(secret), ...addressSecrets(row.serverUrl)]);
   return client;

@@ -80,6 +80,12 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Tool output longer than this is cut in the event and in the recorded step. */
 export const TOOL_OUTPUT_MAX = 20_000;
 
+/** `clientId`: a card that another path may post too dedupes on it. `mentions: false`: outside text notifies nobody. */
+export interface CardOptions {
+  clientId?: string;
+  mentions?: false;
+}
+
 export interface ToolContext {
   deps: AppDeps;
   workspaceId: string;
@@ -135,13 +141,14 @@ export interface ToolContext {
   review(req: ReviewRequest): Promise<"allow" | "ask" | null>;
   /**
    * Asks in the conversation and waits (`paused_for_input`). null: it expired or the run stopped. `to` is the person
-   * who answers (by default, the trigger's author). `untrusted` names who wrote the text when it isn't the agent
-   * (an MCP server's question): the card then reaches the model as outside data.
+   * who answers (by default, the trigger's author); `toOwner`: the agent's owner answers, whoever owns it when the
+   * answer comes. `untrusted` names who wrote the text when it isn't the agent (an MCP server's question): the card
+   * then reaches the model as outside data.
    */
   ask(
     text: string,
     choices: string[],
-    opts?: { to?: string; untrusted?: string },
+    opts?: { to?: string; toOwner?: true; untrusted?: string },
   ): Promise<{ answer: string; actorUserId: string } | null>;
   /**
    * Records an action a person can undo; the receipt goes with the agent's next message. With `tx`, the action is
@@ -158,7 +165,7 @@ export interface ToolContext {
     tx?: Tx,
   ): Promise<void>;
   /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
-  postCard(body: string, meta: MessageMeta): Promise<Message>;
+  postCard(body: string, meta: MessageMeta, opts?: CardOptions): Promise<Message>;
   /** Partial output of the running tool (the text so far); it becomes `run.tool_result`. */
   toolOutput(text: string): void;
 }

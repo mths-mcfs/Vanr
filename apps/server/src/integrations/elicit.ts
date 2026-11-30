@@ -90,7 +90,8 @@ function parseValue(field: FormField, raw: unknown): unknown {
   }
   const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
   // The option as the server wrote it, spaces and all: the server compares it to its own list.
-  if (field.kind === "choice") return field.choices.find((c) => c === raw || c === text);
+  if (field.kind === "choice")
+    return field.choices.find((c) => c === raw) ?? field.choices.find((c) => c === text);
   if (field.kind === "number" || field.kind === "integer") {
     if (!/^-?\d+(\.\d+)?$/.test(text)) return undefined;
     const n = Number(text);
