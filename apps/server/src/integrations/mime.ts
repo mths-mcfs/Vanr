@@ -236,7 +236,7 @@ function decodeBody(body: string, encoding: string, charset: string): string {
   return decode(bytes, charset);
 }
 
-const htmlToText = (html: string) =>
+export const htmlToText = (html: string) =>
   html
     .replace(/<(script|style)[\s\S]*?<\/\1>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")

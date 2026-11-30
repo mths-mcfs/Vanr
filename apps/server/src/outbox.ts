@@ -51,6 +51,8 @@ const agentMailItem = z.object({
     text: z.string(),
   }),
   usageId: z.string().min(1),
+  /** A person approved the send: a channel that now asks for approval stops one that wasn't. */
+  approved: z.boolean().default(false),
 });
 
 export type MailItem = z.infer<typeof mailItem>;

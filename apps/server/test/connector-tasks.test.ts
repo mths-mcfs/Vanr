@@ -25,6 +25,8 @@ const slow = startFakeMcp({ modern: true, taskPolls: 1 });
 const sluggish = startFakeMcp({ modern: true, taskPolls: 100, taskGetDelayMs: 400 });
 const lost = startFakeMcp({ modern: true, taskPolls: 1, updateReplyLost: true });
 const empty = startFakeMcp({ modern: true, taskPolls: 1, emptyQuestion: true });
+/** After taking an answer, the next `tasks/get` still shows the answered question. */
+const behind = startFakeMcp({ modern: true, taskPolls: 1, staleGets: 1 });
 let inline: RunningServer;
 let durable: RunningServer;
 
@@ -67,6 +69,7 @@ afterAll(async () => {
   sluggish.stop();
   lost.stop();
   empty.stop();
+  behind.stop();
 }, SERVER_TEST_MS);
 
 const until = async <T>(fn: () => Promise<T | null | undefined | false>, ms = 5000): Promise<T> => {
@@ -715,11 +718,17 @@ describe("round 1 review: the background path, rule A3, the tick", () => {
       await t.ask("mcp_stock__count_stock", { ask: true });
       await durable.runtime.tick();
       const taskId = String((await t.card())?.taskId);
-      const again = { responses: { batch: { action: "accept", values: { batch: "again" } } } };
       for (let round = 1; round <= 3; round++) {
         await durable.runtime.tick();
-        expect((await t.card())?.status).toBe("input_required");
-        await ok(t.answerTask(t.beto, taskId, again));
+        const card = await t.card();
+        expect(card?.status).toBe("input_required");
+        // Each question is a new one (a new key): the server asks again after every answer.
+        const key = String(card?.forms[0]?.key);
+        await ok(
+          t.answerTask(t.beto, taskId, {
+            responses: { [key]: { action: "accept", values: { batch: "again" } } },
+          }),
+        );
       }
       await durable.runtime.tick();
       expect(await rowOf(durable, taskId)).toMatchObject({
@@ -1009,7 +1018,7 @@ describe("round 2 review: one check of who answers, one of the tool's access", (
       const reply = { responses: { batch: { action: "accept", values: { batch: "L1" } } } };
       const card = await ok(t.answerTask(t.beto, taskId, reply));
       expect([card.status, card.forms]).toEqual(["working", []]);
-      expect((await rowOf(durable, taskId))?.nextPollAt.getTime()).toBeLessThanOrEqual(Date.now());
+      expect((await rowOf(durable, taskId))?.nextPollAt?.getTime()).toBeLessThanOrEqual(Date.now());
       // A second answer finds nothing waiting: no 502, no second answer at the server.
       expect((await t.answerTask(t.beto, taskId, reply)).status).toBe(409);
       await durable.runtime.tick();
@@ -1078,6 +1087,128 @@ describe("round 2 review: one check of who answers, one of the tool's access", (
         await durable.runtime.tick();
       }
       expect((await rowOf(durable, taskId))?.status).toBe("completed");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("round 3 review: answered questions, the end's publication, exact choices", () => {
+  const rowOf = async (server: RunningServer, id: string) =>
+    (await server.deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id)))[0];
+  const due = (id: string) =>
+    durable.deps.db
+      .update(connectorTasks)
+      .set({ nextPollAt: new Date(0) })
+      .where(eq(connectorTasks.id, id));
+
+  test(
+    "a poll that still shows an answered question keeps the task polling; it isn't a new round",
+    async () => {
+      const t = await team(durable, behind);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const taskId = String((await t.card())?.taskId);
+      const reply = { responses: { batch: { action: "accept", values: { batch: "L7" } } } };
+      expect((await ok(t.answerTask(t.beto, taskId, reply))).status).toBe("working");
+      await durable.runtime.tick();
+      expect(await rowOf(durable, taskId)).toMatchObject({
+        status: "working",
+        rounds: 1,
+        answered: ["batch"],
+      });
+      expect((await t.card())?.status).toBe("working");
+      await due(taskId);
+      await durable.runtime.tick();
+      expect((await rowOf(durable, taskId))?.status).toBe("completed");
+      expect((await t.posted()).some((m) => m.body.includes("count: 42 in batch L7"))).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "inline, the same: the call doesn't ask again for a question it answered",
+    async () => {
+      const t = await team(inline, behind);
+      await t.ask("mcp_stock__count_stock", { ask: true }, false);
+      const q = await until(async () => (await t.openQuestions())[0]);
+      await t.answerQuestion(q.id, { text: "L8" });
+      const row = await until(async () => {
+        const [r] = await inline.deps.db
+          .select()
+          .from(connectorTasks)
+          .where(eq(connectorTasks.workspaceId, t.workspaceId));
+        return r && r.status !== "working" && r.status !== "input_required" ? r : null;
+      });
+      expect(row).toMatchObject({ status: "completed", result: "count: 42 in batch L8", rounds: 1 });
+      expect(await t.openQuestions()).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a failure while publishing the end is retried by the tick: the card and one result message",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", {});
+      const taskId = String((await t.card())?.taskId);
+      await due(taskId);
+      await durable.runtime.tick();
+      const db = durable.deps.db;
+      const real = db.update.bind(db);
+      let failing = true;
+      db.update = ((table: Parameters<typeof real>[0]) => {
+        if (failing && table === messages) {
+          failing = false;
+          throw new Error("injected");
+        }
+        return real(table);
+      }) as typeof db.update;
+      try {
+        await due(taskId);
+        await durable.runtime.tick();
+      } finally {
+        db.update = real;
+      }
+      expect(failing).toBe(false);
+      const results = async () =>
+        (await t.posted()).filter((m) => m.clientId === `connector-task-result:${taskId}`).length;
+      expect([(await rowOf(durable, taskId))?.status, (await t.card())?.status, await results()]).toEqual([
+        "completed",
+        "working",
+        0,
+      ]);
+      // The retry backs off like a failed poll, then publishes once.
+      expect((await rowOf(durable, taskId))?.failures).toBe(1);
+      for (let i = 0; i < 2; i++) {
+        await due(taskId);
+        await durable.runtime.tick();
+      }
+      expect([(await t.card())?.status, await results()]).toEqual(["completed", 1]);
+      expect((await rowOf(durable, taskId))?.nextPollAt).toBeNull();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an option is matched as sent, not trimmed to another one",
+    async () => {
+      const t = await team(durable);
+      const id = newId("q");
+      await durable.deps.db.insert(questions).values({
+        id,
+        workspaceId: t.workspaceId,
+        agentId: t.lia.id,
+        channelId: t.general,
+        askedUserId: t.beto.user.id,
+        text: "Stock: Which plan?",
+        choices: ["standard", "standard "],
+      });
+      const answer = (choice: string) => call(t.beto, "POST", `${t.w}/questions/${id}/answer`, { choice });
+      expect((await answer(" standard")).status).toBe(400);
+      expect((await answer("standard ")).status).toBe(200);
+      const [row] = await durable.deps.db.select().from(questions).where(eq(questions.id, id));
+      expect(row?.answer).toBe("standard ");
     },
     SERVER_TEST_MS,
   );

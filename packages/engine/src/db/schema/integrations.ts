@@ -367,12 +367,15 @@ export const connectorTasks = pgTable(
       .notNull(),
     statusMessage: text("status_message"),
     pollIntervalMs: integer("poll_interval_ms").notNull(),
-    nextPollAt: ts("next_poll_at").notNull(),
+    /** When the tick takes it next: a poll while open, the card and result while an ended task isn't published. */
+    nextPollAt: ts("next_poll_at"),
     expiresAt: ts("expires_at"),
     leaseUntil: ts("lease_until"),
     /** Open questions (`input_required`), and the ones declined without asking. */
     forms: jsonb("forms").$type<StoredInputForm[]>(),
     declined: jsonb("declined").$type<string[]>(),
+    /** Keys of the questions the server took an answer for: a poll that only repeats them is still `working`. */
+    answered: jsonb("answered").$type<string[]>().notNull().default([]),
     result: text("result"),
     isError: boolean("is_error").notNull().default(false),
     /** Rounds of questions the server asked, inline and on the card; past the cap, the task is cancelled. */

@@ -317,6 +317,8 @@ export interface ToolDef<I = unknown> {
 /** The plan a call runs under, as `runTool` hands it to `run`. */
 export interface PlannedCall {
   payload: unknown;
+  /** A person approved this call at the gate. */
+  approved?: boolean;
 }
 
 export const define = <I>(def: ToolDef<I>): ToolDef<unknown> => def as ToolDef<unknown>;
@@ -1197,7 +1199,7 @@ export async function runTool(
   let res: RanTool;
   let reached = false;
   try {
-    const out = await tool.run(ctx, input, { payload: plan.payload });
+    const out = await tool.run(ctx, input, { payload: plan.payload, approved: approvalId !== null });
     res =
       typeof out === "string"
         ? { content: out, isError: false }

@@ -8938,7 +8938,7 @@
           "name": "next_poll_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "expires_at": {
           "name": "expires_at",
@@ -8963,6 +8963,13 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
+        },
+        "answered": {
+          "name": "answered",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
         },
         "result": {
           "name": "result",

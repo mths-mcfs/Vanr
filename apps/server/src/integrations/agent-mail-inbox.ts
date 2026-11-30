@@ -25,6 +25,7 @@ import { verifyWebhook } from "../webhook-signature";
 import { allowance, channelRulesOf, grantsOf } from "./access";
 import { classifyRecipients, workspaceDomains } from "./destinations";
 import { isAddress } from "./mail-rules";
+import { htmlToText } from "./mime";
 import { reserveUsage } from "./usage";
 
 const { agentMailInboxes, agentMailInboxMessages, agents } = schema;
@@ -161,6 +162,7 @@ const receivedEvent = z.object({
     cc: addressList,
     subject: z.string().max(2000).optional(),
     text: z.string().optional(),
+    html: z.string().optional(),
     preview: z.string().optional(),
     timestamp: z.string().optional(),
   }),
@@ -200,7 +202,8 @@ export async function receiveInboxWebhook(
     .where(and(eq(agentMailInboxes.provider, provider.kind), eq(agentMailInboxes.remoteId, m.inbox_id)));
   if (!inbox) return { status: 200, body: { ok: true, stored: false } };
   const at = m.timestamp && !Number.isNaN(Date.parse(m.timestamp)) ? new Date(m.timestamp) : deps.now();
-  const text = (m.text ?? m.preview ?? "").slice(0, MAX_TEXT);
+  // An HTML-only mail keeps its readable text; like every body, the tools hand it to the agent as outside data.
+  const text = (m.text ?? (m.html !== undefined ? htmlToText(m.html) : m.preview) ?? "").slice(0, MAX_TEXT);
   const stored = await deps.db
     .insert(agentMailInboxMessages)
     .values({
@@ -481,7 +484,7 @@ const inboxSend = define({
       editable: ["to", "cc", "subject", "text"],
     };
   },
-  async run(ctx, input) {
+  async run(ctx, input, planned) {
     const { box } = await ownInbox(ctx, "write");
     const provider = inboxProvider(ctx.deps);
     if (!provider || provider.kind !== box.provider) throw new ToolInputError("The mailbox provider is off.");
@@ -502,6 +505,7 @@ const inboxSend = define({
         channelId: ctx.channel.id,
         mail: { to: input.to, cc: input.cc, subject: input.subject, text: input.text },
         usageId: reserved,
+        approved: planned?.approved === true,
       },
       title: input.to.join(", "),
     });
@@ -512,8 +516,8 @@ const inboxSend = define({
 
 /**
  * The outbox's delivery of a queued send, when its window ends. The mailbox may have gone, the agent been archived
- * or lost `inbox_send`, or the channel the send came from turned the mailbox off or read-only, in the window: then
- * nothing goes out. A failed send keeps its quota unit (E20): the provider may have
+ * or lost `inbox_send`, or the channel the send came from turned the mailbox off or read-only, or made sends ask
+ * for an approval this one lacks, in the window: then nothing goes out. A failed send keeps its quota unit (E20): the provider may have
  * sent it before the answer was lost.
  */
 export async function deliverAgentMail(
@@ -534,8 +538,13 @@ export async function deliverAgentMail(
   if (!box || !provider || provider.kind !== box.provider)
     throw new Error("The mailbox is no longer available to this agent");
   const rules = await channelRulesOf(deps.db, row.workspaceId, row.agentId);
-  const level = effectiveLevel("write", rules, item.channelId, [box.id])?.level;
-  if (level !== "write" || allowance(await grantsOf(deps.db, row.agentId)).denied("inbox_send"))
+  const now = effectiveLevel("write", rules, item.channelId, [box.id]);
+  // The connectors' rule (`toolAccess`): a channel that asks for approval since the send stops one nobody approved.
+  if (
+    now?.level !== "write" ||
+    (now.ask && !item.approved) ||
+    allowance(await grantsOf(deps.db, row.agentId)).denied("inbox_send")
+  )
     throw new Error("The agent can no longer send email from this conversation");
   const sent = await provider.send(box.remoteId, item.mail);
   // Out already: a failure to keep the copy doesn't make the send fail.

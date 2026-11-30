@@ -11,7 +11,7 @@
 import { type ConnectorTaskCard, type ConnectorTaskInput, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
 import { lockActiveAgent } from "../agent-memory";
 import { canReadChannel } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
@@ -27,6 +27,7 @@ import {
   McpAuthRequired,
   type McpClient,
   McpError,
+  type McpInputRequests,
   type McpInputResponses,
   McpInsufficientScope,
   type McpTask,
@@ -55,6 +56,13 @@ const CHANGED = "the tool's access changed";
 const stopped = (access: Exclude<ToolAccess, { ok: true }>) =>
   access.why === "archived" ? "the agent was archived" : access.why === "changed" ? CHANGED : NO_TOOL;
 const OPEN: Status[] = ["working", "input_required"];
+
+/** Ended without a card yet (inline): nothing for the tick to publish. */
+const DONE = { nextPollAt: null, leaseUntil: null };
+
+/** The server's requests not yet answered: a poll that only repeats an answered key asks nothing new. */
+const fresh = (task: McpTask, answered: readonly string[]): McpInputRequests =>
+  Object.fromEntries(Object.entries(task.inputRequests ?? {}).filter(([key]) => !answered.includes(key)));
 
 const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
 const after = (now: Date, ms: number) => new Date(now.getTime() + ms);
@@ -218,6 +226,7 @@ export async function followTask(
   let task = first;
   const deadline = Date.now() + inlineMs;
   let rounds = 0;
+  let answered: string[] = [];
   try {
     for (;;) {
       if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") {
@@ -226,16 +235,16 @@ export async function followTask(
           statusMessage: task.statusMessage,
           result: resultText(task),
           isError: task.status !== "completed" || task.result?.isError === true,
-          leaseUntil: null,
+          ...DONE,
         });
         if (!row) return gone(title);
-        await refreshCard(deps, row);
         if (task.status === "completed")
           return { content: task.result?.text || "(empty result)", isError: row.isError };
         return { content: `${title} ${task.status}: ${resultText(task)}`, isError: true };
       }
-      if (task.status === "input_required") {
-        const forms = formsOf(task.inputRequests ?? {});
+      const asked = fresh(task, answered);
+      if (task.status === "input_required" && Object.keys(asked).length > 0) {
+        const forms = formsOf(asked);
         if (forms.unsupported.length > 0 || ++rounds > MAX_INPUT_ROUNDS) {
           await client.cancelTask(task.taskId).catch(() => {});
           await update(deps, created.id, {
@@ -244,7 +253,7 @@ export async function followTask(
               ? `unsupported: ${forms.unsupported.join(", ")}`
               : "too many questions",
             isError: true,
-            leaseUntil: null,
+            ...DONE,
           });
           return {
             content: `${title} asked for input this workspace can't give (${forms.unsupported.join(", ") || "too many rounds"}). The task was cancelled.`,
@@ -273,7 +282,7 @@ export async function followTask(
         if (unanswered || (access && !access.ok)) {
           const why = access && !access.ok ? stopped(access) : "no answer";
           await client.cancelTask(task.taskId).catch(() => {});
-          await update(deps, created.id, { status: "cancelled", statusMessage: why, leaseUntil: null });
+          await update(deps, created.id, { status: "cancelled", statusMessage: why, ...DONE });
           return {
             content: unanswered
               ? `Nobody answered ${title} in time. The task was cancelled.`
@@ -289,6 +298,8 @@ export async function followTask(
         );
         if (!back) return gone(title);
         await client.updateTask(task.taskId, responses);
+        answered = [...answered, ...Object.keys(responses)];
+        await update(deps, created.id, { answered });
       }
       if (Date.now() >= deadline || ctx.signal.aborted) break;
       await sleep(Math.min(pollDelay(task.pollIntervalMs), deadline - Date.now()), ctx.signal);
@@ -323,7 +334,7 @@ export async function followTask(
   };
 }
 
-/** Takes the due tasks, without the ones another tick or the call already holds. */
+/** Takes the due tasks (open ones to poll, ended ones to publish), without the ones another tick or the call holds. */
 async function claimDue(deps: AppDeps): Promise<ConnectorTaskRow[]> {
   const now = deps.now();
   return deps.db.transaction(async (tx) => {
@@ -332,7 +343,7 @@ async function claimDue(deps: AppDeps): Promise<ConnectorTaskRow[]> {
       .from(connectorTasks)
       .where(
         and(
-          eq(connectorTasks.status, "working"),
+          ne(connectorTasks.status, "input_required"),
           lte(connectorTasks.nextPollAt, now),
           or(isNull(connectorTasks.leaseUntil), lt(connectorTasks.leaseUntil, now)),
         ),
@@ -392,9 +403,47 @@ async function postResult(deps: AppDeps, row: ConnectorTaskRow): Promise<void> {
   });
 }
 
+/**
+ * The end reaches the conversation: the card, then the result. Until both are done the row stays due and the tick
+ * repeats it, backing off like a failed poll and giving up at the same cap; the result's client id keeps one message.
+ */
+async function publish(deps: AppDeps, row: ConnectorTaskRow): Promise<void> {
+  try {
+    await refreshCard(deps, row);
+    if (row.status === "completed") await postResult(deps, row);
+    await update(deps, row.id, { nextPollAt: null, leaseUntil: null }, [row.status]);
+  } catch (err) {
+    log.warn("connector.task_publish_failed", { taskId: row.id, err });
+    const failures = row.failures + 1;
+    const nextPollAt =
+      failures >= MAX_FAILURES
+        ? null
+        : after(deps.now(), Math.min(row.pollIntervalMs * 2 ** failures, 600_000));
+    await update(deps, row.id, { failures, nextPollAt, leaseUntil: null }, [row.status]).catch(() => {});
+  }
+}
+
+/** Ends a task still in one of the `from` states and publishes the end. */
+async function end(
+  deps: AppDeps,
+  id: string,
+  set: Partial<typeof connectorTasks.$inferInsert> & { status: Status },
+  from: readonly Status[] = OPEN,
+): Promise<ConnectorTaskRow | null> {
+  const row = await update(
+    deps,
+    id,
+    { ...set, forms: null, failures: 0, nextPollAt: deps.now(), leaseUntil: null },
+    from,
+  );
+  if (row) await publish(deps, row);
+  return row;
+}
+
 async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client: McpClient): Promise<void> {
   const now = deps.now();
-  if (task.status === "working") {
+  const asked = fresh(task, row.answered);
+  if (task.status === "working" || (task.status === "input_required" && Object.keys(asked).length === 0)) {
     const next = await update(deps, row.id, {
       statusMessage: task.statusMessage,
       pollIntervalMs: pollDelay(task.pollIntervalMs),
@@ -406,35 +455,25 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
     return;
   }
   if (task.status === "input_required") {
-    const forms = formsOf(task.inputRequests ?? {});
-    if (forms.unsupported.length > 0) {
-      await client.cancelTask(task.taskId).catch(() => {});
-      const next = await update(deps, row.id, {
-        status: "cancelled",
-        statusMessage: `unsupported: ${forms.unsupported.join(", ")}`,
-        isError: true,
-        leaseUntil: null,
-      });
-      if (next) await refreshCard(deps, next);
-      return;
-    }
+    const forms = formsOf(asked);
     // The same cap as the call's: a server that keeps asking on the card is stopped too, even when each round is
     // one this workspace declines without asking.
-    if (row.rounds >= MAX_INPUT_ROUNDS) {
+    if (forms.unsupported.length > 0 || row.rounds >= MAX_INPUT_ROUNDS) {
       await client.cancelTask(task.taskId).catch(() => {});
-      const next = await update(deps, row.id, {
+      await end(deps, row.id, {
         status: "cancelled",
-        statusMessage: "too many questions",
+        statusMessage: forms.unsupported.length
+          ? `unsupported: ${forms.unsupported.join(", ")}`
+          : "too many questions",
         isError: true,
-        leaseUntil: null,
       });
-      if (next) await refreshCard(deps, next);
       return;
     }
     if (forms.forms.length === 0) {
       await client.updateTask(task.taskId, declinedResponses(forms.declined));
       await update(deps, row.id, {
         rounds: row.rounds + 1,
+        answered: [...row.answered, ...forms.declined],
         nextPollAt: after(now, pollDelay(task.pollIntervalMs)),
         leaseUntil: null,
       });
@@ -452,32 +491,22 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
     if (next) await refreshCard(deps, next);
     return;
   }
-  const next = await update(deps, row.id, {
+  await end(deps, row.id, {
     status: task.status,
     statusMessage: task.statusMessage,
     result: resultText(task),
     isError: task.status !== "completed" || task.result?.isError === true,
-    forms: null,
-    leaseUntil: null,
   });
-  if (!next) return;
-  await refreshCard(deps, next);
-  if (task.status === "completed") await postResult(deps, next);
 }
 
 async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> {
   const row = await ensureCard(deps, claimed);
+  if (!OPEN.includes(row.status)) return publish(deps, row);
   const now = deps.now();
   const [conn] = await deps.db.select().from(connections).where(eq(connections.id, row.connectionId));
+  // Only the ones still open (`update` checks): one cancelled midway stays cancelled.
   const finish = async (status: Status, message: string) => {
-    // Only the ones still open (`update` checks): one cancelled midway stays cancelled.
-    const next = await update(deps, row.id, {
-      status,
-      statusMessage: message,
-      isError: true,
-      leaseUntil: null,
-    });
-    if (next) await refreshCard(deps, next);
+    await end(deps, row.id, { status, statusMessage: message, isError: true });
   };
   if (!conn || conn.revokedAt) return finish("failed", "connection removed");
   try {
@@ -509,7 +538,8 @@ async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> 
 }
 
 /**
- * The runtime's tick: polls the due tasks and expires the ones past their deadline waiting for an answer. A
+ * The runtime's tick: polls the due tasks, publishes the ended ones and expires the ones past their deadline
+ * waiting for an answer. A
  * question the call was asking through the conversation (`input_required` without a form) whose run ended
  * (server restart, run canceled) goes back to `working`: the tick polls and asks on the card.
  */
@@ -530,12 +560,19 @@ export async function pollConnectorTasks(deps: AppDeps): Promise<number> {
         ),
       ),
     );
-  const stale = await deps.db
+  // Published by the claim below, like every end.
+  await deps.db
     .update(connectorTasks)
-    .set({ status: "expired", statusMessage: "nobody answered in time", isError: true, updatedAt: now })
-    .where(and(eq(connectorTasks.status, "input_required"), lt(connectorTasks.expiresAt, now)))
-    .returning();
-  for (const row of stale) await refreshCard(deps, row);
+    .set({
+      status: "expired",
+      statusMessage: "nobody answered in time",
+      isError: true,
+      forms: null,
+      nextPollAt: now,
+      leaseUntil: null,
+      updatedAt: now,
+    })
+    .where(and(eq(connectorTasks.status, "input_required"), lt(connectorTasks.expiresAt, now)));
   const due = await claimDue(deps);
   // Side by side, each request under POLL_TIMEOUT_MS: a slow server doesn't hold the tick the routines share.
   await Promise.all(
@@ -592,21 +629,15 @@ export async function answerConnectorTask(
   // approval), takes no answer, and the task ends. An archived agent's task is refused at the claim below.
   const access = await toolAccess(deps, row);
   if (!access.ok && access.why !== "archived") {
-    const [ended] = await deps.db
-      .update(connectorTasks)
-      .set({
-        status: "cancelled",
-        statusMessage: stopped(access),
-        isError: true,
-        forms: null,
-        updatedAt: deps.now(),
-      })
-      .where(and(eq(connectorTasks.id, row.id), eq(connectorTasks.status, "input_required")))
-      .returning();
+    const ended = await end(
+      deps,
+      row.id,
+      { status: "cancelled", statusMessage: stopped(access), isError: true },
+      ["input_required"],
+    );
     if (!ended)
       throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
     await (await clientOf(deps, row)).cancelTask(row.remoteTaskId).catch(() => {});
-    await refreshCard(deps, ended);
     return cardOf(ended, answerer);
   }
   const responses: McpInputResponses = declinedResponses(row.declined ?? []);
@@ -636,6 +667,7 @@ export async function answerConnectorTask(
   });
   if (!claimed)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
+  let acked = true;
   try {
     await client.updateTask(row.remoteTaskId, responses);
   } catch (err) {
@@ -654,8 +686,14 @@ export async function answerConnectorTask(
     }
     // The reply was lost (a timeout, a proxy's 502) and the server may have acted: asking again could answer
     // twice. The tick polls now and the card shows what the server says (the question again, if it never got it).
+    acked = false;
   }
-  const next = await update(deps, row.id, { nextPollAt: deps.now(), leaseUntil: null });
+  // Only a taken answer marks its keys: a later poll that still shows them (the server not caught up) asks nothing.
+  const next = await update(deps, row.id, {
+    nextPollAt: deps.now(),
+    leaseUntil: null,
+    ...(acked ? { answered: [...row.answered, ...Object.keys(responses)] } : {}),
+  });
   if (next) await refreshCard(deps, next);
   return cardOf(next ?? claimed, answerer);
 }
@@ -670,23 +708,12 @@ export async function cancelConnectorTask(
   const answerer = await answererOf(deps, row);
   const allowed = answerer === me.userId || can(me.role, "configure") || can(me.role, "manage_agents");
   if (!allowed) throw forbidden("Only the person who was asked or an admin can cancel");
-  const [claimed] = await deps.db
-    .update(connectorTasks)
-    .set({
-      status: "cancelled",
-      statusMessage: "cancelled",
-      forms: null,
-      leaseUntil: null,
-      updatedAt: deps.now(),
-    })
-    .where(and(eq(connectorTasks.id, row.id), inArray(connectorTasks.status, OPEN)))
-    .returning();
+  const claimed = await end(deps, row.id, { status: "cancelled", statusMessage: "cancelled" });
   if (!claimed) throw new HttpError(409, "connector_task.finished", "This task already finished");
   try {
     await (await clientOf(deps, row)).cancelTask(row.remoteTaskId);
   } catch (err) {
     log.warn("connector.task_cancel_failed", { taskId: row.id, err });
   }
-  await refreshCard(deps, claimed);
   return cardOf(claimed, answerer);
 }

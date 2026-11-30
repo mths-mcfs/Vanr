@@ -43,6 +43,10 @@ export interface FakeTask {
   ask: boolean;
   answer: unknown;
   gets: number;
+  /** The open question's key: each new question gets a new one. */
+  key: string;
+  /** `tasks/get` calls left that still show the answered question (a server not caught up with `tasks/update`). */
+  stale: number;
 }
 
 export interface FakeMcpOptions {
@@ -76,6 +80,8 @@ export interface FakeMcpOptions {
   updateReplyLost?: boolean;
   /** The task's question is a form with no fields: the client declines it without asking, and it asks again. */
   emptyQuestion?: boolean;
+  /** After taking an answer, this many `tasks/get` still show the answered question (the extension allows it). */
+  staleGets?: number;
   /** Accepts CIMD (the client_id is the document's URL); `noDcr` removes dynamic registration. */
   cimd?: boolean;
   noDcr?: boolean;
@@ -489,7 +495,15 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           const ask = args?.ask === true;
           // `done`: the task comes back already completed.
           const status = args?.done === true ? "completed" : "working";
-          tasks.set(taskId, { status, pending: opts.taskPolls ?? 1, ask, answer: null, gets: 0 });
+          tasks.set(taskId, {
+            status,
+            pending: opts.taskPolls ?? 1,
+            ask,
+            answer: null,
+            gets: 0,
+            key: "batch",
+            stale: 0,
+          });
           return Response.json({
             jsonrpc: "2.0",
             id: body.id,
@@ -510,6 +524,10 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
         if (body.method === "tasks/get") {
           if (opts.taskGetDelayMs) await Bun.sleep(opts.taskGetDelayMs);
           task.gets++;
+          if (task.stale > 0) {
+            task.stale--;
+            return reply(taskView(taskId, "input_required"));
+          }
           if (task.status === "working" && --task.pending < 0)
             task.status = task.ask && task.answer === null ? "input_required" : "completed";
           return reply(taskView(taskId));
@@ -517,14 +535,21 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
         if (body.method === "tasks/update") {
           const r = (
             body.params?.inputResponses as Record<string, { action?: string; content?: { batch?: unknown } }>
-          )?.batch;
-          // The batch "again": a server that answers each answer with another question.
-          if (task.status === "input_required" && r?.action === "accept" && r.content?.batch === "again")
+          )?.[task.key];
+          // The batch "again", or a declined question: a server that answers each answer with another question.
+          if (
+            task.status === "input_required" &&
+            r &&
+            (r.action !== "accept" || r.content?.batch === "again")
+          ) {
+            task.key = `batch-${task.gets}`;
             return reply({});
+          }
           if (task.status === "input_required" && r?.action === "accept") {
             task.answer = r.content?.batch ?? null;
             task.status = "working";
             task.pending = 0;
+            task.stale = opts.staleGets ?? 0;
           }
           if (opts.updateReplyLost) return new Response("Bad Gateway", { status: 502 });
           return reply({});
@@ -541,20 +566,21 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
       });
     },
   });
-  function taskView(taskId: string): Record<string, unknown> {
+  function taskView(taskId: string, shown?: FakeTask["status"]): Record<string, unknown> {
     const t = tasks.get(taskId);
     if (!t) return {};
+    const status = shown ?? t.status;
     return {
       taskId,
-      status: t.status,
+      status,
       createdAt: "2026-10-22T10:00:00Z",
       lastUpdatedAt: "2026-10-22T10:00:00Z",
       ttlMs: 3_600_000,
       pollIntervalMs: 10,
-      ...(t.status === "input_required"
+      ...(status === "input_required"
         ? {
             inputRequests: {
-              batch: {
+              [t.key]: {
                 method: "elicitation/create",
                 params: {
                   mode: "form",
@@ -571,7 +597,7 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
             },
           }
         : {}),
-      ...(t.status === "completed"
+      ...(status === "completed"
         ? {
             result: {
               content: [

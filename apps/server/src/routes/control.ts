@@ -559,7 +559,8 @@ export function registerControl(app: Hono<AppEnv>) {
     const input = await readJson(
       c,
       z.union([
-        z.object({ choice: z.string().trim().min(1).max(200) }),
+        // As sent: an option is matched exactly against the stored ones (`"standard "` is not `"standard"`).
+        z.object({ choice: z.string().min(1).max(200) }),
         z.object({ text: z.string().trim().min(1).max(4000) }),
       ]),
     );

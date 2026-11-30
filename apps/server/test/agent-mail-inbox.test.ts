@@ -509,4 +509,65 @@ describe("the agent's own mailbox", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "attack: a channel that makes sends ask for approval during the window stops an unapproved send; an approved one goes",
+    async () => {
+      const t = await team(windowed);
+      const box = await ok(call(t.ana, "POST", t.path), 201);
+      const before = memoryInbox.sent.length;
+      const mine = and(eq(outbox.workspaceId, t.workspaceId), eq(outbox.kind, "agent_mail"));
+      const due = async () => {
+        await windowed.deps.db
+          .update(outbox)
+          .set({ sendAt: new Date(0) })
+          .where(and(mine, eq(outbox.status, "pending")));
+        await deliverDue(windowed.deps);
+      };
+      const colleague = { to: ["colleague@workshop.test"], subject: "Hi", text: "Unasked" };
+      expect((await t.ask([["inbox_send", colleague]])).result).toContain("Queued");
+      await windowed.deps.db.insert(agentChannelAccess).values({
+        agentId: t.lia.id,
+        workspaceId: t.workspaceId,
+        channelId: t.general,
+        connectionId: String(box.id),
+        level: "approval",
+      });
+      await due();
+      expect((await windowed.deps.db.select().from(outbox).where(mine)).map((r) => r.status)).toEqual([
+        "failed",
+      ]);
+      expect(memoryInbox.sent.length).toBe(before);
+
+      // Under the same rule, a send a person approved still goes out when its window ends.
+      await t.post([["inbox_send", { ...colleague, text: "Approved" }]]);
+      const pending = await until(
+        async () => (await ok(call(t.ana, "GET", `${t.w}/approvals?status=pending`))).approvals[0],
+      );
+      await ok(
+        call(t.ana, "POST", `${t.w}/approvals/${pending.id}/approve`, { payloadHash: pending.payloadHash }),
+      );
+      await settle(windowed);
+      await due();
+      expect(memoryInbox.sent.slice(before).map((s) => s.mail.text)).toEqual(["Approved"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an HTML-only email keeps its readable text",
+    async () => {
+      const t = await team();
+      const { address } = await ok(call(t.ana, "POST", t.path), 201);
+      const html =
+        "<html><style>p{}</style><body><p>Your code is <b>271828</b>.</p><p>Thanks &amp; bye</p></body></html>";
+      const res = await deliver(server, received(address, "m-html", { text: undefined, html }));
+      expect(await res.json()).toEqual({ ok: true, stored: true });
+      const [message] = (await t.view()).messages;
+      expect(message?.text).toBe("Your code is 271828.\nThanks & bye");
+      // `inbox_read` hands every body to the agent as outside data (flag A), this one too.
+      expect((await t.ask([["inbox_read", { id: message?.id }]])).result).toContain("Your code is 271828.");
+    },
+    SERVER_TEST_MS,
+  );
 });
