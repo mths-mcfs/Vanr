@@ -221,8 +221,12 @@ const RESERVED = new Set([
   "esac",
 ]);
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
-/** A shell: any name ending in `sh` (`sh`, `bash`, `rbash`, `dash`, `zsh`, `ksh`, `mksh`, `bash5.2`...) but `ssh`. */
-const isShell = (name: string) => /sh[\d.]*$/.test(name) && !/ssh[\d.]*$/.test(name) && name !== "hash";
+/**
+ * A shell: any word ending in `sh` (`sh`, `bash`, `rbash`, `dash`, `zsh`, `ksh`, `mksh`, `bash5.2`...) but `ssh`.
+ * A script named `deploy.sh` is a program like any other: its interpreter comes from its first line.
+ */
+const isShell = (name: string) =>
+  /^(?:[A-Za-z][\w-]*)?sh[\d.]*$/.test(name) && !/ssh[\d.]*$/.test(name) && name !== "hash";
 const SHELL_LIKE = new Set(["fish", "busybox-sh"]);
 /** Builtins that run text as code or change what a later name runs: what follows them isn't read. */
 const CODE_BUILTINS = new Set([

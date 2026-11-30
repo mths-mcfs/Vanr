@@ -464,6 +464,13 @@ describe("review attacks", () => {
     expect(judgeCommand("/bin/r[m] -rf x", skipped).kind).toBe("ask");
   });
 
+  test("a shell is a program named like one: a script file such as deploy.sh is an ordinary program", () => {
+    for (const c of ["deploy.sh", "./run.sh", "scripts/release.bash --dry-run", "ssh host uptime"])
+      expect({ c, unread: analyzeCommand(c).unread }).toEqual({ c, unread: [] });
+    for (const c of ["sh install.sh", "/bin/bash x", "ksh93 x.sh", "zsh", "bash5.2 run"])
+      expect({ c, unread: analyzeCommand(c).unread.length > 0 }).toEqual({ c, unread: true });
+  });
+
   test("round 2: what isn't in the closed grammar is unread, even when nothing in it is named", () => {
     // `echo hi` stands for any program: the grammar alone has to mark these, not the backstop.
     const env21 = Array(21).fill("env").join(" ");
