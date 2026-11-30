@@ -1413,7 +1413,8 @@ async function execute(
   }
 
   // A conversation: the routine posts the request in its creator's name, and the agent answers there. A test run
-  // runs in the tester's DM with the agent, in the tester's name (the target channel sees nothing).
+  // runs in the tester's DM with the agent, in the tester's name (the target channel sees nothing), in a thread of
+  // its own: it never shares the agent's turn with a real run in that DM.
   const tester = test ? testerOf(row, run.summaryVars) : row.createdBy;
   const dm = (userId: string) =>
     openDm(db, {
@@ -1447,6 +1448,7 @@ async function execute(
       "agent_not_in_channel",
     );
   const routineRef = { routineId: row.id, name: row.name };
+  const ownThread = test || target.kind === "conversation";
   const { message } = await postMessage(deps, {
     workspaceId: row.workspaceId,
     channel: room,
@@ -1456,13 +1458,13 @@ async function execute(
     clientId: `routine:${run.id}`,
     meta: {
       routine: { ...routineRef, ...(test ? { test: true } : {}) },
-      ...(target.kind === "conversation" ? { spawnsThread: true } : {}),
+      ...(ownThread ? { spawnsThread: true } : {}),
       ...(context?.untrusted ? { untrusted: context.untrusted } : {}),
     },
   });
   const session = {
     channelId: room.id,
-    threadId: message.threadId ?? (target.kind === "conversation" ? message.id : null),
+    threadId: message.threadId ?? (ownThread ? message.id : null),
     messageId: message.id,
   };
   const [trigger] = await db.select().from(messages).where(eq(messages.id, message.id));

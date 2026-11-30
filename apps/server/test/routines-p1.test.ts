@@ -1463,6 +1463,36 @@ describe("review round 3", () => {
   );
 
   test(
+    "a scheduled fire in the creator's DM during a test there runs: the test has a thread of its own",
+    async () => {
+      const { routine, create, ana } = await team();
+      const at = new Date(Date.now() + skew + 2 * MIN).toISOString();
+      const r = await create({
+        // The webhook keeps the routine on once the one-off time has fired (E11).
+        triggers: [{ kind: "once", at, timezone: "UTC" }, { kind: "webhook" }],
+        target: { kind: "dm" },
+        active: true,
+        policy: { retries: 0, pauseAfterFailures: 1 },
+      });
+      ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "[[slow:1500]] Draft" }));
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await waitFor(async () =>
+        (await runsOf(r.id)).some((x) => x.trigger === "test" && x.status === "running"),
+      );
+      skew += 5 * MIN;
+      await tick();
+      const runs = await runsOf(r.id);
+      expect(runs.map((x) => [x.trigger, x.status]).sort()).toEqual([
+        ["once", "ok"],
+        ["test", "ok"],
+      ]);
+      const [row] = await server.deps.db.select().from(schema.routines).where(eq(schema.routines.id, r.id));
+      expect([row?.active, row?.pausedReason]).toEqual([true, null]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a partial PATCH that publishes a draft's new trigger schedules it and refuses a time that passed",
     async () => {
       const { ana, routine, create, listed } = await team();
