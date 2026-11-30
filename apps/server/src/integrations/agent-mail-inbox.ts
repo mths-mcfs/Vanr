@@ -202,8 +202,12 @@ export async function receiveInboxWebhook(
     .where(and(eq(agentMailInboxes.provider, provider.kind), eq(agentMailInboxes.remoteId, m.inbox_id)));
   if (!inbox) return { status: 200, body: { ok: true, stored: false } };
   const at = m.timestamp && !Number.isNaN(Date.parse(m.timestamp)) ? new Date(m.timestamp) : deps.now();
-  // An HTML-only mail keeps its readable text; like every body, the tools hand it to the agent as outside data.
-  const text = (m.text ?? (m.html !== undefined ? htmlToText(m.html) : m.preview) ?? "").slice(0, MAX_TEXT);
+  // An HTML-only mail (or an empty `text`) keeps its readable text, from at most MAX_TEXT of HTML; like every body,
+  // the tools hand it to the agent as outside data.
+  const text = (m.text || (m.html ? htmlToText(m.html.slice(0, MAX_TEXT)) : "") || m.preview || "").slice(
+    0,
+    MAX_TEXT,
+  );
   const stored = await deps.db
     .insert(agentMailInboxMessages)
     .values({

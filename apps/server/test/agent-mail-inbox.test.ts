@@ -4,6 +4,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { MEMORY_INBOX_SECRET } from "../src/config";
 import { replaceGrants } from "../src/integrations/access";
 import { memoryInbox } from "../src/integrations/agent-mail-inbox";
+import { htmlToText } from "../src/integrations/mime";
 import { cancelQueued, deliverDue } from "../src/outbox";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
@@ -567,6 +568,42 @@ describe("the agent's own mailbox", () => {
       expect(message?.text).toBe("Your code is 271828.\nThanks & bye");
       // `inbox_read` hands every body to the agent as outside data (flag A), this one too.
       expect((await t.ask([["inbox_read", { id: message?.id }]])).result).toContain("Your code is 271828.");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an empty text counts as none: the body comes from the HTML, else the preview",
+    async () => {
+      const t = await team();
+      const { address } = await ok(call(t.ana, "POST", t.path), 201);
+      await deliver(
+        server,
+        received(address, "m-e1", { text: "", preview: "the preview", html: "<p>Only in html</p>" }),
+      );
+      await deliver(server, received(address, "m-e2", { text: "", preview: "the preview" }));
+      const texts = ((await t.view()).messages as { text: string }[]).map((m) => m.text).sort();
+      expect(texts).toEqual(["Only in html", "the preview"]);
+      // Only the first 64 KB of HTML is converted.
+      await deliver(
+        server,
+        received(address, "m-e3", { text: undefined, html: `${"<i></i>".repeat(10_000)}late text` }),
+      );
+      const all = ((await t.view()).messages as { text: string }[]).map((m) => m.text);
+      expect(all.some((x) => x.includes("late text"))).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an HTML body built to stall the converter (512 KB of unclosed tags) converts in linear time",
+    () => {
+      const size = 512 * 1024;
+      for (const unit of ["<", "<a ", "<script", "<style><p>"]) {
+        const started = performance.now();
+        htmlToText(unit.repeat(Math.ceil(size / unit.length)));
+        expect([unit, performance.now() - started < 500]).toEqual([unit, true]);
+      }
     },
     SERVER_TEST_MS,
   );

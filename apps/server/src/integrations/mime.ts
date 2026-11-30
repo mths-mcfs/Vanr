@@ -236,12 +236,42 @@ function decodeBody(body: string, encoding: string, charset: string): string {
   return decode(bytes, charset);
 }
 
-export const htmlToText = (html: string) =>
-  html
-    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li|tr|h\d)>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
+/** A tag that becomes a new line: a line break or a block's end. */
+const BREAK = /^(br\s*\/?|\/(p|div|li|tr|h\d))$/i;
+const RAW = ["script", "style"] as const;
+
+/**
+ * Readable text of an HTML body, in one pass: script and style go with their content, a line break or a block's end
+ * becomes a new line, every other tag goes. Linear on any input, since the body comes from outside: each search
+ * either moves forward or, finding nothing, is never made again.
+ */
+export function htmlToText(html: string): string {
+  // ASCII only, so the indexes stay those of `html`.
+  const lower = html.replace(/[A-Z]+/g, (s) => s.toLowerCase());
+  const unclosed = new Set<string>();
+  let out = "";
+  let i = 0;
+  for (;;) {
+    const lt = html.indexOf("<", i);
+    const gt = lt === -1 ? -1 : html.indexOf(">", lt + 1);
+    if (gt === -1) {
+      out += html.slice(i);
+      break;
+    }
+    out += html.slice(i, lt);
+    const raw = RAW.find((name) => !unclosed.has(name) && lower.startsWith(name, lt + 1));
+    if (raw) {
+      const close = lower.indexOf(`</${raw}>`, lt + 1);
+      if (close !== -1) {
+        i = close + raw.length + 3;
+        continue;
+      }
+      unclosed.add(raw);
+    }
+    if (BREAK.test(html.slice(lt + 1, gt))) out += "\n";
+    i = gt + 1;
+  }
+  return out
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -250,6 +280,7 @@ export const htmlToText = (html: string) =>
     .replace(/&amp;/g, "&")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
 
 /** Text of the part (recursive in multipart): prefers text/plain, falls back to converted HTML. */
 function textOf(

@@ -3,6 +3,7 @@ import type { ConnectorTaskCard } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq } from "drizzle-orm";
+import { MAX_FAILURES } from "../src/integrations/connector-tasks";
 import { resetMcpModes } from "../src/integrations/mcp";
 import { toolsFor } from "../src/integrations/tools";
 import { postMessage } from "../src/messages";
@@ -1216,6 +1217,101 @@ describe("round 3 review: answered questions, the end's publication, exact choic
       expect((await answer("standard ")).status).toBe(200);
       const [row] = await durable.deps.db.select().from(questions).where(eq(questions.id, id));
       expect(row?.answer).toBe("standard ");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("round 4 review: the retried publish", () => {
+  const rowOf = async (id: string) =>
+    (await durable.deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id)))[0];
+  const due = (id: string) =>
+    durable.deps.db
+      .update(connectorTasks)
+      .set({ nextPollAt: new Date(0) })
+      .where(eq(connectorTasks.id, id));
+  /** The card's write fails `times` times (Infinity: until `restore`). */
+  const failCardWrites = (times: number) => {
+    const db = durable.deps.db;
+    const real = db.update.bind(db);
+    let left = times;
+    db.update = ((table: Parameters<typeof real>[0]) => {
+      if (left > 0 && table === messages) {
+        left--;
+        throw new Error("injected");
+      }
+      return real(table);
+    }) as typeof db.update;
+    return () => {
+      db.update = real;
+    };
+  };
+  /** A task completed at the server whose first publish failed. */
+  const endedUnpublished = async (failures: number) => {
+    const t = await team(durable, slow);
+    await t.ask("mcp_stock__count_stock", {});
+    const taskId = String((await t.card())?.taskId);
+    await due(taskId);
+    await durable.runtime.tick();
+    const restore = failCardWrites(failures);
+    try {
+      for (let i = 0; i < Math.min(failures, MAX_FAILURES); i++) {
+        await due(taskId);
+        await durable.runtime.tick();
+      }
+    } finally {
+      restore();
+    }
+    const results = async () =>
+      (await t.posted()).filter((m) => m.clientId === `connector-task-result:${taskId}`).length;
+    return { t, taskId, results };
+  };
+
+  test(
+    "attack: access cut between the end and a retried publish: the task ends cancelled, without its result",
+    async () => {
+      const { t, taskId, results } = await endedUnpublished(1);
+      expect((await rowOf(taskId))?.status).toBe("completed");
+      await ok(
+        call(t.ana, "PUT", `${t.w}/connectors/custom/${t.conn}/tools`, {
+          label: "Stock",
+          tools: ["list_items", "create_item", "archive_item", "count_stock"].map((name) => ({
+            name,
+            access: name === "count_stock" ? "off" : "write",
+            label: "",
+          })),
+        }),
+      );
+      await due(taskId);
+      await durable.runtime.tick();
+      expect(await rowOf(taskId)).toMatchObject({
+        status: "cancelled",
+        statusMessage: "the agent no longer has this tool",
+        result: null,
+        nextPollAt: null,
+      });
+      expect(await t.card()).toMatchObject({ status: "cancelled", result: null });
+      expect(await results()).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a publish that keeps failing ends as a failure the card shows; Cancel then publishes it instead of a 409",
+    async () => {
+      const { t, taskId, results } = await endedUnpublished(MAX_FAILURES);
+      expect(await rowOf(taskId)).toMatchObject({ status: "failed", result: null, isError: true });
+      expect((await rowOf(taskId))?.nextPollAt === null).toBe(false);
+      expect((await t.card())?.status).toBe("working");
+      const card = await ok(t.cancelTask(t.beto, taskId));
+      expect([card.status, card.statusMessage, card.result]).toEqual([
+        "failed",
+        "could not post the result",
+        null,
+      ]);
+      expect((await t.card())?.status).toBe("failed");
+      expect(await results()).toBe(0);
+      expect((await t.cancelTask(t.beto, taskId)).status).toBe(409);
     },
     SERVER_TEST_MS,
   );
