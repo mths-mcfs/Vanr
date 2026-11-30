@@ -8,6 +8,7 @@
 import type {
   AssignmentStatus,
   DebateStatus,
+  IssueSessionState,
   JobStatus,
   PlanItemStatus,
   RoutineRunStatus,
@@ -120,6 +121,37 @@ export function routineRunWorkState(status: RoutineRunStatus): WorkStateName {
   return "done";
 }
 
+/**
+ * The agent's session tied to an issue (`issue_sessions`). `stale` isn't stored: it is an open session with
+ * no news for too long, worked out when read.
+ */
+export const ISSUE_SESSION_STATES = [
+  "pending",
+  "active",
+  "awaiting_input",
+  "complete",
+  "error",
+  "canceled",
+  "stale",
+] as const satisfies readonly IssueSessionState[];
+
+export function issueSessionWorkState(state: IssueSessionState): WorkStateName {
+  switch (state) {
+    case "pending":
+    case "active":
+      return "running";
+    case "awaiting_input":
+      return "blocked_on_you";
+    case "complete":
+      return "done";
+    case "error":
+      return "failed";
+    case "canceled":
+    case "stale":
+      return "stopped";
+  }
+}
+
 export function debateWorkState(status: DebateStatus, o: { waitingPerson: boolean }): WorkStateName {
   if (status === "done") return "done";
   if (status === "canceled" || status === "stalled") return "stopped";
@@ -151,7 +183,7 @@ export interface Activity {
 }
 
 /** A stored step (run events). The last text of the run becomes the response. */
-interface StoredStep {
+export interface StoredStep {
   seq: number;
   kind: "text" | "tool_call" | "tool_result";
   at: string;

@@ -23,6 +23,7 @@ import {
 import {
   FileText,
   GraduationCap,
+  ListPlus,
   MessageSquareReply,
   Pin,
   Quote,
@@ -41,6 +42,7 @@ import {
   QuestionCard,
 } from "../control/cards.ts";
 import { useOutcome } from "../control/shared.tsx";
+import { SpecFromConversation } from "../work/issues/Ai.tsx";
 import { MessageBody } from "./body.tsx";
 import { useConversation } from "./context.tsx";
 import { SavedSteps } from "./Steps.tsx";
@@ -303,6 +305,7 @@ function Actions({
   const outcome = useOutcome();
   const { workspaceId, member } = useConversation();
   const [correcting, setCorrecting] = useState(false);
+  const [drafting, setDrafting] = useState(false);
   const react = useApiMutation("createMessageReaction", {
     invalidates: () => [
       { method: "listChannelMessages", args: { workspaceId, channelId: message.channelId } },
@@ -374,7 +377,25 @@ function Actions({
           <Icon icon={GraduationCap} size="sm" />
         </button>
       )}
+      <button
+        type="button"
+        className="chat-icon-button"
+        aria-label={t("tools.issue")}
+        onClick={() => setDrafting(true)}
+      >
+        <Icon icon={ListPlus} size="sm" />
+      </button>
       {correcting && <Correction message={message} onClose={() => setCorrecting(false)} />}
+      {drafting && (
+        // In a thread, the whole thread; outside one, the channel's last messages up to this one.
+        <SpecFromConversation
+          workspaceId={workspaceId}
+          channelId={message.channelId}
+          threadId={message.threadId ?? (message.replyCount > 0 ? message.id : null)}
+          messageId={message.id}
+          onClose={() => setDrafting(false)}
+        />
+      )}
     </div>
   );
 }

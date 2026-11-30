@@ -1,6 +1,6 @@
 // The issues domain without its routes (routes/issues comes with the routines and the messages): the board's
 // columns, the number and the position of a new issue, the timeline, the notices, the API shape and the end of
-// an agent's work, called the way the routes and the runtime call them, over a real server's database.
+// an agent's session, called the way the routes and the runtime call them, over a real server's database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -8,6 +8,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import { HttpError } from "./http";
+import { syncSessions } from "./issue-sessions";
 import {
   columnsOf,
   createIssue,
@@ -16,14 +17,13 @@ import {
   notifyComment,
   STAGES,
   saveColumnOrder,
-  settleIssueWork,
   toIssue,
   toIssues,
   updateIssue,
 } from "./issues";
 import type { RunningServer } from "./server";
 
-const { issues, issueTimeline, notifications, debates, messages } = schema;
+const { issues, issueTimeline, issueSessions, notifications, debates, messages } = schema;
 
 let server: RunningServer;
 let ana: Person;
@@ -171,7 +171,7 @@ describe("creating an issue", () => {
       labels: ["web"],
       author: person(ana),
     });
-    const issue = await toIssue(server.deps.db, viewer(ana), row);
+    const issue = await toIssue(server.deps, viewer(ana), row);
     expect(issue).toMatchObject({
       title: "Ship the board",
       status: "todo",
@@ -338,8 +338,7 @@ describe("changing an issue", () => {
       { from: "in_progress", to: "done" },
     ]);
     expect(
-      (await toIssue(server.deps.db, viewer(ana), await issueById(server.deps.db, workspaceId, row.id)))
-        .status,
+      (await toIssue(server.deps, viewer(ana), await issueById(server.deps.db, workspaceId, row.id))).status,
     ).toBe("done");
   });
 
@@ -409,7 +408,7 @@ describe("the API shape", () => {
       .update(issues)
       .set({ work: { state: "dreaming", reason: null, runId: null }, source: { kind: "email" } })
       .where(eq(issues.id, child.id));
-    const [p, c] = await toIssues(server.deps.db, viewer(ana), [
+    const [p, c] = await toIssues(server.deps, viewer(ana), [
       parent,
       await issueById(server.deps.db, workspaceId, child.id),
     ]);
@@ -420,67 +419,63 @@ describe("the API shape", () => {
     expect(c?.debates.map((d) => d.title)).toEqual(["Unrelated"]);
     expect(c?.work).toBeNull();
     expect(c?.source).toBeNull();
-    expect(await toIssues(server.deps.db, viewer(ana), [])).toEqual([]);
+    expect(await toIssues(server.deps, viewer(ana), [])).toEqual([]);
   });
 });
 
-describe("the end of an agent's work", () => {
-  test("only an issue still working for the same message is settled", async () => {
-    const message = async (meta: Record<string, unknown>) => {
-      const id = newId("msg");
-      await server.deps.db.insert(messages).values({
+describe("the end of an agent's session", () => {
+  test("only a session still open for the same message, or of the same run, is settled", async () => {
+    const agentId = await newAgent(workspaceId, `sync${newId("x").slice(-6)}`);
+    const session = async (issueId: string, values: Partial<typeof issueSessions.$inferInsert>) => {
+      const id = newId("ises");
+      await server.deps.db.insert(issueSessions).values({
         id,
         workspaceId,
-        channelId: general,
-        authorKind: "person",
-        authorId: ana.user.id,
-        body: "Can you do it?",
-        meta,
+        issueId,
+        agentId,
+        state: "pending",
+        trigger: "ask",
+        requestedBy: ana.user.id,
+        ...values,
       });
       return id;
     };
-    const working = await createIssue(server.deps, { workspaceId, title: "Working", author: person(ana) });
-    const askedAgain = await createIssue(server.deps, {
+    const issue = await createIssue(server.deps, { workspaceId, title: "Working", author: person(ana) });
+    const open = await session(issue.id, { messageId: "msg_1" });
+    // Replaced by a newer request: the old message's end doesn't reopen or close it again.
+    const replaced = await session(issue.id, { messageId: "msg_2", state: "canceled", reason: "replaced" });
+    // Served by another run: this run's end leaves it alone.
+    const other = await session(issue.id, { messageId: "msg_3", state: "active", runId: "run_other" });
+    await syncSessions(server.deps, {
       workspaceId,
-      title: "Asked again",
-      author: person(ana),
-    });
-    const idle = await createIssue(server.deps, { workspaceId, title: "Idle", author: person(ana) });
-    const m1 = await message({ workedIssue: { issueId: working.id, number: working.number } });
-    const m2 = await message({ workedIssue: { issueId: askedAgain.id, number: askedAgain.number } });
-    const m3 = await message({ workedIssue: { issueId: idle.id, number: idle.number } });
-    const plain = await message({ other: true });
-    const set = (id: string, work: (typeof issues.$inferInsert)["work"]) =>
-      server.deps.db.update(issues).set({ work }).where(eq(issues.id, id));
-    await set(working.id, { state: "working", reason: null, runId: null, messageId: m1 });
-    // Asked again of another agent: the newer message owns the work now.
-    await set(askedAgain.id, { state: "working", reason: null, runId: null, messageId: "msg_newer" });
-    await set(idle.id, { state: "idle", reason: null, runId: "run_old", messageId: m3 });
-
-    await settleIssueWork(server.deps.db, workspaceId, [m1, m2, m3, plain], {
-      state: "blocked",
-      reason: "budget",
       runId: "run_1",
-    });
-    const work = async (id: string) => (await issueById(server.deps.db, workspaceId, id)).work;
-    expect(await work(working.id)).toEqual({
-      state: "blocked",
+      messageIds: ["msg_1", "msg_2", "msg_3", "msg_plain"],
+      phase: "failed",
       reason: "budget",
-      runId: "run_1",
-      messageId: m1,
     });
-    expect(await work(askedAgain.id)).toEqual({
-      state: "working",
-      reason: null,
+    const stateOf = async (id: string) => {
+      const [row] = await server.deps.db.select().from(issueSessions).where(eq(issueSessions.id, id));
+      return row && { state: row.state, reason: row.reason, runId: row.runId, ended: row.endedAt !== null };
+    };
+    // It ends with the run, which never took it: only an admission ties a session to a run.
+    expect(await stateOf(open)).toEqual({ state: "error", reason: "budget", runId: null, ended: true });
+    expect(await stateOf(replaced)).toEqual({
+      state: "canceled",
+      reason: "replaced",
       runId: null,
-      messageId: "msg_newer",
+      ended: false,
     });
-    expect(await work(idle.id)).toEqual({ state: "idle", reason: null, runId: "run_old", messageId: m3 });
-    // Another workspace's messages don't reach this one's issues.
+    expect(await stateOf(other)).toEqual({ state: "active", reason: null, runId: "run_other", ended: false });
+    // Another workspace's messages don't reach this one's sessions.
     const { workspaceId: ws } = await freshWorkspace("Away");
-    await set(working.id, { state: "working", reason: null, runId: null, messageId: m1 });
-    await settleIssueWork(server.deps.db, ws, [m1], { state: "idle", reason: null, runId: "run_2" });
-    expect((await work(working.id))?.state).toBe("working");
+    const fresh = await session(issue.id, { messageId: "msg_4" });
+    await syncSessions(server.deps, {
+      workspaceId: ws,
+      runId: "run_2",
+      messageIds: ["msg_4"],
+      phase: "done",
+    });
+    expect((await stateOf(fresh))?.state).toBe("pending");
   });
 });
 

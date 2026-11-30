@@ -1,19 +1,40 @@
 // The workspace's issues: a short number per workspace, a board with columns by stage, acceptance criteria,
 // a timeline (comments and events) and notices for whoever is assigned or opened the issue.
-import type { ActorRef, Issue, IssueActivity, IssueColumn, IssueStage } from "@vanr/contract";
+import type { ActorRef, Issue, IssueActivity, IssueColumn, IssueRef, IssueStage, Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
-import { agentChannelsSql, canReadChannel, isChannelMember, readableChannelsSql } from "./channels";
+import {
+  agentChannelsSql,
+  canReadChannel,
+  channelInWorkspace,
+  isChannelMember,
+  readableChannelsSql,
+} from "./channels";
 import type { AppDeps } from "./context";
 import { HttpError, notFound } from "./http";
+import { patchFields } from "./issue-fields";
+import { latestSessions, seesSessionSpend } from "./issue-sessions";
 import { log } from "./logger";
 import { notify } from "./notifications";
 import { fireRoutineEvent } from "./routines";
 import { reindex } from "./search-index";
 
-const { issues, boardColumns, issueTimeline, debates, messages, channels, members, agents, files } = schema;
+const {
+  issues,
+  boardColumns,
+  issueTimeline,
+  issueBlocks,
+  issueSessions,
+  debates,
+  messages,
+  channels,
+  channelMemberships,
+  members,
+  agents,
+  files,
+} = schema;
 export type IssueRow = typeof issues.$inferSelect;
 type ColumnRow = typeof boardColumns.$inferSelect;
 type TimelineValues = typeof issueTimeline.$inferInsert;
@@ -32,6 +53,7 @@ export const toColumn = (r: ColumnRow): IssueColumn => ({
   name: r.name,
   stage: r.stage,
   position: r.position,
+  agentId: r.agentId,
 });
 
 /** The workspace's columns in board order. A new workspace gets one column per stage (empty name = the stage's name). */
@@ -128,18 +150,23 @@ export function addColumn(
   });
 }
 
-/** Renames a column and/or moves it to `index`; it only moves inside its own stage (the board stays grouped). */
+/**
+ * Renames a column, sets its agent (checked by the caller) and/or moves it to `index`; it only moves inside its
+ * own stage (the board stays grouped).
+ */
 export function changeColumn(
   db: Db,
   workspaceId: string,
   columnId: string,
-  input: { name?: string; index?: number },
+  input: { name?: string; index?: number; agentId?: string | null },
 ): Promise<ColumnRow[]> {
   return changeColumns(db, workspaceId, async (tx, cols) => {
     const col = cols.find((x) => x.id === columnId);
     if (!col) throw notFound("Column not found");
     if (input.name !== undefined)
       await tx.update(boardColumns).set({ name: input.name }).where(eq(boardColumns.id, col.id));
+    if (input.agentId !== undefined)
+      await tx.update(boardColumns).set({ agentId: input.agentId }).where(eq(boardColumns.id, col.id));
     if (input.index !== undefined) {
       const ordered = cols.filter((x) => x.id !== col.id);
       const first = cols.findIndex((x) => x.stage === col.stage);
@@ -189,8 +216,8 @@ export function deleteColumn(
   );
 }
 
-/** Who is looking at issues: a person of the workspace. */
-export type IssueViewer = { workspaceId: string; userId: string };
+/** A person reading issues; with the role, whether they see what the agents' sessions spent. */
+export type IssueViewer = { workspaceId: string; userId: string; role?: Role };
 
 /**
  * Who reads issues: a person, an agent, or an agent for a person (a run), who then sees only what both see, as
@@ -216,7 +243,11 @@ export function visibleIssuesSql(reader: IssueReader): SQL {
 }
 
 /** Whether the reader sees this issue (the same rule as `visibleIssuesSql`, for one row already read). */
-export async function seesIssue(db: Db, row: IssueRow, reader: IssueReader): Promise<boolean> {
+export async function seesIssue(
+  db: Db,
+  row: Pick<IssueRow, "workspaceId" | "channelId">,
+  reader: IssueReader,
+): Promise<boolean> {
   if (row.channelId === null) return true;
   if (row.workspaceId !== reader.workspaceId || (!reader.userId && !reader.agentId)) return false;
   const { channelId } = row;
@@ -263,32 +294,63 @@ const issueSource = z.object({
   kind: z.enum(["agent", "debate", "manual", "message"]),
   id: z.string().optional(),
 });
-/** The agent's work on the issue, as saved (`work`). */
-const savedWork = z.object({
-  state: z.enum(["blocked", "idle", "working"]),
-  reason: z.string().nullable(),
-  runId: z.string().nullable(),
-});
 /** The debate's origin, as saved: only the issue it was opened from matters here. */
 const debateOrigin = z.object({ issueId: z.string() });
 
-/** The issues in the API's shape for the person, with the stage, the sub-issues they see and the linked debates. */
-export async function toIssues(db: Db, viewer: IssueViewer, rows: IssueRow[]): Promise<Issue[]> {
+/**
+ * The assignee and the delegate: the assignee is always a person. An issue from before the delegate existed,
+ * with an agent as its assignee, reads that agent as the delegate.
+ */
+export function peopleOf(r: Pick<IssueRow, "assignee" | "delegate">): {
+  assignee: ActorRef | null;
+  delegate: ActorRef | null;
+} {
+  const legacy = r.assignee?.type === "agent" ? r.assignee : null;
+  return {
+    assignee: r.assignee?.type === "person" ? r.assignee : null,
+    delegate: r.delegate ?? legacy,
+  };
+}
+
+/**
+ * The issues in the API's shape for the person, with the stage, the parent, the sub-issues and blockers they
+ * see, the latest session and the linked debates. An issue of a channel the person doesn't read never shows,
+ * not even its title, as a parent, a sub-issue or a blocker.
+ */
+export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRow[]): Promise<Issue[]> {
   if (rows.length === 0) return [];
+  const { db } = deps;
   const { workspaceId } = viewer;
   const cols = new Map((await columnsOf(db, workspaceId)).map((c) => [c.id, c]));
   const ids = rows.map((r) => r.id);
+  const seen = and(eq(issues.workspaceId, workspaceId), visibleIssuesSql(viewer));
+  const brief = { id: issues.id, number: issues.number, title: issues.title, columnId: issues.columnId };
   const children = await db
-    .select({
-      id: issues.id,
-      number: issues.number,
-      title: issues.title,
-      columnId: issues.columnId,
-      parentId: issues.parentId,
-    })
+    .select({ ...brief, parentId: issues.parentId })
     .from(issues)
-    .where(and(eq(issues.workspaceId, workspaceId), inArray(issues.parentId, ids), visibleIssuesSql(viewer)));
-  const linked = await db
+    .where(and(seen, inArray(issues.parentId, ids)));
+  const parentIds = [...new Set(rows.flatMap((r) => (r.parentId ? [r.parentId] : [])))];
+  const parents = parentIds.length
+    ? await db
+        .select(brief)
+        .from(issues)
+        .where(and(seen, inArray(issues.id, parentIds)))
+    : [];
+  const links = await db
+    .select({ blockerId: issueBlocks.blockerId, blockedId: issueBlocks.blockedId })
+    .from(issueBlocks)
+    .where(or(inArray(issueBlocks.blockerId, ids), inArray(issueBlocks.blockedId, ids)));
+  const linkedIds = [...new Set(links.flatMap((l) => [l.blockerId, l.blockedId]))];
+  const linked = new Map(
+    (linkedIds.length
+      ? await db
+          .select(brief)
+          .from(issues)
+          .where(and(seen, inArray(issues.id, linkedIds)))
+      : []
+    ).map((x) => [x.id, x]),
+  );
+  const debatesLinked = await db
     .select({
       id: debates.id,
       title: debates.title,
@@ -300,21 +362,33 @@ export async function toIssues(db: Db, viewer: IssueViewer, rows: IssueRow[]): P
       and(
         eq(debates.workspaceId, workspaceId),
         sql`(jsonb_array_length(${debates.issueIds}) > 0 or ${debates.origin}->>'issueId' is not null)`,
-        // The whole workspace sees the issue (and it goes to everyone over the socket): a debate of a private
-        // channel doesn't show on it, not even its title.
+        // A debate of a private channel doesn't show on the issue, not even its title.
         sql`(${debates.channelId} is null or ${debates.channelId} in (
           select ${channels.id} from ${channels}
           where ${channels.kind} = 'channel' and ${channels.visibility} = 'public'))`,
       ),
     );
+  const sessions = await latestSessions(deps, rows, seesSessionSpend(viewer));
   const originIssue = (origin: unknown) => {
     const parsed = debateOrigin.safeParse(origin);
     return parsed.success ? parsed.data.issueId : null;
   };
   const stageOf = (columnId: string): IssueStage => cols.get(columnId)?.stage ?? "todo";
+  const ref = (x: { id: string; number: number; title: string; columnId: string }): IssueRef => ({
+    id: x.id,
+    number: x.number,
+    title: x.title,
+    status: stageOf(x.columnId),
+  });
+  const refs = (list: string[]) =>
+    list.flatMap((id) => {
+      const x = linked.get(id);
+      return x ? [ref(x)] : [];
+    });
   return rows.map((r) => {
     const source = issueSource.safeParse(r.source);
-    const work = savedWork.safeParse(r.work);
+    const session = sessions.get(r.id) ?? null;
+    const parent = r.parentId ? parents.find((p) => p.id === r.parentId) : undefined;
     return {
       id: r.id,
       number: r.number,
@@ -325,7 +399,15 @@ export async function toIssues(db: Db, viewer: IssueViewer, rows: IssueRow[]): P
       columnId: r.columnId,
       boardPosition: r.boardPosition,
       priority: r.priority,
-      assignee: r.assignee ?? null,
+      ...peopleOf(r),
+      delegation: r.delegation ?? null,
+      sessionCapUsd: r.sessionCapUsd,
+      fields: r.fields,
+      triage: r.triage ?? null,
+      session,
+      parent: parent ? { id: parent.id, number: parent.number, title: parent.title } : null,
+      blockedBy: refs(links.filter((l) => l.blockedId === r.id).map((l) => l.blockerId)),
+      blocks: refs(links.filter((l) => l.blockerId === r.id).map((l) => l.blockedId)),
       createdBy: r.createdBy,
       createdAt: r.createdAt.toISOString(),
       updatedAt: r.updatedAt.toISOString(),
@@ -335,21 +417,121 @@ export async function toIssues(db: Db, viewer: IssueViewer, rows: IssueRow[]): P
       channelId: r.channelId,
       pullRequests: r.pullRequests,
       files: r.fileIds,
-      subIssues: children
-        .filter((ch) => ch.parentId === r.id)
-        .map((ch) => ({ id: ch.id, number: ch.number, title: ch.title, status: stageOf(ch.columnId) })),
-      debates: linked
+      subIssues: children.filter((ch) => ch.parentId === r.id).map(ref),
+      debates: debatesLinked
         .filter((d) => d.issueIds.includes(r.id) || originIssue(d.origin) === r.id)
         .map((d) => ({ id: d.id, title: d.title })),
-      work: work.success ? work.data : null,
+      work: workOf(session),
     };
   });
 }
 
-export async function toIssue(db: Db, viewer: IssueViewer, row: IssueRow): Promise<Issue> {
-  const [issue] = await toIssues(db, viewer, [row]);
+/** The older summary of the agent's work (the `work` field), from the latest session. */
+function workOf(session: Issue["session"]): Issue["work"] {
+  if (!session) return null;
+  const s = session.state;
+  if (s === "pending" || s === "active" || s === "awaiting_input")
+    return { state: "working", reason: null, runId: session.runId };
+  if (s === "complete" || s === "canceled") return { state: "idle", reason: null, runId: session.runId };
+  return { state: "blocked", reason: session.reason ?? s, runId: session.runId };
+}
+
+export async function toIssue(deps: AppDeps, viewer: IssueViewer, row: IssueRow): Promise<Issue> {
+  const [issue] = await toIssues(deps, viewer, [row]);
   if (!issue) throw new Error("toIssues returned nothing");
   return issue;
+}
+
+/**
+ * Tells whoever sees the issue that it changed (`issue.updated`, the id only: each one reads it again through
+ * their own scoped read). An issue of no channel or of a public one goes to the workspace; one of a private
+ * channel or a DM goes only to the people in it, so a member outside it, or one who left, hears nothing.
+ */
+export async function publishIssue(deps: AppDeps, issueId: string): Promise<void> {
+  const [row] = await deps.db
+    .select({ workspaceId: issues.workspaceId, channelId: issues.channelId })
+    .from(issues)
+    .where(eq(issues.id, issueId));
+  if (!row) return;
+  const event = { type: "issue.updated", issueId };
+  const channel = row.channelId ? await channelInWorkspace(deps.db, row.workspaceId, row.channelId) : null;
+  if (!row.channelId || (channel?.kind === "channel" && channel.visibility === "public")) {
+    deps.hub.toWorkspace(row.workspaceId, event);
+    return;
+  }
+  if (!channel) return;
+  const people = await deps.db
+    .select({ userId: channelMemberships.memberId })
+    .from(channelMemberships)
+    .where(and(eq(channelMemberships.channelId, channel.id), eq(channelMemberships.memberType, "person")));
+  for (const p of people) deps.hub.toUser(row.workspaceId, p.userId, event);
+}
+
+/**
+ * The issue's parent: of the same workspace, seen by the person, not the issue itself and with no cycle (the
+ * parent can't descend from it).
+ */
+export async function checkParent(db: Db, viewer: IssueReader, parentId: string): Promise<void> {
+  await issueSeenBy(db, viewer, parentId).catch((err: unknown) => {
+    throw err instanceof HttpError && err.status === 404 ? notFound("Parent issue not found") : err;
+  });
+}
+
+/**
+ * Putting `issueId` under `parentId` mustn't close a loop. Under the workspace's lock on parents, two moves at the
+ * same time (A under B, B under A) run one after the other, and the second one sees the first.
+ */
+async function refuseParentCycle(tx: Tx, workspaceId: string, issueId: string, parentId: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-parents:${workspaceId}`}))`);
+  const seen = new Set<string>();
+  let cursor: string | null = parentId;
+  while (cursor) {
+    if (cursor === issueId || seen.has(cursor))
+      throw new HttpError(400, "issue.parent_cycle", "An issue can't be under itself");
+    seen.add(cursor);
+    const [up] = await tx.select({ parentId: issues.parentId }).from(issues).where(eq(issues.id, cursor));
+    cursor = up?.parentId ?? null;
+  }
+}
+
+/**
+ * `blockerId` blocks `blockedId`. A cycle (A blocks B that blocks A, directly or through others) is refused:
+ * under the workspace's lock, two writes at the same time don't close the cycle together.
+ */
+export async function addBlock(
+  db: Db,
+  workspaceId: string,
+  blockerId: string,
+  blockedId: string,
+  by: ActorRef,
+): Promise<boolean> {
+  if (blockerId === blockedId) throw new HttpError(400, "issue.block_cycle", "An issue can't block itself");
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-blocks:${workspaceId}`}))`);
+    const seen = new Set<string>([blockerId]);
+    let frontier = [blockerId];
+    while (frontier.length) {
+      const up = await tx
+        .select({ id: issueBlocks.blockerId })
+        .from(issueBlocks)
+        .where(inArray(issueBlocks.blockedId, frontier));
+      frontier = [];
+      for (const { id } of up) {
+        if (id === blockedId)
+          throw new HttpError(400, "issue.block_cycle", "That would make a blocking loop");
+        if (!seen.has(id)) {
+          seen.add(id);
+          frontier.push(id);
+        }
+      }
+    }
+    const added = await tx
+      .insert(issueBlocks)
+      .values({ workspaceId, blockerId, blockedId, createdBy: by })
+      .onConflictDoNothing()
+      .returning({ id: issueBlocks.blockerId });
+    return added.length > 0;
+  });
 }
 
 export function toActivity(r: typeof issueTimeline.$inferSelect): IssueActivity {
@@ -400,6 +582,10 @@ interface NewIssue {
   description?: string;
   criteria?: string[];
   assignee?: ActorRef | null;
+  delegate?: ActorRef | null;
+  delegation?: Record<string, string> | null;
+  sessionCapUsd?: number | null;
+  fields?: Record<string, string | number | boolean>;
   priority?: IssueRow["priority"];
   dueDate?: string | null;
   labels?: string[];
@@ -424,6 +610,7 @@ interface Links {
   channelId?: string | null;
   parentId?: string | null;
   assignee?: ActorRef | null;
+  delegate?: ActorRef | null;
   source?: Issue["source"];
   fileIds?: string[];
 }
@@ -461,23 +648,24 @@ async function checkLinks(tx: Tx, workspaceId: string, links: Links): Promise<vo
         .where(and(eq(issues.id, links.parentId), eq(issues.workspaceId, workspaceId))),
       "Issue",
     );
-  const a = links.assignee;
-  if (a?.type === "person")
-    await one(
-      tx
-        .select({ id: members.userId })
-        .from(members)
-        .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, a.id))),
-      "Member",
-    );
-  if (a?.type === "agent")
-    await one(
-      tx
-        .select({ id: agents.id })
-        .from(agents)
-        .where(and(eq(agents.id, a.id), eq(agents.workspaceId, workspaceId), isNull(agents.archivedAt))),
-      "Agent",
-    );
+  for (const a of [links.assignee, links.delegate]) {
+    if (a?.type === "person")
+      await one(
+        tx
+          .select({ id: members.userId })
+          .from(members)
+          .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, a.id))),
+        "Member",
+      );
+    if (a?.type === "agent")
+      await one(
+        tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.id, a.id), eq(agents.workspaceId, workspaceId), isNull(agents.archivedAt))),
+        "Agent",
+      );
+  }
   const src = links.source;
   if (src?.id && src.kind === "agent")
     await one(
@@ -608,6 +796,7 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
       channelId: input.channelId,
       parentId: input.parentId,
       assignee: input.assignee,
+      delegate: input.delegate,
       source: input.source,
     });
     const position = await placeIn(tx, column.id, null);
@@ -624,6 +813,10 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
         boardPosition: position,
         priority: input.priority ?? "none",
         assignee: input.assignee ?? null,
+        delegate: input.delegate ?? null,
+        delegation: input.delegation ?? null,
+        sessionCapUsd: input.sessionCapUsd ?? null,
+        fields: input.fields ?? {},
         createdBy: input.author,
         dueDate: input.dueDate ?? null,
         labels: input.labels ?? [],
@@ -646,6 +839,7 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
     return inserted;
   });
   if (row.assignee) await notifyAssigned(deps, row, input.author);
+  await publishIssue(deps, row.id);
   await reindex(deps, { kind: "issue", id: row.id });
   await issueCreated(deps, row, input.author);
   return row;
@@ -681,7 +875,7 @@ export async function setCriterion(
   by: ActorRef,
 ): Promise<IssueRow> {
   const at = deps.now();
-  return deps.db.transaction(async (tx) => {
+  const result = await deps.db.transaction(async (tx) => {
     const [current] = await tx
       .select()
       .from(issues)
@@ -708,6 +902,62 @@ export async function setCriterion(
     );
     return updated;
   });
+  await publishIssue(deps, row.id);
+  return result;
+}
+
+/**
+ * Replaces the whole list of criteria: one with an `id` keeps its check mark (and its evidence, unless its text
+ * changed: the check was of the old text); one without is born unchecked. Read again under the row lock, as
+ * `setCriterion`, so a check made meanwhile isn't lost.
+ */
+export async function setCriteria(
+  deps: AppDeps,
+  row: IssueRow,
+  list: { id?: string; text: string }[],
+  by: ActorRef,
+): Promise<IssueRow> {
+  const at = deps.now();
+  const result = await deps.db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(issues)
+      .where(and(eq(issues.id, row.id), eq(issues.workspaceId, row.workspaceId)))
+      .for("no key update");
+    if (!current) throw notFound("Issue not found");
+    const old = new Map(current.criteria.map((x) => [x.id, x]));
+    const taken = new Set<string>();
+    const next = list.map((x) => {
+      const prev = x.id ? old.get(x.id) : undefined;
+      if (x.id && !prev) throw notFound("Criterion not found");
+      if (prev && taken.has(prev.id))
+        throw new HttpError(400, "issue.criterion_twice", "A criterion appears twice");
+      if (!prev) return { id: newId("crit"), text: x.text, done: false };
+      taken.add(prev.id);
+      if (prev.text === x.text) return prev;
+      const { check: _old, ...rest } = prev;
+      return { ...rest, text: x.text };
+    });
+    if (JSON.stringify(next) === JSON.stringify(current.criteria)) return current;
+    const [updated] = await tx
+      .update(issues)
+      .set({ criteria: next, updatedAt: at })
+      .where(eq(issues.id, current.id))
+      .returning();
+    if (!updated) throw notFound("Issue not found");
+    await tx.insert(issueTimeline).values(
+      eventValues(at, {
+        issueId: current.id,
+        author: by,
+        event: "criteria",
+        text: "edited the acceptance criteria",
+        vars: { count: next.length },
+      }),
+    );
+    return updated;
+  });
+  await publishIssue(deps, row.id);
+  return result;
 }
 
 /** A comment on the timeline (with the files it attaches, already checked) and a notice to whoever follows the issue. */
@@ -739,6 +989,10 @@ export async function addComment(
   // post the comment twice).
   await notifyComment(deps, row, by, input.text).catch((err) =>
     log.error("issue.comment_notify_failed", { issueId: row.id, err }),
+  );
+  // The comment is saved: a failed live update doesn't turn it into an error the person would post again.
+  await publishIssue(deps, row.id).catch((err) =>
+    log.error("issue.publish_failed", { issueId: row.id, err }),
   );
   return toActivity(act);
 }
@@ -812,11 +1066,21 @@ export interface IssueChange {
   /** Right under this issue of the column (null: on top); the server works out the position. */
   after?: string | null;
   assignee?: ActorRef | null;
+  delegate?: ActorRef | null;
+  delegation?: Record<string, string> | null;
+  sessionCapUsd?: number | null;
+  /**
+   * Field values to set (`null` clears one), already checked (`checkFieldPatch`), with the fields' names for the
+   * timeline. They go over the values as they are under the row's lock, so two edits of different fields both stay.
+   */
+  fieldPatch?: { values: Record<string, string | number | boolean | null>; names: Record<string, string> };
+  parentId?: string | null;
   priority?: IssueRow["priority"];
   dueDate?: string | null;
   labels?: string[];
   pullRequests?: string[];
   fileIds?: string[];
+  triage?: IssueRow["triage"];
 }
 
 const sameActor = (a: ActorRef | null | undefined, b: ActorRef | null | undefined) =>
@@ -836,11 +1100,13 @@ export async function updateIssue(
   row: IssueRow,
   change: IssueChange,
   by: ActorRef,
+  /** Runs in the edit's transaction, on the row as written and as it was: what it throws rolls the edit back. */
+  within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>,
 ): Promise<IssueRow> {
   const { db } = deps;
   const cols = await columnsOf(db, row.workspaceId);
   const at = deps.now();
-  const { after, ...fields } = change;
+  const { after, fieldPatch, ...fields } = change;
   const places = change.columnId !== undefined || change.boardPosition !== undefined || after !== undefined;
   const { before, updated, progress } = await db.transaction(async (tx) => {
     if (places) await lockBoard(tx, row.workspaceId);
@@ -850,9 +1116,12 @@ export async function updateIssue(
       .where(and(eq(issues.id, row.id), eq(issues.workspaceId, row.workspaceId)))
       .for("no key update");
     if (!current) throw notFound("Issue not found");
+    if (change.parentId) await refuseParentCycle(tx, current.workspaceId, current.id, change.parentId);
     await checkLinks(tx, current.workspaceId, {
       columnId: change.columnId,
       assignee: change.assignee,
+      delegate: change.delegate,
+      parentId: change.parentId,
       fileIds: change.fileIds,
     });
     const columnId = change.columnId ?? current.columnId;
@@ -865,9 +1134,33 @@ export async function updateIssue(
     const staysPut = columnId === current.columnId && spot === undefined;
     const boardPosition =
       places && !staysPut ? await placeIn(tx, columnId, current.id, spot) : current.boardPosition;
+    // An issue from before the delegate kept its agent in the assignee's place: a new assignee moves that
+    // agent to the delegate instead of dropping it.
+    const keeps =
+      change.assignee !== undefined &&
+      change.delegate === undefined &&
+      current.delegate === null &&
+      current.assignee?.type === "agent"
+        ? { delegate: current.assignee }
+        : {};
+    const values = fieldPatch && patchFields(current.fields, fieldPatch.values);
+    const fieldNames = fieldPatch
+      ? Object.keys(fieldPatch.values)
+          .filter((id) => current.fields[id] !== values?.[id])
+          .map((id) => fieldPatch.names[id] ?? id)
+      : [];
     const [next] = await tx
       .update(issues)
-      .set({ ...fields, columnId, boardPosition, updatedAt: at })
+      .set({
+        ...fields,
+        ...(values ? { fields: values } : {}),
+        ...keeps,
+        // Every write of the delegate (the same agent again too) is a new delegation: the session goes with it.
+        ...(change.delegate !== undefined ? { delegationRev: current.delegationRev + 1 } : {}),
+        columnId,
+        boardPosition,
+        updatedAt: at,
+      })
       .where(eq(issues.id, current.id))
       .returning();
     if (!next) throw notFound("Issue not found");
@@ -897,6 +1190,40 @@ export async function updateIssue(
         log("assigned", "changed the assignee", { type: change.assignee.type, id: change.assignee.id });
       else log("unassigned", "removed the assignee");
     }
+    const before = peopleOf(current).delegate;
+    if (change.delegate !== undefined && !sameActor(change.delegate, before)) {
+      if (change.delegate)
+        log("delegated", "delegated the issue to an agent", {
+          type: change.delegate.type,
+          id: change.delegate.id,
+        });
+      else log("undelegated", "took the issue back from the agent");
+    }
+    if (
+      change.delegation !== undefined &&
+      JSON.stringify(change.delegation) !== JSON.stringify(current.delegation ?? null)
+    )
+      log("delegation", "changed the delegation limit");
+    for (const name of fieldNames) log("field", `changed ${name}`, { name });
+    if (change.sessionCapUsd !== undefined && change.sessionCapUsd !== current.sessionCapUsd) {
+      log(
+        "session_cap",
+        change.sessionCapUsd === null
+          ? "removed the spending cap per session"
+          : `set the spending cap per session to US$ ${change.sessionCapUsd}`,
+        { value: change.sessionCapUsd ?? "" },
+      );
+      // The open session takes the new cap from its next model call on.
+      await tx
+        .update(issueSessions)
+        .set({ capUsd: change.sessionCapUsd })
+        .where(and(eq(issueSessions.issueId, current.id), isNull(issueSessions.endedAt)));
+    }
+    if (change.parentId !== undefined && change.parentId !== current.parentId)
+      log(
+        change.parentId ? "parent" : "unparent",
+        change.parentId ? "moved under another issue" : "made it a top issue",
+      );
     if (change.priority !== undefined && change.priority !== current.priority)
       log("priority", `set priority to ${change.priority}`, { from: current.priority, to: change.priority });
     if (change.dueDate !== undefined && change.dueDate !== current.dueDate)
@@ -905,50 +1232,21 @@ export async function updateIssue(
       });
     if (change.labels !== undefined && change.labels.join("\u0000") !== current.labels.join("\u0000"))
       log("labels", "changed the labels", { labels: change.labels.join(", ") });
+    if (change.triage && change.triage.state !== current.triage?.state)
+      log(
+        change.triage.state === "accepted" ? "triage_accepted" : "triage_dismissed",
+        change.triage.state === "accepted"
+          ? "accepted the triage suggestion"
+          : "dismissed the triage suggestion",
+      );
     if (events.length > 0) await tx.insert(issueTimeline).values(events);
+    if (within) await within(tx, next, current);
     return { before: current, updated: next, progress: moved };
   });
   if (progress) await notifyProgress(deps, updated, by, progress.from, progress.to);
   if (change.assignee !== undefined && !sameActor(change.assignee, before.assignee))
     await notifyAssigned(deps, updated, by);
+  await publishIssue(deps, updated.id);
   await reindex(deps, { kind: "issue", id: updated.id });
   return updated;
-}
-
-/** The issue an "Ask an agent" message asked to work on (`meta.workedIssue`), as saved. */
-const workedIssueMeta = z.object({ workedIssue: z.object({ issueId: z.string() }) });
-
-/**
- * End of the work asked with "Ask an agent" (`meta.workedIssue` on the request's message): when the run that
- * served the message ends, the issue leaves "working"; if the agent didn't even start (budget, personal plan,
- * audience), the run failed or the server went down in the middle, it stays "blocked" with the reason. It only
- * touches an issue still "working" for the same message: a request asked again of another agent isn't closed by
- * the old run.
- */
-export async function settleIssueWork(
-  db: Db,
-  workspaceId: string,
-  messageIds: readonly string[],
-  next: { state: "idle" | "blocked"; reason: string | null; runId: string | null },
-): Promise<void> {
-  if (messageIds.length === 0) return;
-  const rows = await db
-    .select({ id: messages.id, meta: messages.meta })
-    .from(messages)
-    .where(and(eq(messages.workspaceId, workspaceId), inArray(messages.id, [...messageIds])));
-  for (const r of rows) {
-    const meta = workedIssueMeta.safeParse(r.meta);
-    if (!meta.success) continue;
-    await db
-      .update(issues)
-      .set({ work: { ...next, messageId: r.id } })
-      .where(
-        and(
-          eq(issues.workspaceId, workspaceId),
-          eq(issues.id, meta.data.workedIssue.issueId),
-          sql`${issues.work}->>'state' = 'working'`,
-          sql`coalesce(${issues.work}->>'messageId', ${r.id}) = ${r.id}`,
-        ),
-      );
-  }
 }

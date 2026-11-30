@@ -55,6 +55,7 @@
     "identity.exists",
     "identity.unknown_channel",
     "issue.created",
+    "issue.updated",
     "issue_column.list_updated",
     "issues.activityText.created",
     "item.completed",

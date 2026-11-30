@@ -49,7 +49,13 @@ export type ModelContent =
       /** Search results that go along with the text (the `search` tool). */
       searchResults?: SearchResultBlock[];
     }
-  | SearchResultBlock;
+  | SearchResultBlock
+  /** An image in the person's request (the screenshot behind a criterion's evidence), in base64. */
+  | { type: "image"; mediaType: ImageMediaType; data: string };
+
+/** The image types the API takes. */
+export const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
+export type ImageMediaType = (typeof IMAGE_MEDIA_TYPES)[number];
 
 export interface ModelMessage {
   role: "user" | "assistant";
