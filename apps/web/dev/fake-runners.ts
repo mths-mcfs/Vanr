@@ -33,6 +33,8 @@ export class FakeRunners {
   domains: T.NetworkRequest[] = [];
   browser = new Map<string, T.AgentBrowserSettings>();
   interventions: T.BrowserIntervention[] = [];
+  /** The agents' browser steps, newest first. */
+  browserLog: T.BrowserLogEntry[] = [];
   /** Agents whose browser was closed, in order. */
   readonly stopped: string[] = [];
 
@@ -46,6 +48,7 @@ export class FakeRunners {
     this.domains = [];
     this.browser = new Map();
     this.interventions = [];
+    this.browserLog = [];
   }
 
   seed(): void {
@@ -389,27 +392,65 @@ export class FakeRunners {
           instructions: "",
           kind: "intervention",
           note: null,
+          reason: null,
           runnerId: this.targets.get(agent.id) ?? null,
           status: "active",
+          takenAt: at.toISOString(),
           targetUserId: scope.user.id,
           url: null,
         };
         this.interventions.push(started);
         return reply(200, started);
       }),
-      completeBrowserIntervention: within((scope, params) => {
+      controlBrowserIntervention: within((scope, params) => {
         const found = this.interventions.find((each) => each.id === text(params.interventionId));
         if (found === undefined) return fail(404, "not_found", "Not found");
-        if (found.controllingUserId !== scope.user.id) return forbidden();
-        found.status = "done";
-        found.handledAt = this.host.now().toISOString();
+        if (found.status === "active" && found.controllingUserId === scope.user.id) return reply(200, found);
+        if (found.status !== "pending") return fail(409, "browser.intervention_closed", "Already handled");
+        if (found.targetUserId !== null && found.targetUserId !== scope.user.id) return forbidden();
+        const at = this.host.now();
+        found.status = "active";
+        found.controllingUserId = scope.user.id;
+        found.takenAt = at.toISOString();
+        found.expiresAt = new Date(at.getTime() + 15 * MINUTE_MS).toISOString();
         return reply(200, found);
+      }),
+      completeBrowserIntervention: within((scope, params) => this.finish(scope, params, "done")),
+      failBrowserIntervention: within((scope, params) => this.finish(scope, params, "failed")),
+      listAgentBrowserLog: withAgent((_scope, agent, params) => {
+        const runId = text(params.runId);
+        // The cursor is the id of the last entry shown: the page goes on with the ones older than it.
+        const cursor = this.browserLog.find((each) => each.id === text(params.before));
+        const limit = Number(params.limit ?? 50);
+        const entries = this.browserLog
+          .filter((each) => each.agentId === agent.id && (runId === undefined || each.runId === runId))
+          .filter(
+            (each) =>
+              cursor === undefined || each.at < cursor.at || (each.at === cursor.at && each.id < cursor.id),
+          )
+          .slice(0, limit);
+        return reply(200, { entries });
       }),
       stopAgentBrowser: withAgent((_scope, agent) => {
         this.stopped.push(agent.id);
         return reply(204, null);
       }),
     };
+  }
+
+  /** Handing the browser back: only whoever drives it, and only while they do. */
+  private finish(scope: Scope, params: Record<string, unknown>, status: "done" | "failed"): FilesReply {
+    const found = this.interventions.find((each) => each.id === text(params.interventionId));
+    if (found === undefined) return fail(404, "not_found", "Not found");
+    if (found.controllingUserId !== scope.user.id) return forbidden();
+    if (found.status !== "active")
+      return fail(409, "browser.intervention_not_taken", "Take over the browser first");
+    found.status = status;
+    found.note = text(params.note) ?? null;
+    found.reason =
+      status === "failed" ? ((text(params.reason) as T.InterventionFailReason) ?? "other") : null;
+    found.handledAt = this.host.now().toISOString();
+    return reply(200, found);
   }
 
   private decide(

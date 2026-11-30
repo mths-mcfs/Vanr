@@ -90,4 +90,25 @@ describe("FrameGate", () => {
     expect(out).toEqual(["a"]);
     expect(clock.pending()).toBe(0);
   });
+
+  test("a held frame that a newer one replaces, or that stop leaves behind, is handed back (its ack)", () => {
+    const clock = fakeClock();
+    const out: string[] = [];
+    const dropped: string[] = [];
+    const gate = new FrameGate<string>(
+      1,
+      (f) => out.push(f),
+      clock,
+      (f) => dropped.push(f),
+    );
+    gate.offer("a");
+    gate.offer("b");
+    gate.offer("c");
+    expect(dropped).toEqual(["b"]);
+    clock.advance(1000);
+    expect(out).toEqual(["a", "c"]);
+    gate.offer("d");
+    gate.stop();
+    expect(dropped).toEqual(["b", "d"]);
+  });
 });

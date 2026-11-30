@@ -51,6 +51,21 @@ const SHOT_TIMEOUT_MS = 5000;
 const DOCUMENTS = [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }];
 const BLOCKED_MAX = 10;
 const DIALOGS_MAX = 5;
+const DIALOG_TYPES = new Set(["alert", "confirm", "prompt", "beforeunload"]);
+/** Over this many bytes waiting on the server's socket, the frame's ack waits (the network can't keep up). */
+const ACK_RETRY_MS = 50;
+const TOUCH = { start: "touchStart", move: "touchMove", end: "touchEnd", cancel: "touchCancel" } as const;
+/**
+ * A watcher's Cmd on a Mac becomes Ctrl on an agent's computer that isn't a Mac: Cmd+A, Cmd+C and Cmd+Z do
+ * what the person expects. Alt=1, Ctrl=2, Meta=4, Shift=8.
+ */
+export function localModifiers(m: number | undefined, platform: string = process.platform): number {
+  const mods = m ?? 0;
+  return platform !== "darwin" && mods & 4 ? (mods & ~4) | 2 : mods;
+}
+/** Windows key code for a letter or digit (Chrome needs it for a shortcut such as Ctrl+A). */
+const virtualKey = (key: string): number | undefined =>
+  /^[a-z0-9]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : undefined;
 /** An action that does not come back (a page in a loop, a dialog nobody answered) releases the browser after this. */
 const OP_TIMEOUT_MS = 55_000;
 const LAUNCH_TIMEOUT_MS = 20_000;
@@ -75,7 +90,25 @@ interface StreamFrame {
   data: string;
   width: number;
   height: number;
+  /** The screencast frame's id: its ack goes out only after the frame went to the server (`ackWhenDrained`). */
+  ack?: number;
 }
+
+type DialogType = "alert" | "confirm" | "prompt" | "beforeunload";
+
+/** A native dialog waiting for the person who drives to answer through the live view. */
+interface PendingDialog {
+  /** The person's answer names the dialog it answers: with two tabs, each can have its own. */
+  id: string;
+  type: DialogType;
+  message: string;
+  defaultPrompt?: string;
+  sessionId: string | undefined;
+  /** The dialog page's site: from a sensitive site, the agent doesn't get the text. */
+  host: string;
+}
+
+let dialogSeq = 0;
 
 interface Session {
   agent: AgentRef;
@@ -83,7 +116,10 @@ interface Session {
   cdp: Cdp;
   pages: Page[];
   active: number;
-  stream: { fps: number; sessionId: string; gate: FrameGate<StreamFrame> } | null;
+  /** `unsent`: the ack of a frame the socket refused, sent when the server starts the stream again. */
+  stream: { fps: number; sessionId: string; gate: FrameGate<StreamFrame>; unsent?: number } | null;
+  /** The server's watch that started the stream last (`live_view.start`'s `view`). */
+  view: number;
   send: (frame: RunnerFrame) => boolean;
   lock: Promise<unknown>;
   /**
@@ -99,6 +135,11 @@ interface Session {
   blocked: BlockedLoad[];
   /** Dialogs the page opened since the last answer to the agent. */
   dialogs: { type: string; message: string }[];
+  /**
+   * Dialogs open while a person drives, in order: they see the first and answer it by its id. Each tab has
+   * at most one.
+   */
+  asking: PendingDialog[];
   /** The signal of the op in progress (its request's); `null` between ops. */
   signal: AbortSignal | null;
   /** The work of aborted ops still settling: no command that acts on the page goes meanwhile. */
@@ -114,6 +155,7 @@ const ACTING = new Set([
   "Input.dispatchMouseEvent",
   "Input.dispatchKeyEvent",
   "Input.insertText",
+  "Input.dispatchTouchEvent",
   "DOM.setFileInputFiles",
   "Runtime.evaluate",
   "Runtime.callFunctionOn",
@@ -214,6 +256,8 @@ const forModel = (url: string): string => {
   }
 };
 
+/** Alt=1, Ctrl=2, Meta/Cmd=4, Shift=8, as in CDP. */
+const modifiers = z.number().int().min(0).max(15).optional();
 const inputEvent = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("mouse"),
@@ -221,7 +265,10 @@ const inputEvent = z.discriminatedUnion("type", [
     x: z.number(),
     y: z.number(),
     button: z.enum(["left", "right", "middle"]).optional(),
+    /** Buttons held (left=1, right=2, middle=4): moving with a button held drags. */
+    buttons: z.number().int().min(0).max(7).optional(),
     clickCount: z.number().int().min(1).max(3).optional(),
+    modifiers,
   }),
   z.object({
     type: z.literal("wheel"),
@@ -229,6 +276,7 @@ const inputEvent = z.discriminatedUnion("type", [
     y: z.number(),
     dx: z.number().default(0),
     dy: z.number(),
+    modifiers,
   }),
   z.object({
     type: z.literal("key"),
@@ -236,6 +284,24 @@ const inputEvent = z.discriminatedUnion("type", [
     key: z.string().max(40),
     code: z.string().max(40).optional(),
     text: z.string().max(4).optional(),
+    modifiers,
+  }),
+  /** A phone's or tablet's touch: end and cancel go without points, as CDP asks. */
+  z.object({
+    type: z.literal("touch"),
+    action: z.enum(["start", "move", "end", "cancel"]),
+    points: z
+      .array(z.object({ x: z.number(), y: z.number(), id: z.number().int().min(0).max(31).optional() }))
+      .max(5)
+      .default([]),
+    modifiers,
+  }),
+  /** The person's answer to the open native dialog (alert, confirm, prompt, leave warning). */
+  z.object({
+    type: z.literal("dialog"),
+    id: z.string().min(1).max(64),
+    accept: z.boolean(),
+    promptText: z.string().max(2000).optional(),
   }),
   z.object({ type: z.literal("text"), text: z.string().max(2000) }),
   /** Address bar of whoever took over control (it goes through the same origin rule and the proxy). */
@@ -265,7 +331,12 @@ const CDP_EVENTS = {
     request: z.object({ url: z.string() }),
     frameId: z.string().optional(),
   }),
-  "Page.javascriptDialogOpening": z.object({ type: maybeString, url: maybeString, message: maybeString }),
+  "Page.javascriptDialogOpening": z.object({
+    type: maybeString,
+    url: maybeString,
+    message: maybeString,
+    defaultPrompt: maybeString,
+  }),
   "Target.attachedToTarget": z.object({
     sessionId: z.string(),
     targetInfo,
@@ -300,6 +371,11 @@ export interface CdpBrowserOptions {
   opTimeoutMs?: number;
   /** Tests: told of each block when it is noted (a signal that it happened, instead of a wait). */
   onBlocked?: (agentId: string, load: BlockedLoad) => void;
+  /**
+   * Bytes waiting on the server's socket. Until they are all written, the frame's ack waits: Chrome stops
+   * producing frames instead of a queue growing on a slow network, and the next frame is the latest.
+   */
+  backlog?: () => number;
 }
 
 export class CdpBrowser implements BrowserDriver {
@@ -328,12 +404,14 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "live_view.stop": {
         const s = this.sessions.get(agent.id);
-        if (s?.stream) await this.stopStream(s, "stopped");
-        return { streaming: false };
+        const { view } = args as OpArgs<"live_view.stop">;
+        // A stop for an older watch came after the next one started: that one keeps streaming.
+        if (s?.stream && (view === undefined || view >= s.view)) await this.stopStream(s, "stopped");
+        return { streaming: !!s?.stream };
       }
       case "browser.policy": {
         const s = this.sessions.get(agent.id);
-        if (s) s.policy = (args as OpArgs<"browser.policy">).policy;
+        if (s) this.setPolicy(s, (args as OpArgs<"browser.policy">).policy);
         return { applied: !!s };
       }
       case "live_view.input": {
@@ -349,7 +427,8 @@ export class CdpBrowser implements BrowserDriver {
         const s = await this.session(agent, send, a.policy);
         // Aborted while the browser started: the stream does not start (the browser stays open).
         if (signal?.aborted) throw canceled();
-        s.policy = a.policy;
+        if (a.view !== undefined) s.view = a.view;
+        this.setPolicy(s, a.policy);
         return this.startStream(s, a.fps);
       }
       case "browser.inspect": {
@@ -380,7 +459,7 @@ export class CdpBrowser implements BrowserDriver {
           if (signal?.aborted) throw canceled();
           // The person took over after the server checked: the action does not happen (the server waits for them to hand it back).
           if (s.policy.driver === "person") throw personDriving();
-          s.policy = policy;
+          this.setPolicy(s, policy);
 
           const work = async () => {
             s.op = policy;
@@ -568,6 +647,7 @@ export class CdpBrowser implements BrowserDriver {
         pages: [],
         active: 0,
         stream: null,
+        view: 0,
         send,
         lock: Promise.resolve(),
         policy,
@@ -576,6 +656,7 @@ export class CdpBrowser implements BrowserDriver {
         frames: new Map(),
         blocked: [],
         dialogs: [],
+        asking: [],
         signal: null,
         unwinding: new Set(),
       };
@@ -677,6 +758,7 @@ export class CdpBrowser implements BrowserDriver {
 
   private detached(s: Session, sessionId: string) {
     s.frames.delete(sessionId);
+    this.dropDialogs(s, sessionId);
     const idx = s.pages.findIndex((p) => p.sessionId === sessionId);
     if (idx < 0) return;
     s.pages.splice(idx, 1);
@@ -732,27 +814,84 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   /**
-   * A native dialog (alert, confirm, prompt, leave warning): the page stops until someone answers, and
-   * with it every following action, even that of the person who took over. The runner answers right away: it accepts the
-   * alert and the leave warning, cancels confirm and prompt (the agent does not confirm what it did not see) and tells
-   * the agent what the dialog said. From a sensitive site, without the text.
+   * A native dialog (alert, confirm, prompt, leave warning): the page stops until someone answers, and with it
+   * every following action. With a person driving, they answer it through the live view: they see the whole
+   * page, sensitive site included, so they see the whole text. With the agent driving, the runner answers
+   * right away (`answerForAgent`).
    */
   private dialog(
     s: Session,
     params: z.output<(typeof CDP_EVENTS)["Page.javascriptDialogOpening"]>,
     sessionId: string | undefined,
   ) {
-    const type = params.type ?? "alert";
-    void s.cdp
-      .send("Page.handleJavaScriptDialog", { accept: type === "alert" || type === "beforeunload" }, sessionId)
-      .catch(() => {});
-    if (s.dialogs.length >= DIALOGS_MAX) return;
+    const raw = params.type ?? "alert";
+    const type: DialogType = DIALOG_TYPES.has(raw) ? (raw as DialogType) : "alert";
     let host = "";
     try {
       host = new URL(params.url ?? "").hostname;
     } catch {}
-    const message = sensitiveCategory(host) ? "" : (params.message ?? "").slice(0, 300);
-    s.dialogs.push({ type, message });
+    if (policyOf(s).driver === "person") {
+      s.asking.push({
+        id: `dlg_${++dialogSeq}`,
+        type,
+        message: (params.message ?? "").slice(0, 1000),
+        ...(type === "prompt" ? { defaultPrompt: (params.defaultPrompt ?? "").slice(0, 1000) } : {}),
+        sessionId,
+        host,
+      });
+      if (s.asking.length === 1) this.showDialog(s);
+      return;
+    }
+    this.answerForAgent(s, type, sensitiveCategory(host) ? "" : (params.message ?? ""), sessionId);
+  }
+
+  /** Shows whoever watches the first dialog in the queue, or none. */
+  private showDialog(s: Session) {
+    // A closing Chrome still reports dialogs after its stream ended: they no longer go out.
+    if (this.sessions.get(s.agent.id) !== s) return;
+    const d = s.asking[0];
+    const dialog = d
+      ? {
+          id: d.id,
+          type: d.type,
+          message: d.message,
+          ...(d.defaultPrompt !== undefined ? { defaultPrompt: d.defaultPrompt } : {}),
+        }
+      : null;
+    s.send({ type: "live_view.dialog", agentId: s.agent.id, dialog });
+  }
+
+  /** That tab's dialog closed (answered, tab closed, the page moved on): it leaves the queue. */
+  private dropDialogs(s: Session, sessionId: string | undefined) {
+    const head = s.asking[0];
+    s.asking = s.asking.filter((d) => d.sessionId !== sessionId);
+    if (s.asking[0] !== head) this.showDialog(s);
+  }
+
+  /**
+   * The runner's answer while the agent drives: it accepts the alert and the leave warning, cancels confirm
+   * and prompt (the agent does not confirm what it did not see) and tells the agent what the dialog said.
+   */
+  private answerForAgent(s: Session, type: string, message: string, sessionId: string | undefined) {
+    void s.cdp
+      .send("Page.handleJavaScriptDialog", { accept: type === "alert" || type === "beforeunload" }, sessionId)
+      .catch(() => {});
+    if (s.dialogs.length >= DIALOGS_MAX) return;
+    s.dialogs.push({ type, message: message.slice(0, 300) });
+  }
+
+  /**
+   * Who drives changed. The person handed back (or the request expired) with a dialog open: the runner
+   * answers it as it would for the agent, or the page would sit waiting for someone who already left.
+   */
+  private setPolicy(s: Session, policy: BrowserPolicy) {
+    s.policy = policy;
+    if (s.asking.length === 0 || policy.driver === "person") return;
+    const left = s.asking;
+    s.asking = [];
+    this.showDialog(s);
+    for (const d of left)
+      this.answerForAgent(s, d.type, sensitiveCategory(d.host) ? "" : d.message, d.sessionId);
   }
 
   private onEvent(
@@ -773,6 +912,9 @@ export class CdpBrowser implements BrowserDriver {
         if (e.success) this.dialog(s, e.data, sessionId);
         return;
       }
+      case "Page.javascriptDialogClosed":
+        this.dropDialogs(s, sessionId);
+        return;
       case "Target.attachedToTarget": {
         const e = CDP_EVENTS[method].safeParse(params);
         if (e.success) void this.attached(s, e.data);
@@ -813,13 +955,11 @@ export class CdpBrowser implements BrowserDriver {
         const e = CDP_EVENTS[method].safeParse(params);
         if (!e.success) return;
         const { metadata } = e.data;
-        void s.cdp
-          .send("Page.screencastFrameAck", { sessionId: e.data.sessionId }, sessionId)
-          .catch(() => {});
         s.stream.gate.offer({
           data: e.data.data,
           width: Math.round(metadata.deviceWidth),
           height: Math.round(metadata.deviceHeight),
+          ack: e.data.sessionId,
         });
         return;
       }
@@ -1448,22 +1588,50 @@ export class CdpBrowser implements BrowserDriver {
     if (s.stream && s.stream.sessionId === sessionId && !force) {
       s.stream.fps = fps;
       s.stream.gate.setFps(fps);
+      // The server may have lost the last dialog frame with a dropped connection: send where it stands.
+      this.showDialog(s);
+      const unsent = s.stream.unsent;
+      s.stream.unsent = undefined;
+      if (unsent !== undefined) this.ackWhenDrained(s, s.stream, unsent);
       return { streaming: true, fps };
     }
     s.stream?.gate.stop();
     // It runs from a timer: without `this.page`, which throws when the tab goes away midway.
-    const gate = new FrameGate<StreamFrame>(fps, (f) =>
-      s.send({
-        type: "live_view.frame",
-        agentId: s.agent.id,
-        ...f,
-        url: (s.pages[s.active] ?? s.pages[0])?.url,
-      }),
+    const gate = new FrameGate<StreamFrame>(
+      fps,
+      ({ ack, ...f }) => {
+        const sent = s.send({
+          type: "live_view.frame",
+          agentId: s.agent.id,
+          ...f,
+          url: (s.pages[s.active] ?? s.pages[0])?.url,
+        });
+        // A stopped gate doesn't emit: the stream now is this gate's. A frame the socket refused keeps its ack.
+        if (ack === undefined || !s.stream) return;
+        if (sent) this.ackWhenDrained(s, s.stream, ack);
+        else s.stream.unsent = ack;
+      },
+      undefined,
+      // A frame that won't go out (replaced by a newer one, or the stream stopped): its ack goes now.
+      ({ ack }) => {
+        if (ack !== undefined)
+          void s.cdp.send("Page.screencastFrameAck", { sessionId: ack }, sessionId).catch(() => {});
+      },
     );
     s.stream = { fps, sessionId, gate };
+    // A dialog waiting for the person since before anyone watched (or before the stream restarted).
+    if (s.asking.length > 0) this.showDialog(s);
     await s.cdp.send(
       "Page.startScreencast",
-      { format: "jpeg", quality: fps > 5 ? 60 : 50, maxWidth: VIEWPORT.width, maxHeight: VIEWPORT.height },
+      {
+        format: "jpeg",
+        quality: fps > 5 ? 60 : 50,
+        maxWidth: VIEWPORT.width,
+        maxHeight: VIEWPORT.height,
+        // One frame in flight at a time; what the page changed while the ack waited goes out once it lands.
+        maxFramesInFlight: 1,
+        sendLastFrame: true,
+      },
       sessionId,
     );
     // The screencast only sends a frame when the page changes: the first one goes out right away, without waiting. The capture
@@ -1477,6 +1645,16 @@ export class CdpBrowser implements BrowserDriver {
       })
       .catch(() => {});
     return { streaming: true, fps };
+  }
+
+  /** The frame's ack once the server's socket wrote everything; a stream that stopped or restarted gets none. */
+  private ackWhenDrained(s: Session, stream: NonNullable<Session["stream"]>, ack: number) {
+    if (s.stream !== stream) return;
+    if ((this.opts.backlog?.() ?? 0) > 0) {
+      setTimeout(() => this.ackWhenDrained(s, stream, ack), ACK_RETRY_MS);
+      return;
+    }
+    void s.cdp.send("Page.screencastFrameAck", { sessionId: ack }, stream.sessionId).catch(() => {});
   }
 
   private async stopStream(s: Session, reason: "stopped" | "closed" | "error") {
@@ -1505,36 +1683,79 @@ export class CdpBrowser implements BrowserDriver {
         // The person goes to any public site; the rule (with the current driver) and the proxy check it.
         if (siteAccess(policyOf(s), url).kind !== "blocked")
           await s.cdp.send("Page.navigate", { url }, sid).catch(() => {});
+      } else if (e.type === "dialog") {
+        const d = s.asking.find((x) => x.id === e.id);
+        if (!d) continue;
+        s.asking = s.asking.filter((x) => x !== d);
+        await s.cdp
+          .send(
+            "Page.handleJavaScriptDialog",
+            {
+              accept: e.accept,
+              ...(d.type === "prompt" && e.accept ? { promptText: e.promptText ?? "" } : {}),
+            },
+            d.sessionId,
+          )
+          .catch(() => {});
+        this.showDialog(s);
       } else if (e.type === "mouse") {
         const type =
           e.action === "move" ? "mouseMoved" : e.action === "down" ? "mousePressed" : "mouseReleased";
+        const held = e.buttons ?? 0;
+        // Moving with a button held drags (select text, a slider, a map): CDP wants the button too.
+        const moving = held & 1 ? "left" : held & 2 ? "right" : held & 4 ? "middle" : "none";
         await s.cdp.send(
           "Input.dispatchMouseEvent",
           {
             type,
             x: e.x,
             y: e.y,
-            button: e.action === "move" ? "none" : (e.button ?? "left"),
+            button: e.action === "move" ? moving : (e.button ?? "left"),
+            ...(e.buttons !== undefined ? { buttons: e.buttons } : {}),
             clickCount: e.clickCount ?? 1,
+            modifiers: localModifiers(e.modifiers),
           },
           sid,
         );
       } else if (e.type === "wheel") {
         await s.cdp.send(
           "Input.dispatchMouseEvent",
-          { type: "mouseWheel", x: e.x, y: e.y, deltaX: e.dx, deltaY: e.dy },
+          {
+            type: "mouseWheel",
+            x: e.x,
+            y: e.y,
+            deltaX: e.dx,
+            deltaY: e.dy,
+            modifiers: localModifiers(e.modifiers),
+          },
+          sid,
+        );
+      } else if (e.type === "touch") {
+        const open = e.action === "start" || e.action === "move";
+        if (open && e.points.length === 0) continue;
+        await s.cdp.send(
+          "Input.dispatchTouchEvent",
+          {
+            type: TOUCH[e.action],
+            touchPoints: open
+              ? e.points.map((p) => ({ x: p.x, y: p.y, ...(p.id !== undefined ? { id: p.id } : {}) }))
+              : [],
+            modifiers: localModifiers(e.modifiers),
+          },
           sid,
         );
       } else if (e.type === "key") {
         const k = KEYS[e.key];
+        const vk = k?.vk ?? virtualKey(e.key);
         await s.cdp.send(
           "Input.dispatchKeyEvent",
           {
             type: e.action === "up" ? "keyUp" : e.text ? "keyDown" : "rawKeyDown",
             key: e.key,
             code: e.code ?? k?.code ?? "",
-            ...(k ? { windowsVirtualKeyCode: k.vk } : {}),
+            ...(vk ? { windowsVirtualKeyCode: vk } : {}),
             ...(e.action === "down" && e.text ? { text: e.text } : {}),
+            modifiers: localModifiers(e.modifiers),
           },
           sid,
         );

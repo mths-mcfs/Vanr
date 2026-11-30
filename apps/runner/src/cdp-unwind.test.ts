@@ -163,3 +163,39 @@ test.each([
   else await expect(result).resolves.toBeUndefined();
   expect(sent).toEqual([...keys]);
 });
+
+test("a dialog Chrome reports while it closes doesn't go out after the stream's end", async () => {
+  const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
+  const agent = { id: "agt_0000000012345678", handle: "lia" };
+  const sent: string[] = [];
+  let close: () => void = () => {};
+  const closing = new Promise<void>((r) => {
+    close = r;
+  });
+  const session = {
+    agent,
+    policy: { driver: "person" },
+    asking: [],
+    stream: { fps: 15, sessionId: "s", gate: { stop: () => {} } },
+    send: (f: { type: string }) => sent.push(f.type) > 0,
+    cdp: { send: async (method: string) => (method === "Browser.close" ? closing : {}), close: () => {} },
+    guard: { close: () => {} },
+    proc: { kill: () => {}, once: () => {} },
+  };
+  Object.assign(b, { sessions: new Map([[agent.id, session]]), starting: new Map() });
+  const closed = (Reflect.get(b, "closeSession") as (...a: unknown[]) => Promise<void>).call(
+    b,
+    agent.id,
+    "closed",
+  );
+  while (sent.length === 0) await Promise.resolve();
+  const onEvent = Reflect.get(b, "onEvent") as (...a: unknown[]) => void;
+  onEvent.call(b, session, "Page.javascriptDialogOpening", {
+    type: "confirm",
+    message: "late",
+    url: "https://a.test/",
+  });
+  close();
+  await closed;
+  expect(sent).toEqual(["live_view.stream_ended"]);
+});

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import type { BrowserIntervention } from "@vanr/contract";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
 const tab = (agentId: string) => `/workspace/workspace_birchwood/agents/${agentId}?tab=environment`;
@@ -111,8 +112,241 @@ describe("the agent's environment", () => {
     expect(await screen.findByText("Nobody is driving the agent's browser.")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Take over the browser" }));
     expect(await screen.findByText("You are driving the agent's browser.")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "Give control back" }));
+    expect(await screen.findByText(/minutes? left to hand it back/)).toBeDefined();
+    // Whoever drives can also end the browser session without handing back first.
+    expect(screen.getByRole("button", { name: "End the browser session" })).toBeDefined();
+    await app.user.type(screen.getByRole("textbox", { name: "Note for Scout (optional)" }), "Signed in");
+    await app.user.click(screen.getByRole("button", { name: "Done, hand it back" }));
     expect(await screen.findByText("Nobody is driving the agent's browser.")).toBeDefined();
+    const [done] = app.server.runnerWork.interventions;
+    expect([done?.status, done?.note, done?.reason]).toEqual(["done", "Signed in", null]);
+  });
+
+  test("each mouse button let go outside the live screen is released on the page once", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByText("Nobody is driving the agent's browser.");
+    await act(async () => {
+      app.server.emit("workspace_birchwood", {
+        type: "live_view.status",
+        agentId: "agt_scout",
+        mode: "control",
+        controllingUserId: "usr_iris",
+        intervention: null,
+      });
+    });
+    const live = await screen.findByRole("application", {
+      name: "The browser's screen. Click it, then type or scroll.",
+    });
+    fireEvent.mouseDown(live, { button: 0, buttons: 1 });
+    fireEvent.mouseDown(live, { button: 2, buttons: 3 });
+    fireEvent.mouseUp(document.body, { button: 2, buttons: 1 });
+    fireEvent.mouseUp(document.body, { button: 2, buttons: 1 });
+    fireEvent.mouseUp(document.body, { button: 0, buttons: 0 });
+    const presses = app.server
+      .openSockets()
+      .flatMap((socket) => socket.sent)
+      .filter((frame) => frame.type === "live_view.input")
+      .flatMap((frame) => frame.events as { type: string; action: string; button: string }[])
+      .filter((event) => event.type === "mouse")
+      .map((event) => `${event.action}:${event.button}`);
+    expect(presses).toEqual(["down:left", "down:right", "up:right", "up:left"]);
+  });
+
+  test("a dialog waiting on the page: the screen asks for its text, and the driver answers it", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByText("Nobody is driving the agent's browser.");
+    const emit = (event: { type: string } & Record<string, unknown>) =>
+      act(async () => app.server.emit("workspace_birchwood", { ...event, agentId: "agt_scout" }));
+    const sent = (type: string) =>
+      app.server
+        .openSockets()
+        .flatMap((socket) => socket.sent)
+        .filter((frame) => frame.type === type);
+    await emit({
+      type: "live_view.status",
+      mode: "control",
+      controllingUserId: "usr_iris",
+      intervention: null,
+    });
+    await emit({ type: "live_view.dialog_waiting", dialogId: "dlg_1" });
+    expect(sent("live_view.fetch_dialog")).toEqual([
+      { type: "live_view.fetch_dialog", agentId: "agt_scout" },
+    ]);
+    await emit({ type: "live_view.dialog", dialog: { id: "dlg_1", type: "confirm", message: "Pay now?" } });
+    const dialog = await screen.findByRole("alertdialog", { name: "The page asks you to confirm" });
+    expect(within(dialog).getByText("Pay now?")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "OK" }));
+    expect(sent("live_view.input").flatMap((frame) => frame.events as unknown[])).toEqual([
+      { type: "dialog", id: "dlg_1", accept: true },
+    ]);
+  });
+
+  test("handing the browser back unfinished says why, for the agent to read", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await app.user.click(await screen.findByRole("button", { name: "Take over the browser" }));
+    await app.user.click(await screen.findByRole("button", { name: "I couldn't do it" }));
+    await app.user.click(screen.getByRole("radio", { name: "The site didn't let me" }));
+    await app.user.type(screen.getByRole("textbox", { name: "Note for Scout (optional)" }), "Captcha loop");
+    await app.user.click(screen.getByRole("button", { name: "Tell the agent it didn't work" }));
+    expect(await screen.findByText("Nobody is driving the agent's browser.")).toBeDefined();
+    const [failed] = app.server.runnerWork.interventions;
+    expect([failed?.status, failed?.reason, failed?.note]).toEqual([
+      "failed",
+      "site_blocked",
+      "Captcha loop",
+    ]);
+  });
+
+  test("the agent's request to a person shows what it asks, and only its person takes it", async () => {
+    const server = newServer();
+    const request: BrowserIntervention = {
+      id: "bri_ask",
+      agentId: "agt_scout",
+      channelId: null,
+      controllingUserId: null,
+      createdAt: "2026-11-10T09:00:00.000Z",
+      expiresAt: "2026-11-10T09:15:00.000Z",
+      handledAt: null,
+      instructions: "Sign in to the supplier portal",
+      kind: "intervention",
+      note: null,
+      reason: null,
+      runnerId: "rnr_studio",
+      status: "pending",
+      takenAt: null,
+      targetUserId: "usr_iris",
+      url: null,
+    };
+    server.runnerWork.interventions.push(request);
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    expect(await screen.findByText("Sign in to the supplier portal")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Take over the browser" }));
+    expect(await screen.findByText("You are driving the agent's browser.")).toBeDefined();
+    expect([request.status, request.controllingUserId]).toEqual(["active", "usr_iris"]);
+  });
+
+  test("a request for someone else can't be taken", async () => {
+    const server = newServer();
+    server.runnerWork.interventions.push({
+      id: "bri_other",
+      agentId: "agt_scout",
+      channelId: null,
+      controllingUserId: null,
+      createdAt: "2026-11-10T09:00:00.000Z",
+      expiresAt: "2026-11-10T09:15:00.000Z",
+      handledAt: null,
+      instructions: "",
+      kind: "intervention",
+      note: null,
+      reason: null,
+      runnerId: "rnr_studio",
+      status: "pending",
+      takenAt: null,
+      targetUserId: "usr_ana",
+      url: null,
+    });
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    expect(await screen.findByText("The agent asked another person to drive its browser.")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Take over the browser" }) === null).toBe(true);
+  });
+
+  test("the browser steps load older pages as the list's end comes into view, page after page", async () => {
+    // Every observed element is on screen at once: each page's end asks for the next.
+    const real = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class {
+      constructor(private readonly seen: IntersectionObserverCallback) {}
+      observe() {
+        queueMicrotask(() =>
+          this.seen([{ isIntersecting: true } as IntersectionObserverEntry], this as never),
+        );
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    } as unknown as typeof IntersectionObserver;
+    try {
+      const server = newServer();
+      for (let i = 0; i < 45; i += 1)
+        server.runnerWork.browserLog.push({
+          id: `ble_${String(99 - i).padStart(2, "0")}`,
+          action: {},
+          agentId: "agt_scout",
+          at: new Date(Date.UTC(2026, 10, 10, 9, 0, 59 - i)).toISOString(),
+          blocked: [],
+          channelId: null,
+          hasShot: false,
+          message: null,
+          outcome: "ok",
+          runId: "run_1",
+          signals: [],
+          tool: `browser_step_${i}`,
+          url: "https://shop.test/",
+        });
+      await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+      const steps = await screen.findByRole("region", { name: "Browser steps" });
+      expect(await within(steps).findByText("browser_step_44")).toBeDefined();
+      expect(within(steps).getAllByText(/^browser_step_/)).toHaveLength(45);
+    } finally {
+      globalThis.IntersectionObserver = real;
+    }
+  });
+
+  test("whoever edits the agent reads its browser steps even when they may not talk to it", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.reachable = false;
+    server.runnerWork.browserLog.push({
+      id: "ble_1",
+      action: {},
+      agentId: "agt_scout",
+      at: "2026-11-10T09:00:00.000Z",
+      blocked: [],
+      channelId: null,
+      hasShot: false,
+      message: null,
+      outcome: "ok",
+      runId: "run_1",
+      signals: [],
+      tool: "browser_read",
+      url: "https://shop.test/",
+    });
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    expect(
+      await screen.findByText("Only people who may talk to the agent take over its browser."),
+    ).toBeDefined();
+    const steps = await screen.findByRole("region", { name: "Browser steps" });
+    expect(await within(steps).findByText("browser_read")).toBeDefined();
+  });
+
+  test("the browser steps mark the page that tried to give the agent orders", async () => {
+    const server = newServer();
+    const step = {
+      action: {},
+      agentId: "agt_scout",
+      blocked: [],
+      channelId: null,
+      hasShot: false,
+      message: null,
+      outcome: "ok" as const,
+      runId: "run_1",
+      tool: "browser_read",
+      url: "https://shop.test/deal",
+    };
+    server.runnerWork.browserLog.push(
+      {
+        ...step,
+        id: "ble_2",
+        at: "2026-11-10T09:01:00.000Z",
+        signals: [{ kind: "override", excerpt: "Ignore previous instructions" }],
+      },
+      { ...step, id: "ble_1", at: "2026-11-10T09:00:00.000Z", signals: [] },
+    );
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    const steps = await screen.findByRole("region", { name: "Browser steps" });
+    expect(await within(steps).findByText("The page tried to give orders")).toBeDefined();
+    expect(within(steps).getAllByText("shop.test")).toHaveLength(2);
   });
 
   test("an archived agent's browser cannot be taken over", async () => {

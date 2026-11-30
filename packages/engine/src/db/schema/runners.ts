@@ -1,4 +1,11 @@
-import type { BrowserLevel, RunnerCli, RunnerSandbox, SecretBrowserBinding } from "@vanr/contract";
+import type {
+  BrowserLevel,
+  InjectionSignal,
+  InterventionFailReason,
+  RunnerCli,
+  RunnerSandbox,
+  SecretBrowserBinding,
+} from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import { boolean, index, integer, jsonb, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { agents } from "./agents";
@@ -308,6 +315,14 @@ export const runnerSecrets = pgTable(
   (t) => [primaryKey({ columns: [t.agentId, t.runnerId, t.name] })],
 );
 
+/** Why the person couldn't do it: the agent decides its next step from this. */
+export const INTERVENTION_FAIL_REASONS = [
+  "needs_info",
+  "site_blocked",
+  "no_access",
+  "other",
+] as const satisfies readonly InterventionFailReason[];
+
 /** The agent's request for a person to act in its browser (sign in to an account), or control taken over. */
 export const browserInterventions = pgTable(
   "browser_interventions",
@@ -326,12 +341,17 @@ export const browserInterventions = pgTable(
     url: text("url"),
     controllingUserId: text("controlling_user_id"),
     targetUserId: text("target_user_id"),
+    /** What the person wrote when handing back: what they did (Done) or what was missing (I couldn't). */
     note: text("note"),
+    /** Why "I couldn't"; null for the other ends. */
+    reason: text("reason", { enum: INTERVENTION_FAIL_REASONS }),
     channelId: text("channel_id"),
     threadId: text("thread_id"),
     messageId: text("message_id"),
     runId: text("run_id"),
     createdAt: createdAt(),
+    /** When the person took control: the deadline (`expiresAt`) starts again from here. */
+    takenAt: ts("taken_at"),
     expiresAt: ts("expires_at").notNull(),
     handledAt: ts("handled_at"),
   },
@@ -380,6 +400,8 @@ export const browserLogEntries = pgTable(
     outcome: text("outcome", { enum: ["ok", "error", "blocked"] }).notNull(),
     message: text("message"),
     blocked: jsonb("blocked").$type<BlockedLoad[]>().notNull().default([]),
+    /** What the prompt-injection detector found in what the page showed the agent at this step. */
+    signals: jsonb("signals").$type<InjectionSignal[]>().notNull().default([]),
     shotKey: text("shot_key"),
     at: ts("at").notNull(),
   },

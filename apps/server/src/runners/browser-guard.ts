@@ -7,7 +7,13 @@
 // The log keeps each step of the agent in the browser: time, tool, what it asked for, URL, result and the
 // page thumbnail. The table only grows (a database trigger) and the thumbnail stays in the server's blobs,
 // outside the Drive: no agent tool reaches it.
-import type { AgentBrowserSettings, BrowserLevel, BrowserLogEntry, SiteRule } from "@vanr/contract";
+import type {
+  AgentBrowserSettings,
+  BrowserLevel,
+  BrowserLogEntry,
+  InjectionSignal,
+  SiteRule,
+} from "@vanr/contract";
 import { type BrowserDriver, type BrowserPolicy, DEFAULT_BROWSER_LEVEL } from "@vanr/engine/browser-policy";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -15,6 +21,7 @@ import type { BlockedLoad } from "@vanr/engine/runner-protocol";
 import { and, desc, eq, gt, inArray, lt, or } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
+import { readableSteps } from "../run-access";
 
 const { agents, browserPolicies, browserInterventions, browserLogEntries } = schema;
 
@@ -133,19 +140,27 @@ interface StepInput {
   outcome: BrowserLogEntryRow["outcome"];
   message: string | null;
   blocked: BlockedLoad[];
+  /** What the prompt-injection detector found in what the action returned (`@vanr/engine/injection`). */
+  signals?: InjectionSignal[];
   /** JPEG thumbnail in base64, from the runner. */
   shot?: string;
 }
 
 /** Records the step. A failure to record doesn't undo the action, which already happened: it stays in the server log. */
-export async function recordStep(deps: AppDeps, input: StepInput): Promise<void> {
+/** Writes the step; false when it could not be stored. A thumbnail that fails to upload only loses the image. */
+export async function recordStep(deps: AppDeps, input: StepInput): Promise<boolean> {
   const id = newId("bs");
-  try {
-    let shotKey: string | null = null;
-    if (input.shot) {
-      shotKey = entryShotKey(input.workspaceId, input.agentId, id);
-      await deps.blobs.put(shotKey, new Uint8Array(Buffer.from(input.shot, "base64")), "image/jpeg");
+  let shotKey: string | null = null;
+  if (input.shot) {
+    try {
+      const key = entryShotKey(input.workspaceId, input.agentId, id);
+      await deps.blobs.put(key, new Uint8Array(Buffer.from(input.shot, "base64")), "image/jpeg");
+      shotKey = key;
+    } catch (err) {
+      log.error("browser.log_entry_shot_failed", { err, agentId: input.agentId, tool: input.tool });
     }
+  }
+  try {
     await deps.db.insert(browserLogEntries).values({
       id,
       workspaceId: input.workspaceId,
@@ -159,11 +174,14 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<void>
       outcome: input.outcome,
       message: input.message ? (clipValue(input.message) as string) : null,
       blocked: input.blocked.slice(0, 10),
+      signals: input.signals ?? [],
       shotKey,
       at: deps.now(),
     });
+    return true;
   } catch (err) {
     log.error("browser.log_entry_record_failed", { err, agentId: input.agentId, tool: input.tool });
+    return false;
   }
 }
 
@@ -179,6 +197,7 @@ export function toBrowserLogEntry(row: BrowserLogEntryRow): BrowserLogEntry {
     outcome: row.outcome,
     message: row.message,
     blocked: row.blocked,
+    signals: row.signals,
     hasShot: !!row.shotKey,
     at: row.at.toISOString(),
   };
@@ -191,8 +210,9 @@ export async function listSteps(
   db: Db,
   agentId: string,
   opts: { runId?: string; before?: string; limit: number },
+  viewer: { workspaceId: string; userId: string },
 ): Promise<BrowserLogEntryRow[]> {
-  const conds = [eq(browserLogEntries.agentId, agentId)];
+  const conds = [eq(browserLogEntries.agentId, agentId), readableSteps(db, viewer)];
   if (opts.runId) conds.push(eq(browserLogEntries.runId, opts.runId));
   if (opts.before) {
     const [ref] = await db

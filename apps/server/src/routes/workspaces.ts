@@ -34,6 +34,7 @@ import {
   toMember,
   toPerson,
 } from "../members";
+import { recheckLiveViews } from "../runners/browser-live";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const { workspaces, members, users, agents } = schema;
@@ -179,6 +180,8 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     const { db, wikiLive } = c.get("deps");
     await changeRole(db, { workspaceId: me.workspaceId, actorId: me.userId, target, role });
     await wikiLive.recheckUser(me.workspaceId, target);
+    // A lower role may no longer use the runner: its live views end now, not at the next sweep.
+    await recheckLiveViews(c.get("deps"));
     return c.body(null, 204);
   });
 

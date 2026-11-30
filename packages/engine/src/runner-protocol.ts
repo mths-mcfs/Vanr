@@ -257,6 +257,23 @@ export const runnerFrame = z.discriminatedUnion("type", [
     height: z.number().int(),
     url: z.string().max(4000).optional(),
   }),
+  /**
+   * A native dialog opened while a person drives: the page waits for their answer through the live view
+   * (`live_view.input` with `{type: "dialog"}`). `null` when it closes.
+   */
+  z.object({
+    type: z.literal("live_view.dialog"),
+    agentId: z.string().max(64),
+    dialog: z
+      .object({
+        /** The person's answer carries the id: with two tabs, each can have its own dialog. */
+        id: z.string().max(64),
+        type: z.enum(["alert", "confirm", "prompt", "beforeunload"]),
+        message: z.string().max(1000),
+        defaultPrompt: z.string().max(1000).optional(),
+      })
+      .nullable(),
+  }),
   z.object({
     type: z.literal("live_view.stream_ended"),
     agentId: z.string().max(64),
@@ -310,6 +327,8 @@ export const serverFrame = z.discriminatedUnion("type", [
 export type ServerFrame = z.infer<typeof serverFrame>;
 
 // ---- ops ----
+
+const watch = z.number().int().optional();
 
 export const opArgs = {
   exec: z.object({
@@ -437,8 +456,9 @@ export const opArgs = {
   }),
   /** `agent`: the runner rejects it if a person is in control. Without `driver`, it was a person. */
   "browser.close": z.object({ driver: z.literal("agent").optional() }),
-  "live_view.start": z.object({ fps: z.number().int().min(1).max(15), policy: browserPolicy }),
-  "live_view.stop": z.object({}),
+  /** `view`: the server's watch. A stop older than the last start changes nothing (none: an older server). */
+  "live_view.start": z.object({ fps: z.number().int().min(1).max(15), policy: browserPolicy, view: watch }),
+  "live_view.stop": z.object({ view: watch }),
   /** Valid only with the runner knowing (through `browser.policy`) that a person drives. */
   "live_view.input": z.object({
     events: z.array(z.record(z.string(), z.unknown())).max(100),

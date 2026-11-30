@@ -810,4 +810,264 @@
     padding: 0;
     list-style: none;
   }
+
+  /*
+   * The agent's browser, live: a window onto another machine. Its frame says who drives: the accent
+   * when it's you, amber when it's someone else. Bars for the address and typing show only in control.
+   */
+  .live {
+    display: grid;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .live__driver {
+    margin: 0;
+    padding: var(--vr-space-1) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+
+  .live[data-driver="you"] .live__driver {
+    background-color: var(--vr-accent-wash);
+    color: var(--vr-accent);
+  }
+
+  .live[data-driver="other"] .live__driver {
+    background-color: var(--vr-agent-amber-wash);
+    color: var(--vr-agent-amber-ink);
+  }
+
+  .live__bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+    align-items: center;
+  }
+
+  .live__bar > :first-child {
+    flex: 1 1 14rem;
+    min-width: 0;
+  }
+
+  .live__url {
+    margin: 0;
+    overflow: hidden;
+    color: var(--vr-fg-muted);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-sm);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .live__stage {
+    position: relative;
+    padding: var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .live__screen {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    max-height: 70vh;
+    overflow: hidden;
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-canvas);
+    touch-action: none;
+  }
+
+  .live[data-driver="you"] .live__screen {
+    border-color: var(--vr-accent);
+    box-shadow: 0 0 0 var(--vr-border) var(--vr-accent);
+    cursor: default;
+  }
+
+  .live__screen:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: var(--vr-border);
+  }
+
+  .live__screen img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    user-select: none;
+  }
+
+  .live__empty {
+    display: grid;
+    gap: var(--vr-space-3);
+    justify-items: center;
+    padding: var(--vr-space-5);
+    color: var(--vr-fg-muted);
+    text-align: center;
+  }
+
+  .live__empty p {
+    margin: 0;
+  }
+
+  .live__dialog {
+    position: absolute;
+    inset-inline: var(--vr-space-4);
+    top: var(--vr-space-5);
+    display: grid;
+    gap: var(--vr-space-2);
+    max-width: 26rem;
+    margin-inline: auto;
+    padding: var(--vr-space-4);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-overlay);
+  }
+
+  .live__dialog p {
+    margin: 0;
+  }
+
+  .live__dialog-title {
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .live__dialog-message {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .live__dialog-form {
+    display: grid;
+    gap: var(--vr-space-3);
+  }
+
+  .live__dialog-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .handback__left {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+
+  /* The browser steps: a plain list that scrolls inside its box, newest first. */
+  .browser-history {
+    display: grid;
+    gap: var(--vr-space-2);
+    margin-top: var(--vr-space-4);
+  }
+
+  .browser-history[hidden] {
+    display: none;
+  }
+
+  .browser-history__title {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .browser-history__list {
+    display: grid;
+    max-height: 24rem;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    list-style: none;
+  }
+
+  .browser-history__row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--vr-space-1) var(--vr-space-3);
+    align-items: center;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+    font-size: var(--vr-text-sm);
+  }
+
+  .browser-history__row:last-child {
+    border-bottom: 0;
+  }
+
+  .browser-history__row time {
+    grid-row: 1;
+    grid-column: 3;
+  }
+
+  .browser-history__mark {
+    grid-column: 2 / -1;
+    justify-self: start;
+  }
+
+  .browser-history__mark[data-tone="danger"] {
+    background-color: var(--vr-danger-wash);
+    color: var(--vr-danger-fg);
+  }
+
+  .browser-history__mark[data-tone="warning"] {
+    background-color: var(--vr-warning-wash);
+    color: var(--vr-warning-fg);
+  }
+
+  .browser-history__thumb {
+    display: block;
+    width: 4rem;
+    aspect-ratio: 8 / 5;
+    padding: 0;
+    overflow: hidden;
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    cursor: zoom-in;
+  }
+
+  .browser-history__thumb[aria-expanded="true"] {
+    grid-column: 1 / -1;
+    width: 100%;
+    cursor: zoom-out;
+  }
+
+  .browser-history__thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .browser-history__thumb[aria-expanded="true"] img {
+    object-fit: contain;
+  }
+
+  .browser-history__what {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--vr-space-2);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .browser-history__tool {
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .browser-history__site {
+    color: var(--vr-fg-muted);
+    font-family: var(--vr-font-mono);
+  }
+
+  .browser-history__more {
+    display: flex;
+    justify-content: center;
+    padding: var(--vr-space-2);
+  }
 }

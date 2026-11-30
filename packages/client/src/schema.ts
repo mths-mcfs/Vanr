@@ -47,6 +47,8 @@ export const string = primitive("string", (v): v is string => typeof v === "stri
 export const number = primitive("number", (v): v is number => typeof v === "number" && Number.isFinite(v));
 export const boolean = primitive("boolean", (v): v is boolean => typeof v === "boolean");
 export const nullValue = primitive("null", (v): v is null => v === null);
+/** Raw bytes, as the client decodes them from a binary frame (never from JSON). */
+export const bytes = primitive("bytes", (v): v is Uint8Array => v instanceof Uint8Array);
 /** Any JSON value, passed through as is (the contract says `unknown`). */
 export const unknown: Schema<unknown> = { expected: "any value", check: (v) => ok(v) };
 

@@ -54,8 +54,15 @@
     {
       "idx": 7,
       "version": "7",
-      "when": 1795975498538,
-      "tag": "0007_routine_versions_drafts_and_triggers",
+      "when": 1795971909239,
+      "tag": "0007_secure_browser_p1",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796003737140,
+      "tag": "0008_routine_versions_drafts_and_triggers",
       "breakpoints": true
     }
   ]

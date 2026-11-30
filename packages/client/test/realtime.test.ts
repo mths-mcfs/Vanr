@@ -1,6 +1,7 @@
 // The realtime client against a fake socket and a manual clock: reconnection with a growing, capped wait,
 // subscriptions sent again after a reconnect, the close codes that end it, and typed, validated events.
 import { describe, expect, test } from "bun:test";
+import { encodeLiveFrame } from "@vanr/contract";
 import { ManualClock } from "../src/clock.ts";
 import { BROWSER_EVENTS, NOT_BROWSER_EVENTS } from "../src/realtime/events.ts";
 import {
@@ -45,7 +46,7 @@ describe("event table", () => {
   test("every event name in the server's table is either delivered or listed as not for browsers", () => {
     const covered = [...Object.keys(BROWSER_EVENTS), ...Object.keys(NOT_BROWSER_EVENTS)].sort();
     expect(covered).toEqual([...table.events].sort());
-    expect(table.events).toHaveLength(129);
+    expect(table.events).toHaveLength(132);
   });
 
   test("no name is in both lists", () => {
@@ -249,10 +250,11 @@ describe("events", () => {
     rt.start();
     sockets.last.open();
     const intervention = { id: "i", status: "active" };
-    const metadata = { deviceWidth: 800, deviceHeight: 600, url: null };
+    const dialog = { id: "dlg_1", type: "confirm", message: "Delete?" };
     const frames = [
       { type: "live_view.status", mode: "control", controllingUserId: "u", intervention },
-      { type: "live_view.frame", data: "jpeg", seq: 1, metadata },
+      { type: "live_view.dialog", dialog },
+      { type: "live_view.dialog", dialog: null },
       { type: "live_view.ended", reason: "closed" },
       { type: "live_view.unavailable", reason: "no_environment" },
     ].map((frame) => ({ agentId: "a", ...frame }));
@@ -260,8 +262,31 @@ describe("events", () => {
     expect(got).toEqual(
       frames.map(({ type, ...payload }) => ({ type, payload, scope: { kind: "workspace" } })),
     );
-    sockets.last.push({ ...frames[1], metadata: { deviceWidth: "invalid" } });
-    expect(got).toHaveLength(4);
+    sockets.last.push({ ...frames[1], dialog: { ...dialog, type: "invalid" } });
+    expect(got).toHaveLength(5);
+  });
+
+  test("a binary live view frame: the header becomes the event and the JPEG arrives in `image`", () => {
+    const ignored: string[] = [];
+    const { rt, sockets } = setup({ onIgnoredFrame: (i) => ignored.push(i.reason) });
+    const got: AnyRealtimeEvent[] = [];
+    rt.onAny((e) => got.push(e));
+    rt.start();
+    sockets.last.open();
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+    const metadata = { deviceWidth: 1280, deviceHeight: 800, url: "https://shop.test/" };
+    sockets.last.pushBinary(
+      encodeLiveFrame({ type: "live_view.frame", agentId: "a", seq: 7, metadata }, jpeg),
+    );
+    // Binary junk (a header larger than the buffer) and a header of the wrong shape reach nobody.
+    sockets.last.pushBinary(new Uint8Array([0, 0, 9, 9, 1]));
+    const wrong = new TextEncoder().encode(JSON.stringify({ type: "live_view.frame", agentId: "a" }));
+    sockets.last.pushBinary(new Uint8Array([0, 0, 0, wrong.length, ...wrong]));
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ type: "live_view.frame", payload: { agentId: "a", seq: 7, metadata } });
+    const payload = got[0]?.payload as { image: Uint8Array };
+    expect(Array.from(payload.image)).toEqual(Array.from(jpeg));
+    expect(ignored).toHaveLength(2);
   });
 
   test("delivers a validated, typed event with its scope", () => {
