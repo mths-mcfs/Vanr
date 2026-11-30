@@ -1,0 +1,276 @@
+{
+  "extensions": [],
+  "tables": ["agent_drafts"],
+  "columns": [
+    {
+      "table": "agent_drafts",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "body",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "decided_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "for_user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "meta",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "run_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'pending'::text",
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "thread_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_drafts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "channel_memberships",
+      "name": "draft_first",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "channel_memberships",
+      "name": "reply_mode",
+      "type": "text",
+      "notNull": true,
+      "default": "'mention'::text",
+      "collation": null
+    },
+    {
+      "table": "messages",
+      "name": "deleted_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "messages",
+      "name": "deleted_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runs",
+      "name": "draft_for_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "threads",
+      "name": "muted_agent_ids",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_agent_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_body_not_null",
+      "type": "n",
+      "definition": "NOT NULL body"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_channel_id_channels_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_channel_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL channel_id"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_for_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL for_user_id"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_meta_not_null",
+      "type": "n",
+      "definition": "NOT NULL meta"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_run_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL run_id"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "channel_memberships",
+      "name": "channel_memberships_draft_first_not_null",
+      "type": "n",
+      "definition": "NOT NULL draft_first"
+    },
+    {
+      "table": "channel_memberships",
+      "name": "channel_memberships_reply_mode_not_null",
+      "type": "n",
+      "definition": "NOT NULL reply_mode"
+    },
+    {
+      "table": "threads",
+      "name": "threads_muted_agent_ids_not_null",
+      "type": "n",
+      "definition": "NOT NULL muted_agent_ids"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_for_idx",
+      "definition": "CREATE INDEX agent_drafts_for_idx ON public.agent_drafts USING btree (for_user_id, channel_id, status)"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_pkey",
+      "definition": "CREATE UNIQUE INDEX agent_drafts_pkey ON public.agent_drafts USING btree (id)"
+    },
+    {
+      "table": "agent_drafts",
+      "name": "agent_drafts_run_idx",
+      "definition": "CREATE INDEX agent_drafts_run_idx ON public.agent_drafts USING btree (run_id)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}
