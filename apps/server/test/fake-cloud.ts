@@ -166,7 +166,6 @@ export class FakeCloud implements ComputerProvider {
     if (vm) vm.state = "gone";
   }
 
-  /** The machine's screen (what the actions did). */
   screenOf(id: string): FakeScreen {
     return this.vm(id).screen;
   }

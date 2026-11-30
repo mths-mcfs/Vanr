@@ -451,7 +451,6 @@ function script(text: string, dynamic: boolean, ctx: Ctx) {
   analyze(text, { ...ctx, depth: ctx.depth + 1 });
 }
 
-/** Shell pattern characters in the command name. */
 const GLOB = /[*?[\]{}]/;
 
 /** The name's pattern (`r[m]`, `r?`, `r{m,n}`) as a regular expression, to compare with names. */

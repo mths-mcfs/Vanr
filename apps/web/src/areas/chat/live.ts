@@ -17,7 +17,6 @@ export type LiveStep =
       output: string | null;
       isError: boolean;
       running: boolean;
-      /** The command's terminal; null when the tool has none. */
       terminal: StepTerminal | null;
     };
 
