@@ -1,0 +1,851 @@
+{
+  "extensions": [],
+  "tables": ["agent_mail_inbox_messages", "agent_mail_inboxes", "connector_tasks", "mcp_tokens"],
+  "columns": [
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "cc",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "direction",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "from",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "inbox_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "remote_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "subject",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "text",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "to",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "address",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "daily_send_cap",
+      "type": "integer",
+      "notNull": true,
+      "default": "20",
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "provider",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "remote_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connection_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "declined",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "expires_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "failures",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "forms",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "is_error",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "label",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "lease_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "next_poll_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "poll_interval_ms",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "remote_task_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "requested_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "result",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "status_message",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "thread_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "tool",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "tool_label",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "expires_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "hint",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "last_used_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "revoked_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "token_hash",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL at"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_cc_not_null",
+      "type": "n",
+      "definition": "NOT NULL cc"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_direction_not_null",
+      "type": "n",
+      "definition": "NOT NULL direction"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_from_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"from\""
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_inbox_id_agent_mail_inboxes_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (inbox_id) REFERENCES agent_mail_inboxes(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_inbox_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL inbox_id"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_remote_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL remote_id"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_subject_not_null",
+      "type": "n",
+      "definition": "NOT NULL subject"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_text_not_null",
+      "type": "n",
+      "definition": "NOT NULL text"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_to_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"to\""
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_address_not_null",
+      "type": "n",
+      "definition": "NOT NULL address"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_agent_id_agents_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_agent_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_daily_send_cap_not_null",
+      "type": "n",
+      "definition": "NOT NULL daily_send_cap"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_provider_not_null",
+      "type": "n",
+      "definition": "NOT NULL provider"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_remote_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL remote_id"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_agent_id_agents_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_agent_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL agent_id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_channel_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL channel_id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_connection_id_connections_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_connection_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL connection_id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_failures_not_null",
+      "type": "n",
+      "definition": "NOT NULL failures"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_is_error_not_null",
+      "type": "n",
+      "definition": "NOT NULL is_error"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_label_not_null",
+      "type": "n",
+      "definition": "NOT NULL label"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_next_poll_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL next_poll_at"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_poll_interval_ms_not_null",
+      "type": "n",
+      "definition": "NOT NULL poll_interval_ms"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_remote_task_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL remote_task_id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_tool_label_not_null",
+      "type": "n",
+      "definition": "NOT NULL tool_label"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_tool_not_null",
+      "type": "n",
+      "definition": "NOT NULL tool"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_expires_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL expires_at"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_hint_not_null",
+      "type": "n",
+      "definition": "NOT NULL hint"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_token_hash_not_null",
+      "type": "n",
+      "definition": "NOT NULL token_hash"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_inbox_idx",
+      "definition": "CREATE INDEX agent_mail_inbox_messages_inbox_idx ON public.agent_mail_inbox_messages USING btree (inbox_id, at)"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_pkey",
+      "definition": "CREATE UNIQUE INDEX agent_mail_inbox_messages_pkey ON public.agent_mail_inbox_messages USING btree (id)"
+    },
+    {
+      "table": "agent_mail_inbox_messages",
+      "name": "agent_mail_inbox_messages_remote_uq",
+      "definition": "CREATE UNIQUE INDEX agent_mail_inbox_messages_remote_uq ON public.agent_mail_inbox_messages USING btree (inbox_id, remote_id)"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_agent_uq",
+      "definition": "CREATE UNIQUE INDEX agent_mail_inboxes_agent_uq ON public.agent_mail_inboxes USING btree (agent_id)"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_pkey",
+      "definition": "CREATE UNIQUE INDEX agent_mail_inboxes_pkey ON public.agent_mail_inboxes USING btree (id)"
+    },
+    {
+      "table": "agent_mail_inboxes",
+      "name": "agent_mail_inboxes_remote_uq",
+      "definition": "CREATE UNIQUE INDEX agent_mail_inboxes_remote_uq ON public.agent_mail_inboxes USING btree (provider, remote_id)"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_due_idx",
+      "definition": "CREATE INDEX connector_tasks_due_idx ON public.connector_tasks USING btree (status, next_poll_at)"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_pkey",
+      "definition": "CREATE UNIQUE INDEX connector_tasks_pkey ON public.connector_tasks USING btree (id)"
+    },
+    {
+      "table": "connector_tasks",
+      "name": "connector_tasks_remote_uq",
+      "definition": "CREATE UNIQUE INDEX connector_tasks_remote_uq ON public.connector_tasks USING btree (connection_id, remote_task_id)"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_hash_uq",
+      "definition": "CREATE UNIQUE INDEX mcp_tokens_hash_uq ON public.mcp_tokens USING btree (token_hash)"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_pkey",
+      "definition": "CREATE UNIQUE INDEX mcp_tokens_pkey ON public.mcp_tokens USING btree (id)"
+    },
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_user_idx",
+      "definition": "CREATE INDEX mcp_tokens_user_idx ON public.mcp_tokens USING btree (workspace_id, user_id)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

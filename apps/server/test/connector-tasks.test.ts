@@ -506,6 +506,25 @@ describe("long tasks (the Tasks extension)", () => {
   );
 
   test(
+    "an archived agent's task takes no answer; cancelling it stays open",
+    async () => {
+      const t = await team(durable, slow);
+      await t.ask("mcp_stock__count_stock", { ask: true });
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      const asked = await t.card();
+      expect(asked?.status).toBe("input_required");
+      const taskId = String(asked?.taskId);
+      await ok(call(t.ana, "DELETE", `${t.w}/agents/${t.lia.id}`), 204);
+      const reply = { responses: { batch: { action: "accept", values: { batch: "Z9" } } } };
+      const refused = await t.answerTask(t.beto, taskId, reply);
+      expect([refused.status, refused.body?.error?.code]).toEqual([409, "agent.archived"]);
+      expect((await ok(t.cancelTask(t.beto, taskId))).status).toBe("cancelled");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a member of a private channel's task: an outsider gets 404 even with the id in hand",
     async () => {
       const t = await team(durable, slow);

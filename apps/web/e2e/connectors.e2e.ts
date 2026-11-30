@@ -121,7 +121,7 @@ test("an agent calls a tool of a modern MCP server that asks first, and the pers
     const general = listed.channels.find((channel) => channel.isGeneral);
     if (general === undefined) throw new Error("the workspace has no #general");
     const created = await api.post(`/api/v1/workspaces/${workspaceId}/agents`, {
-      data: { name: "Dispatch", handle: "dispatch", role: "operations", channelIds: [general.id] },
+      data: { name: "Dispatch", handle: "dispatch", role: "ops", channelIds: [general.id] },
     });
     expect(created.ok()).toBe(true);
     const added = await api.post(`/api/v1/workspaces/${workspaceId}/connectors/custom`, {

@@ -12,6 +12,7 @@ import { type ConnectorTaskCard, type ConnectorTaskInput, can } from "@vanr/cont
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
+import { requireActiveAgent } from "../agents";
 import { canReadChannel } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
@@ -485,6 +486,12 @@ export async function answerConnectorTask(
   if (answerer !== me.userId) throw forbidden("Only the person who was asked can answer");
   if (row.status !== "input_required" || !row.forms)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
+  // An archived agent's task takes no answer: the answer would carry on its work. Cancelling it stays open.
+  const [agent] = await deps.db
+    .select({ archivedAt: agents.archivedAt })
+    .from(agents)
+    .where(eq(agents.id, row.agentId));
+  if (agent) requireActiveAgent(agent);
   const responses: McpInputResponses = declinedResponses(row.declined ?? []);
   for (const form of row.forms) {
     const answer = input.responses[form.key];
