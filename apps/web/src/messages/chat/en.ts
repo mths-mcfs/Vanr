@@ -197,6 +197,10 @@ export default {
   "step.input": "What the tool was asked",
   "step.output": "What the tool returned",
   "step.error": "What went wrong",
+  "step.terminal": "The command's terminal",
+  "step.terminalLoading": "Opening the terminal",
+  "step.terminalLate": "The command was already running when you opened this; its start isn't shown.",
+  "step.terminalCut": "The output was long; only its end was kept.",
   "steps.show": {
     one: "Show the step behind this answer",
     other: "Show the {count} steps behind this answer",

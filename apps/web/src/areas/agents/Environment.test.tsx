@@ -32,6 +32,32 @@ describe("the agent's environment", () => {
     );
   });
 
+  test("command approval: a mode and a rule wait until saved, and deleting always asks", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    await screen.findByRole("radiogroup", { name: "When a person approves" });
+    expect(
+      screen.getByText("Deleting always asks a person, in any mode and even with a rule that allows it."),
+    ).toBeDefined();
+    await app.user.click(screen.getByRole("radio", { name: /Manual/ }));
+    await app.user.type(screen.getByRole("textbox", { name: "Starts with" }), "  npm test ");
+    await chooseOption(app, screen.getByRole("combobox", { name: "Then" }), "Allow");
+    await app.user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(screen.getByRole("list", { name: "Rules" }).textContent).toContain("npm test");
+    expect(app.server.runnerWork.commandPolicies.get("agt_scout")).toBeUndefined();
+    await app.user.click(screen.getByRole("button", { name: "Save approval" }));
+    expect(await screen.findByText("Command approval saved")).toBeDefined();
+    expect(app.server.runnerWork.commandPolicies.get("agt_scout")).toMatchObject({
+      mode: "manual",
+      rules: [{ kind: "command", prefix: "npm test", action: "allow" }],
+    });
+  });
+
+  test("a member sees the command approval without changing it", async () => {
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByRole("radiogroup", { name: "When a person approves" });
+    expect(screen.queryAllByRole("button", { name: "Add rule" })).toHaveLength(0);
+  });
+
   test("secrets show by name; deleting one asks first", async () => {
     const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
     const secrets = await screen.findByRole("list", { name: "Secrets" });

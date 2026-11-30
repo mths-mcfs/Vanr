@@ -32,6 +32,8 @@ export class FakeRunners {
   secrets: (T.AgentSecret & { agentId: string })[] = [];
   domains: T.NetworkRequest[] = [];
   browser = new Map<string, T.AgentBrowserSettings>();
+  /** Each agent's command approval, by agent id: Auto with no rules when absent. */
+  commandPolicies = new Map<string, T.AgentCommandPolicy>();
   interventions: T.BrowserIntervention[] = [];
   /** The agents' browser steps, newest first. */
   browserLog: T.BrowserLogEntry[] = [];
@@ -47,6 +49,7 @@ export class FakeRunners {
     this.secrets = [];
     this.domains = [];
     this.browser = new Map();
+    this.commandPolicies = new Map();
     this.interventions = [];
     this.browserLog = [];
   }
@@ -161,6 +164,19 @@ export class FakeRunners {
     const runner = this.runners.find((each) => each.id === runnerId);
     if (runner === undefined) return null;
     return { kind: "runner", runnerId: runner.id, name: runner.name, online: runner.online };
+  }
+
+  private commandPolicyOf(agentId: string): T.AgentCommandPolicy {
+    return (
+      this.commandPolicies.get(agentId) ?? {
+        mode: "auto",
+        rules: [],
+        workspaceRequires: false,
+        sandbox: this.targets.get(agentId) ? "on" : null,
+        updatedAt: null,
+        updatedBy: null,
+      }
+    );
   }
 
   private policyOf(agentId: string): T.AgentBrowserSettings {
@@ -354,6 +370,19 @@ export class FakeRunners {
       denyNetworkRequest: within((scope, params) => this.decide(scope, params, "denied")),
       deleteNetworkRequest: within((scope, params) => this.decide(scope, params, "removed")),
 
+      getAgentCommandPolicy: withAgent((_scope, agent) => reply(200, this.commandPolicyOf(agent.id))),
+      setAgentCommandPolicy: asEditor((scope, agent, params) => {
+        if (agent.archivedAt !== null) return fail(409, "agent.archived", "This agent was archived");
+        const next: T.AgentCommandPolicy = {
+          ...this.commandPolicyOf(agent.id),
+          mode: (text(params.mode) as T.CommandApprovalMode | undefined) ?? "auto",
+          rules: Array.isArray(params.rules) ? (params.rules as T.CommandRule[]) : [],
+          updatedAt: this.host.now().toISOString(),
+          updatedBy: scope.user.id,
+        };
+        this.commandPolicies.set(agent.id, next);
+        return reply(200, next);
+      }),
       getAgentBrowser: withAgent((_scope, agent) => reply(200, this.policyOf(agent.id))),
       setAgentBrowserPolicy: asEditor((_scope, agent, params) => {
         const sites = Array.isArray(params.sites) ? (params.sites as T.SiteRule[]) : [];

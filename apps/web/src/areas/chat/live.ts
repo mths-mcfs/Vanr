@@ -2,6 +2,7 @@
 // to the server: the answer the run posts (`message.posted`) takes the place of the streamed text, and
 // the list of active runs (`listChannelActiveRuns`) is the truth whenever it is read again.
 import type { ActiveRun } from "@vanr/contract";
+import { TERMINAL_MAX } from "@vanr/engine/terminal";
 
 /** A step of a live run: a note the agent made between tools, or a tool it called. */
 export type LiveStep =
@@ -16,7 +17,16 @@ export type LiveStep =
       output: string | null;
       isError: boolean;
       running: boolean;
+      /** The command's terminal; null when the tool has none. */
+      terminal: StepTerminal | null;
     };
+
+/**
+ * What the screen has of a command's terminal, only its end (up to TERMINAL_MAX). `end` is where the last
+ * character sits in the whole output (to write only what is new); `from`, where what this tab saw began (above
+ * zero: it opened the conversation with the command already running); `cut`, the saved transcript lost its start.
+ */
+export type StepTerminal = { text: string; end: number; from: number; cut: boolean };
 
 export type LiveRun = {
   runId: string;
@@ -46,6 +56,7 @@ export type RunEvent =
   | { type: "run.commentary"; text?: string }
   | { type: "run.tool_call"; tool?: string | null; toolUseId?: string; detail?: string | null }
   | { type: "run.tool_result"; toolUseId?: string; text?: string; isError?: boolean; tool?: string }
+  | { type: "run.tool_terminal"; toolUseId?: string; offset?: number; chunk?: string }
   | { type: "run.completed"; messageId?: string | null }
   | { type: "run.stopped" }
   | { type: "run.idle" }
@@ -164,6 +175,7 @@ export function applyRunEvent(
                   output: null,
                   isError: false,
                   running: true,
+                  terminal: null,
                 },
               ],
             },
@@ -178,6 +190,29 @@ export function applyRunEvent(
             : step,
         ),
       }));
+    case "run.tool_terminal": {
+      const chunk = event.chunk ?? "";
+      const offset = event.offset ?? 0;
+      if (chunk === "") return runs;
+      return withRun(runs, at, now, (run) => ({
+        ...run,
+        steps: run.steps.map((step) => {
+          if (step.kind !== "tool" || step.key !== event.toolUseId) return step;
+          const had = step.terminal;
+          // A repeated piece (a reconnect) doesn't go in again.
+          if (had !== null && offset < had.end) return step;
+          return {
+            ...step,
+            terminal: {
+              text: ((had?.text ?? "") + chunk).slice(-TERMINAL_MAX),
+              end: offset + chunk.length,
+              from: had === null ? offset : had.from,
+              cut: false,
+            },
+          };
+        }),
+      }));
+    }
   }
 }
 

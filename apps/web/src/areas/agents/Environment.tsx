@@ -43,12 +43,15 @@ import { type ReactNode, useEffect, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { BrowserHistory } from "./BrowserHistory.tsx";
+import { CloudUsage, CommandApproval } from "./CommandApproval.tsx";
 import { LiveBrowser } from "./LiveBrowser.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 export const ENVIRONMENT_REFRESH_MS = 60_000;
 /** The choice that takes the agent off any runner. */
 const NO_RUNNER = "none";
+/** The choice that puts the agent on its cloud environment. */
+const CLOUD = "cloud";
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
@@ -82,6 +85,7 @@ export function Environment(props: Props) {
   return (
     <>
       <Target {...props} runners={runners} />
+      {target != null && <CommandApproval {...props} />}
       <Secrets {...props} />
       <Network {...props} />
       <Browser {...props} runners={runners.data ?? []} runnerId={runnerId} />
@@ -100,11 +104,13 @@ function Target({
   const outcome = useOutcome();
   const args = { workspaceId, agentId: agent.id };
   const environment = useApiQuery("getAgentEnvironment", args);
+  const sandbox = useApiQuery("listSandboxSettings", { workspaceId });
   const move = useApiMutation("setAgentEnvironmentTarget", {
     invalidates: () => [
       { method: "getAgentEnvironment" as const, args },
       { method: "getAgent" as const, args },
       { method: "getAgentRuntime" as const, args },
+      { method: "getAgentCommandPolicy" as const, args },
     ],
   });
   let body: ReactNode;
@@ -116,14 +122,19 @@ function Target({
     const target = environment.data.target;
     const currentId = target?.kind === "runner" ? target.runnerId : null;
     const options = targetsFor(runners.data, rights.userId, currentId, rights.manage);
+    const onCloud = target?.kind === "cloud";
+    // The cloud is offered only where the installation has a provider and the workspace turned it on.
+    const cloud = onCloud || (sandbox.data?.available === true && sandbox.data.enabled);
     // Whether the runner is online comes from the runner list, which the runner events keep current.
     const online = runners.data.find((runner) => runner.id === currentId)?.online ?? target?.online === true;
     body = (
       <>
         <p role="status">
-          {target === null || target.kind === "cloud"
+          {target === null
             ? t("env.noRunner")
-            : t(online ? "env.onRunner" : "env.onRunnerOffline", { name: target.name ?? "" })}
+            : target.kind === "cloud"
+              ? t("env.onCloud")
+              : t(online ? "env.onRunner" : "env.onRunnerOffline", { name: target.name ?? "" })}
           {environment.data.lastUsedAt !== null && (
             <span className="page__muted">
               {" "}
@@ -135,7 +146,7 @@ function Target({
             </span>
           )}
         </p>
-        {options.length === 0 ? (
+        {options.length === 0 && !cloud ? (
           <p className="page__muted">
             {t("env.noRunners")}{" "}
             <AppLink className="app-link" route="settings" params={{ workspaceId, section: "runners" }}>
@@ -145,17 +156,25 @@ function Target({
         ) : (
           <Field label={t("env.runner")}>
             <Select
-              value={currentId ?? NO_RUNNER}
+              value={onCloud ? CLOUD : (currentId ?? NO_RUNNER)}
               disabled={!rights.editLook || move.isPending}
               onValueChange={(next) =>
                 move.mutate(
-                  { ...args, body: { runnerId: next === NO_RUNNER ? null : next } },
+                  {
+                    ...args,
+                    body:
+                      next === CLOUD
+                        ? { runnerId: null, cloud: true }
+                        : { runnerId: next === NO_RUNNER ? null : next },
+                  },
                   {
                     onSuccess: (moved) =>
                       outcome.done(
                         moved.kind === "runner"
                           ? t("env.moved", { name: moved.name ?? "" })
-                          : t("env.removed"),
+                          : next === CLOUD
+                            ? t("env.movedCloud")
+                            : t("env.removed"),
                       ),
                     onError: outcome.failed,
                   },
@@ -163,6 +182,7 @@ function Target({
               }
             >
               <SelectItem value={NO_RUNNER}>{t("env.none")}</SelectItem>
+              {cloud && <SelectItem value={CLOUD}>{t("env.cloud")}</SelectItem>}
               {options.map((runner) => (
                 <SelectItem key={runner.id} value={runner.id}>
                   {t(runner.online ? "env.runnerOnline" : "env.runnerOffline", { name: runner.name })}
@@ -177,6 +197,9 @@ function Target({
   return (
     <Section title={t("env.title")} help={t("env.help")}>
       {body}
+      {environment.data?.target?.kind === "cloud" && (
+        <CloudUsage agent={agent} workspaceId={workspaceId} rights={rights} />
+      )}
     </Section>
   );
 }
