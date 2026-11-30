@@ -4,6 +4,7 @@ import {
   McpAuthRequired,
   McpClient,
   McpError,
+  McpTimeout,
   parseSse,
   resetMcpModes,
 } from "../src/integrations/mcp";
@@ -335,4 +336,17 @@ describe("the 2026-07-28 mode", () => {
       server.stop(true);
     }
   });
+});
+
+test("the request's timeout landing while the body is read is a missed answer, not a failure", async () => {
+  // Headers came; the body stops until the request's own timeout aborts it.
+  const stalls = (async () =>
+    new Response(
+      new ReadableStream({
+        pull: (c) => c.error(new DOMException("The operation timed out.", "TimeoutError")),
+      }),
+      { headers: { "content-type": "application/json" } },
+    )) as unknown as typeof fetch;
+  const client = clientOf(modern.url, { fetch: stalls, mode: "modern", headers: key(modern) });
+  expect(await client.getTask("t1").catch((e: unknown) => e)).toBeInstanceOf(McpTimeout);
 });

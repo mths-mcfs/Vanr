@@ -310,8 +310,10 @@ export async function followTask(
     // Network or server down midway: the task goes on at the server; the tick tries again.
     log.warn("connector.task_inline_failed", { taskId: created.id, err });
   }
+  // Open, whatever the call saw last: an end it couldn't write is read again by the tick, with its result.
   const row = await update(deps, created.id, {
-    status: task.status === "input_required" ? "working" : task.status,
+    status: "working",
+    answered,
     statusMessage: task.statusMessage,
     pollIntervalMs: pollDelay(task.pollIntervalMs),
     nextPollAt: deps.now(),
@@ -662,7 +664,9 @@ export async function answerConnectorTask(
     );
     if (!ended)
       throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
-    await (await clientOf(deps, row)).cancelTask(row.remoteTaskId).catch(() => {});
+    await clientOf(deps, row)
+      .then((client) => client.cancelTask(row.remoteTaskId))
+      .catch(() => {});
     return cardOf(ended, answerer);
   }
   const responses: McpInputResponses = declinedResponses(row.declined ?? []);
@@ -681,9 +685,11 @@ export async function answerConnectorTask(
   const client = await clientOf(deps, row);
   await client.init();
   // An archived agent's task takes no answer (it would carry on its work): the claim holds the agent's row, so an
-  // archive either waits for it or is seen by it. Cancelling stays open.
+  // archive or a change of owner either waits for it or is seen by it. Cancelling stays open.
   const [claimed] = await deps.db.transaction(async (tx) => {
     await lockActiveAgent(tx, row.agentId);
+    if (!(await mayAnswer(tx, askedOf(row), me.userId)))
+      throw forbidden("Only the person who was asked can answer");
     return tx
       .update(connectorTasks)
       .set({ status: "working", forms: null, leaseUntil: after(deps.now(), LEASE_MS), updatedAt: deps.now() })

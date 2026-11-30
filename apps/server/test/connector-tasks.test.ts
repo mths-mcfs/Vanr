@@ -17,8 +17,18 @@ import { memberOf, seedWorkspace } from "./seed";
 // and the answer goes back with the `requestState`; a long task (the Tasks extension) gives the result in the call
 // when it ends quickly, or becomes a durable task with a card that the tick polls.
 
-const { connectorTasks, messages, questions, runs, runEvents, members, gateDecisions, agents, channels } =
-  schema;
+const {
+  connectorTasks,
+  connections,
+  messages,
+  questions,
+  runs,
+  runEvents,
+  members,
+  gateDecisions,
+  agents,
+  channels,
+} = schema;
 
 const mcp = startFakeMcp({ modern: true });
 const slow = startFakeMcp({ modern: true, taskPolls: 1 });
@@ -27,6 +37,8 @@ const lost = startFakeMcp({ modern: true, taskPolls: 1, updateReplyLost: true })
 const empty = startFakeMcp({ modern: true, taskPolls: 1, emptyQuestion: true });
 /** After taking an answer, the next `tasks/get` still shows the answered question. */
 const behind = startFakeMcp({ modern: true, taskPolls: 1, staleGets: 1 });
+/** Its own, for a test that counts on a task coming back already completed. */
+const quick = startFakeMcp({ modern: true });
 let inline: RunningServer;
 let durable: RunningServer;
 
@@ -77,6 +89,7 @@ afterAll(async () => {
   lost.stop();
   empty.stop();
   behind.stop();
+  quick.stop();
 }, SERVER_TEST_MS);
 
 const until = async <T>(fn: () => Promise<T | null | undefined | false>, ms = 5000): Promise<T> => {
@@ -1394,6 +1407,118 @@ describe("rounds 4 and 6: the retried publish, one step on a fresh row", () => {
       });
       expect(await t.card()).toMatchObject({ status: "completed", result: "count: 42" });
       expect((await results()).map((m) => m.effectsPending)).toEqual([false]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("round 7: the call's fallback, the answer's claim", () => {
+  const rowOf = async (server: RunningServer, id: string) =>
+    (await server.deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id)))[0];
+  const tick = async (server: RunningServer, id: string) => {
+    await server.deps.db
+      .update(connectorTasks)
+      .set({ nextPollAt: new Date(0) })
+      .where(eq(connectorTasks.id, id));
+    await server.runtime.tick();
+  };
+  /** The next write to connector_tasks whose values `pick` matches throws, once, as a database error would. */
+  const failTaskWrite = (server: RunningServer, pick: (values: Record<string, unknown>) => boolean) => {
+    const db = server.deps.db;
+    const real = db.update.bind(db);
+    db.update = ((table: Parameters<typeof real>[0]) => {
+      const q = real(table);
+      if (table !== connectorTasks) return q;
+      const set = q.set.bind(q);
+      return Object.assign(q, {
+        set: (values: Parameters<typeof set>[0]) => {
+          if (!pick(values as Record<string, unknown>)) return set(values);
+          db.update = real;
+          throw new Error("injected");
+        },
+      });
+    }) as typeof db.update;
+  };
+  /** A durable task waiting on its card's question. */
+  const asking = async () => {
+    const t = await team(durable, slow);
+    await t.ask("mcp_stock__count_stock", { ask: true });
+    await durable.runtime.tick();
+    await durable.runtime.tick();
+    const taskId = String((await t.card())?.taskId);
+    expect((await t.card())?.status).toBe("input_required");
+    return { t, taskId };
+  };
+  const reply = { responses: { batch: { action: "accept", values: { batch: "B9" } } } };
+
+  test(
+    "attack: rule A3 at the claim: the owner changes while the connection opens; the former owner's answer is refused",
+    async () => {
+      const { t, taskId } = await asking();
+      const db = durable.deps.db;
+      await db.update(connectorTasks).set({ requestedBy: null }).where(eq(connectorTasks.id, taskId));
+      await db.update(agents).set({ ownerUserId: t.caio.user.id }).where(eq(agents.id, t.lia.id));
+      // The hand-over commits after the early check, right before the claim.
+      const real = db.transaction.bind(db);
+      db.transaction = (async (...args: Parameters<typeof real>) => {
+        db.transaction = real;
+        await db.update(agents).set({ ownerUserId: t.beto.user.id }).where(eq(agents.id, t.lia.id));
+        return real(...args);
+      }) as typeof db.transaction;
+      try {
+        expect((await t.answerTask(t.caio, taskId, reply)).status).toBe(403);
+      } finally {
+        db.transaction = real;
+      }
+      expect([...slow.tasks.values()].at(-1)).toMatchObject({ answer: null });
+      expect((await rowOf(durable, taskId))?.status).toBe("input_required");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a connection removed while the question waits: the answer ends the task and gives its card, not an error",
+    async () => {
+      const { t, taskId } = await asking();
+      await durable.deps.db
+        .update(connections)
+        .set({ revokedAt: new Date() })
+        .where(eq(connections.id, String((await rowOf(durable, taskId))?.connectionId)));
+      const card = await ok(t.answerTask(t.beto, taskId, reply));
+      expect([card.status, card.statusMessage]).toEqual(["cancelled", "the agent no longer has this tool"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the call's answered keys outlive a failed write: the tick doesn't ask again what the service took",
+    async () => {
+      const t = await team(inline, behind);
+      failTaskWrite(inline, (v) => "answered" in v && !("status" in v));
+      await t.ask("mcp_stock__count_stock", { ask: true }, false);
+      const q = await until(async () => (await t.openQuestions())[0]);
+      await t.answerQuestion(q.id, { text: "L8" });
+      const taskId = String((await until(async () => t.card()))?.taskId);
+      for (let i = 0; i < 2; i++) await tick(inline, taskId);
+      expect(await rowOf(inline, taskId)).toMatchObject({
+        status: "completed",
+        result: "count: 42 in batch L8",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an end the call couldn't write is read again by the tick: completed, with its result",
+    async () => {
+      const t = await team(durable, quick);
+      failTaskWrite(durable, (v) => v.status === "completed");
+      expect((await t.ask("mcp_stock__count_stock", { done: true }))?.result).toContain("is still running");
+      const taskId = String((await t.card())?.taskId);
+      await tick(durable, taskId);
+      expect(await t.card()).toMatchObject({ status: "completed", result: "count: 42" });
+      const result = (await t.posted()).find((m) => m.clientId === `connector-task-result:${taskId}`);
+      expect(result?.body).toBe("Stock: count_stock\ncount: 42");
     },
     SERVER_TEST_MS,
   );

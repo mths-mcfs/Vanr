@@ -339,6 +339,9 @@ export class McpClient {
       }
     } catch (err) {
       if (err instanceof McpError) throw err;
+      // The request's own timeout can land while the body is read: a missed answer, as at `post`.
+      if (err instanceof Error && err.name === "TimeoutError")
+        throw new McpTimeout("MCP server did not answer in time");
       throw new McpError(
         `Could not read the MCP server's answer: ${err instanceof Error ? err.message : err}`,
       );
