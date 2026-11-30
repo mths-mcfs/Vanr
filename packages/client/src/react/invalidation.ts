@@ -63,6 +63,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "run.commentary": { none: STREAMED },
   "run.tool_call": { none: STREAMED },
   "run.tool_result": { none: STREAMED },
+  "run.tool_terminal": { none: STREAMED },
   "run.steered": { keys: (_p, ctx) => [ws(ctx)("listChannelActiveRuns", { channelId: channelOf(ctx) })] },
   "run.idle": { keys: (_p, ctx) => [ws(ctx)("listActiveRuns")] },
   "run.stopped": { keys: runEnded },

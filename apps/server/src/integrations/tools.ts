@@ -20,6 +20,7 @@ import { assignmentToolsFor } from "../assignments/tools";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { environmentToolsFor } from "../runners/agent-tools";
+import { cloudToolsFor } from "../runners/cloud-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import {
@@ -413,7 +414,8 @@ export async function toolsFor(
   const run = { deps, agent, workspaceId, channel: where.channel };
   for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
-  for (const t of await environmentToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
+  for (const t of [...(await environmentToolsFor(run)), ...(await cloudToolsFor(run))])
+    if (!allow.denied(t.name)) tools.push(t);
   for (const t of await assignmentToolsFor(deps, agent, where.threadId))
     if (!allow.denied(t.name)) tools.push(t);
   if (await hasDatabases(run)) tools.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));

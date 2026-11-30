@@ -112,7 +112,7 @@ describe("the agent's runner", () => {
       const ran = await t.ask(
         "execute_code",
         { command: "echo hello-from-runner && pwd" },
-        { toolOutput: (text) => live.push(text) },
+        { toolTerminal: (chunk) => live.push(chunk) },
       );
       expect(ran.isError).toBe(false);
       expect(ran.result).toContain("exit code: 0");

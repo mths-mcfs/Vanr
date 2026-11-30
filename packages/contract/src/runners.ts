@@ -106,14 +106,63 @@ export interface AgentEnvironment {
 }
 
 export interface SandboxSettings {
+  /** The installation has a cloud provider (its key is set). */
   available: boolean;
+  cloudIdleMinutes: number;
+  cloudMonthlyMinutes: number;
+  /** Agents on the cloud machine see and control its screen (the workspace turns it on). */
+  cloudScreen: boolean;
   commandTimeoutSec: number;
   enabled: boolean;
   minutesPerDay: number;
   network: "allowlist" | "off" | "open";
   permittedDomains: string[];
   requireApproval: boolean;
+  /** The provider's machine has a screen. */
+  screenAvailable: boolean;
   timeoutCeilingSec: number;
+}
+
+export type CommandApprovalMode = "auto" | "manual" | "skip";
+export type CommandRuleAction = "allow" | "ask" | "deny";
+export type CommandRuleKind = "command" | "path";
+export const COMMAND_APPROVAL_MODES = [
+  "manual",
+  "auto",
+  "skip",
+] as const satisfies readonly CommandApprovalMode[];
+export const COMMAND_RULE_ACTIONS = ["allow", "ask", "deny"] as const satisfies readonly CommandRuleAction[];
+export const COMMAND_RULE_KINDS = ["command", "path"] as const satisfies readonly CommandRuleKind[];
+
+export interface CommandRule {
+  action: CommandRuleAction;
+  kind: CommandRuleKind;
+  /** Command: the start of the command, word by word (`git push`). Path: a folder or a file. */
+  prefix: string;
+}
+
+/** When the agent's commands and file writes wait for a person, apart from the sandbox. */
+export interface AgentCommandPolicy {
+  mode: CommandApprovalMode;
+  rules: CommandRule[];
+  /** The workspace requires approval for every command: every agent runs as in manual. */
+  workspaceRequires: boolean;
+  /** The sandbox of the agent's runner; `on` for the cloud machine; null without a runner. */
+  sandbox: "off" | "on" | "unavailable" | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+/** The agent's cloud machine: its state and the minutes used against the day's limit and the month's budget. */
+export interface CloudEnvironmentUsage {
+  /** The agent's own budget; null = the workspace's default. */
+  agentMonthlyMinutes: number | null;
+  dailyMinutes: number;
+  idleMinutes: number;
+  monthlyMinutes: number;
+  state: "none" | "paused" | "running";
+  usedMonthMinutes: number;
+  usedTodayMinutes: number;
 }
 
 export interface JobOutput {

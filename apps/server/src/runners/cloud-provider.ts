@@ -1,0 +1,590 @@
+// The cloud machine behind an interface. The server talks to the machine through the same ops it sends a paired
+// runner (exec, read, write, list), with the same results: the agent's tools don't know where the command runs.
+// E2B is the real provider (only with E2B_API_KEY); tests use a fake one that runs in a temporary folder. The
+// screen is an op of its own: an Xvfb on the machine, with xdotool for mouse and keyboard and scrot for the shot.
+import { posix } from "node:path";
+import { type ComputerAction, SCREEN } from "@vanr/engine/models/computer";
+import type {
+  ExecResult,
+  ListResult,
+  NetworkPolicyFrame,
+  OpArgs,
+  ReadResult,
+} from "@vanr/engine/runner-protocol";
+
+export const CLOUD_OPS = ["exec", "read", "write", "list"] as const;
+export type CloudOp = (typeof CLOUD_OPS)[number];
+export const isCloudOp = (op: string): op is CloudOp => (CLOUD_OPS as readonly string[]).includes(op);
+
+export interface CloudResults {
+  exec: ExecResult;
+  read: ReadResult;
+  write: { path: string; bytes: number };
+  list: ListResult;
+}
+
+export interface CloudCallOpts {
+  /** A piece of the command's output, in order (it goes to the live terminal). */
+  onOutput?: (chunk: string) => void;
+  signal?: AbortSignal;
+}
+
+/** A screen action, in the API toolset's fields (`action` is the name of the tool the model called). */
+export interface ScreenAction {
+  action: ComputerAction;
+  coordinate?: [number, number] | undefined;
+  start_coordinate?: [number, number] | undefined;
+  text?: string | undefined;
+  scroll_direction?: "up" | "down" | "left" | "right" | undefined;
+  scroll_amount?: number | undefined;
+  repeat?: number | undefined;
+  duration?: number | undefined;
+  region?: [number, number, number, number] | undefined;
+}
+
+export interface ScreenResult {
+  /** `OK`, the mouse's position, or the screenshot's size. */
+  text: string;
+  /** A shot of the whole screen, at its size (clicks use the same coordinates). */
+  image?: { mediaType: "image/png"; data: string; width: number; height: number };
+}
+
+export interface ComputerProvider {
+  readonly name: string;
+  /** The machine has a screen: without it, screen control doesn't show up for the agent. */
+  readonly hasScreen: boolean;
+  /** Creates the machine, which pauses on its own after `idleMs` without `keepAlive`. Returns its id. */
+  create(input: {
+    idleMs: number;
+    network: NetworkPolicyFrame;
+    metadata: Record<string, string>;
+  }): Promise<string>;
+  /** Starts the paused machine again (or confirms it is still running). false: it no longer exists. */
+  resume(id: string, idleMs: number): Promise<boolean>;
+  /** The automatic pause moves to `idleMs` from now. */
+  keepAlive(id: string, idleMs: number): Promise<void>;
+  setNetwork(id: string, network: NetworkPolicyFrame): Promise<void>;
+  pause(id: string): Promise<void>;
+  kill(id: string): Promise<void>;
+  call<O extends CloudOp>(id: string, op: O, args: OpArgs<O>, opts: CloudCallOpts): Promise<CloudResults[O]>;
+  /** An action on the machine's screen (already checked by `screenProblem`). */
+  screen(id: string, action: ScreenAction, opts: { signal?: AbortSignal }): Promise<ScreenResult>;
+}
+
+/** The screen action failed on the machine (xdotool failed, time ran out): the model reads it and tries another way. */
+export class ScreenActionError extends Error {}
+
+/** Actions that only look: they don't change the screen nor leave the machine. */
+export const LOOK_ACTIONS: readonly ComputerAction[] = ["screenshot", "cursor_position", "wait", "zoom"];
+
+const MODIFIERS = /^(shift|ctrl|alt|super)(\+(shift|ctrl|alt|super))*$/;
+/** An xdotool key or combination (`Return`, `ctrl+s`, `alt+Tab`): no space, quote or leading `-`. */
+const KEYS = /^[A-Za-z0-9][A-Za-z0-9_+-]{0,63}$/;
+const TYPE_MAX = 5000;
+
+/** What is wrong with the action, for the model; null when it can be done. */
+export function screenProblem(a: ScreenAction): string | null {
+  const inside = (c: [number, number] | undefined, field: string) => {
+    if (!c) return null;
+    const [x, y] = c;
+    return Number.isInteger(x) &&
+      Number.isInteger(y) &&
+      x >= 0 &&
+      y >= 0 &&
+      x < SCREEN.width &&
+      y < SCREEN.height
+      ? null
+      : `${field} [${x}, ${y}] is outside the ${SCREEN.width}x${SCREEN.height} screen.`;
+  };
+  const need = (ok: unknown, field: string) => (ok === undefined ? `${a.action} needs ${field}.` : null);
+  const mods = () =>
+    a.text === undefined || MODIFIERS.test(a.text)
+      ? null
+      : `"${a.text}" is not a modifier: use shift, ctrl, alt, super or a combination like ctrl+shift.`;
+  switch (a.action) {
+    case "screenshot":
+    case "cursor_position":
+    case "left_mouse_down":
+    case "left_mouse_up":
+      return null;
+    case "zoom":
+      return "zoom is off on this computer; take a screenshot instead.";
+    case "left_click":
+    case "right_click":
+    case "middle_click":
+    case "double_click":
+    case "triple_click":
+      return inside(a.coordinate, "coordinate") ?? mods();
+    case "left_click_drag":
+      return (
+        need(a.start_coordinate, "start_coordinate") ??
+        need(a.coordinate, "coordinate") ??
+        inside(a.start_coordinate, "start_coordinate") ??
+        inside(a.coordinate, "coordinate") ??
+        mods()
+      );
+    case "mouse_move":
+      return need(a.coordinate, "coordinate") ?? inside(a.coordinate, "coordinate");
+    case "scroll":
+      return (
+        need(a.scroll_direction, "scroll_direction") ??
+        need(a.scroll_amount, "scroll_amount") ??
+        inside(a.coordinate, "coordinate") ??
+        mods()
+      );
+    case "type":
+      return (
+        need(a.text, "text") ??
+        (a.text && a.text.length > TYPE_MAX ? `text is over ${TYPE_MAX} characters; type it in parts.` : null)
+      );
+    case "key":
+    case "hold_key":
+      if (a.text === undefined) return `${a.action} needs text.`;
+      if (!KEYS.test(a.text)) return `"${a.text}" is not a key name (examples: Return, ctrl+s, alt+Tab).`;
+      return a.action === "hold_key" ? need(a.duration, "duration") : null;
+    case "wait":
+      return need(a.duration, "duration");
+    default: {
+      const _exhaustive: never = a.action;
+      return `Unknown action ${String(_exhaustive)}.`;
+    }
+  }
+}
+
+/** Shell single quotes (typed text never becomes a command). */
+export const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+
+const BUTTON = { left_click: 1, right_click: 3, middle_click: 2, double_click: 1, triple_click: 1 } as const;
+const CLICKS = { left_click: 1, right_click: 1, middle_click: 1, double_click: 2, triple_click: 3 } as const;
+const WHEEL = { up: 4, down: 5, left: 6, right: 7 } as const;
+const TYPE_CHUNK = 100;
+
+/**
+ * The shell command that does the action on the machine's Xvfb (DISPLAY=:0), with xdotool. `screenshot` and
+ * `zoom` don't go through here; `cursor_position` prints `X=..` and `Y=..`.
+ */
+export function screenCommand(a: ScreenAction): string {
+  const wrap = (parts: string[]) =>
+    a.text && MODIFIERS.test(a.text) ? [`keydown ${a.text}`, ...parts, `keyup ${a.text}`] : parts;
+  const move = (c: [number, number] | undefined) => (c ? [`mousemove --sync ${c[0]} ${c[1]}`] : []);
+  switch (a.action) {
+    case "left_click":
+    case "right_click":
+    case "middle_click":
+    case "double_click":
+    case "triple_click":
+      return `xdotool ${wrap([...move(a.coordinate), `click --repeat ${CLICKS[a.action]} --delay 80 ${BUTTON[a.action]}`]).join(" ")}`;
+    case "left_click_drag":
+      return `xdotool ${wrap([...move(a.start_coordinate), "mousedown 1", ...move(a.coordinate), "mouseup 1"]).join(" ")}`;
+    case "mouse_move":
+      return `xdotool ${move(a.coordinate).join(" ")}`;
+    case "left_mouse_down":
+      return "xdotool mousedown 1";
+    case "left_mouse_up":
+      return "xdotool mouseup 1";
+    case "cursor_position":
+      return "xdotool getmouselocation --shell";
+    case "scroll":
+      return `xdotool ${wrap([...move(a.coordinate), `click --repeat ${a.scroll_amount ?? 1} --delay 50 ${WHEEL[a.scroll_direction ?? "down"]}`]).join(" ")}`;
+    case "type": {
+      const text = a.text ?? "";
+      const chunks: string[] = [];
+      for (let i = 0; i < text.length; i += TYPE_CHUNK) chunks.push(text.slice(i, i + TYPE_CHUNK));
+      return chunks.map((c) => `xdotool type --delay 12 -- ${shellQuote(c)}`).join(" && ") || "true";
+    }
+    case "key":
+      return `xdotool key --repeat ${a.repeat ?? 1} --delay 50 ${a.text}`;
+    case "hold_key":
+      return `xdotool keydown ${a.text} sleep ${a.duration ?? 1} keyup ${a.text}`;
+    case "wait":
+      return `sleep ${a.duration ?? 1}`;
+    case "screenshot":
+    case "zoom":
+      throw new Error(`${a.action} is not a shell action`);
+    default: {
+      const _exhaustive: never = a.action;
+      throw new Error(`Unknown action ${String(_exhaustive)}`);
+    }
+  }
+}
+
+/** A PNG's width and height (the IHDR header). */
+export function pngSize(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24 || bytes[0] !== 0x89 || bytes[1] !== 0x50) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { width: view.getUint32(16), height: view.getUint32(20) };
+}
+
+/** The text of a `cursor_position` result, from xdotool's `--shell`. */
+export function cursorText(out: string): string {
+  const x = /^X=(\d+)/m.exec(out)?.[1];
+  const y = /^Y=(\d+)/m.exec(out)?.[1];
+  return x !== undefined && y !== undefined ? `[${x}, ${y}]` : out.trim();
+}
+
+/** The agent's folder on the machine: a relative path starts there. The whole machine is the agent's. */
+export const CLOUD_HOME = "/home/user";
+export const cloudPath = (path: string) => posix.resolve(CLOUD_HOME, path);
+
+/** Cap of what a command returns and of what streams live to the screen (the runner's own). */
+const OUTPUT_MAX = 2_000_000;
+const STREAM_MAX = 1_000_000;
+
+/** Keeps only the end of the output: a command that prints without end doesn't fill the server's memory. */
+class OutputTail {
+  private text = "";
+  cut = false;
+  push(d: string) {
+    this.text += d;
+    if (this.text.length > 2 * OUTPUT_MAX) {
+      this.text = this.text.slice(-OUTPUT_MAX);
+      this.cut = true;
+    }
+  }
+  value(): string {
+    if (this.text.length <= OUTPUT_MAX) return this.text;
+    this.cut = true;
+    return this.text.slice(-OUTPUT_MAX);
+  }
+}
+
+/** Bytes with a NUL are binary: they come back in base64, as on the runner. */
+export function readResult(path: string, bytes: Uint8Array, maxBytes: number): ReadResult {
+  const truncated = bytes.length > maxBytes;
+  const part = truncated ? bytes.subarray(0, maxBytes) : bytes;
+  const binary = part.includes(0);
+  return {
+    path,
+    content: binary ? Buffer.from(part).toString("base64") : new TextDecoder().decode(part),
+    encoding: binary ? "base64" : "utf8",
+    size: bytes.length,
+    truncated,
+  };
+}
+
+/** The workspace's and agent's network in E2B's shape: off, the list only, or open. */
+export function e2bNetwork(network: NetworkPolicyFrame, all: string) {
+  if (network.mode === "open") return { allowOut: [], denyOut: [] };
+  return { allowOut: network.mode === "allowlist" ? network.domains : [], denyOut: [all] };
+}
+
+/** The part of E2B's SDK the provider uses (tests pass a fake one of the same shape). */
+export interface E2BSdk {
+  ALL_TRAFFIC: string;
+  Sandbox: {
+    create(template: string, opts: Record<string, unknown>): Promise<E2BSandbox>;
+    connect(id: string, opts: Record<string, unknown>): Promise<E2BSandbox>;
+    setTimeout(id: string, ms: number, opts: Record<string, unknown>): Promise<void>;
+    updateNetwork(id: string, network: Record<string, unknown>, opts: Record<string, unknown>): Promise<void>;
+    betaPause(id: string, opts: Record<string, unknown>): Promise<boolean>;
+    kill(id: string, opts: Record<string, unknown>): Promise<boolean>;
+  };
+}
+
+interface E2BRunOpts {
+  cwd?: string;
+  timeoutMs?: number;
+  envs?: Record<string, string>;
+  onStdout?: (d: string) => void;
+  onStderr?: (d: string) => void;
+}
+
+/** The background process: `wait` throws as `run` does (a non-zero code, a timeout). */
+export interface E2BCommandHandle {
+  wait(): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  kill(): Promise<boolean>;
+  disconnect(): Promise<void>;
+}
+
+export interface E2BSandbox {
+  sandboxId: string;
+  commands: {
+    run(
+      cmd: string,
+      opts: E2BRunOpts & { background?: false },
+    ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+    /** In the background (Xvfb, XFCE and the agent's commands): returns at once, the process goes on. */
+    run(cmd: string, opts: E2BRunOpts & { background: true }): Promise<E2BCommandHandle>;
+  };
+  files: {
+    read(path: string, opts: { format: "bytes" }): Promise<Uint8Array>;
+    write(path: string, data: string | ArrayBuffer): Promise<unknown>;
+    list(path: string): Promise<{ name: string; type?: string; size?: number }[]>;
+    exists(path: string): Promise<boolean>;
+  };
+}
+
+/** The command's exit error (a non-zero code) and the timeout, as the SDK throws them. */
+const exitOf = (err: unknown): { exitCode: number; stdout: string; stderr: string } | null => {
+  const e = err as { exitCode?: unknown; stdout?: unknown; stderr?: unknown };
+  return typeof e?.exitCode === "number"
+    ? { exitCode: e.exitCode, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? "") }
+    : null;
+};
+const isTimeout = (err: unknown) => (err as { name?: string })?.name === "TimeoutError";
+
+/** The machine's display (the same as E2B's desktop SDK). */
+const DISPLAY = ":0";
+const SCREEN_ENV = { DISPLAY };
+const SHOT_PATH = "/tmp/agent-screen.png";
+
+export class E2BProvider implements ComputerProvider {
+  readonly name = "e2b";
+  /** E2B's `desktop` template brings Xvfb, XFCE, xdotool and scrot; another template may not. */
+  readonly hasScreen: boolean;
+  private readonly handles = new Map<string, E2BSandbox>();
+  /** Machines with Xvfb up, in this process (a pause keeps the memory: it comes back running). */
+  private readonly displays = new Set<string>();
+
+  constructor(
+    private readonly sdk: E2BSdk,
+    private readonly opts: { apiKey: string; template: string },
+  ) {
+    this.hasScreen = opts.template === "desktop";
+  }
+
+  private get api() {
+    return { apiKey: this.opts.apiKey };
+  }
+
+  private async handle(id: string): Promise<E2BSandbox> {
+    const known = this.handles.get(id);
+    if (known) return known;
+    const sbx = await this.sdk.Sandbox.connect(id, this.api);
+    this.handles.set(id, sbx);
+    return sbx;
+  }
+
+  async create(input: { idleMs: number; network: NetworkPolicyFrame; metadata: Record<string, string> }) {
+    const sbx = await this.sdk.Sandbox.create(this.opts.template, {
+      ...this.api,
+      timeoutMs: input.idleMs,
+      metadata: input.metadata,
+      // Idle pauses (with memory), it doesn't delete: the agent's files stay for the next session.
+      lifecycle: { onTimeout: "pause", autoResume: false },
+      network: e2bNetwork(input.network, this.sdk.ALL_TRAFFIC),
+    });
+    this.handles.set(sbx.sandboxId, sbx);
+    return sbx.sandboxId;
+  }
+
+  async resume(id: string, idleMs: number) {
+    try {
+      const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs: idleMs });
+      this.handles.set(id, sbx);
+      return true;
+    } catch (err) {
+      if (
+        (err as { name?: string })?.name === "NotFoundError" ||
+        (err as { name?: string })?.name === "SandboxNotFoundError"
+      ) {
+        this.handles.delete(id);
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  async keepAlive(id: string, idleMs: number) {
+    await this.sdk.Sandbox.setTimeout(id, idleMs, this.api);
+  }
+
+  async setNetwork(id: string, network: NetworkPolicyFrame) {
+    await this.sdk.Sandbox.updateNetwork(id, e2bNetwork(network, this.sdk.ALL_TRAFFIC), this.api);
+  }
+
+  async pause(id: string) {
+    this.handles.delete(id);
+    await this.sdk.Sandbox.betaPause(id, this.api);
+  }
+
+  async kill(id: string) {
+    this.handles.delete(id);
+    this.displays.delete(id);
+    await this.sdk.Sandbox.kill(id, this.api);
+  }
+
+  /** Starts Xvfb and XFCE on the first screen action (the same commands as E2B's desktop SDK). */
+  private async display(id: string, sbx: E2BSandbox) {
+    if (this.displays.has(id)) return;
+    const up = async (check: string) =>
+      (
+        await sbx.commands.run(`${check} >/dev/null 2>&1 && echo up || echo down`, { envs: SCREEN_ENV })
+      ).stdout.trim() === "up";
+    const waitFor = async (check: string, seconds: number) => {
+      for (let i = 0; i < seconds * 2; i++) {
+        if (await up(check)) return true;
+        await Bun.sleep(500);
+      }
+      return false;
+    };
+    if (!(await up(`xdpyinfo -display ${DISPLAY}`))) {
+      const x = await sbx.commands.run(
+        `Xvfb ${DISPLAY} -ac -screen 0 ${SCREEN.width}x${SCREEN.height}x24 -retro -dpi 96 -nolisten tcp -nolisten unix`,
+        { background: true, timeoutMs: 0 },
+      );
+      await x.disconnect();
+      if (!(await waitFor(`xdpyinfo -display ${DISPLAY}`, 10)))
+        throw new Error("The screen did not start on the cloud computer (Xvfb).");
+    }
+    if (!(await up("pgrep -x xfce4-session"))) {
+      const desk = await sbx.commands.run("startxfce4", { background: true, timeoutMs: 0, envs: SCREEN_ENV });
+      await desk.disconnect();
+      if (!(await waitFor("pgrep -x xfce4-session && pgrep -x xfwm4", 60)))
+        throw new Error("The desktop did not start on the cloud computer (XFCE).");
+    }
+    this.displays.add(id);
+  }
+
+  async screen(id: string, a: ScreenAction): Promise<ScreenResult> {
+    const sbx = await this.handle(id);
+    await this.display(id, sbx);
+    if (a.action === "screenshot") {
+      await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, { envs: SCREEN_ENV });
+      const bytes = await sbx.files.read(SHOT_PATH, { format: "bytes" });
+      const size = pngSize(bytes);
+      if (!size) throw new Error("The screenshot is not a PNG.");
+      return {
+        text: `Screenshot ${size.width}x${size.height}`,
+        image: { mediaType: "image/png", data: Buffer.from(bytes).toString("base64"), ...size },
+      };
+    }
+    const timeoutMs = ((a.duration ?? 0) + 30) * 1000;
+    try {
+      const out = await sbx.commands.run(screenCommand(a), { envs: SCREEN_ENV, timeoutMs });
+      return { text: a.action === "cursor_position" ? cursorText(out.stdout) : "OK" };
+    } catch (err) {
+      const exit = exitOf(err);
+      if (exit)
+        throw new ScreenActionError(
+          `${a.action} failed: ${(exit.stderr || exit.stdout).trim().slice(0, 500)}`,
+        );
+      if (isTimeout(err)) throw new ScreenActionError(`${a.action} timed out.`);
+      throw err;
+    }
+  }
+
+  async call<O extends CloudOp>(
+    id: string,
+    op: O,
+    args: OpArgs<O>,
+    opts: CloudCallOpts,
+  ): Promise<CloudResults[O]> {
+    const sbx = await this.handle(id);
+    const result = await this.run(sbx, op, args, opts);
+    return result as CloudResults[O];
+  }
+
+  private async run(
+    sbx: E2BSandbox,
+    op: CloudOp,
+    args: OpArgs<CloudOp>,
+    opts: CloudCallOpts,
+  ): Promise<unknown> {
+    if (op === "exec") {
+      const a = args as OpArgs<"exec">;
+      const started = Date.now();
+      const out = new OutputTail();
+      const err = new OutputTail();
+      let streamed = 0;
+      const push = (to: OutputTail) => (d: string) => {
+        to.push(d);
+        if (!opts.onOutput || streamed >= STREAM_MAX) return;
+        const chunk = d.slice(0, STREAM_MAX - streamed);
+        streamed += chunk.length;
+        opts.onOutput(chunk);
+      };
+      let exitCode: number | null = 0;
+      let timedOut = false;
+      let canceled = false;
+      // In the background so it can be killed: stopping the run (the `signal`) kills the command on the machine at once.
+      const handle = await sbx.commands.run(a.command, {
+        background: true,
+        cwd: cloudPath(a.cwd ?? "."),
+        timeoutMs: (a.timeoutSeconds ?? 60) * 1000,
+        onStdout: push(out),
+        onStderr: push(err),
+      });
+      let onAbort = () => {};
+      const aborted = new Promise<void>((resolve) => {
+        onAbort = () => {
+          canceled = true;
+          void handle.kill().catch(() => false);
+          resolve();
+        };
+      });
+      if (opts.signal?.aborted) onAbort();
+      else opts.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        await Promise.race([handle.wait(), aborted]);
+      } catch (e) {
+        const exit = exitOf(e);
+        if (exit) exitCode = exit.exitCode;
+        else if (isTimeout(e)) {
+          timedOut = true;
+          exitCode = 124;
+        } else if (!canceled) throw e;
+      } finally {
+        opts.signal?.removeEventListener("abort", onAbort);
+      }
+      if (canceled) exitCode = 130;
+      const stdout = out.value();
+      const stderr = err.value();
+      const result: ExecResult = {
+        exitCode,
+        stdout,
+        stderr,
+        truncated: out.cut || err.cut,
+        timedOut,
+        durationMs: Date.now() - started,
+        // E2B doesn't say which hosts it blocked: the cloud has no domain request.
+        blocked: [],
+      };
+      return result;
+    }
+    if (op === "read") {
+      const a = args as OpArgs<"read">;
+      const path = cloudPath(a.path);
+      return readResult(path, await sbx.files.read(path, { format: "bytes" }), a.maxBytes ?? 1_000_000);
+    }
+    if (op === "write") {
+      const a = args as OpArgs<"write">;
+      const path = cloudPath(a.path);
+      let bytes: Uint8Array =
+        a.encoding === "base64"
+          ? new Uint8Array(Buffer.from(a.content, "base64"))
+          : new TextEncoder().encode(a.content);
+      // E2B has no "append": it reads what is there and writes both.
+      if (a.append && (await sbx.files.exists(path))) {
+        const before = await sbx.files.read(path, { format: "bytes" });
+        const joined = new Uint8Array(before.length + bytes.length);
+        joined.set(before);
+        joined.set(bytes, before.length);
+        bytes = joined;
+      }
+      await sbx.files.write(path, bytes.slice().buffer);
+      return { path, bytes: bytes.length };
+    }
+    const a = args as OpArgs<"list">;
+    const path = cloudPath(a.path);
+    const entries = await sbx.files.list(path);
+    const LIST_MAX = 5000;
+    const result: ListResult = {
+      path,
+      entries: entries.slice(0, LIST_MAX).map((e) => ({
+        name: e.name,
+        kind: e.type === "dir" ? "dir" : e.type === "file" ? "file" : e.type === "symlink" ? "link" : "other",
+        size: e.size ?? 0,
+      })),
+      truncated: entries.length > LIST_MAX,
+    };
+    return result;
+  }
+}
+
+/** The installation's provider: E2B with the key; without it, none (only paired runners). */
+export async function cloudProviderFor(config: { cloud: { apiKey: string; template: string } | null }) {
+  if (!config.cloud) return null;
+  const sdk = (await import("e2b")) as unknown as E2BSdk;
+  return new E2BProvider(sdk, { apiKey: config.cloud.apiKey, template: config.cloud.template });
+}

@@ -12,21 +12,13 @@
 // a command name from a variable and code passed inline to an interpreter (`python -c`, `node -e`) count
 // as opaque. A script the agent wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
 
-export const APPROVAL_MODES = ["manual", "auto", "skip"] as const;
-export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 
-export const RULE_ACTIONS = ["allow", "ask", "deny"] as const;
-export type RuleAction = (typeof RULE_ACTIONS)[number];
+export type { CommandRule };
 
-export const RULE_KINDS = ["command", "path"] as const;
-export type RuleKind = (typeof RULE_KINDS)[number];
-
-export interface CommandRule {
-  kind: RuleKind;
-  /** Command: the start of the command, word by word (`git push`). Path: a folder or a file. */
-  prefix: string;
-  action: RuleAction;
-}
+type ApprovalMode = CommandApprovalMode;
+type RuleAction = CommandRuleAction;
+type RuleKind = CommandRuleKind;
 
 export interface ApprovalPolicy {
   mode: ApprovalMode;
@@ -54,7 +46,6 @@ export type Verdict =
 /** Reading limits: a huge or too deeply nested command turns opaque instead of blowing up. */
 const MAX_DEPTH = 6;
 const MAX_COMMANDS = 500;
-
 
 type Token = { t: "word"; v: string; dyn: boolean } | { t: "op"; v: string };
 
@@ -203,7 +194,6 @@ function scan(src: string): Scan {
   flush();
   return { tokens, subs };
 }
-
 
 const REDIRECTS = new Set([">", ">>", "<", "<<", "&>", "<>"]);
 const SEPARATORS = new Set(["&&", "||", ";;", "|&", ";", "&", "|", "\n", "(", ")"]);
@@ -674,7 +664,6 @@ export function analyzeCommand(src: string): CommandFacts {
   facts.opaque = [...new Set(facts.opaque)];
   return facts;
 }
-
 
 const words = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 

@@ -121,7 +121,7 @@ async function setup(label: string) {
       });
       return message;
     },
-    toolOutput() {},
+    toolTerminal() {},
     ...over,
   });
   return { ana, workspaceId, general, agent, channel, actions, cards, delegated, ctx };

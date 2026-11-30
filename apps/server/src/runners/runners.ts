@@ -155,7 +155,9 @@ export async function environmentOf(deps: AppDeps, agentId: string): Promise<Age
         .from(sandboxPolicies)
         .where(eq(sandboxPolicies.workspaceId, agent.workspaceId))
     : [];
-  const target = await targetOf(deps, agent?.environmentId ?? null);
+  const target: EnvironmentTarget | null =
+    (await targetOf(deps, agent?.environmentId ?? null)) ??
+    (state?.cloud ? { kind: "cloud", runnerId: null, name: null, online: deps.cloud !== null } : null);
   return {
     status: target ? (state?.status ?? "stopped") : "none",
     target,

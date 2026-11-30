@@ -52,5 +52,8 @@ export function withLoading(
   if (definitionTokens(specs) < minTokens) return [...specs];
   const names = new Set(specs.map((s) => s.name));
   const fixed = new Set(pinned.filter((p) => names.has(p)).slice(0, PINNED_MAX));
-  return specs.map((s) => (fixed.has(s.name) ? s : { ...s, deferLoading: true }));
+  // The screen toolset goes whole: the API doesn't defer a toolset through the tool's `defer_loading`.
+  return specs.map((s) =>
+    fixed.has(s.name) || s.builtin === "computer_toolset_20260801" ? s : { ...s, deferLoading: true },
+  );
 }

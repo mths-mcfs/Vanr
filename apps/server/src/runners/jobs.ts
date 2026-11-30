@@ -7,6 +7,7 @@ import type { AgentRef, JobSnapshot } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
+import { storedPolicy } from "./approval";
 import { networkPolicyFor, recordBlocked } from "./network";
 import { type JobRow, toJob } from "./runners";
 
@@ -86,6 +87,10 @@ export async function startJob(
   emitJob(deps, row);
   try {
     const network = await networkPolicyFor(deps, input.workspaceId, input.agent.id);
+    // The agent's "deny" rule holds in the job's Claude Code too.
+    const deny = (await storedPolicy(deps, input.agent.id)).rules
+      .filter((rule) => rule.kind === "command" && rule.action === "deny")
+      .map((rule) => rule.prefix);
     const started = await deps.runners.call<"job.start", { startedAt: string }>(
       input.runnerId,
       "job.start",
@@ -98,6 +103,7 @@ export async function startJob(
         ...(input.model ? { model: input.model } : {}),
         ...(input.session ? { session: input.session } : {}),
         ...(input.allow?.length ? { allow: input.allow } : {}),
+        ...(deny.length ? { deny } : {}),
         network,
       },
       { agent: input.agent, timeoutMs: 30_000 },

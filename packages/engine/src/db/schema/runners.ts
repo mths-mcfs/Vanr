@@ -1,5 +1,7 @@
 import type {
   BrowserLevel,
+  CommandApprovalMode,
+  CommandRule,
   InjectionSignal,
   InterventionFailReason,
   RunnerCli,
@@ -243,10 +245,57 @@ export const agentEnvironments = pgTable("agent_environments", {
     .notNull()
     .default("none"),
   lastUsedAt: ts("last_used_at"),
+  /**
+   * The agent works on the cloud provider's machine instead of a paired runner. The machine
+   * (`cloudSandboxId`) pauses on its own after the workspace's idle time; `cloudSince` is the start of the open
+   * session (null = paused) and `cloudSeenAt` the last use, which tells when the provider paused it.
+   */
+  cloud: boolean("cloud").notNull().default(false),
+  cloudSandboxId: text("cloud_sandbox_id"),
+  cloudSince: ts("cloud_since"),
+  cloudSeenAt: ts("cloud_seen_at"),
+  /** The month's budget in minutes of a running cloud machine; null = the workspace's default. */
+  monthlyMinutes: integer("monthly_minutes"),
   updatedAt: updatedAt(),
 });
 
-/** Cloud environment of the workspace (sandbox). This installation has no provider: it stays unavailable. */
+/** Minutes of cloud machine per agent and day (UTC): summed, they give the daily limit and the monthly budget. */
+export const cloudUsage = pgTable(
+  "cloud_usage",
+  {
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    workspaceId: workspace(),
+    /** Day in UTC, `YYYY-MM-DD`. */
+    day: text("day").notNull(),
+    seconds: integer("seconds").notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.agentId, t.day] }),
+    index("cloud_usage_workspace_day").on(t.workspaceId, t.day),
+  ],
+);
+
+/**
+ * When the agent's commands and file writes wait for a person, apart from the sandbox: the mode (`manual`,
+ * `auto`, `skip`) and rules by command or path prefix. Without a row, `auto`.
+ */
+export const agentCommandPolicies = pgTable("agent_command_policies", {
+  agentId: text("agent_id")
+    .primaryKey()
+    .references(() => agents.id, { onDelete: "cascade" }),
+  workspaceId: workspace(),
+  mode: text("mode", { enum: ["manual", "auto", "skip"] })
+    .$type<CommandApprovalMode>()
+    .notNull()
+    .default("auto"),
+  rules: jsonb("rules").$type<CommandRule[]>().notNull().default([]),
+  updatedBy: text("updated_by"),
+  updatedAt: updatedAt(),
+});
+
+/** Cloud environment of the workspace: on only when the installation has a provider (its key). */
 export const sandboxPolicies = pgTable("sandbox_policies", {
   workspaceId: text("workspace_id")
     .primaryKey()
@@ -257,6 +306,11 @@ export const sandboxPolicies = pgTable("sandbox_policies", {
     .default("allowlist"),
   permittedDomains: jsonb("permitted_domains").$type<string[]>().notNull().default([]),
   minutesPerDay: integer("minutes_per_day").notNull().default(120),
+  /** Cloud machine: idle minutes before it pauses, and each agent's default monthly budget. */
+  cloudIdleMinutes: integer("cloud_idle_minutes").notNull().default(10),
+  cloudMonthlyMinutes: integer("cloud_monthly_minutes").notNull().default(600),
+  /** Agents on the cloud machine see and control its screen. Off until someone turns it on. */
+  cloudScreen: boolean("cloud_screen").notNull().default(false),
   commandTimeoutSec: integer("command_timeout_sec").notNull().default(120),
   requireApproval: boolean("require_approval").notNull().default(false),
   updatedAt: updatedAt(),

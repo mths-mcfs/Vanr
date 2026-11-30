@@ -34,7 +34,7 @@ import {
 } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256, memoryWriteNeedsReview, untrustedSources } from "@vanr/engine/memory";
-import type { SearchResultBlock, ToolSpec } from "@vanr/engine/models/types";
+import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models/types";
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
 import { and, eq, inArray, isNull } from "drizzle-orm";
@@ -151,8 +151,11 @@ export interface ToolContext {
   ): Promise<void>;
   /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
   postCard(body: string, meta: MessageMeta): Promise<Message>;
-  /** Partial output of the running tool (the text so far); it becomes `run.tool_result`. */
-  toolOutput(text: string): void;
+  /**
+   * A piece of the running command's raw output (the live terminal), in order: it becomes `run.tool_terminal`,
+   * and the transcript is kept on the result's step.
+   */
+  toolTerminal(chunk: string): void;
 }
 
 /** Who settled a gate request without the person. */
@@ -272,6 +275,8 @@ export interface ToolResult {
   isError?: boolean;
   /** Citable sources that go with the text (the API's `search_result` blocks). */
   searchResults?: SearchResultBlock[];
+  /** Images that go to the model after the text (the cloud screen's shot); they don't go to the database. */
+  images?: ToolImage[];
   /** What the call read from outside, found only when it ran (a search that brought an email): raises the flag. */
   reads?: RiskReason[];
 }
@@ -1190,6 +1195,7 @@ export async function runTool(
             content: out.content,
             isError: !!out.isError,
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
+            ...(out.images?.length ? { images: out.images } : {}),
           };
     if (typeof out !== "string") for (const r of out.reads ?? []) ctx.risk.raise(r);
   } catch (caught) {

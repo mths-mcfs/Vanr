@@ -64,6 +64,13 @@
       "when": 1796004197233,
       "tag": "0008_issue_delegates_sessions_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796006550653,
+      "tag": "0009_secure_runner_p1",
+      "breakpoints": true
     }
   ]
 }

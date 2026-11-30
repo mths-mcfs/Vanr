@@ -67,7 +67,29 @@ export const runners = {
     "PUT",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/target",
     C.EnvironmentTarget,
-  ).body<{ runnerId: string | null }>(),
+  ).body<{ runnerId: string | null; cloud?: boolean }>(),
+  /** When the agent's commands and file writes wait for a person. */
+  getAgentCommandPolicy: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/approval",
+    C.AgentCommandPolicy,
+  ),
+  setAgentCommandPolicy: e(
+    "PUT",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/approval",
+    C.AgentCommandPolicy,
+  ).body<{ mode: T.CommandApprovalMode; rules: T.CommandRule[] }>(),
+  /** The agent's cloud machine: minutes used against the day's limit and the month's budget. */
+  getAgentCloudUsage: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/cloud",
+    C.CloudEnvironmentUsage,
+  ),
+  setAgentCloudBudget: e(
+    "PUT",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/cloud",
+    C.CloudEnvironmentUsage,
+  ).body<{ monthlyMinutes: number | null }>(),
   listAgentEnvironmentDomains: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/domains",

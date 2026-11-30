@@ -42,6 +42,14 @@ export const BROWSER_EVENTS = {
     text: opt(s.string),
     turn: opt(s.number),
   }),
+  // A piece of a running command's raw terminal output; `offset` is where it goes in the whole output.
+  "run.tool_terminal": run({
+    tool: opt(s.string),
+    toolUseId: opt(s.string),
+    offset: opt(s.number),
+    chunk: opt(s.string),
+    turn: opt(s.number),
+  }),
   "run.steered": run({ messageId: opt(id) }),
   "run.idle": run({}),
   "run.stopped": run({}),

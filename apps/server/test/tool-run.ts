@@ -145,7 +145,7 @@ export async function toolRun(
         });
         return message;
       },
-      toolOutput() {},
+      toolTerminal() {},
       ...over,
     };
   };

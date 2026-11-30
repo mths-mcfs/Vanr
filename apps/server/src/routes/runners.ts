@@ -1,6 +1,12 @@
 // Runners: pairing (device code), the installer, the list and management of the runners, each agent's
-// environment and the settings of the cloud sandbox (not available on this installation).
-import type { EnvironmentTarget, MoveAgentsResult, SandboxSettings } from "@vanr/contract";
+// environment (a paired runner or the cloud machine, when the installation has a provider), its command approval
+// and the settings of the cloud environment.
+import type {
+  AgentCommandPolicy,
+  EnvironmentTarget,
+  MoveAgentsResult,
+  SandboxSettings,
+} from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { RUNNER_PROTOCOL } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
@@ -10,7 +16,9 @@ import { z } from "zod";
 import { agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, requireUser } from "../context";
 import { conflict, forbidden, HttpError, notFound, param, readJson } from "../http";
+import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../runners/approval";
 import { endLiveView, endLiveViewsOf, updateRunnerAccess } from "../runners/browser-live";
+import { closeCloud, cloudUsageOf } from "../runners/cloud";
 import { mintSession, revokeRunner } from "../runners/credentials";
 import { RunnerCallError } from "../runners/hub";
 import { installScript, runnerBundle } from "../runners/install";
@@ -40,7 +48,15 @@ import {
 import { latestManifest } from "../runners/update";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
-const { runners, agents, agentEnvironments, sandboxPolicies, runnerJobs, networkRequests } = schema;
+const {
+  runners,
+  agents,
+  agentEnvironments,
+  agentCommandPolicies,
+  sandboxPolicies,
+  runnerJobs,
+  networkRequests,
+} = schema;
 
 const offline = () => conflict("runner.offline", "The runner is offline");
 
@@ -101,11 +117,16 @@ async function sandboxOf(deps: AppDeps, workspaceId: string): Promise<SandboxSet
     .where(eq(sandboxPolicies.workspaceId, workspaceId));
   return {
     enabled: row?.enabled ?? false,
-    // This installation has no cloud sandbox provider: the agents use paired runners.
-    available: false,
+    // The cloud environment needs the installation's provider (its key); without it, only paired runners.
+    available: deps.cloud !== null,
     network: row?.network ?? "allowlist",
     permittedDomains: row?.permittedDomains ?? [],
     minutesPerDay: row?.minutesPerDay ?? 120,
+    cloudIdleMinutes: row?.cloudIdleMinutes ?? 10,
+    cloudMonthlyMinutes: row?.cloudMonthlyMinutes ?? 600,
+    // Screen control: the provider must have a screen, and the workspace must turn it on.
+    screenAvailable: deps.cloud?.hasScreen ?? false,
+    cloudScreen: row?.cloudScreen ?? false,
     commandTimeoutSec: row?.commandTimeoutSec ?? 120,
     timeoutCeilingSec: MAX_TIMEOUT_S,
     requireApproval: row?.requireApproval ?? false,
@@ -113,6 +134,41 @@ async function sandboxOf(deps: AppDeps, workspaceId: string): Promise<SandboxSet
 }
 
 const DOMAIN = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/;
+
+/** The agent leaves the cloud: its machine is deleted (charged up to now) and the choice cleared. */
+async function leaveCloud(deps: AppDeps, agentId: string) {
+  await closeCloud(deps, agentId, "kill");
+  await deps.db
+    .update(agentEnvironments)
+    .set({ cloud: false, updatedAt: deps.now() })
+    .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloud, true)));
+}
+
+async function commandPolicyView(
+  deps: AppDeps,
+  workspaceId: string,
+  agent: { id: string; environmentId: string | null },
+): Promise<AgentCommandPolicy> {
+  const stored = await storedPolicy(deps, agent.id);
+  const [runner] = agent.environmentId
+    ? await deps.db
+        .select({ sandbox: runners.sandbox })
+        .from(runners)
+        .where(eq(runners.id, agent.environmentId))
+    : [];
+  const [state] = await deps.db
+    .select({ cloud: agentEnvironments.cloud })
+    .from(agentEnvironments)
+    .where(eq(agentEnvironments.agentId, agent.id));
+  return {
+    mode: stored.mode,
+    rules: stored.rules,
+    workspaceRequires: await workspaceRequiresApproval(deps, workspaceId),
+    sandbox: runner ? (runner.sandbox?.state ?? null) : state?.cloud ? "on" : null,
+    updatedBy: stored.updatedBy,
+    updatedAt: stored.updatedAt?.toISOString() ?? null,
+  };
+}
 
 export function registerRunners(app: Hono<AppEnv>) {
   // ---- installer and bundle (no session) ----
@@ -438,8 +494,15 @@ export function registerRunners(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, agent);
     requireActiveAgent(agent);
-    if (!agent.environmentId)
-      throw conflict("sandbox.not_set_up", "This installation has no cloud sandbox; pair a runner");
+    if (!agent.environmentId) {
+      const [state] = await deps.db
+        .select({ cloud: agentEnvironments.cloud })
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, agent.id));
+      if (!state?.cloud || !deps.cloud)
+        throw conflict("sandbox.not_set_up", "This installation has no cloud sandbox; pair a runner");
+      return c.json(await setStatus(deps, me.workspaceId, agent.id, "running"));
+    }
     // Starting the agent's environment is using its runner.
     requireRunnerUse(me, await runnerInWorkspace(deps.db, me.workspaceId, agent.environmentId));
     if (!deps.runners.isOnline(agent.environmentId)) throw offline();
@@ -470,6 +533,8 @@ export function registerRunners(app: Hono<AppEnv>) {
           )
           .catch(() => {});
     }
+    // On the cloud, stopping pauses the machine (its files stay) and stops counting minutes.
+    await closeCloud(deps, agent.id, "pause");
     return c.json(await setStatus(deps, me.workspaceId, agent.id, "stopped"));
   });
 
@@ -479,6 +544,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, agent);
     const previous = await setAgentRunner(deps, agent.id, null);
+    await leaveCloud(deps, agent.id);
     await setStatus(deps, me.workspaceId, agent.id, "none");
     if (previous) {
       await pushAgents(deps, previous);
@@ -491,7 +557,37 @@ export function registerRunners(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, agent);
-    const { runnerId } = await readJson(c, z.object({ runnerId: z.string().max(64).nullable() }));
+    const { runnerId, cloud } = await readJson(
+      c,
+      z.object({ runnerId: z.string().max(64).nullable(), cloud: z.boolean().optional() }),
+    );
+    if (cloud) {
+      // The cloud machine needs the installation's provider and a workspace that turned it on.
+      if (runnerId) throw new HttpError(400, "bad_request", "Choose a paired runner or the cloud, not both");
+      requireActiveAgent(agent);
+      if (!deps.cloud)
+        throw conflict("sandbox.not_set_up", "This installation has no cloud sandbox; pair a runner");
+      if (!(await sandboxOf(deps, me.workspaceId)).enabled)
+        throw conflict("sandbox.disabled", "Cloud environments are turned off in this workspace");
+      const previous = await setAgentRunner(deps, agent.id, null);
+      await deps.db
+        .insert(agentEnvironments)
+        .values({
+          agentId: agent.id,
+          workspaceId: me.workspaceId,
+          status: "running",
+          cloud: true,
+          lastUsedAt: deps.now(),
+        })
+        .onConflictDoUpdate({
+          target: agentEnvironments.agentId,
+          set: { status: "running", cloud: true, updatedAt: deps.now() },
+        });
+      await emitEnvironment(deps, me.workspaceId, agent.id);
+      if (previous) await pushAgents(deps, previous);
+      const target: EnvironmentTarget = { kind: "cloud", runnerId: null, name: null, online: true };
+      return c.json(target);
+    }
     // Lending a runner is a write an archived agent refuses; clearing it stays open, as DELETE /environment.
     if (runnerId) requireActiveAgent(agent);
     if (runnerId) {
@@ -499,12 +595,75 @@ export function registerRunners(app: Hono<AppEnv>) {
       requireRunnerUse(me, runner);
     }
     const previous = await setAgentRunner(deps, agent.id, runnerId);
+    // Swapping the cloud for a runner (or for nothing) deletes the machine: nobody pays for a forgotten one.
+    await leaveCloud(deps, agent.id);
     const target = await targetOf(deps, runnerId);
     // The same shape as every `environment.updated`: the agent's page updates the card without fetching.
     await emitEnvironment(deps, me.workspaceId, agent.id);
     for (const id of new Set([previous, runnerId])) if (id) await pushAgents(deps, id);
     const out: EnvironmentTarget = target ?? { kind: "cloud", runnerId: null, name: null, online: false };
     return c.json(out);
+  });
+
+  // ---- the agent's cloud machine: use against the limits, and the month's budget ----
+
+  app.get(`${WORKSPACE}/agents/:agentId/environment/cloud`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    return c.json(await cloudUsageOf(deps, me.workspaceId, agent.id));
+  });
+
+  app.put(`${WORKSPACE}/agents/:agentId/environment/cloud`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    requireAgentEditor(me, agent);
+    requireActiveAgent(agent);
+    const { monthlyMinutes } = await readJson(
+      c,
+      z.object({ monthlyMinutes: z.number().int().min(0).max(44_640).nullable() }),
+    );
+    await deps.db
+      .insert(agentEnvironments)
+      .values({ agentId: agent.id, workspaceId: me.workspaceId, monthlyMinutes })
+      .onConflictDoUpdate({
+        target: agentEnvironments.agentId,
+        set: { monthlyMinutes, updatedAt: deps.now() },
+      });
+    return c.json(await cloudUsageOf(deps, me.workspaceId, agent.id));
+  });
+
+  // ---- when the agent's commands and file writes wait for a person, apart from the sandbox ----
+
+  app.get(`${WORKSPACE}/agents/:agentId/environment/approval`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    return c.json(await commandPolicyView(deps, me.workspaceId, agent));
+  });
+
+  // Whoever edits the agent changes the mode and the rules; the same rule twice is kept once.
+  app.put(`${WORKSPACE}/agents/:agentId/environment/approval`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    requireAgentEditor(me, agent);
+    requireActiveAgent(agent);
+    const body = await readJson(c, commandPolicyInput);
+    const seen = new Set<string>();
+    const rules = body.rules.filter((r) => {
+      const key = `${r.kind}\n${r.prefix.replace(/\s+/g, " ")}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const values = { mode: body.mode, rules, updatedBy: me.userId, updatedAt: deps.now() };
+    await deps.db
+      .insert(agentCommandPolicies)
+      .values({ agentId: agent.id, workspaceId: me.workspaceId, ...values })
+      .onConflictDoUpdate({ target: agentCommandPolicies.agentId, set: values });
+    return c.json(await commandPolicyView(deps, me.workspaceId, agent));
   });
 
   // ---- the agent's network domains (requests the sandbox blocked) ----
@@ -572,6 +731,9 @@ export function registerRunners(app: Hono<AppEnv>) {
           .max(100)
           .optional(),
         minutesPerDay: z.number().int().min(0).max(1440).optional(),
+        cloudIdleMinutes: z.number().int().min(1).max(120).optional(),
+        cloudMonthlyMinutes: z.number().int().min(0).max(44_640).optional(),
+        cloudScreen: z.boolean().optional(),
         commandTimeoutSec: z.number().int().min(5).max(MAX_TIMEOUT_S).optional(),
         requireApproval: z.boolean().optional(),
       }),
@@ -589,6 +751,9 @@ export function registerRunners(app: Hono<AppEnv>) {
         network: next.network,
         permittedDomains: next.permittedDomains,
         minutesPerDay: next.minutesPerDay,
+        cloudIdleMinutes: next.cloudIdleMinutes,
+        cloudMonthlyMinutes: next.cloudMonthlyMinutes,
+        cloudScreen: next.cloudScreen,
         commandTimeoutSec: next.commandTimeoutSec,
         requireApproval: next.requireApproval,
       };

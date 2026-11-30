@@ -18,6 +18,7 @@ import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { ADVISOR_MAX_TOKENS, advisorPairOk, DEFAULT_MODEL } from "@vanr/engine/models/catalog";
+import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
 import {
   type AdvisorSpec,
@@ -28,6 +29,7 @@ import {
   type ModelProvider,
   type Usage,
 } from "@vanr/engine/models/types";
+import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { parseMentions } from "@vanr/engine/text";
 import {
   type BudgetScope,
@@ -1583,7 +1585,14 @@ export class AgentRuntime implements RuntimePort {
       return message;
     };
     let cards = 0;
-    let currentCall: { toolUseId: string; tool: string; turn: number } | null = null;
+    let currentCall: {
+      toolUseId: string;
+      tool: string;
+      turn: number;
+      /** The terminal's transcript (only the end, up to TERMINAL_MAX) and how much already went live. */
+      terminal: string;
+      streamed: number;
+    } | null = null;
     const postCard = async (body: string, meta: MessageMeta) => {
       const { message } = await postMessage(this.deps, {
         workspaceId: live.workspaceId,
@@ -1648,7 +1657,13 @@ export class AgentRuntime implements RuntimePort {
       const system = await this.systemPrompt(live);
       // The thread comes from the trigger, a message of this channel (startRun checks it): the assignment
       // tools are picked by thread, so a thread of another channel never reaches toolsFor.
-      const tools = await toolsFor(this.deps, live.agent, { channel: live.channel, threadId: live.threadId });
+      const offered = await toolsFor(this.deps, live.agent, {
+        channel: live.channel,
+        threadId: live.threadId,
+      });
+      // The harness on the runner talks through the MCP bridge, which carries only text: without the shot, the
+      // screen is of no use there.
+      const tools = remote ? offered.filter((t) => t.builtin !== COMPUTER_TOOLSET) : offered;
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
       const specs =
@@ -1682,16 +1697,20 @@ export class AgentRuntime implements RuntimePort {
           return this.delegate(live, target, question);
         },
         postCard,
-        toolOutput: (text) => {
-          if (!currentCall) return;
+        toolTerminal: (chunk) => {
+          const call = currentCall;
+          if (!call || !chunk) return;
+          // `offset` says where the piece goes: whoever opened the conversation midway knows they missed the start.
+          const offset = call.streamed;
+          call.streamed += chunk.length;
+          call.terminal = (call.terminal + chunk).slice(-TERMINAL_MAX);
           this.emit(live, {
-            type: "run.tool_result",
-            toolUseId: currentCall.toolUseId,
-            tool: currentCall.tool,
-            stream: "stdout",
-            text: cut(text),
-            isError: false,
-            turn: currentCall.turn,
+            type: "run.tool_terminal",
+            toolUseId: call.toolUseId,
+            tool: call.tool,
+            offset,
+            chunk,
+            turn: call.turn,
           });
         },
         requestApproval: async (req) => {
@@ -1878,6 +1897,8 @@ export class AgentRuntime implements RuntimePort {
         call: { id: string; name: string; input: unknown },
         turn: number,
         commentary: string | null,
+        /** Doesn't run: the result is this error (a screen action after one that failed in the same turn). */
+        skip?: string,
       ) => {
         usedTools = true;
         await step("tool_call", {
@@ -1896,16 +1917,25 @@ export class AgentRuntime implements RuntimePort {
           turn,
         });
         if (call.name.startsWith("browser_") && call.name !== "browser_close") live.browser = true;
-        currentCall = { toolUseId: call.id, tool: call.name, turn };
-        const out = await runTool(toolCtx, tools, call.name, call.input).finally(() => {
-          currentCall = null;
-        });
+        const running = { toolUseId: call.id, tool: call.name, turn, terminal: "", streamed: 0 };
+        currentCall = running;
+        const out: Awaited<ReturnType<typeof runTool>> =
+          skip !== undefined
+            ? { content: skip, isError: true }
+            : await runTool(toolCtx, tools, call.name, call.input).finally(() => {
+                currentCall = null;
+              });
+        currentCall = null;
         live.controller.signal.throwIfAborted();
         await step("tool_result", {
           toolUseId: call.id,
           content: out.content,
           isError: out.isError,
           turn,
+          // The call's terminal, for the run steps after the run (only the end, past the cap).
+          ...(running.streamed
+            ? { terminal: running.terminal, terminalCut: running.streamed > running.terminal.length }
+            : {}),
         });
         this.emit(live, {
           type: "run.tool_result",
@@ -2058,9 +2088,29 @@ export class AgentRuntime implements RuntimePort {
           history.push({ role: "assistant", content: result.content, raw: result.raw });
           const outputs: ModelMessage["content"] = [];
           let first = true;
+          let screenFailed = false;
           for (const call of calls) {
             if (call.type !== "tool_use") continue;
-            const out = await callTool(call, turn, first && text ? text : null);
+            // An action of the screen toolset becomes the `computer` tool, with the action in the input. The batch
+            // runs in order and stops at the first that fails; the ones after it don't run.
+            const screen = call.toolset === COMPUTER_TOOL;
+            const named = screen
+              ? {
+                  id: call.id,
+                  name: COMPUTER_TOOL,
+                  input: {
+                    ...(call.input && typeof call.input === "object" ? call.input : {}),
+                    action: call.name,
+                  },
+                }
+              : call;
+            const out = await callTool(
+              named,
+              turn,
+              first && text ? text : null,
+              screen && screenFailed ? COMPUTER_HALTED : undefined,
+            );
+            if (screen && out.isError) screenFailed = true;
             first = false;
             outputs.push({
               type: "tool_result",
@@ -2068,6 +2118,9 @@ export class AgentRuntime implements RuntimePort {
               content: out.content,
               isError: out.isError,
               ...(out.searchResults ? { searchResults: out.searchResults } : {}),
+              // The API refuses a toolset action's result that doesn't repeat the family.
+              ...(call.toolset ? { toolset: call.toolset } : {}),
+              ...(out.images?.length ? { images: out.images } : {}),
             });
           }
           history.push({ role: "user", content: outputs });
