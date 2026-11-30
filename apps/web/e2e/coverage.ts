@@ -125,6 +125,10 @@ export const COVERAGE: readonly Journey[] = [
         file: "threads.e2e.ts",
         test: "reply in a thread, get an agent's answer there, find it in the list and close it",
       },
+      {
+        file: "chat.e2e.ts",
+        test: "a private draft stays the asker's until posted; an edit doesn't run the agent again; a deleted message leaves search",
+      },
     ],
     missing: "Typing, mentions and reactions seen by the other person.",
     rest: "#159",

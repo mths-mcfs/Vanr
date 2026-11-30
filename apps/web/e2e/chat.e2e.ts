@@ -1,7 +1,9 @@
 // Chat end to end, against the real server and its runtime with the fake model: a person messages an
 // agent and watches the reply stream in with the tool it used, opens what that tool returned, approves
 // an agent's post from the card in the conversation and withdraws the post from its receipt once it
-// went out, and a private channel stays out of sight for someone who is not in it.
+// went out, a private channel stays out of sight for someone who is not in it, and an agent's private
+// draft stays the asker's (its run too) until it is posted, while an edit doesn't run the agent again
+// and a deleted message leaves search.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
 
@@ -215,5 +217,102 @@ test.describe("chat", () => {
       page.getByRole("log", { name: t("chat", "history.label"), exact: true }).getByText(absent),
     ).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("not_in_channel")).toHaveCount(0);
+  });
+  test("a private draft stays the asker's until posted; an edit doesn't run the agent again; a deleted message leaves search", async ({
+    page,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const owner = await seedUser({ workspace: "Chat Draft Journey" });
+    const member = await seedUser({ joins: { by: owner } });
+    const api = await apiAs(owner);
+    const other = await apiAs(member);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const { general } = await channelsOf(api, owner);
+    const agent = await agentIn(api, owner, "Kiln", [general]);
+    const drafting = await api.put(`${base}/agents/${agent.id}/channels`, {
+      data: { channels: [{ channelId: general, replyMode: "mention", draftFirst: true }] },
+    });
+    expect(drafting.ok()).toBe(true);
+    // What the member can see of the agent's runs, and of the agent's messages in #general.
+    const runsSeen = async () => {
+      const listed = await other.get(`${base}/runs?agentId=${agent.id}`);
+      expect(listed.ok()).toBe(true);
+      return ((await listed.json()) as { runs: unknown[] }).runs.length;
+    };
+    const agentPostsSeen = async () => {
+      const listed = await other.get(`${base}/channels/${general}/messages`);
+      expect(listed.ok()).toBe(true);
+      const { messages } = (await listed.json()) as { messages: { author: { type: string } }[] };
+      return messages.filter((message) => message.author.type === "agent").length;
+    };
+
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
+    const field = page.getByRole("textbox", {
+      name: t("chat", "composer.hintChannel", { channel: "general" }),
+    });
+    await field.fill(`@${agent.handle} what time do we open on Saturday?`);
+    await field.press("Enter");
+
+    // The answer waits as the owner's draft; the member sees neither it nor the run behind it.
+    const card = page.getByRole("region", { name: t("chat", "draft.label", { agent: "Kiln" }) });
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    await expect(card.getByText(t("chat", "draft.private"))).toBeVisible();
+    expect(await runsSeen()).toBe(0);
+    expect(await agentPostsSeen()).toBe(0);
+
+    await card
+      .getByRole("textbox", { name: t("chat", "draft.edit", { agent: "Kiln" }) })
+      .fill("Saturday 8 to noon.");
+    await card.getByRole("button", { name: t("chat", "draft.postEdited") }).click();
+    const log = page.getByRole("log", { name: t("chat", "history.label") });
+    const answer = log.getByRole("article").filter({ hasText: "Saturday 8 to noon." });
+    await expect(answer).toBeVisible();
+    await expect(answer.getByText(t("chat", "post.draftEdited", { name: owner.name }))).toBeVisible();
+    await expect(card).toHaveCount(0);
+    // Posted: the member reads the answer and its run.
+    await expect.poll(runsSeen).toBe(1);
+    expect(await agentPostsSeen()).toBe(1);
+
+    // The owner fixes their question in place: no new run, no second answer.
+    const question = log.getByRole("article").filter({ hasText: "what time do we open on Saturday?" });
+    await question.hover();
+    await question.getByRole("button", { name: t("chat", "tools.edit") }).click();
+    // While it is edited the article's text is the field's: the field is found on its own.
+    const editing = log.getByRole("textbox", { name: t("chat", "edit.label") });
+    await editing.fill(`@${agent.handle} what time do we open on Sunday?`);
+    await editing.press("Enter");
+    const fixed = log.getByRole("article").filter({ hasText: "what time do we open on Sunday?" });
+    await expect(fixed.getByText(t("chat", "post.edited"))).toBeVisible();
+    await page.waitForTimeout(1500);
+    expect(await runsSeen()).toBe(1);
+    await expect(page.getByRole("region", { name: t("chat", "draft.label", { agent: "Kiln" }) })).toHaveCount(
+      0,
+    );
+
+    // A deleted message leaves a mark for everyone, and nobody finds it in search any more.
+    const word = `kilnword${Date.now().toString(36)}`;
+    await field.fill(`the code is ${word}`);
+    await field.press("Enter");
+    const secret = log.getByRole("article").filter({ hasText: word });
+    await expect(secret).toBeVisible();
+    const found = async () => {
+      const searched = await other.get(`${base}/search?q=${word}`);
+      expect(searched.ok()).toBe(true);
+      return ((await searched.json()) as { hits: unknown[] }).hits.length;
+    };
+    await expect.poll(found).toBeGreaterThan(0);
+    await secret.hover();
+    await secret.getByRole("button", { name: t("chat", "tools.delete") }).click();
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: t("chat", "delete.confirm") })
+      .click();
+    await expect(log.getByText(t("chat", "post.deleted"))).toBeVisible();
+    await expect(log.getByText(word)).toHaveCount(0);
+    expect(await found()).toBe(0);
   });
 });
