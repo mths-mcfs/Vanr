@@ -1,12 +1,15 @@
 // One message of the conversation: who wrote it and when, what it quotes, its text and files, the
-// notes the server adds (stopped, withdrawn, edited), what each agent did with a person's message,
-// its reactions, and the cards it carries. A post still on its way says so; a failed one offers a retry.
+// notes the server adds (stopped, withdrawn, edited, deleted), what each agent did with a person's
+// message, its reactions, and the cards it carries. A post still on its way says so; a failed one offers
+// a retry. The author edits their message in place (the agent doesn't run again) and deletes it, as an
+// admin may; a message waiting for an agent's run to end can be sent into the run now.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { HandledStatus, Message, ReactionCount } from "@vanr/contract";
+import { can, type HandledStatus, type Message, type ReactionCount } from "@vanr/contract";
 import {
   AgentSigil,
   Avatar,
   Button,
+  ConfirmDialog,
   Dialog,
   DialogClose,
   DialogContent,
@@ -25,12 +28,14 @@ import {
   GraduationCap,
   ListPlus,
   MessageSquareReply,
+  Pencil,
   Pin,
   Quote,
   SmilePlus,
+  Trash2,
   TriangleAlert,
 } from "lucide-react";
-import { memo, useState } from "react";
+import { type KeyboardEvent, memo, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
@@ -196,6 +201,105 @@ function Receipts({ message }: { message: Message }) {
   );
 }
 
+/** A message waiting for an agent's run to end; its author may send it into the run now. */
+function Queued({ message }: { message: Message }) {
+  const t = useMessages("chat");
+  const describe = useErrorMessage("chat");
+  const outcome = useOutcome();
+  const { workspaceId, directory, me } = useConversation();
+  const steer = useApiMutation("steerMessage", {
+    invalidates: () => [
+      { method: "listChannelMessages", args: { workspaceId, channelId: message.channelId } },
+    ],
+  });
+  const waiting = message.receipts.queuedBy ?? [];
+  if (waiting.length === 0) return null;
+  const agents = waiting.map((agentId) => directory.agentName(agentId)).join(", ");
+  const mine = message.author.type === "person" && message.author.id === me.userId;
+  return (
+    <p className="chat-note chat-queued" role="status">
+      <span>{t("queue.waiting", { count: waiting.length, agents })}</span>
+      {mine && (
+        <Button
+          size="sm"
+          variant="ghost"
+          loading={steer.isPending}
+          onClick={() =>
+            steer.mutate(
+              { workspaceId, messageId: message.id },
+              {
+                onSuccess: (result) => {
+                  if (!result.steered) outcome.done(t("queue.alreadyIn"));
+                },
+                onError: (error) => outcome.warn(t("queue.failed", { error: describe(error) })),
+              },
+            )
+          }
+        >
+          {t("queue.now")}
+        </Button>
+      )}
+    </p>
+  );
+}
+
+/** Rewrites the author's message in place: Enter saves, Shift+Enter breaks the line, Escape gives up. */
+function EditBox({ message, onClose }: { message: Message; onClose: () => void }) {
+  const t = useMessages("chat");
+  const common = useMessages("common");
+  const describe = useErrorMessage("chat");
+  const { workspaceId } = useConversation();
+  const [text, setText] = useState(message.body);
+  const edit = useApiMutation("editMessage", {
+    invalidates: () => [
+      { method: "listChannelMessages", args: { workspaceId, channelId: message.channelId } },
+    ],
+  });
+  const body = text.trim();
+  const empty = body === "" && (message.meta.files ?? []).length === 0;
+  const save = () => {
+    if (empty) return;
+    if (body === message.body.trim()) return onClose();
+    edit.mutate({ workspaceId, messageId: message.id, body: { body } }, { onSuccess: onClose });
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onClose();
+    } else if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      save();
+    }
+  };
+  return (
+    <div className="chat-edit">
+      <Textarea
+        aria-label={t("edit.label")}
+        value={text}
+        rows={Math.min(8, Math.max(2, text.split("\n").length))}
+        autoFocus
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={onKeyDown}
+      />
+      {edit.isError && (
+        <p className="chat-note chat-note--danger" role="alert">
+          {describe(edit.error)}
+        </p>
+      )}
+      <div className="chat-edit__bar">
+        <span className="chat-edit__hint">{t("edit.hint")}</span>
+        <Button size="sm" variant="ghost" onClick={onClose}>
+          {common("action.cancel")}
+        </Button>
+        <Button size="sm" variant="primary" loading={edit.isPending} disabled={empty} onClick={save}>
+          {t("edit.save")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function ChatApproval({ approvalId }: { approvalId: string }) {
   const t = useMessages("chat");
   const common = useMessages("common");
@@ -293,24 +397,35 @@ function Actions({
   message,
   onQuote,
   onOpenThread,
+  onEdit,
   pin,
 }: {
   message: Message;
   onQuote: (message: Message) => void;
   onOpenThread: ((rootId: string) => void) | undefined;
+  onEdit: () => void;
   pin: MessageItemProps["pin"];
 }) {
   const t = useMessages("chat");
   const describe = useErrorMessage("chat");
   const outcome = useOutcome();
-  const { workspaceId, member } = useConversation();
+  const { workspaceId, member, me } = useConversation();
   const [correcting, setCorrecting] = useState(false);
   const [drafting, setDrafting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const react = useApiMutation("createMessageReaction", {
     invalidates: () => [
       { method: "listChannelMessages", args: { workspaceId, channelId: message.channelId } },
     ],
   });
+  const remove = useApiMutation("deleteMessage", {
+    invalidates: () => [
+      { method: "listChannelMessages", args: { workspaceId, channelId: message.channelId } },
+    ],
+  });
+  const mine = message.author.type === "person" && message.author.id === me.userId;
+  // The server decides; these only hide what it would refuse: the author edits, the author or an admin deletes.
+  const mayDelete = mine || can(me.role, "configure");
   if (!member) return null;
   return (
     <div className="chat-message__actions" role="toolbar" aria-label={t("tools.label")}>
@@ -385,6 +500,34 @@ function Actions({
       >
         <Icon icon={ListPlus} size="sm" />
       </button>
+      {mine && (
+        <button type="button" className="chat-icon-button" aria-label={t("tools.edit")} onClick={onEdit}>
+          <Icon icon={Pencil} size="sm" />
+        </button>
+      )}
+      {mayDelete && (
+        <ConfirmDialog
+          open={deleting}
+          onOpenChange={setDeleting}
+          trigger={
+            <button type="button" className="chat-icon-button" aria-label={t("tools.delete")}>
+              <Icon icon={Trash2} size="sm" />
+            </button>
+          }
+          title={t("delete.title")}
+          description={t("delete.text")}
+          confirmLabel={t("delete.confirm")}
+          cancelLabel={t("delete.keep")}
+          tone="danger"
+          onConfirm={() => {
+            setDeleting(false);
+            remove.mutate(
+              { workspaceId, messageId: message.id },
+              { onError: (error) => outcome.warn(t("delete.failed", { error: describe(error) })) },
+            );
+          }}
+        />
+      )}
       {correcting && <Correction message={message} onClose={() => setCorrecting(false)} />}
       {drafting && (
         // In a thread, the whole thread; outside one, the channel's last messages up to this one.
@@ -497,6 +640,8 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
     meta.bodyTemplate === undefined ? undefined : lookup(`template.${meta.bodyTemplate}`, meta.templateVars);
   const sending = message.local === "pending";
   const failed = message.local === "failed";
+  const deleted = message.deletedAt != null;
+  const [editing, setEditing] = useState(false);
 
   return (
     <article
@@ -505,6 +650,7 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
       data-author={message.author.type}
       data-local={message.local}
       data-retracted={retracted !== undefined || undefined}
+      data-deleted={deleted || undefined}
       aria-label={t("post.label", { name, time: when })}
     >
       <div className="chat-message__mark">
@@ -521,13 +667,26 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
             >
               {when}
             </time>
-            {message.editedAt !== null && <span className="chat-message__flag">{t("post.edited")}</span>}
+            {message.editedAt !== null && !deleted && (
+              <span className="chat-message__flag">{t("post.edited")}</span>
+            )}
+            {meta.draft !== undefined && (
+              <span className="chat-message__flag">
+                {t(meta.draft.edited ? "post.draftEdited" : "post.draftPosted", {
+                  name: directory.personName(meta.draft.by),
+                })}
+              </span>
+            )}
           </header>
         )}
-        {retracted !== undefined ? (
+        {deleted ? (
+          <p className="chat-retracted">{t("post.deleted")}</p>
+        ) : retracted !== undefined ? (
           <p className="chat-retracted">
             {t("post.withdrawn", { name: directory.personName(retracted.actorUserId) })}
           </p>
+        ) : editing ? (
+          <EditBox message={message} onClose={() => setEditing(false)} />
         ) : (
           <>
             {meta.replyTo !== undefined && (
@@ -556,6 +715,7 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
               <SavedSteps runId={message.runId} count={meta.toolSteps ?? 0} />
             )}
             {message.author.type === "person" && <Receipts message={message} />}
+            {message.author.type === "person" && <Queued message={message} />}
             <Reactions message={message} />
             {onOpenThread !== undefined && message.replyCount > 0 && (
               <button type="button" className="chat-replies" onClick={() => onOpenThread(message.id)}>
@@ -579,8 +739,14 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
           </p>
         )}
       </div>
-      {message.local === undefined && retracted === undefined && (
-        <Actions message={message} onQuote={onQuote} onOpenThread={onOpenThread} pin={pin} />
+      {message.local === undefined && retracted === undefined && !deleted && !editing && (
+        <Actions
+          message={message}
+          onQuote={onQuote}
+          onOpenThread={onOpenThread}
+          onEdit={() => setEditing(true)}
+          pin={pin}
+        />
       )}
     </article>
   );

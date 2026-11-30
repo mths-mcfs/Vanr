@@ -1,0 +1,236 @@
+// The conversation's history as a virtual list: only the messages near the screen are mounted. It stays
+// at the end while the person is there, keeps the reading place when older messages load (they enter at
+// the start), and opens at a "New" line above the first message the person hadn't read. New messages that
+// arrive while the person reads further up are counted in a shortcut back to the end. Virtualizing needs
+// a laid-out scroller: where nothing has a size (a DOM without layout), every row is simply mounted.
+import type { Message } from "@vanr/contract";
+import { Icon } from "@vanr/ui";
+import { ArrowDown } from "lucide-react";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Virtualizer, type VirtualizerHandle } from "virtua";
+import { useMessages } from "../../i18n/react.tsx";
+import { useConversation } from "./context.tsx";
+
+/** Two messages of one author closer than this read as one. */
+const RUN_OF_MESSAGES_MS = 5 * 60_000;
+/** How far from the end still counts as being at the end. */
+export const NEAR_END_PX = 48;
+/** Height mounted above and below the screen, so fast scrolling shows no gap. */
+const BUFFER_PX = 1200;
+/** How long a message the person was taken to stays marked. */
+const FLASH_MS = 2000;
+
+export const dayKey = (iso: string) => {
+  const date = new Date(iso);
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+};
+
+/**
+ * The first unread message: walking back from the end, the `unread`-th message someone else wrote (the
+ * server's count leaves out the person's own). null without unread messages, or when they aren't loaded.
+ */
+export function firstUnreadId(messages: readonly Message[], me: string, unread: number): string | null {
+  if (unread <= 0) return null;
+  let seen = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message === undefined || message.local !== undefined) continue;
+    if (message.author.type === "person" && message.author.id === me) continue;
+    seen += 1;
+    if (seen === unread) return message.id;
+  }
+  return null;
+}
+
+export type Row =
+  | { kind: "day"; key: string; iso: string }
+  | { kind: "new"; key: string }
+  | { kind: "message"; key: string; message: Message; continued: boolean };
+
+/** The rows drawn: a day label where the day changes, the "New" line, and each message. */
+export function rowsOf(messages: readonly Message[], newFrom: string | null): Row[] {
+  const rows: Row[] = [];
+  messages.forEach((message, index) => {
+    const previous = messages[index - 1];
+    const newDay = previous === undefined || dayKey(previous.createdAt) !== dayKey(message.createdAt);
+    const fresh = message.id === newFrom;
+    if (newDay) rows.push({ kind: "day", key: `day-${message.id}`, iso: message.createdAt });
+    if (fresh) rows.push({ kind: "new", key: "new" });
+    const continued =
+      !newDay &&
+      !fresh &&
+      previous !== undefined &&
+      previous.author.id === message.author.id &&
+      previous.author.type === message.author.type &&
+      previous.meta.retracted === undefined &&
+      previous.deletedAt == null &&
+      Date.parse(message.createdAt) - Date.parse(previous.createdAt) < RUN_OF_MESSAGES_MS;
+    rows.push({ kind: "message", key: message.id, message, continued });
+  });
+  return rows;
+}
+
+export function MessageLog({
+  messages,
+  unreadAtOpen,
+  scroller,
+  atEnd,
+  prepending,
+  focus,
+  label,
+  renderDay,
+  renderMessage,
+}: {
+  messages: readonly Message[];
+  /** The conversation's unread count when it opened. */
+  unreadAtOpen: number;
+  /** The scrolling element the list lives in, with what comes before and after it. */
+  scroller: RefObject<HTMLDivElement | null>;
+  /** Whether the person is at the end; the scroller's owner keeps it current. */
+  atEnd: RefObject<boolean>;
+  /** Set while older messages are being added at the start. */
+  prepending: RefObject<boolean>;
+  /** A message to bring on screen (a recap's source); `at` changes on every request. */
+  focus: { id: string; at: number } | null;
+  label: string;
+  renderDay: (iso: string) => ReactNode;
+  renderMessage: (message: Message, continued: boolean) => ReactNode;
+}) {
+  const t = useMessages("chat");
+  const { me } = useConversation();
+  const list = useRef<VirtualizerHandle>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const [startMargin, setStartMargin] = useState(0);
+  // The "New" line is decided once, with the first messages: after that the conversation was read.
+  const [newFrom, setNewFrom] = useState<string | null | undefined>(undefined);
+  const [unseen, setUnseen] = useState(0);
+  const [flash, setFlash] = useState<string | null>(null);
+  const [virtual, setVirtual] = useState(false);
+  const rows = useMemo(() => rowsOf(messages, newFrom ?? null), [messages, newFrom]);
+
+  useEffect(() => {
+    if (newFrom !== undefined || messages.length === 0) return;
+    setNewFrom(firstUnreadId(messages, me.userId, unreadAtOpen));
+  }, [messages, newFrom, me.userId, unreadAtOpen]);
+
+  // Read before the first paint: a scroller with a height can hold a virtual list.
+  useLayoutEffect(() => {
+    if ((scroller.current?.clientHeight ?? 0) > 0) setVirtual(true);
+  }, [scroller]);
+
+  // What sits before the list in the same scroller (the button for older messages) pushes it down.
+  useLayoutEffect(() => {
+    const top = log.current?.offsetTop ?? 0;
+    if (top !== startMargin) setStartMargin(top);
+  });
+
+  const toEnd = () => {
+    const element = scroller.current;
+    if (element !== null) element.scrollTop = element.scrollHeight;
+  };
+  /** Brings a row on screen: by index in the virtual list, by its element otherwise. */
+  const bring = (index: number, align: "start" | "center") => {
+    if (virtual) list.current?.scrollToIndex(index, { align });
+    else
+      log.current?.querySelector(`[data-row="${rows[index]?.key ?? ""}"]`)?.scrollIntoView({ block: align });
+  };
+
+  // The first place: the "New" line near the top of the screen, else the end.
+  const placed = useRef(false);
+  useLayoutEffect(() => {
+    if (placed.current || newFrom === undefined) return;
+    placed.current = true;
+    const index = rows.findIndex((row) => row.kind === "new");
+    if (index > 0) {
+      atEnd.current = false;
+      bring(index, "start");
+    } else toEnd();
+  });
+
+  // A message that arrives while the person reads further up is counted, unless it is their own.
+  const last = messages.at(-1);
+  const lastId = useRef(last?.id);
+  useLayoutEffect(() => {
+    if (last === undefined || last.id === lastId.current) return;
+    lastId.current = last.id;
+    const mine = last.author.type === "person" && last.author.id === me.userId;
+    if (atEnd.current || mine) {
+      atEnd.current = true;
+      toEnd();
+    } else setUnseen((count) => count + 1);
+  });
+  useEffect(() => {
+    const element = scroller.current;
+    if (element === null) return;
+    const onScroll = () => {
+      if (element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END_PX) setUnseen(0);
+    };
+    element.addEventListener("scroll", onScroll, { passive: true });
+    return () => element.removeEventListener("scroll", onScroll);
+  }, [scroller]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new request moves the list.
+  useEffect(() => {
+    if (focus === null) return;
+    const index = rows.findIndex((row) => row.kind === "message" && row.message.id === focus.id);
+    if (index < 0) return;
+    atEnd.current = false;
+    bring(index, "center");
+    setFlash(focus.id);
+    const timer = setTimeout(() => setFlash(null), FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [focus]);
+
+  const drawn = rows.map((row) =>
+    row.kind === "day" ? (
+      <div key={row.key} data-row={row.key}>
+        {renderDay(row.iso)}
+      </div>
+    ) : row.kind === "new" ? (
+      <div key={row.key} data-row={row.key} className="chat-new">
+        <span aria-hidden="true">{t("history.new")}</span>
+        <span className="vr-visually-hidden">{t("history.newLine")}</span>
+      </div>
+    ) : (
+      <div key={row.key} data-row={row.key} data-flash={flash === row.message.id || undefined}>
+        {renderMessage(row.message, row.continued)}
+      </div>
+    ),
+  );
+
+  return (
+    <div className="chat__log" role="log" aria-label={label} ref={log}>
+      {virtual ? (
+        <Virtualizer
+          ref={list}
+          scrollRef={scroller}
+          startMargin={startMargin}
+          shift={prepending.current}
+          bufferSize={BUFFER_PX}
+          // A message measured taller (an image, a card) must not leave the person short of the end.
+          onResize={() => {
+            if (atEnd.current) toEnd();
+          }}
+        >
+          {drawn}
+        </Virtualizer>
+      ) : (
+        drawn
+      )}
+      {unseen > 0 && (
+        <button
+          type="button"
+          className="chat-unseen"
+          onClick={() => {
+            atEnd.current = true;
+            setUnseen(0);
+            toEnd();
+          }}
+        >
+          <Icon icon={ArrowDown} size="sm" />
+          {t("history.unseen", { count: unseen })}
+        </button>
+      )}
+    </div>
+  );
+}

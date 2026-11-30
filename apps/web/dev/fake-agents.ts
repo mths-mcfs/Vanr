@@ -440,6 +440,18 @@ export class FakeAgents {
       }),
 
       getAgent: withAgent((scope, agent) => reply(200, this.detail(agent, scope))),
+      // The whole list of channels with each one's reply mode, as the server replaces it.
+      setAgentChannels: asLiveEditor((_scope, agent, params) => {
+        const list = Array.isArray(params.channels) ? params.channels : [];
+        this.extra(agent).channels = list.map(
+          (each: { channelId: string; replyMode: T.ReplyMode; draftFirst?: boolean }) => ({
+            id: each.channelId,
+            replyMode: each.replyMode,
+            draftFirst: each.draftFirst ?? false,
+          }),
+        );
+        return reply(200, { channels: this.extra(agent).channels });
+      }),
 
       updateAgent: asEditor((scope, agent, params) => {
         if (agent.archivedAt !== null) return fail(409, "agent.archived", "This agent was archived");

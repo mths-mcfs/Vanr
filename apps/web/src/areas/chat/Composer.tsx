@@ -1,8 +1,11 @@
-// Where a message is written: text with light formatting, a quoted message, emoji, and @mentions
-// picked from the people and agents of the conversation. Enter sends and Shift+Enter breaks the line,
-// except while a mention list is open or a character is being composed. The text is kept as a draft
-// per conversation, and the agents that will answer are named above the field before it is sent.
+// Where a message is written: text with light formatting, a quoted message, emoji, attachments, and
+// @mentions picked from the people and agents of the conversation. Enter sends and Shift+Enter breaks
+// the line, except while a mention list is open or a character is being composed. The text is kept as
+// a draft per conversation. Before it is sent, the agents that will answer are named above the field,
+// by the server's own rule (each agent's mode in the channel, the thread, the mute); when one of them is
+// already at work here, the person picks whether the message joins its run now or waits for its end.
 import type { DirectoryMember, Message } from "@vanr/contract";
+import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
 import { AgentSigil, Avatar, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
 import {
   Bold,
@@ -12,6 +15,7 @@ import {
   List,
   ListOrdered,
   type LucideIcon,
+  Paperclip,
   Quote,
   SendHorizontal,
   Smile,
@@ -22,8 +26,9 @@ import {
 import { type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useDraft } from "../../session/react.tsx";
+import { AttachmentStrip, type AttachTarget, MAX_ATTACHMENTS, useAttachments } from "./attachments.tsx";
 import { useConversation } from "./context.tsx";
-import type { Outgoing } from "./hooks.ts";
+import type { Delivery, Outgoing } from "./hooks.ts";
 import { useAuthorName } from "./Message.tsx";
 
 const EMOJI = [
@@ -103,21 +108,37 @@ export function mentionChoices(
 
 const handleOf = (entry: DirectoryMember) => entry.handle ?? entry.name.replace(/\s+/g, "");
 
-/** The agents a text will reach: the ones mentioned, else the agent of a direct message. */
-export function answering(
-  text: string,
-  people: readonly DirectoryMember[],
-  fallback: readonly string[],
-): string[] {
-  const agents = people.filter((entry) => entry.type === "agent" && entry.handle !== null);
-  const mentioned = agents.filter((entry) =>
-    new RegExp(
-      `(^|\\s)@${(entry.handle ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_])`,
+/** Where the message goes, for who answers it: a DM, a thread with the agents that spoke in it. */
+export type Audience = {
+  isDm: boolean;
+  threadAgentIds?: readonly string[];
+  mutedAgentIds?: readonly string[];
+};
+
+/** The agents mentioned in a text, in the order they appear. */
+export function mentionedAgents(text: string, people: readonly DirectoryMember[]): string[] {
+  const found = people.flatMap((entry) => {
+    if (entry.type !== "agent" || entry.handle === null) return [];
+    const at = new RegExp(
+      `(^|\\s)@${entry.handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_])`,
       "iu",
-    ).test(text),
-  );
-  if (mentioned.length > 0) return mentioned.map((entry) => entry.id);
-  return [...fallback];
+    ).exec(text);
+    return at === null ? [] : [{ id: entry.id, index: at.index }];
+  });
+  return found.sort((a, b) => a.index - b.index).map((entry) => entry.id);
+}
+
+/** Who answers a text here, by the rule the server routes with. */
+export function answering(text: string, people: readonly DirectoryMember[], audience: Audience): AnswerPick {
+  return whoAnswers({
+    agentMentionIds: mentionedAgents(text, people),
+    isDm: audience.isDm,
+    members: people.flatMap((entry) =>
+      entry.type === "agent" ? [{ id: entry.id, mode: entry.replyMode ?? "mention" }] : [],
+    ),
+    mutedAgentIds: audience.mutedAgentIds ?? [],
+    threadAgentIds: audience.threadAgentIds ?? [],
+  });
 }
 
 type Tool = {
@@ -149,7 +170,9 @@ export function Composer({
   onClearQuote,
   onSend,
   onTyping,
-  fallbackAnswerers = [],
+  audience,
+  liveAgents,
+  attach,
   draftId,
   placeholder,
 }: {
@@ -157,14 +180,19 @@ export function Composer({
   onClearQuote: () => void;
   onSend: (outgoing: Outgoing) => void;
   onTyping: () => void;
-  /** Who answers when nobody is mentioned: the agent of a direct message, the agents of a thread. */
-  fallbackAnswerers?: readonly string[];
+  audience: Audience;
+  /** The agents with a run at work in this conversation now. */
+  liveAgents?: ReadonlySet<string>;
+  /** Where attachments go; without it the composer doesn't attach. */
+  attach?: AttachTarget;
   /** Where the unsent text is kept; one per conversation or thread. */
   draftId: string;
   placeholder: string;
 }) {
   const t = useMessages("chat");
   const { people, me, directory } = useConversation();
+  const files = useAttachments(attach);
+  const [delivery, setDelivery] = useState<Delivery>("now");
   const authorName = useAuthorName();
   const [text, setText, discard] = useDraft(draftId);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -219,11 +247,21 @@ export function Composer({
     setActive(0);
   };
 
+  const answer = answering(text, people, audience);
+  // One of the agents that will answer is already at work here: the person picks when it reads this.
+  const busyAgent = answer.ids.find((agentId) => liveAgents?.has(agentId) === true);
+
   const send = () => {
     const body = text.trim();
-    if (body === "") return;
+    if (files.busy) {
+      files.setNotice("wait");
+      return;
+    }
+    if (body === "" && files.ready.length === 0) return;
     onSend({
       body,
+      ...(files.ready.length > 0 && { files: files.ready }),
+      ...(busyAgent !== undefined && { delivery }),
       ...(quoting !== null && {
         replyTo: quoting.id,
         replyExcerpt: {
@@ -238,6 +276,8 @@ export function Composer({
     setText("");
     discard();
     onClearQuote();
+    files.clear();
+    setDelivery("now");
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -272,22 +312,60 @@ export function Composer({
     }
   };
 
-  const answerers = answering(text, people, fallbackAnswerers);
+  const answerers = answer.ids;
+  const names = (ids: readonly string[]) => ids.map((agentId) => directory.agentName(agentId)).join(", ");
+  const canSend = text.trim() !== "" || files.ready.length > 0;
 
   return (
-    <div className="chat-composer">
+    // biome-ignore lint/a11y/noStaticElementInteractions: dropping files is a shortcut; the button attaches too.
+    <div
+      className="chat-composer"
+      data-dragging={files.dragging || undefined}
+      onDragEnter={files.onDrag}
+      onDragOver={files.onDrag}
+      onDragLeave={files.onDragLeave}
+      onDrop={files.onDrop}
+    >
+      {files.dragging && (
+        <div className="chat-composer__drop" aria-hidden="true">
+          <Icon icon={Paperclip} size="sm" />
+          {t("attach.drop")}
+        </div>
+      )}
       {answerers.length > 0 && (
         <p className="chat-composer__answer">
           {answerers.map((agentId) => (
             <AgentSigil key={agentId} agentId={agentId} name={directory.agentName(agentId)} size="sm" />
           ))}
-          <span>
-            {t("composer.answering", {
-              count: answerers.length,
-              agents: answerers.map((agentId) => directory.agentName(agentId)).join(", "),
-            })}
-          </span>
+          <span>{t("composer.answering", { count: answerers.length, agents: names(answerers) })}</span>
+          {answer.reason !== null && answer.reason !== "mention" && (
+            <span className="chat-composer__why">· {t(`composer.why.${answer.reason}`)}</span>
+          )}
         </p>
+      )}
+      {answer.silenced.length > 0 && (
+        <p className="chat-composer__warn" role="status">
+          {t("composer.silenced", { count: answer.silenced.length, agents: names(answer.silenced) })}
+        </p>
+      )}
+      {busyAgent !== undefined && (
+        <fieldset className="chat-delivery">
+          <legend className="vr-visually-hidden">
+            {t("delivery.label", { agent: directory.agentName(busyAgent) })}
+          </legend>
+          {(["now", "queue"] as const).map((choice) => (
+            <label key={choice} className="chat-delivery__option">
+              <input
+                type="radio"
+                name={`${list}-delivery`}
+                className="vr-visually-hidden"
+                checked={delivery === choice}
+                onChange={() => setDelivery(choice)}
+              />
+              {t(`delivery.${choice}`)}
+            </label>
+          ))}
+        </fieldset>
       )}
       {quoting !== null && (
         <div className="chat-composer__quote">
@@ -332,6 +410,12 @@ export function Composer({
         </div>
       )}
       <div className="chat-composer__box">
+        <AttachmentStrip files={files} />
+        {files.notice !== null && (
+          <p className="chat-composer__warn" role="status">
+            {files.notice === "wait" ? t("attach.wait") : t("attach.tooMany", { max: MAX_ATTACHMENTS })}
+          </p>
+        )}
         <textarea
           ref={field}
           className="chat-composer__field"
@@ -349,6 +433,7 @@ export function Composer({
           }}
           onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
+          onPaste={files.onPaste}
         />
         <div className="chat-composer__bar">
           <div className="chat-composer__tools" role="toolbar" aria-label={t("composer.marks")}>
@@ -386,12 +471,38 @@ export function Composer({
                 ))}
               </MenuContent>
             </Menu>
+            {files.enabled && (
+              <>
+                <button
+                  type="button"
+                  className="chat-icon-button"
+                  aria-label={t("attach.button")}
+                  onClick={files.pick}
+                >
+                  <Icon icon={Paperclip} size="sm" />
+                </button>
+                <input
+                  ref={files.input}
+                  type="file"
+                  multiple
+                  hidden
+                  aria-hidden="true"
+                  tabIndex={-1}
+                  onChange={(event) => {
+                    files.add([...(event.target.files ?? [])]);
+                    event.target.value = "";
+                  }}
+                />
+              </>
+            )}
           </div>
           <button
             type="button"
             className="chat-composer__send"
-            aria-label={t("composer.go")}
-            disabled={text.trim() === ""}
+            aria-label={
+              busyAgent !== undefined && delivery === "queue" ? t("delivery.send") : t("composer.go")
+            }
+            disabled={!canSend}
             onClick={send}
           >
             <Icon icon={SendHorizontal} size="sm" />

@@ -1,13 +1,14 @@
-// A thread: the message that opened it, its replies, the agents at work in it, and a composer that
-// answers inside it. It opens beside the channel or as a page of its own. Following it is anyone's
-// choice; closing, reopening and taking it out of the archive belong to whoever may manage it. A
+// A thread: the message that opened it, its replies, the agents at work in it, the person's private
+// drafts for it, and a composer that answers inside it. It opens beside the channel or as a page of its
+// own. Following it is anyone's choice, and so is muting an agent in it (it then speaks there only when
+// mentioned); closing, reopening and taking it out of the archive belong to whoever may manage it. A
 // thread nobody answered or followed yet has no record on the server: the panel still opens.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Message, ThreadInfo, ThreadState } from "@vanr/contract";
-import { Button, Chip, Icon, Skeleton } from "@vanr/ui";
-import { ArrowLeft, Bell, BellOff, Maximize2, X } from "lucide-react";
+import { Button, Chip, Icon, Menu, MenuContent, MenuItem, MenuTrigger, Skeleton } from "@vanr/ui";
+import { ArrowLeft, Bell, BellOff, Maximize2, MicOff, X } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
@@ -16,11 +17,13 @@ import { useChannelSubscription } from "../../realtime/react.tsx";
 import { useOutcome } from "../control/shared.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
+import { Drafts } from "./Drafts.tsx";
 import { PAGE, useForgetChannel, useHistory, useLiveRuns, useTicker, useTypingSignal } from "./hooks.ts";
 import { LiveRuns } from "./LiveRuns.tsx";
 import { showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
 import { AgentNotices } from "./Notices.tsx";
+import { RecapButton } from "./Recap.tsx";
 
 const NEXT_STATE: Record<ThreadState, "close" | "reopen" | "unarchive"> = {
   open: "close",
@@ -38,9 +41,68 @@ const EXCERPT = 80;
 /** Two replies of one author closer than this read as one, as in the channel. */
 const RUN_OF_MESSAGES_MS = 5 * 60_000;
 
-function Controls({ rootId, info }: { rootId: string; info: ThreadInfo | undefined }) {
+/** Mutes an agent in this thread (it carries on only when mentioned), or lets it carry on again. */
+function MuteMenu({
+  rootId,
+  agentIds,
+  muted,
+}: {
+  rootId: string;
+  agentIds: readonly string[];
+  muted: readonly string[];
+}) {
   const t = useMessages("chat");
-  const { workspaceId } = useConversation();
+  const { workspaceId, directory } = useConversation();
+  const outcome = useOutcome();
+  const stale = () => [{ method: "getThread" as const, args: { workspaceId, threadId: rootId } }];
+  const mute = useApiMutation("muteThreadAgent", { invalidates: stale });
+  const unmute = useApiMutation("unmuteThreadAgent", { invalidates: stale });
+  if (agentIds.length === 0) return null;
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button size="sm" variant="ghost" loading={mute.isPending || unmute.isPending}>
+          <Icon icon={MicOff} size="sm" />
+          {muted.length === 0 ? t("mute.button") : t("mute.buttonCount", { count: muted.length })}
+        </Button>
+      </MenuTrigger>
+      <MenuContent>
+        {agentIds.map((agentId) => {
+          const name = directory.agentName(agentId);
+          const quiet = muted.includes(agentId);
+          return (
+            <MenuItem
+              key={agentId}
+              onSelect={() =>
+                (quiet ? unmute : mute).mutate(
+                  { workspaceId, threadId: rootId, agentId },
+                  {
+                    onSuccess: () => outcome.done(t(quiet ? "mute.offDone" : "mute.onDone", { agent: name })),
+                    onError: (error) => outcome.failed(error),
+                  },
+                )
+              }
+            >
+              {t(quiet ? "mute.off" : "mute.on", { agent: name })}
+            </MenuItem>
+          );
+        })}
+      </MenuContent>
+    </Menu>
+  );
+}
+
+function Controls({
+  rootId,
+  info,
+  agentIds,
+}: {
+  rootId: string;
+  info: ThreadInfo | undefined;
+  agentIds: readonly string[];
+}) {
+  const t = useMessages("chat");
+  const { workspaceId, member } = useConversation();
   const outcome = useOutcome();
   const stale = () => [
     { method: "getThread" as const, args: { workspaceId, threadId: rootId } },
@@ -66,6 +128,8 @@ function Controls({ rootId, info }: { rootId: string; info: ThreadInfo | undefin
         <Icon icon={following ? BellOff : Bell} size="sm" />
         {following ? t("thread.tracking") : t("thread.track")}
       </Button>
+      {member && <MuteMenu rootId={rootId} agentIds={agentIds} muted={info?.mutedAgentIds ?? []} />}
+      <RecapButton threadId={rootId} />
       {info?.manageable === true && next !== undefined && (
         <Button
           size="sm"
@@ -167,7 +231,9 @@ export function ThreadPanel({
             {replyCount > 0 && <span>{counted}</span>}
           </p>
         </div>
-        {(data !== undefined || root !== undefined) && <Controls rootId={rootId} info={data} />}
+        {(data !== undefined || root !== undefined) && (
+          <Controls rootId={rootId} info={data} agentIds={spoke} />
+        )}
         {onClose !== undefined && (
           <div className="chat-thread__window">
             {/* A thread with no record yet has no page of its own: it lives beside its channel. */}
@@ -246,6 +312,7 @@ export function ThreadPanel({
           </div>
         )}
         <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={scope} thread={rootId} />
+        <Drafts threadId={rootId} />
       </div>
       <AgentNotices thread={rootId} />
       {root !== undefined && member && state !== "archived" && (
@@ -255,7 +322,13 @@ export function ThreadPanel({
           onSend={history.send}
           onTyping={signal}
           draftId={`chat:${channelId}:${rootId}`}
-          fallbackAnswerers={spoke}
+          audience={{
+            isDm: data?.venue === "dm",
+            threadAgentIds: spoke,
+            mutedAgentIds: data?.mutedAgentIds ?? [],
+          }}
+          liveAgents={new Set(live.flatMap((run) => (run.endedAt === null ? [run.agentId] : [])))}
+          attach={{ workspaceId, channelId, threadId: rootId }}
           placeholder={t("thread.hint")}
         />
       )}

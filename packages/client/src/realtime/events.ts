@@ -33,6 +33,8 @@ export const BROWSER_EVENTS = {
     tool: opt(s.nullable(s.string)),
     toolUseId: opt(s.string),
     detail: opt(s.nullable(s.string)),
+    // What the tool was asked; an `update_plan` call's input is the run's new plan.
+    input: opt(s.unknown),
     turn: opt(s.number),
   }),
   "run.tool_result": run({

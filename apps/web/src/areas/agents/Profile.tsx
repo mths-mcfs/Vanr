@@ -1,14 +1,27 @@
 // An agent's profile: who it is, then one tab at a time (the open tab is in the address, `?tab=`).
 // Everyone in the workspace reads it; the controls of each tab follow what the server lets the person
 // change (see useAgentRights).
-import { useApiQuery } from "@vanr/client/react";
-import type { AgentDetail } from "@vanr/contract";
-import { AgentSigil, Button, Callout, Chip, Tabs, TabsContent, TabsList, TabsTrigger } from "@vanr/ui";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import type { AgentChannel, AgentDetail, ReplyMode } from "@vanr/contract";
+import {
+  AgentSigil,
+  Button,
+  Callout,
+  Checkbox,
+  Chip,
+  Select,
+  SelectItem,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@vanr/ui";
 import { Send } from "lucide-react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
+import { useOutcome } from "../control/shared.tsx";
 import { Access } from "./Access.tsx";
 import { Activity } from "./Activity.tsx";
 import { AgentSkills } from "./AgentSkills.tsx";
@@ -18,7 +31,7 @@ import { Instructions } from "./Instructions.tsx";
 import { Lab } from "./Lab.tsx";
 import { MemoryPanel } from "./Memory.tsx";
 import { Settings } from "./Settings.tsx";
-import { PartError, PartLoading, Section, useAgentRights } from "./shared.tsx";
+import { type AgentRights, PartError, PartLoading, Section, useAgentRights } from "./shared.tsx";
 
 export const TABS = [
   "overview",
@@ -108,7 +121,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
           ))}
         </TabsList>
         <TabsContent value="overview">
-          <Overview agent={a} workspaceId={workspaceId} />
+          <Overview agent={a} workspaceId={workspaceId} rights={rights} />
         </TabsContent>
         <TabsContent value="instructions">
           <Instructions agent={a} workspaceId={workspaceId} rights={rights} />
@@ -158,7 +171,84 @@ function HarnessLabel({ agent }: { agent: AgentDetail }) {
   );
 }
 
-function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: string }) {
+const REPLY_MODES: readonly ReplyMode[] = ["mention", "auto", "silent"];
+
+/**
+ * When the agent speaks in one channel, and whether its answers there wait as the asker's private draft
+ * (public channels only). The server replaces the whole list, so the others go back as they are.
+ */
+function ChannelMode({
+  agent,
+  channel,
+  workspaceId,
+  name,
+  isPublic,
+}: {
+  agent: AgentDetail;
+  channel: AgentChannel;
+  workspaceId: string;
+  name: string;
+  isPublic: boolean;
+}) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const save = useApiMutation("setAgentChannels", {
+    invalidates: () => [{ method: "getAgent", args: { workspaceId, agentId: agent.id } }],
+  });
+  const change = (next: Partial<Pick<AgentChannel, "replyMode" | "draftFirst">>) =>
+    save.mutate(
+      {
+        workspaceId,
+        agentId: agent.id,
+        body: {
+          channels: agent.channels.map((each) => ({
+            channelId: each.id,
+            replyMode: each.id === channel.id ? (next.replyMode ?? each.replyMode) : each.replyMode,
+            draftFirst: each.id === channel.id ? (next.draftFirst ?? each.draftFirst) : each.draftFirst,
+          })),
+        },
+      },
+      { onError: (error) => outcome.failed(error) },
+    );
+  return (
+    <span className="agent-channel-mode">
+      <Select
+        size="sm"
+        aria-label={t("overview.modeIn", { channel: name })}
+        value={channel.replyMode}
+        disabled={save.isPending}
+        onValueChange={(value) => {
+          const mode = REPLY_MODES.find((each) => each === value);
+          if (mode !== undefined && mode !== channel.replyMode) change({ replyMode: mode });
+        }}
+      >
+        {REPLY_MODES.map((mode) => (
+          <SelectItem key={mode} value={mode}>
+            {t(`overview.mode.${mode}`)}
+          </SelectItem>
+        ))}
+      </Select>
+      {isPublic && (
+        <Checkbox
+          label={t("overview.draftFirst")}
+          checked={channel.draftFirst}
+          disabled={save.isPending}
+          onCheckedChange={(checked) => change({ draftFirst: checked === true })}
+        />
+      )}
+    </span>
+  );
+}
+
+function Overview({
+  agent,
+  workspaceId,
+  rights,
+}: {
+  agent: AgentDetail;
+  workspaceId: string;
+  rights: AgentRights;
+}) {
   const t = useMessages("agents");
   const { locale } = useLocale();
   const money = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
@@ -166,6 +256,9 @@ function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: str
   const members = useApiQuery("listMembers", { workspaceId });
   const inbox = useApiQuery("getAgentInbox", { workspaceId, agentId: agent.id, query: { limit: 10 } });
   const names = new Map((channels.data ?? []).map((channel) => [channel.id, channel.name]));
+  const publicIds = new Set(
+    (channels.data ?? []).flatMap((channel) => (channel.visibility === "public" ? [channel.id] : [])),
+  );
   const owner = members.data?.find((member) => member.userId === agent.ownerUserId)?.name;
   return (
     <div className="agent-grid">
@@ -228,11 +321,24 @@ function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: str
                       {channels.isPending ? "…" : t("overview.privateChannel")}
                     </span>
                   )}
-                  {channel.replyMode === "auto" && (
-                    <span className="page__muted"> · {t("overview.autoAnswer")}</span>
-                  )}
-                  {channel.replyMode === "silent" && (
-                    <span className="page__muted"> · {t("overview.silent")}</span>
+                  {rights.editLook && name !== undefined ? (
+                    <ChannelMode
+                      agent={agent}
+                      channel={channel}
+                      workspaceId={workspaceId}
+                      name={name}
+                      isPublic={publicIds.has(channel.id)}
+                    />
+                  ) : (
+                    <>
+                      {channel.replyMode === "auto" && (
+                        <span className="page__muted"> · {t("overview.autoAnswer")}</span>
+                      )}
+                      {channel.replyMode === "silent" && (
+                        <span className="page__muted"> · {t("overview.silent")}</span>
+                      )}
+                      {channel.draftFirst && <span className="page__muted"> · {t("overview.drafts")}</span>}
+                    </>
                   )}
                 </li>
               );

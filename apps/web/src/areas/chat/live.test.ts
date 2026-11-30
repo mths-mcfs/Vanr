@@ -116,3 +116,94 @@ describe("the server's list of active runs", () => {
     expect(reconcile(heard, [row({ threadId: "msg_root" })], 0)[0]?.threadId).toBe("msg_root");
   });
 });
+
+describe("whoever opens the conversation mid-run", () => {
+  const activities: NonNullable<ActiveRun["activities"]> = [
+    {
+      kind: "thought",
+      runId: "run_1",
+      seq: 1,
+      at: "2026-11-14T12:00:01.000Z",
+      text: "Looking at the kiln log",
+    },
+    {
+      kind: "action",
+      runId: "run_1",
+      seq: 2,
+      at: "2026-11-14T12:00:02.000Z",
+      tool: "search",
+      toolUseId: "tu_1",
+      detail: "kiln B",
+      ok: true,
+      output: "3 readings",
+    },
+    {
+      kind: "action",
+      runId: "run_1",
+      seq: 3,
+      at: "2026-11-14T12:00:03.000Z",
+      tool: "remember",
+      toolUseId: "tu_2",
+    },
+    { kind: "response", runId: "run_1", seq: 4, at: "2026-11-14T12:00:04.000Z", text: "posted already" },
+  ];
+  const plan = [
+    { text: "Read the log", status: "done" as const },
+    { text: "Write the answer", status: "in_progress" as const },
+  ];
+
+  test("starts the line from the saved activities and the plan", () => {
+    const [run] = reconcile([], [row({ activities, plan })], 0);
+    expect(run?.plan).toEqual(plan);
+    expect(run?.steps).toEqual([
+      { kind: "note", key: "note-1", text: "Looking at the kiln log" },
+      {
+        kind: "tool",
+        key: "tu_1",
+        tool: "search",
+        detail: "kiln B",
+        input: null,
+        output: "3 readings",
+        isError: false,
+        running: false,
+      },
+      {
+        kind: "tool",
+        key: "tu_2",
+        tool: "remember",
+        detail: null,
+        input: null,
+        output: null,
+        isError: false,
+        running: true,
+      },
+    ]);
+  });
+
+  test("a line made from events heard before the list takes the saved past; one with steps keeps its own", () => {
+    const heard = play([{ type: "run.text_delta", seq: 0, text: "Check" }]);
+    const [joined] = reconcile(heard, [row({ activities, plan })], 0);
+    expect(joined?.steps).toHaveLength(3);
+    expect(joined?.text).toBe("Check");
+    const busy = play([{ type: "run.tool_call", toolUseId: "tu_9", tool: "fetch", detail: null }]);
+    const [kept] = reconcile(busy, [row({ activities })], 0);
+    expect(kept?.steps.map((step) => step.key)).toEqual(["tu_9"]);
+  });
+
+  test("a plan update replaces the plan and is not a tool line", () => {
+    const runs = play([
+      {
+        type: "run.tool_call",
+        toolUseId: "tu_p",
+        tool: "update_plan",
+        input: { steps: [{ text: "Read the log", status: "in_progress" }] },
+      },
+      { type: "run.tool_call", toolUseId: "tu_p", tool: null },
+      { type: "run.tool_result", toolUseId: "tu_p", text: "Plan updated." },
+      { type: "run.tool_call", toolUseId: "tu_p2", tool: "update_plan", input: { nonsense: true } },
+    ]);
+    expect(runs[0]?.steps).toEqual([]);
+    // An input that isn't a plan leaves the last plan as it was.
+    expect(runs[0]?.plan).toEqual([{ text: "Read the log", status: "in_progress" }]);
+  });
+});

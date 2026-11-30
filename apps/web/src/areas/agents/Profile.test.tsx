@@ -34,6 +34,33 @@ describe("an agent's profile", () => {
     expect(lately.textContent).toContain("Summarized the print queue");
   });
 
+  test("its owner sets when it speaks in each channel and whether it drafts first; others only read it", async () => {
+    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_ana" });
+    const where = await screen.findByRole("list", { name: "Channels it is in" });
+    await chooseOption(
+      app,
+      within(where).getByRole("combobox", { name: "When it speaks in #general" }),
+      "Every message",
+    );
+    await waitFor(() =>
+      expect(
+        app.server.calls.filter((call) => call.method === "setAgentChannels").at(-1)?.params.channels,
+      ).toEqual([{ channelId: "ch_general", replyMode: "auto", draftFirst: false }]),
+    );
+    await app.user.click(within(where).getByRole("checkbox", { name: "Private draft first" }));
+    await waitFor(() =>
+      expect(
+        app.server.calls.filter((call) => call.method === "setAgentChannels").at(-1)?.params.channels,
+      ).toEqual([{ channelId: "ch_general", replyMode: "auto", draftFirst: true }]),
+    );
+  });
+
+  test("whoever may not change the agent reads its mode in each channel", async () => {
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
+    const where = await screen.findByRole("list", { name: "Channels it is in" });
+    expect(within(where).queryByRole("combobox") === null).toBe(true);
+  });
+
   test("the month's spend shows only to whoever may view usage", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
     await screen.findByRole("list", { name: "Channels it is in" });
