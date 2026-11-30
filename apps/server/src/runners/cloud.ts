@@ -294,7 +294,17 @@ async function withCloud<T>(
     }
     if (!id) throw new Error("cloud sandbox missing");
     // The network may have changed since the last time (a domain allowed, a workspace that turned it off).
-    await provider.setNetwork(id, network);
+    try {
+      await provider.setNetwork(id, network);
+    } catch (err) {
+      // Left on with the rules from before, what was running inside would go on under them: paused again.
+      const [fresh] = await deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, agentId));
+      if (fresh && !busy(agentId)) await closeNow(deps, fresh, "pause");
+      throw err;
+    }
     // Counts the op before letting go of the turn: whoever comes next doesn't close the session as idle mid-op.
     inflight.set(agentId, (inflight.get(agentId) ?? 0) + 1);
     return { id, note };

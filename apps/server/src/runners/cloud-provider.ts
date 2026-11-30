@@ -337,6 +337,11 @@ const exitOf = (err: unknown): { exitCode: number; stdout: string; stderr: strin
     : null;
 };
 const isTimeout = (err: unknown) => (err as { name?: string })?.name === "TimeoutError";
+/** The SDK's "no such sandbox" (it expired for good, or was deleted). */
+const notFound = (err: unknown) => {
+  const name = (err as { name?: string })?.name;
+  return name === "NotFoundError" || name === "SandboxNotFoundError";
+};
 
 /** The machine's display (the same as E2B's desktop SDK). */
 const DISPLAY = ":0";
@@ -401,12 +406,9 @@ export class E2BProvider implements ComputerProvider {
       this.handles.set(id, sbx);
       return true;
     } catch (err) {
-      const name = (err as { name?: string })?.name;
-      if (name === "NotFoundError" || name === "SandboxNotFoundError") {
-        this.handles.delete(id);
-        return false;
-      }
-      throw err;
+      if (!notFound(err)) throw err;
+      this.handles.delete(id);
+      return false;
     }
   }
 
@@ -420,12 +422,16 @@ export class E2BProvider implements ComputerProvider {
 
   async pause(id: string) {
     this.handles.delete(id);
-    await this.sdk.Sandbox.betaPause(id, this.api);
+    // `false` is "already paused"; a machine that no longer exists isn't running either (the next op makes another).
+    await this.sdk.Sandbox.betaPause(id, this.api).catch((err) => {
+      if (!notFound(err)) throw err;
+    });
   }
 
   async kill(id: string) {
     this.handles.delete(id);
     this.displays.delete(id);
+    // `false` is "not found": gone either way.
     await this.sdk.Sandbox.kill(id, this.api);
   }
 

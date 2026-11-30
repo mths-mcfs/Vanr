@@ -136,6 +136,8 @@ function fakeSdk() {
       },
       async betaPause(id) {
         calls.push({ fn: "pause", args: [id] });
+        if (id === "gone") throw Object.assign(new Error("gone"), { name: "SandboxNotFoundError" });
+        if (id === "down") throw new Error("provider unavailable");
         return true;
       },
       async kill(id) {
@@ -357,4 +359,11 @@ test("screen: typed text is cut by character, never inside an emoji", () => {
   const text = `${"a".repeat(99)}😀b`;
   const cmd = screenCommand({ action: "type", text });
   expect(cmd).toContain("😀");
+});
+
+test("pausing a machine that no longer exists counts as paused; any other failure is reported", async () => {
+  const { sdk } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  await expect(p.pause("gone")).resolves.toBeUndefined();
+  await expect(p.pause("down")).rejects.toThrow("provider unavailable");
 });

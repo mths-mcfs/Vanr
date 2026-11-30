@@ -87,7 +87,7 @@ export class FakeCloud implements ComputerProvider {
   /** Keys that fail on the fake xdotool (for the test of the batch that stops at the first failure). */
   readonly badKeys = new Set<string>();
   /** Calls the provider refuses for now (a provider outage). */
-  readonly refusing = new Set<"pause" | "kill">();
+  readonly refusing = new Set<"pause" | "kill" | "network">();
   /** While set, creating a machine waits for it (a slow start, to race a stop against). */
   creating: Promise<void> | null = null;
   /** How many creates are waiting on `creating`. */
@@ -158,6 +158,7 @@ export class FakeCloud implements ComputerProvider {
   }
 
   async setNetwork(id: string, network: NetworkPolicyFrame) {
+    if (this.refusing.has("network")) throw new Error("provider unavailable");
     this.vm(id).network = network;
   }
 

@@ -376,6 +376,30 @@ describe("the cloud environment, review attacks", () => {
   );
 
   test(
+    "a machine started again whose network couldn't be updated is paused, and the op doesn't run",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      await exec(t, "true");
+      const id = await machineOf(t.lia.id);
+      await call(t.ana, "POST", `${t.env}/stop`);
+      await call(t.ana, "POST", `${t.env}/start`);
+      const before = execCount();
+      cloud.refusing.add("network");
+      try {
+        await expect(exec(t, "echo stale")).rejects.toThrow("provider unavailable");
+      } finally {
+        cloud.refusing.delete("network");
+      }
+      expect(execCount()).toBe(before);
+      expect(cloud.stateOf(id)).toBe("paused");
+      expect((await t.usage()).state).toBe("paused");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an op that ends with less of the budget left than the idle time pauses the machine",
     async () => {
       const t = await setup();
