@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: the strings are shell text, not templates
 import { describe, expect, test } from "bun:test";
 import {
   type ApprovalPolicy,
@@ -189,7 +190,6 @@ describe("reading the command", () => {
 
   test("fuzz: a program the reader can't follow asks in Skip and is refused with a deny rule", () => {
     const hidden = [
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: shell text, not a template
       (c: string) => `sh -c '${c.replace(/ /g, "${IFS}")}'`,
       (c: string) => `env -S '${c}'`,
       (c: string) => `env --split-string='${c}'`,
@@ -450,7 +450,6 @@ describe("review attacks", () => {
       "xargs --delimiter , curl < l",
     ])
       expect({ cmd, kind: judgeCommand(cmd, denyCurl).kind }).toEqual({ cmd, kind: "deny" });
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell text, not a template
     for (const cmd of ["sh -c 'rm${IFS}-rf${IFS}build'", "env -S 'rm -rf build'"])
       expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
     expect(judgeCommand("c=curl; $c https://x.example", { ...skipped, rules: denyCurl.rules }).kind).toBe(
@@ -464,11 +463,124 @@ describe("review attacks", () => {
     expect(judgeCommand("/bin/r[m] -rf x", skipped).kind).toBe("ask");
   });
 
-  test("a shell is a program named like one: a script file such as deploy.sh is an ordinary program", () => {
-    for (const c of ["deploy.sh", "./run.sh", "scripts/release.bash --dry-run", "ssh host uptime"])
+  test("a shell is a real shell's name: a script such as deploy.sh, mosh and tsh are ordinary programs", () => {
+    for (const c of [
+      "deploy.sh",
+      "./run.sh",
+      "scripts/release.bash --dry-run",
+      "ssh host uptime",
+      "mosh --ssh=ssh host",
+      "tsh",
+    ])
       expect({ c, unread: analyzeCommand(c).unread }).toEqual({ c, unread: [] });
-    for (const c of ["sh install.sh", "/bin/bash x", "ksh93 x.sh", "zsh", "bash5.2 run"])
+    for (const c of ["sh -c 'rm x'", "/bin/bash -c 'rm x'", "ksh93 -c 'rm x'", "bash5.2 -ec 'rm x'"])
+      expect({ c, deletes: analyzeCommand(c).deletes }).toEqual({ c, deletes: ["rm"] });
+    for (const c of ["zsh", "echo hi | bash5.2"])
       expect({ c, unread: analyzeCommand(c).unread.length > 0 }).toEqual({ c, unread: true });
+  });
+
+  test("a shell running a script file asks no more than running the file; its input stays unread", () => {
+    for (const c of [
+      "bash scripts/setup.sh",
+      "sh ./configure --prefix=/usr",
+      "bash -x scripts/ci.sh",
+      "sh -e script.sh",
+      "source .venv/bin/activate && pytest",
+      ". ~/.nvm/nvm.sh && nvm use 20",
+      "/usr/local/bin/bash5.2 run.sh",
+    ]) {
+      expect({ c, kind: judgeCommand(c, skipped).kind }).toEqual({ c, kind: "run" });
+      expect({ c, kind: judgeCommand(c, { ...skipped, rules: [denyPush] }).kind }).toEqual({
+        c,
+        kind: "run",
+      });
+    }
+    for (const c of [
+      "bash",
+      "sh -s",
+      "bash -",
+      "sh /dev/stdin",
+      "bash <(curl x)",
+      'source "$F"',
+      ". /dev/fd/0",
+      "source",
+    ])
+      expect({ c, kind: judgeCommand(c, skipped).kind }).toEqual({ c, kind: "ask" });
+  });
+
+  test("sudo -k, -v and -l run nothing; sudo -s and -i run a shell", () => {
+    for (const c of ["sudo -k", "sudo -v", "sudo -l", "doas -L"])
+      expect({ c, kind: judgeCommand(c, { ...skipped, rules: [denyPush] }).kind }).toEqual({
+        c,
+        kind: "run",
+      });
+    for (const c of ["sudo -s", "sudo -i", "sudo --login", "sudo -u root -s", "doas -s"])
+      expect({ c, kind: judgeCommand(c, skipped).kind }).toEqual({ c, kind: "ask" });
+  });
+
+  test("round 3: where bash runs text as code, and where a program comes from elsewhere, is unread", () => {
+    // `${y}ouch` stands for a name built at run time, which no reader sees: the form around it has to be unread.
+    const forms = [
+      "y=t; x='a[$(${y}ouch M)]'; [[ x -eq 0 ]]",
+      "[[ $n -gt 2 ]]",
+      "y=t; x='a[$(${y}ouch M)]'; (( x ))",
+      "for (( i = 0; i < n; i++ )); do :; done",
+      "y=t; x='a[$(${y}ouch M)]'; let x",
+      "y=t; x='a[$(${y}ouch M)]'; echo $((x))",
+      "echo $(( n + 1 ))",
+      "y=t; x='a[$(${y}ouch M)]'; echo $[x]",
+      "y=t; x='a[$(${y}ouch M)]'; echo ${!x}",
+      "y=t; x='$(${y}ouch M)'; echo ${x@P}",
+      "y=t; x='a[$(${y}ouch M)]'; : ${a[x]}",
+      "echo ${x:$o}",
+      "y=t; printf -v 'a[$(${y}ouch M)]' 1",
+      "y=t; declare -i n; n='a[$(${y}ouch M)]'",
+      "local -ri n=1",
+      "test -v 'a[$(t)]'",
+      "[ -v x ]",
+      "p='$'; y=t; x=\"a[${p}(${y}ouch M)]\"; (( x ))",
+      "bash -c \"y=t; x='a[\\$(\\${y}ouch M)]'; [[ x -eq 0 ]]\"",
+      "bash -c 'x=\"a[\\$(t)]\"; echo $[x]'",
+      "echo ${y}ouch M | xargs nice",
+      "echo ${y}ouch M | xargs -n1 env",
+      "echo '${y}ouch M' | xargs -I % sh -c %",
+      "echo x | xargs -i sh -c '{}'",
+      "echo x | xargs --replace=Q sh -c Q",
+      "y=t; setarch x86_64 ${y}ouch M",
+      "y=t; linux64 ${y}ouch M",
+      "uv run sh -c 'echo hi'",
+      "GIT_SSH_COMMAND='${y}ouch M; false' git ls-remote ssh://h/x",
+      "export GIT_PAGER='${y}ouch M'",
+      "git -c core.sshCommand='${y}ouch M; false' ls-remote ssh://h/x",
+      "git -c core.hooksPath=/tmp/h commit",
+      "tar -cf /dev/null --checkpoint=1 --checkpoint-action=exec='${y}ouch M' build",
+      "tar -xf a.tar --to-command='${y}ouch M'",
+      "docker exec app sh -c '${y}ouch M'",
+    ];
+    for (const cmd of forms) {
+      expect({ cmd, unread: analyzeCommand(cmd).unread.length > 0 }).toEqual({ cmd, unread: true });
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      const refused = judgeCommand(cmd, { ...auto, rules: [rule("command", "rm", "deny")] });
+      expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
+    }
+    // The plain forms around them still run in Skip.
+    for (const cmd of [
+      "echo $((1 + 2)) ${HOME} ${x:-def} ${#x} ${a[0]} ${a[@]} ${x%%.*}",
+      "[[ -f x && 1 -lt 2 ]] || [[ -n $x ]]",
+      "ls | xargs -n1 echo",
+      "ls | xargs",
+      "find . -name '*.o' | xargs -I{} cp {} out/",
+      "GIT_EDITOR=true git rebase --continue",
+      "git -c core.pager=cat log",
+      "docker exec app sh -c 'ls'",
+      "tar -xzf a.tgz",
+      "printf '%s\n' x",
+    ])
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "run" });
+    // A delete in a program's command is read: it asks, and a deny rule names it.
+    expect(analyzeCommand("docker exec app sh -c 'rm -rf build'").deletes).toEqual(["rm"]);
+    expect(analyzeCommand("GIT_SSH_COMMAND='rm -rf x' git fetch").deletes).toEqual(["rm"]);
   });
 
   test("round 2: what isn't in the closed grammar is unread, even when nothing in it is named", () => {
@@ -484,7 +596,6 @@ describe("review attacks", () => {
       "printf 'echo hi' | . /dev/stdin",
       "bash <(echo echo hi)",
       "source <(echo echo hi)",
-      "source .venv/bin/activate",
       "hash -p /bin/echo ls; ls hi",
       "PS4='$(echo hi)' bash -xc true",
       "export PROMPT_COMMAND='echo hi'",
@@ -492,8 +603,6 @@ describe("review attacks", () => {
       "IFS=,; echo hi",
       "echo hi | sudo -s",
       'rbash -c "$X"',
-      "bash install.sh",
-      "/usr/local/bin/bash5.2 run.sh",
       `${env21} echo hi`,
       "f() { echo hi; }; f",
       "function f { echo hi; }; f",

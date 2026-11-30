@@ -32,11 +32,13 @@ describe("the agent's environment", () => {
     );
   });
 
-  test("command approval: a mode and a rule wait until saved, and deleting always asks", async () => {
+  test("command approval: a mode and a rule wait until saved, and a recognized delete always asks", async () => {
     const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
     await screen.findByRole("radiogroup", { name: "When a person approves" });
     expect(
-      screen.getByText("Deleting always asks a person, in any mode and even with a rule that allows it."),
+      screen.getByText(
+        "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
+      ),
     ).toBeDefined();
     await app.user.click(screen.getByRole("radio", { name: /Manual/ }));
     await app.user.type(screen.getByRole("textbox", { name: "Starts with" }), "  npm test ");
@@ -73,7 +75,7 @@ describe("the agent's environment", () => {
     expect(await screen.findByText(/Screen control is on: clicks and typing/)).toBeDefined();
     expect(
       screen.queryAllByText(
-        "Deleting always asks a person, in any mode and even with a rule that allows it.",
+        "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
       ),
     ).toHaveLength(0);
     // A folder rule says it is about the files the agent writes, not its commands.

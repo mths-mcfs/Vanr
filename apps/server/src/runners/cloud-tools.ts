@@ -45,7 +45,7 @@ import {
 } from "./cloud-provider";
 import { cloudComputer, emitEnvironment, personMayUseRunner } from "./runners";
 
-const { agents, agentEnvironments, sandboxPolicies } = schema;
+const { agents, agentEnvironments, messages, sandboxPolicies } = schema;
 
 /**
  * Whether this person may use the agent's cloud computer: `canUseRunner`, the computer being its owner's.
@@ -69,16 +69,27 @@ async function requesterMayUseCloud(ctx: ToolContext): Promise<boolean | null> {
   return personId ? mayUseCloud(ctx, personId) : null;
 }
 
+/** The run answers a person's own message: not a routine's post nor an assignment's turn, which post as one. */
+async function personAsked(ctx: ToolContext): Promise<boolean> {
+  if (!ctx.personId || !ctx.trigger) return false;
+  const [m] = await ctx.deps.db
+    .select({ meta: messages.meta })
+    .from(messages)
+    .where(eq(messages.id, ctx.trigger.id));
+  return !!m && !m.meta.routine && !m.meta.assignmentTurn;
+}
+
 /**
  * `environment_start`: an environment a person stopped starts again only on the direct ask of someone who may use
- * it (the run's own requester). A routine, a schedule or a run without a person's message doesn't lift the stop.
+ * it (the run's own requester). A routine, an assignment's turn or a run without a person's message doesn't lift
+ * the stop.
  */
 async function requireMayStart(ctx: ToolContext): Promise<void> {
   const [state] = await ctx.deps.db
     .select({ stoppedBy: agentEnvironments.stoppedBy })
     .from(agentEnvironments)
     .where(eq(agentEnvironments.agentId, ctx.agent.id));
-  if (state?.stoppedBy && !(ctx.personId && (await mayUseCloud(ctx, ctx.personId))))
+  if (state?.stoppedBy && !((await personAsked(ctx)) && (await mayUseCloud(ctx, ctx.personId as string))))
     throw new ToolInputError(
       "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
     );

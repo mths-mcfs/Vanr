@@ -41,7 +41,8 @@ export default {
   "card.why": "Why the agent asks",
   "card.whyGate": "Why it needs you",
   "gate.destination_not_allowed": "The destination is not on the allowed list.",
-  "commandPolicy.delete": "The command deletes ({what}). Deleting always asks a person.",
+  "commandPolicy.delete":
+    "The command deletes ({what}). A delete the command reader recognizes asks a person.",
   "commandPolicy.opaque": "There's no way to tell what the command does without running it ({what}).",
   "commandPolicy.rule": "A rule of this agent says to ask.",
   "commandPolicy.manual": "This agent is on manual approval.",

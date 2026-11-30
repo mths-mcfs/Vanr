@@ -4,10 +4,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { COMPUTER_HALTED, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelContent, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import { asc, eq } from "drizzle-orm";
+import { postMessage } from "../src/messages";
 import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
 import { pngSize } from "../src/runners/cloud-provider";
 import type { RunningServer } from "../src/server";
@@ -15,9 +17,9 @@ import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
-import { seedAgent } from "./tool-run";
+import { channelRow, seedAgent } from "./tool-run";
 
-const { agentEnvironments, cloudUsage, runEvents, runs } = schema;
+const { agentEnvironments, cloudUsage, messages, runEvents, runs } = schema;
 const MIN = 60_000;
 let clock = Date.parse("2026-10-22T10:00:00.000Z");
 const cloud = new FakeCloud(() => clock);
@@ -351,7 +353,7 @@ describe("who uses the agent's cloud computer (card A15)", () => {
   );
 
   test(
-    "a stop by the owner holds: her own routine, posting as her, can't start the computer again, and she can",
+    "a stop by the owner holds: her own routine or assignment turn, posting as her, can't start the computer again, and she can",
     async () => {
       const t = await setup();
       await t.settings({ enabled: true });
@@ -385,6 +387,27 @@ describe("who uses the agent's cloud computer (card A15)", () => {
       };
       // The routine's message is Ana's, but no person asked: environment_start is refused, the stop holds.
       expect(await fire()).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("only your owner or an admin"),
+      });
+      expect((await call(t.ana, "GET", t.env)).body.status).toBe("stopped");
+      // An assignment's turn posts as its owner, Ana, the way the motor does: no person asked either.
+      const channel = await channelRow(server, t.general);
+      const { message } = await postMessage(server.deps, {
+        workspaceId: t.workspaceId,
+        channel,
+        author: { type: "person", id: t.ana.user.id },
+        body: "[[tool:environment_start {}]]",
+        clientId: newId("c"),
+        meta: { assignmentTurn: { assignmentId: "a1", itemId: "", n: 1 } },
+      });
+      const [trigger] = await server.deps.db.select().from(messages).where(eq(messages.id, message.id));
+      if (!trigger) throw new Error("no trigger");
+      const turn = await server.deps.runtime.runFor({ agent: t.lia, channel, trigger });
+      if (!turn.ok) throw new Error(turn.code);
+      await turn.done;
+      const turnEvents = await server.deps.db.select().from(runEvents).where(eq(runEvents.runId, turn.runId));
+      expect(turnEvents.findLast((e) => e.kind === "tool_result")?.data).toMatchObject({
         isError: true,
         content: expect.stringContaining("only your owner or an admin"),
       });
