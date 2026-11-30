@@ -188,6 +188,14 @@
     },
     {
       "table": "connector_tasks",
+      "name": "answered",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "connector_tasks",
       "name": "asks",
       "type": "boolean",
       "notNull": true,
@@ -294,7 +302,7 @@
       "table": "connector_tasks",
       "name": "next_poll_at",
       "type": "timestamp with time zone",
-      "notNull": true,
+      "notNull": false,
       "default": null,
       "collation": null
     },
@@ -662,6 +670,12 @@
     },
     {
       "table": "connector_tasks",
+      "name": "connector_tasks_answered_not_null",
+      "type": "n",
+      "definition": "NOT NULL answered"
+    },
+    {
+      "table": "connector_tasks",
       "name": "connector_tasks_asks_not_null",
       "type": "n",
       "definition": "NOT NULL asks"
@@ -713,12 +727,6 @@
       "name": "connector_tasks_label_not_null",
       "type": "n",
       "definition": "NOT NULL label"
-    },
-    {
-      "table": "connector_tasks",
-      "name": "connector_tasks_next_poll_at_not_null",
-      "type": "n",
-      "definition": "NOT NULL next_poll_at"
     },
     {
       "table": "connector_tasks",

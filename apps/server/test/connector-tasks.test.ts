@@ -60,6 +60,13 @@ beforeAll(async () => {
     env: { ALLOW_PRIVATE_NETWORKS: "true", CONNECTOR_TASK_INLINE_MS: "0" },
     fetchExternal: gated,
   });
+  // Each tick comes after the poll interval the fake servers ask for (10 ms): two ticks in a row on a fast machine
+  // would otherwise find the task not yet due.
+  const tick = durable.runtime.tick.bind(durable.runtime);
+  durable.runtime.tick = async () => {
+    await Bun.sleep(15);
+    return tick();
+  };
 }, SERVER_TEST_MS);
 afterAll(async () => {
   await inline.stop();
