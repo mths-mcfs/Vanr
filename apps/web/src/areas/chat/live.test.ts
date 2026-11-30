@@ -190,6 +190,25 @@ describe("whoever opens the conversation mid-run", () => {
     expect(kept?.steps.map((step) => step.key)).toEqual(["tu_9"]);
   });
 
+  test("a list read after the last event heard brings what was missed: a tool's result and a new plan", () => {
+    const heard = play([
+      { type: "run.tool_call", toolUseId: "tu_2", tool: "remember", detail: null },
+      {
+        type: "run.tool_call",
+        toolUseId: "tu_p",
+        tool: "update_plan",
+        input: { steps: [{ text: "Read the log", status: "in_progress" }] },
+      },
+    ]);
+    const [caught] = reconcile(heard, [row({ activities, plan })], 2000);
+    expect(caught?.plan).toEqual(plan);
+    expect(caught?.steps.map((step) => step.key)).toEqual(["note-1", "tu_1", "tu_2"]);
+    // Read before those events: the events are newer and stay.
+    const [kept] = reconcile(heard, [row({ activities, plan })], 500);
+    expect(kept?.plan).toEqual([{ text: "Read the log", status: "in_progress" }]);
+    expect(kept?.steps.map((step) => step.key)).toEqual(["tu_2"]);
+  });
+
   test("a plan update replaces the plan and is not a tool line", () => {
     const runs = play([
       {

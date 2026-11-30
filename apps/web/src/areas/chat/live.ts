@@ -232,18 +232,21 @@ export function reconcile(
   const listed = new Map(active.filter((run) => !ended.has(run.runId)).map((run) => [run.runId, run]));
   const kept = runs.flatMap((run): LiveRun[] => {
     const row = listed.get(run.runId);
-    if (row !== undefined)
+    if (row !== undefined) {
+      // Nothing heard since the list was read: its steps and plan are the latest (an event missed while
+      // offline is in them). Otherwise the events are newer, and the list only fills a line that has none.
+      const listWins = row.activities !== undefined && run.lastEventAt <= readAt;
       return [
         {
           ...run,
           status: row.status,
           initiatedBy: row.initiatedBy,
           threadId: row.threadId,
-          // A line made from events heard before the list lacks what the run did before them.
-          steps: run.steps.length === 0 ? stepsOf(row.activities ?? []) : run.steps,
-          plan: run.plan ?? row.plan ?? null,
+          steps: listWins || run.steps.length === 0 ? stepsOf(row.activities ?? []) : run.steps,
+          plan: listWins ? (row.plan ?? null) : (run.plan ?? row.plan ?? null),
         },
       ];
+    }
     return run.endedAt !== null || run.lastEventAt > readAt ? [run] : [];
   });
   const known = new Set(runs.map((run) => run.runId));

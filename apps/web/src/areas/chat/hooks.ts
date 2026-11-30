@@ -109,17 +109,17 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     if (latest.data !== undefined) upsert(latest.data);
   }, [latest.data, upsert]);
   // The events refetch only the latest page: these keep the older ones current too.
+  // The channel's main conversation takes messages outside threads; a thread, its root and its replies.
+  const here = (message: Message) =>
+    message.channelId === channelId &&
+    (threadId === undefined
+      ? message.threadId === null
+      : message.threadId === threadId || message.id === threadId);
   useRealtimeEvent("message.posted", (event) => {
-    const { message } = event.payload;
-    const here =
-      threadId === undefined
-        ? message.threadId === null
-        : message.threadId === threadId || message.id === threadId;
-    if (message.channelId === channelId && here) upsert([message]);
+    if (here(event.payload.message)) upsert([event.payload.message]);
   });
   useRealtimeEvent("message.updated", (event) => {
-    const { message } = event.payload;
-    if (message.channelId === channelId) upsert([message]);
+    if (here(event.payload.message)) upsert([event.payload.message]);
   });
   // A deleted message keeps its place as a mark: its text, files, reactions and cards are gone.
   useRealtimeEvent("message.deleted", (event) =>

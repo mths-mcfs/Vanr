@@ -580,7 +580,8 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "ag
         ? directory.agentName(target.agentId)
         : directory.personName(target.userId),
   );
-  if (opened.isPending)
+  // The unread count is read once, when the conversation opens: it waits for the list that carries it.
+  if (opened.isPending || dms.isPending)
     return (
       <div className="page" aria-busy="true">
         <Spinner label={t("dm.starting")} />

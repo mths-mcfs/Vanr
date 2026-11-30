@@ -349,6 +349,7 @@ export default {
   "draft.discard": "Descartar",
   "draft.post": "Publicar",
   "draft.postEdited": "Publicar editado",
+  "draft.failed": "Seus rascunhos privados não carregaram.",
   "recap.button": "Resumo",
   "recap.title": "O que aconteceu aqui",
   "recap.titleThread": "O que aconteceu nesta thread",

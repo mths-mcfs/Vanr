@@ -79,8 +79,20 @@ function DraftCard({ draft }: { draft: ReplyDraft }) {
 
 /** The person's drafts for the channel's main conversation, or for one thread. */
 export function Drafts({ threadId }: { threadId: string | null }) {
+  const t = useMessages("chat");
+  const common = useMessages("common");
+  const describe = useErrorMessage("chat");
   const { workspaceId, channelId } = useConversation();
   const listed = useApiQuery("listChannelDrafts", { workspaceId, channelId });
+  if (listed.isError && listed.data === undefined)
+    return (
+      <p className="chat-note chat-note--danger" role="alert">
+        {t("draft.failed")} {describe(listed.error)}{" "}
+        <button type="button" className="app-link-button" onClick={() => void listed.refetch()}>
+          {common("action.retry")}
+        </button>
+      </p>
+    );
   const here = (listed.data ?? []).filter((draft) => draft.threadId === threadId);
   if (here.length === 0) return null;
   return (

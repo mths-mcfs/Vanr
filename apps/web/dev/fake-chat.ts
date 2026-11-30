@@ -16,6 +16,8 @@ export type ChatHost = FilesHost & {
   agents: (workspaceId: string) => T.Agent[];
   dms: (workspaceId: string) => T.DirectMessage[];
   messages: () => T.Message[];
+  /** The mode saved for the agent in that channel (its profile's channel list), if any. */
+  replyMode: (agentId: string, channelId: string) => T.ReplyMode | undefined;
 };
 
 type StoredRun = { workspaceId: string; active: T.ActiveRun | null; run: T.Run; steps: T.RunStep[] };
@@ -275,6 +277,7 @@ export class FakeChat {
           meta: {},
           reactions: [],
         }));
+        this.pins = this.pins.filter((pin) => pin.messageId !== found.id);
         this.host.emit(scope.workspaceId, {
           type: "message.deleted",
           messageId: found.id,
@@ -574,7 +577,7 @@ export class FakeChat {
             type: "agent",
             name: agent.name,
             handle: agent.handle,
-            replyMode: dm === undefined ? ("mention" as const) : ("auto" as const),
+            replyMode: dm === undefined ? (this.host.replyMode(agent.id, room.id) ?? "mention") : "auto",
           }));
         return reply(200, { members: [...agents, ...people] });
       }),

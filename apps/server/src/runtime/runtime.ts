@@ -1074,19 +1074,23 @@ export class AgentRuntime implements RuntimePort {
     const volunteered = mentioned.length === 0 && channel.kind !== "dm" && threadAgentIds.length === 0;
     for (const p of plan)
       await this.admit(p.key, async () => {
+        // The message as it is now: the triage waited on a model, and its author may have edited or deleted it.
+        const [current] = await db.select().from(messages).where(eq(messages.id, row.id));
+        if (!current || current.deletedAt) return;
         // Look again: there was an await between the plan and here, and the run may have ended.
         const live = this.liveOf(p.key);
         // It already put the message off to its next run (its dispatch still `routed`): a resend doesn't add it twice.
-        if (live?.after.some((m) => m.id === row.id)) return;
-        if (live && input.delivery === "queue" && !isStopRequest(row.body)) await this.enqueue(live, row);
-        else if (live) await this.steer(live, row);
+        if (live?.after.some((m) => m.id === current.id)) return;
+        if (live && input.delivery === "queue" && !isStopRequest(current.body))
+          await this.enqueue(live, current);
+        else if (live) await this.steer(live, current);
         else
           await this.startRun({
             agent: p.agent,
             channel,
             threadId,
             key: p.key,
-            trigger: row,
+            trigger: current,
             replyMeta: volunteered ? { joined: true } : undefined,
           });
       });
@@ -1472,10 +1476,17 @@ export class AgentRuntime implements RuntimePort {
       if (ending(live) || !live.after.some((m) => m.id === messageId)) continue;
       steered =
         (await this.admit(live.key, async () => {
-          const row = live.after.find((m) => m.id === messageId);
+          const at = live.after.findIndex((m) => m.id === messageId);
+          const row = live.after[at];
           if (!row || ending(live) || this.live.get(live.runId) !== live) return false;
           live.after = live.after.filter((m) => m.id !== messageId);
-          return (await this.steer(live, row)) !== null;
+          try {
+            return (await this.steer(live, row)) !== null;
+          } catch (err) {
+            // The claim didn't go in: the message waits where it was, for a retry or the next run.
+            if (!live.after.some((m) => m.id === messageId)) live.after.splice(at, 0, row);
+            throw err;
+          }
         })) || steered;
     }
     return steered;
@@ -2684,7 +2695,14 @@ export class AgentRuntime implements RuntimePort {
         .orderBy(desc(messages.createdAt), desc(messages.id))
         .limit(HISTORY_LIMIT)
     ).reverse();
-    if (!rows.some((r) => r.id === live.trigger.id)) rows.push(live.trigger);
+    if (!rows.some((r) => r.id === live.trigger.id)) {
+      // Left out of the read: older than the window, or deleted since the run started (then it stays out).
+      const [gone] = await db
+        .select({ id: messages.id })
+        .from(messages)
+        .where(and(eq(messages.id, live.trigger.id), isNotNull(messages.deletedAt)));
+      if (!gone) rows.push(live.trigger);
+    }
     // An issue request no run took yet isn't this run's to read: the run that admits it works it within its cap.
     const untaken = await untakenRequests(db, rows);
     const names = await this.authorNames(live.workspaceId, rows);
@@ -2846,6 +2864,8 @@ export class AgentRuntime implements RuntimePort {
         agentId: target.id,
         // The run isn't a channel's, but the question came from this one: whoever doesn't read the channel doesn't see it.
         sourceChannelId: live.channel.id,
+        // Asked from a private draft's run: the question stays the asker's too.
+        draftForUserId: live.draftFor,
         status: "running",
         what: whatOf(`@${live.agent.handle}: ${question}`),
         model: target.model,

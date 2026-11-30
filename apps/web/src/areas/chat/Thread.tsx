@@ -57,7 +57,9 @@ function MuteMenu({
   const stale = () => [{ method: "getThread" as const, args: { workspaceId, threadId: rootId } }];
   const mute = useApiMutation("muteThreadAgent", { invalidates: stale });
   const unmute = useApiMutation("unmuteThreadAgent", { invalidates: stale });
-  if (agentIds.length === 0) return null;
+  // A muted agent stays on the list even once its replies scrolled out of the loaded ones.
+  const options = [...new Set([...agentIds, ...muted])];
+  if (options.length === 0) return null;
   return (
     <Menu>
       <MenuTrigger asChild>
@@ -67,7 +69,7 @@ function MuteMenu({
         </Button>
       </MenuTrigger>
       <MenuContent>
-        {agentIds.map((agentId) => {
+        {options.map((agentId) => {
           const name = directory.agentName(agentId);
           const quiet = muted.includes(agentId);
           return (

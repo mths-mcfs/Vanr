@@ -347,6 +347,7 @@ export default {
   "draft.discard": "Discard",
   "draft.post": "Post",
   "draft.postEdited": "Post edited",
+  "draft.failed": "Your private drafts didn't load.",
   "recap.button": "Catch up",
   "recap.title": "What happened here",
   "recap.titleThread": "What happened in this thread",

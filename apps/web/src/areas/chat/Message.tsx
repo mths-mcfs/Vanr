@@ -717,12 +717,13 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
             {message.author.type === "person" && <Receipts message={message} />}
             {message.author.type === "person" && <Queued message={message} />}
             <Reactions message={message} />
-            {onOpenThread !== undefined && message.replyCount > 0 && (
-              <button type="button" className="chat-replies" onClick={() => onOpenThread(message.id)}>
-                {t("thread.replies", { count: message.replyCount })}
-              </button>
-            )}
           </>
+        )}
+        {/* A deleted or withdrawn root keeps its thread: the replies stay. */}
+        {onOpenThread !== undefined && message.replyCount > 0 && !editing && (
+          <button type="button" className="chat-replies" onClick={() => onOpenThread(message.id)}>
+            {t("thread.replies", { count: message.replyCount })}
+          </button>
         )}
         {sending && (
           <p className="chat-note" role="status">

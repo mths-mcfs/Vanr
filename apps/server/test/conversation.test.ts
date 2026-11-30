@@ -130,6 +130,48 @@ async function failNextPostEffect<T>(body: () => Promise<T>): Promise<T> {
   }
 }
 
+/** The next insert into `table` throws (the database fails for that one write). */
+async function failNextInsert<T>(table: object, body: () => Promise<T>): Promise<T> {
+  const { db } = server.deps;
+  const insert = db.insert;
+  db.insert = ((target: Parameters<typeof insert>[0]) => {
+    if (target !== table) return insert.call(db, target);
+    db.insert = insert;
+    throw new Error("database down");
+  }) as typeof insert;
+  try {
+    return await body();
+  } finally {
+    db.insert = insert;
+  }
+}
+
+/** Holds every triage until `release`; `begun` resolves when the first one is waiting. */
+function holdTriage() {
+  const { runtime } = server;
+  const triage = runtime["triage"];
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = () => {};
+  const begun = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  runtime["triage"] = async (...args: Parameters<typeof triage>) => {
+    started();
+    await gate;
+    return triage.apply(runtime, args);
+  };
+  return {
+    begun,
+    release: () => {
+      runtime["triage"] = triage;
+      release();
+    },
+  };
+}
+
 describe("edit and delete", () => {
   test(
     "editing changes the text without calling the agent again; only the author edits",
@@ -283,6 +325,11 @@ describe("the queue and send now", () => {
       );
 
       expect((await call(beto, "POST", `${w}/messages/${later.id}/steer`)).status).toBe(403);
+      // A send now whose claim fails leaves the message waiting, so the retry still sends it.
+      const failed = await failNextInsert(schema.messageDispatches, () =>
+        call(ana, "POST", `${w}/messages/${later.id}/steer`),
+      );
+      expect(failed.status).toBe(500);
       expect(await ok(call(ana, "POST", `${w}/messages/${later.id}/steer`))).toEqual({ steered: true });
       expect(await eventFor(socket, "run.steered", (e) => e.messageId === later.id)).toMatchObject({
         runId: run.runId,
@@ -392,6 +439,38 @@ describe("when the agent speaks", () => {
       await post(ana, w, dm, { body: "hi", clientId: "m4" });
       await done();
       expect(await runsOf(ana, w, lia.id)).toHaveLength(2);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a message deleted while the triage waits starts no run; one edited meanwhile runs with the new text",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      // The post's request routes it, so it answers only after the triage: the message is found by its text.
+      const written = async (text: string) =>
+        (await list(ana, w, general)).find((m) => m.body === text)?.id ?? "missing";
+      let held = holdTriage();
+      let posting = post(ana, w, general, { body: "the vault code is 4411", clientId: "t1" });
+      await held.begun;
+      const gone = await written("the vault code is 4411");
+      expect((await call(ana, "DELETE", `${w}/messages/${gone}`)).status).toBe(204);
+      held.release();
+      await posting;
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toEqual([]);
+
+      held = holdTriage();
+      posting = post(ana, w, general, { body: "anyone knows the old filter?", clientId: "t2" });
+      await held.begun;
+      const asked = await written("anyone knows the old filter?");
+      await ok(call(ana, "PATCH", `${w}/messages/${asked}`, { body: "anyone knows the new filter?" }));
+      held.release();
+      await posting;
+      await done();
+      const [run] = await runsOf(ana, w, lia.id);
+      expect(run?.what).toContain("new filter");
     },
     SERVER_TEST_MS,
   );
@@ -881,6 +960,45 @@ describe("the agent's private draft", () => {
       // The retry finishes the same message instead of writing another.
       const posted = await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
       expect((await agentLines(ana, w, general)).map((m) => m.id)).toEqual([posted.id]);
+      expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a delegation from a draft's run stays the asker's until the draft is posted",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`, [general]);
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, {
+        body: `@${lia.handle} [[tool:delegate_to_agent {"handle":"${rui.handle}","question":"the secret price list?"}]]`,
+        clientId: "dl1",
+      });
+      await done();
+      const [asked] = await runsOf(ana, w, rui.id);
+      expect(asked?.what).toContain("secret price list");
+      expect(await runsOf(beto, w, rui.id)).toEqual([]);
+      expect((await call(beto, "GET", `${w}/runs/${asked?.id}`)).status).toBe(404);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "discarding a draft whose message already went out finishes that post instead of leaving it unlinked",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Sunday hours?`, clientId: "x2" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      expect(
+        (await failNextPostEffect(() => call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}))).status,
+      ).toBe(500);
+      const discarded = await call(ana, "POST", `${w}/drafts/${draft?.id}/discard`, {});
+      expect([discarded.status, discarded.body?.error?.code]).toEqual([409, "draft.gone"]);
+      expect(await drafts(ana, w, general)).toEqual([]);
+      expect(await agentLines(ana, w, general)).toHaveLength(1);
       expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(200);
     },
     SERVER_TEST_MS,

@@ -17,6 +17,7 @@ import {
   TabsTrigger,
 } from "@vanr/ui";
 import { Send } from "lucide-react";
+import { useRef } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
@@ -177,49 +178,69 @@ const REPLY_MODES: readonly ReplyMode[] = ["mention", "auto", "silent"];
  * When the agent speaks in one channel, and whether its answers there wait as the asker's private draft
  * (public channels only). The server replaces the whole list, so the others go back as they are.
  */
-function ChannelMode({
-  agent,
-  channel,
-  workspaceId,
-  name,
-  isPublic,
-}: {
-  agent: AgentDetail;
-  channel: AgentChannel;
-  workspaceId: string;
-  name: string;
-  isPublic: boolean;
-}) {
-  const t = useMessages("agents");
+type ChannelChange = Partial<Pick<AgentChannel, "replyMode" | "draftFirst">>;
+
+/**
+ * The agent's channel modes, saved as one list. A change builds on the list as last saved (the profile may not
+ * have reloaded yet), and every channel's controls wait while one is saving, so two changes can't undo each other.
+ */
+function useChannelModes(agent: AgentDetail, workspaceId: string) {
   const outcome = useOutcome();
   const save = useApiMutation("setAgentChannels", {
     invalidates: () => [{ method: "getAgent", args: { workspaceId, agentId: agent.id } }],
   });
-  const change = (next: Partial<Pick<AgentChannel, "replyMode" | "draftFirst">>) =>
+  const saved = useRef<{ from: readonly AgentChannel[]; list: readonly AgentChannel[] } | null>(null);
+  const list = saved.current?.from === agent.channels ? saved.current.list : agent.channels;
+  const change = (channelId: string, next: ChannelChange) => {
+    const from = agent.channels;
+    const updated = list.map((each) => (each.id === channelId ? { ...each, ...next } : each));
     save.mutate(
       {
         workspaceId,
         agentId: agent.id,
         body: {
-          channels: agent.channels.map((each) => ({
+          channels: updated.map((each) => ({
             channelId: each.id,
-            replyMode: each.id === channel.id ? (next.replyMode ?? each.replyMode) : each.replyMode,
-            draftFirst: each.id === channel.id ? (next.draftFirst ?? each.draftFirst) : each.draftFirst,
+            replyMode: each.replyMode,
+            draftFirst: each.draftFirst,
           })),
         },
       },
-      { onError: (error) => outcome.failed(error) },
+      {
+        onSuccess: () => {
+          saved.current = { from, list: updated };
+        },
+        onError: (error) => outcome.failed(error),
+      },
     );
+  };
+  return { list, change, busy: save.isPending };
+}
+
+function ChannelMode({
+  channel,
+  name,
+  isPublic,
+  busy,
+  onChange,
+}: {
+  channel: AgentChannel;
+  name: string;
+  isPublic: boolean;
+  busy: boolean;
+  onChange: (next: ChannelChange) => void;
+}) {
+  const t = useMessages("agents");
   return (
     <span className="agent-channel-mode">
       <Select
         size="sm"
         aria-label={t("overview.modeIn", { channel: name })}
         value={channel.replyMode}
-        disabled={save.isPending}
+        disabled={busy}
         onValueChange={(value) => {
           const mode = REPLY_MODES.find((each) => each === value);
-          if (mode !== undefined && mode !== channel.replyMode) change({ replyMode: mode });
+          if (mode !== undefined && mode !== channel.replyMode) onChange({ replyMode: mode });
         }}
       >
         {REPLY_MODES.map((mode) => (
@@ -232,8 +253,8 @@ function ChannelMode({
         <Checkbox
           label={t("overview.draftFirst")}
           checked={channel.draftFirst}
-          disabled={save.isPending}
-          onCheckedChange={(checked) => change({ draftFirst: checked === true })}
+          disabled={busy}
+          onCheckedChange={(checked) => onChange({ draftFirst: checked === true })}
         />
       )}
     </span>
@@ -260,6 +281,7 @@ function Overview({
     (channels.data ?? []).flatMap((channel) => (channel.visibility === "public" ? [channel.id] : [])),
   );
   const owner = members.data?.find((member) => member.userId === agent.ownerUserId)?.name;
+  const modes = useChannelModes(agent, workspaceId);
   return (
     <div className="agent-grid">
       {/* The month's spend comes only to whoever may view usage: for the others the server sends nulls. */}
@@ -303,7 +325,7 @@ function Overview({
           />
         ) : (
           <ul className="agent-plain" aria-label={t("overview.where")}>
-            {agent.channels.map((channel) => {
+            {modes.list.map((channel) => {
               const name = names.get(channel.id);
               return (
                 <li key={channel.id}>
@@ -323,11 +345,11 @@ function Overview({
                   )}
                   {rights.editLook && name !== undefined ? (
                     <ChannelMode
-                      agent={agent}
                       channel={channel}
-                      workspaceId={workspaceId}
                       name={name}
                       isPublic={publicIds.has(channel.id)}
+                      busy={modes.busy}
+                      onChange={(next) => modes.change(channel.id, next)}
                     />
                   ) : (
                     <>

@@ -118,9 +118,13 @@ export function MessageLog({
     if ((scroller.current?.clientHeight ?? 0) > 0) setVirtual(true);
   }, [scroller]);
 
-  // What sits before the list in the same scroller (the button for older messages) pushes it down.
+  // What sits before the list in the same scroller (the button for older messages) pushes it down: the log's
+  // place within the scroller's content, whatever element positions them.
   useLayoutEffect(() => {
-    const top = log.current?.offsetTop ?? 0;
+    const element = log.current;
+    const box = scroller.current;
+    if (element === null || box === null) return;
+    const top = element.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
     if (top !== startMargin) setStartMargin(top);
   });
 

@@ -227,6 +227,24 @@ async function reactableMessage(c: Ctx, messageId: string) {
   return row;
 }
 
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/**
+ * A write on a message (a reaction, a pin) only while it isn't deleted: the row lock orders it against a delete,
+ * which clears reactions and pins in its own transaction, so neither can land on a deleted message.
+ */
+async function onLiveMessage<T>(db: Db, messageId: string, write: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    const [live] = await tx
+      .select({ id: messages.id })
+      .from(messages)
+      .where(and(eq(messages.id, messageId), isNull(messages.deletedAt)))
+      .for("update");
+    if (!live) throw conflict("message.deleted", "This message was deleted");
+    return write(tx);
+  });
+}
+
 async function reactionsOf(db: Db, messageId: string): Promise<ReactionCount[]> {
   return (await reactionsFor(db, [messageId])).get(messageId) ?? [];
 }
@@ -706,11 +724,13 @@ export function registerChat(app: Hono<AppEnv>) {
     const row = await reactableMessage(c, param(c, "messageId"));
     const input = await readJson(c, z.object({ reaction }));
     const { db } = c.get("deps");
-    const added = await db
-      .insert(emojiReactions)
-      .values({ messageId: row.id, reaction: input.reaction, actorType: "person", actorId: me.userId })
-      .onConflictDoNothing()
-      .returning({ messageId: emojiReactions.messageId });
+    const added = await onLiveMessage(db, row.id, (tx) =>
+      tx
+        .insert(emojiReactions)
+        .values({ messageId: row.id, reaction: input.reaction, actorType: "person", actorId: me.userId })
+        .onConflictDoNothing()
+        .returning({ messageId: emojiReactions.messageId }),
+    );
     const reactions = await reactionsOf(db, row.id);
     publishReactions(c, row, reactions);
     if (added.length) {
@@ -856,10 +876,12 @@ export function registerChat(app: Hono<AppEnv>) {
     const row = await messageInWorkspace(db, me.workspaceId, param(c, "messageId"));
     if (!row || row.channelId !== channel.id) throw notFound("Message not found");
     if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
-    await db
-      .insert(pins)
-      .values({ channelId: channel.id, messageId: row.id, pinnedBy: me.userId })
-      .onConflictDoNothing();
+    await onLiveMessage(db, row.id, (tx) =>
+      tx
+        .insert(pins)
+        .values({ channelId: channel.id, messageId: row.id, pinnedBy: me.userId })
+        .onConflictDoNothing(),
+    );
     const [pin] = await db
       .select()
       .from(pins)

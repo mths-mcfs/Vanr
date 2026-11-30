@@ -10,7 +10,7 @@ import { and, asc, eq, isNull } from "drizzle-orm";
 import { readableChannel, writableChannel } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { conflict, notFound } from "./http";
-import { postMessage } from "./messages";
+import { byClientId, postMessage } from "./messages";
 
 const { agentDrafts } = schema;
 
@@ -63,6 +63,8 @@ async function mine(deps: AppDeps, me: WorkspaceMember, draftId: string): Promis
   return row;
 }
 
+const clientIdOf = (row: DraftRow) => `draft:${row.id}`;
+
 /** Leaves `pending` once: whoever comes after gets 409 `draft.gone`. */
 async function close(deps: AppDeps, row: DraftRow, status: "posted" | "discarded"): Promise<void> {
   const [done] = await deps.db
@@ -101,7 +103,7 @@ export async function postDraft(
       author: { type: "agent", id: row.agentId },
       body: text,
       // The same client id: a retry after a failure midway doesn't post twice.
-      clientId: `draft:${row.id}`,
+      clientId: clientIdOf(row),
       threadId: row.threadId,
       meta: { ...(row.meta as MessageMeta), draft: { by: me.userId, edited: text !== row.body } },
       runId: row.runId,
@@ -114,7 +116,11 @@ export async function postDraft(
       .where(and(eq(agentDrafts.id, row.id), isNull(agentDrafts.messageId)));
     throw err;
   }
-  await deps.db.update(agentDrafts).set({ messageId: message.id }).where(eq(agentDrafts.id, row.id));
+  // With the status: a concurrent click that failed and put the draft back to pending can't leave it there.
+  await deps.db
+    .update(agentDrafts)
+    .set({ status: "posted", messageId: message.id })
+    .where(eq(agentDrafts.id, row.id));
   deps.hub.toUser(me.workspaceId, me.userId, {
     type: "draft.updated",
     draftId: row.id,
@@ -126,6 +132,12 @@ export async function postDraft(
 
 export async function discardDraft(deps: AppDeps, me: WorkspaceMember, draftId: string): Promise<void> {
   const row = await mine(deps, me, draftId);
+  // A post that failed after the message went out leaves the draft pending with the message in the channel:
+  // discarding it then finishes that post (the same client id) and answers that the draft is gone.
+  if (await byClientId(deps.db, row.channelId, row.agentId, clientIdOf(row))) {
+    await postDraft(deps, me, draftId, undefined);
+    throw conflict("draft.gone", "This draft was already posted or discarded");
+  }
   await close(deps, row, "discarded");
   deps.hub.toUser(me.workspaceId, me.userId, {
     type: "draft.updated",
