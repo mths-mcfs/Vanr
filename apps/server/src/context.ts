@@ -1,7 +1,7 @@
 import type { ActiveRun, Message, MessageMeta, Role } from "@vanr/contract";
 import type { BlobStore } from "@vanr/engine/blobs";
 import type { Db } from "@vanr/engine/db";
-import type { ModelProvider } from "@vanr/engine/models/types";
+import type { ImageMediaType, ModelProvider } from "@vanr/engine/models/types";
 import type { Sealer } from "@vanr/engine/seal";
 import type { PgSearchIndex } from "@vanr/engine/search-pg";
 import type { BudgetScope, UsageLedger, UsageSource } from "@vanr/engine/usage";
@@ -78,6 +78,8 @@ export interface CompleteInput {
   initiatedBy: string | null;
   system: string;
   prompt: string;
+  /** Images before the request's text (evidence screenshots). They count in the reservation by their size. */
+  images?: { mediaType: ImageMediaType; data: string }[];
   what: string;
   maxTokens?: number;
   /** The feature that pays for the call in the ledger (required: without it the line has no owner). */

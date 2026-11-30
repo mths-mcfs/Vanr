@@ -61,8 +61,15 @@
     {
       "idx": 8,
       "version": "7",
-      "when": 1796003737140,
-      "tag": "0008_routine_versions_drafts_and_triggers",
+      "when": 1796004197233,
+      "tag": "0008_issue_delegates_sessions_fields",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796055602834,
+      "tag": "0009_routine_versions_drafts_and_triggers",
       "breakpoints": true
     }
   ]

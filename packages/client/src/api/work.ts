@@ -24,19 +24,9 @@ export interface SeriesScope {
   instanceStart?: string;
 }
 
-export interface CreateIssueBody {
-  title: string;
-  description?: string;
-  criteria?: string[];
-  assignee?: T.ActorRef | null;
-  priority?: T.IssuePriority;
-  dueDate?: string | null;
-  labels?: string[];
-  columnId?: string;
-  channelId?: string;
-}
-
 const Columns = s.field("columns", s.array(C.IssueColumn));
+const Fields = s.field("fields", s.array(C.IssueField));
+const Sessions = s.field("sessions", s.array(C.IssueSession));
 
 export const work = {
   listRoutines: e("GET", "/api/v1/workspaces/:workspaceId/routines", s.field("routines", s.array(C.Routine))),
@@ -164,15 +154,77 @@ export const work = {
     q?: string;
   }>(),
   getIssueBySeq: e("GET", "/api/v1/workspaces/:workspaceId/issues/seq/:issueSeq", C.Issue),
-  createIssue: e("POST", "/api/v1/workspaces/:workspaceId/issues", C.Issue).body<CreateIssueBody>(),
-  updateIssue: e("PATCH", "/api/v1/workspaces/:workspaceId/issues/:issueId", C.Issue).body<
-    Partial<Omit<CreateIssueBody, "channelId" | "criteria">> & { boardPosition?: number }
-  >(),
+  createIssue: e("POST", "/api/v1/workspaces/:workspaceId/issues", C.Issue).body<T.IssueInput>(),
+  updateIssue: e("PATCH", "/api/v1/workspaces/:workspaceId/issues/:issueId", C.Issue).body<T.IssuePatch>(),
   replaceIssueCriterion: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria/:criterionId",
     C.Issue,
   ).body<{ done: boolean }>(),
+  setIssueCriteria: e(
+    "PUT",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria",
+    C.Issue,
+  ).body<T.IssueCriteriaInput>(),
+  setCriterionEvidence: e(
+    "PUT",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria/:criterionId/evidence",
+    C.Issue,
+  ).body<T.CriterionEvidenceInput>(),
+  checkIssueCriteria: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria/check",
+    C.Issue,
+  ).body<T.IssueAgentInput>(),
+  triageIssue: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/triage",
+    C.Issue,
+  ).body<T.IssueAgentInput>(),
+  draftIssueSpec: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/issues/spec",
+    s.field("spec", C.IssueSpec),
+  ).body<T.IssueSpecInput>(),
+  addIssueBlocker: e("POST", "/api/v1/workspaces/:workspaceId/issues/:issueId/blocked-by", C.Issue).body<{
+    issueId: string;
+  }>(),
+  removeIssueBlocker: e(
+    "DELETE",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/blocked-by/:blockerId",
+    C.Issue,
+  ),
+  listIssueSessions: e("GET", "/api/v1/workspaces/:workspaceId/issues/:issueId/sessions", Sessions),
+  /** The sessions of the issues the person delegated or owns ("My sessions"). */
+  listMyIssueSessions: e("GET", "/api/v1/workspaces/:workspaceId/issue-sessions", Sessions),
+  listIssueFields: e("GET", "/api/v1/workspaces/:workspaceId/issue-fields", Fields),
+  createIssueField: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/issue-fields",
+    Fields,
+  ).body<T.IssueFieldInput>(),
+  updateIssueField: e(
+    "PATCH",
+    "/api/v1/workspaces/:workspaceId/issue-fields/:fieldId",
+    Fields,
+  ).body<T.IssueFieldPatch>(),
+  deleteIssueField: e("DELETE", "/api/v1/workspaces/:workspaceId/issue-fields/:fieldId", Fields),
+  listIssueViews: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/issue-views",
+    s.field("views", s.array(C.IssueView)),
+  ),
+  createIssueView: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/issue-views",
+    C.IssueView,
+  ).body<T.IssueViewInput>(),
+  updateIssueView: e(
+    "PATCH",
+    "/api/v1/workspaces/:workspaceId/issue-views/:viewId",
+    C.IssueView,
+  ).body<T.IssueViewPatch>(),
+  deleteIssueView: e("DELETE", "/api/v1/workspaces/:workspaceId/issue-views/:viewId", NOTHING),
   getIssueActivity: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/issues/:issueId/activity",
@@ -185,6 +237,7 @@ export const work = {
   ).body<{ text: string; attachedFileIds?: string[] }>(),
   askIssueAgent: e("POST", "/api/v1/workspaces/:workspaceId/issues/:issueId/ask-agent", C.Issue).body<{
     agentId: string;
+    delegation?: T.DelegationLimit | null;
   }>(),
   listIssueColumns: e("GET", "/api/v1/workspaces/:workspaceId/issue-columns", Columns),
   createIssueColumn: e("POST", "/api/v1/workspaces/:workspaceId/issue-columns", Columns).body<{
@@ -196,10 +249,7 @@ export const work = {
     "PATCH",
     "/api/v1/workspaces/:workspaceId/issue-columns/:issueColumnId",
     Columns,
-  ).body<{
-    name?: string;
-    index?: number;
-  }>(),
+  ).body<T.IssueColumnPatch>(),
   /** The column's issues move to `moveTo`. */
   deleteIssueColumn: e(
     "DELETE",

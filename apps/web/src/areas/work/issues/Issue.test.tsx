@@ -47,8 +47,8 @@ describe("an issue's page", () => {
 
   test("an agent stopped for a reason it can't name says something plain, never the code", async () => {
     const server = newServer();
-    const issue = server.work.issues.find((each) => each.number === 2);
-    if (issue !== undefined) issue.work = { state: "blocked", reason: "E_SOCKET_HUP_42", runId: null };
+    const session = server.work.extras.sessions.find((each) => each.issueNumber === 2);
+    if (session !== undefined) Object.assign(session, { state: "error", reason: "E_SOCKET_HUP_42" });
     await renderApp({ path: issuePage("2"), signedInAs: "usr_ana", server });
     expect(await screen.findByText("Scout stopped: something went wrong on the way.")).toBeDefined();
     expect(screen.queryByText(/E_SOCKET_HUP_42/) === null).toBe(true);

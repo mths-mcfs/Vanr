@@ -485,6 +485,12 @@ describe("the debates' debts (F2-3.2-P0-01)", () => {
         .body;
       expect(made.numbers).toHaveLength(1);
       expect((await debateById(server.deps.db, workspaceId, t.id)).issueIds).toEqual([made.issues[0].id]);
+      // A step with an owner: the agent is the delegate, nobody is the assignee, and no session starts.
+      const owned = (
+        await call(ana, "POST", `${base}/${t.id}/issues`, { items: [{ title: "Price it", owner: "@rui" }] })
+      ).body;
+      const issue = (await call(ana, "GET", `${ws(workspaceId)}/issues/seq/${owned.numbers[0]}`)).body;
+      expect(issue).toMatchObject({ assignee: null, delegate: { type: "agent", id: rui.id }, session: null });
       expect((await call(ana, "POST", `${base}/${t.id}/resume`)).body.status).toBe("open");
       expect((await call(ana, "POST", `${base}/${t.id}/resume`)).body.error.code).toBe("debate.not_stalled");
       await settle();

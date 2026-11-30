@@ -457,12 +457,22 @@ describe("a run that starts after the archive", () => {
       expect(issue.status).toBe(201);
       await server.deps.db
         .update(messages)
-        .set({ meta: { workedIssue: { issueId: issue.body.id } } })
+        .set({
+          meta: {
+            workedIssue: { issueId: issue.body.id, number: issue.body.number, sessionId: "ses_after" },
+          },
+        })
         .where(eq(messages.id, second.row.id));
-      await server.deps.db
-        .update(schema.issues)
-        .set({ work: { state: "working", reason: null, runId: null, messageId: second.row.id } })
-        .where(eq(schema.issues.id, issue.body.id));
+      await server.deps.db.insert(schema.issueSessions).values({
+        id: "ses_after",
+        workspaceId: t.workspaceId,
+        issueId: issue.body.id,
+        agentId: t.lia.id,
+        state: "pending",
+        trigger: "ask",
+        channelId: second.channel.id,
+        messageId: second.row.id,
+      });
       const live = (server.runtime as unknown as { live: Map<string, { after: unknown[] }> }).live.get(
         started.runId,
       );
@@ -481,10 +491,10 @@ describe("a run that starts after the archive", () => {
       expect(fromRun).toEqual([]);
       expect(out.said).toEqual([]);
       const [after] = await server.deps.db
-        .select({ work: schema.issues.work })
-        .from(schema.issues)
-        .where(eq(schema.issues.id, issue.body.id));
-      expect((after?.work as { state?: string } | null)?.state).toBe("idle");
+        .select({ state: schema.issueSessions.state })
+        .from(schema.issueSessions)
+        .where(eq(schema.issueSessions.id, "ses_after"));
+      expect(after?.state).toBe("canceled");
     },
     SERVER_TEST_MS,
   );

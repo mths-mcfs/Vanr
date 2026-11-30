@@ -8,6 +8,7 @@ import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
 import { and, asc, desc, eq, ilike, isNull, or } from "drizzle-orm";
 import { z } from "zod";
+import { agentInWorkspace } from "../agents";
 import { eventsInRange, expand } from "../calendar";
 import { channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
@@ -31,6 +32,7 @@ import {
   visibleFilesSql,
 } from "../drive";
 import { HttpError } from "../http";
+import { requireInScope, startSession } from "../issue-sessions";
 import {
   columnsOf,
   createIssue,
@@ -51,6 +53,7 @@ import {
   targetOf,
   triggersOf,
 } from "../routines";
+import { requireCanTalk } from "../runners/plans";
 import { createPage, MAX_BODY, pageBySlug, recordRead, savePage } from "../wiki";
 import { audienceWithin, type WikiViewer } from "../wiki-access";
 import { annotationsOf, MAX_HUNKS, createProposal as proposeWikiChanges } from "../wiki-annotations";
@@ -553,7 +556,8 @@ const listIssues = defineStored({
 
 const createIssueTool = defineStored({
   name: "create_issue",
-  description: "Create an issue (task) with acceptance criteria. Assign it to yourself to work on it.",
+  description:
+    "Create an issue (task) with acceptance criteria. Delegate it to yourself to work on it now (the person asking stays the assignee).",
   effect: "K1",
   input: z.object({
     title: z.string().trim().min(1).max(300),
@@ -563,6 +567,23 @@ const createIssueTool = defineStored({
     assignToMe: z.boolean().optional(),
   }),
   async run(ctx, input) {
+    // Delegated to itself for someone: as of now (not as of the run's start) the person is still a member, the
+    // agent still talks to them and both are in the run's channel, or nothing is written on their behalf. A run
+    // nobody asked for (a routine) has no requester: the agent is the assignee and its session has no requester.
+    const person = ctx.personId ?? null;
+    if (input.assignToMe && person) {
+      const { db } = ctx.deps;
+      const agent = await domain(agentInWorkspace(db, ctx.workspaceId, ctx.agent.id));
+      const [member] = await db
+        .select({ userId: schema.members.userId })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, ctx.workspaceId), eq(schema.members.userId, person)));
+      if (agent.archivedAt || !member) throw new ToolInputError("Nobody can delegate this issue to you now.");
+      await domain(requireCanTalk(db, agent, person));
+      await domain(
+        requireInScope(db, { workspaceId: ctx.workspaceId, channelId: ctx.channel.id }, person, agent.id),
+      );
+    }
     const row = await domain(
       createIssue(ctx.deps, {
         workspaceId: ctx.workspaceId,
@@ -570,17 +591,35 @@ const createIssueTool = defineStored({
         description: input.description,
         criteria: input.criteria,
         priority: input.priority,
-        assignee: input.assignToMe ? self(ctx) : null,
+        // The agent is the delegate; whoever asked is the assignee.
+        assignee: input.assignToMe ? (person ? { type: "person", id: person } : self(ctx)) : null,
+        delegate: input.assignToMe ? self(ctx) : null,
         channelId: ctx.channel.id,
         source: { kind: "agent", id: ctx.agent.id },
         author: self(ctx),
       }),
     );
+    // The receipt first: the issue exists, so the person can undo it whatever happens to the session.
     await ctx.recordAction({
       kind: "issue_opened",
       target: { type: "issue", id: row.id, number: row.number, title: row.title },
       params: { columnId: row.columnId },
     });
+    if (input.assignToMe) {
+      try {
+        await startSession(ctx.deps, {
+          issue: row,
+          agent: ctx.agent,
+          trigger: "agent",
+          by: person ? { workspaceId: ctx.workspaceId, userId: person } : null,
+          keepOpen: true,
+          run: { runId: ctx.runId, channelId: ctx.channel.id },
+        });
+      } catch (err) {
+        log.error("issue.session_open_failed", { issueId: row.id, runId: ctx.runId, err });
+        return `Created issue #${row.number}, but its session didn't open: it is delegated to you without one.`;
+      }
+    }
     return `Created issue #${row.number}.`;
   },
 });

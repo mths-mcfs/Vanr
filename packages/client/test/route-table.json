@@ -17,6 +17,11 @@
       "path": "/api/v1/workspaces/:workspaceId/proposals/:proposalId/accept"
     },
     {
+      "name": "addIssueBlocker",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/blocked-by"
+    },
+    {
       "name": "allowNetworkRequest",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/network-requests/:networkRequestId/allow"
@@ -68,6 +73,11 @@
       "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/cancel"
     },
     { "name": "cancelRun", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/runs/:runId/cancel" },
+    {
+      "name": "checkIssueCriteria",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria/check"
+    },
     {
       "name": "chooseAssignmentDecision",
       "verb": "POST",
@@ -246,6 +256,8 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/comments"
     },
+    { "name": "createIssueField", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/issue-fields" },
+    { "name": "createIssueView", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/issue-views" },
     {
       "name": "createMailAccountComposio",
       "verb": "POST",
@@ -393,6 +405,16 @@
       "verb": "DELETE",
       "path": "/api/v1/workspaces/:workspaceId/issue-columns/:issueColumnId"
     },
+    {
+      "name": "deleteIssueField",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/issue-fields/:fieldId"
+    },
+    {
+      "name": "deleteIssueView",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/issue-views/:viewId"
+    },
     { "name": "deleteLogo", "verb": "DELETE", "path": "/api/v1/workspaces/:workspaceId/logo" },
     {
       "name": "deleteMailAccount",
@@ -465,6 +487,7 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/debate-suggestions/:messageId/dismiss"
     },
+    { "name": "draftIssueSpec", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/issues/spec" },
     {
       "name": "duplicateRoutine",
       "verb": "POST",
@@ -901,6 +924,13 @@
     },
     { "name": "listInvitations", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/invitations" },
     { "name": "listIssueColumns", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/issue-columns" },
+    { "name": "listIssueFields", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/issue-fields" },
+    {
+      "name": "listIssueSessions",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/sessions"
+    },
+    { "name": "listIssueViews", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/issue-views" },
     { "name": "listIssues", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/issues" },
     {
       "name": "listMailAccountFolders",
@@ -922,6 +952,11 @@
       "path": "/api/v1/workspaces/:workspaceId/messages/:messageId/reactions"
     },
     { "name": "listModels", "verb": "GET", "path": "/api/v1/models" },
+    {
+      "name": "listMyIssueSessions",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/issue-sessions"
+    },
     {
       "name": "listNotificationCounts",
       "verb": "GET",
@@ -1063,6 +1098,11 @@
       "name": "remindNotification",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/notifications/:notificationId/remind"
+    },
+    {
+      "name": "removeIssueBlocker",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/blocked-by/:blockerId"
     },
     {
       "name": "renameWikiPage",
@@ -1320,6 +1360,11 @@
       "path": "/api/v1/workspaces/:workspaceId/connectors/custom/:customId/tools"
     },
     {
+      "name": "setCriterionEvidence",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria/:criterionId/evidence"
+    },
+    {
       "name": "setDebateParticipants",
       "verb": "PUT",
       "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/participants"
@@ -1328,6 +1373,11 @@
       "name": "setDebateVerdict",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/verdict"
+    },
+    {
+      "name": "setIssueCriteria",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria"
     },
     { "name": "setLogo", "verb": "PUT", "path": "/api/v1/workspaces/:workspaceId/logo" },
     { "name": "setMeAvatar", "verb": "PUT", "path": "/api/v1/workspaces/:workspaceId/me/avatar" },
@@ -1400,6 +1450,11 @@
       "path": "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/transfer"
     },
     {
+      "name": "triageIssue",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/triage"
+    },
+    {
       "name": "undoAction",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/actions/:actionId/undo"
@@ -1466,6 +1521,16 @@
       "name": "updateIssueColumn",
       "verb": "PATCH",
       "path": "/api/v1/workspaces/:workspaceId/issue-columns/:issueColumnId"
+    },
+    {
+      "name": "updateIssueField",
+      "verb": "PATCH",
+      "path": "/api/v1/workspaces/:workspaceId/issue-fields/:fieldId"
+    },
+    {
+      "name": "updateIssueView",
+      "verb": "PATCH",
+      "path": "/api/v1/workspaces/:workspaceId/issue-views/:viewId"
     },
     {
       "name": "updateMailAccount",

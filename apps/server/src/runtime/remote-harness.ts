@@ -49,7 +49,9 @@ export function transcript(messages: ModelMessage[], max = HARNESS_PROMPT_MAX): 
             ? `[you called ${c.name}]`
             : c.type === "search_result"
               ? `[source ${c.source}] ${c.title}\n${c.texts.join("\n")}`
-              : `[tool result${c.isError ? ", error" : ""}] ${c.content}`,
+              : c.type === "image"
+                ? "[image]"
+                : `[tool result${c.isError ? ", error" : ""}] ${c.content}`,
       )
       .filter(Boolean)
       .join("\n");
