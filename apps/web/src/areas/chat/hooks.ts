@@ -54,8 +54,8 @@ export type Outgoing = {
   delivery?: Delivery;
 };
 
-const without = (list: readonly string[] | undefined, id: string): string[] | undefined =>
-  list?.includes(id) === true ? list.filter((each) => each !== id) : list?.slice();
+const without = (list: readonly string[] | undefined, id: string): string[] =>
+  (list ?? []).filter((each) => each !== id);
 
 const byTime = (a: Message, b: Message) =>
   a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt < b.createdAt ? -1 : 1;
@@ -149,7 +149,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     if (messageId === undefined) return;
     patch(messageId, (message) => ({
       ...message,
-      receipts: { ...message.receipts, queuedBy: without(message.receipts.queuedBy, agentId) ?? [] },
+      receipts: { ...message.receipts, queuedBy: without(message.receipts.queuedBy, agentId) },
     }));
   });
   useRealtimeEvent("message.reactions_updated", (event) =>
@@ -174,7 +174,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
             receipts: {
               ...message.receipts,
               claimedBy: [...message.receipts.claimedBy, event.payload.agentId],
-              queuedBy: without(message.receipts.queuedBy, event.payload.agentId) ?? [],
+              queuedBy: without(message.receipts.queuedBy, event.payload.agentId),
             },
           },
     ),
