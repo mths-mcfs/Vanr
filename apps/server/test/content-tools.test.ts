@@ -4,7 +4,7 @@
 // write reads back through its own route; the routines and debates routes come with a later module, so those
 // read back from their rows.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { CalendarRange, FileDetail, Issue, IssueActivity } from "@vanr/contract";
+import type { CalendarRange, FileDetail, Issue, IssueActivity, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
@@ -387,9 +387,47 @@ describe("content tools", () => {
   );
 
   test(
+    "create_issue opens no session once a member took the delegate off after the issue was written",
+    async () => {
+      const { workspaceId, beto, call } = await team();
+      const db = server.deps.db;
+      const real = db.transaction;
+      const written = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      db.transaction = async function (this: typeof db, ...args: Parameters<typeof real>) {
+        const result = await real.apply(this, args);
+        if ((result as { title?: string } | null)?.title === "Taken back") {
+          db.transaction = real;
+          written.resolve();
+          await resume.promise;
+        }
+        return result;
+      } as typeof real;
+      const pending = call("create_issue", { title: "Taken back", assignToMe: true });
+      try {
+        await written.promise;
+        const issue = await api<Issue>(beto, workspaceId, "GET", "/issues/seq/1");
+        await api(beto, workspaceId, "PATCH", `/issues/${issue.id}`, { delegate: null });
+        resume.resolve();
+        await pending;
+        const sessions = await db
+          .select()
+          .from(schema.issueSessions)
+          .where(eq(schema.issueSessions.issueId, issue.id));
+        expect(sessions.length).toBe(0);
+      } finally {
+        db.transaction = real;
+        resume.resolve();
+        await pending;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "Issues: create, list, move, comment; the agent doesn't finish; undo each step",
     async () => {
-      const { workspaceId: ws, beto, lia, call, action } = await team();
+      const { workspaceId: ws, general, ana, beto, lia, call, action } = await team();
       await call("create_issue", {
         title: "Replace the pump",
         criteria: ["Part arrived", "Tested"],
@@ -397,7 +435,30 @@ describe("content tools", () => {
       });
       const created = await action("issue_opened");
       const issue = await api<Issue>(beto, ws, "GET", "/issues/seq/1");
-      expect(issue).toMatchObject({ status: "todo", assignee: { type: "agent", id: lia.id } });
+      // The session runs in #general, which Ana reads too: only Beto, who asked, sees what the agent did.
+      const [session] = await server.deps.db
+        .select({ runId: schema.issueSessions.runId })
+        .from(schema.issueSessions)
+        .where(eq(schema.issueSessions.issueId, issue.id));
+      await server.deps.db.insert(schema.runs).values({
+        id: session?.runId ?? "",
+        workspaceId: ws,
+        agentId: lia.id,
+        channelId: general,
+        status: "running",
+        model: "claude-haiku-5-5",
+      });
+      const activitiesOf = async (who: Person) =>
+        (
+          await api<{ sessions: IssueSession[] }>(who, ws, "GET", `/issues/${issue.id}/sessions`)
+        ).sessions.map((s) => s.activities === null);
+      expect([await activitiesOf(beto), await activitiesOf(ana)]).toEqual([[false], [true]]);
+      // The agent made it for the person who asked: they own it, the agent works it as its delegate.
+      expect(issue).toMatchObject({
+        status: "todo",
+        assignee: { type: "person", id: beto.user.id },
+        delegate: { type: "agent", id: lia.id },
+      });
       expect((await call("list_issues", { number: 1 })).content).toContain("- [ ] Part arrived");
       expect((await call("list_issues", { q: "pump" })).content).toContain("#1 Replace the pump · todo");
 
@@ -437,6 +498,15 @@ describe("content tools", () => {
       expect((await api<Issue>(beto, ws, "GET", "/issues/seq/1")).status).toBe("canceled");
       expect((await undo(beto, ws, created, "redo")).status).toBe(200);
       expect((await api<Issue>(beto, ws, "GET", "/issues/seq/1")).status).toBe("todo");
+
+      // Beto left Lia's audience during the run: nothing is delegated on his behalf.
+      await server.deps.db
+        .update(schema.agents)
+        .set({ visibilityMode: "owner" })
+        .where(eq(schema.agents.id, lia.id));
+      expect((await call("create_issue", { title: "On his behalf", assignToMe: true })).isError).toBe(true);
+      const all = await api<{ issues: Issue[] }>(ana, ws, "GET", "/issues");
+      expect(all.issues.map((i) => i.title)).toEqual(["Replace the pump"]);
     },
     SERVER_TEST_MS,
   );

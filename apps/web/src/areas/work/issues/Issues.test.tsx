@@ -32,7 +32,9 @@ describe("the board", () => {
     expect(within(card).getByRole("img", { name: "1 of 2 criteria met" })).toBeDefined();
     expect(within(card).getByRole("img", { name: "Priority: High" })).toBeDefined();
     expect(within(card).getByText("Jonas Lind")).toBeDefined();
-    expect(within(lane(/^In progress/)).getByText("Agent at work")).toBeDefined();
+    // Delegated to Scout: the card names the agent and its session's state.
+    expect(within(lane(/^In progress/)).getByText("Scout")).toBeDefined();
+    expect(within(lane(/^In progress/)).getByText("Working")).toBeDefined();
     await app.user.click(screen.getByRole("switch", { name: "Show canceled" }));
     expect(screen.getByRole("region", { name: /^Canceled/ })).toBeDefined();
   });
@@ -61,7 +63,9 @@ describe("the board", () => {
   test("Space picks a card up, the arrows carry it, Space drops it, and the server keeps it there", async () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     const grab = await screen.findByRole("button", { name: "Move #1" });
-    grab.focus();
+    await act(async () => grab.focus());
+    // Focusing the grip selects the card; the selection doesn't take the focus from the grip.
+    expect(document.activeElement === grab).toBe(true);
     fireEvent.keyDown(grab, { key: " " });
     expect(screen.getByRole("status").textContent).toBe("#1 picked up in To do, position 1 of 1.");
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });
@@ -153,17 +157,21 @@ describe("a new issue", () => {
     );
   });
 
-  test("only agents the person may set to work are offered, and no finished column", async () => {
+  test("the assignee is a person, only agents the person may set to work are offered, and no finished column", async () => {
     const server = newServer();
     const ledger = server.agents.find((agent) => agent.id === "agt_ledger");
     if (ledger !== undefined) ledger.reachable = false;
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
-    expect(await optionsOf(within(dialog).getByRole("combobox", { name: "Assignee" }))).toEqual([
-      "Unassigned",
+    expect(await optionsOf(within(dialog).getByRole("combobox", { name: "Delegate to an agent" }))).toEqual([
+      "No agent",
       "Scout (@scout)",
       "Tally (@tally)",
+    ]);
+    await app.user.keyboard("{Escape}");
+    expect(await optionsOf(within(dialog).getByRole("combobox", { name: "Assignee" }))).toEqual([
+      "Unassigned",
       "Ana Beatriz Souza (@ana)",
       "Íris Valença (@iris)",
       "Jonas Lind (@jonas)",

@@ -226,7 +226,13 @@ export const COVERAGE: readonly Journey[] = [
     journey: 20,
     name: "Issues on the board",
     status: "partial",
-    by: [{ file: "issues.e2e.ts", test: "write an issue, drag it, move it from the keyboard and open it" }],
+    by: [
+      { file: "issues.e2e.ts", test: "write an issue, drag it, move it from the keyboard and open it" },
+      {
+        file: "issues.e2e.ts",
+        test: "peek from the keyboard, save a view with an OR filter and delegate to an agent",
+      },
+    ],
     missing: "Finding the issue through search.",
     rest: "#161",
   },

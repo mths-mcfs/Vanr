@@ -84,6 +84,7 @@ export default {
   "template.harness.no_environment": "{harness} needs a paired runner first.",
   "template.run.assignmentBudgetExhausted": "I stopped because this assignment has no budget left.",
   "template.run.channelBudgetExhausted": "I stopped because this channel spent its budget for the month.",
+  "template.run.sessionBudgetExhausted": "I stopped because this issue's spending cap per session ran out.",
   "template.run.budgetExhausted": "I stopped because I spent my budget for the month.",
   "template.run.failed": "I couldn't finish this ({code}).",
 
@@ -231,6 +232,7 @@ export default {
 
   "tools.thread": "Reply in a thread",
   "tools.correct": "Correct this answer",
+  "tools.issue": "Draft an issue with AI",
   "correct.title": "Correct {agent}",
   "correct.lead": "Say what was wrong and what you expected. {agent} keeps it as a lesson for next time.",
   "correct.label": "Your correction",

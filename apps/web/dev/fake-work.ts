@@ -6,13 +6,16 @@
 // as only a routine's creator or an admin changes it. Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
+import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   /** The workspace's agents, as the caller sees them (with `reachable`). */
   agents: (workspaceId: string, userId: string) => T.Agent[];
-  /** Whether the person reads the channel (public, or one they are in). */
-  readsChannel: (userId: string, channelId: string) => boolean;
+  /** Whether the person reads the channel: one of the workspace, public or one they are in. */
+  readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
+  /** Every message, for a spec drafted from a conversation. */
+  messages: () => T.Message[];
 };
 /** The calendar date of an instant in a zone, as YYYY-MM-DD. */
 const localDate = (at: Date, zone: string) =>
@@ -55,6 +58,8 @@ export class FakeWork {
   runs: FakeRoutineRun[] = [];
   /** The run-now keys already used. */
   runKeys = new Set<string>();
+  /** Sessions, sub-issues, blocking, typed fields, saved views and the AI's answers. */
+  readonly extras = new FakeIssueExtras();
 
   constructor(private readonly host: Host) {}
 
@@ -67,6 +72,7 @@ export class FakeWork {
     this.routines = [];
     this.runs = [];
     this.runKeys = new Set();
+    this.extras.clear();
   }
 
   /** The board every workspace starts with: one column per stage, named after it. */
@@ -79,6 +85,7 @@ export class FakeWork {
         name: "",
         position,
         stage,
+        agentId: null,
       }));
       this.columns.push(...own);
     }
@@ -103,12 +110,12 @@ export class FakeWork {
       assignee: { type: "person", id: "usr_jonas" },
       createdBy: ana,
     });
-    this.add(ws, {
+    const notes = this.add(ws, {
       title: "Draft the release notes",
       columnId: col("in_progress"),
-      assignee: { type: "agent", id: "agt_scout" },
+      assignee: ana,
+      delegate: { type: "agent", id: "agt_scout" },
       createdBy: ana,
-      work: { state: "working", reason: null, runId: null },
     });
     this.add(ws, {
       title: "Archive the old invoices",
@@ -118,6 +125,36 @@ export class FakeWork {
     });
     const first = this.issues.find((issue) => issue.number === 1);
     if (first !== undefined) first.dueDate = "2026-11-11";
+    this.extras.sessions.push({
+      id: "ises_notes",
+      workspaceId: ws,
+      activities: [
+        {
+          at: "2026-11-10T09:00:00.000Z",
+          kind: "thought",
+          runId: "run_notes",
+          seq: 1,
+          text: "Reading last month's changes.",
+        },
+      ],
+      agentId: "agt_scout",
+      brief: null,
+      capUsd: null,
+      channelId: "dm_agt_scout_usr_ana",
+      costUsd: 0.04,
+      createdAt: "2026-11-10T09:00:00.000Z",
+      endedAt: null,
+      issueId: notes.id,
+      issueNumber: notes.number,
+      issueTitle: notes.title,
+      lastActivityAt: "2026-11-10T09:05:00.000Z",
+      reason: null,
+      requestedBy: "usr_ana",
+      runId: "run_notes",
+      state: "active",
+      trigger: "assign",
+      updatedAt: "2026-11-10T09:05:00.000Z",
+    });
     this.events = [
       this.event(ws, {
         id: "evt_review",
@@ -329,20 +366,29 @@ export class FakeWork {
       workspaceId,
       number,
       assignee: null,
+      blockedBy: [],
+      blocks: [],
       boardPosition: top - 1024,
       channelId: null,
       createdAt: at,
       criteria: [],
       debates: [],
+      delegate: null,
+      delegation: null,
       description: "",
       dueDate: null,
+      fields: {},
       files: [],
       labels: [],
+      parent: null,
       priority: "none",
       pullRequests: [],
+      session: null,
+      sessionCapUsd: null,
       source: { kind: "manual" },
       status: "todo",
       subIssues: [],
+      triage: null,
       updatedAt: at,
       work: null,
       ...fields,
@@ -382,14 +428,16 @@ export class FakeWork {
   private sees(scope: Scope, issue: FakeIssue): boolean {
     return (
       issue.workspaceId === scope.workspaceId &&
-      (issue.channelId === null || this.host.readsChannel(scope.user.id, issue.channelId))
+      (issue.channelId === null || this.host.readsChannel(scope.user.id, issue.channelId, scope.workspaceId))
     );
   }
 
-  private view(issue: FakeIssue): T.Issue {
-    const { workspaceId: _, ...rest } = issue;
+  private view(issue: FakeIssue, scope: Scope): T.Issue {
+    const { workspaceId: _, ...rest } = this.extras.decorate(this.kit, issue, scope) as FakeIssue;
     return { ...rest, status: this.stageOf(issue.columnId) };
   }
+
+  private kit!: IssueKit<FakeIssue>;
 
   operations(): Record<string, (params: Record<string, unknown>, session: string | undefined) => FilesReply> {
     const within =
@@ -412,12 +460,39 @@ export class FakeWork {
         .find((agent) => agent.id === agentId && agent.reachable);
 
     const configures = (scope: Scope) => scope.role === "admin" || scope.role === "owner";
+    this.kit = {
+      now: () => this.host.now().toISOString(),
+      id: (prefix) => this.host.id(prefix),
+      issues: () => this.issues,
+      sees: (scope, issue) => this.sees(scope, issue),
+      view: (issue, scope) => this.view(issue, scope),
+      log: (issue, author, event, said, vars) => this.log(issue, author, event, said, vars),
+      talks,
+      messages: () => this.host.messages(),
+      readsChannel: (userId, channelId, workspaceId) =>
+        this.host.readsChannel(userId, channelId, workspaceId),
+      within,
+      withIssue,
+    };
+    const extras = this.extras;
+    /** An agent in the assignee's place still works, as the server reads it: it becomes the delegate. */
+    const people = (params: Record<string, unknown>, issue?: FakeIssue) => {
+      const assignee = params.assignee as T.ActorRef | null | undefined;
+      const delegate = params.delegate as T.ActorRef | null | undefined;
+      if (assignee?.type === "agent")
+        return { assignee: issue?.assignee ?? null, delegate: delegate ?? assignee };
+      return {
+        assignee: assignee === undefined ? (issue?.assignee ?? null) : assignee,
+        delegate: delegate === undefined ? (issue?.delegate ?? null) : delegate,
+      };
+    };
+    const limitOf = (value: unknown) => (value as T.DelegationLimit | null | undefined) ?? null;
     /** The server's `canSeeRoutine`: its creator, an admin, whoever reads its channel; Drive and debates for all. */
     const seesRoutine = (scope: Scope, routine: FakeRoutine) =>
       routine.createdBy === scope.user.id ||
       configures(scope) ||
       (routine.target.kind === "channel"
-        ? this.host.readsChannel(scope.user.id, routine.target.channelId)
+        ? this.host.readsChannel(scope.user.id, routine.target.channelId, scope.workspaceId)
         : routine.target.kind === "file" || routine.target.kind === "debate");
     /** Whoever a proposal is for, or an admin; anyone else gets a missing one. */
     const answers = (scope: Scope, proposal: FakeProposal) =>
@@ -622,7 +697,7 @@ export class FakeWork {
           return fail(403, "forbidden", "You can't talk to this agent");
         if (
           routine.target.kind === "channel" &&
-          !this.host.readsChannel(scope.user.id, routine.target.channelId)
+          !this.host.readsChannel(scope.user.id, routine.target.channelId, scope.workspaceId)
         ) {
           return fail(404, "not_found", "Channel not found");
         }
@@ -739,13 +814,13 @@ export class FakeWork {
               String(issue.number).includes(q),
           )
           .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
-        return reply(200, { issues: found.map((issue) => this.view(issue)) });
+        return reply(200, { issues: found.map((issue) => this.view(issue, scope)) });
       }),
       getIssueBySeq: within((scope, params) => {
         const issue = this.issues.find(
           (each) => String(each.number) === params.issueSeq && this.sees(scope, each),
         );
-        return issue === undefined ? missing() : reply(200, this.view(issue));
+        return issue === undefined ? missing() : reply(200, this.view(issue, scope));
       }),
       createIssue: within((scope, params) => {
         const title = text(params.title)?.trim() ?? "";
@@ -755,13 +830,32 @@ export class FakeWork {
         const column =
           cols.find((each) => each.id === params.columnId) ?? cols.find((each) => each.stage === "todo");
         if (column === undefined) return fail(404, "not_found", "Column not found");
-        const assignee = (params.assignee as T.ActorRef | null | undefined) ?? null;
-        if (assignee?.type === "agent" && talks(scope, assignee.id) === undefined) {
+        const { assignee, delegate } = people(params);
+        if (delegate !== null && talks(scope, delegate.id) === undefined) {
           return fail(403, "forbidden", "You can't talk to this agent");
         }
         const channelId = text(params.channelId) ?? null;
-        if (channelId !== null && !this.host.readsChannel(scope.user.id, channelId)) {
+        if (channelId !== null && !this.host.readsChannel(scope.user.id, channelId, scope.workspaceId)) {
           return fail(404, "not_found", "Channel not found");
+        }
+        const parentId = text(params.parentId) ?? null;
+        if (parentId !== null) {
+          const refused = extras.checkParent(this.kit, scope, null, parentId);
+          if (refused !== null) return refused;
+        }
+        // A delegate starts its session at once: an issue it can't start on is never made.
+        if (delegate !== null) {
+          const refused = extras.startRefusal(this.kit, scope, column.stage, delegate.id);
+          if (refused !== null) return refused;
+        }
+        const fields = (params.fields as Record<string, T.IssueFieldValue> | undefined) ?? {};
+        for (const [id, value] of Object.entries(fields)) {
+          const field = extras.fields.find(
+            (each) => each.id === id && each.workspaceId === scope.workspaceId,
+          );
+          if (field === undefined) return fail(400, "issue.field_unknown", "No such field");
+          if (value === null || !extras.takes(field, value))
+            return fail(400, "issue.field_value", "The field doesn't take that value");
         }
         const criteria = Array.isArray(params.criteria) ? params.criteria.map(String) : [];
         const issue = this.add(scope.workspaceId, {
@@ -771,30 +865,127 @@ export class FakeWork {
           columnId: column.id,
           channelId,
           priority: (params.priority as T.IssuePriority | undefined) ?? "none",
-          assignee,
+          // Delegated with no assignee: whoever delegated becomes the assignee.
+          assignee: assignee ?? (delegate !== null ? me(scope) : null),
+          delegate,
+          delegation: delegate === null ? null : limitOf(params.delegation),
+          fields,
+          sessionCapUsd: (params.sessionCapUsd as number | null | undefined) ?? null,
           createdBy: me(scope),
-          ...(assignee?.type === "agent" && { work: { state: "working", reason: null, runId: null } }),
         });
-        return reply(201, this.view(issue));
+        if (parentId !== null) extras.parents.set(issue.id, parentId);
+        if (delegate !== null) extras.start(this.kit, scope, issue, delegate.id, "create", issue.delegation);
+        return reply(201, this.view(issue, scope));
       }),
       updateIssue: withIssue((scope, issue, params) => {
         const by = me(scope);
+        // Everything is checked before anything changes: a refused patch leaves the issue as it was.
+        const next = people(params, issue);
+        const moveTo =
+          typeof params.columnId === "string" && params.columnId !== issue.columnId ? params.columnId : null;
+        const entered =
+          moveTo === null ? undefined : this.board(scope.workspaceId).find((column) => column.id === moveTo);
+        if (moveTo !== null && entered === undefined) return fail(404, "not_found", "Column not found");
+        if (next.delegate !== null && next.delegate.id !== issue.delegate?.id) {
+          if (talks(scope, next.delegate.id) === undefined)
+            return fail(403, "forbidden", "You can't talk to this agent");
+        }
+        const parentId = "parentId" in params ? (text(params.parentId) ?? null) : undefined;
+        if (parentId !== undefined && parentId !== null) {
+          const refused = extras.checkParent(this.kit, scope, issue.id, parentId);
+          if (refused !== null) return refused;
+        }
+        if (typeof params.triage === "string" && issue.triage?.state !== "pending")
+          return fail(409, "issue.triage_closed", "This suggestion was already decided");
+        const fieldPatch: { field: (typeof extras.fields)[number]; value: T.IssueFieldValue | null }[] = [];
+        if (params.fields !== undefined && typeof params.fields === "object" && params.fields !== null) {
+          for (const [id, value] of Object.entries(
+            params.fields as Record<string, T.IssueFieldValue | null>,
+          )) {
+            const field = extras.fields.find(
+              (each) => each.id === id && each.workspaceId === scope.workspaceId,
+            );
+            if (field === undefined) return fail(400, "issue.field_unknown", "No such field");
+            if (!extras.takes(field, value))
+              return fail(400, "issue.field_value", "The field doesn't take that value");
+            fieldPatch.push({ field, value });
+          }
+        }
+        const columnId = moveTo ?? issue.columnId;
+        // The edit's own delegate (null included) wins over the column's agent.
+        const asked =
+          "delegate" in params || (params.assignee as T.ActorRef | null | undefined)?.type === "agent";
+        // Only entering another open column hands the issue to its agent; reordering in place doesn't.
+        const columnAgent =
+          !asked && entered?.agentId && !isClosed(entered.stage)
+            ? { type: "agent" as const, id: entered.agentId }
+            : null;
+        const delegate = columnAgent ?? next.delegate;
+        const delegating = delegate !== null && delegate.id !== issue.delegate?.id;
+        // Naming the current agent again is a request too: a closed issue refuses it.
+        if (delegate !== null && (delegating || asked)) {
+          const refused = extras.startRefusal(this.kit, scope, this.stageOf(columnId), delegate.id);
+          if (refused !== null) return refused;
+        }
+
         if (typeof params.title === "string") issue.title = params.title;
         if (typeof params.description === "string") issue.description = params.description;
-        if (typeof params.columnId === "string" && params.columnId !== issue.columnId) {
+        if (moveTo !== null) {
           const from = this.stageOf(issue.columnId);
-          if (!this.columns.some((column) => column.id === params.columnId)) {
-            return fail(404, "not_found", "Column not found");
-          }
-          issue.columnId = params.columnId;
+          issue.columnId = moveTo;
           const to = this.stageOf(issue.columnId);
           if (from !== to) this.log(issue, by, "status", `moved from ${from} to ${to}`, { from, to });
         }
         if (typeof params.boardPosition === "number") issue.boardPosition = params.boardPosition;
-        if ("assignee" in params) {
-          issue.assignee = (params.assignee as T.ActorRef | null) ?? null;
+        if (parentId !== undefined) {
+          if (parentId !== null) extras.parents.set(issue.id, parentId);
+          else extras.parents.delete(issue.id);
+        }
+        if (typeof params.triage === "string" && issue.triage !== null) {
+          issue.triage = { ...issue.triage, state: params.triage === "accepted" ? "accepted" : "dismissed" };
+          this.log(issue, by, `triage_${issue.triage.state}`, "decided the triage");
+        }
+        if (next.assignee?.id !== issue.assignee?.id) {
+          issue.assignee = next.assignee;
           if (issue.assignee === null) this.log(issue, by, "unassigned", "removed the assignee");
           else this.log(issue, by, "assigned", "changed the assignee", { ...issue.assignee });
+        }
+        if ("delegation" in params) {
+          issue.delegation = limitOf(params.delegation);
+          this.log(issue, by, "delegation", "changed the delegation limit");
+        }
+        if ("sessionCapUsd" in params) {
+          issue.sessionCapUsd = (params.sessionCapUsd as number | null) ?? null;
+          this.log(issue, by, "session_cap", "changed the cap", { value: String(issue.sessionCapUsd ?? "") });
+        }
+        for (const { field, value } of fieldPatch) {
+          if (value === null) delete issue.fields[field.id];
+          else issue.fields[field.id] = value;
+          this.log(issue, by, "field", `changed ${field.name}`, { name: field.name });
+        }
+        if (delegate?.id !== issue.delegate?.id) {
+          issue.delegate = delegate;
+          extras.endSessions(issue.id, delegate?.id ?? null, this.host.now().toISOString());
+          if (delegate === null) this.log(issue, by, "undelegated", "took the issue back");
+          else {
+            this.log(issue, by, "delegated", "delegated the issue", { ...delegate });
+            // Whoever delegates owns it, when nobody did.
+            if (issue.assignee === null) issue.assignee = by;
+            issue.status = this.stageOf(issue.columnId);
+            extras.start(
+              this.kit,
+              scope,
+              issue,
+              delegate.id,
+              columnAgent ? "column" : "assign",
+              issue.delegation,
+            );
+          }
+        } else if (asked && delegate !== null && !extras.hasOpen(issue.id, delegate.id)) {
+          // Asking again for the agent already delegated starts its session when it has none open (the issue
+          // may have just been reopened by this edit).
+          issue.status = this.stageOf(issue.columnId);
+          extras.start(this.kit, scope, issue, delegate.id, "assign", issue.delegation);
         }
         if (typeof params.priority === "string") {
           const from = issue.priority;
@@ -807,7 +998,7 @@ export class FakeWork {
         }
         issue.status = this.stageOf(issue.columnId);
         issue.updatedAt = this.host.now().toISOString();
-        return reply(200, this.view(issue));
+        return reply(200, this.view(issue, scope));
       }),
       replaceIssueCriterion: withIssue((scope, issue, params) => {
         const criterion = issue.criteria.find((each) => each.id === params.criterionId);
@@ -816,7 +1007,7 @@ export class FakeWork {
         this.log(issue, me(scope), criterion.done ? "criterion_done" : "criterion_undone", "", {
           text: criterion.text,
         });
-        return reply(200, this.view(issue));
+        return reply(200, this.view(issue, scope));
       }),
       getIssueActivity: withIssue((_scope, issue) =>
         reply(200, {
@@ -849,15 +1040,39 @@ export class FakeWork {
       askIssueAgent: withIssue((scope, issue, params) => {
         const agent = talks(scope, text(params.agentId) ?? "");
         if (agent === undefined) return fail(403, "forbidden", "You can't talk to this agent");
-        issue.assignee = { type: "agent", id: agent.id };
         const working = this.columns.find(
           (c) => c.workspaceId === scope.workspaceId && c.stage === "in_progress",
         );
-        if (this.stageOf(issue.columnId) === "todo" && working !== undefined) issue.columnId = working.id;
-        issue.work = { state: "working", reason: null, runId: null };
-        this.log(issue, me(scope), "assigned", "changed the assignee", { type: "agent", id: agent.id });
-        return reply(200, this.view(issue));
+        const columnId =
+          this.stageOf(issue.columnId) === "todo" && working !== undefined ? working.id : issue.columnId;
+        // Checked before anything changes: a refused ask leaves the issue as it was.
+        const refused = extras.startRefusal(this.kit, scope, this.stageOf(columnId), agent.id);
+        if (refused !== null) return refused;
+        issue.delegate = { type: "agent", id: agent.id };
+        if (issue.assignee === null) issue.assignee = me(scope);
+        issue.delegation = limitOf(params.delegation);
+        issue.columnId = columnId;
+        issue.status = this.stageOf(issue.columnId);
+        this.log(issue, me(scope), "delegated", "delegated the issue", { type: "agent", id: agent.id });
+        extras.start(this.kit, scope, issue, agent.id, "ask", issue.delegation);
+        return reply(200, this.view(issue, scope));
       }),
+      updateIssueColumn: within((scope, params) => {
+        const column = this.board(scope.workspaceId).find((each) => each.id === params.issueColumnId);
+        if (column === undefined) return fail(404, "not_found", "Column not found");
+        if ("agentId" in params) {
+          if (!configures(scope)) return fail(403, "forbidden", "Only an admin sets a column's agent");
+          const agentId = text(params.agentId) ?? null;
+          if (agentId !== null && talks(scope, agentId) === undefined)
+            return fail(403, "forbidden", "You can't talk to this agent");
+          column.agentId = agentId;
+        }
+        if (typeof params.name === "string") column.name = params.name;
+        const columns = this.board(scope.workspaceId).map(({ workspaceId: _, ...c }) => c);
+        this.host.emit(scope.workspaceId, { type: "issue_column.list_updated", columns });
+        return reply(200, { columns });
+      }),
+      ...extras.operations(this.kit),
     };
   }
 }

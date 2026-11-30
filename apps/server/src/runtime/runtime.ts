@@ -67,7 +67,14 @@ import { debateDeadlines, resumeDebates } from "../debates";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
 import { toolsFor } from "../integrations/tools";
-import { settleIssueWork } from "../issues";
+import {
+  admitIssueWork,
+  releaseSessions,
+  sessionScopesOfRun,
+  settleSessionsOfEndedRuns,
+  syncSessions,
+  untakenRequests,
+} from "../issue-sessions";
 import { log } from "../logger";
 import { type MessageRow, postMessage, shownBody } from "../messages";
 import { closeNotifications, notificationTick } from "../notifications";
@@ -145,6 +152,11 @@ const HISTORY_LIMIT = 30;
 const HEARTBEAT_MS = 15_000;
 /** The server gives up on a delegation after 15 min (the client shows up to 20). */
 const CONSULT_TIMEOUT_MS = 15 * 60_000;
+/**
+ * The reservation of one image in a request, in tokens. The API scales the image down to fit ~1.15 megapixels
+ * (~1,600 tokens); the reservation leaves 3x of room, as the rest of the worst case does.
+ */
+const IMAGE_PROMPT_TOKENS = 5000;
 const CONSULT_MAX_TOKENS = 4000;
 const BUDGET_WARNING_RATIO = 0.8;
 /** The channel cap's warnings: one of each per month, plus the "ran out" one. */
@@ -181,7 +193,9 @@ class BudgetExhausted extends Error {
           ? "Channel monthly budget exhausted"
           : scope === "routine_run"
             ? "Routine run spending cap reached"
-            : "Monthly budget exhausted",
+            : scope === "issue_session"
+              ? "Issue session spending cap reached"
+              : "Monthly budget exhausted",
     );
     this.name = "BudgetExhausted";
   }
@@ -317,13 +331,14 @@ const ending = (live: Pick<Live, "closing" | "controller">) => live.closing || l
  * The run reads its inbox no more (it is closing): what waits there wasn't heard by any turn, so it goes to the
  * next run instead of being marked handled with this one. No await around it, so a steer after it sees `closing`.
  */
-function deferUnheard(live: Pick<Live, "closing" | "inbox" | "handles" | "after">) {
+function deferUnheard(live: Pick<Live, "closing" | "inbox" | "handles" | "after">): string[] {
   live.closing = true;
   const unheard = live.inbox.splice(0);
-  if (!unheard.length) return;
+  if (!unheard.length) return [];
   const ids = new Set(unheard.map((m) => m.id));
   live.handles = live.handles.filter((id) => !ids.has(id));
   live.after.unshift(...unheard);
+  return [...ids];
 }
 
 const personOf = (row: Pick<MessageRow, "authorKind" | "authorId">) =>
@@ -402,19 +417,21 @@ export class AgentRuntime implements RuntimePort {
       .from(runs)
       .where(inArray(runs.status, [...ACTIVE_STATUSES]));
     await this.closeWaits(null);
-    // Work that waited on one of these runs ("Ask an agent") is blocked, not working forever.
+    // An issue session that waited on one of these runs ends in error, not working forever.
     for (const run of dead) {
       const claimed = await db
         .select({ messageId: messageDispatches.messageId })
         .from(messageDispatches)
         .where(and(eq(messageDispatches.runId, run.id), eq(messageDispatches.state, "claimed")));
-      await settleIssueWork(
-        db,
-        run.workspaceId,
-        claimed.map((r) => r.messageId),
-        { state: "blocked", reason: "interrupted", runId: run.id },
-      );
+      await syncSessions(this.deps, {
+        workspaceId: run.workspaceId,
+        runId: run.id,
+        messageIds: claimed.map((r) => r.messageId),
+        phase: "failed",
+        reason: "interrupted",
+      });
     }
+    await settleSessionsOfEndedRuns(this.deps, ACTIVE_STATUSES);
     // Last: a fall before this leaves the runs active, and the next boot does all of the above again for them.
     if (dead.length)
       await db
@@ -549,7 +566,8 @@ export class AgentRuntime implements RuntimePort {
       model,
       channelId,
       scopes: input.scopes,
-      promptBytes: utf8Bytes(input.system) + utf8Bytes(input.prompt),
+      promptBytes:
+        utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
       maxTokens,
     });
     if (!held.ok) {
@@ -601,7 +619,15 @@ export class AgentRuntime implements RuntimePort {
       for await (const ev of provider.stream({
         model,
         system: input.system,
-        messages: [{ role: "user", content: [{ type: "text", text: input.prompt }] }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
+              { type: "text", text: input.prompt },
+            ],
+          },
+        ],
         tools: [],
         maxTokens,
         signal: AbortSignal.timeout(input.timeoutMs ?? CONSULT_TIMEOUT_MS),
@@ -723,13 +749,20 @@ export class AgentRuntime implements RuntimePort {
    * Answers an open question (on the card or with a message in the conversation) and wakes the run.
    * null = the question was no longer open.
    */
-  async answerQuestion(questionId: string, answer: string, actorUserId: string): Promise<QuestionRow | null> {
+  async answerQuestion(
+    questionId: string,
+    answer: string,
+    actorUserId: string,
+    /** Called once the answer won, before the run wakes (a reply in the conversation joins its handles then). */
+    won?: () => void,
+  ): Promise<QuestionRow | null> {
     const [row] = await this.deps.db
       .update(questions)
       .set({ status: "answered", answer, responderUserId: actorUserId, answeredAt: this.deps.now() })
       .where(and(eq(questions.id, questionId), eq(questions.status, "open")))
       .returning();
     if (!row) return null;
+    won?.();
     // The run wakes on the saved answer, before the notice: a notice that fails doesn't hold the run.
     this.questionWaiters.get(questionId)?.({ answer, actorUserId });
     await publishQuestion(this.deps, row, "question.closed");
@@ -775,6 +808,22 @@ export class AgentRuntime implements RuntimePort {
   private async setStatus(live: Live, status: RunStatus) {
     live.status = status;
     await this.deps.db.update(runs).set({ status }).where(eq(runs.id, live.runId));
+    // The run's issue session: waiting on a person (a question or an approval) or working again.
+    if (status === "running" || status === "paused_for_input" || status === "paused_for_approval")
+      await syncSessions(this.deps, {
+        workspaceId: live.workspaceId,
+        runId: live.runId,
+        messageIds: live.handles,
+        phase: status === "running" ? "running" : "waiting",
+      });
+  }
+
+  /**
+   * The run's caps, with the issue sessions it serves now, read at each call: a session may join midway (a
+   * request that came while the run was going), close, or have its cap changed.
+   */
+  private async scopesOf(live: Live): Promise<BudgetScope[]> {
+    return [...capsOf(live), ...(await sessionScopesOfRun(this.deps, live.runId))];
   }
 
   /**
@@ -1133,7 +1182,14 @@ export class AgentRuntime implements RuntimePort {
     reason: BlockReason | "budget",
   ) {
     const { db, hub } = this.deps;
-    await settleIssueWork(db, channel.workspaceId, [row.id], { state: "blocked", reason, runId: null });
+    await syncSessions(this.deps, {
+      workspaceId: channel.workspaceId,
+      runId: null,
+      messageIds: [row.id],
+      agentId: agent.id,
+      phase: "failed",
+      reason,
+    });
     await db
       .insert(messageDispatches)
       .values({ messageId: row.id, agentId: agent.id, state: "blocked", status: "blocked", reason })
@@ -1230,9 +1286,12 @@ export class AgentRuntime implements RuntimePort {
           target: [messageDispatches.messageId, messageDispatches.agentId],
           set: { state: "claimed", runId: live.runId },
         });
-      if (!ending(live)) return this.into(live, row, stop);
+      if (!ending(live)) {
+        const took = await this.into(live, row, stop);
+        if (took !== null) return took;
+      }
       // Its last turn looked at the inbox during the write, or it was stopped: a "stop" for it is done with.
-      if (stop) await this.markHandled(live, [row.id], "canceled");
+      else if (stop) await this.markHandled(live, [row.id], "canceled");
     }
     // "stop" for a run that is already ending changes nothing; anything else becomes the next run (unless the
     // caller takes it back: `keep` false).
@@ -1240,8 +1299,11 @@ export class AgentRuntime implements RuntimePort {
     return null;
   }
 
-  /** The message joins the live run (its inbox, its answer to a question, or its stop). */
-  private async into(live: Live, row: MessageRow, stop: boolean): Promise<string> {
+  /**
+   * The message joins the live run (its inbox, its answer to a question, or its stop). Null when the run closed
+   * while it went in: no turn will hear it, so it is the next run's.
+   */
+  private async into(live: Live, row: MessageRow, stop: boolean): Promise<string | null> {
     const who = personOf(row);
     if (who !== null && who !== live.person.id) live.person.id = null;
     this.deps.hub.toChannel(live.channel.id, {
@@ -1252,19 +1314,48 @@ export class AgentRuntime implements RuntimePort {
       messageId: row.id,
       ...(stop ? { stop: true } : {}),
     });
-    live.handles.push(row.id);
     if (stop) {
+      live.handles.push(row.id);
       live.canceledBy = row.authorId;
       live.controller.abort(new RunCanceled());
       return live.runId;
     }
     // The agent asked and is waiting: the asked person's message is the answer, not a new request. A message
-    // from someone else joins the run as an ordinary message.
+    // from someone else, or an issue request (it asks for work of its own), joins the run as an ordinary message.
     const q = live.waitingQuestion;
-    if (q && (q.askedUserId === null || q.askedUserId === row.authorId)) {
+    if (q && !row.meta.workedIssue && (q.askedUserId === null || q.askedUserId === row.authorId)) {
       const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
-      if (await this.answerQuestion(q.id, text, row.authorId)) return live.runId;
+      if (await this.answerQuestion(q.id, text, row.authorId, () => live.handles.push(row.id)))
+        return live.runId;
     }
+    // An issue request joins only while its session is open, tied to this run at its phase in the same step.
+    const waiting = live.status === "paused_for_input" || live.status === "paused_for_approval";
+    const admitted = await admitIssueWork(this.deps, row, live.runId, waiting ? "waiting" : "running").catch(
+      async (err) => {
+        // The claim holds no run: its request ends with it (failed), and the error goes on.
+        await this.markHandled(live, [row.id], "failed");
+        await syncSessions(this.deps, {
+          workspaceId: live.workspaceId,
+          runId: live.runId,
+          messageIds: [row.id],
+          wholeRun: false,
+          phase: "failed",
+          reason: "interrupted",
+        });
+        throw err;
+      },
+    );
+    if (!admitted) {
+      await this.markHandled(live, [row.id], "canceled");
+      return live.runId;
+    }
+    // The run's last turn looked at the inbox during the waits above: its session waits for the next run.
+    if (ending(live)) {
+      await releaseSessions(this.deps, live.runId, [row.id]);
+      return null;
+    }
+    // Handle and inbox together, after every wait: the run ends with what it heard, and it hears this.
+    live.handles.push(row.id);
     live.inbox.push(row);
     return live.runId;
   }
@@ -1390,10 +1481,13 @@ export class AgentRuntime implements RuntimePort {
         // What no next run took is left as a fall leaves it: handled with this run as failed, its work blocked.
         const left = live.after.slice(taken).map((m) => m.id);
         await this.markHandled(live, left, "failed");
-        await settleIssueWork(this.deps.db, live.workspaceId, left, {
-          state: "blocked",
-          reason: "interrupted",
+        await syncSessions(this.deps, {
+          workspaceId: live.workspaceId,
           runId: live.runId,
+          messageIds: left,
+          wholeRun: false,
+          phase: "failed",
+          reason: "interrupted",
         });
       }
     });
@@ -1513,6 +1607,9 @@ export class AgentRuntime implements RuntimePort {
         archived = true;
         throw new RunCanceled();
       }
+      // An issue request whose session was taken back (before this run, or before a retry of its dispatch) calls
+      // no model: its work would run outside the session's cap.
+      if (!(await admitIssueWork(this.deps, live.trigger, live.runId))) throw new RunCanceled();
       const modelProvider = async (): Promise<ModelProvider> => {
         const p = await this.opts.providerFor(live.agent);
         if ("error" in p) throw new ModelError("auth", p.error);
@@ -1543,6 +1640,7 @@ export class AgentRuntime implements RuntimePort {
           live.inbox = live.inbox.filter((m) => !ids.has(m.id));
           live.handles = live.handles.filter((id) => !ids.has(id));
           live.after.push(...others);
+          await releaseSessions(this.deps, live.runId, [...ids]);
         }
         usageModel = remote.model ? `${remote.executor}:${remote.model}` : remote.executor;
         await db.update(runs).set({ model: usageModel }).where(eq(runs.id, live.runId));
@@ -1685,7 +1783,7 @@ export class AgentRuntime implements RuntimePort {
             key,
             at: this.deps.now(),
           }),
-        review: (req) =>
+        review: async (req) =>
           this.reviewCall({
             agent: live.agent,
             channelId: live.channel.id,
@@ -1694,7 +1792,7 @@ export class AgentRuntime implements RuntimePort {
             requestAt: live.trigger.createdAt,
             req,
             // The run's caps pay for its reviewer too.
-            scopes: capsOf(live),
+            scopes: await this.scopesOf(live),
             assignmentId: live.assignment?.assignmentId,
           }),
         settleApproval: async (id, result) => {
@@ -1870,7 +1968,7 @@ export class AgentRuntime implements RuntimePort {
           : await this.reserveCall({
               agent: live.agent,
               channelId: live.channel.id,
-              scopes: capsOf(live),
+              scopes: await this.scopesOf(live),
               promptBytes:
                 utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(specs)),
               maxTokens: MAX_TOKENS,
@@ -1993,10 +2091,12 @@ export class AgentRuntime implements RuntimePort {
           const done = new Set(answered);
           live.handles = live.handles.filter((id) => !done.has(id));
           await this.markHandled(live, answered, text ? "answered" : "silent");
-          await settleIssueWork(this.deps.db, live.workspaceId, answered, {
-            state: "idle",
-            reason: null,
+          await syncSessions(this.deps, {
+            workspaceId: live.workspaceId,
             runId: live.runId,
+            messageIds: answered,
+            wholeRun: false,
+            phase: "done",
           });
           history.push({ role: "assistant", content: result.content, raw: result.raw });
           // An answer on the last allowed turn finishes the run; what came in during it is the next run's.
@@ -2013,7 +2113,9 @@ export class AgentRuntime implements RuntimePort {
       // From here no turn reads the inbox. What a person steered in on the last allowed turn wasn't heard: it waits
       // for the next run instead of being marked handled with this one (no await in between, so a steer that
       // comes after sees `closing`).
-      deferUnheard(live);
+      const deferred = deferUnheard(live);
+      // Their issue sessions wait for the next run instead of ending with this one.
+      await releaseSessions(this.deps, live.runId, deferred);
       // A routine: running out of turns while still asking for tools is stopping at the cap, not finishing the work.
       if (!finished && live.limits) throw new StepLimit(maxTurns);
 
@@ -2040,15 +2142,18 @@ export class AgentRuntime implements RuntimePort {
         archived = !(await this.agentActive(live.agent.id).catch(() => true));
       // A run that fails or is stopped mid-turn didn't hear its inbox: the next run takes it. A person's stop
       // cancels it with the run instead (it stays in `handles`, handled as canceled), and so does the archive.
-      if (!archived && !(canceled && live.canceledBy !== null)) deferUnheard(live);
+      if (!archived && !(canceled && live.canceledBy !== null))
+        await releaseSessions(this.deps, live.runId, deferUnheard(live));
       // No next run for an archived agent: what waited for one is canceled with this run, its issue work too.
       if (archived) {
         const waiting = live.after.splice(0).map((m) => m.id);
         await this.markHandled(live, waiting, "canceled");
-        await settleIssueWork(db, live.workspaceId, waiting, {
-          state: "idle",
-          reason: null,
+        await syncSessions(this.deps, {
+          workspaceId: live.workspaceId,
           runId: live.runId,
+          messageIds: waiting,
+          wholeRun: false,
+          phase: "canceled",
         });
       }
       if (canceled || archived) {
@@ -2072,15 +2177,18 @@ export class AgentRuntime implements RuntimePort {
       const budgetOut = err instanceof BudgetExhausted && err.scope !== "routine_run";
       const channelOut = budgetOut && err.scope === "channel";
       const assignmentOut = budgetOut && err.scope === "assignment";
+      const sessionOut = budgetOut && err.scope === "issue_session";
       const code =
         err instanceof BudgetExhausted
           ? err.scope === "assignment"
             ? "assignment_budget_exhausted"
-            : err.scope === "routine_run"
-              ? "routine_budget"
-              : err.scope === "channel"
-                ? "channel_budget_exhausted"
-                : "budget_exhausted"
+            : err.scope === "issue_session"
+              ? "session_budget"
+              : err.scope === "routine_run"
+                ? "routine_budget"
+                : err.scope === "channel"
+                  ? "channel_budget_exhausted"
+                  : "budget_exhausted"
           : err instanceof StepLimit
             ? "step_limit"
             : err instanceof TimeLimit
@@ -2092,19 +2200,23 @@ export class AgentRuntime implements RuntimePort {
       await post(
         assignmentOut
           ? "I stopped: this assignment's budget ran out."
-          : channelOut
-            ? "I stopped: this channel's monthly budget ran out."
-            : budgetOut
-              ? "I stopped: my monthly budget ran out."
-              : `I couldn't finish this (${code}).`,
+          : sessionOut
+            ? "I stopped: this issue's spending cap per session ran out."
+            : channelOut
+              ? "I stopped: this channel's monthly budget ran out."
+              : budgetOut
+                ? "I stopped: my monthly budget ran out."
+                : `I couldn't finish this (${code}).`,
         {
           bodyTemplate: assignmentOut
             ? "run.assignmentBudgetExhausted"
-            : channelOut
-              ? "run.channelBudgetExhausted"
-              : budgetOut
-                ? "run.budgetExhausted"
-                : "run.failed",
+            : sessionOut
+              ? "run.sessionBudgetExhausted"
+              : channelOut
+                ? "run.channelBudgetExhausted"
+                : budgetOut
+                  ? "run.budgetExhausted"
+                  : "run.failed",
           templateVars: { code },
         },
       ).catch(() => null);
@@ -2155,10 +2267,12 @@ export class AgentRuntime implements RuntimePort {
     // Canceled by the server's shutdown (nobody asked to stop): the work was left halfway, as with the fall
     // that `start()` handles.
     const interrupted = end.status === "canceled" && this.stopped && !live.canceledBy;
-    await settleIssueWork(db, live.workspaceId, live.handles, {
-      state: end.status === "failed" || interrupted ? "blocked" : "idle",
-      reason: interrupted ? "interrupted" : end.status === "failed" ? (end.errorCode ?? "failed") : null,
+    await syncSessions(this.deps, {
+      workspaceId: live.workspaceId,
       runId: live.runId,
+      messageIds: live.handles,
+      phase: end.status === "failed" || interrupted ? "failed" : end.status,
+      reason: interrupted ? "interrupted" : end.status === "failed" ? (end.errorCode ?? "failed") : null,
     });
     this.emit(live, { type: "run.idle" });
   }
@@ -2236,9 +2350,12 @@ export class AgentRuntime implements RuntimePort {
         .limit(HISTORY_LIMIT)
     ).reverse();
     if (!rows.some((r) => r.id === live.trigger.id)) rows.push(live.trigger);
+    // An issue request no run took yet isn't this run's to read: the run that admits it works it within its cap.
+    const untaken = await untakenRequests(db, rows);
     const names = await this.authorNames(live.workspaceId, rows);
     const out: ModelMessage[] = [];
     for (const r of rows) {
+      if (untaken.has(r.id)) continue;
       this.noteUntrusted(live, r);
       if (r.authorKind === "agent" && r.authorId === live.agent.id) {
         if (out.length === 0) continue; // the first turn has to be the asker's
@@ -2364,7 +2481,7 @@ export class AgentRuntime implements RuntimePort {
     const held = await this.reserveCall({
       agent: target,
       channelId: live.channel.id,
-      scopes: capsOf(live),
+      scopes: await this.scopesOf(live),
       promptBytes: utf8Bytes(system) + utf8Bytes(question),
       maxTokens: CONSULT_MAX_TOKENS,
     });
@@ -2378,6 +2495,8 @@ export class AgentRuntime implements RuntimePort {
         return `@${target.handle} can't take a delegation: this routine run's spending cap doesn't fit the question.`;
       if (held.scope.kind === "assignment")
         return `@${target.handle} can't take a delegation: this assignment's spending cap doesn't fit the question.`;
+      if (held.scope.kind === "issue_session")
+        return `@${target.handle} can't take a delegation: this issue session's spending cap doesn't fit the question.`;
       await this.budgetCheck(target, true);
       return `@${target.handle} is out of budget this month and can't take a delegation.`;
     }
@@ -2887,7 +3006,8 @@ export async function routeMessage(
   // An assignment thread: a suggestion from someone who doesn't decide, and a paused assignment, don't reach the agent.
   if (!(await assignmentRouting(deps, post))) return null;
 
-  const handles = parseMentions(post.body);
+  // An issue request goes to the agent of its DM: an @agent in the issue's text is part of the work, not a call.
+  const handles = post.meta.workedIssue ? [] : parseMentions(post.body);
   const mentioned = handles.length
     ? await db
         .select()

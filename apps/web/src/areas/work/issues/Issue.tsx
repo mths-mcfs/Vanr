@@ -1,12 +1,13 @@
-// One issue: its description and acceptance criteria (checked here), what happened on it and the
-// comments, and beside them its column, assignee, priority and due date, the agent's work, the pull
-// requests, debates and sub-issues. It can be handed to an agent while it is open and no agent has it.
-// A number that isn't one, or an issue the person can't see, reads as an issue that isn't here.
+// One issue: its description and acceptance criteria (with their evidence and check), its parent,
+// sub-issues and blockers, the agent's session, what happened on it and the comments; beside them its
+// column, its assignee (a person), the agent it is delegated to with the limit, the triage, priority, due
+// date, typed fields and the cap per session. The same detail opens in the board's peek. A number that
+// isn't one, or an issue the person can't see, reads as an issue that isn't here.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority } from "@vanr/contract";
-import { Button, Checkbox, EmptyState, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
-import { ArrowLeft } from "lucide-react";
+import { Button, EmptyState, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
+import { ArrowLeft, X } from "lucide-react";
 import { useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
@@ -15,13 +16,15 @@ import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useDraft } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText, safeHref } from "../RichText.tsx";
+import { TriagePanel } from "./Ai.tsx";
+import { Criteria } from "./Criteria.tsx";
+import { Delegate, SessionCap, SessionPanel, useReason } from "./Delegation.tsx";
+import { IssueFields } from "./Fields.tsx";
+import { Relations } from "./Relations.tsx";
 import {
   type Actors,
-  actorFromValue,
-  actorValue,
   COMMENT_MAX,
   ISSUES_REFRESH_MS,
-  isClosed,
   NOBODY,
   PRIORITIES,
   STAGES,
@@ -90,19 +93,42 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
 
 function IssuePage({ workspaceId, issue }: { workspaceId: string; issue: Issue }) {
   const t = useMessages("work");
+  return (
+    <div className="page page--wide work work-issue">
+      <AppLink className="app-link work-issue__back" route="issues" params={{ workspaceId }}>
+        <ArrowLeft size={14} aria-hidden="true" />
+        {t("issue.back")}
+      </AppLink>
+      <IssueDetail workspaceId={workspaceId} issue={issue} />
+    </div>
+  );
+}
+
+/** An issue as a whole, on its page and in the board's peek (one column there, with "open" and "close"). */
+export function IssueDetail({
+  workspaceId,
+  issue,
+  peek,
+  onClose,
+}: {
+  workspaceId: string;
+  issue: Issue;
+  peek?: boolean;
+  onClose?: () => void;
+}) {
+  const t = useMessages("work");
+  const common = useMessages("common");
   const actors = useActors(workspaceId);
   const columns = useApiQuery("listIssueColumns", { workspaceId });
+  const fields = useApiQuery("listIssueFields", { workspaceId });
   const outcome = useOutcome();
   const refreshes = () => [
     { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
     { method: "getIssueActivity" as const, args: { workspaceId, issueId: issue.id } },
+    { method: "listIssueSessions" as const, args: { workspaceId, issueId: issue.id } },
     { method: "listIssues" as const, args: { workspaceId } },
   ];
   const update = useApiMutation("updateIssue", {
-    invalidates: refreshes,
-    onError: (error) => outcome.failed(error),
-  });
-  const check = useApiMutation("replaceIssueCriterion", {
     invalidates: refreshes,
     onError: (error) => outcome.failed(error),
   });
@@ -111,24 +137,38 @@ function IssuePage({ workspaceId, issue }: { workspaceId: string; issue: Issue }
       { workspaceId, issueId: issue.id, body },
       { onSuccess: () => outcome.done(t("issue.saved")) },
     );
-  const open = !isClosed(issue.status);
   const column = columns.data?.find((each) => each.id === issue.columnId);
   const columnName = useColumnName();
+  const Heading = peek ? "h2" : "h1";
 
   return (
-    <div className="page page--wide work work-issue">
-      <AppLink className="app-link work-issue__back" route="issues" params={{ workspaceId }}>
-        <ArrowLeft size={14} aria-hidden="true" />
-        {t("issue.back")}
-      </AppLink>
+    <div className={peek ? "work-detail work-detail--peek" : "work-detail"}>
       <header className="work-issue__head">
-        <h1 className="page__title">
+        <Heading className="page__title">
           <span className="work-issue__number">#{issue.number}</span> {issue.title}
-        </h1>
+        </Heading>
         <p className="work-issue__state">
           <StageDot stage={issue.status} />
           {column === undefined ? t(`stage.${issue.status}`) : columnName(column)}
           <span className="page__muted">{t("issue.createdBy", { name: actors.name(issue.createdBy) })}</span>
+          {peek && (
+            <span className="work-detail__actions">
+              <AppLink
+                className="app-link"
+                route="issue"
+                params={{ workspaceId, issueSeq: String(issue.number) }}
+              >
+                {t("peek.open")}
+              </AppLink>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<X size={14} />}
+                aria-label={common("action.close")}
+                onClick={onClose}
+              />
+            </span>
+          )}
         </p>
       </header>
       <div className="work-issue__layout">
@@ -138,32 +178,9 @@ function IssuePage({ workspaceId, issue }: { workspaceId: string; issue: Issue }
           ) : (
             <RichText text={issue.description} />
           )}
-          <section className="work-section" aria-label={t("issue.criteria")}>
-            <h2 className="page__heading">{t("issue.criteria")}</h2>
-            {issue.criteria.length === 0 ? (
-              <p className="page__muted">{t("issue.noCriteria")}</p>
-            ) : (
-              <ul className="work-checklist">
-                {issue.criteria.map((criterion) => (
-                  <li key={criterion.id}>
-                    <Checkbox
-                      label={criterion.text}
-                      checked={criterion.done}
-                      disabled={check.isPending && check.variables?.criterionId === criterion.id}
-                      onCheckedChange={(done) =>
-                        check.mutate({
-                          workspaceId,
-                          issueId: issue.id,
-                          criterionId: criterion.id,
-                          body: { done: done === true },
-                        })
-                      }
-                    />
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+          <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
+          <Relations workspaceId={workspaceId} issue={issue} columns={columns.data ?? []} actors={actors} />
+          <SessionPanel workspaceId={workspaceId} issue={issue} actors={actors} />
           <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
         </div>
         <aside className="work-issue__side" aria-label={t("issue.details")}>
@@ -188,29 +205,41 @@ function IssuePage({ workspaceId, issue }: { workspaceId: string; issue: Issue }
               </Select>
             </Field>
           )}
-          <Field label={t("issue.assignee")}>
+          <Field label={t("issue.assignee")} hint={t("issue.assigneeHint")}>
             <Select
-              value={actorValue(issue.assignee)}
-              onValueChange={(value) => patch({ assignee: actorFromValue(value) })}
+              value={issue.assignee === null ? NOBODY : issue.assignee.id}
+              onValueChange={(value) =>
+                patch({ assignee: value === NOBODY ? null : { type: "person", id: value } })
+              }
             >
               <SelectItem value={NOBODY}>{t("nobody")}</SelectItem>
               {issue.assignee !== null &&
-                !actors.agents.some((agent) => actorValue(issue.assignee) === `agent:${agent.id}`) &&
-                !actors.people.some((person) => actorValue(issue.assignee) === `person:${person.id}`) && (
-                  <SelectItem value={actorValue(issue.assignee)}>{actors.name(issue.assignee)}</SelectItem>
+                !actors.people.some((person) => person.id === issue.assignee?.id) && (
+                  <SelectItem value={issue.assignee.id}>{actors.name(issue.assignee)}</SelectItem>
                 )}
-              {actors.agents.map((agent) => (
-                <SelectItem key={agent.id} value={`agent:${agent.id}`}>
-                  {`${agent.name} (@${agent.handle})`}
-                </SelectItem>
-              ))}
               {actors.people.map((person) => (
-                <SelectItem key={person.id} value={`person:${person.id}`}>
+                <SelectItem key={person.id} value={person.id}>
                   {`${person.name} (@${person.handle})`}
                 </SelectItem>
               ))}
             </Select>
           </Field>
+          <Delegate
+            workspaceId={workspaceId}
+            issue={issue}
+            actors={actors}
+            busy={update.isPending}
+            onPatch={patch}
+          />
+          <Work issue={issue} actors={actors} />
+          <TriagePanel
+            workspaceId={workspaceId}
+            issue={issue}
+            actors={actors}
+            columns={columns.data ?? []}
+            busy={update.isPending}
+            onPatch={patch}
+          />
           <Field label={t("issue.priority")}>
             <Select
               value={issue.priority}
@@ -227,10 +256,20 @@ function IssuePage({ workspaceId, issue }: { workspaceId: string; issue: Issue }
             </Select>
           </Field>
           <DueDate key={issue.dueDate ?? ""} saved={issue.dueDate} onSave={(dueDate) => patch({ dueDate })} />
-          <Work issue={issue} actors={actors} />
-          {open && issue.assignee?.type !== "agent" && actors.reachable.length > 0 && (
-            <AskAgent workspaceId={workspaceId} issue={issue} actors={actors} />
-          )}
+          <IssueFields
+            workspaceId={workspaceId}
+            issue={issue}
+            fields={fields.data ?? []}
+            actors={actors}
+            busy={update.isPending}
+            onPatch={patch}
+          />
+          <SessionCap
+            key={issue.sessionCapUsd ?? "none"}
+            value={issue.sessionCapUsd}
+            busy={update.isPending}
+            onSave={(sessionCapUsd) => patch({ sessionCapUsd })}
+          />
           <Links workspaceId={workspaceId} issue={issue} />
         </aside>
       </div>
@@ -257,13 +296,12 @@ function DueDate({ saved, onSave }: { saved: string | null; onSave: (date: strin
   );
 }
 
-const REASONS = ["interrupted", "budget", "audience", "not_in_channel", "personal_plan"] as const;
-
 function Work({ issue, actors }: { issue: Issue; actors: Actors }) {
   const t = useMessages("work");
+  const reason = useReason();
   const work = issue.work;
   if (work === null || work.state === "idle") return null;
-  const name = issue.assignee?.type === "agent" ? actors.name(issue.assignee) : t("someone");
+  const name = issue.delegate === null ? t("someone") : actors.name(issue.delegate);
   if (work.state === "working") {
     return (
       <p className="work-issue__work is-working" role="status">
@@ -271,59 +309,10 @@ function Work({ issue, actors }: { issue: Issue; actors: Actors }) {
       </p>
     );
   }
-  // An unknown reason is a code meant for the server's logs: it is never shown as it came.
-  const known = REASONS.find((reason) => reason === work.reason);
   return (
     <p className="work-issue__work is-blocked" role="status">
-      {t("issue.work.blocked", {
-        name,
-        reason: t(known === undefined ? "reason.unknown" : `reason.${known}`),
-      })}
+      {t("issue.work.blocked", { name, reason: reason(work.reason) })}
     </p>
-  );
-}
-
-function AskAgent({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
-  const t = useMessages("work");
-  const outcome = useOutcome();
-  const [agentId, setAgentId] = useState("");
-  const ask = useApiMutation("askIssueAgent", {
-    invalidates: () => [
-      { method: "getIssueBySeq", args: { workspaceId, issueSeq: String(issue.number) } },
-      { method: "getIssueActivity", args: { workspaceId, issueId: issue.id } },
-      { method: "listIssues", args: { workspaceId } },
-    ],
-    onError: (error) => outcome.failed(error),
-  });
-  return (
-    <section className="work-issue__ask" aria-label={t("issue.ask")}>
-      <h2 className="page__heading">{t("issue.ask")}</h2>
-      <p className="page__muted">{t("issue.askHint")}</p>
-      <Field label={t("issue.askPick")}>
-        <Select value={agentId} onValueChange={setAgentId} placeholder={t("issue.askPick")}>
-          {actors.reachable.map((agent) => (
-            <SelectItem key={agent.id} value={agent.id}>
-              {agent.name}
-            </SelectItem>
-          ))}
-        </Select>
-      </Field>
-      <Button
-        disabled={agentId === ""}
-        loading={ask.isPending}
-        onClick={() =>
-          ask.mutate(
-            { workspaceId, issueId: issue.id, body: { agentId } },
-            {
-              onSuccess: () =>
-                outcome.done(t("issue.asked", { name: actors.name({ type: "agent", id: agentId }) })),
-            },
-          )
-        }
-      >
-        {t("issue.askSend")}
-      </Button>
-    </section>
   );
 }
 
@@ -360,25 +349,6 @@ function Links({ workspaceId, issue }: { workspaceId: string; issue: Issue }) {
               <li key={debate.id}>
                 <AppLink className="app-link" route="debate" params={{ workspaceId, debateId: debate.id }}>
                   {debate.title}
-                </AppLink>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      {issue.subIssues.length > 0 && (
-        <section className="work-issue__links" aria-label={t("issue.subIssues")}>
-          <h2 className="page__heading">{t("issue.subIssues")}</h2>
-          <ul>
-            {issue.subIssues.map((sub) => (
-              <li key={sub.id}>
-                <StageDot stage={sub.status} />
-                <AppLink
-                  className="app-link"
-                  route="issue"
-                  params={{ workspaceId, issueSeq: String(sub.number) }}
-                >
-                  #{sub.number} {sub.title}
                 </AppLink>
               </li>
             ))}
@@ -529,6 +499,41 @@ function useActivityLine(actors: Actors) {
         return t("event.criterion_done", { who, text: text("text") });
       case "criterion_undone":
         return t("event.criterion_undone", { who, text: text("text") });
+      case "delegated":
+        return t("event.delegated", { who, to: actors.name({ type: "agent", id: text("id") }) });
+      case "undelegated":
+        return t("event.undelegated", { who });
+      case "delegation":
+        return t("event.delegation", { who });
+      case "field":
+        return t("event.field", { who, name: text("name") });
+      case "session_cap":
+        return text("value") === ""
+          ? t("event.sessionCapCleared", { who })
+          : t("event.sessionCap", { who, value: text("value") });
+      case "parent":
+        return t("event.parent", { who });
+      case "unparent":
+        return t("event.unparent", { who });
+      // A blocker kept to a channel this issue isn't comes without its number.
+      case "blocked_by":
+        return text("number") === ""
+          ? t("event.blocked_by_private", { who })
+          : t("event.blocked_by", { who, number: text("number") });
+      case "unblocked_by":
+        return text("number") === ""
+          ? t("event.unblocked_by_private", { who })
+          : t("event.unblocked_by", { who, number: text("number") });
+      case "criteria":
+        return t("event.criteria", { who });
+      case "evidence":
+        return t("event.evidence", { who, text: text("text") });
+      case "criteria_checked":
+        return t("event.criteria_checked", { who, passed: text("passed"), total: text("total") });
+      case "triage_accepted":
+        return t("event.triage_accepted", { who });
+      case "triage_dismissed":
+        return t("event.triage_dismissed", { who });
       default:
         return t("event.other", { who, text: entry.text });
     }

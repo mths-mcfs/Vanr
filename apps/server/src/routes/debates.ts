@@ -813,7 +813,8 @@ export function registerDebates(app: Hono<AppEnv>) {
           workspaceId: me.workspaceId,
           title: item.title,
           description: [item.description, item.step].filter(Boolean).join("\n\n"),
-          assignee: agent ? { type: "agent", id: agent.id } : null,
+          // The named agent is the delegate; no session starts here.
+          delegate: agent ? { type: "agent", id: agent.id } : null,
           parentId,
           channelId,
           source: { kind: "debate", id: row.id },

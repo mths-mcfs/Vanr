@@ -75,7 +75,7 @@ export interface UsageLine extends Omit<ModelCall, "usage"> {
  * agent drafts) by the whole month's spend.
  */
 export interface BudgetScope {
-  kind: "agent" | "channel" | "assignment" | "routine_run" | "debate" | "workspace";
+  kind: "agent" | "channel" | "assignment" | "routine_run" | "debate" | "workspace" | "issue_session";
   id: string;
   limitUsd: number;
   period: "month" | "total";
