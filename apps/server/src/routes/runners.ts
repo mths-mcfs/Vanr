@@ -475,6 +475,8 @@ export function registerRunners(app: Hono<AppEnv>) {
     workspaceId: string,
     agentId: string,
     status: "running" | "stopped" | "none",
+    /** Who stopped it (only who edits the agent can): it waits for one of them to start it again. */
+    stoppedBy: string | null = null,
   ) => {
     await deps.db.transaction(async (tx) => {
       // Starting is a write an archived agent refuses, read under its row lock; stopping and clearing stay open.
@@ -485,10 +487,15 @@ export function registerRunners(app: Hono<AppEnv>) {
       }
       await tx
         .insert(agentEnvironments)
-        .values({ agentId, workspaceId, status, lastUsedAt: deps.now() })
+        .values({ agentId, workspaceId, status, stoppedBy, lastUsedAt: deps.now() })
         .onConflictDoUpdate({
           target: agentEnvironments.agentId,
-          set: { status, updatedAt: deps.now(), ...(status === "running" ? { lastUsedAt: deps.now() } : {}) },
+          set: {
+            status,
+            stoppedBy,
+            updatedAt: deps.now(),
+            ...(status === "running" ? { lastUsedAt: deps.now() } : {}),
+          },
         });
     });
     await emitEnvironment(deps, workspaceId, agentId);
@@ -542,7 +549,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     }
     // Stopped first, so an op waiting to start refuses; then, on the cloud, the machine pauses (its files stay)
     // and stops counting minutes.
-    const stopped = await setStatus(deps, me.workspaceId, agent.id, "stopped");
+    const stopped = await setStatus(deps, me.workspaceId, agent.id, "stopped", me.userId);
     if (!(await closeCloud(deps, agent.id, "pause"))) throw notClosed("paused");
     return c.json(stopped);
   });

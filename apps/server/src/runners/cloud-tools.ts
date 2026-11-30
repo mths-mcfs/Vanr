@@ -28,6 +28,8 @@ import {
   FILE_MAX,
   gated,
   pathPlan,
+  requesterEditsAgent,
+  requireMayStart,
   sandboxOf,
   saveToDrive,
   touch,
@@ -76,6 +78,11 @@ async function onCloud(ctx: ToolContext, opts: { allowStopped?: boolean } = {}):
     .where(eq(sandboxPolicies.workspaceId, ctx.workspaceId));
   if (!s?.enabled)
     throw new ToolInputError("Cloud environments are turned off in this workspace. Tell the person.");
+  // Choosing the cloud for the agent doesn't lend it to everyone who talks to the agent (card A15).
+  if ((await requesterEditsAgent(ctx)) === false)
+    throw new ToolInputError(
+      "The person who asked may not use your cloud computer, so you can't use it for them. Your owner, an admin or whoever edits you has to ask.",
+    );
   if (!opts.allowStopped && state.status === "stopped")
     throw new ToolInputError("Your environment is stopped. Call environment_start first.");
 }
@@ -302,8 +309,10 @@ const setEnvironment = (status: "running" | "stopped") =>
       input: z.object({}),
       allowStopped: true,
       async run(ctx) {
+        if (status === "running") await requireMayStart(ctx);
         await ctx.deps.db.transaction(async (tx) => {
           if (status === "running") await lockActiveAgent(tx, ctx.agent.id);
+          // The agent's own stop holds nobody back; starting lifts a person's stop.
           await tx
             .insert(agentEnvironments)
             .values({
@@ -314,7 +323,11 @@ const setEnvironment = (status: "running" | "stopped") =>
             })
             .onConflictDoUpdate({
               target: agentEnvironments.agentId,
-              set: { status, updatedAt: ctx.deps.now() },
+              set: {
+                status,
+                updatedAt: ctx.deps.now(),
+                ...(status === "running" ? { stoppedBy: null } : {}),
+              },
             });
         });
         // Stopped first, so an op waiting to start refuses; then the machine pauses (its files stay) and stops

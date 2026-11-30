@@ -10,12 +10,13 @@ import type { ModelContent, ModelProvider, ModelRequest } from "@vanr/engine/mod
 import { asc, eq } from "drizzle-orm";
 import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
 import { pngSize } from "../src/runners/cloud-provider";
+import { cloudToolsFor } from "../src/runners/cloud-tools";
 import type { RunningServer } from "../src/server";
 import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { call, ws } from "./route-calls";
-import { memberOf, seedWorkspace } from "./seed";
-import { seedAgent } from "./tool-run";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
+import { seedAgent, toolRun } from "./tool-run";
 
 const { agentEnvironments, cloudUsage, runEvents, runs } = schema;
 const MIN = 60_000;
@@ -47,7 +48,7 @@ afterAll(async () => {
 let n = 0;
 const email = (who: string) => `${who}${++n}@cloud.test`;
 
-/** Ana owns the workspace and Lia; Beto, a member, talks to Lia. */
+/** Ana owns the workspace and Lia and talks to her; Beto is a member who talks to Lia too, without editing her. */
 async function setup(on = server) {
   const ana = await signedIn(on, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(on, ana, "Workshop");
@@ -56,9 +57,12 @@ async function setup(on = server) {
   const lia = await seedAgent(on, workspaceId, ana, { name: "Lia", channels: [general] });
   const env = `${w}/agents/${lia.id}/environment`;
   let seq = 0;
-  /** Beto posts the text as it is (several directives = several calls in the same turn); the run it opened. */
-  const say = async (body: string, wait = true) => {
-    const posted = await call(beto, "POST", `${w}/channels/${general}/messages`, {
+  /**
+   * Ana (or `who`) posts the text as it is, in general or `channel` (several directives = several calls in the same
+   * turn); the run it opened.
+   */
+  const say = async (body: string, wait = true, who: Person = ana, channel = general) => {
+    const posted = await call(who, "POST", `${w}/channels/${channel}/messages`, {
       body,
       clientId: `c${++seq}`,
     });
@@ -70,8 +74,10 @@ async function setup(on = server) {
     if (!run) return [];
     return on.deps.db.select().from(runEvents).where(eq(runEvents.runId, run.id)).orderBy(asc(runEvents.seq));
   };
-  const ask = async (tool: string, input: unknown) => {
-    const events = await eventsOf(await say(`@${lia.handle} [[tool:${tool} ${JSON.stringify(input)}]]`));
+  const ask = async (tool: string, input: unknown, who: Person = ana, channel = general) => {
+    const events = await eventsOf(
+      await say(`@${lia.handle} [[tool:${tool} ${JSON.stringify(input)}]]`, true, who, channel),
+    );
     const step = events.findLast((e) => e.kind === "tool_result");
     return { result: String(step?.data.content ?? ""), isError: step?.data.isError === true };
   };
@@ -79,7 +85,7 @@ async function setup(on = server) {
     payload ? call(ana, "PUT", `${w}/sandbox-settings`, payload) : call(ana, "GET", `${w}/sandbox-settings`);
   const toCloud = () => call(ana, "PUT", `${env}/target`, { runnerId: null, cloud: true });
   const usage = async () => (await call(ana, "GET", `${env}/cloud`)).body;
-  return { workspaceId, w, env, ana, beto, lia, say, eventsOf, ask, settings, toCloud, usage };
+  return { workspaceId, w, env, ana, beto, lia, general, say, eventsOf, ask, settings, toCloud, usage };
 }
 
 /** Waits until the machine's command started, so the clock moves while it runs. */
@@ -261,6 +267,81 @@ describe("the cloud environment", () => {
       expect(cloud.log).toContain(`kill ${second}`);
       expect((await call(t.ana, "GET", t.env)).body.target).toBeNull();
       expect((await t.ask("execute_code", { command: "ls" })).result).toContain("Unknown tool execute_code");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("who uses the agent's cloud computer (card A15)", () => {
+  test(
+    "a member who talks to the agent but doesn't edit it gets no cloud: they can't read what the owner left there from a private channel",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const board = await seedChannel(server, t.workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [t.ana],
+      });
+      const placed = await call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/channels`, {
+        channels: [t.general, board].map((channelId) => ({ channelId, autoAnswer: false })),
+      });
+      expect(placed.status).toBe(200);
+      const wrote = await t.ask(
+        "write_file",
+        { path: "owner-notes.txt", content: "owner-only-content" },
+        t.ana,
+        board,
+      );
+      expect(wrote.isError).toBe(false);
+      // Beto isn't in the private channel, and doesn't edit Lia: the cloud refuses him every way.
+      for (const [tool, input] of [
+        ["read_file", { path: "owner-notes.txt" }],
+        ["execute_code", { command: "cat owner-notes.txt" }],
+        ["list_files", { path: "." }],
+        ["environment_start", {}],
+      ] as const) {
+        const out = await t.ask(tool, input, t.beto);
+        expect({ tool, out }).toEqual({
+          tool,
+          out: { result: expect.stringContaining("may not use your cloud computer"), isError: true },
+        });
+        expect(out.result).not.toContain("owner-only-content");
+      }
+      // Ana, who owns Lia, reads it from the general channel, as on a paired runner she may use.
+      expect((await t.ask("read_file", { path: "owner-notes.txt" })).result).toContain("owner-only-content");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a stop by the owner holds: a run no person asked can't start the computer again, and the owner can",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      expect((await t.ask("execute_code", { command: "true" })).isError).toBe(false);
+      expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200);
+      // A routine's run (no person): environment_start is refused, and the environment stays stopped.
+      const routine = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent: t.lia,
+        channelId: t.general,
+        asker: null,
+        tools: await cloudToolsFor({ deps: server.deps, agent: t.lia }),
+      });
+      const refused = await routine.call("environment_start", {});
+      expect(refused).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("only your owner or an admin"),
+      });
+      expect((await call(t.ana, "GET", t.env)).body.status).toBe("stopped");
+      // The agent's own stop doesn't hold: after Ana starts it and the agent stops itself, the routine starts it.
+      expect((await t.ask("environment_start", {})).result).toContain("ready");
+      expect((await routine.call("environment_stop", {})).isError).toBeFalsy();
+      expect((await routine.call("environment_start", {})).isError).toBeFalsy();
+      expect((await call(t.ana, "GET", t.env)).body.status).toBe("running");
     },
     SERVER_TEST_MS,
   );

@@ -20,6 +20,7 @@ ALTER TABLE "agent_environments" ADD COLUMN "cloud_sandbox_id" text;--> statemen
 ALTER TABLE "agent_environments" ADD COLUMN "cloud_since" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "agent_environments" ADD COLUMN "cloud_seen_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "agent_environments" ADD COLUMN "monthly_minutes" integer;--> statement-breakpoint
+ALTER TABLE "agent_environments" ADD COLUMN "stopped_by" text;--> statement-breakpoint
 ALTER TABLE "sandbox_policies" ADD COLUMN "cloud_idle_minutes" integer DEFAULT 10 NOT NULL;--> statement-breakpoint
 ALTER TABLE "sandbox_policies" ADD COLUMN "cloud_monthly_minutes" integer DEFAULT 600 NOT NULL;--> statement-breakpoint
 ALTER TABLE "sandbox_policies" ADD COLUMN "cloud_screen" boolean DEFAULT false NOT NULL;--> statement-breakpoint

@@ -157,8 +157,10 @@ export function registerArchivedAgentGuard(app: Hono<AppEnv>) {
 }
 
 /** Who edits an agent: who manages agents or the agent's owner. */
-export const isAgentEditor = (me: WorkspaceMember, agent: AgentRow) =>
-  can(me.role, "manage_agents") || agent.ownerUserId === me.userId;
+export const isAgentEditor = (
+  me: Pick<WorkspaceMember, "role" | "userId">,
+  agent: Pick<AgentRow, "ownerUserId">,
+) => can(me.role, "manage_agents") || agent.ownerUserId === me.userId;
 
 export function requireAgentEditor(me: WorkspaceMember, agent: AgentRow) {
   if (!isAgentEditor(me, agent)) throw forbidden();

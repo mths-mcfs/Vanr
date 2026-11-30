@@ -256,6 +256,8 @@ export const agentEnvironments = pgTable("agent_environments", {
   cloudSeenAt: ts("cloud_seen_at"),
   /** The month's budget in minutes of a running cloud machine; null = the workspace's default. */
   monthlyMinutes: integer("monthly_minutes"),
+  /** Who stopped the environment, when the agent's owner or an admin did: it stays stopped until one of them starts it. */
+  stoppedBy: text("stopped_by"),
   updatedAt: updatedAt(),
 });
 

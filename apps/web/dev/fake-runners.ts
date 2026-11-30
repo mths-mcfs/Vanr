@@ -39,6 +39,10 @@ export class FakeRunners {
   browserLog: T.BrowserLogEntry[] = [];
   /** Agents whose browser was closed, in order. */
   readonly stopped: string[] = [];
+  /** Agents on the workspace's cloud computer instead of a runner. */
+  cloud = new Set<string>();
+  /** The workspace's sandbox settings; null answers as an installation without them. */
+  sandboxSettings: T.SandboxSettings | null = null;
 
   constructor(private readonly host: Host) {}
 
@@ -52,6 +56,8 @@ export class FakeRunners {
     this.commandPolicies = new Map();
     this.interventions = [];
     this.browserLog = [];
+    this.cloud = new Set();
+    this.sandboxSettings = null;
   }
 
   seed(): void {
@@ -160,6 +166,7 @@ export class FakeRunners {
   }
 
   private targetOf(agentId: string): T.EnvironmentTarget | null {
+    if (this.cloud.has(agentId)) return { kind: "cloud", runnerId: null, name: null, online: true };
     const runnerId = this.targets.get(agentId) ?? null;
     const runner = this.runners.find((each) => each.id === runnerId);
     if (runner === undefined) return null;
@@ -371,6 +378,11 @@ export class FakeRunners {
       deleteNetworkRequest: within((scope, params) => this.decide(scope, params, "removed")),
 
       getAgentCommandPolicy: withAgent((_scope, agent) => reply(200, this.commandPolicyOf(agent.id))),
+      listSandboxSettings: within(() =>
+        this.sandboxSettings
+          ? reply(200, this.sandboxSettings)
+          : fail(404, "not_found", "No sandbox settings"),
+      ),
       setAgentCommandPolicy: asEditor((scope, agent, params) => {
         if (agent.archivedAt !== null) return fail(409, "agent.archived", "This agent was archived");
         const next: T.AgentCommandPolicy = {

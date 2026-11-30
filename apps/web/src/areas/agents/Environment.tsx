@@ -80,12 +80,15 @@ export function Environment(props: Props) {
     workspaceId: props.workspaceId,
     agentId: props.agent.id,
   });
+  const sandbox = useApiQuery("listSandboxSettings", { workspaceId: props.workspaceId });
   const target = environment.data?.target;
   const runnerId = target?.kind === "runner" ? target.runnerId : null;
+  const screen =
+    target?.kind === "cloud" && sandbox.data?.cloudScreen === true && sandbox.data.screenAvailable;
   return (
     <>
       <Target {...props} runners={runners} />
-      {target != null && <CommandApproval {...props} />}
+      {target != null && <CommandApproval {...props} screen={screen} />}
       <Secrets {...props} />
       <Network {...props} />
       <Browser {...props} runners={runners.data ?? []} runnerId={runnerId} />

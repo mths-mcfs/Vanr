@@ -145,6 +145,14 @@
       "notNull": true,
       "default": "false",
       "collation": null
+    },
+    {
+      "table": "agent_environments",
+      "name": "stopped_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
     }
   ],
   "constraints": [

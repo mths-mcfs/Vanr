@@ -15,6 +15,9 @@ import {
 // The E2B adapter with a fake SDK in the real one's shape: without the key, the real E2B stays unverified; here we
 // prove what the adapter does with what the SDK returns.
 function fakeSdk() {
+  /** Files of a size and no bytes, read only through the stream. */
+  const big = new Map<string, number>();
+  const pulled = { bytes: 0 };
   const calls: { fn: string; args: unknown[] }[] = [];
   const files = new Map<string, Uint8Array>();
   // The machine's screen: Xvfb and XFCE answer only after they start in the background.
@@ -96,10 +99,41 @@ function fakeSdk() {
     sandboxId: "sbx_1",
     commands: { run },
     files: {
-      async read(path) {
+      // Overloaded in the SDK: the cast keeps one body for both formats.
+      read: (async (path: string, opts: { format: "bytes" | "stream" }) => {
+        calls.push({ fn: "read", args: [path, opts] });
+        const huge = big.get(path);
+        if (huge !== undefined) {
+          if (opts.format === "bytes") {
+            pulled.bytes += huge;
+            return new Uint8Array(huge);
+          }
+          // Made as it is read: what the provider takes is what was pulled.
+          let left = huge;
+          return new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (left <= 0) return controller.close();
+              const n = Math.min(64 * 1024, left);
+              left -= n;
+              pulled.bytes += n;
+              controller.enqueue(new Uint8Array(n).fill(0x61));
+            },
+          });
+        }
         const b = files.get(path);
         if (!b) throw new Error("not found");
-        return b;
+        if (opts.format === "bytes") return b;
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(b);
+            controller.close();
+          },
+        });
+      }) as E2BSandbox["files"]["read"],
+      async getInfo(path) {
+        const size = big.get(path) ?? files.get(path)?.length;
+        if (size === undefined) throw new Error("not found");
+        return { size };
       },
       async write(path, data) {
         files.set(path, new Uint8Array(typeof data === "string" ? new TextEncoder().encode(data) : data));
@@ -146,7 +180,7 @@ function fakeSdk() {
       },
     },
   };
-  return { sdk, calls, files, shell, up, killed };
+  return { sdk, calls, files, shell, up, killed, big, pulled };
 }
 
 test("creates it pausing when idle (not deleting), with the workspace's network and the key", async () => {
@@ -366,4 +400,29 @@ test("pausing a machine that no longer exists counts as paused; any other failur
   const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
   await expect(p.pause("gone")).resolves.toBeUndefined();
   await expect(p.pause("down")).rejects.toThrow("provider unavailable");
+});
+
+test("reading a huge file pulls only the start of its stream, and says its real size", async () => {
+  const { sdk, calls, big, pulled } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  await p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} });
+  big.set("/home/user/big.log", 512 * 1024 * 1024);
+  const r = await p.call("sbx_1", "read", { path: "big.log", maxBytes: 200_000 }, {});
+  expect(r).toMatchObject({ truncated: true, size: 512 * 1024 * 1024 });
+  expect(r.content.length).toBe(200_000);
+  // At most one chunk past the cap was ever pulled from the machine, never the file.
+  expect(pulled.bytes).toBeLessThan(200_000 + 2 * 64 * 1024);
+  expect(calls.find((c) => c.fn === "read")?.args[1]).toEqual({ format: "stream" });
+});
+
+test("an append that would pass 5 MB is refused before the file is read back", async () => {
+  const { sdk, files, big, pulled } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  await p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} });
+  big.set("/home/user/huge.log", 400 * 1024 * 1024);
+  files.set("/home/user/huge.log", new Uint8Array(0));
+  await expect(
+    p.call("sbx_1", "write", { path: "huge.log", content: "x", encoding: "utf8", append: true }, {}),
+  ).rejects.toThrow("larger than 5 MB");
+  expect(pulled.bytes).toBe(0);
 });

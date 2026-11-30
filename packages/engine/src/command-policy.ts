@@ -8,9 +8,12 @@
 // Deleting always asks, in every mode and even with an "allow" rule. A "deny" rule by prefix refuses
 // without running, also inside `sh -c`, `sudo`, `xargs`, `find -exec`.
 //
-// Reading the command approximates the shell and errs on the side of asking: command substitution, `eval`,
-// a command name from a variable and code passed inline to an interpreter (`python -c`, `node -e`) count
-// as opaque. A script the agent wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
+// Reading the command approximates the shell and errs on the side of asking: command substitution, `eval`
+// and code passed inline to an interpreter (`python -c`, `node -e`) count as opaque. What the reader can't
+// follow to the program that runs (a program name from a variable or `env -S`, a script built at run time, a
+// shell reading its script from its input, a wrapper's option it doesn't know, a command too long or too
+// nested) is unread: it asks in every mode, Skip included, and a deny rule refuses it. A script the agent
+// wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
 
 import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 
@@ -30,21 +33,21 @@ export interface CommandFacts {
   deletes: string[];
   /** What can't be read without running (`$(…)`, `eval`, `python -c`). */
   opaque: string[];
+  /** What hides which program runs (also in `opaque`): asks even in Skip, refused with a deny rule. */
+  unread: string[];
 }
 
 export type AskWhy = "delete" | "opaque" | "rule" | "manual" | "unsandboxed";
 
 export type Verdict =
-  /** `cut`: the analysis stopped before the end, so a deny rule may match a command it didn't read. */
-  | { kind: "deny"; rule: CommandRule; cut?: true }
+  /** `unread`: part of the command wasn't read, so a deny rule may match a program the reader didn't see. */
+  | { kind: "deny"; rule: CommandRule; unread?: string[] }
   | { kind: "ask"; why: AskWhy[]; deletes: string[]; opaque: string[] }
   | { kind: "run"; by: "auto" | "skip" | "rule" };
 
 /** Reading limits: a huge or too deeply nested command turns opaque instead of blowing up. */
 const MAX_DEPTH = 6;
 const MAX_COMMANDS = 500;
-/** What the analysis records when it stopped before the end of the command. */
-const INCOMPLETE = ["too many commands", "nested too deep"];
 
 type Token = { t: "word"; v: string; dyn: boolean } | { t: "op"; v: string };
 
@@ -54,7 +57,7 @@ interface Scan {
   subs: string[];
 }
 
-const OPS = ["&&", "||", ";;", "|&", ">>", "<<", "&>", "<>", ";", "&", "|", "\n", "(", ")", "<", ">"];
+const OPS = ["&&", "||", ";;", "|&", ">>", "<<<", "<<", "&>", "<>", ";", "&", "|", "\n", "(", ")", "<", ">"];
 
 /** Reads up to the closing `)` (with nested quotes and parentheses). Returns the index after it. */
 function closeParen(src: string, from: number): number {
@@ -194,7 +197,7 @@ function scan(src: string): Scan {
   return { tokens, subs };
 }
 
-const REDIRECTS = new Set([">", ">>", "<", "<<", "&>", "<>"]);
+const REDIRECTS = new Set([">", ">>", "<", "<<", "<<<", "&>", "<>"]);
 const SEPARATORS = new Set(["&&", "||", ";;", "|&", ";", "&", "|", "\n", "(", ")"]);
 const RESERVED = new Set([
   "!",
@@ -239,26 +242,210 @@ const INLINE: Record<string, string[]> = {
 const base = (w: string) => w.slice(w.lastIndexOf("/") + 1);
 const VERSION_FLAGS = new Set(["--version", "-V", "-v", "--help", "-h"]);
 
-/** Skips a wrapper's options; `withArg` are the ones that take a value in the next word. */
-function skipFlags(argv: string[], at: number, withArg: Set<string>): number {
+/**
+ * A wrapper's options. `flags`: short letters without a value; `values`: short letters whose value is the rest of
+ * the word or the next word (`-u root`, `-uroot`, `-Hu root`); `attached`: letters whose value is only the rest
+ * of the word (`xargs -i{}`). The long names are without `--`: `long` without a value, `longValues` with one
+ * (`--user root`, `--user=root`), `longOptional` with one only after `=`.
+ */
+interface Options {
+  flags?: string;
+  values?: string;
+  attached?: string;
+  long?: string[];
+  longValues?: string[];
+  longOptional?: string[];
+}
+
+/** The index of the wrapper's first operand, or `null` at an option the table doesn't know. */
+function readOptions(argv: string[], at: number, o: Options): number | null {
   let i = at;
   while (i < argv.length) {
     const w = argv[i] as string;
     if (w === "--") return i + 1;
     if (!w.startsWith("-") || w === "-") return i;
-    i += withArg.has(w) ? 2 : 1;
+    if (w.startsWith("--")) {
+      const eq = w.indexOf("=");
+      const name = w.slice(2, eq < 0 ? undefined : eq);
+      if (o.longValues?.includes(name)) i += eq < 0 ? 2 : 1;
+      else if (o.longOptional?.includes(name) || (eq < 0 && o.long?.includes(name))) i++;
+      else return null;
+      continue;
+    }
+    let step = 1;
+    for (let k = 1; k < w.length; k++) {
+      const c = w[k] as string;
+      if (o.values?.includes(c)) {
+        if (k === w.length - 1) step = 2;
+        break;
+      }
+      if (o.attached?.includes(c)) break;
+      if (!o.flags?.includes(c)) return null;
+    }
+    i += step;
   }
   return i;
 }
+
+/** The wrappers that run the rest of their words as a command; `operands` words after the options aren't it. */
+const WRAPPERS: Record<string, Options & { operands?: number }> = {
+  sudo: {
+    flags: "AbEHiKklnPSsVve",
+    values: "CDgpRrTtUu",
+    long: [
+      "askpass",
+      "background",
+      "bell",
+      "edit",
+      "help",
+      "list",
+      "login",
+      "non-interactive",
+      "preserve-groups",
+      "remove-timestamp",
+      "reset-timestamp",
+      "set-home",
+      "shell",
+      "stdin",
+      "validate",
+      "version",
+    ],
+    longValues: [
+      "chdir",
+      "chroot",
+      "close-from",
+      "command-timeout",
+      "group",
+      "other-user",
+      "prompt",
+      "role",
+      "type",
+      "user",
+    ],
+    longOptional: ["preserve-env"],
+  },
+  doas: { flags: "nsL", values: "uC" },
+  pkexec: { long: ["disable-internal-agent", "keep-cwd"], longValues: ["user"] },
+  nice: { flags: "0123456789", values: "n", longValues: ["adjustment"] },
+  ionice: {
+    flags: "t",
+    values: "cnpPu",
+    long: ["ignore"],
+    longValues: ["class", "classdata", "pid", "pgid", "uid"],
+  },
+  chrt: {
+    flags: "abdfiomRrv",
+    values: "TPD",
+    long: [
+      "all-tasks",
+      "batch",
+      "deadline",
+      "fifo",
+      "idle",
+      "other",
+      "rr",
+      "reset-on-fork",
+      "max",
+      "verbose",
+    ],
+    longValues: ["sched-runtime", "sched-period", "sched-deadline"],
+    operands: 1,
+  },
+  taskset: { flags: "ac", long: ["all-tasks", "cpu-list"], operands: 1 },
+  nohup: {},
+  builtin: {},
+  setsid: { flags: "cfw", long: ["ctty", "fork", "wait"] },
+  stdbuf: { values: "ioe", longValues: ["input", "output", "error"] },
+  time: {
+    flags: "pvaq",
+    values: "fo",
+    long: ["portability", "verbose", "append", "quiet"],
+    longValues: ["format", "output"],
+  },
+  exec: { flags: "cl", values: "a" },
+  timeout: {
+    flags: "v",
+    values: "ks",
+    long: ["preserve-status", "foreground", "verbose"],
+    longValues: ["kill-after", "signal"],
+    operands: 1,
+  },
+  xargs: {
+    flags: "0rtpxo",
+    values: "nIPdLsaE",
+    attached: "ile",
+    long: ["null", "no-run-if-empty", "verbose", "interactive", "exit", "open-tty", "show-limits"],
+    longValues: ["max-args", "max-procs", "delimiter", "max-chars", "arg-file", "process-slot-var"],
+    longOptional: ["replace", "max-lines", "eof"],
+  },
+  chroot: { long: ["skip-chdir"], longValues: ["userspec", "groups"], operands: 1 },
+};
+
+/** Wrappers whose options this reader doesn't follow: what they run is read as best it can, and it is unread. */
+const UNFOLLOWED = new Set([
+  "unshare",
+  "nsenter",
+  "strace",
+  "ltrace",
+  "fakeroot",
+  "prlimit",
+  "firejail",
+  "bwrap",
+  "systemd-run",
+  "proot",
+  "numactl",
+  "cgexec",
+  "schroot",
+  "sg",
+  "parallel",
+]);
+
+/** `-c cmd`, `-qc cmd`, `--command cmd`, `--command=cmd`: the command a `script`, `su` or `runuser` runs. */
+function commandOption(argv: string[]): { text: string; dyn: number } | null {
+  for (let k = 1; k < argv.length; k++) {
+    const w = argv[k] as string;
+    if (w.startsWith("--command=")) return { text: w.slice(10), dyn: k };
+    if (w === "--command" || /^-[a-zA-Z]*c$/.test(w)) return { text: argv[k + 1] ?? "", dyn: k + 1 };
+  }
+  return null;
+}
+
+/** The shell's own options: letters without a value, and the ones whose value is the next word. */
+const SHELL_FLAGS = "abefhiklmnprtuvxBCDEHPT";
+const SHELL_VALUES = "oO";
+const SHELL_LONG = new Set([
+  "--login",
+  "--noprofile",
+  "--norc",
+  "--posix",
+  "--noediting",
+  "--restricted",
+  "--verbose",
+  "--debugger",
+  "--pretty-print",
+]);
+const SHELL_LONG_VALUES = new Set(["--rcfile", "--init-file"]);
 
 interface Ctx {
   facts: CommandFacts;
   depth: number;
 }
 
+/** The reader can't tell which program runs: asks in every mode, and a deny rule refuses. */
+function unread(ctx: Ctx, why: string) {
+  ctx.facts.opaque.push(why);
+  ctx.facts.unread.push(why);
+}
+
+/** Without the options, best effort: the first word that isn't one (for a wrapper the reader doesn't follow). */
+const pastDashes = (argv: string[]) => {
+  const k = argv.findIndex((w, i) => i > 0 && !w.startsWith("-"));
+  return k < 0 ? argv.length : k;
+};
+
 function analyze(src: string, ctx: Ctx) {
   if (ctx.depth > MAX_DEPTH) {
-    ctx.facts.opaque.push("nested too deep");
+    unread(ctx, "nested too deep");
     return;
   }
   const { tokens, subs } = scan(src);
@@ -277,7 +464,10 @@ function analyze(src: string, ctx: Ctx) {
     if (tok.t === "op") {
       if (REDIRECTS.has(tok.v)) {
         // The redirection's target is a file; `<<` is a heredoc, whose body the reader sees as command lines
-        // (`cat <<EOF` with `rm` inside asks: errs on the safe side).
+        // (`cat <<EOF` with `rm` inside asks: errs on the safe side). A here-string's word is read the same way,
+        // so `bash <<< 'rm -rf x'` shows the delete.
+        const target = tokens[i + 1];
+        if (tok.v === "<<<" && target?.t === "word") analyze(target.v, { ...ctx, depth: ctx.depth + 1 });
         i += 2;
         continue;
       }
@@ -310,7 +500,7 @@ function analyze(src: string, ctx: Ctx) {
 function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   const { facts } = ctx;
   if (facts.commands.length >= MAX_COMMANDS) {
-    if (!facts.opaque.includes("too many commands")) facts.opaque.push("too many commands");
+    if (!facts.unread.includes("too many commands")) unread(ctx, "too many commands");
     return;
   }
   let at = 0;
@@ -321,58 +511,85 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   for (let guard = 0; guard < 20 && argv.length; guard++) {
     const name = base(argv[0] as string);
     let next: number | null = null;
-    if (name === "sudo" || name === "doas")
-      next = skipFlags(argv, 1, new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"]));
-    else if (name === "env") {
-      if (argv.some((w) => w === "-S" || w.startsWith("--split-string"))) facts.opaque.push("env -S");
-      let k = skipFlags(argv, 1, new Set(["-u", "-C", "--unset", "--chdir"]));
+    const spec = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
+    if (spec) {
+      const k = readOptions(argv, 1, spec);
+      if (k === null) unread(ctx, `${name} option`);
+      next = (k ?? pastDashes(argv)) + (spec.operands ?? 0);
+      if (name === "chroot" && next >= argv.length) unread(ctx, "chroot runs a shell");
+    } else if (name === "env") {
+      if (argv.some((w) => w === "-S" || /^-[a-zA-Z0-9]*S/.test(w) || w.startsWith("--split-string")))
+        unread(ctx, "env -S");
+      const o: Options = {
+        flags: "i0v",
+        values: "uCS",
+        long: ["ignore-environment", "null", "debug"],
+        longValues: ["unset", "chdir", "split-string"],
+        longOptional: ["block-signal", "default-signal", "ignore-signal", "list-signal-handling"],
+      };
+      let k = readOptions(argv, 1, o);
+      if (k === null) unread(ctx, "env option");
+      k ??= pastDashes(argv);
+      if (argv[k] === "-") k++;
       while (k < argv.length && ASSIGN.test(argv[k] as string)) k++;
       next = k;
-    } else if (name === "nice") next = skipFlags(argv, 1, new Set(["-n", "--adjustment"]));
-    else if (name === "ionice") next = skipFlags(argv, 1, new Set(["-c", "-n", "-p", "-P", "-u"]));
-    else if (name === "chrt" || name === "taskset") next = skipFlags(argv, 1, new Set()) + 1;
-    else if (name === "nohup" || name === "builtin" || name === "stdbuf")
-      next = skipFlags(argv, 1, new Set(["-i", "-o", "-e"]));
-    else if (name === "time") next = skipFlags(argv, 1, new Set(["-f", "-o", "--format", "--output"]));
-    else if (name === "command") {
-      next = skipFlags(argv, 1, new Set());
+    } else if (name === "command") {
+      const k = readOptions(argv, 1, { flags: "pvV" });
       // `command -v rm` asks how the shell would find `rm`: it runs nothing.
-      if (argv.slice(1, next).some((w) => /^-[pvV]*[vV][pvV]*$/.test(w))) return;
-    } else if (name === "exec") next = skipFlags(argv, 1, new Set(["-a"]));
-    else if (name === "timeout")
-      next = skipFlags(argv, 1, new Set(["-k", "-s", "--kill-after", "--signal"])) + 1;
-    else if (name === "xargs")
-      next = skipFlags(
-        argv,
-        1,
-        new Set([
-          "-n",
-          "-I",
-          "-i",
-          "-P",
-          "-d",
-          "-L",
-          "-l",
-          "-s",
-          "-a",
-          "-E",
-          "-e",
-          "--max-args",
-          "--max-procs",
-        ]),
-      );
-    else if (name === "flock") {
-      const c = argv.findIndex((w, k) => k > 0 && (w === "-c" || w === "--command"));
-      if (c > 0) {
-        script(argv[c + 1] ?? "", dyn[c + 1] ?? true, ctx);
+      if (k !== null && argv.slice(1, k).some((w) => /^-[pvV]*[vV][pvV]*$/.test(w))) return;
+      if (k === null) unread(ctx, "command option");
+      next = k ?? pastDashes(argv);
+    } else if (name === "flock") {
+      const c = commandOption(argv);
+      if (c) {
+        script(c.text, dyn[c.dyn] ?? true, ctx);
         return;
       }
-      next = skipFlags(argv, 1, new Set(["-w", "-E", "--timeout", "--conflict-exit-code"])) + 1;
+      const k = readOptions(argv, 1, {
+        flags: "sxeunoFv",
+        values: "wE",
+        long: ["shared", "exclusive", "unlock", "nonblock", "close", "no-fork", "verbose"],
+        longValues: ["timeout", "wait", "conflict-exit-code"],
+      });
+      if (k === null) unread(ctx, "flock option");
+      next = (k ?? pastDashes(argv)) + 1;
     } else if (name === "watch") {
-      const k = skipFlags(argv, 1, new Set(["-n", "-d", "--interval"]));
-      script(argv.slice(k).join(" "), dyn.slice(k).some(Boolean), ctx);
+      const k = readOptions(argv, 1, {
+        flags: "tbegcxpr",
+        values: "nq",
+        attached: "d",
+        long: [
+          "no-title",
+          "beep",
+          "errexit",
+          "chgexit",
+          "color",
+          "no-color",
+          "exec",
+          "precise",
+          "no-rerun",
+          "no-linewrap",
+        ],
+        longValues: ["interval", "equexit"],
+        longOptional: ["differences"],
+      });
+      if (k === null) unread(ctx, "watch option");
+      const from = k ?? pastDashes(argv);
+      script(argv.slice(from).join(" "), dyn.slice(from).some(Boolean), ctx);
       return;
-    } else if (name === "busybox" && argv.length > 1) next = 1;
+    } else if (name === "script" || name === "su" || name === "runuser") {
+      // They run their `-c` command in a shell; without one, an interactive shell nothing here reads.
+      const c = commandOption(argv);
+      if (c) script(c.text, dyn[c.dyn] ?? true, ctx);
+      else unread(ctx, `${name} runs a shell`);
+      return;
+    } else if (UNFOLLOWED.has(name)) {
+      unread(ctx, `${name} runs a command`);
+      next = pastDashes(argv);
+    } else if (name === "busybox" && argv.length > 1) {
+      if ((argv[1] as string).startsWith("-")) unread(ctx, "busybox option");
+      next = pastDashes(argv);
+    }
     if (next === null) break;
     argv = argv.slice(next);
     dyn = dyn.slice(next);
@@ -390,14 +607,15 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   }
   const head = argv[0] as string;
   if (dyn[0] || head.includes("$")) {
-    facts.opaque.push("command name from a variable");
+    unread(ctx, "command name from a variable");
     facts.commands.push(argv);
     return;
   }
   // `/usr/bin/r[m]`, `r?`, `r{m,}`: the name comes from a pattern. "Deny" rules match through the pattern
   // (`commandMatches`); the rest asks, and the pattern is checked against the commands that delete.
-  if (GLOB.test(head)) {
-    facts.opaque.push("command name from a pattern");
+  // `[` and `[[` are the test command, not a pattern.
+  if (GLOB.test(head) && head !== "[" && head !== "[[") {
+    unread(ctx, "command name from a pattern");
     facts.commands.push(argv);
     const pattern = globRegex(base(head));
     for (const d of DELETERS) if (pattern.test(d)) facts.deletes.push(d);
@@ -407,14 +625,11 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   facts.commands.push(argv);
   if (name === "eval") {
     facts.opaque.push("eval");
-    script(argv.slice(1).join(" "), true, ctx);
+    script(argv.slice(1).join(" "), dyn.slice(1).some(Boolean), ctx);
     return;
   }
   if (SHELLS.has(name)) {
-    const c = argv.findIndex((w, k) => k > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w));
-    if (c > 0) script(argv[c + 1] ?? "", dyn[c + 1] ?? true, ctx);
-    // Neither `-c` nor a file: the shell reads the script from its input (`curl … | sh`).
-    else if (!argv.slice(1).some((w) => !w.startsWith("-"))) facts.opaque.push(`${name} reads its input`);
+    shell(name, argv, dyn, ctx);
     return;
   }
   const inline = Object.hasOwn(INLINE, name) ? INLINE[name] : undefined;
@@ -453,8 +668,46 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
 }
 
 function script(text: string, dynamic: boolean, ctx: Ctx) {
-  if (dynamic) ctx.facts.opaque.push("script built at run time");
+  if (dynamic) unread(ctx, "script built at run time");
   analyze(text, { ...ctx, depth: ctx.depth + 1 });
+}
+
+/**
+ * A shell: its options (`-e`, `-o errexit`, `--`), then with `-c` the first word left is the script. Without
+ * `-c` and without a file (`curl … | sh`, `bash <<< …`, `sh -s`), the script comes from its input: unread. An
+ * option the reader doesn't know is unread too. A script file is not read (the sandbox limits it).
+ */
+function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
+  let c = false;
+  let stdin = false;
+  let i = 1;
+  for (; i < argv.length; i++) {
+    const w = argv[i] as string;
+    if (w === "--" || w === "-") {
+      if (w === "-") stdin = !c;
+      i++;
+      break;
+    }
+    if (w.startsWith("--")) {
+      if (SHELL_LONG_VALUES.has(w)) i++;
+      else if (!SHELL_LONG.has(w)) return unread(ctx, `${name} option`);
+      continue;
+    }
+    if (!/^[-+]./.test(w)) break;
+    let values = 0;
+    for (const l of w.slice(1)) {
+      if (l === "c" && w.startsWith("-")) c = true;
+      else if (l === "s") stdin = true;
+      else if (SHELL_VALUES.includes(l)) values++;
+      else if (!SHELL_FLAGS.includes(l)) return unread(ctx, `${name} option`);
+    }
+    i += values;
+  }
+  if (c) {
+    if (i >= argv.length) return unread(ctx, `${name} -c without a script`);
+    return script(argv[i] as string, dyn[i] ?? true, ctx);
+  }
+  if (stdin || i >= argv.length) unread(ctx, `${name} reads its input`);
 }
 
 const GLOB = /[*?[\]{}]/;
@@ -661,10 +914,11 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
 }
 
 export function analyzeCommand(src: string): CommandFacts {
-  const facts: CommandFacts = { commands: [], deletes: [], opaque: [] };
+  const facts: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
   analyze(src, { facts, depth: 0 });
   facts.deletes = [...new Set(facts.deletes)];
   facts.opaque = [...new Set(facts.opaque)];
+  facts.unread = [...new Set(facts.unread)];
   return facts;
 }
 
@@ -733,10 +987,9 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   const denying = ruleFor(rules, "command", "deny");
   for (const r of denying)
     if (facts.commands.some((c) => commandMatches(c, r.prefix))) return { kind: "deny", rule: r };
-  // A command the analysis didn't read to its end may hide a denied one after the cut: with a deny rule, refused.
-  const cut = facts.opaque.some((o) => INCOMPLETE.includes(o));
+  // What the reader didn't follow may hide a denied program: with a deny rule, refused.
   const [anyDeny] = denying;
-  if (cut && anyDeny) return { kind: "deny", rule: anyDeny, cut: true };
+  if (facts.unread.length && anyDeny) return { kind: "deny", rule: anyDeny, unread: facts.unread };
   const ask = (why: AskWhy[]): Verdict => ({
     kind: "ask",
     why,
@@ -746,8 +999,8 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   if (facts.deletes.length) return ask(["delete"]);
   const asking = ruleFor(rules, "command", "ask");
   if (facts.commands.some((c) => asking.some((r) => commandMatches(c, r.prefix)))) return ask(["rule"]);
-  // And it may hide a delete after the cut: even Skip asks.
-  if (cut) return ask(["opaque"]);
+  // And it may hide a delete: even Skip asks.
+  if (facts.unread.length) return ask(["opaque"]);
   if (mode === "skip") return { kind: "run", by: "skip" };
   const allowing = ruleFor(rules, "command", "allow");
   if (

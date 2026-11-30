@@ -11,6 +11,7 @@ import type {
   OpArgs,
   ReadResult,
 } from "@vanr/engine/runner-protocol";
+import { ToolInputError } from "../runtime/tools";
 
 export type CloudOp = "exec" | "read" | "write" | "list";
 
@@ -258,8 +259,16 @@ function utf8(part: Uint8Array, truncated: boolean): string | null {
   }
 }
 
-/** Bytes with a NUL, or that aren't UTF-8, are binary: they come back in base64, as on the runner. */
-export function readResult(path: string, bytes: Uint8Array, maxBytes: number): ReadResult {
+/**
+ * Bytes with a NUL, or that aren't UTF-8, are binary: they come back in base64, as on the runner. `size`: the
+ * file's size when `bytes` is only its start.
+ */
+export function readResult(
+  path: string,
+  bytes: Uint8Array,
+  maxBytes: number,
+  size = bytes.length,
+): ReadResult {
   const truncated = bytes.length > maxBytes;
   const part = truncated ? bytes.subarray(0, maxBytes) : bytes;
   const text = utf8(part, truncated);
@@ -267,10 +276,32 @@ export function readResult(path: string, bytes: Uint8Array, maxBytes: number): R
     path,
     content: text ?? Buffer.from(part).toString("base64"),
     encoding: text === null ? "base64" : "utf8",
-    size: bytes.length,
+    size,
     truncated,
   };
 }
+
+/** The start of a stream, at most `max` bytes; then it lets go of it, so a big file never sits whole in memory. */
+export async function readUpTo(stream: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const out = new Uint8Array(max);
+  let total = 0;
+  try {
+    while (total < max) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.length, max - total);
+      out.set(value.subarray(0, take), total);
+      total += take;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return out.subarray(0, total);
+}
+
+/** The largest file an append reads back to write it again (E2B has no append). */
+export const APPEND_MAX = 5_000_000;
 
 /** The workspace's and agent's network in E2B's shape: off, the list only, or open. */
 export function e2bNetwork(network: NetworkPolicyFrame, all: string) {
@@ -323,6 +354,8 @@ export interface E2BSandbox {
   };
   files: {
     read(path: string, opts: { format: "bytes" }): Promise<Uint8Array>;
+    read(path: string, opts: { format: "stream" }): Promise<ReadableStream<Uint8Array>>;
+    getInfo(path: string): Promise<{ size: number }>;
     write(path: string, data: string | ArrayBuffer): Promise<unknown>;
     list(path: string): Promise<{ name: string; type?: string; size?: number }[]>;
     exists(path: string): Promise<boolean>;
@@ -582,7 +615,11 @@ export class E2BProvider implements ComputerProvider {
     if (op === "read") {
       const a = args as OpArgs<"read">;
       const path = cloudPath(a.path);
-      return readResult(path, await sbx.files.read(path, { format: "bytes" }), a.maxBytes ?? 1_000_000);
+      const max = a.maxBytes ?? 1_000_000;
+      // One byte past the cap says it was cut; only then is the size asked.
+      const bytes = await readUpTo(await sbx.files.read(path, { format: "stream" }), max + 1);
+      const size = bytes.length > max ? (await sbx.files.getInfo(path)).size : bytes.length;
+      return readResult(path, bytes, max, size);
     }
     if (op === "write") {
       const a = args as OpArgs<"write">;
@@ -595,6 +632,8 @@ export class E2BProvider implements ComputerProvider {
       // once don't both start from the same old content.
       return this.onePerFile(`${sbx.sandboxId}\n${path}`, async () => {
         if (a.append && (await sbx.files.exists(path))) {
+          if ((await sbx.files.getInfo(path)).size + bytes.length > APPEND_MAX)
+            throw new ToolInputError("Not written: appending would make the file larger than 5 MB.");
           const before = await sbx.files.read(path, { format: "bytes" });
           const joined = new Uint8Array(before.length + bytes.length);
           joined.set(before);

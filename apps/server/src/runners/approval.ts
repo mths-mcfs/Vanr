@@ -88,8 +88,8 @@ interface PolicyAsk {
 
 /** Refused by a "deny" rule: the model reads this and doesn't try again the same way. */
 export const deniedText = (v: Verdict & { kind: "deny" }) =>
-  v.cut
-    ? "Not run: the command is too long or too deeply nested to check against the rules on your environment. Split it into smaller commands."
+  v.unread
+    ? `Not run: part of this command can't be read without running it (${v.unread.join(", ")}), so it can't be checked against the rules on your environment. Write it plainly: the program by name, no wrapper options it doesn't need, smaller commands.`
     : v.rule.kind === "command"
       ? `Not run: a rule on your environment refuses commands that start with "${v.rule.prefix}". Do not try another way to do the same thing; tell the person if it is needed.`
       : `Not written: a rule on your environment refuses writing under "${v.rule.prefix}". Tell the person if it is needed.`;

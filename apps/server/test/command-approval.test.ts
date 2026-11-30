@@ -294,7 +294,7 @@ describe("the agent's command approval", () => {
     "the live terminal: a PTY on the runner, raw output to the screen in order and clean text to the model, kept on the step",
     async () => {
       const t = await setup(sandboxOn());
-      // `[ -t 1 ]` names its command with a pattern, which Auto would ask about: here only the terminal matters.
+      // Here only the terminal matters.
       await t.policy("skip");
       const sent = spyOn(server.deps.hub, "toChannel");
       try {

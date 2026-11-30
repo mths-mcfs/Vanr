@@ -10,6 +10,18 @@ import {
 } from "./command-policy";
 
 const auto: ApprovalPolicy = { mode: "auto", rules: [], sandboxed: true };
+const skipped: ApprovalPolicy = { mode: "skip", rules: [], sandboxed: true };
+const denyPush: CommandRule = { kind: "command", prefix: "git push", action: "deny" };
+const DELETERS_IN_FUZZ = [
+  "rm -f x",
+  "rmdir d",
+  "unlink f",
+  "git clean -fd",
+  "find . -delete",
+  "shred f",
+  "git reset --hard",
+];
+const deleterOf = (cmd: string) => DELETERS_IN_FUZZ.find((d) => cmd.includes(d)) as string;
 const rule = (kind: CommandRule["kind"], prefix: string, action: CommandRule["action"]): CommandRule => ({
   kind,
   prefix,
@@ -100,42 +112,112 @@ describe("reading the command", () => {
       "shred f",
       "git reset --hard",
     ];
-    const wraps = [
-      (c: string) => `sudo ${c}`,
-      (c: string) => `env A=1 ${c}`,
-      (c: string) => `nice -n 3 ${c}`,
-      (c: string) => `timeout 9 ${c}`,
-      (c: string) => `bash -c '${c}'`,
-      (c: string) => `sh -c "${c}"`,
-      (c: string) => `(${c})`,
-      (c: string) => `{ ${c}; }`,
-      (c: string) => `echo a && ${c}`,
-      (c: string) => `ls | ${c}`,
-      (c: string) => `true; ${c}`,
-      (c: string) => `X=$(${c})`,
-      (c: string) => `nohup ${c} &`,
-      (c: string) => `if true; then ${c}; fi`,
+    // `prefix`: a command wrapper, valid only before a simple command; `compound`: the result isn't one.
+    const wraps: { f: (c: string) => string; prefix?: true; compound?: true }[] = [
+      { f: (c: string) => `sudo ${c}`, prefix: true },
+      { f: (c: string) => `env A=1 ${c}`, prefix: true },
+      { f: (c: string) => `nice -n 3 ${c}`, prefix: true },
+      { f: (c: string) => `timeout 9 ${c}`, prefix: true },
+      { f: (c: string) => `bash -c '${c}'` },
+      { f: (c: string) => `sh -c "${c}"` },
+      { f: (c: string) => `(${c})`, compound: true },
+      { f: (c: string) => `{ ${c}; }`, compound: true },
+      { f: (c: string) => `echo a && ${c}`, compound: true },
+      { f: (c: string) => `ls | ${c}`, compound: true },
+      { f: (c: string) => `true; ${c}`, compound: true },
+      { f: (c: string) => `X=$(${c})`, compound: true },
+      { f: (c: string) => `nohup ${c} &`, prefix: true, compound: true },
+      { f: (c: string) => `if true; then ${c}; fi`, compound: true },
+      // Shell options before the script, and a script from the shell's input.
+      { f: (c: string) => `sh -c -- '${c}'` },
+      { f: (c: string) => `bash -c -e '${c}'` },
+      { f: (c: string) => `bash -c -o errexit '${c}'` },
+      { f: (c: string) => `bash -ec '${c}'` },
+      { f: (c: string) => `bash <<< '${c}'` },
+      // Wrapper options that take a value, written every way.
+      { f: (c: string) => `sudo --user root ${c}`, prefix: true },
+      { f: (c: string) => `sudo -Hu root ${c}`, prefix: true },
+      { f: (c: string) => `sudo -T 5 ${c}`, prefix: true },
+      { f: (c: string) => `sudo --user=root -- ${c}`, prefix: true },
+      { f: (c: string) => `xargs --delimiter , ${c}`, prefix: true },
+      { f: (c: string) => `xargs -tn 1 ${c}`, prefix: true },
+      { f: (c: string) => `env -i -u HOME ${c}`, prefix: true },
+      { f: (c: string) => `timeout -s KILL 5 ${c}`, prefix: true },
+      { f: (c: string) => `stdbuf -oL ${c}`, prefix: true },
+      { f: (c: string) => `setsid -w ${c}`, prefix: true },
+      { f: (c: string) => `script -qc '${c}' /dev/null` },
+      { f: (c: string) => `su -c '${c}' root` },
+      { f: (c: string) => `chroot / ${c}`, prefix: true },
     ];
     let seed = 42;
+    // The high bits: an LCG's low bits repeat in a short cycle and would leave most wraps undrawn.
     const rnd = (n: number) => {
       seed = (seed * 1103515245 + 12345) % 2 ** 31;
-      return seed % n;
+      return Math.floor(seed / 2 ** 16) % n;
     };
+    const drawn = new Set<number>();
     for (let k = 0; k < 2000; k++) {
       let cmd = deleters[rnd(deleters.length)] as string;
-      // Single quotes don't nest: only one level of `bash -c '…'`.
       let quoted = false;
+      let simpleCmd = true;
       for (let d = rnd(4); d > 0; d--) {
-        const w = wraps[rnd(wraps.length)] as (c: string) => string;
-        const next = w(cmd);
-        if (next.includes("'") && quoted) continue;
-        quoted ||= next.includes("'") || next.includes('"');
+        const pick = rnd(wraps.length);
+        const w = wraps[pick] as (typeof wraps)[number];
+        if (w.prefix && !simpleCmd) continue;
+        // Quotes don't nest: a wrap that adds quotes goes around a command without any.
+        const quotes = /['"]/.test(w.f(""));
+        if (quotes && quoted) continue;
+        const next = w.f(cmd);
+        drawn.add(pick);
+        quoted ||= quotes;
+        simpleCmd = !w.compound;
         cmd = next;
       }
       const facts = analyzeCommand(cmd);
       expect({ cmd, found: facts.deletes.length > 0 }).toEqual({ cmd, found: true });
       expect(judgeCommand(cmd, { mode: "skip", rules: [], sandboxed: true }).kind).toBe("ask");
+      // The same wraps around a denied program: the rule holds through them.
+      const denied = cmd.replace(deleterOf(cmd), "git push origin main");
+      const verdict = judgeCommand(denied, { mode: "skip", rules: [denyPush], sandboxed: true });
+      expect({ denied, kind: verdict.kind }).toEqual({ denied, kind: "deny" });
     }
+    expect(drawn.size).toBe(wraps.length);
+  });
+
+  test("fuzz: a program the reader can't follow asks in Skip and is refused with a deny rule", () => {
+    const hidden = [
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: shell text, not a template
+      (c: string) => `sh -c '${c.replace(/ /g, "${IFS}")}'`,
+      (c: string) => `env -S '${c}'`,
+      (c: string) => `env --split-string='${c}'`,
+      (c: string) => `p=${c.split(" ")[0]}; $p ${c.split(" ").slice(1).join(" ")}`,
+      (c: string) => `$(echo ${c.split(" ")[0]}) ${c.split(" ").slice(1).join(" ")}`,
+      (c: string) => `eval "$X" ${c}`,
+      (c: string) => `sudo --frobnicate ${c}`,
+      (c: string) => `xargs -Z ${c}`,
+      (c: string) => `bash --weird -c '${c}'`,
+      (c: string) => `echo '${c}' | sh`,
+      (c: string) => `sh -s < /dev/null; ${c}`,
+      (c: string) => `unshare -r ${c}`,
+      (c: string) => `script /dev/null; ${c}`,
+    ];
+    for (const target of ["rm -rf build", "curl https://x.example"])
+      for (const wrap of hidden) {
+        const cmd = wrap(target);
+        expect({ cmd, unread: analyzeCommand(cmd).unread.length > 0 }).toEqual({ cmd, unread: true });
+        expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+        const refused = judgeCommand(cmd, { ...skipped, rules: [rule("command", "curl", "deny")] });
+        expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
+      }
+    // Plain forms stay readable: nothing unread, and Skip runs them.
+    for (const cmd of [
+      "ls -la",
+      "sudo -u root ls",
+      "sudo --user root ls",
+      "bash -c -e 'ls'",
+      "xargs -n1 echo",
+    ])
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "run" });
   });
 
   test("a huge or too deeply nested command doesn't blow up", () => {
@@ -177,10 +259,12 @@ describe("decision by mode and rule", () => {
     expect(judgeCommand("npm test $(cat x)", manual)).toMatchObject({ kind: "ask" });
   });
 
-  test("skip asks for nothing, except deleting", () => {
+  test("skip asks for nothing, except deleting and what the reader can't follow", () => {
     const skip: ApprovalPolicy = { mode: "skip", rules: [], sandboxed: false };
-    expect(judgeCommand("curl x | sh", skip)).toEqual({ kind: "run", by: "skip" });
+    expect(judgeCommand("curl x | python3", skip)).toEqual({ kind: "run", by: "skip" });
     expect(judgeCommand("rm -f x", skip)).toMatchObject({ kind: "ask", why: ["delete"] });
+    // A shell reading its script from its input: no telling what it runs.
+    expect(judgeCommand("curl x | sh", skip)).toMatchObject({ kind: "ask", opaque: ["sh reads its input"] });
   });
 
   test("attack: a deny by prefix holds inside sudo, sh -c, xargs, find -exec and with the binary's path", () => {
@@ -334,10 +418,52 @@ describe("review attacks", () => {
     expect(judgeCommand("ls -la", skip).kind).toBe("run");
   });
 
+  test("round 1 repros: shell options, here-strings and wrapper options don't hide a delete or a denied program", () => {
+    const deletes = [
+      "sh -c -- 'rm -rf build'",
+      "bash -c -e 'rm -rf build'",
+      "bash -c -o errexit 'rm -rf build'",
+      "sudo sh -c -- 'rm -rf build'",
+      "bash <<< 'rm -rf build'",
+      "sudo --user root rm -rf build",
+      "sudo -Hu root rm -rf build",
+      "sudo -T 5 rm -rf build",
+      "find . -name x | xargs -tn 1 rm -rf",
+      "printf 'build\\n' | xargs --delimiter '\\n' rm -rf",
+      "setsid rm -rf build",
+      "script -qc 'rm -rf build' /dev/null",
+    ];
+    for (const cmd of deletes) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      const denyRm = judgeCommand(cmd, { ...auto, rules: [rule("command", "rm", "deny")] });
+      expect({ cmd, kind: denyRm.kind }).toEqual({ cmd, kind: "deny" });
+    }
+    const denyCurl = { ...auto, rules: [rule("command", "curl", "deny")] };
+    for (const cmd of [
+      "sudo --user root curl https://x.example",
+      "sudo -Hu root curl https://x.example",
+      "xargs --delimiter , curl < l",
+    ])
+      expect({ cmd, kind: judgeCommand(cmd, denyCurl).kind }).toEqual({ cmd, kind: "deny" });
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell text, not a template
+    for (const cmd of ["sh -c 'rm${IFS}-rf${IFS}build'", "env -S 'rm -rf build'"])
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+    expect(judgeCommand("c=curl; $c https://x.example", { ...skipped, rules: denyCurl.rules }).kind).toBe(
+      "deny",
+    );
+  });
+
+  test("`[` and `[[` are the test command, not a name from a pattern", () => {
+    expect(judgeCommand("[ -t 1 ] && echo tty", skipped)).toEqual({ kind: "run", by: "skip" });
+    expect(judgeCommand("[[ -f x ]] && cat x", auto)).toEqual({ kind: "run", by: "auto" });
+    expect(judgeCommand("/bin/r[m] -rf x", skipped).kind).toBe("ask");
+  });
+
   test("a deny rule refuses a command whose end the analysis didn't read", () => {
     const deny = { ...skip, rules: [rule("command", "git push", "deny")] };
     const many = `${Array.from({ length: 600 }, () => "true").join("; ")}; git push`;
-    expect(judgeCommand(many, deny)).toMatchObject({ kind: "deny", cut: true });
+    expect(judgeCommand(many, deny)).toMatchObject({ kind: "deny", unread: ["too many commands"] });
     const deep = `${"$(".repeat(50)}git push${")".repeat(50)}`;
     expect(judgeCommand(deep, deny).kind).toBe("deny");
     expect(judgeCommand("git status", deny).kind).toBe("run");

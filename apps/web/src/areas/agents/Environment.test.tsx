@@ -52,6 +52,34 @@ describe("the agent's environment", () => {
     });
   });
 
+  test("on the cloud with screen control on, the approval says screen actions follow only the mode", async () => {
+    const server = newServer();
+    server.runnerWork.cloud.add("agt_scout");
+    server.runnerWork.sandboxSettings = {
+      available: true,
+      cloudIdleMinutes: 10,
+      cloudMonthlyMinutes: 600,
+      cloudScreen: true,
+      commandTimeoutSec: 60,
+      enabled: true,
+      minutesPerDay: 120,
+      network: "allowlist",
+      permittedDomains: [],
+      requireApproval: false,
+      screenAvailable: true,
+      timeoutCeilingSec: 600,
+    };
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    expect(await screen.findByText(/Screen control is on: clicks and typing/)).toBeDefined();
+    expect(
+      screen.queryAllByText(
+        "Deleting always asks a person, in any mode and even with a rule that allows it.",
+      ),
+    ).toHaveLength(0);
+    // A folder rule says it is about the files the agent writes, not its commands.
+    expect(screen.getByText(/A folder rule applies only to the files the agent writes/)).toBeDefined();
+  });
+
   test("a member sees the command approval without changing it", async () => {
     await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
     await screen.findByRole("radiogroup", { name: "When a person approves" });

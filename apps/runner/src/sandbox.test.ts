@@ -349,7 +349,7 @@ test("with no sandbox available (no bubblewrap or socat), the command is rejecte
   expect(existsSync(marker)).toBe(false);
 });
 
-test("terminal: the timeout kills the PTY's whole group, and a secret comes out masked in the clean text", async () => {
+test("terminal: the timeout kills the PTY's whole group, and the clean text has no escape codes", async () => {
   const ctx = { ...ctxWith(sandboxOff()), onOutput: () => {} };
   const root = access.agentRoot(agent);
   const marker = join(root, "still-alive.txt");

@@ -565,7 +565,8 @@ export default {
     "Every command and file write of {name} waits for a person, except what a rule allows.",
   "approval.modeHint.auto":
     "{name} runs on its own inside the sandbox. A person approves deleting, anything that can't be read without running it, and what a rule says to ask.",
-  "approval.modeHint.skip": "{name} runs without asking. Only deleting waits for a person.",
+  "approval.modeHint.skip":
+    "{name} runs without asking. Deleting, and a command whose program can't be read without running it, wait for a person.",
   "approval.skipWarning":
     "With Skip, nothing checks what {name} does on the runner before it runs. Use it only on a test runner.",
   "approval.workspaceRequires":
@@ -574,14 +575,18 @@ export default {
   "approval.sandboxUnavailable":
     "This runner can't run a sandbox on its machine. Without it, Auto asks a person for every command.",
   "approval.deleteAlways": "Deleting always asks a person, in any mode and even with a rule that allows it.",
+  "approval.deleteAlwaysScreen":
+    "A command that deletes always asks a person, in any mode and even with a rule that allows it. Screen control is on: clicks and typing on the cloud computer's screen follow only the mode, so in Auto and Skip they run without a person, and the rules don't apply to them.",
   "approval.rules": "Rules",
-  "approval.noRules": "No rules. A rule matches the start of a command (git push) or a folder (src/secrets).",
+  "approval.noRules":
+    "No rules. A command rule matches the start of a command (git push). A folder rule applies only to the files the agent writes (dist/release), not to its commands or reads.",
   "approval.ruleKind": "Applies to",
   "approval.kind.command": "Command",
   "approval.kind.path": "Folder or file",
   "approval.prefix": "Starts with",
   "approval.prefixHint.command": "The start of the command, like git push",
-  "approval.prefixHint.path": "A folder or file, like src/secrets",
+  "approval.prefixHint.path":
+    "A folder or file the agent writes to, like dist/release. Commands follow the command rules.",
   "approval.ruleAction": "Then",
   "approval.action.allow": "Allow",
   "approval.action.ask": "Ask",

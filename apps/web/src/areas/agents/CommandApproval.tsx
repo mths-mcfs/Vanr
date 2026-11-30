@@ -21,11 +21,13 @@ import { useMessages } from "../../i18n/react.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
+/** `screen`: the agent is on the cloud with screen control on, which only the mode governs. */
+type ApprovalProps = Props & { screen: boolean };
 
 const pick = <T extends string>(all: readonly T[], value: string, fallback: T): T =>
   all.find((each) => each === value) ?? fallback;
 
-export function CommandApproval(props: Props) {
+export function CommandApproval(props: ApprovalProps) {
   const t = useMessages("agents");
   const policy = useApiQuery("getAgentCommandPolicy", {
     workspaceId: props.workspaceId,
@@ -45,7 +47,13 @@ export function CommandApproval(props: Props) {
   );
 }
 
-function ApprovalForm({ saved, agent, workspaceId, rights }: Props & { saved: AgentCommandPolicy }) {
+function ApprovalForm({
+  saved,
+  agent,
+  workspaceId,
+  rights,
+  screen,
+}: ApprovalProps & { saved: AgentCommandPolicy }) {
   const t = useMessages("agents");
   const outcome = useOutcome();
   const args = { workspaceId, agentId: agent.id };
@@ -87,7 +95,7 @@ function ApprovalForm({ saved, agent, workspaceId, rights }: Props & { saved: Ag
           {t(saved.sandbox === "off" ? "approval.noSandbox" : "approval.sandboxUnavailable")}
         </Callout>
       )}
-      <p className="page__muted">{t("approval.deleteAlways")}</p>
+      <p className="page__muted">{t(screen ? "approval.deleteAlwaysScreen" : "approval.deleteAlways")}</p>
       {rules.length === 0 ? (
         <p className="page__muted">{t("approval.noRules")}</p>
       ) : (
