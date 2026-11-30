@@ -5,7 +5,9 @@
 //
 // Events only signal: after a reconnect the app refetches over HTTP (`onReconnect`), since anything that
 // happened while the socket was down was not delivered.
+import { decodeLiveFrame } from "@vanr/contract";
 import { type Clock, systemClock } from "../clock.ts";
+import * as C from "../contract-schemas.ts";
 import * as s from "../schema.ts";
 import { BROWSER_EVENTS, type BrowserEventName, type EventPayload, isBrowserEvent } from "./events.ts";
 
@@ -82,7 +84,9 @@ const ServerFrame = s.union(
   s.object({ type: s.literal("subscribed", "unsubscribed"), channelId: s.string }),
   s.object({ type: s.literal("error"), code: s.string, channelId: s.optional(s.string) }),
   s.object(
-    { type: s.literal("live_view.status", "live_view.frame", "live_view.ended", "live_view.unavailable") },
+    {
+      type: s.literal("live_view.status", "live_view.dialog", "live_view.ended", "live_view.unavailable"),
+    },
     s.unknown,
   ),
   s.object({
@@ -98,6 +102,8 @@ type Listener = (event: AnyRealtimeEvent) => void;
 /** A real WebSocket behind the SocketLike shape. */
 function browserSocket(url: string): SocketLike {
   const ws = new WebSocket(url);
+  // The live view's frames come binary (`@vanr/contract`'s live frame).
+  ws.binaryType = "arraybuffer";
   const adapter: SocketLike = {
     get readyState() {
       return ws.readyState;
@@ -214,6 +220,11 @@ export class RealtimeClient {
     this.send({ type: "live_view.input", agentId, events });
   }
 
+  /** Asks for the text of the dialog waiting on a watched live view: it comes as `live_view.dialog`. */
+  fetchLiveDialog(agentId: string): void {
+    this.send({ type: "live_view.fetch_dialog", agentId });
+  }
+
   on<E extends BrowserEventName>(type: E, listener: (event: RealtimeEvent<E>) => void): () => void {
     let set = this.listeners.get(type);
     if (!set) {
@@ -328,6 +339,7 @@ export class RealtimeClient {
   }
 
   private receive(data: unknown) {
+    if (data instanceof ArrayBuffer || data instanceof Uint8Array) return this.receiveLiveFrame(data);
     if (typeof data !== "string") return this.ignore("not a text frame", data);
     let raw: unknown;
     try {
@@ -376,11 +388,21 @@ export class RealtimeClient {
       case "event":
         return this.deliver(frame, raw);
       case "live_view.status":
-      case "live_view.frame":
+      case "live_view.dialog":
       case "live_view.ended":
       case "live_view.unavailable":
         return this.deliver({ event: frame }, raw);
     }
+  }
+
+  /** A binary frame is the live view's: its header becomes the event and the raw JPEG goes in `image`. */
+  private receiveLiveFrame(data: ArrayBuffer | Uint8Array) {
+    const live = decodeLiveFrame(data);
+    if (!live) return this.ignore("not a live view frame", data);
+    const header = C.LiveFrameHeader.check(live.header, "$");
+    if (!header.ok)
+      return this.ignore(`live view frame: ${header.issue.expected} at ${header.issue.path}`, data);
+    this.deliver({ event: { ...header.value, image: live.jpeg } }, data);
   }
 
   private deliver(

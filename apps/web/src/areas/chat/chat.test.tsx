@@ -407,6 +407,57 @@ describe("an agent at work", () => {
       '"query": "kiln"',
     );
     expect(within(steps).getByRole("region", { name: "What went wrong" }).textContent).toBe("3 pages");
+    // No browser tool in the run: its browser steps are never asked for.
+    expect(app.server.calls.some((call) => call.method === "listAgentBrowserLog")).toBe(false);
+  });
+
+  test("a run that used the browser shows its browser steps under the saved ones", async () => {
+    const server = newServer();
+    server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_web",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      initiatedBy: null,
+    });
+    server.chat.endRun("run_web", [
+      {
+        seq: 1,
+        kind: "tool_call",
+        createdAt: at(-3),
+        data: { toolUseId: "tu_1", name: "browser_navigate", input: { url: "https://bank.test/" } },
+      },
+      { seq: 2, kind: "tool_result", createdAt: at(-3), data: { toolUseId: "tu_1", content: "Blocked" } },
+    ]);
+    server.runnerWork.browserLog.push({
+      id: "ble_1",
+      action: {},
+      agentId: "agt_scout",
+      at: at(-3),
+      blocked: [{ reason: "sensitive", url: "https://bank.test/" }],
+      channelId: "ch_general",
+      hasShot: false,
+      message: null,
+      outcome: "blocked",
+      runId: "run_web",
+      signals: [],
+      tool: "browser_navigate",
+      url: "https://bank.test/",
+    });
+    server.state.messages.push(
+      message({
+        id: "msg_web",
+        author: { type: "agent", id: "agt_scout" },
+        body: "The bank needs a person",
+        runId: "run_web",
+        meta: { toolSteps: 1 },
+      }),
+    );
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    await app.user.click(await screen.findByRole("button", { name: "Show the step behind this answer" }));
+    const history = await screen.findByRole("region", { name: "Browser steps" });
+    expect(await within(history).findByText("Blocked")).toBeDefined();
+    expect(within(history).getByText("bank.test")).toBeDefined();
   });
 });
 

@@ -104,11 +104,26 @@ export const BROWSER_EVENTS = {
   "connector.scope": s.object({ connectionId: opt(id), messageId: opt(id) }),
 
   // The agent's browser, seen live.
+  // A binary frame on the wire (`@vanr/contract`'s live frame): the JPEG arrives raw, in `image`.
   "live_view.frame": s.object({
     agentId: id,
-    data: s.string,
+    image: s.bytes,
     seq: s.number,
     metadata: s.object({ deviceWidth: s.number, deviceHeight: s.number, url: s.nullable(s.string) }),
+  }),
+  /** A native dialog waits on the view (`null`: none), without its text: the screen asks for it. */
+  "live_view.dialog_waiting": s.object({ agentId: id, dialogId: s.nullable(id) }),
+  /** The waiting dialog's text, the answer to the screen's `live_view.fetch_dialog` (`null`: none). */
+  "live_view.dialog": s.object({
+    agentId: id,
+    dialog: s.nullable(
+      s.object({
+        id,
+        type: s.literal("alert", "confirm", "prompt", "beforeunload"),
+        message: s.string,
+        defaultPrompt: opt(s.string),
+      }),
+    ),
   }),
   "live_view.status": s.object({
     agentId: id,
@@ -184,6 +199,7 @@ export const NOT_BROWSER_EVENTS = {
   "job.ack": "runner protocol: the runner took a job",
   "job.done": "runner protocol: a job finished",
   "job.event": "runner protocol: a job's progress (browsers get job.updated)",
+  "live_view.fetch_dialog": "a frame the browser sends (the text of the dialog waiting on the live view)",
   "live_view.input": "a frame the browser sends (input for the live view)",
   "live_view.stream_ended": "runner protocol: the live stream stopped on the runner",
   "live_view.subscribe": "a frame the browser sends (start watching)",

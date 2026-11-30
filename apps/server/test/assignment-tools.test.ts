@@ -987,7 +987,7 @@ describe("commands on the agent's runner", () => {
       });
       await moveIntervention(server.deps, id, ["pending"], { status: "done", note: "solved" });
       const out = await asking;
-      expect(out.content).toContain("The person finished: solved.");
+      expect(out.content).toContain('Handoff result: {"result":"done","status":"done","note":"solved"}');
       expect(risk.reasons).toContainEqual({ flag: "A", source: "browser_ask_person (web page)" });
     },
     SERVER_TEST_MS,

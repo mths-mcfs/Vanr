@@ -158,8 +158,13 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 14,
     name: "Live view of an agent's browser, and taking it over",
-    status: "pending",
-    rest: "P31",
+    status: "covered",
+    by: [
+      {
+        file: "live-browser.e2e.ts",
+        test: "the agent's browser: a page giving it orders waits for a person, who watches, takes over and hands it back",
+      },
+    ],
   },
   {
     journey: 15,

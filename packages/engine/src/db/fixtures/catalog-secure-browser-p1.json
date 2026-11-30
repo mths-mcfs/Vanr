@@ -1,0 +1,42 @@
+{
+  "extensions": [],
+  "tables": [],
+  "columns": [
+    {
+      "table": "browser_interventions",
+      "name": "reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_interventions",
+      "name": "taken_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "signals",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "browser_log_entries",
+      "name": "browser_log_entries_signals_not_null",
+      "type": "n",
+      "definition": "NOT NULL signals"
+    }
+  ],
+  "indexes": [],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

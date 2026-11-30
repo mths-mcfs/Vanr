@@ -1,4 +1,4 @@
-import type { Me } from "@vanr/contract";
+import { decodeLiveFrame, type Me } from "@vanr/contract";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import type { Verifier } from "../src/assignments/verify";
 import { loadConfig } from "../src/config";
@@ -201,14 +201,30 @@ export interface RealtimeFrame {
 }
 
 /** The browser's real-time WebSocket, with the session cookie of a `Browser` and its origin. */
+/**
+ * A binary frame is the live view's (`@vanr/contract`'s live frame): it reads back as the event the JSON frame
+ * was, with the JPEG in `data` as base64 and the frame's size on the wire in `bytes`.
+ */
+function liveFrame(data: unknown): RealtimeFrame | null {
+  if (!(data instanceof ArrayBuffer)) return null;
+  const live = decodeLiveFrame(data);
+  if (!live) return null;
+  return {
+    type: "event",
+    event: { ...live.header, data: Buffer.from(live.jpeg).toString("base64"), bytes: data.byteLength },
+  };
+}
+
 export class TestSocket {
   readonly frames: RealtimeFrame[] = [];
   private waiters: { match: (f: RealtimeFrame) => boolean; resolve: (f: RealtimeFrame) => void }[] = [];
   /** Resolves when the server closes the socket (or it fails to open), with the close code. */
   readonly closed: Promise<number>;
   private constructor(readonly ws: WebSocket) {
+    ws.binaryType = "arraybuffer";
     ws.addEventListener("message", (ev) => {
-      const frame: RealtimeFrame = JSON.parse(String(ev.data));
+      const frame = typeof ev.data === "string" ? (JSON.parse(ev.data) as RealtimeFrame) : liveFrame(ev.data);
+      if (!frame) return;
       this.frames.push(frame);
       for (const w of [...this.waiters]) {
         if (w.match(frame)) {

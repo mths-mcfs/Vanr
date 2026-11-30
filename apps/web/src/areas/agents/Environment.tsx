@@ -2,13 +2,15 @@
 // values), the domains its commands asked to reach, and the policy of its browser. Whoever edits the agent
 // changes the runner, decides the domains and edits the policy; the private network ranges also need the
 // person who paired that runner or someone who configures the workspace. Secrets and the browser's
-// takeover are asked again every minute. Watching the browser live comes with the secure browser work.
+// takeover are asked again every minute. The browser is watched live and handed back with a result.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
   AgentBrowserSettings,
   AgentDetail,
   AgentSecret,
+  BrowserIntervention,
   BrowserLevel,
+  InterventionFailReason,
   NetworkRequest,
   Runner,
   SiteAccess,
@@ -34,11 +36,14 @@ import {
   RadioGroup,
   Select,
   SelectItem,
+  Textarea,
 } from "@vanr/ui";
 import { Trash2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
+import { BrowserHistory } from "./BrowserHistory.tsx";
+import { LiveBrowser } from "./LiveBrowser.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 export const ENVIRONMENT_REFRESH_MS = 60_000;
@@ -542,7 +547,18 @@ function PolicyForm({
   );
 }
 
-/** Taking over the agent's browser, handing it back, and closing it. */
+const FAIL_REASONS: readonly InterventionFailReason[] = ["needs_info", "site_blocked", "no_access", "other"];
+const NOTE_MAX = 500;
+
+/** Minutes left until `iso`, rounded up; zero once it passed. */
+export const minutesLeft = (iso: string, now: number) =>
+  Math.max(0, Math.ceil((Date.parse(iso) - now) / 60_000));
+
+/**
+ * The agent's browser, live, and taking it over: whoever may use the runner watches it, takes over (or
+ * takes the agent's request to a person) and hands it back with a result the agent reads: Done, or I
+ * couldn't with a reason, each with an optional note. Closing the browser ends its session.
+ */
 function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnRunner) {
   const t = useMessages("agents");
   const outcome = useOutcome();
@@ -556,7 +572,7 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
   });
   const invalidates = () => [{ method: "listAgentBrowserInterventions" as const, args }];
   const start = useApiMutation("startAgentBrowserIntervention", { invalidates });
-  const complete = useApiMutation("completeBrowserIntervention", { invalidates });
+  const take = useApiMutation("controlBrowserIntervention", { invalidates });
   const stop = useApiMutation("stopAgentBrowser", { invalidates });
   let body: ReactNode;
   if (archived) body = <p className="page__muted">{t("takeover.archived")}</p>;
@@ -569,42 +585,45 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
     body = <PartError title={t("takeover.failed")} error={open.error} onRetry={() => void open.refetch()} />;
   else {
     const current = open.data;
-    const mine = current !== null && current.controllingUserId === rights.userId;
+    const mine = current?.status === "active" && current.controllingUserId === rights.userId;
+    const forMe =
+      current?.status === "pending" &&
+      (current.targetUserId === null || current.targetUserId === rights.userId);
     body = (
       <>
-        <p role="status">
+        {current?.status === "pending" && current.instructions !== "" && (
+          <Callout tone="info" title={t("takeover.asks", { name: agent.name })}>
+            {current.instructions}
+          </Callout>
+        )}
+        <p className="page__muted">
           {current === null
             ? t("takeover.idle")
             : mine
               ? t("takeover.yours")
-              : t(`takeover.status.${current.status}`)}
+              : current.status === "pending" && !forMe
+                ? t("takeover.forSomeoneElse")
+                : t(`takeover.status.${current.status}`)}
         </p>
+        <LiveBrowser agentId={agent.id} agentName={agent.name} meId={rights.userId} />
+        {mine && (
+          <HandBack key={current.id} workspaceId={workspaceId} agentName={agent.name} current={current} />
+        )}
         <div className="memory-note__actions">
-          {current === null && (
-            <Button
-              loading={start.isPending}
-              onClick={() =>
-                start.mutate(
-                  { ...args, body: {} },
-                  { onSuccess: () => outcome.done(t("takeover.started")), onError: outcome.failed },
-                )
-              }
-            >
-              {t("takeover.start")}
-            </Button>
-          )}
-          {mine && (
+          {!mine && (current === null || forMe) && (
             <Button
               variant="primary"
-              loading={complete.isPending}
-              onClick={() =>
-                complete.mutate(
-                  { workspaceId, interventionId: current.id },
-                  { onSuccess: () => outcome.done(t("takeover.done")), onError: outcome.failed },
-                )
-              }
+              loading={start.isPending || take.isPending}
+              onClick={() => {
+                const done = {
+                  onSuccess: () => outcome.done(t("takeover.started")),
+                  onError: outcome.failed,
+                };
+                if (current === null) start.mutate({ ...args, body: {} }, done);
+                else take.mutate({ workspaceId, interventionId: current.id }, done);
+              }}
             >
-              {t("takeover.complete")}
+              {t("takeover.start")}
             </Button>
           )}
           <Button
@@ -626,6 +645,95 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
   return (
     <Section title={t("takeover.title")} help={t("takeover.help")}>
       {body}
+      {/* The server's rule for the log: whoever may talk to the agent, or edits it. */}
+      {(agent.reachable || rights.editor) && <BrowserHistory workspaceId={workspaceId} agentId={agent.id} />}
     </Section>
+  );
+}
+
+/** Handing the browser back: Done, or I couldn't with why, and a note for the agent either way. */
+function HandBack({
+  workspaceId,
+  agentName,
+  current,
+}: {
+  workspaceId: string;
+  agentName: string;
+  current: BrowserIntervention;
+}) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const [note, setNote] = useState("");
+  const [failing, setFailing] = useState(false);
+  const [reason, setReason] = useState<InterventionFailReason>("needs_info");
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const invalidates = () => [
+    { method: "listAgentBrowserInterventions" as const, args: { workspaceId, agentId: current.agentId } },
+  ];
+  const complete = useApiMutation("completeBrowserIntervention", { invalidates });
+  const fail = useApiMutation("failBrowserIntervention", { invalidates });
+  const target = { workspaceId, interventionId: current.id };
+  const typed = note.trim();
+  return (
+    <form
+      className="section-form handback"
+      aria-label={t("takeover.handBack")}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (failing)
+          fail.mutate(
+            { ...target, body: { reason, ...(typed !== "" && { note: typed }) } },
+            { onSuccess: () => outcome.done(t("takeover.reported")), onError: outcome.failed },
+          );
+        else
+          complete.mutate(
+            { ...target, body: typed !== "" ? { note: typed } : {} },
+            { onSuccess: () => outcome.done(t("takeover.done")), onError: outcome.failed },
+          );
+      }}
+    >
+      <p className="handback__left">
+        {t("takeover.timeLeft", { count: minutesLeft(current.expiresAt, now) })}
+      </p>
+      {failing && (
+        <RadioGroup
+          value={reason}
+          aria-label={t("takeover.reasonLabel")}
+          onValueChange={(next) => setReason(FAIL_REASONS.find((each) => each === next) ?? reason)}
+        >
+          {FAIL_REASONS.map((each) => (
+            <Radio key={each} value={each} label={t(`takeover.reason.${each}`)} />
+          ))}
+        </RadioGroup>
+      )}
+      <Field label={t("takeover.note", { agent: agentName })}>
+        <Textarea value={note} maxLength={NOTE_MAX} rows={2} onChange={(e) => setNote(e.target.value)} />
+      </Field>
+      <div className="section-form__actions">
+        {failing ? (
+          <>
+            <Button variant="ghost" onClick={() => setFailing(false)}>
+              {t("takeover.back")}
+            </Button>
+            <Button type="submit" variant="danger" loading={fail.isPending}>
+              {t("takeover.failSubmit")}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={() => setFailing(true)}>
+              {t("takeover.cantDo")}
+            </Button>
+            <Button type="submit" variant="primary" loading={complete.isPending}>
+              {t("takeover.complete")}
+            </Button>
+          </>
+        )}
+      </div>
+    </form>
   );
 }

@@ -4,6 +4,9 @@ import type { BlockedReason } from "./approvals.ts";
 
 export type InterventionStatus = "active" | "canceled" | "done" | "expired" | "failed" | "pending";
 
+/** Why the person couldn't do it ("I couldn't"): the agent picks its next step from this. */
+export type InterventionFailReason = "needs_info" | "no_access" | "other" | "site_blocked";
+
 export interface BrowserIntervention {
   id: string;
   agentId: string;
@@ -14,9 +17,14 @@ export interface BrowserIntervention {
   handledAt: string | null;
   instructions: string;
   kind: "captcha" | "confirm" | "intervention" | "login" | "other";
+  /** What the person wrote when handing back (Done or I couldn't). */
   note: string | null;
+  /** Why it didn't work; null for every other end. */
+  reason: InterventionFailReason | null;
   runnerId: string | null;
   status: InterventionStatus;
+  /** When the person took control: their time (`expiresAt`) counts from here. */
+  takenAt: string | null;
   targetUserId: string | null;
   url: string | null;
 }
@@ -55,6 +63,17 @@ export interface BrowserLogEntry {
   message: string | null;
   outcome: "blocked" | "error" | "ok";
   runId: string | null;
+  /** Page text that looked like orders to an AI; empty in the normal case. */
+  signals: InjectionSignal[];
   tool: string;
   url: string | null;
+}
+
+/** What the prompt-injection detector flags in a page the agent read. */
+export type InjectionKind = "addressed" | "exfiltrate" | "markup" | "override" | "role";
+
+export interface InjectionSignal {
+  /** The text that matched (up to 120 characters), for whoever reads the browser log. */
+  excerpt: string;
+  kind: InjectionKind;
 }

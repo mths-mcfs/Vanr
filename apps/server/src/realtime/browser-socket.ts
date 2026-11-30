@@ -9,6 +9,7 @@ import { errorBody } from "../http";
 import { log } from "../logger";
 import {
   liveViewDetach,
+  liveViewDialog,
   liveViewInput,
   liveViewSubscribe,
   liveViewUnsubscribe,
@@ -30,6 +31,7 @@ const ClientFrame = z.discriminatedUnion("type", [
   z.object({ type: z.literal("typing"), channelId: z.string().min(1).max(64) }),
   z.object({ type: z.literal("live_view.subscribe"), agentId: z.string().min(1).max(64) }),
   z.object({ type: z.literal("live_view.unsubscribe"), agentId: z.string().min(1).max(64) }),
+  z.object({ type: z.literal("live_view.fetch_dialog"), agentId: z.string().min(1).max(64) }),
   z.object({
     type: z.literal("live_view.input"),
     agentId: z.string().min(1).max(64),
@@ -209,6 +211,8 @@ async function handle(deps: AppDeps, ws: BrowserSocket, frame: ClientFrame) {
       return liveViewSubscribe(deps, ws, frame.agentId);
     case "live_view.unsubscribe":
       return liveViewUnsubscribe(deps, ws, frame.agentId);
+    case "live_view.fetch_dialog":
+      return liveViewDialog(deps, ws, frame.agentId);
     case "live_view.input":
       // Still allowed to see that agent (its audience may have changed since the watch began).
       await expireRunnerRequests(deps);
