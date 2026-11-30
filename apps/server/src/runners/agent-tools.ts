@@ -40,7 +40,7 @@ import { TERMINAL_SIZE } from "@vanr/engine/terminal";
 import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";
-import { type AgentRow, isAgentEditor } from "../agents";
+import type { AgentRow } from "../agents";
 import { assignmentGate } from "../assignments/engine";
 import { contentOf, createFile, fileBytes, versionOf } from "../drive";
 import { HttpError } from "../http";
@@ -67,11 +67,10 @@ import {
   toSecretRequest,
   waitIntervention,
 } from "./requests";
-import { canUseRunner, emitEnvironment, type RunnerRow } from "./runners";
+import { cloudComputer, emitEnvironment, personMayUseRunner, type RunnerRow } from "./runners";
 
 const {
   agents,
-  members,
   runners,
   agentEnvironments,
   secretPrompts,
@@ -122,11 +121,7 @@ async function runnerOf(
     throw new ToolInputError("Your runner was removed. Ask a person to lend you another one.");
   const personId = ctx.personId ?? ctx.trigger?.authorId ?? null;
   if (personId) {
-    const [member] = await db
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.workspaceId, ctx.workspaceId), eq(members.userId, personId)));
-    if (!member || !canUseRunner({ userId: personId, role: member.role }, m))
+    if (!(await personMayUseRunner(db, { workspaceId: ctx.workspaceId, userId: personId }, m)))
       throw new ToolInputError(
         "The person who asked may not use your runner, so you can't use it for them. Someone who may use it has to ask.",
       );
@@ -135,23 +130,21 @@ async function runnerOf(
 }
 
 /**
- * Whether the person the run answers edits the agent (its owner, or who manages agents: the admins); null when no
- * person asked (a routine, an assignment). The agent's cloud computer goes only to them, as `canUseRunner` gives a
- * runner only to who may use it, and an environment one of them stopped starts again only for one of them.
+ * Whether the person the run answers may use the agent's cloud computer (`canUseRunner`, the computer being its
+ * owner's); null when no person asked (a routine, an assignment). An environment one of them stopped starts again
+ * only for one of them.
  */
-export async function requesterEditsAgent(ctx: ToolContext): Promise<boolean | null> {
+export async function requesterMayUseCloud(ctx: ToolContext): Promise<boolean | null> {
   const personId = ctx.personId ?? ctx.trigger?.authorId ?? null;
   if (!personId) return null;
-  const { db } = ctx.deps;
-  const [member] = await db
-    .select({ role: members.role })
-    .from(members)
-    .where(and(eq(members.workspaceId, ctx.workspaceId), eq(members.userId, personId)));
-  const [agent] = await db
+  const [agent] = await ctx.deps.db
     .select({ ownerUserId: agents.ownerUserId })
     .from(agents)
     .where(eq(agents.id, ctx.agent.id));
-  return !!member && !!agent && isAgentEditor({ userId: personId, role: member.role }, agent);
+  return (
+    !!agent &&
+    personMayUseRunner(ctx.deps.db, { workspaceId: ctx.workspaceId, userId: personId }, cloudComputer(agent))
+  );
 }
 
 /** `environment_start`: an environment the agent's owner or an admin stopped waits for one of them. */
@@ -160,7 +153,7 @@ export async function requireMayStart(ctx: ToolContext): Promise<void> {
     .select({ stoppedBy: agentEnvironments.stoppedBy })
     .from(agentEnvironments)
     .where(eq(agentEnvironments.agentId, ctx.agent.id));
-  if (state?.stoppedBy && (await requesterEditsAgent(ctx)) !== true)
+  if (state?.stoppedBy && (await requesterMayUseCloud(ctx)) !== true)
     throw new ToolInputError(
       "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
     );

@@ -28,7 +28,7 @@ import {
   FILE_MAX,
   gated,
   pathPlan,
-  requesterEditsAgent,
+  requesterMayUseCloud,
   requireMayStart,
   sandboxOf,
   saveToDrive,
@@ -78,10 +78,11 @@ async function onCloud(ctx: ToolContext, opts: { allowStopped?: boolean } = {}):
     .where(eq(sandboxPolicies.workspaceId, ctx.workspaceId));
   if (!s?.enabled)
     throw new ToolInputError("Cloud environments are turned off in this workspace. Tell the person.");
-  // Choosing the cloud for the agent doesn't lend it to everyone who talks to the agent (card A15).
-  if ((await requesterEditsAgent(ctx)) === false)
+  // Choosing the cloud for the agent doesn't lend it to everyone who talks to the agent (card A15): the rule of
+  // a paired runner.
+  if ((await requesterMayUseCloud(ctx)) === false)
     throw new ToolInputError(
-      "The person who asked may not use your cloud computer, so you can't use it for them. Your owner, an admin or whoever edits you has to ask.",
+      "The person who asked may not use your cloud computer, so you can't use it for them: answer without it. Your owner or an admin has to ask.",
     );
   if (!opts.allowStopped && state.status === "stopped")
     throw new ToolInputError("Your environment is stopped. Call environment_start first.");
