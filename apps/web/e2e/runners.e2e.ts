@@ -155,7 +155,7 @@ test("running a command on the paired runner: a live terminal, and a wrapped del
     started.push(running);
     await running.printed(/connected as Kiln box/);
 
-    // The owner puts the agent on the runner and sets its command approval to Skip.
+    // The owner puts the agent on the runner and sets its command approval to Manual.
     await page.goto(`/workspace/${owner.workspace.id}/agents/${agentId}?tab=environment`);
     await page.getByRole("combobox", { name: t("agents", "env.runner") }).click();
     await page.getByRole("option", { name: t("agents", "env.runnerOnline", { name: "Kiln box" }) }).click();
@@ -163,7 +163,7 @@ test("running a command on the paired runner: a live terminal, and a wrapped del
       page.getByText(t("agents", "env.moved", { name: "Kiln box" }), { exact: true }),
     ).toBeVisible();
     await expect(page.getByText(t("agents", "approval.noSandbox"))).toBeVisible();
-    await page.getByRole("radio", { name: new RegExp(`^${t("agents", "approval.mode.skip")}`) }).check();
+    await page.getByRole("radio", { name: new RegExp(`^${t("agents", "approval.mode.manual")}`) }).check();
     await page.getByRole("button", { name: t("agents", "approval.save") }).click();
     await expect(page.getByText(t("agents", "approval.saved"), { exact: true })).toBeVisible();
 
@@ -174,6 +174,11 @@ test("running a command on the paired runner: a live terminal, and a wrapped del
       "mkdir -p build && touch build/keep && printf 'first line\\n'; sleep 8; printf 'last line\\n'";
     await field.fill(`build it [[tool:execute_code ${JSON.stringify({ command: slow })}]]`);
     await field.press("Enter");
+    // In Manual it waits for a person first.
+    const cards = page.getByRole("article", { name: "Run a command in your environment" });
+    const asked = cards.filter({ hasText: t("control", "commandPolicy.manual") });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    await asked.getByRole("button", { name: t("control", "allow.anything") }).click();
     const live = page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });
     await live.getByRole("button", { name: /execute_code/ }).click({ timeout: 60_000 });
     const terminal = live.getByRole("region", { name: t("chat", "step.terminal") });
@@ -188,13 +193,12 @@ test("running a command on the paired runner: a live terminal, and a wrapped del
     await log.getByRole("button", { name: /execute_code/ }).click();
     await expect(log.getByRole("region", { name: t("chat", "step.terminal") })).toContainText("last line");
 
-    // A delete wrapped in `sh -c` waits for a person even in Skip, and nothing is deleted before the decision.
+    // A delete wrapped in `sh -c` waits for a person as a delete, and nothing is deleted before the decision.
     const wrapped = "sh -c 'rm -rf build'";
     await field.fill(`clean up [[tool:execute_code ${JSON.stringify({ command: wrapped })}]]`);
     await field.press("Enter");
-    const card = page.getByRole("article", { name: "Run a command in your environment" });
+    const card = cards.filter({ hasText: t("control", "commandPolicy.delete", { what: "rm" }) });
     await expect(card).toBeVisible({ timeout: 60_000 });
-    await expect(card).toContainText(t("control", "commandPolicy.delete", { what: "rm" }));
     expect(existsSync(join(folder, "build", "keep"))).toBe(true);
     await card.getByRole("button", { name: t("control", "allow.anything") }).click();
     await expect.poll(() => existsSync(join(folder, "build")), { timeout: 60_000 }).toBe(false);

@@ -553,15 +553,10 @@ export default {
   "approval.mode": "Quando uma pessoa aprova",
   "approval.mode.manual": "Manual",
   "approval.mode.auto": "Auto",
-  "approval.mode.skip": "Pular",
   "approval.modeHint.manual":
     "Todo comando e escrita de arquivo de {name} espera uma pessoa, menos o que uma regra permite.",
   "approval.modeHint.auto":
     "{name} roda sozinho dentro do sandbox. Uma pessoa aprova uma exclusão que o leitor de comandos reconhece, o que não dá para ler sem rodar e o que uma regra mandar perguntar.",
-  "approval.modeHint.skip":
-    "{name} roda sem perguntar. Uma exclusão que o leitor de comandos reconhece, e um comando cujo programa não dá para ler sem rodar, esperam uma pessoa.",
-  "approval.skipWarning":
-    "No Pular, só o leitor de comandos olha o que {name} faz no runner antes de rodar. Use só num runner de teste.",
   "approval.workspaceRequires":
     "O espaço de trabalho exige aprovação de todo comando: vale o Manual, o que quer que esteja escolhido aqui.",
   "approval.noSandbox":
@@ -571,7 +566,7 @@ export default {
   "approval.deleteAlways":
     "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, em qualquer modo e mesmo com uma regra que permita. Num runner sem sandbox, use o Manual para ter controle total.",
   "approval.deleteAlwaysScreen":
-    "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, em qualquer modo e mesmo com uma regra que permita. Num runner sem sandbox, use o Manual para ter controle total. O controle de tela está ligado: cliques e digitação na tela do computador na nuvem seguem só o modo, então no Auto e no Pular rodam sem uma pessoa, e as regras não valem para eles.",
+    "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, em qualquer modo e mesmo com uma regra que permita. Num runner sem sandbox, use o Manual para ter controle total. O controle de tela está ligado: cliques e digitação na tela do computador na nuvem seguem só o modo, então no Auto rodam sem uma pessoa, e as regras não valem para eles.",
   "approval.rules": "Regras",
   "approval.noRules":
     "Nenhuma regra. Uma regra de comando vale para o começo de um comando (git push). Uma regra de pasta vale só para os arquivos que o agente grava (dist/release), não para os comandos nem para as leituras dele.",

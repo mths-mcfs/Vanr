@@ -122,14 +122,10 @@ export interface SandboxSettings {
   timeoutCeilingSec: number;
 }
 
-export type CommandApprovalMode = "auto" | "manual" | "skip";
+export type CommandApprovalMode = "auto" | "manual";
 export type CommandRuleAction = "allow" | "ask" | "deny";
 export type CommandRuleKind = "command" | "path";
-export const COMMAND_APPROVAL_MODES = [
-  "manual",
-  "auto",
-  "skip",
-] as const satisfies readonly CommandApprovalMode[];
+export const COMMAND_APPROVAL_MODES = ["manual", "auto"] as const satisfies readonly CommandApprovalMode[];
 export const COMMAND_RULE_ACTIONS = ["allow", "ask", "deny"] as const satisfies readonly CommandRuleAction[];
 export const COMMAND_RULE_KINDS = ["command", "path"] as const satisfies readonly CommandRuleKind[];
 export const COMMAND_RULES_MAX = 100;

@@ -1,4 +1,4 @@
-// The agent using the runner lent to it, end to end with the real runner (sandbox off): commands and files,
+// The agent using the runner lent to it, end to end with the real runner (a sandbox that only reports on): commands and files,
 // the workspace's command timeout, and a secret request delivered sealed from the card. The agent's runtime
 // (the model loop) comes with a later module, so each tool call goes through `runTool` with the tools the runtime
 // would pick for the agent (`environmentToolsFor`), as the person who asked; the people's side goes over HTTP.
@@ -10,14 +10,13 @@ import { sealSecret } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { RunnerClient } from "@vanr/runner/client";
 import { type DeviceStart, pair } from "@vanr/runner/pair";
-import { sandboxOff } from "@vanr/runner/sandbox";
 import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
-import { seedAgent, skipCommandApproval, toolRun } from "./tool-run";
+import { passThroughSandbox, seedAgent, toolRun } from "./tool-run";
 
 let server: RunningServer;
 const clients: RunnerClient[] = [];
@@ -64,7 +63,7 @@ async function setup() {
     },
   });
   const runner = new RunnerClient({
-    sandbox: sandboxOff(),
+    sandbox: passThroughSandbox(),
     home,
     executors: [],
     browser: null,
@@ -77,7 +76,6 @@ async function setup() {
     runnerId: config.runnerId,
   });
   expect(lent.status).toBe(200);
-  await skipCommandApproval(server, workspaceId, lia.id);
 
   /** Caio asks Lia for one tool, with the tools the runtime would give her now. */
   const ask = async (tool: string, input: unknown, over: Partial<ToolContext> = {}) => {

@@ -560,15 +560,10 @@ export default {
   "approval.mode": "When a person approves",
   "approval.mode.manual": "Manual",
   "approval.mode.auto": "Auto",
-  "approval.mode.skip": "Skip",
   "approval.modeHint.manual":
     "Every command and file write of {name} waits for a person, except what a rule allows.",
   "approval.modeHint.auto":
     "{name} runs on its own inside the sandbox. A person approves a delete the command reader recognizes, anything that can't be read without running it, and what a rule says to ask.",
-  "approval.modeHint.skip":
-    "{name} runs without asking. A delete the command reader recognizes, and a command whose program can't be read without running it, wait for a person.",
-  "approval.skipWarning":
-    "With Skip, only the command reader looks at what {name} does on the runner before it runs. Use it only on a test runner.",
   "approval.workspaceRequires":
     "The workspace requires approval for every command: Manual applies, whatever is chosen here.",
   "approval.noSandbox": "This runner's sandbox is off. Without it, Auto asks a person for every command.",
@@ -577,7 +572,7 @@ export default {
   "approval.deleteAlways":
     "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
   "approval.deleteAlwaysScreen":
-    "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control. Screen control is on: clicks and typing on the cloud computer's screen follow only the mode, so in Auto and Skip they run without a person, and the rules don't apply to them.",
+    "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control. Screen control is on: clicks and typing on the cloud computer's screen follow only the mode, so in Auto they run without a person, and the rules don't apply to them.",
   "approval.rules": "Rules",
   "approval.noRules":
     "No rules. A command rule matches the start of a command (git push). A folder rule applies only to the files the agent writes (dist/release), not to its commands or reads.",

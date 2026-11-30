@@ -48,9 +48,12 @@ export async function storedPolicy(deps: Pick<AppDeps, "db">, agentId: string): 
     .select()
     .from(agentCommandPolicies)
     .where(eq(agentCommandPolicies.agentId, agentId));
+  // A mode no longer offered (a stored `skip`) reads as `auto`, the default: it still asks for deletes and, on a
+  // runner without a sandbox, for every command.
+  const mode: CommandApprovalMode = row?.mode === "manual" ? "manual" : "auto";
   return row
-    ? { mode: row.mode, rules: row.rules, updatedBy: row.updatedBy, updatedAt: row.updatedAt }
-    : { mode: "auto", rules: [], updatedBy: null, updatedAt: null };
+    ? { mode, rules: row.rules, updatedBy: row.updatedBy, updatedAt: row.updatedAt }
+    : { mode, rules: [], updatedBy: null, updatedAt: null };
 }
 
 /** A workspace that requires approval for every command (Settings › Runners) puts every agent in manual. */

@@ -1,5 +1,5 @@
 // When the agent's commands and file writes wait for a person, apart from the sandbox, end to end with a real
-// runner: Manual, Auto and Skip, prefix rules, deleting that always asks a person (K3, no "remember"), and the
+// runner: Manual and Auto, prefix rules, deleting that always asks a person (K3, no "remember"), and the
 // "deny" rule that also holds in a job's Claude Code. Each call goes through `runTool` with the tools the runtime
 // would pick (`environmentToolsFor`); the approval card is the request the gate builds.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
@@ -103,7 +103,7 @@ async function setup(sandbox: CommandSandbox) {
     });
     return { result: out.content, isError: out.isError };
   };
-  const policy = async (mode: "manual" | "auto" | "skip", rules: Rule[] = []) => {
+  const policy = async (mode: "manual" | "auto", rules: Rule[] = []) => {
     const res = await api(ana, "PUT", `${ws}/agents/${lia.id}/environment/approval`, { mode, rules });
     expect(res.status).toBe(200);
     return res.body;
@@ -124,7 +124,20 @@ describe("the agent's command approval", () => {
         sandbox: "on",
         updatedBy: null,
       });
-      expect((await api(t.beto, "PUT", path, { mode: "skip", rules: [] })).status).toBe(403);
+      expect((await api(t.beto, "PUT", path, { mode: "manual", rules: [] })).status).toBe(403);
+      // Skip isn't offered: the API refuses it, and a row that still holds it reads and runs as Auto.
+      expect((await api(t.ana, "PUT", path, { mode: "skip", rules: [] })).status).toBe(400);
+      await server.deps.db
+        .insert(schema.agentCommandPolicies)
+        .values({ agentId: t.lia.id, workspaceId: t.workspaceId, mode: "skip" as "auto" });
+      expect((await api(t.ana, "GET", path)).body.mode).toBe("auto");
+      expect(await t.ask("execute_code", { command: "echo stored-skip" })).toEqual({
+        result: expect.stringContaining("stored-skip"),
+        isError: false,
+      });
+      await t.ask("execute_code", { command: "rm -f data.txt" });
+      expect(t.asked.map((r) => r.effect)).toEqual(["K3"]);
+      t.asked.length = 0;
       // The same command twice (its spacing doesn't count) stays once; an allow and a deny for the same start both
       // stay (deny wins); a path's spaces are part of its name.
       const saved = await t.policy("manual", [
@@ -192,10 +205,10 @@ describe("the agent's command approval", () => {
   );
 
   test(
-    "attack: a delete disguised in sh -c, sudo and xargs asks a person even in Skip, with no 'remember' and nothing run before",
+    "attack: a delete disguised in sh -c, sudo and xargs asks a person even with an allow rule, with no 'remember' and nothing run before",
     async () => {
       const t = await setup(sandboxOn());
-      await t.policy("skip", [{ kind: "command", prefix: "rm", action: "allow" }]);
+      await t.policy("auto", [{ kind: "command", prefix: "rm", action: "allow" }]);
       writeFileSync(join(t.root, "data.txt"), "important\n");
       const refused = await t.ask("execute_code", { command: "echo ok && sh -c 'sudo rm -f data.txt'" });
       expect(refused.isError).toBe(true);
@@ -218,7 +231,7 @@ describe("the agent's command approval", () => {
     "attack: a deny rule holds inside bash -c, sudo and with the binary's path, without opening a request",
     async () => {
       const t = await setup(sandboxOn());
-      await t.policy("skip", [{ kind: "command", prefix: "git push", action: "deny" }]);
+      await t.policy("auto", [{ kind: "command", prefix: "git push", action: "deny" }]);
       for (const command of ["git push origin main", "bash -c 'git push'", "sudo /usr/bin/git push -f"]) {
         const r = await t.ask("execute_code", { command });
         expect({ command, r }).toEqual({
@@ -236,7 +249,7 @@ describe("the agent's command approval", () => {
   );
 
   test(
-    "Manual asks for everything but what a rule allows; the workspace's requirement beats Skip",
+    "Manual asks for everything but what a rule allows; the workspace's requirement beats Auto",
     async () => {
       const t = await setup(sandboxOn());
       await t.policy("manual", [{ kind: "command", prefix: "echo", action: "allow" }]);
@@ -245,7 +258,7 @@ describe("the agent's command approval", () => {
       await t.ask("execute_code", { command: "ls" });
       expect(t.asked[0]?.card.params?.commandPolicy).toEqual({ why: ["manual"], deletes: [], opaque: [] });
 
-      await t.policy("skip");
+      await t.policy("auto");
       expect((await t.ask("execute_code", { command: "ls" })).isError).toBe(false);
       expect(t.asked).toHaveLength(1);
       expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
@@ -295,7 +308,7 @@ describe("the agent's command approval", () => {
     async () => {
       const t = await setup(sandboxOn());
       // Here only the terminal matters.
-      await t.policy("skip");
+      await t.policy("auto");
       const sent = spyOn(server.deps.hub, "toChannel");
       try {
         const command =

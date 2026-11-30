@@ -281,14 +281,14 @@ export const cloudUsage = pgTable(
 
 /**
  * When the agent's commands and file writes wait for a person, apart from the sandbox: the mode (`manual`,
- * `auto`, `skip`) and rules by command or path prefix. Without a row, `auto`.
+ * `auto`) and rules by command or path prefix. Without a row, `auto`.
  */
 export const agentCommandPolicies = pgTable("agent_command_policies", {
   agentId: text("agent_id")
     .primaryKey()
     .references(() => agents.id, { onDelete: "cascade" }),
   workspaceId: workspace(),
-  mode: text("mode", { enum: ["manual", "auto", "skip"] })
+  mode: text("mode", { enum: ["manual", "auto"] })
     .$type<CommandApprovalMode>()
     .notNull()
     .default("auto"),

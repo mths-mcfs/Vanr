@@ -1,5 +1,5 @@
-// When the agent's commands and file writes wait for a person, apart from the sandbox: the mode (Manual, Auto,
-// Skip) and the prefix rules. Whoever edits the agent changes them; changes wait until saved. And, for an agent on
+// When the agent's commands and file writes wait for a person, apart from the sandbox: the mode (Manual or
+// Auto) and the prefix rules. Whoever edits the agent changes them; changes wait until saved. And, for an agent on
 // the cloud environment, the minutes it used and its own month's budget.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail } from "@vanr/contract";
@@ -89,7 +89,6 @@ function ApprovalForm({
           />
         ))}
       </RadioGroup>
-      {mode === "skip" && <Callout tone="warning">{t("approval.skipWarning", { name })}</Callout>}
       {mode === "auto" && (saved.sandbox === "off" || saved.sandbox === "unavailable") && (
         <Callout tone="warning">
           {t(saved.sandbox === "off" ? "approval.noSandbox" : "approval.sandboxUnavailable")}

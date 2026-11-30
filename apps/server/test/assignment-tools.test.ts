@@ -28,7 +28,7 @@ import { type Answer, type Answerer, doing, exec, pairFake, requests } from "./f
 import { body, SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
-import { racing, seedAgent, skipCommandApproval, toolRun } from "./tool-run";
+import { racing, recordSandboxOn, seedAgent, toolRun } from "./tool-run";
 
 const {
   agents,
@@ -61,7 +61,7 @@ async function team(answer?: Answerer, browser = false) {
   const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
   const fake = await pairFake(server, ana, workspaceId, { answer, browser, open });
   await server.deps.db.update(agents).set({ environmentId: fake.runnerId }).where(eq(agents.id, lia.id));
-  await skipCommandApproval(server, workspaceId, lia.id);
+  await recordSandboxOn(server, fake.runnerId);
   return { ana, beto, workspaceId, general, lia, fake, ws: `/api/v1/workspaces/${workspaceId}` };
 }
 type Team = Awaited<ReturnType<typeof team>>;
@@ -850,6 +850,8 @@ describe("commands on the agent's runner", () => {
       ).toEqual([]);
       vanish = false;
       await t.fake.connect();
+      // The new hello reports the test runner's sandbox as off again.
+      await recordSandboxOn(server, t.fake.runnerId);
       expect((await r.call("execute_code", { command: "bun test" })).content).toContain("ran: bun test");
       expect((await r.call("start_job", { title: "Fix", prompt: "Fix the clock test" })).content).toContain(
         "Started job",

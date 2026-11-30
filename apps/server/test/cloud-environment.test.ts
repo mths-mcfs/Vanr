@@ -625,7 +625,7 @@ describe("the cloud environment, review attacks", () => {
       await t.settings({ enabled: true });
       await t.toCloud();
       await call(t.ana, "PUT", `${t.env}/approval`, {
-        mode: "skip",
+        mode: "auto",
         rules: [{ kind: "path", prefix: "/home/user/private", action: "deny" }],
       });
       const out = await t.ask("write_file", { path: "private/notes.md", content: "x" });

@@ -347,7 +347,7 @@ export const MoveAgentsResult: Schema<C.MoveAgentsResult> = s.object({ moved: s.
 export const EnvironmentTarget: Schema<C.EnvironmentTarget> = s.object({ kind: s.literal("cloud", "runner"), name: s.nullable(s.string), online: s.boolean, runnerId: s.nullable(s.string) });
 export const AgentEnvironment: Schema<C.AgentEnvironment> = s.object({ lastUsedAt: s.nullable(s.string), network: s.literal("allowlist", "off", "open"), status: s.literal("archived", "none", "running", "stopped"), storageGib: s.number, target: s.nullable(s.lazy(() => EnvironmentTarget)) });
 export const SandboxSettings: Schema<C.SandboxSettings> = s.object({ available: s.boolean, cloudIdleMinutes: s.number, cloudMonthlyMinutes: s.number, cloudScreen: s.boolean, commandTimeoutSec: s.number, enabled: s.boolean, minutesPerDay: s.number, network: s.literal("allowlist", "off", "open"), permittedDomains: s.array(s.string), requireApproval: s.boolean, screenAvailable: s.boolean, timeoutCeilingSec: s.number });
-export const CommandApprovalMode: Schema<C.CommandApprovalMode> = s.literal("auto", "manual", "skip");
+export const CommandApprovalMode: Schema<C.CommandApprovalMode> = s.literal("auto", "manual");
 export const CommandRuleAction: Schema<C.CommandRuleAction> = s.literal("allow", "ask", "deny");
 export const CommandRuleKind: Schema<C.CommandRuleKind> = s.literal("command", "path");
 export const CommandRule: Schema<C.CommandRule> = s.object({ action: s.lazy(() => CommandRuleAction), kind: s.lazy(() => CommandRuleKind), prefix: s.string });
