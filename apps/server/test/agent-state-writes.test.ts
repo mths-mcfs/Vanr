@@ -201,17 +201,14 @@ const WRITES: Record<string, How> = {
   "routes/runners.ts PUT /agents/:agentId/environment/cloud: insert(agentEnvironments)": {
     guarded: "the archived-agent guard",
   },
-  "routes/runners.ts PUT /agents/:agentId/environment/target: insert(agentEnvironments)": {
-    guarded: "the archived-agent guard, choosing the cloud refused",
-  },
-  "routes/runners.ts leaveCloud: update(agentEnvironments)": { ends: "deletes the cloud machine" },
   "routes/runners.ts DELETE /runners/:runnerId: update(agents)": { ends: "takes a removed runner away" },
   "routes/runners.ts POST /runners/:runnerId/move-agents: update(agents)": {
     guarded: "moves only active agents",
   },
   "routes/runners.ts setAgentRunner: insert(agentEnvironments)": {
-    locked: "agent row lock, lending refused",
+    locked: "agent row lock, lending a runner or choosing the cloud refused",
   },
+  "routes/runners.ts setAgentRunner: update(agentEnvironments)": { ends: "only turns the cloud flag off" },
   "routes/runners.ts setAgentRunner: update(agents)": { locked: "agent row lock, lending refused" },
   "routes/runners.ts setStatus: insert(agentEnvironments)": { locked: "starting reads the agent FOR SHARE" },
   "runners/agent-tools.ts setEnvironment: insert(agentEnvironments)": { locked: "lockActiveAgent to start" },

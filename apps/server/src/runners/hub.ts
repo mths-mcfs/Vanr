@@ -83,6 +83,7 @@ interface CallOptions {
 
 export class RunnerHub {
   private readonly sockets = new Map<string, RunnerSocket>();
+  private readonly features = new Map<string, readonly string[]>();
   private readonly pending = new Map<string, Pending>();
   private readonly busy = new Map<string, number>();
   private readonly waiting = new Map<
@@ -136,6 +137,11 @@ export class RunnerHub {
     }
   }
 
+  /** What the connected runner said it can do beyond the protocol, in its hello. */
+  has(runnerId: string, feature: string): boolean {
+    return this.features.get(runnerId)?.includes(feature) ?? false;
+  }
+
   isOnline(runnerId: string): boolean {
     return this.sockets.has(runnerId);
   }
@@ -145,9 +151,10 @@ export class RunnerHub {
   }
 
   /** Registers the runner's connection and returns the previous one (which must be rejected with `replaced`). */
-  register(runnerId: string, ws: RunnerSocket): RunnerSocket | null {
+  register(runnerId: string, ws: RunnerSocket, features: readonly string[] = []): RunnerSocket | null {
     const previous = this.sockets.get(runnerId) ?? null;
     this.sockets.set(runnerId, ws);
+    this.features.set(runnerId, features);
     if (previous) this.failAll(runnerId, "offline", "The runner reconnected");
     return previous && previous !== ws ? previous : null;
   }
@@ -157,6 +164,7 @@ export class RunnerHub {
     const id = ws.data.runnerId;
     if (!id || this.sockets.get(id) !== ws) return false;
     this.sockets.delete(id);
+    this.features.delete(id);
     this.failAll(id, "offline", "The runner went offline");
     return true;
   }

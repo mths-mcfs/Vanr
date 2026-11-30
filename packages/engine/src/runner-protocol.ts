@@ -17,6 +17,8 @@ export const RUNNER_PROTOCOL = 2;
  * load, secrets bound to a site). A runner without it has no browser: the server does not send `browser.*`.
  */
 export const BROWSER_GUARD_FEATURE = "browser.guard.1";
+/** Runner that turns a job's `deny` into Claude Code's disallowed tools. One without it gets no job with `deny`. */
+export const JOB_DENY_FEATURE = "job.deny.1";
 export const HEARTBEAT_MS = 25_000;
 /** Cap on in-flight requests per runner; the rest waits for a slot on the server. */
 export const MAX_INFLIGHT = 8;

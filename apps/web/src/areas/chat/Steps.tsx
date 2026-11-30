@@ -46,14 +46,16 @@ function ToolStep({ step }: { step: Extract<LiveStep, { kind: "tool" }> }) {
               <pre>{preview(step.input)}</pre>
             </section>
           )}
-          {step.terminal !== null ? (
-            <CallTerminal terminal={step.terminal} />
-          ) : step.output === null ? (
-            <p className="chat-note">{step.running ? t("step.waiting") : t("step.noOutput")}</p>
-          ) : (
+          {step.terminal !== null && <CallTerminal terminal={step.terminal} />}
+          {step.output !== null ? (
+            // With a terminal too: the result carries what the terminal doesn't (the exit code, an error).
             <section aria-label={step.isError ? t("step.error") : t("step.output")}>
               <pre>{preview(step.output)}</pre>
             </section>
+          ) : (
+            step.terminal === null && (
+              <p className="chat-note">{step.running ? t("step.waiting") : t("step.noOutput")}</p>
+            )
           )}
         </div>
       )}

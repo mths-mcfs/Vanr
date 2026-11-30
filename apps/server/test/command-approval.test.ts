@@ -125,16 +125,25 @@ describe("the agent's command approval", () => {
         updatedBy: null,
       });
       expect((await api(t.beto, "PUT", path, { mode: "skip", rules: [] })).status).toBe(403);
+      // The same command twice (its spacing doesn't count) stays once; an allow and a deny for the same start both
+      // stay (deny wins); a path's spaces are part of its name.
       const saved = await t.policy("manual", [
         { kind: "command", prefix: "npm test", action: "allow" },
+        { kind: "command", prefix: "npm  test", action: "allow" },
         { kind: "command", prefix: "npm  test", action: "deny" },
         { kind: "path", prefix: "secrets", action: "deny" },
+        { kind: "path", prefix: "q  1", action: "deny" },
+        { kind: "path", prefix: "q 1", action: "deny" },
       ]);
       expect(saved.mode).toBe("manual");
       expect(saved.rules).toEqual([
         { kind: "command", prefix: "npm test", action: "allow" },
+        { kind: "command", prefix: "npm  test", action: "deny" },
         { kind: "path", prefix: "secrets", action: "deny" },
+        { kind: "path", prefix: "q  1", action: "deny" },
+        { kind: "path", prefix: "q 1", action: "deny" },
       ]);
+      expect((await t.ask("execute_code", { command: "npm test" })).result).toContain("Not run");
       expect(saved.updatedBy).toBe(t.ana.user.id);
       const tooMany = Array.from({ length: 101 }, (_, i) => ({
         kind: "command",
@@ -328,6 +337,48 @@ describe("the agent's command approval", () => {
         expect(result.terminalCut).toBe(false);
       } finally {
         sent.mockRestore();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a workspace that requires approval asks even where the agent's allow rule would run",
+    async () => {
+      const t = await setup(sandboxOn());
+      await t.policy("auto", [{ kind: "command", prefix: "npm test", action: "allow" }]);
+      expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
+        200,
+      );
+      await t.ask("execute_code", { command: "npm test" });
+      expect(t.asked).toHaveLength(1);
+      expect(t.asked[0]?.card.params?.commandPolicy).toMatchObject({ why: ["manual"] });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a runner that doesn't say it keeps deny rules gets no job with them",
+    async () => {
+      const t = await setup(sandboxOn());
+      await t.policy("auto", [{ kind: "command", prefix: "git push", action: "deny" }]);
+      const has = spyOn(server.deps.runners, "has").mockReturnValue(false);
+      const call = spyOn(server.deps.runners, "call");
+      try {
+        await expect(
+          startJob(server.deps, {
+            workspaceId: t.workspaceId,
+            runnerId: t.config.runnerId,
+            agent: { id: t.lia.id, handle: t.lia.handle },
+            executor: "claude_code",
+            title: "Job",
+            prompt: "do it",
+          }),
+        ).rejects.toThrow("too old");
+        expect(call.mock.calls.filter(([, op]) => op === "job.start")).toEqual([]);
+      } finally {
+        has.mockRestore();
+        call.mockRestore();
       }
     },
     SERVER_TEST_MS,

@@ -73,8 +73,10 @@ export async function approvalPolicyFor(
   sandboxed: boolean,
 ): Promise<ApprovalPolicy> {
   const stored = await storedPolicy(deps, agentId);
-  const mode = (await workspaceRequiresApproval(deps, workspaceId)) ? "manual" : stored.mode;
-  return { mode, rules: stored.rules, sandboxed };
+  // The workspace's requirement is every command waits for a person: the agent's "allow" rules don't lift it.
+  if (await workspaceRequiresApproval(deps, workspaceId))
+    return { mode: "manual", rules: stored.rules.filter((r) => r.action !== "allow"), sandboxed };
+  return { mode: stored.mode, rules: stored.rules, sandboxed };
 }
 
 /** What the approval card shows about why the policy asked (the screen translates it). */

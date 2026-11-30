@@ -81,6 +81,8 @@ async function charge(db: Db | Tx, workspaceId: string, agentId: string, from: D
 /** Ops in progress per agent, in this process: with one running, the machine didn't pause for being idle. */
 const inflight = new Map<string, number>();
 const busy = (agentId: string) => (inflight.get(agentId) ?? 0) > 0;
+/** The furthest pause deadline an op in progress was given, per agent: a later, shorter op doesn't move it closer. */
+const deadlines = new Map<string, number>();
 
 /**
  * Closes the session that started at `since` and charges `since`..`until`, once: whoever comes later (another screen
@@ -129,8 +131,10 @@ async function used(deps: AppDeps, row: EnvironmentRow | undefined, agentId: str
     .select({ s: sql<number>`coalesce(sum(${cloudUsage.seconds}), 0)::int` })
     .from(cloudUsage)
     .where(and(eq(cloudUsage.agentId, agentId), like(cloudUsage.day, `${monthOf(now)}-%`)));
+  // The open session may have started last month: the month counts only this month's part.
+  const monthStart = Date.parse(`${monthOf(now)}-01T00:00:00.000Z`);
   const open = row?.cloudSince
-    ? Math.max(0, Math.round((now.getTime() - row.cloudSince.getTime()) / 1000))
+    ? Math.max(0, Math.round((now.getTime() - Math.max(monthStart, row.cloudSince.getTime())) / 1000))
     : 0;
   // The open session may have started yesterday: the day counts only today's part.
   const midnight = Date.parse(`${dayOf(now)}T00:00:00.000Z`);
@@ -140,24 +144,35 @@ async function used(deps: AppDeps, row: EnvironmentRow | undefined, agentId: str
   return { day: (today?.s ?? 0) + openToday, month: Number(month?.s ?? 0) + open };
 }
 
-/** Closes the open session (pauses or deletes the machine) and charges up to now. */
-export async function closeCloud(deps: AppDeps, agentId: string, how: "pause" | "kill") {
+/**
+ * Pauses or deletes the machine and, once the provider confirmed it, closes the open session and charges up to now.
+ * When the provider refuses (or the installation has none now), nothing is forgotten: the session keeps counting
+ * until the machine's own idle pause, and a machine that wasn't deleted keeps its id, so the next close tries again.
+ * Returns whether the provider confirmed.
+ */
+export async function closeCloud(deps: AppDeps, agentId: string, how: "pause" | "kill"): Promise<boolean> {
   const [row] = await deps.db.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId));
-  if (!row?.cloudSandboxId) return;
+  if (!row?.cloudSandboxId) return true;
+  const id = row.cloudSandboxId;
+  const done = deps.cloud
+    ? await (how === "pause" ? deps.cloud.pause(id) : deps.cloud.kill(id)).then(
+        () => true,
+        (err) => {
+          log.warn(`cloud.${how}_failed`, { err, agentId });
+          return false;
+        },
+      )
+    : false;
+  if (!done) return false;
   const limits = await cloudLimits(deps, row.workspaceId, agentId);
   const current = await settle(deps, row, limits.idleMinutes * MIN);
   const now = deps.now();
   if (current.cloudSince) await closeSession(deps, current, current.cloudSince, now);
-  if (deps.cloud) {
-    const id = row.cloudSandboxId;
-    await (how === "pause" ? deps.cloud.pause(id) : deps.cloud.kill(id)).catch((err) =>
-      log.warn(`cloud.${how}_failed`, { err, agentId }),
-    );
-  }
   await deps.db
     .update(agentEnvironments)
     .set({ cloudSince: null, ...(how === "kill" ? { cloudSandboxId: null } : {}), updatedAt: now })
-    .where(eq(agentEnvironments.agentId, agentId));
+    .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+  return true;
 }
 
 /** What the screen shows: the machine's state and the minutes used against the day's limit and the month's budget. */
@@ -224,11 +239,15 @@ async function withCloud<T>(
       .where(eq(agentEnvironments.agentId, agentId));
     if (!found?.cloud)
       throw new ToolInputError("You have no environment. Ask a person to give you one in your settings.");
+    // Read in the same turn as every other admission: an op that waited behind environment_stop doesn't run.
+    if (found.status === "stopped")
+      throw new ToolInputError("Your environment is stopped. Call environment_start first.");
     const row = await settle(deps, found, idleMs);
     const u = await used(deps, row, agentId);
     const monthly = u.month >= limits.monthlyMinutes * 60;
     if (monthly || u.day >= limits.dailyMinutes * 60) {
-      if (row.cloudSince) await closeCloud(deps, agentId, "pause");
+      // An op still running keeps its machine: the idle pause comes after it ends.
+      if (row.cloudSince && !busy(agentId)) await closeCloud(deps, agentId, "pause");
       throw new ToolInputError(
         monthly
           ? `Your cloud environment used this month's ${limits.monthlyMinutes} minutes. Tell the person; whoever edits you can raise it in your environment settings.`
@@ -239,7 +258,12 @@ async function withCloud<T>(
     const now = deps.now();
     let id = row.cloudSandboxId;
     let note: string | null = null;
-    const awake = Math.max(idleMs, input.opMs);
+    // Never longer than what is left of the day's limit or the month's budget, never shorter than an op in
+    // progress was promised.
+    const leftMs = Math.min(limits.monthlyMinutes * 60 - u.month, limits.dailyMinutes * 60 - u.day) * 1000;
+    const promised = Math.max(0, (deadlines.get(agentId) ?? 0) - now.getTime());
+    const awake = Math.min(Math.max(idleMs, input.opMs, promised), leftMs);
+    deadlines.set(agentId, now.getTime() + awake);
     if (!row.cloudSince) {
       if (id && !(await provider.resume(id, awake))) {
         id = null;
@@ -265,7 +289,10 @@ async function withCloud<T>(
   } finally {
     const left = (inflight.get(agentId) ?? 1) - 1;
     if (left > 0) inflight.set(agentId, left);
-    else inflight.delete(agentId);
+    else {
+      inflight.delete(agentId);
+      deadlines.delete(agentId);
+    }
     await deps.db
       .update(agentEnvironments)
       .set({ cloudSeenAt: deps.now() })

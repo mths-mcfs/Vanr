@@ -1,6 +1,7 @@
 // The live runs of a conversation from their events, and against the server's list of active runs.
 import { describe, expect, test } from "bun:test";
 import type { ActiveRun } from "@vanr/contract";
+import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import {
   applyRunEvent,
   isQuiet,
@@ -96,6 +97,29 @@ describe("a live run", () => {
       end: 505,
       from: 500,
       cut: false,
+    });
+  });
+
+  test("a gap in the terminal starts the screen over, and passing the cap says the start was cut", () => {
+    const call = { type: "run.tool_call", toolUseId: "tu_1", tool: "execute_code", detail: "x" } as const;
+    const piece = (offset: number, chunk: string) =>
+      ({ type: "run.tool_terminal", toolUseId: "tu_1", offset, chunk }) as const;
+    const [gap] = play([call, piece(0, "one\r\n"), piece(50, "later\r\n")]);
+    const step = gap?.steps[0];
+    expect(step?.kind === "tool" && step.terminal).toEqual({
+      text: "later\r\n",
+      end: 57,
+      from: 50,
+      cut: false,
+    });
+    const big = "x".repeat(TERMINAL_MAX);
+    const [long] = play([call, piece(0, big), piece(TERMINAL_MAX, "y")]);
+    const kept = long?.steps[0];
+    expect(
+      kept?.kind === "tool" && kept.terminal && { from: kept.terminal.from, cut: kept.terminal.cut },
+    ).toEqual({
+      from: 0,
+      cut: true,
     });
   });
 

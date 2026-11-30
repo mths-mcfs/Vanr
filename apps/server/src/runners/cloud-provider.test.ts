@@ -166,12 +166,20 @@ test("creates it pausing when idle (not deleting), with the workspace's network 
         timeoutMs: 600_000,
         metadata: { agentId: "a" },
         lifecycle: { onTimeout: "pause", autoResume: false },
-        network: { allowOut: ["github.com"], denyOut: ["0.0.0.0/0"] },
+        network: { allowOut: ["github.com"], denyOut: ["0.0.0.0/0"], allowPublicTraffic: false },
       },
     ],
   });
-  expect(e2bNetwork({ mode: "off", domains: [] }, "ALL")).toEqual({ allowOut: [], denyOut: ["ALL"] });
-  expect(e2bNetwork({ mode: "open", domains: [] }, "ALL")).toEqual({ allowOut: [], denyOut: [] });
+  expect(e2bNetwork({ mode: "off", domains: [] }, "ALL")).toEqual({
+    allowOut: [],
+    denyOut: ["ALL"],
+    allowPublicTraffic: false,
+  });
+  expect(e2bNetwork({ mode: "open", domains: [] }, "ALL")).toEqual({
+    allowOut: [],
+    denyOut: [],
+    allowPublicTraffic: false,
+  });
   expect(await p.resume("gone", 1000)).toBe(false);
   expect(await p.resume("sbx_1", 1000)).toBe(true);
 });
@@ -309,4 +317,44 @@ test("screen: typed text never becomes a command, and a key or coordinate out of
     "xdotool mousemove --sync 1 2 mousedown 1 mousemove --sync 3 4 mouseup 1",
   );
   expect(cursorText("X=12\nY=34\n")).toBe("[12, 34]");
+});
+
+test("attack: a run already stopped starts nothing on the machine", async () => {
+  const { sdk, killed } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  await p.create({ idleMs: 1, network: { mode: "open", domains: [] }, metadata: {} });
+  const ac = new AbortController();
+  ac.abort();
+  const r = await p.call("sbx_1", "exec", { command: "endless", timeoutSeconds: 60 }, { signal: ac.signal });
+  expect(r.exitCode).toBe(130);
+  expect(killed).toEqual([]);
+});
+
+test("files: two appends at once keep both; bytes that aren't UTF-8 come back as they are", async () => {
+  const { sdk, files } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  await p.create({ idleMs: 1, network: { mode: "open", domains: [] }, metadata: {} });
+  files.set("/home/user/log.txt", new TextEncoder().encode("a"));
+  const append = (content: string) =>
+    p.call("sbx_1", "write", { path: "log.txt", content, encoding: "utf8", append: true }, {});
+  await Promise.all([append("b"), append("c")]);
+  expect(new TextDecoder().decode(files.get("/home/user/log.txt"))).toBe("abc");
+
+  files.set("/home/user/latin1.txt", new Uint8Array([0x63, 0x61, 0x66, 0xe9]));
+  expect(await p.call("sbx_1", "read", { path: "latin1.txt", maxBytes: 10 }, {})).toMatchObject({
+    encoding: "base64",
+    content: Buffer.from([0x63, 0x61, 0x66, 0xe9]).toString("base64"),
+  });
+  // A cut in the middle of a character is still text.
+  files.set("/home/user/accent.txt", new TextEncoder().encode("aé"));
+  expect(await p.call("sbx_1", "read", { path: "accent.txt", maxBytes: 2 }, {})).toMatchObject({
+    encoding: "utf8",
+    truncated: true,
+  });
+});
+
+test("screen: typed text is cut by character, never inside an emoji", () => {
+  const text = `${"a".repeat(99)}😀b`;
+  const cmd = screenCommand({ action: "type", text });
+  expect(cmd).toContain("😀");
 });

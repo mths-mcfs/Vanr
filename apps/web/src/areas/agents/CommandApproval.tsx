@@ -82,8 +82,10 @@ function ApprovalForm({ saved, agent, workspaceId, rights }: Props & { saved: Ag
         ))}
       </RadioGroup>
       {mode === "skip" && <Callout tone="warning">{t("approval.skipWarning", { name })}</Callout>}
-      {mode === "auto" && saved.sandbox === "off" && (
-        <Callout tone="warning">{t("approval.noSandbox")}</Callout>
+      {mode === "auto" && (saved.sandbox === "off" || saved.sandbox === "unavailable") && (
+        <Callout tone="warning">
+          {t(saved.sandbox === "off" ? "approval.noSandbox" : "approval.sandboxUnavailable")}
+        </Callout>
       )}
       <p className="page__muted">{t("approval.deleteAlways")}</p>
       {rules.length === 0 ? (

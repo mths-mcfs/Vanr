@@ -75,12 +75,13 @@ const MAX_TIMEOUT_S = 3600;
  * runner checks the archive under the agent's lock (an archive that lands mid-request wins) and turns the agent's
  * environment on in the same step; clearing it does neither.
  */
-async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string | null) {
+async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string | null, cloud = false) {
   const { previous, closed } = await deps.db.transaction(async (tx) => {
     // "No key update": it still waits on an archive and on a start's share lock, but not on the key-share lock an
     // agent_environments insert takes on the agent (its foreign key), so a first lend racing a stop can't deadlock.
     const [agent] = await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
-    if (runnerId && agent) requireActiveAgent(agent);
+    // Choosing the cloud is a write an archived agent refuses, the same as lending a runner.
+    if ((runnerId || cloud) && agent) requireActiveAgent(agent);
     const previous = agent?.environmentId ?? null;
     await tx
       .update(agents)
@@ -92,14 +93,20 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
       previous ?? "",
       previous && previous !== runnerId ? [agentId] : [],
     );
-    if (runnerId && agent)
+    // The runner and the cloud flag change under the same lock: two target changes at once can't leave both.
+    if ((runnerId || cloud) && agent)
       await tx
         .insert(agentEnvironments)
-        .values({ agentId, workspaceId: agent.workspaceId, status: "running", lastUsedAt: deps.now() })
+        .values({ agentId, workspaceId: agent.workspaceId, status: "running", cloud, lastUsedAt: deps.now() })
         .onConflictDoUpdate({
           target: agentEnvironments.agentId,
-          set: { status: "running", updatedAt: deps.now() },
+          set: { status: "running", cloud, updatedAt: deps.now() },
         });
+    else
+      await tx
+        .update(agentEnvironments)
+        .set({ cloud: false, updatedAt: deps.now() })
+        .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloud, true)));
     return { previous, closed };
   });
   if (previous && previous !== runnerId) {
@@ -136,13 +143,6 @@ async function sandboxOf(deps: AppDeps, workspaceId: string): Promise<SandboxSet
 const DOMAIN = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/;
 
 /** The agent leaves the cloud: its machine is deleted (charged up to now) and the choice cleared. */
-async function leaveCloud(deps: AppDeps, agentId: string) {
-  await closeCloud(deps, agentId, "kill");
-  await deps.db
-    .update(agentEnvironments)
-    .set({ cloud: false, updatedAt: deps.now() })
-    .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloud, true)));
-}
 
 async function commandPolicyView(
   deps: AppDeps,
@@ -533,9 +533,11 @@ export function registerRunners(app: Hono<AppEnv>) {
           )
           .catch(() => {});
     }
-    // On the cloud, stopping pauses the machine (its files stay) and stops counting minutes.
+    // Stopped first, so an op waiting to start refuses; then, on the cloud, the machine pauses (its files stay)
+    // and stops counting minutes.
+    const stopped = await setStatus(deps, me.workspaceId, agent.id, "stopped");
     await closeCloud(deps, agent.id, "pause");
-    return c.json(await setStatus(deps, me.workspaceId, agent.id, "stopped"));
+    return c.json(stopped);
   });
 
   app.delete(`${WORKSPACE}/agents/:agentId/environment`, async (c) => {
@@ -544,7 +546,8 @@ export function registerRunners(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, agent);
     const previous = await setAgentRunner(deps, agent.id, null);
-    await leaveCloud(deps, agent.id);
+    // Swapping the cloud for nothing deletes the machine: nobody pays for a forgotten one.
+    await closeCloud(deps, agent.id, "kill");
     await setStatus(deps, me.workspaceId, agent.id, "none");
     if (previous) {
       await pushAgents(deps, previous);
@@ -569,20 +572,7 @@ export function registerRunners(app: Hono<AppEnv>) {
         throw conflict("sandbox.not_set_up", "This installation has no cloud sandbox; pair a runner");
       if (!(await sandboxOf(deps, me.workspaceId)).enabled)
         throw conflict("sandbox.disabled", "Cloud environments are turned off in this workspace");
-      const previous = await setAgentRunner(deps, agent.id, null);
-      await deps.db
-        .insert(agentEnvironments)
-        .values({
-          agentId: agent.id,
-          workspaceId: me.workspaceId,
-          status: "running",
-          cloud: true,
-          lastUsedAt: deps.now(),
-        })
-        .onConflictDoUpdate({
-          target: agentEnvironments.agentId,
-          set: { status: "running", cloud: true, updatedAt: deps.now() },
-        });
+      const previous = await setAgentRunner(deps, agent.id, null, true);
       await emitEnvironment(deps, me.workspaceId, agent.id);
       if (previous) await pushAgents(deps, previous);
       const target: EnvironmentTarget = { kind: "cloud", runnerId: null, name: null, online: true };
@@ -596,7 +586,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     }
     const previous = await setAgentRunner(deps, agent.id, runnerId);
     // Swapping the cloud for a runner (or for nothing) deletes the machine: nobody pays for a forgotten one.
-    await leaveCloud(deps, agent.id);
+    await closeCloud(deps, agent.id, "kill");
     const target = await targetOf(deps, runnerId);
     // The same shape as every `environment.updated`: the agent's page updates the card without fetching.
     await emitEnvironment(deps, me.workspaceId, agent.id);
@@ -653,7 +643,10 @@ export function registerRunners(app: Hono<AppEnv>) {
     const body = await readJson(c, commandPolicyInput);
     const seen = new Set<string>();
     const rules = body.rules.filter((r) => {
-      const key = `${r.kind}\n${r.prefix.replace(/\s+/g, " ")}`;
+      // Commands match word by word, so their spacing doesn't count; a path's spaces are part of its name. The
+      // action is part of the key: an "allow" and a "deny" for the same start both stay, and deny wins.
+      const prefix = r.kind === "command" ? r.prefix.replace(/\s+/g, " ") : r.prefix;
+      const key = `${r.kind}\n${r.action}\n${prefix}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

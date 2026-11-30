@@ -565,6 +565,8 @@ export default {
     "O espaço de trabalho exige aprovação de todo comando: vale o Manual, o que quer que esteja escolhido aqui.",
   "approval.noSandbox":
     "O sandbox deste runner está desligado. Sem ele, o Auto pede uma pessoa para todo comando.",
+  "approval.sandboxUnavailable":
+    "Este runner não consegue rodar um sandbox na máquina dele. Sem ele, o Auto pede uma pessoa para todo comando.",
   "approval.deleteAlways":
     "Apagar sempre pede uma pessoa, em qualquer modo e mesmo com uma regra que permita.",
   "approval.rules": "Regras",

@@ -66,3 +66,9 @@ describe("terminal output for the model", () => {
     expect(cpu() - t0).toBeLessThan(2000);
   });
 });
+
+test("erasing in the line hides what the command erased", () => {
+  expect(plainTerminal("ERROR: failed\r\x1b[2KOK\n")).toBe("OK\n");
+  expect(plainTerminal("loading 50%\r\x1b[Kdone\n")).toBe("done\n");
+  expect(plainTerminal("\x1b[31mred\x1b[0m\n")).toBe("red\n");
+});

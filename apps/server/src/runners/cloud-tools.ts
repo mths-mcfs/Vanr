@@ -186,7 +186,8 @@ const writeFile = define(
       content: z.string().max(2_000_000),
       append: z.boolean().optional(),
     }),
-    plan: (ctx, input) => pathPlan(ctx, "write_file", input.path, writeBody(input), CLOUD_SANDBOXED),
+    plan: (ctx, input) =>
+      pathPlan(ctx, "write_file", input.path, writeBody(input), CLOUD_SANDBOXED, CLOUD_HOME),
     async run(ctx, input) {
       const data = await call(ctx, "write", {
         path: input.path,
@@ -239,7 +240,14 @@ const importFile = define(
     effect: "K1",
     input: z.object({ fileId: z.string().min(1).max(64), path: z.string().trim().min(1).max(1024) }),
     plan: (ctx, input) =>
-      pathPlan(ctx, "import_file", input.path, `${input.fileId} → ${input.path}`, CLOUD_SANDBOXED),
+      pathPlan(
+        ctx,
+        "import_file",
+        input.path,
+        `${input.fileId} → ${input.path}`,
+        CLOUD_SANDBOXED,
+        CLOUD_HOME,
+      ),
     async run(ctx, input) {
       const { row, bytes } = await driveFileBytes(ctx, input.fileId);
       const data = await call(ctx, "write", {
@@ -294,8 +302,6 @@ const setEnvironment = (status: "running" | "stopped") =>
       input: z.object({}),
       allowStopped: true,
       async run(ctx) {
-        // Stopping on the cloud pauses the machine now (its files stay) and stops counting minutes.
-        if (status === "stopped") await closeCloud(ctx.deps, ctx.agent.id, "pause");
         await ctx.deps.db.transaction(async (tx) => {
           if (status === "running") await lockActiveAgent(tx, ctx.agent.id);
           await tx
@@ -311,6 +317,9 @@ const setEnvironment = (status: "running" | "stopped") =>
               set: { status, updatedAt: ctx.deps.now() },
             });
         });
+        // Stopped first, so an op waiting to start refuses; then the machine pauses (its files stay) and stops
+        // counting minutes.
+        if (status === "stopped") await closeCloud(ctx.deps, ctx.agent.id, "pause");
         await emitEnvironment(ctx.deps, ctx.workspaceId, ctx.agent.id);
         return status === "running" ? "Your environment is ready." : "Your environment is stopped.";
       },
@@ -410,6 +419,13 @@ const screenTool = define(
       };
     },
     async run(ctx, input) {
+      // Read again at the moment it runs: an action approved after the workspace turned the screen off doesn't run.
+      const [policy] = await ctx.deps.db
+        .select({ cloudScreen: sandboxPolicies.cloudScreen })
+        .from(sandboxPolicies)
+        .where(eq(sandboxPolicies.workspaceId, ctx.workspaceId));
+      if (!policy?.cloudScreen)
+        throw new ToolInputError("Screen control is turned off in this workspace. Tell the person.");
       // In an assignment, its autonomy decides whether changing the screen goes on its own or waits for a person.
       if (!LOOK_ACTIONS.includes(input.action)) await gated(ctx, "computer", screenSummary(input));
       const out = await cloudScreen(ctx.deps, {

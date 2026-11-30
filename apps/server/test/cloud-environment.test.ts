@@ -252,6 +252,133 @@ describe("the cloud environment", () => {
   );
 });
 
+describe("the cloud environment, review attacks", () => {
+  const exec = (t: { workspaceId: string; lia: { id: string } }, command: string, timeoutMs?: number) =>
+    cloudCall(server.deps, {
+      workspaceId: t.workspaceId,
+      agentId: t.lia.id,
+      op: "exec",
+      args: { command },
+      ...(timeoutMs ? { timeoutMs } : {}),
+    });
+
+  test(
+    "a provider that refuses to delete keeps the machine's id, and the next swap deletes it",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      await t.ask("execute_code", { command: "true" });
+      const id = await machineOf(t.lia.id);
+      cloud.refusing.add("kill");
+      try {
+        expect((await call(t.ana, "DELETE", t.env)).status).toBe(204);
+      } finally {
+        cloud.refusing.delete("kill");
+      }
+      expect(await machineOf(t.lia.id)).toBe(id);
+      expect(cloud.log).not.toContain(`kill ${id}`);
+      await call(t.ana, "DELETE", t.env);
+      expect(cloud.log).toContain(`kill ${id}`);
+      expect(await machineOf(t.lia.id)).toBe("");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a pause the provider refused keeps the session counting until the machine's own idle pause",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await t.ask("execute_code", { command: "true" });
+      cloud.refusing.add("pause");
+      try {
+        clock += 2 * MIN;
+        await call(t.ana, "POST", `${t.env}/stop`);
+      } finally {
+        cloud.refusing.delete("pause");
+      }
+      // The machine stays on until its own idle pause (10 minutes after the last use), and so does the count.
+      clock += 30 * MIN;
+      expect((await t.usage()).usedMonthMinutes).toBe(10);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "after a stop, an op refuses until a start",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      await exec(t, "true");
+      await call(t.ana, "POST", `${t.env}/stop`);
+      await expect(exec(t, "echo late")).rejects.toThrow("environment_start");
+      await call(t.ana, "POST", `${t.env}/start`);
+      expect((await exec(t, "echo back")).stdout).toContain("back");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a session open across midnight at the month's end counts only this month's part",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 60 });
+      await t.toCloud();
+      clock = Date.parse("2026-11-30T23:50:00.000Z");
+      await exec(t, "true");
+      clock = Date.parse("2026-12-01T00:05:00.000Z");
+      expect(await t.usage()).toMatchObject({ usedMonthMinutes: 5, usedTodayMinutes: 5 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the machine's deadline never passes what is left of the budget, nor comes before a long op in progress",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: 15 });
+      const first = exec(t, "sleep 0.3", 60 * MIN);
+      await Bun.sleep(100);
+      const id = await machineOf(t.lia.id);
+      // Asked for an hour with 15 minutes left: the machine pauses at the budget's end.
+      expect(cloud.vms.get(id)?.pauseAt).toBe(clock + 15 * MIN);
+      await first;
+
+      await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: null });
+      const long = exec(t, "sleep 0.5", 30 * MIN);
+      await Bun.sleep(100);
+      await exec(t, "true");
+      // The short op that came during the long one didn't move the pause closer.
+      expect(cloud.vms.get(id)?.pauseAt).toBeGreaterThanOrEqual(clock + 30 * MIN);
+      await long;
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a deny rule on the machine's folder also refuses the same path written relative",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      await call(t.ana, "PUT", `${t.env}/approval`, {
+        mode: "skip",
+        rules: [{ kind: "path", prefix: "/home/user/private", action: "deny" }],
+      });
+      const out = await t.ask("write_file", { path: "private/notes.md", content: "x" });
+      expect(out).toEqual({ result: expect.stringContaining("Not written"), isError: true });
+      // Refused in the plan: the machine wasn't even opened.
+      expect(await machineOf(t.lia.id)).toBe("");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
 type Result = Extract<ModelContent, { type: "tool_result" }>;
 /** The tool results of the last request that took results to the model. */
 const lastResults = (): Result[] =>
@@ -382,6 +509,30 @@ describe("the cloud environment's screen", () => {
       expect(cloud.screenOf(id).typed).toBe("hunter2");
       expect(await t.ask("left_click", { coordinate: [1, 1] })).toEqual({ result: "OK", isError: false });
       expect(await pending()).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an action approved after the workspace turned the screen off doesn't run",
+    async () => {
+      const t = await onCloud();
+      await t.settings({ cloudScreen: true });
+      expect((await call(t.ana, "PUT", `${t.env}/approval`, { mode: "manual", rules: [] })).status).toBe(200);
+      await t.ask("screenshot", {});
+      const id = await machineOf(t.lia.id);
+      await t.say(`@${t.lia.handle} [[tool:type {"text":"late"}]]`, false);
+      await waitFor(
+        async () => (await call(t.ana, "GET", `${t.w}/approvals?status=pending`)).body.approvals.length > 0,
+      );
+      const [req] = (await call(t.ana, "GET", `${t.w}/approvals?status=pending`)).body.approvals;
+      await t.settings({ cloudScreen: false });
+      await call(t.ana, "POST", `${t.w}/approvals/${req.id}/approve`, {
+        payloadHash: String(req.payloadHash),
+      });
+      await settle(server);
+      expect(cloud.screenOf(id).typed).toBe("");
+      expect(lastResults().at(-1)?.content).toContain("Screen control is turned off");
     },
     SERVER_TEST_MS,
   );

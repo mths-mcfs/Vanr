@@ -323,3 +323,41 @@ test("cloud screen: the mode decides; a command rule doesn't apply to a click", 
     why: ["unsandboxed"],
   });
 });
+
+describe("review attacks", () => {
+  const skip: ApprovalPolicy = { mode: "skip", rules: [], sandboxed: true };
+  const manual = (rules: CommandRule[]): ApprovalPolicy => ({ mode: "manual", rules, sandboxed: true });
+
+  test("Skip asks when the analysis stopped before a delete at the end", () => {
+    const many = `${Array.from({ length: 600 }, () => "true").join("; ")}; rm -rf build`;
+    expect(judgeCommand(many, skip)).toMatchObject({ kind: "ask", why: ["opaque"] });
+    expect(judgeCommand("ls -la", skip).kind).toBe("run");
+  });
+
+  test("every find action is read: a later -exec meets a deny rule", () => {
+    const deny = manual([rule("command", "git push", "deny")]);
+    expect(judgeCommand("find . -name x -exec echo {} \\; -exec git push \\;", deny).kind).toBe("deny");
+    expect(analyzeCommand("find . -exec echo {} \\; -exec rm {} +").deletes).toEqual(["rm"]);
+  });
+
+  test("an allow rule that names a path allows only that path", () => {
+    const policy = manual([rule("command", "/opt/x/tool run", "allow")]);
+    expect(judgeCommand("/opt/x/tool run", policy)).toEqual({ kind: "run", by: "rule" });
+    expect(judgeCommand("/tmp/tool run", policy).kind).toBe("ask");
+    expect(judgeCommand("tool run", policy).kind).toBe("ask");
+    // A deny rule with a path still refuses the same name anywhere.
+    expect(judgeCommand("/tmp/tool run", manual([rule("command", "/opt/x/tool", "deny")])).kind).toBe("deny");
+  });
+
+  test("`command -v` looks a name up without running it; `command rm` runs it", () => {
+    expect(analyzeCommand("command -v rm").deletes).toEqual([]);
+    expect(analyzeCommand("command -V rm").deletes).toEqual([]);
+    expect(analyzeCommand("command rm x").deletes).toEqual(["rm"]);
+  });
+
+  test("a name that is a property of every object is just a name", () => {
+    expect(() => judgeCommand("constructor x", auto)).not.toThrow();
+    expect(judgeCommand("constructor x", auto).kind).toBe("run");
+    expect(judgeCommand("python -c 'print(1)'", auto).kind).toBe("ask");
+  });
+});

@@ -221,7 +221,9 @@ export async function execOp(
   try {
     return await new Promise<ExecResult>((resolve) => {
       const env = agentEnv(root, { secrets: secrets.env, internal: noPlanEnv(root) });
-      const pty = args.pty && ptyAvailable() ? args.pty : null;
+      // With secrets, no PTY: colors in a terminal can split a secret with escape sequences, which the live masking
+      // reads as plain text and wouldn't recognize. Piped, programs print it whole and the masking holds.
+      const pty = args.pty && ptyAvailable() && secrets.masks.length === 0 ? args.pty : null;
       const out = new Capture(secrets.masks);
       const err = new Capture(secrets.masks);
       let streamed = 0;

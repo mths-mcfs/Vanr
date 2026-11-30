@@ -355,11 +355,16 @@ export async function pathPlan(
   path: string,
   body: string,
   sandboxed: boolean,
+  home?: string,
 ): Promise<ToolPlan> {
-  const verdict = judgePath(
-    path,
-    await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed),
-  );
+  const policy = await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed);
+  // Where relative paths start is known (the cloud machine's folder): the path and the rules are compared from
+  // there, so a "deny" on /home/user/private also refuses private/notes.txt.
+  const abs = (p: string) => (home === undefined || p.startsWith("/") ? p : `${home}/${p}`);
+  const verdict = judgePath(abs(path), {
+    ...policy,
+    rules: policy.rules.map((r) => (r.kind === "path" ? { ...r, prefix: abs(r.prefix) } : r)),
+  });
   if (verdict.kind === "deny") throw new ToolInputError(deniedText(verdict));
   const { ask, ...fields } = planFields(verdict);
   return {
@@ -542,8 +547,14 @@ const exportFile = defineStored(
 );
 
 /** What the approval card shows of a file write. */
+const WRITE_PREVIEW = 4000;
 export const writeBody = (input: { path: string; content: string; append?: boolean | undefined }) =>
-  `${input.append ? "append to" : "write"} ${input.path}\n\n${input.content.slice(0, 4000)}`;
+  `${input.append ? "append to" : "write"} ${input.path}\n\n${input.content.slice(0, WRITE_PREVIEW)}${
+    // The person approves the whole file: a preview that shows only its start says so.
+    input.content.length > WRITE_PREVIEW
+      ? `\n\n[… ${input.content.length - WRITE_PREVIEW} more characters, ${input.content.length} in all]`
+      : ""
+  }`;
 
 /** A file read from the environment becomes a Drive file attached to this conversation. */
 export async function saveToDrive(

@@ -185,9 +185,10 @@ export function screenCommand(a: ScreenAction): string {
     case "scroll":
       return `xdotool ${wrap([...move(a.coordinate), `click --repeat ${a.scroll_amount ?? 1} --delay 50 ${WHEEL[a.scroll_direction ?? "down"]}`]).join(" ")}`;
     case "type": {
-      const text = a.text ?? "";
+      // By code point, so a character outside the BMP (an emoji) isn't split between two commands.
+      const chars = Array.from(a.text ?? "");
       const chunks: string[] = [];
-      for (let i = 0; i < text.length; i += TYPE_CHUNK) chunks.push(text.slice(i, i + TYPE_CHUNK));
+      for (let i = 0; i < chars.length; i += TYPE_CHUNK) chunks.push(chars.slice(i, i + TYPE_CHUNK).join(""));
       return chunks.map((c) => `xdotool type --delay 12 -- ${shellQuote(c)}`).join(" && ") || "true";
     }
     case "key":
@@ -247,15 +248,25 @@ class OutputTail {
   }
 }
 
-/** Bytes with a NUL are binary: they come back in base64, as on the runner. */
+/** UTF-8 text, or null when the bytes aren't (a cut at the end of a character still counts as text). */
+function utf8(part: Uint8Array, truncated: boolean): string | null {
+  if (part.includes(0)) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(part, { stream: truncated });
+  } catch {
+    return null;
+  }
+}
+
+/** Bytes with a NUL, or that aren't UTF-8, are binary: they come back in base64, as on the runner. */
 export function readResult(path: string, bytes: Uint8Array, maxBytes: number): ReadResult {
   const truncated = bytes.length > maxBytes;
   const part = truncated ? bytes.subarray(0, maxBytes) : bytes;
-  const binary = part.includes(0);
+  const text = utf8(part, truncated);
   return {
     path,
-    content: binary ? Buffer.from(part).toString("base64") : new TextDecoder().decode(part),
-    encoding: binary ? "base64" : "utf8",
+    content: text ?? Buffer.from(part).toString("base64"),
+    encoding: text === null ? "base64" : "utf8",
     size: bytes.length,
     truncated,
   };
@@ -263,8 +274,13 @@ export function readResult(path: string, bytes: Uint8Array, maxBytes: number): R
 
 /** The workspace's and agent's network in E2B's shape: off, the list only, or open. */
 export function e2bNetwork(network: NetworkPolicyFrame, all: string) {
-  if (network.mode === "open") return { allowOut: [], denyOut: [] };
-  return { allowOut: network.mode === "allowlist" ? network.domains : [], denyOut: [all] };
+  // Only the way out: nobody outside reaches a server the agent starts on the machine.
+  if (network.mode === "open") return { allowOut: [], denyOut: [], allowPublicTraffic: false };
+  return {
+    allowOut: network.mode === "allowlist" ? network.domains : [],
+    denyOut: [all],
+    allowPublicTraffic: false,
+  };
 }
 
 /** The part of E2B's SDK the provider uses (tests pass a fake one of the same shape). */
@@ -332,6 +348,18 @@ export class E2BProvider implements ComputerProvider {
   /** E2B's `desktop` template brings Xvfb, XFCE, xdotool and scrot; another template may not. */
   readonly hasScreen: boolean;
   private readonly handles = new Map<string, E2BSandbox>();
+  private readonly writing = new Map<string, Promise<unknown>>();
+
+  private async onePerFile<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const mine = (this.writing.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+    const tail = mine.catch(() => {});
+    this.writing.set(key, tail);
+    try {
+      return await mine;
+    } finally {
+      if (this.writing.get(key) === tail) this.writing.delete(key);
+    }
+  }
   /** Machines with Xvfb up, in this process (a pause keeps the memory: it comes back running). */
   private readonly displays = new Set<string>();
 
@@ -492,6 +520,17 @@ export class E2BProvider implements ComputerProvider {
       let exitCode: number | null = 0;
       let timedOut = false;
       let canceled = false;
+      // Stopped before it went out: nothing starts on the machine.
+      if (opts.signal?.aborted)
+        return {
+          exitCode: 130,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          timedOut: false,
+          durationMs: 0,
+          blocked: [],
+        } satisfies ExecResult;
       // In the background so it can be killed: stopping the run (the `signal`) kills the command on the machine at once.
       const handle = await sbx.commands.run(a.command, {
         background: true,
@@ -546,16 +585,19 @@ export class E2BProvider implements ComputerProvider {
         a.encoding === "base64"
           ? new Uint8Array(Buffer.from(a.content, "base64"))
           : new TextEncoder().encode(a.content);
-      // E2B has no "append": it reads what is there and writes both.
-      if (a.append && (await sbx.files.exists(path))) {
-        const before = await sbx.files.read(path, { format: "bytes" });
-        const joined = new Uint8Array(before.length + bytes.length);
-        joined.set(before);
-        joined.set(bytes, before.length);
-        bytes = joined;
-      }
-      await sbx.files.write(path, bytes.slice().buffer);
-      return { path, bytes: bytes.length };
+      // E2B has no "append": it reads what is there and writes both, one write at a time per file, so two appends at
+      // once don't both start from the same old content.
+      return this.onePerFile(`${sbx.sandboxId}\n${path}`, async () => {
+        if (a.append && (await sbx.files.exists(path))) {
+          const before = await sbx.files.read(path, { format: "bytes" });
+          const joined = new Uint8Array(before.length + bytes.length);
+          joined.set(before);
+          joined.set(bytes, before.length);
+          bytes = joined;
+        }
+        await sbx.files.write(path, bytes.slice().buffer);
+        return { path, bytes: bytes.length };
+      });
     }
     const a = args as OpArgs<"list">;
     const path = cloudPath(a.path);

@@ -42,6 +42,8 @@ export type Verdict =
 /** Reading limits: a huge or too deeply nested command turns opaque instead of blowing up. */
 const MAX_DEPTH = 6;
 const MAX_COMMANDS = 500;
+/** What the analysis records when it stopped before the end of the command. */
+const INCOMPLETE = ["too many commands", "nested too deep"];
 
 type Token = { t: "word"; v: string; dyn: boolean } | { t: "op"; v: string };
 
@@ -331,8 +333,11 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
     else if (name === "nohup" || name === "builtin" || name === "stdbuf")
       next = skipFlags(argv, 1, new Set(["-i", "-o", "-e"]));
     else if (name === "time") next = skipFlags(argv, 1, new Set(["-f", "-o", "--format", "--output"]));
-    else if (name === "command") next = skipFlags(argv, 1, new Set());
-    else if (name === "exec") next = skipFlags(argv, 1, new Set(["-a"]));
+    else if (name === "command") {
+      next = skipFlags(argv, 1, new Set());
+      // `command -v rm` asks how the shell would find `rm`: it runs nothing.
+      if (argv.slice(1, next).some((w) => /^-[pvV]*[vV][pvV]*$/.test(w))) return;
+    } else if (name === "exec") next = skipFlags(argv, 1, new Set(["-a"]));
     else if (name === "timeout")
       next = skipFlags(argv, 1, new Set(["-k", "-s", "--kill-after", "--signal"])) + 1;
     else if (name === "xargs")
@@ -411,7 +416,7 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
     else if (!argv.slice(1).some((w) => !w.startsWith("-"))) facts.opaque.push(`${name} reads its input`);
     return;
   }
-  const inline = INLINE[name];
+  const inline = Object.hasOwn(INLINE, name) ? INLINE[name] : undefined;
   if (inline) {
     const args = argv.slice(1);
     // `-c`, `-Bc`, `--eval=…`: the code comes on the command line.
@@ -576,12 +581,14 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
   if (name === "gio" && (args[0] === "trash" || args[0] === "remove")) out.push(`gio ${args[0]}`);
   if (name === "find") {
     if (has("-delete")) out.push("find -delete");
-    const x = args.findIndex((a) => a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir");
-    if (x >= 0) {
+    // Every action runs: `find . -exec echo {} \; -exec git push \;` runs both.
+    for (let x = 0; x < args.length; x++) {
+      if (!["-exec", "-execdir", "-ok", "-okdir"].includes(args[x] as string)) continue;
       const tail = args.slice(x + 1);
       const stop = tail.findIndex((a) => a === ";" || a === "+");
       const sub = stop < 0 ? tail : tail.slice(0, stop);
       if (sub.length) simple(sub, dyn.slice(x + 2, x + 2 + sub.length), ctx);
+      x += sub.length;
     }
     return;
   }
@@ -662,8 +669,12 @@ export function analyzeCommand(src: string): CommandFacts {
 
 const words = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 
-/** A command rule matches the start of a simple command, word by word (`git push`). */
-function commandMatches(argv: readonly string[], prefix: string): boolean {
+/**
+ * A command rule matches the start of a simple command, word by word (`git push`). `exact`: a rule that names
+ * a path (`/opt/x/tool`) matches only that path, not any program with the same name ("allow" grants nothing
+ * by name alone; "deny" stays wide).
+ */
+function commandMatches(argv: readonly string[], prefix: string, exact = false): boolean {
   const want = words(prefix);
   const head = base(argv[0] ?? "");
   // `git -C . push` and `git --no-pager push` are `git push` for the rule.
@@ -677,6 +688,7 @@ function commandMatches(argv: readonly string[], prefix: string): boolean {
   if (!want.length || want.length > got.length) return false;
   return want.every((w, i) => {
     if (i > 0) return got[i] === w;
+    if (exact && w.includes("/")) return normalizePath(argv[0] ?? "") === normalizePath(w);
     const name = base(w);
     // A name from a pattern (`/usr/bin/cur[l]`) matches the rule whose name the pattern reaches.
     return head === name || (GLOB.test(head) && globRegex(head).test(name));
@@ -728,12 +740,15 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   if (facts.deletes.length) return ask(["delete"]);
   const asking = ruleFor(rules, "command", "ask");
   if (facts.commands.some((c) => asking.some((r) => commandMatches(c, r.prefix)))) return ask(["rule"]);
+  // A command the analysis didn't read to its end may hide a delete after the cut: even Skip asks.
+  const cut = facts.opaque.filter((o) => INCOMPLETE.includes(o));
+  if (cut.length) return ask(["opaque"]);
   if (mode === "skip") return { kind: "run", by: "skip" };
   const allowing = ruleFor(rules, "command", "allow");
   if (
     !facts.opaque.length &&
     facts.commands.length > 0 &&
-    facts.commands.every((c) => allowing.some((r) => commandMatches(c, r.prefix)))
+    facts.commands.every((c) => allowing.some((r) => commandMatches(c, r.prefix, true)))
   )
     return { kind: "run", by: "rule" };
   if (mode === "manual") return ask(["manual"]);

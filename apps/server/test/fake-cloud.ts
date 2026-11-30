@@ -86,6 +86,8 @@ export class FakeCloud implements ComputerProvider {
   hasScreen = true;
   /** Keys that fail on the fake xdotool (for the test of the batch that stops at the first failure). */
   readonly badKeys = new Set<string>();
+  /** Calls the provider refuses for now (a provider outage). */
+  readonly refusing = new Set<"pause" | "kill">();
   readonly vms = new Map<string, Vm>();
   readonly log: string[] = [];
   private seq = 0;
@@ -151,11 +153,13 @@ export class FakeCloud implements ComputerProvider {
   }
 
   async pause(id: string) {
+    if (this.refusing.has("pause")) throw new Error("provider unavailable");
     this.vm(id).state = "paused";
     this.log.push(`pause ${id}`);
   }
 
   async kill(id: string) {
+    if (this.refusing.has("kill")) throw new Error("provider unavailable");
     this.vm(id).state = "gone";
     this.log.push(`kill ${id}`);
   }

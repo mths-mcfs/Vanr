@@ -571,6 +571,8 @@ export default {
   "approval.workspaceRequires":
     "The workspace requires approval for every command: Manual applies, whatever is chosen here.",
   "approval.noSandbox": "This runner's sandbox is off. Without it, Auto asks a person for every command.",
+  "approval.sandboxUnavailable":
+    "This runner can't run a sandbox on its machine. Without it, Auto asks a person for every command.",
   "approval.deleteAlways": "Deleting always asks a person, in any mode and even with a rule that allows it.",
   "approval.rules": "Rules",
   "approval.noRules": "No rules. A rule matches the start of a command (git push) or a folder (src/secrets).",

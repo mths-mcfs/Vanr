@@ -200,13 +200,17 @@ export function applyRunEvent(
           const had = step.terminal;
           // A repeated piece (a reconnect) doesn't go in again.
           if (had !== null && offset < had.end) return step;
+          // A gap (pieces lost while offline): what came before can't be joined, the screen starts again here.
+          const kept = had !== null && offset === had.end ? had : null;
+          const text = (kept?.text ?? "") + chunk;
+          const from = kept?.from ?? offset;
           return {
             ...step,
             terminal: {
-              text: ((had?.text ?? "") + chunk).slice(-TERMINAL_MAX),
+              text: text.slice(-TERMINAL_MAX),
               end: offset + chunk.length,
-              from: had === null ? offset : had.from,
-              cut: false,
+              from,
+              cut: offset + chunk.length - from > TERMINAL_MAX,
             },
           };
         }),

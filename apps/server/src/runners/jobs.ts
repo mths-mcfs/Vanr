@@ -3,10 +3,11 @@
 
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { AgentRef, JobSnapshot } from "@vanr/engine/runner-protocol";
+import { type AgentRef, JOB_DENY_FEATURE, type JobSnapshot } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
+import { ToolInputError } from "../runtime/tools";
 import { storedPolicy } from "./approval";
 import { networkPolicyFor, recordBlocked } from "./network";
 import { type JobRow, toJob } from "./runners";
@@ -91,6 +92,11 @@ export async function startJob(
     const deny = (await storedPolicy(deps, input.agent.id)).rules
       .filter((rule) => rule.kind === "command" && rule.action === "deny")
       .map((rule) => rule.prefix);
+    // A runner from before the rules would drop `deny` and run the job without it: it gets no such job.
+    if (deny.length && !deps.runners.has(input.runnerId, JOB_DENY_FEATURE))
+      throw new ToolInputError(
+        "This runner is too old to keep the agent's deny rules in a job. Ask whoever paired it to update it.",
+      );
     const started = await deps.runners.call<"job.start", { startedAt: string }>(
       input.runnerId,
       "job.start",
