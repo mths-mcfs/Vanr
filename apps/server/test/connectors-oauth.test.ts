@@ -6,7 +6,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
-import { integrationSealer, MAX_SCOPE_ATTEMPTS, requestScope } from "../src/integrations/connectors";
+import {
+  cimdReachable,
+  integrationSealer,
+  MAX_SCOPE_ATTEMPTS,
+  requestScope,
+} from "../src/integrations/connectors";
 import { guardedFetch } from "../src/integrations/net";
 import { discoverAuthServer } from "../src/integrations/oauth";
 import type { RunningServer } from "../src/server";
@@ -224,6 +229,76 @@ describe("iss on the authorization's return (RFC 9207)", () => {
   );
 });
 
+describe("CIMD as the main registration, dynamic registration as the fallback", () => {
+  test(
+    "a server with CIMD: the client_id is our document's URL, without dynamic registration",
+    async () => {
+      const t = await team();
+      const f = fake({ cimd: true });
+      const started = await customOAuth(t, f);
+      const docUrl = `${server.url}/api/v1/oauth/client-metadata.json`;
+      expect(new URL(started.consentUrl).searchParams.get("client_id")).toBe(docUrl);
+      expect(await callback(t.ana, f, started.consentUrl)).toContain("connected=custom%3A");
+      expect(f.cimdFetches).toEqual([docUrl]);
+      expect(f.registrations).toEqual([]);
+      expect(f.tokenRequests.at(-1)?.get("client_id")).toBe(docUrl);
+      expect((await storedSecret(started.serverId)).tokens.clientId).toBe(docUrl);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("the document is public, points only at our callback and holds no secret", async () => {
+    const res = await fetch(`${server.url}/api/v1/oauth/client-metadata.json`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toContain("max-age");
+    expect(await res.json()).toEqual({
+      client_id: `${server.url}/api/v1/oauth/client-metadata.json`,
+      client_name: "Vanr",
+      client_uri: server.url,
+      application_type: "web",
+      redirect_uris: [`${server.url}/api/v1/connectors/oauth/callback`],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+  });
+
+  test(
+    "a server without CIMD: falls back to dynamic registration",
+    async () => {
+      const t = await team();
+      const f = fake({});
+      const started = await customOAuth(t, f);
+      expect(await callback(t.ana, f, started.consentUrl)).toContain("connected=custom%3A");
+      expect(f.registrations).toHaveLength(1);
+      expect(f.cimdFetches).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a server with CIMD only (no dynamic registration) connects",
+    async () => {
+      const t = await team();
+      const f = fake({ cimd: true, noDcr: true });
+      const started = await customOAuth(t, f);
+      expect(await callback(t.ana, f, started.consentUrl)).toContain("connected=custom%3A");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("a public address over http outside localhost doesn't become the client_id (the server wouldn't fetch it)", () => {
+    const deps = (publicUrl: string, allowPrivateNetworks: boolean) =>
+      ({ config: { publicUrl, integrations: { allowPrivateNetworks } } }) as Parameters<
+        typeof cimdReachable
+      >[0];
+    expect(cimdReachable(deps("https://vanr.example", false))).toBe(true);
+    expect(cimdReachable(deps("http://vanr.example", true))).toBe(false);
+    expect(cimdReachable(deps("http://localhost:4000", false))).toBe(false);
+    expect(cimdReachable(deps("http://localhost:4000", true))).toBe(true);
+  });
+});
+
 describe("the issuer's discovery (RFC 8414 §3.3)", () => {
   test(
     "an issuer with a path: the metadata at the .well-known with the path",
@@ -282,6 +357,37 @@ describe("SSRF attacks on the OAuth's new paths (cloud edition)", () => {
   const internal = (hits: Hit[]) =>
     hits.filter((h) => /\/\/(10\.|127\.|169\.254\.|\[::1\]|localhost)/.test(h.url));
   const RESOURCE = "https://93.184.216.34/mcp";
+  const authMeta = (extra: Record<string, unknown>) =>
+    recording({
+      "https://93.184.216.34/.well-known/oauth-protected-resource": () =>
+        Response.json({ resource: RESOURCE, authorization_servers: ["https://93.184.216.34"] }),
+      "https://93.184.216.34/.well-known/oauth-authorization-server": () =>
+        Response.json({
+          issuer: "https://93.184.216.34",
+          authorization_endpoint: "https://93.184.216.34/authorize",
+          token_endpoint: "https://93.184.216.34/token",
+          client_id_metadata_document_supported: true,
+          ...extra,
+        }),
+    });
+
+  test("CIMD: the discovery fetches nothing beyond the metadata (the server is the one that fetches the document)", async () => {
+    const { fetch: raw, hits } = authMeta({});
+    const found = await discoverAuthServer(guardedFetch(raw, false), RESOURCE, null, CLOUD);
+    expect(found.client_id_metadata_document_supported).toBe(true);
+    expect(hits.map((h) => h.url)).toEqual([
+      "https://93.184.216.34/.well-known/oauth-protected-resource/mcp",
+      "https://93.184.216.34/.well-known/oauth-authorization-server",
+    ]);
+  });
+
+  test("attack: a server with CIMD and a registration on the internal network brings the whole discovery down", async () => {
+    const { fetch: raw, hits } = authMeta({ registration_endpoint: "http://169.254.169.254/register" });
+    await expect(discoverAuthServer(guardedFetch(raw, false), RESOURCE, null, CLOUD)).rejects.toThrow(
+      "unsafe OAuth address",
+    );
+    expect(internal(hits)).toEqual([]);
+  });
 
   test("a resource that points the authorization server at the cloud's metadata", async () => {
     const { fetch: raw, hits } = recording({

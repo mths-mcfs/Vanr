@@ -197,6 +197,7 @@ export const SETTINGS_SECTIONS = {
   "data-sources": "control",
   access: "control",
   usage: "control",
+  mcp: "control",
 } as const satisfies Record<string, Area>;
 export type SettingsSection = keyof typeof SETTINGS_SECTIONS;
 

@@ -135,6 +135,7 @@ const interventionStatus = async (id: string) =>
  */
 const AGENT_FAMILIES = new Set([
   "agents",
+  "connector-tasks",
   "agent-drafts",
   "agent-imports",
   "approvals",
@@ -173,6 +174,7 @@ const OTHER_FAMILIES: Record<string, string> = {
   issues: "issues",
   logo: "the workspace's logo",
   mail: "people's mail accounts; an agent's are under /agents/:agentId",
+  "mcp-tokens": "the person's own tokens for the product's MCP server",
   me: "the person's own profile",
   members: "people",
   notifications: "the person's inbox",
@@ -221,6 +223,9 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /approvals/:approvalId/edit": { checked: "agent-archive: approving ... refuses with 409" },
   "POST /proposals/:proposalId/reject": { checked: "agent-archive: rejecting a proposal ... refuses" },
   "POST /questions/:questionId/answer": { checked: "agent-archive: archiving closes its open questions" },
+  "POST /connector-tasks/:taskId/input": {
+    checked: "connector-tasks: an archived agent's task takes no answer",
+  },
   "POST /actions/:actionId/undo": { checked: "agent-archive: undoing what it wrote is refused" },
   "POST /actions/:actionId/redo": { checked: "agent-archive: undoing what it wrote is refused" },
   "POST /messages/:messageId/actions/undo": { checked: "agent-archive: undoing what it wrote is refused" },
@@ -245,6 +250,7 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "DELETE /network-requests/:networkRequestId": { ends: "closes the network" },
   "POST /secret-requests/:secretRequestId/decline": { ends: "gives the agent nothing" },
   "POST /runs/:runId/cancel": { ends: "stops a run" },
+  "POST /connector-tasks/:taskId/cancel": { ends: "cancels an MCP task" },
   "DELETE /channels/:channelId/members/agents/:agentId": { ends: "takes the agent out of a channel" },
   "POST /assignments/:assignmentId/close": { ends: "closes the assignment" },
   "DELETE /assignments/:assignmentId/command-rules/:commandRuleId": { ends: "drops a command rule" },

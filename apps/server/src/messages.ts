@@ -365,6 +365,8 @@ export interface PostMessageInput {
   usage?: MessageRow["usage"];
   /** The caller's part of the post (a person's join and routing): see `PostEffects`. */
   then?: PostEffects;
+  /** Outside text (a connector's result): an `@name` in it is neither a mention nor a notice. */
+  mentions?: boolean;
 }
 
 /**
@@ -398,7 +400,7 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
   const meta: MessageMeta = { ...(input.meta ?? {}) };
   if (input.replyTo) meta.replyTo = await replyRef(db, workspaceId, channel.id, input.replyTo);
 
-  const handles = parseMentions(input.body);
+  const handles = input.mentions === false ? [] : parseMentions(input.body);
   const agentMentionIds = handles.length
     ? (
         await db

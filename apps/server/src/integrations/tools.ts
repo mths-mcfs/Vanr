@@ -30,9 +30,12 @@ import {
   channelRulesOf,
   grantsOf,
 } from "./access";
+import { inboxToolsFor } from "./agent-mail-inbox";
 import { SENSITIVE_TOOL } from "./catalog";
+import { followTask, MAX_INPUT_ROUNDS } from "./connector-tasks";
 import { connectionSecrets, markNeedsReconnect, mcpFor, requestScope, secretsSentBy } from "./connectors";
 import { DATABASE_TOOLS, hasDatabases } from "./databases";
+import { askForms, formsOf } from "./elicit";
 import { repoRefusal } from "./github-app";
 import { mailToolsFor } from "./mail-tools";
 import { McpAuthRequired, type McpClient, McpInsufficientScope } from "./mcp";
@@ -216,13 +219,23 @@ export function connectionTools(
         },
         async run(ctx, input) {
           repoCheck(input);
-          // Stricter than the source: an approval can come long after the plan, so the call runs only while the
-          // connection is still active, the tool still on, and the agent's level in this channel still covers it.
-          const now = await stillAllowed(deps, agent, ctx.channel.id, conn.id, tool.name, name);
-          // The call was planned under this access: one that now changed its class, or now asks a person this
-          // call didn't ask, goes back to the model to be planned again.
-          if (now.access !== tool.access || (now.ask && !asks))
-            throw new ToolInputError(`${conn.label}: "${label}" changed its access. Call it again.`);
+          // Stricter than the source: an approval can come long after the plan, so the call runs only under the
+          // access it was planned with (`toolAccess`); a changed one goes back to the model to be planned again.
+          const use: ToolUse = {
+            agentId: agent.id,
+            channelId: ctx.channel.id,
+            connectionId: conn.id,
+            tool: tool.name,
+            access: tool.access,
+            asks,
+          };
+          const now = await toolAccess(deps, use);
+          if (!now.ok)
+            throw new ToolInputError(
+              now.why === "changed"
+                ? `${conn.label}: "${label}" changed its access. Call it again.`
+                : "This connection or tool is no longer available to the agent.",
+            );
           // A refusal of the credential or of its scope means the service ran nothing, at the session or at the call.
           const rejected = async (err: unknown) => {
             clients.delete(conn.id);
@@ -249,7 +262,44 @@ export function connectionTools(
             throw new ToolInputError(out);
           }
           try {
-            const res = await client.callTool(tool.name, input);
+            let res = await client.callTool(tool.name, input, { inputSchema: tool.inputSchema });
+            // MRTR (2026-07-28): the server asks the person for data; the answer goes back with the `requestState`.
+            // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
+            const to = ctx.personId ? { to: ctx.personId } : { toOwner: true as const };
+            for (let round = 1; res.kind === "input_required"; round++) {
+              const forms = formsOf(res.inputRequests);
+              if (forms.unsupported.length > 0)
+                return {
+                  content: `${conn.label} asked for something this workspace can't answer (${forms.unsupported.join(", ")}). Nothing was done.`,
+                  isError: true,
+                };
+              if (round > MAX_INPUT_ROUNDS)
+                return {
+                  content: `${conn.label} kept asking for more input for "${label}". Stopped after ${MAX_INPUT_ROUNDS} rounds; nothing else was sent.`,
+                  isError: true,
+                };
+              const responses = await askForms(
+                (text, choices) => ctx.ask(text, choices, { ...to, untrusted: `connector ${conn.label}` }),
+                conn.label,
+                forms,
+              );
+              if (Object.values(responses).some((r) => r.action === "cancel"))
+                return {
+                  content: `Nobody answered ${conn.label}'s question for "${label}" in time. Nothing was done.`,
+                  isError: true,
+                };
+              // The person may answer long after the call: the answer goes out only under the same access.
+              if (!(await toolAccess(deps, use)).ok)
+                return {
+                  content: `${conn.label}: "${label}" is no longer available to the agent. The answer was not sent.`,
+                  isError: true,
+                };
+              res = await client.callTool(tool.name, input, {
+                retry: { inputResponses: responses, requestState: res.requestState },
+                inputSchema: tool.inputSchema,
+              });
+            }
+            if (res.kind === "task") return followTask(ctx, conn, client, { ...use, label }, res.task);
             return { content: res.text || "(empty result)", isError: res.isError };
           } catch (err) {
             const out = await rejected(err);
@@ -356,35 +406,47 @@ function levelIn(
   return effectiveLevel(granted, rules, channelId, sameService);
 }
 
+/** A connector tool's call as it was planned: the class it had and whether a person approves it. */
+export interface ToolUse {
+  agentId: string;
+  channelId: string;
+  connectionId: string;
+  tool: string;
+  access: schema.ToolAccessLevel;
+  asks: boolean;
+}
+
+export type ToolAccess =
+  | { ok: true; row: ConnectionRow }
+  | { ok: false; why: "archived" | "off" | "changed" };
+
 /**
- * The connection as it is now, if the call may still go out: active and still the agent's account for the
- * service, the tool on and not denied, and the agent's current level in the channel enough for the tool.
+ * The one check of a connector tool's access, for the call and for all that goes out after it (an answer to the
+ * server's question, in the conversation or on the task's card, and the tick's polls), which may come long after
+ * the plan: the agent not archived; the connection active and still the agent's account for the service; the tool
+ * on and not denied; the agent's current level in the channel enough for it (`off`); and the same access and
+ * approval the call was planned under (`changed`): a tool moved to "ask for approval" since then would send without
+ * the approval.
  */
-async function stillAllowed(
-  deps: AppDeps,
-  agent: AgentRow,
-  channelId: string,
-  connectionId: string,
-  tool: string,
-  exposed: string,
-): Promise<{ row: ConnectionRow; access: schema.ToolAccessLevel; ask: boolean }> {
+export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAccess> {
+  const [agent] = await deps.db.select().from(schema.agents).where(eq(schema.agents.id, use.agentId));
+  if (!agent || agent.archivedAt) return { ok: false, why: "archived" };
   const allow = allowance(await grantsOf(deps.db, agent.id));
   const rules = await channelRulesOf(deps.db, agent.workspaceId, agent.id);
   const candidates = await candidatesOf(deps, agent);
-  const conn = credentialsFor(candidates, agent.id).find((c) => c.id === connectionId);
-  const now = conn?.tools.find((t) => t.name === tool);
-  const eff = conn ? levelIn(agent, conn, candidates, allow, rules, channelId) : null;
-  const level = eff?.level;
-  const on =
-    now?.confirmed &&
-    now.access !== "off" &&
-    !allow.denied(exposed) &&
-    !allow.denied(tool) &&
-    (level === "write" || (level === "read" && now.access === "read"));
-  if (!conn || !now || !eff || !on)
-    throw new ToolInputError("This connection or tool is no longer available to the agent.");
+  const conn = credentialsFor(candidates, agent.id).find((c) => c.id === use.connectionId);
+  const now = conn?.tools.find((t) => t.name === use.tool);
+  const eff = conn ? levelIn(agent, conn, candidates, allow, rules, use.channelId) : null;
+  if (!conn || !now?.confirmed || now.access === "off" || !eff) return { ok: false, why: "off" };
+  // The names the model may know it by (`connectionTools` suffixes one that collides).
+  const exposed = exposedName(conn, use.tool);
+  const names = [use.tool, exposed, `${exposed.slice(0, NAME_MAX - 7)}_${conn.id.slice(-6)}`];
+  if (names.some((n) => allow.denied(n))) return { ok: false, why: "off" };
+  if (!(eff.level === "write" || (eff.level === "read" && now.access === "read")))
+    return { ok: false, why: "off" };
+  if (now.access !== use.access || (eff.ask && !use.asks)) return { ok: false, why: "changed" };
   const { key: _, ...row } = conn;
-  return { row, access: now.access, ask: eff.ask };
+  return { ok: true, row };
 }
 
 /**
@@ -412,6 +474,7 @@ export async function toolsFor(
   }
   const run = { deps, agent, workspaceId, channel: where.channel };
   for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
+  for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
   for (const t of await environmentToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   for (const t of await assignmentToolsFor(deps, agent, where.threadId))

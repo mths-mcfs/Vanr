@@ -145,6 +145,15 @@ test("MIME: multipart prefers text; HTML becomes text; attachments show by name"
   expect(parseList('* LIST (\\Noselect) "/" "[Gmail]"')).toBeNull();
 });
 
+test("MIME: an HTML comment ends at -->, so a <br> or a stylesheet inside it stays out of the text", () => {
+  const html = (body: string) =>
+    parseMail(["From: x@y.z", "Content-Type: text/html", "", body].join("\r\n")).text;
+  expect(html("<!-- Use <br> only on mobile --><p>Invoice total</p>")).toBe("Invoice total");
+  const rules = ".c{color:#333;margin:0}".repeat(200);
+  expect(html(`<!-- <style>${rules}</style> --><p>Delivery is Tuesday.</p>`)).toBe("Delivery is Tuesday.");
+  expect(html("<p>Seen</p><!-- never closed <p>hidden</p>")).toBe("Seen");
+});
+
 test("IMAP LIST keeps every special-use role: a folder that is both Sent and Trash is a trash too", () => {
   expect(parseList('* LIST (\\HasNoChildren \\Sent \\Trash) "/" "Combined"')).toEqual({
     name: "Combined",

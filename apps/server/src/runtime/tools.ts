@@ -80,6 +80,12 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Tool output longer than this is cut in the event and in the recorded step. */
 export const TOOL_OUTPUT_MAX = 20_000;
 
+/** `clientId`: a card that another path may post too dedupes on it. `mentions: false`: outside text notifies nobody. */
+export interface CardOptions {
+  clientId?: string;
+  mentions?: false;
+}
+
 export interface ToolContext {
   deps: AppDeps;
   workspaceId: string;
@@ -133,8 +139,17 @@ export interface ToolContext {
    * breaker open, no message from a person, failure): the person decides.
    */
   review(req: ReviewRequest): Promise<"allow" | "ask" | null>;
-  /** Asks in the conversation and waits (`paused_for_input`). null: it expired or the run stopped. */
-  ask(text: string, choices: string[]): Promise<{ answer: string; actorUserId: string } | null>;
+  /**
+   * Asks in the conversation and waits (`paused_for_input`). null: it expired or the run stopped. `to` is the person
+   * who answers (by default, the trigger's author); `toOwner`: the agent's owner answers, whoever owns it when the
+   * answer comes. `untrusted` names who wrote the text when it isn't the agent (an MCP server's question): the card
+   * then reaches the model as outside data.
+   */
+  ask(
+    text: string,
+    choices: string[],
+    opts?: { to?: string; toOwner?: true; untrusted?: string },
+  ): Promise<{ answer: string; actorUserId: string } | null>;
   /**
    * Records an action a person can undo; the receipt goes with the agent's next message. With `tx`, the action is
    * written in that transaction (the outbox's: the queued send and its receipt exist together or not at all).
@@ -150,7 +165,7 @@ export interface ToolContext {
     tx?: Tx,
   ): Promise<void>;
   /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
-  postCard(body: string, meta: MessageMeta): Promise<Message>;
+  postCard(body: string, meta: MessageMeta, opts?: CardOptions): Promise<Message>;
   /** Partial output of the running tool (the text so far); it becomes `run.tool_result`. */
   toolOutput(text: string): void;
 }
@@ -302,6 +317,8 @@ export interface ToolDef<I = unknown> {
 /** The plan a call runs under, as `runTool` hands it to `run`. */
 export interface PlannedCall {
   payload: unknown;
+  /** A person approved this call at the gate. */
+  approved?: boolean;
 }
 
 export const define = <I>(def: ToolDef<I>): ToolDef<unknown> => def as ToolDef<unknown>;
@@ -1182,7 +1199,7 @@ export async function runTool(
   let res: RanTool;
   let reached = false;
   try {
-    const out = await tool.run(ctx, input, { payload: plan.payload });
+    const out = await tool.run(ctx, input, { payload: plan.payload, approved: approvalId !== null });
     res =
       typeof out === "string"
         ? { content: out, isError: false }

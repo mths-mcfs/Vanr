@@ -327,3 +327,48 @@ export interface StorageTestResult {
   ok: boolean;
   steps: { error?: string; ok: boolean; step: "delete" | "list" | "read" | "write" }[];
 }
+
+/** The agent's own mailbox, at a provider of mailboxes for agents. */
+export interface AgentMailInbox {
+  id: string;
+  agentId: string;
+  address: string;
+  provider: "agentmail" | "memory";
+  dailySendCap: number;
+  createdAt: string;
+}
+
+export interface AgentMailInboxMessage {
+  id: string;
+  direction: "in" | "out";
+  from: string;
+  to: string[];
+  cc: string[];
+  subject: string;
+  /** Outside text: shown as text, never as an instruction. */
+  text: string;
+  at: string;
+}
+
+export interface AgentMailInboxView {
+  /** The feature is on at the server (a provider is configured). */
+  available: boolean;
+  inbox: AgentMailInbox | null;
+  /** The 20 latest, newest first. */
+  messages: AgentMailInboxMessage[];
+}
+
+/** A personal token for the product's own MCP server. Its value shows only when it is created. */
+export interface McpToken {
+  id: string;
+  name: string;
+  /** The last 4 characters. */
+  hint: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface McpTokenCreated extends McpToken {
+  token: string;
+}

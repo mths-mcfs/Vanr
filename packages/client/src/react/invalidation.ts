@@ -158,6 +158,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     keys: (p, ctx) => [ws(ctx)("listAgentEnvironmentDomains", { agentId: p.agentId }), ...messagesIn(ctx)],
   },
   "connector.scope": { keys: (_p, ctx) => [ws(ctx)("listConnectors"), ...messagesIn(ctx)] },
+  "connector.task": { keys: (_p, ctx) => messagesIn(ctx) },
 
   "live_view.frame": { none: LIVE_VIEW },
   "live_view.dialog": { none: LIVE_VIEW },

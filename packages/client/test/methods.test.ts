@@ -41,6 +41,15 @@ const EXTRAS: Record<string, string> = {
   approveDebateDestination:
     "creates a proposed destination on the host's approval (P28); the route came after the table",
   refuseDebateDestination: "refuses a proposed destination (P28); the route came after the table",
+  answerConnectorTask:
+    "answers the questions an MCP server asked during a tool call (P30); the route came after the table",
+  cancelConnectorTask: "cancels a long MCP task (P30); the route came after the table",
+  getAgentMailInbox: "the agent's own mailbox and its mail (P30); the route came after the table",
+  createAgentMailInbox: "creates the agent's own mailbox (P30); the route came after the table",
+  deleteAgentMailInbox: "removes the agent's own mailbox (P30); the route came after the table",
+  listMcpTokens: "the person's tokens for the product's MCP server (P30); the route came after the table",
+  createMcpToken: "creates a token for the product's MCP server (P30); the route came after the table",
+  revokeMcpToken: "revokes a token for the product's MCP server (P30); the route came after the table",
 };
 
 const rows: Row[] = table.methods;
