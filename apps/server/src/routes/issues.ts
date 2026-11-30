@@ -31,6 +31,7 @@ import {
   requireInScope,
   sessionsOfIssue,
   startSession,
+  updateAndStartSession,
 } from "../issue-sessions";
 import {
   addBlock,
@@ -342,19 +343,19 @@ export function registerIssues(app: Hono<AppEnv>) {
       change.assignee = null;
     if (rawFields !== undefined)
       change.fieldPatch = await checkFieldPatch(deps.db, me.workspaceId, rawFields);
-    const updated = await updateIssue(deps, row, change, me$(me));
-    // Ending the old sessions happens with the new one opening, under the issue's lock: an edit that lost a race
-    // to a newer delegation ends nothing of it.
-    if (delegate === null) await endSessionsIfUndelegated(deps, updated);
+    // A delegation commits with its session, in the edit's transaction: refused there (closed), nothing is saved.
     // The same agent already working on it (moved to the column again) keeps its session.
-    else if (agent)
-      await startSession(deps, {
-        issue: updated,
-        agent,
-        trigger: asked !== undefined ? "assign" : "column",
-        by: me,
-        keepOpen: !changesAgent,
-      });
+    const updated = agent
+      ? await updateAndStartSession(deps, row, change, me$(me), {
+          agent,
+          trigger: asked !== undefined ? "assign" : "column",
+          by: me,
+          keepOpen: !changesAgent,
+        })
+      : await updateIssue(deps, row, change, me$(me));
+    // Ending the old sessions happens under the issue's lock: an edit that lost a race to a newer delegation ends
+    // nothing of it.
+    if (delegate === null) await endSessionsIfUndelegated(deps, updated);
     return reply(c, me, updated);
   });
 
@@ -560,7 +561,7 @@ async function askAgent(
   if (current && closedStage(current.stage)) throw closedForAgent();
   const working = current?.stage === "todo" ? cols.find((x) => x.stage === "in_progress") : current;
   const delegation = rawDelegation !== undefined ? cleanDelegation(rawDelegation) : undefined;
-  const updated = await updateIssue(
+  return updateAndStartSession(
     deps,
     row,
     {
@@ -570,7 +571,6 @@ async function askAgent(
       ...(delegation !== undefined ? { delegation } : {}),
     },
     me$(me),
+    { agent, trigger: "ask", by: me },
   );
-  await startSession(deps, { issue: updated, agent, trigger: "ask", by: me });
-  return updated;
 }

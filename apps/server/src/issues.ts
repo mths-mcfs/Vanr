@@ -1100,6 +1100,8 @@ export async function updateIssue(
   row: IssueRow,
   change: IssueChange,
   by: ActorRef,
+  /** Runs in the edit's transaction, on the row as written and as it was: what it throws rolls the edit back. */
+  within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>,
 ): Promise<IssueRow> {
   const { db } = deps;
   const cols = await columnsOf(db, row.workspaceId);
@@ -1238,6 +1240,7 @@ export async function updateIssue(
           : "dismissed the triage suggestion",
       );
     if (events.length > 0) await tx.insert(issueTimeline).values(events);
+    if (within) await within(tx, next, current);
     return { before: current, updated: next, progress: moved };
   });
   if (progress) await notifyProgress(deps, updated, by, progress.from, progress.to);

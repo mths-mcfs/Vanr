@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueColumn, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { replaceGrants } from "../src/integrations/access";
 import { startSession } from "../src/issue-sessions";
 import type { RunningServer } from "../src/server";
@@ -267,11 +267,18 @@ describe("issues with an agent", () => {
         hold.release();
         await first;
         const sessions = await api(ana).sessions(issue.id);
-        // The newer one stands (open or already done); the older one never opened.
+        // The newer one stands (open or already done). The older one opened with its edit, so the newer one
+        // replaced it, and its stale brief was never posted.
         expect(
           sessions.filter((s) => s.state !== "canceled").map((s) => [s.agentId, s.brief?.objective]),
         ).toEqual([[lia, "newer instructions"]]);
-        expect(sessions.some((s) => s.reason === "replaced")).toBe(false);
+        const replaced = sessions.filter((s) => s.reason === "replaced");
+        expect(replaced.map((s) => s.brief?.objective)).toEqual(["older instructions"]);
+        const posted = await server.deps.db
+          .select({ id: schema.messages.id })
+          .from(schema.messages)
+          .where(sql`${schema.messages.meta}->'workedIssue'->>'sessionId' = ${replaced[0]?.id ?? ""}`);
+        expect(posted.length).toBe(0);
       }
       await settle(server);
     },

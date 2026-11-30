@@ -633,50 +633,80 @@ describe("one conversation, one admission", () => {
   );
 
   test(
-    "an ask in flight when the issue is closed or canceled opens no session and calls no model",
+    "an ask or a delegating edit raced by a close or a cancel saves nothing, opens no session and calls no model",
     async () => {
-      for (const stage of ["done", "canceled"] as const) {
-        const { ana, workspaceId, lia } = await dmTeam(server);
-        const title = `closed while asked, ${stage}`;
-        const path = `${ws(workspaceId)}/issues`;
-        const issue = (await call(ana, "POST", path, { title })).body;
-        const cols = (await call(ana, "GET", `${ws(workspaceId)}/issue-columns`)).body.columns as Any[];
-        const closing = cols.find((c) => c.stage === stage);
-        // The ask is held right before the session's transaction, after its own edit is saved.
-        const reached = gate();
-        const release = gate();
-        const real = server.deps.db;
-        server.deps.db = new Proxy(real, {
-          get(target, prop) {
-            const value = Reflect.get(target, prop, target);
-            if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
-            return async (fn: Any, ...rest: unknown[]) => {
-              if (String(fn).includes("issue-session:") && String(fn).includes("keepOpen")) {
-                reached.open();
-                await release.opened;
-              }
-              return value.call(target, fn, ...rest);
-            };
-          },
-        });
-        const asking = call(ana, "POST", `${path}/${issue.id}/ask-agent`, { agentId: lia.id });
-        let close = 0;
-        try {
-          await reached.opened;
-          close = (await call(ana, "PATCH", `${path}/${issue.id}`, { columnId: closing.id })).status;
-        } finally {
-          release.open();
-          server.deps.db = real;
+      for (const stage of ["done", "canceled"] as const)
+        for (const via of ["ask", "edit"] as const) {
+          const { ana, workspaceId, general, lia } = await dmTeam(server);
+          const title = `closed while asked, ${stage} by ${via}`;
+          const path = `${ws(workspaceId)}/issues`;
+          const issue = (await call(ana, "POST", path, { title })).body;
+          const cols = (await call(ana, "GET", `${ws(workspaceId)}/issue-columns`)).body.columns as Any[];
+          const closing = cols.find((c) => c.stage === stage);
+          // The edit replaces a delegate whose session already ran; the ask delegates the first time.
+          let asked = lia;
+          if (via === "edit") {
+            await call(ana, "POST", `${path}/${issue.id}/ask-agent`, { agentId: lia.id });
+            await waitFor(async () => (await sessionsOf(server, issue.id))[0]?.state === "complete");
+            asked = await seedAgent(server, workspaceId, ana, `rex${n}`, [general]);
+          }
+          const before = (await call(ana, "GET", `${path}/seq/${issue.number}`)).body;
+          // Held right before the edit's transaction, after the route read the issue open.
+          const reached = gate();
+          const release = gate();
+          let held = false;
+          const real = server.deps.db;
+          server.deps.db = new Proxy(real, {
+            get(target, prop) {
+              const value = Reflect.get(target, prop, target);
+              if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+              return async (fn: Any, ...rest: unknown[]) => {
+                if (!held && String(fn).includes("refuseParentCycle")) {
+                  held = true;
+                  reached.open();
+                  await release.opened;
+                }
+                return value.call(target, fn, ...rest);
+              };
+            },
+          });
+          const asking =
+            via === "ask"
+              ? call(ana, "POST", `${path}/${issue.id}/ask-agent`, { agentId: lia.id })
+              : call(ana, "PATCH", `${path}/${issue.id}`, {
+                  title: `${title}, renamed`,
+                  delegate: { type: "agent", id: asked.id },
+                });
+          let close = 0;
+          try {
+            await reached.opened;
+            close = (await call(ana, "PATCH", `${path}/${issue.id}`, { columnId: closing.id })).status;
+          } finally {
+            release.open();
+            server.deps.db = real;
+          }
+          const answer = await asking;
+          await settle(server);
+          const after = (await call(ana, "GET", `${path}/seq/${issue.number}`)).body;
+          const sessions = await sessionsOf(server, issue.id);
+          expect({
+            close,
+            answer: [answer.status, answer.body?.error?.code],
+            title: after.title,
+            delegate: after.delegate?.id ?? null,
+            column: after.columnId,
+            opened: sessions.filter((x) => x.agentId === asked.id && x.state !== "complete").length,
+            modelSaw: model.seen.some((text) => text.includes(via === "ask" ? title : `${title}, renamed`)),
+          }).toEqual({
+            close: 200,
+            answer: [409, "issue.closed"],
+            title: before.title,
+            delegate: before.delegate?.id ?? null,
+            column: closing.id,
+            opened: 0,
+            modelSaw: false,
+          });
         }
-        const asked = await asking;
-        await settle(server);
-        expect({
-          close,
-          ask: [asked.status, asked.body?.error?.code],
-          sessions: (await sessionsOf(server, issue.id)).length,
-          modelSaw: model.seen.some((text) => text.includes(title)),
-        }).toEqual({ close: 200, ask: [409, "issue.closed"], sessions: 0, modelSaw: false });
-      }
     },
     SERVER_TEST_MS,
   );
