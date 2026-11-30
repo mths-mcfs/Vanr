@@ -14,7 +14,7 @@ import { guardedFetch, type NetPolicy } from "./net";
 
 export const MCP_PROTOCOL = "2025-06-18";
 export const MCP_MODERN = "2026-07-28";
-export const TASKS_EXTENSION = "io.modelcontextprotocol/tasks";
+const TASKS_EXTENSION = "io.modelcontextprotocol/tasks";
 const CLIENT_INFO = { name: `${PRODUCT.slug}-server`, version: "1.0.0" };
 /** What this client fulfils: form questions (they become a card) and long tasks. */
 const CLIENT_CAPABILITIES = { elicitation: { form: {} }, extensions: { [TASKS_EXTENSION]: {} } };
@@ -91,7 +91,6 @@ export interface McpCallResult {
 
 /** A request from the server to the client inside `inputRequests` (MRTR). Only the form is fulfilled. */
 const inputRequestSchema = z.object({ method: z.string(), params: z.unknown().optional() });
-export type McpInputRequest = z.infer<typeof inputRequestSchema>;
 const inputRequestsSchema = z.record(z.string().max(200), inputRequestSchema);
 export type McpInputRequests = z.infer<typeof inputRequestsSchema>;
 /** The answer to each request, under the same key (`ElicitResult`: accept with content, decline or cancel). */

@@ -6,17 +6,17 @@
 import type { schema } from "@vanr/engine/db";
 import type { McpInputRequests, McpInputResponses } from "./mcp";
 
-export const MAX_FIELDS = 5;
-export const MAX_CHOICES = 6;
+const MAX_FIELDS = 5;
+const MAX_CHOICES = 6;
 const MAX_TEXT = 2000;
 /** The server doesn't speak the reader's language: the yes/no options are the product's default. */
-export const YES = "Yes";
-export const NO = "No";
+const YES = "Yes";
+const NO = "No";
 const YES_WORDS = new Set(["yes", "y", "true", "confirm", "sim", "s"]);
 const NO_WORDS = new Set(["no", "n", "false", "decline", "não", "nao"]);
 
-export type FormField = schema.StoredFormField;
-export type FieldKind = FormField["kind"];
+type FormField = schema.StoredFormField;
+type FieldKind = FormField["kind"];
 /** A form `elicitation/create`, as the screen and the card show it. */
 export type InputForm = schema.StoredInputForm;
 
@@ -78,7 +78,7 @@ export function formsOf(requests: McpInputRequests): Forms {
 }
 
 /** Turns a text answer into the field's value; undefined when it doesn't fit. */
-export function parseValue(field: FormField, raw: unknown): unknown {
+function parseValue(field: FormField, raw: unknown): unknown {
   if (field.kind === "boolean") {
     if (typeof raw === "boolean") return raw;
     const w = String(raw ?? "")

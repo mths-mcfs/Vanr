@@ -8,8 +8,7 @@
 // card, which the person who asked answers (`tasks/update`), or the agent's owner when no person started the run;
 // that person, or whoever configures or manages agents, cancels.
 
-import type { ConnectorTaskCard, ConnectorTaskInput } from "@vanr/contract";
-import { can } from "@vanr/contract";
+import { type ConnectorTaskCard, type ConnectorTaskInput, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
@@ -27,7 +26,7 @@ import { McpAuthRequired, type McpClient, type McpInputResponses, type McpTask }
 const { connectorTasks, connections, messages, channels, runs, agents } = schema;
 /** A run that may still be waiting for the answer to a question. */
 const LIVE_RUN = ["queued", "running", "paused_for_input", "paused_for_approval"] as const;
-export type ConnectorTaskRow = typeof connectorTasks.$inferSelect;
+type ConnectorTaskRow = typeof connectorTasks.$inferSelect;
 type Status = schema.ConnectorTaskStatus;
 
 const BATCH = 10;
@@ -38,7 +37,7 @@ const RESULT_MAX = 2000;
 const OPEN: Status[] = ["working", "input_required"];
 
 /** The polling interval: what the server asks for, between 10 ms and 1 minute. */
-export const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
+const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
 const after = (now: Date, ms: number) => new Date(now.getTime() + ms);
 
 /** Who answers the task's questions: the person who asked, or the agent's owner when no person started the run. */
@@ -51,7 +50,7 @@ async function answererOf(deps: AppDeps, row: ConnectorTaskRow): Promise<string 
   return agent?.ownerUserId ?? null;
 }
 
-export function cardOf(row: ConnectorTaskRow, answerer: string | null): ConnectorTaskCard {
+function cardOf(row: ConnectorTaskRow, answerer: string | null): ConnectorTaskCard {
   return {
     taskId: row.id,
     connectionId: row.connectionId,
@@ -182,7 +181,7 @@ export async function followTask(
           leaseUntil: null,
         });
         if (!row) return gone(title);
-        if (row.messageId) await refreshCard(deps, row);
+        await refreshCard(deps, row);
         if (task.status === "completed")
           return { content: task.result?.text || "(empty result)", isError: row.isError };
         return { content: `${title} ${task.status}: ${resultText(task)}`, isError: true };

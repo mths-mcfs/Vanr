@@ -19,16 +19,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { agentInWorkspace, channelViewer, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, type Ctx, requireUser, type WorkspaceMember } from "../context";
-import {
-  errorBody,
-  forbidden,
-  HttpError,
-  notFound,
-  param,
-  readBodyText,
-  readJson,
-  unauthorized,
-} from "../http";
+import { errorBody, forbidden, notFound, param, readBodyText, readJson, unauthorized } from "../http";
 import {
   accessView,
   activeConnections,
@@ -304,8 +295,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // The extra scope step: the workspace authorizes what the service asked for (a workspace account: `configure`;
-  // an agent's own account: whoever edits the agent).
   // ---- connectors' long tasks (the MCP Tasks extension) ----
 
   app.post(`${WORKSPACE}/connector-tasks/:taskId/input`, async (c) => {
@@ -335,13 +324,7 @@ export function registerConnectors(app: Hono<AppEnv>) {
   // The mailbox provider's webhook (AgentMail signs in the Svix format; the Standard Webhooks `webhook-*` headers
   // are taken too). No session: the signature is the only credential.
   app.post("/api/v1/hooks/agent-mail", async (c) => {
-    let raw: string;
-    try {
-      raw = await readBodyText(c.req.raw, MAX_INBOX_WEBHOOK_BODY);
-    } catch (err) {
-      if (err instanceof HttpError) return c.json(errorBody(err.code, err.message), err.status);
-      throw err;
-    }
+    const raw = await readBodyText(c.req.raw, MAX_INBOX_WEBHOOK_BODY);
     const header = (name: string) => c.req.header(`svix-${name}`) ?? c.req.header(`webhook-${name}`);
     const out = await receiveInboxWebhook(
       c.get("deps"),
@@ -351,6 +334,8 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return out.status === 200 ? c.json(out.body) : c.json(errorBody(out.code, out.message), out.status);
   });
 
+  // The extra scope step: the workspace authorizes what the service asked for (a workspace account: `configure`;
+  // an agent's own account: whoever edits the agent).
   app.post(`${WORKSPACE}/connectors/:connectorId/scope`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");

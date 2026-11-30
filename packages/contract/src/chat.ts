@@ -93,7 +93,6 @@ export interface ReplyRef {
   threadId: string | null;
 }
 
-/** Meta keys that render as cards. The card reads the state of the entity it points to. */
 /** A field of a form an outside service asked for (MCP `elicitation/create`). */
 export interface ConnectorFormField {
   key: string;
@@ -145,6 +144,7 @@ export interface ConnectorTaskInput {
   >;
 }
 
+/** Meta keys that render as cards. The card reads the state of the entity it points to. */
 export interface MessageMeta {
   replyTo?: ReplyRef;
   files?: FileRef[];

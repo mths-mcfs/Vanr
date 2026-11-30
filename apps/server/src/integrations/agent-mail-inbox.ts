@@ -13,7 +13,6 @@ import type { Preview } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import type { AgentRow } from "../agents";
 import { agentInWorkspace, requireAgentEditor } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { HttpError, notFound } from "../http";
@@ -144,7 +143,7 @@ function agentMailProvider(
 }
 
 /** The configured provider, or null when the feature is off. */
-export function inboxProvider(deps: AppDeps): InboxProvider | null {
+function inboxProvider(deps: AppDeps): InboxProvider | null {
   const cfg = deps.config.integrations.agentInbox;
   if (!cfg) return null;
   return cfg.provider === "memory" ? memoryProvider(cfg.webhookSecret) : agentMailProvider(deps, cfg);
@@ -510,9 +509,7 @@ const inboxSend = define({
 });
 
 /** The mailbox's tools, only for an agent that has one, and as the run's channel leaves it. */
-export async function inboxToolsFor(
-  run: InboxRun & { agent: Pick<AgentRow, "id"> },
-): Promise<ToolDef<unknown>[]> {
+export async function inboxToolsFor(run: InboxRun): Promise<ToolDef<unknown>[]> {
   if (!inboxProvider(run.deps)) return [];
   const found = await boxIn(run);
   if (!found) return [];

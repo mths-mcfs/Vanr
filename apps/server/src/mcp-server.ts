@@ -16,14 +16,14 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { HttpError, notFound } from "./http";
 import { issueNumberSeenBy } from "./issues";
 import { shownBody } from "./messages";
-import { ISSUE_SEQ_MAX } from "./routes/issues";
+import { ISSUE_SEQ_MAX, issueSeq } from "./routes/issues";
 import { readableChannelIds, searchAs, toApiHit } from "./routes/search";
 import { pageBySlug, viewerOf } from "./wiki";
 
 const { mcpTokens, members, channels, messages } = schema;
 
 /** A new token's lifetime; renewing is creating another. */
-export const MCP_TOKEN_DAYS = 90;
+const MCP_TOKEN_DAYS = 90;
 /** Live tokens per person and workspace. */
 export const MCP_TOKENS_MAX = 10;
 const PREFIX = `${PRODUCT.slug}mcp_`;
@@ -300,7 +300,7 @@ async function fetchItem(deps: AppDeps, me: WorkspaceMember, kind: "message" | "
     return cut(`# ${page.title}\n\n${page.body}`);
   }
   const raw = id.replace(/^#/, "");
-  if (!/^[1-9][0-9]{0,9}$/.test(raw) || Number(raw) > ISSUE_SEQ_MAX) throw missing();
+  if (!issueSeq.test(raw) || Number(raw) > ISSUE_SEQ_MAX) throw missing();
   const number = Number(raw);
   const issue = await orMissing(
     issueNumberSeenBy(db, { workspaceId: me.workspaceId, userId: me.userId }, number),

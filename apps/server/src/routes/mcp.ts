@@ -3,7 +3,7 @@
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../context";
-import { errorBody, HttpError, param, readBodyText, readJson } from "../http";
+import { errorBody, param, readBodyText, readJson } from "../http";
 import { createMcpToken, handleMcp, listMcpTokens, memberForToken, revokeMcpToken } from "../mcp-server";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -31,13 +31,7 @@ export function registerMcp(app: Hono<AppEnv>) {
       c.header("WWW-Authenticate", 'Bearer realm="mcp"');
       return c.json(errorBody("unauthorized", "Missing or invalid token"), 401);
     }
-    let raw: string;
-    try {
-      raw = await readBodyText(c.req.raw, MAX_BODY);
-    } catch (err) {
-      if (err instanceof HttpError) return c.json(errorBody(err.code, err.message), err.status);
-      throw err;
-    }
+    const raw = await readBodyText(c.req.raw, MAX_BODY);
     let body: unknown;
     try {
       body = JSON.parse(raw);
