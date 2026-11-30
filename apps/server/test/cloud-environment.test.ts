@@ -171,11 +171,17 @@ describe("the cloud environment", () => {
       });
       expect((await t.ask("execute_code", { command: "echo one" })).isError).toBe(false);
       const id = await machineOf(t.lia.id);
-      // A command every 5 minutes keeps the machine on; at 15 the budget runs out.
-      for (let i = 0; i < 3; i++) {
+      // A command every 5 minutes keeps the machine on. At 10, with less left than the idle time, the machine
+      // pauses when the command ends, and a command that runs through the last 5 minutes uses them up.
+      for (let i = 0; i < 2; i++) {
         clock += 5 * MIN;
         await t.ask("execute_code", { command: "true" });
       }
+      expect(cloud.stateOf(id)).toBe("paused");
+      const last = t.ask("execute_code", { command: "sleep 0.5" });
+      await Bun.sleep(200);
+      clock += 5 * MIN;
+      await last;
       const out = await t.ask("execute_code", { command: "echo no > x.txt" });
       expect(out).toEqual({ result: expect.stringContaining("this month's 15 minutes"), isError: true });
       expect(existsSync(cloud.local(id, "x.txt"))).toBe(false);
@@ -184,9 +190,10 @@ describe("the cloud environment", () => {
       // Back to the workspace's default (600): it runs again. A day's limit of 20: refused for the day, back tomorrow.
       await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: null });
       await t.settings({ minutesPerDay: 20 });
-      expect((await t.ask("execute_code", { command: "echo two" })).isError).toBe(false);
+      const two = t.ask("execute_code", { command: "sleep 0.5; echo two" });
+      await Bun.sleep(200);
       clock += 6 * MIN;
-      await t.ask("execute_code", { command: "true" });
+      expect((await two).isError).toBe(false);
       expect((await t.ask("execute_code", { command: "echo three" })).result).toContain("today's 20 minutes");
       clock = Date.parse("2026-10-24T08:00:00.000Z");
       expect((await t.ask("execute_code", { command: "echo four" })).result).toContain("four");
@@ -272,7 +279,9 @@ describe("the cloud environment, review attacks", () => {
       const id = await machineOf(t.lia.id);
       cloud.refusing.add("kill");
       try {
-        expect((await call(t.ana, "DELETE", t.env)).status).toBe(204);
+        const refused = await call(t.ana, "DELETE", t.env);
+        expect(refused.status).toBe(502);
+        expect(refused.body).toMatchObject({ error: { code: "sandbox.not_closed" } });
       } finally {
         cloud.refusing.delete("kill");
       }
@@ -295,7 +304,8 @@ describe("the cloud environment, review attacks", () => {
       cloud.refusing.add("pause");
       try {
         clock += 2 * MIN;
-        await call(t.ana, "POST", `${t.env}/stop`);
+        // Stopped all the same (no op starts), but the answer says the pause didn't happen.
+        expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(502);
       } finally {
         cloud.refusing.delete("pause");
       }
@@ -317,6 +327,51 @@ describe("the cloud environment, review attacks", () => {
       await expect(exec(t, "echo late")).rejects.toThrow("environment_start");
       await call(t.ana, "POST", `${t.env}/start`);
       expect((await exec(t, "echo back")).stdout).toContain("back");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a stop that comes while the machine is opening pauses it once it has its id",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      let open = () => {};
+      cloud.creating = new Promise((r) => {
+        open = r;
+      });
+      try {
+        const op = exec(t, "true");
+        await Bun.sleep(50);
+        const stop = call(t.ana, "POST", `${t.env}/stop`);
+        await Bun.sleep(50);
+        open();
+        await Promise.allSettled([op]);
+        expect((await stop).status).toBe(200);
+      } finally {
+        cloud.creating = null;
+      }
+      const id = await machineOf(t.lia.id);
+      expect(cloud.stateOf(id)).toBe("paused");
+      expect((await t.usage()).state).toBe("paused");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an op that ends with less of the budget left than the idle time pauses the machine",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await call(t.ana, "PUT", `${t.env}/cloud`, { monthlyMinutes: 5 });
+      await exec(t, "true");
+      const id = await machineOf(t.lia.id);
+      expect(cloud.stateOf(id)).toBe("paused");
+      expect((await t.usage()).state).toBe("paused");
+      // The next op starts it again while there is budget.
+      expect((await exec(t, "echo again")).stdout).toContain("again");
     },
     SERVER_TEST_MS,
   );

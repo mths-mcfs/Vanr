@@ -148,12 +148,26 @@ async function used(deps: AppDeps, row: EnvironmentRow | undefined, agentId: str
  * Pauses or deletes the machine and, once the provider confirmed it, closes the open session and charges up to now.
  * When the provider refuses (or the installation has none now), nothing is forgotten: the session keeps counting
  * until the machine's own idle pause, and a machine that wasn't deleted keeps its id, so the next close tries again.
- * Returns whether the provider confirmed.
+ * In the agent's turn with the admissions: a machine an op is opening is closed once it has its id, and the
+ * decision reads the environment again there (a delete skips an agent back on the cloud, a pause one started
+ * again). Returns whether the machine is closed.
  */
-export async function closeCloud(deps: AppDeps, agentId: string, how: "pause" | "kill"): Promise<boolean> {
-  const [row] = await deps.db.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId));
-  if (!row?.cloudSandboxId) return true;
+export function closeCloud(deps: AppDeps, agentId: string, how: "pause" | "kill"): Promise<boolean> {
+  return oneAtATime(agentId, async () => {
+    const [row] = await deps.db
+      .select()
+      .from(agentEnvironments)
+      .where(eq(agentEnvironments.agentId, agentId));
+    if (!row?.cloudSandboxId) return true;
+    if (how === "kill" ? row.cloud : row.status !== "stopped") return true;
+    return closeNow(deps, row, how);
+  });
+}
+
+async function closeNow(deps: AppDeps, row: EnvironmentRow, how: "pause" | "kill"): Promise<boolean> {
+  const { agentId } = row;
   const id = row.cloudSandboxId;
+  if (!id) return true;
   const done = deps.cloud
     ? await (how === "pause" ? deps.cloud.pause(id) : deps.cloud.kill(id)).then(
         () => true,
@@ -200,8 +214,9 @@ export async function cloudUsageOf(
 }
 
 /**
- * Opening the session (checking the limit, starting or creating the machine) is one at a time per agent, in this
- * process: two calls at once without an open session would create two machines, one left running with no owner.
+ * Opening the session (checking the limit, starting or creating the machine), closing it and an op's end are one at
+ * a time per agent, in this process: two calls at once without an open session would create two machines, one left
+ * running with no owner, and a close that read the id before an open wrote it would leave that machine on.
  */
 const opening = new Map<string, Promise<unknown>>();
 async function oneAtATime<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
@@ -230,7 +245,7 @@ async function withCloud<T>(
   const provider = deps.cloud;
   if (!provider) throw new ToolInputError("This installation has no cloud environment.");
   const { workspaceId, agentId } = input;
-  const { id, note, idleMs } = await oneAtATime(agentId, async () => {
+  const { id, note } = await oneAtATime(agentId, async () => {
     const limits = await cloudLimits(deps, workspaceId, agentId);
     const idleMs = limits.idleMinutes * MIN;
     const [found] = await deps.db
@@ -247,7 +262,7 @@ async function withCloud<T>(
     const monthly = u.month >= limits.monthlyMinutes * 60;
     if (monthly || u.day >= limits.dailyMinutes * 60) {
       // An op still running keeps its machine: the idle pause comes after it ends.
-      if (row.cloudSince && !busy(agentId)) await closeCloud(deps, agentId, "pause");
+      if (row.cloudSince && !busy(agentId)) await closeNow(deps, row, "pause");
       throw new ToolInputError(
         monthly
           ? `Your cloud environment used this month's ${limits.monthlyMinutes} minutes. Tell the person; whoever edits you can raise it in your environment settings.`
@@ -282,23 +297,47 @@ async function withCloud<T>(
     await provider.setNetwork(id, network);
     // Counts the op before letting go of the turn: whoever comes next doesn't close the session as idle mid-op.
     inflight.set(agentId, (inflight.get(agentId) ?? 0) + 1);
-    return { id, note, idleMs };
+    return { id, note };
   });
   try {
     return { data: await fn(provider, id), note };
   } finally {
-    const left = (inflight.get(agentId) ?? 1) - 1;
-    if (left > 0) inflight.set(agentId, left);
-    else {
-      inflight.delete(agentId);
-      deadlines.delete(agentId);
-    }
-    await deps.db
-      .update(agentEnvironments)
-      .set({ cloudSeenAt: deps.now() })
-      .where(eq(agentEnvironments.agentId, agentId));
-    if (left === 0) await provider.keepAlive(id, idleMs).catch(() => {});
+    // In the agent's turn: an op admitted meanwhile sets its own deadline after this one, not before.
+    await oneAtATime(agentId, () => endOp(deps, provider, { workspaceId, agentId, id })).catch((err) =>
+      log.warn("cloud.end_failed", { err, agentId }),
+    );
   }
+}
+
+/**
+ * The end of an op: the last one moves the automatic pause back to the idle time, never past what is left of the
+ * day's limit or the month's budget. With less left than that, the machine pauses now, so the bill stops there.
+ */
+async function endOp(
+  deps: AppDeps,
+  provider: ComputerProvider,
+  input: { workspaceId: string; agentId: string; id: string },
+) {
+  const { workspaceId, agentId, id } = input;
+  const left = (inflight.get(agentId) ?? 1) - 1;
+  if (left > 0) inflight.set(agentId, left);
+  else {
+    inflight.delete(agentId);
+    deadlines.delete(agentId);
+  }
+  await deps.db
+    .update(agentEnvironments)
+    .set({ cloudSeenAt: deps.now() })
+    .where(eq(agentEnvironments.agentId, agentId));
+  if (left > 0) return;
+  const limits = await cloudLimits(deps, workspaceId, agentId);
+  const idleMs = limits.idleMinutes * MIN;
+  const [row] = await deps.db.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId));
+  if (!row?.cloudSince || row.cloudSandboxId !== id) return;
+  const u = await used(deps, row, agentId);
+  const leftMs = Math.min(limits.monthlyMinutes * 60 - u.month, limits.dailyMinutes * 60 - u.day) * 1000;
+  if (leftMs < idleMs) await closeNow(deps, row, "pause");
+  else await provider.keepAlive(id, idleMs).catch(() => {});
 }
 
 /** A file or command op on the agent's machine (the same ones a paired runner takes). */

@@ -274,6 +274,7 @@ export const SERVER_ERROR_CODES = [
   "runner.outdated",
   "runner.pairing_busy",
   "runner.pairing_invalid",
+  "sandbox.not_closed",
   "sandbox.not_set_up",
   "sandbox_not_ready",
   "search.ask_limit",

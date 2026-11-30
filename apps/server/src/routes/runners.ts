@@ -60,6 +60,13 @@ const {
 
 const offline = () => conflict("runner.offline", "The runner is offline");
 
+/** The change is saved, but the cloud machine didn't confirm closing: it may still be on. Repeating retries it. */
+const notClosed = (how: "paused" | "deleted") =>
+  new HttpError(
+    502,
+    "sandbox.not_closed",
+    `Saved, but the cloud machine could not be ${how}. Try again in a moment.`,
+  );
 export function runnerError(err: unknown): never {
   if (err instanceof RunnerCallError) {
     if (err.code === "offline") throw offline();
@@ -536,7 +543,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     // Stopped first, so an op waiting to start refuses; then, on the cloud, the machine pauses (its files stay)
     // and stops counting minutes.
     const stopped = await setStatus(deps, me.workspaceId, agent.id, "stopped");
-    await closeCloud(deps, agent.id, "pause");
+    if (!(await closeCloud(deps, agent.id, "pause"))) throw notClosed("paused");
     return c.json(stopped);
   });
 
@@ -547,11 +554,12 @@ export function registerRunners(app: Hono<AppEnv>) {
     requireAgentEditor(me, agent);
     const previous = await setAgentRunner(deps, agent.id, null);
     // Swapping the cloud for nothing deletes the machine: nobody pays for a forgotten one.
-    await closeCloud(deps, agent.id, "kill");
+    const closed = await closeCloud(deps, agent.id, "kill");
     await setStatus(deps, me.workspaceId, agent.id, "none");
     if (previous) {
       await pushAgents(deps, previous);
     }
+    if (!closed) throw notClosed("deleted");
     return c.body(null, 204);
   });
 
@@ -586,11 +594,12 @@ export function registerRunners(app: Hono<AppEnv>) {
     }
     const previous = await setAgentRunner(deps, agent.id, runnerId);
     // Swapping the cloud for a runner (or for nothing) deletes the machine: nobody pays for a forgotten one.
-    await closeCloud(deps, agent.id, "kill");
+    const closed = await closeCloud(deps, agent.id, "kill");
     const target = await targetOf(deps, runnerId);
     // The same shape as every `environment.updated`: the agent's page updates the card without fetching.
     await emitEnvironment(deps, me.workspaceId, agent.id);
     for (const id of new Set([previous, runnerId])) if (id) await pushAgents(deps, id);
+    if (!closed) throw notClosed("deleted");
     const out: EnvironmentTarget = target ?? { kind: "cloud", runnerId: null, name: null, online: false };
     return c.json(out);
   });

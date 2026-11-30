@@ -88,9 +88,11 @@ interface PolicyAsk {
 
 /** Refused by a "deny" rule: the model reads this and doesn't try again the same way. */
 export const deniedText = (v: Verdict & { kind: "deny" }) =>
-  v.rule.kind === "command"
-    ? `Not run: a rule on your environment refuses commands that start with "${v.rule.prefix}". Do not try another way to do the same thing; tell the person if it is needed.`
-    : `Not written: a rule on your environment refuses writing under "${v.rule.prefix}". Tell the person if it is needed.`;
+  v.cut
+    ? "Not run: the command is too long or too deeply nested to check against the rules on your environment. Split it into smaller commands."
+    : v.rule.kind === "command"
+      ? `Not run: a rule on your environment refuses commands that start with "${v.rule.prefix}". Do not try another way to do the same thing; tell the person if it is needed.`
+      : `Not written: a rule on your environment refuses writing under "${v.rule.prefix}". Tell the person if it is needed.`;
 
 /** The verdict in the tool's plan: K3 for deleting, `ask` for the rest that asks, nothing to run. */
 export function planFields(v: Verdict & { kind: "ask" | "run" }): {

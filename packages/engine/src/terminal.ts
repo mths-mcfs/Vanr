@@ -18,37 +18,52 @@ const CSI = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 const ESC2 = /\x1b(?:[()*+][0-9A-Za-z]|[ -/]*[0-~])/g;
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: reading escape sequences is the point
-const ERASE_LINE = /(?:\x1b\[|\x9b)([012]?)K/g;
-/** Marks for "erase to the end", "erase to the cursor" and "erase the line", in the private use area. */
-const ERASE = ["\uE000", "\uE001", "\uE002"] as const;
+const ERASE_LINE = /(?:\x1b\[|\x9b)([012]?)K/;
 
 /**
  * A PTY transcript as text: strips escape sequences (color, cursor, title, link) and applies `\r` (back to
- * the start of the line, writing over it) and `\b` (back one character). Linear in the input's size; the
- * result is never longer than it.
+ * the start of the line, writing over it), `\b` (back one character) and erasing in the line (`ESC[K`,
+ * `ESC[1K`, `ESC[2K`). Linear in the input's size; the result is never longer than it.
  */
 export function plainTerminal(raw: string): string {
-  // Erasing in the line (`ESC[K`, `ESC[1K`, `ESC[2K`) changes what shows: kept as a mark until the cells apply it.
-  const text = raw
-    .replace(OSC, "")
-    .replace(STRING_SEQ, "")
-    .replace(ERASE_LINE, (_, n: string) => ERASE[n === "" ? 0 : Number(n)] ?? "")
-    .replace(CSI, "")
-    .replace(ESC2, "");
+  // Split on the erases (the captured mode sits at the odd indexes), so no character of the text stands for one.
+  const parts = raw.replace(OSC, "").replace(STRING_SEQ, "").split(ERASE_LINE);
   const out: string[] = [];
-  for (const line of text.split("\n")) {
-    let cells: string[] = [];
-    let cursor = 0;
-    for (const ch of line) {
-      if (ch === "\r") cursor = 0;
-      else if (ch === "\b") cursor = Math.max(0, cursor - 1);
-      else if (ch === ERASE[0]) cells.length = Math.min(cells.length, cursor);
-      else if (ch === ERASE[1]) for (let k = 0; k < cursor; k++) cells[k] = " ";
-      else if (ch === ERASE[2]) cells = Array.from({ length: cursor }, () => " ");
-      else if (ch === "\t" || !control(ch)) cells[cursor++] = ch;
+  let cells: string[] = [];
+  let cursor = 0;
+  // The first `blank` cells are already spaces: an erase only fills from there, so repeating one costs nothing.
+  let blank = 0;
+  const fill = (end: number) => {
+    for (let k = blank; k < end; k++) cells[k] = " ";
+    blank = Math.max(blank, end);
+  };
+  const cut = (at: number) => {
+    cells.length = Math.min(cells.length, at);
+    blank = Math.min(blank, cells.length);
+  };
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      // 0: from the cursor to the end; 1: from the start through the cursor; 2: the whole line.
+      if (part === "1") fill(cursor + 1);
+      else cut(cursor);
+      if (part === "2") fill(cursor);
+      return;
     }
-    out.push(cells.join("").trimEnd());
-  }
+    for (const ch of part.replace(CSI, "").replace(ESC2, "")) {
+      if (ch === "\n") {
+        out.push(cells.join("").trimEnd());
+        cells = [];
+        cursor = 0;
+        blank = 0;
+      } else if (ch === "\r") cursor = 0;
+      else if (ch === "\b") cursor = Math.max(0, cursor - 1);
+      else if (ch === "\t" || !control(ch)) {
+        if (cursor < blank) blank = cursor;
+        cells[cursor++] = ch;
+      }
+    }
+  });
+  out.push(cells.join("").trimEnd());
   return out.join("\n");
 }
 

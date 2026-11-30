@@ -216,9 +216,12 @@ const WRITES: Record<string, How> = {
     books: "last use, from a tool runTool let through",
   },
   "runners/cloud-tools.ts setEnvironment: insert(agentEnvironments)": { locked: "lockActiveAgent to start" },
-  "runners/cloud.ts closeCloud: update(agentEnvironments)": { ends: "pauses or deletes the cloud machine" },
+  "runners/cloud.ts closeNow: update(agentEnvironments)": { ends: "pauses or deletes the cloud machine" },
   "runners/cloud.ts closeSession: update(agentEnvironments)": {
     books: "closes and charges a session's minutes",
+  },
+  "runners/cloud.ts endOp: update(agentEnvironments)": {
+    books: "the machine's last use, at the end of an op runTool let through",
   },
   "runners/cloud.ts withCloud: update(agentEnvironments)": {
     books: "the machine and its session, from a tool runTool let through",

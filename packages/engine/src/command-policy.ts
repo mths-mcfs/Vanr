@@ -35,7 +35,8 @@ export interface CommandFacts {
 export type AskWhy = "delete" | "opaque" | "rule" | "manual" | "unsandboxed";
 
 export type Verdict =
-  | { kind: "deny"; rule: CommandRule }
+  /** `cut`: the analysis stopped before the end, so a deny rule may match a command it didn't read. */
+  | { kind: "deny"; rule: CommandRule; cut?: true }
   | { kind: "ask"; why: AskWhy[]; deletes: string[]; opaque: string[] }
   | { kind: "run"; by: "auto" | "skip" | "rule" };
 
@@ -729,8 +730,13 @@ const ruleFor = (rules: readonly CommandRule[], kind: CommandRuleKind, action: C
 export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   const facts = analyzeCommand(command);
   const { rules, mode } = policy;
-  for (const r of ruleFor(rules, "command", "deny"))
+  const denying = ruleFor(rules, "command", "deny");
+  for (const r of denying)
     if (facts.commands.some((c) => commandMatches(c, r.prefix))) return { kind: "deny", rule: r };
+  // A command the analysis didn't read to its end may hide a denied one after the cut: with a deny rule, refused.
+  const cut = facts.opaque.some((o) => INCOMPLETE.includes(o));
+  const [anyDeny] = denying;
+  if (cut && anyDeny) return { kind: "deny", rule: anyDeny, cut: true };
   const ask = (why: AskWhy[]): Verdict => ({
     kind: "ask",
     why,
@@ -740,9 +746,8 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   if (facts.deletes.length) return ask(["delete"]);
   const asking = ruleFor(rules, "command", "ask");
   if (facts.commands.some((c) => asking.some((r) => commandMatches(c, r.prefix)))) return ask(["rule"]);
-  // A command the analysis didn't read to its end may hide a delete after the cut: even Skip asks.
-  const cut = facts.opaque.filter((o) => INCOMPLETE.includes(o));
-  if (cut.length) return ask(["opaque"]);
+  // And it may hide a delete after the cut: even Skip asks.
+  if (cut) return ask(["opaque"]);
   if (mode === "skip") return { kind: "run", by: "skip" };
   const allowing = ruleFor(rules, "command", "allow");
   if (

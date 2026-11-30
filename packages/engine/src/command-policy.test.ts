@@ -334,6 +334,15 @@ describe("review attacks", () => {
     expect(judgeCommand("ls -la", skip).kind).toBe("run");
   });
 
+  test("a deny rule refuses a command whose end the analysis didn't read", () => {
+    const deny = { ...skip, rules: [rule("command", "git push", "deny")] };
+    const many = `${Array.from({ length: 600 }, () => "true").join("; ")}; git push`;
+    expect(judgeCommand(many, deny)).toMatchObject({ kind: "deny", cut: true });
+    const deep = `${"$(".repeat(50)}git push${")".repeat(50)}`;
+    expect(judgeCommand(deep, deny).kind).toBe("deny");
+    expect(judgeCommand("git status", deny).kind).toBe("run");
+  });
+
   test("every find action is read: a later -exec meets a deny rule", () => {
     const deny = manual([rule("command", "git push", "deny")]);
     expect(judgeCommand("find . -name x -exec echo {} \\; -exec git push \\;", deny).kind).toBe("deny");

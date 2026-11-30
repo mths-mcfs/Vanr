@@ -319,8 +319,10 @@ const setEnvironment = (status: "running" | "stopped") =>
         });
         // Stopped first, so an op waiting to start refuses; then the machine pauses (its files stay) and stops
         // counting minutes.
-        if (status === "stopped") await closeCloud(ctx.deps, ctx.agent.id, "pause");
+        const closed = status === "running" || (await closeCloud(ctx.deps, ctx.agent.id, "pause"));
         await emitEnvironment(ctx.deps, ctx.workspaceId, ctx.agent.id);
+        if (!closed)
+          return "Your environment is stopped, but its machine did not confirm the pause. Call environment_stop again in a moment.";
         return status === "running" ? "Your environment is ready." : "Your environment is stopped.";
       },
     }),

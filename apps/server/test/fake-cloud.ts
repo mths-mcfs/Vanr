@@ -88,6 +88,8 @@ export class FakeCloud implements ComputerProvider {
   readonly badKeys = new Set<string>();
   /** Calls the provider refuses for now (a provider outage). */
   readonly refusing = new Set<"pause" | "kill">();
+  /** While set, creating a machine waits for it (a slow start, to race a stop against). */
+  creating: Promise<void> | null = null;
   readonly vms = new Map<string, Vm>();
   readonly log: string[] = [];
   private seq = 0;
@@ -120,6 +122,7 @@ export class FakeCloud implements ComputerProvider {
   }
 
   async create(input: { idleMs: number; network: NetworkPolicyFrame; metadata: Record<string, string> }) {
+    if (this.creating) await this.creating;
     const id = `sbx_${++this.seq}`;
     this.vms.set(id, {
       dir: mkdtempSync(join(tmpdir(), "fake-cloud-")),
