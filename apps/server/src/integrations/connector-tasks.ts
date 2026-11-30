@@ -32,11 +32,11 @@ type Status = schema.ConnectorTaskStatus;
 const BATCH = 10;
 const LEASE_MS = 60_000;
 const MAX_FAILURES = 8;
-const MAX_INPUT_ROUNDS = 3;
+/** Rounds of questions (MRTR) per call: a server that asks without end doesn't hold the run. */
+export const MAX_INPUT_ROUNDS = 3;
 const RESULT_MAX = 2000;
 const OPEN: Status[] = ["working", "input_required"];
 
-/** The polling interval: what the server asks for, between 10 ms and 1 minute. */
 const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
 const after = (now: Date, ms: number) => new Date(now.getTime() + ms);
 
@@ -65,7 +65,6 @@ function cardOf(row: ConnectorTaskRow, answerer: string | null): ConnectorTaskCa
   };
 }
 
-/** Rewrites the card in the conversation and tells whoever has it open. */
 async function refreshCard(deps: AppDeps, row: ConnectorTaskRow): Promise<void> {
   if (!row.messageId) return;
   const connectorTask = cardOf(row, await answererOf(deps, row));
@@ -102,7 +101,6 @@ async function update(
   return row ?? null;
 }
 
-/** The task left our hands midway (cancelled, expired): what the model gets. */
 const gone = (title: string) => ({
   content: `${title}: the task was cancelled or expired while it ran. Nothing more will come from it.`,
   isError: true,
@@ -323,7 +321,6 @@ async function postResult(deps: AppDeps, row: ConnectorTaskRow): Promise<void> {
   });
 }
 
-/** Applies the state the server returned. */
 async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client: McpClient): Promise<void> {
   const now = deps.now();
   if (task.status === "working") {
@@ -351,7 +348,6 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
       return;
     }
     if (forms.forms.length === 0) {
-      // Only requests that aren't asked: decline them and keep polling.
       await client.updateTask(task.taskId, declinedResponses(forms.declined));
       await update(deps, row.id, {
         nextPollAt: after(now, pollDelay(task.pollIntervalMs)),
@@ -408,7 +404,6 @@ async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> 
     if (row.expiresAt && row.expiresAt < now) return finish("expired", "the task expired on the server");
     // The service's own words stay in the log: they may echo the credential the request carried.
     if (failures >= MAX_FAILURES) return finish("failed", `could not reach ${conn.label}`);
-    // The wait doubles on each failure, up to 10 minutes.
     const backoff = Math.min(row.pollIntervalMs * 2 ** failures, 600_000);
     await update(deps, row.id, { failures, nextPollAt: after(now, backoff), leaseUntil: null });
   }

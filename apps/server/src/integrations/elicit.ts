@@ -119,7 +119,6 @@ export function contentOf(form: InputForm, values: Record<string, unknown>): Rec
   return content;
 }
 
-/** Decline answers for what isn't asked. */
 export function declinedResponses(keys: readonly string[]): McpInputResponses {
   return Object.fromEntries(keys.map((k) => [k, { action: "decline" as const }]));
 }

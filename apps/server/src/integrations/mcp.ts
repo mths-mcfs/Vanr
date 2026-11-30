@@ -59,7 +59,6 @@ export class McpError extends Error {
   constructor(
     message: string,
     readonly status: number | null = null,
-    /** The JSON-RPC error code, when the answer had one. */
     readonly code: number | null = null,
   ) {
     super(message);
@@ -467,7 +466,6 @@ export class McpClient {
     throw new McpError(`MCP server sent an unknown result type: ${type.slice(0, 40)}`);
   }
 
-  /** The task's state (the Tasks extension). */
   async getTask(taskId: string): Promise<McpTask> {
     const mode = await this.init();
     return toTask(await this.request("tasks/get", { taskId }, mode));

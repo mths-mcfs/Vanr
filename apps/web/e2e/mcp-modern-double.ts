@@ -1,7 +1,7 @@
 // An MCP server on a local port that speaks the 2026-07-28 protocol, for the journeys: it answers
 // `server/discover` (not `initialize`), puts `resultType` in its results, and its one tool asks a question
 // before it acts (`input_required` with a `requestState`, answered on the repeated call). Nothing leaves the
-// machine. The legacy double (mcp-double.ts) stays for the fallback to `initialize`.
+// machine. The legacy double (mcp-double.ts) covers the fallback to `initialize`.
 import { createServer, type IncomingMessage } from "node:http";
 
 export interface McpModernDouble {

@@ -41,7 +41,6 @@ export interface OutgoingMail {
   text: string;
 }
 
-/** The mailbox provider, behind an interface: the real AgentMail or in memory. */
 export interface InboxProvider {
   kind: InboxRow["provider"];
   webhookSecret: string;
@@ -53,8 +52,6 @@ export interface InboxProvider {
   remove(remoteId: string): Promise<void>;
   send(remoteId: string, mail: OutgoingMail): Promise<{ remoteId: string }>;
 }
-
-// ---------------------------------------------------------------- in-memory provider (tests, journeys)
 
 export const memoryInbox = {
   inboxes: new Map<string, { address: string; displayName: string }>(),
@@ -81,8 +78,6 @@ function memoryProvider(webhookSecret: string): InboxProvider {
     },
   };
 }
-
-// ---------------------------------------------------------------- AgentMail
 
 const agentMailInbox = z.object({ inbox_id: z.string().min(1), email: z.string().optional() });
 const agentMailSent = z.object({ message_id: z.string().min(1) });
@@ -142,14 +137,11 @@ function agentMailProvider(
   };
 }
 
-/** The configured provider, or null when the feature is off. */
 function inboxProvider(deps: AppDeps): InboxProvider | null {
   const cfg = deps.config.integrations.agentInbox;
   if (!cfg) return null;
   return cfg.provider === "memory" ? memoryProvider(cfg.webhookSecret) : agentMailProvider(deps, cfg);
 }
-
-// ---------------------------------------------------------------- webhook
 
 const addressList = z
   .union([z.string(), z.array(z.string())])
@@ -226,8 +218,6 @@ export async function receiveInboxWebhook(
     .returning({ id: agentMailInboxMessages.id });
   return { status: 200, body: { ok: true, stored: stored.length > 0 } };
 }
-
-// ---------------------------------------------------------------- management (the agent's access tab)
 
 const toInbox = (row: InboxRow): AgentMailInbox => ({
   id: row.id,
@@ -344,8 +334,6 @@ export async function removeInbox(deps: AppDeps, me: WorkspaceMember, agentId: s
       .remove(row.remoteId)
       .catch((err) => log.warn("agent_mail_inbox.remove_failed", { agentId, err }));
 }
-
-// ---------------------------------------------------------------- the agent's tools
 
 const untrusted = (what: string) => [{ flag: "A" as const, source: what }];
 
@@ -508,7 +496,6 @@ const inboxSend = define({
   },
 });
 
-/** The mailbox's tools, only for an agent that has one, and as the run's channel leaves it. */
 export async function inboxToolsFor(run: InboxRun): Promise<ToolDef<unknown>[]> {
   if (!inboxProvider(run.deps)) return [];
   const found = await boxIn(run);

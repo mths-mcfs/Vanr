@@ -142,8 +142,6 @@ export async function memberForToken(
   return { workspaceId: row.workspaceId, userId: row.userId, role: row.role, handle: row.handle };
 }
 
-// ------------------------------------------------------------------------------------------ tools
-
 const KINDS = [
   "message",
   "wiki",
@@ -310,8 +308,6 @@ async function fetchItem(deps: AppDeps, me: WorkspaceMember, kind: "message" | "
     `#${number} ${issue.title}\n\n${issue.description}${criteria ? `\n\nCriteria:\n${criteria}` : ""}`,
   );
 }
-
-// ------------------------------------------------------------------------------------------- JSON-RPC
 
 type Id = string | number | null;
 type Rpc = { jsonrpc: "2.0"; id: Id } & ({ result: unknown } | { error: { code: number; message: string } });

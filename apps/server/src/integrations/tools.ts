@@ -32,7 +32,7 @@ import {
 } from "./access";
 import { inboxToolsFor } from "./agent-mail-inbox";
 import { SENSITIVE_TOOL } from "./catalog";
-import { followTask } from "./connector-tasks";
+import { followTask, MAX_INPUT_ROUNDS } from "./connector-tasks";
 import { connectionSecrets, markNeedsReconnect, mcpFor, requestScope, secretsSentBy } from "./connectors";
 import { DATABASE_TOOLS, hasDatabases } from "./databases";
 import { askForms, formsOf } from "./elicit";
@@ -43,8 +43,6 @@ import { outsideText } from "./outside-text";
 
 const { connections } = schema;
 const NAME_MAX = 64;
-/** Rounds of questions (MRTR) per call: a server that asks without end doesn't hold the run. */
-const MAX_INPUT_ROUNDS = 3;
 const slug = (s: string) =>
   s
     .toLowerCase()
@@ -256,7 +254,6 @@ export function connectionTools(
           try {
             let res = await client.callTool(tool.name, input);
             // MRTR (2026-07-28): the server asks the person for data; the answer goes back with the `requestState`.
-            // The person who asked answers, or the agent's owner when no person started the run.
             const answerer = ctx.personId ?? agent.ownerUserId;
             for (let round = 1; res.kind === "input_required"; round++) {
               const forms = formsOf(res.inputRequests);
