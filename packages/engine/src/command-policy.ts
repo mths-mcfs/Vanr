@@ -16,12 +16,8 @@ import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKi
 
 export type { CommandRule };
 
-type ApprovalMode = CommandApprovalMode;
-type RuleAction = CommandRuleAction;
-type RuleKind = CommandRuleKind;
-
 export interface ApprovalPolicy {
-  mode: ApprovalMode;
+  mode: CommandApprovalMode;
   rules: readonly CommandRule[];
   /** The runner's sandbox is on. Without it, `auto` asks. */
   sandboxed: boolean;
@@ -668,7 +664,7 @@ export function analyzeCommand(src: string): CommandFacts {
 const words = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 
 /** A command rule matches the start of a simple command, word by word (`git push`). */
-export function commandMatches(argv: readonly string[], prefix: string): boolean {
+function commandMatches(argv: readonly string[], prefix: string): boolean {
   const want = words(prefix);
   const head = base(argv[0] ?? "");
   // `git -C . push` and `git --no-pager push` are `git push` for the rule.
@@ -708,7 +704,7 @@ export function normalizePath(p: string): string {
  * absolute, from the allowed folders. Relative against absolute can't be compared without the disk: it
  * returns `unknown`, and the caller asks.
  */
-export function pathMatches(path: string, prefix: string): boolean | "unknown" {
+function pathMatches(path: string, prefix: string): boolean | "unknown" {
   const p = normalizePath(path);
   const q = normalizePath(prefix);
   if (p.startsWith("/") !== q.startsWith("/")) return "unknown";
@@ -716,7 +712,7 @@ export function pathMatches(path: string, prefix: string): boolean | "unknown" {
   return p === q || p.startsWith(`${q}/`);
 }
 
-const ruleFor = (rules: readonly CommandRule[], kind: RuleKind, action: RuleAction) =>
+const ruleFor = (rules: readonly CommandRule[], kind: CommandRuleKind, action: CommandRuleAction) =>
   rules.filter((r) => r.kind === kind && r.action === action);
 
 export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
@@ -751,7 +747,7 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
 export function judgePath(path: string, policy: ApprovalPolicy): Verdict {
   const { rules, mode } = policy;
   const ask = (why: AskWhy[]): Verdict => ({ kind: "ask", why, deletes: [], opaque: [] });
-  const hits = (action: RuleAction) =>
+  const hits = (action: CommandRuleAction) =>
     ruleFor(rules, "path", action).map((r) => [r, pathMatches(path, r.prefix)] as const);
   const deny = hits("deny");
   const sure = deny.find(([, m]) => m === true);

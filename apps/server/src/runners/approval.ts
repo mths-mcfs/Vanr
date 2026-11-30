@@ -17,7 +17,7 @@ import type { AppDeps } from "../context";
 
 const { agentCommandPolicies, sandboxPolicies } = schema;
 
-export const COMMAND_RULES_MAX = 100;
+const COMMAND_RULES_MAX = 100;
 
 export const commandPolicyInput = z.object({
   mode: z.enum(COMMAND_APPROVAL_MODES),
@@ -37,7 +37,7 @@ export const commandPolicyInput = z.object({
     .max(COMMAND_RULES_MAX),
 });
 
-export interface StoredPolicy {
+interface StoredPolicy {
   mode: CommandApprovalMode;
   rules: CommandRule[];
   updatedBy: string | null;
@@ -79,7 +79,7 @@ export async function approvalPolicyFor(
 }
 
 /** What the approval card shows about why the policy asked (the screen translates it). */
-export interface PolicyAsk {
+interface PolicyAsk {
   why: AskWhy[];
   deletes: string[];
   opaque: string[];

@@ -26,7 +26,7 @@ const MIN = 60_000;
 /** Slack past the command's time before the automatic pause (a command can't pause halfway). */
 const EXEC_MARGIN_MS = 60_000;
 
-export interface CloudLimits {
+interface CloudLimits {
   idleMinutes: number;
   dailyMinutes: number;
   monthlyMinutes: number;
@@ -38,7 +38,7 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const dayOf = (d: Date) => d.toISOString().slice(0, 10);
 const monthOf = (d: Date) => d.toISOString().slice(0, 7);
 
-export async function cloudLimits(
+async function cloudLimits(
   deps: Pick<AppDeps, "db">,
   workspaceId: string,
   agentId: string,
@@ -215,7 +215,7 @@ async function withCloud<T>(
   const provider = deps.cloud;
   if (!provider) throw new ToolInputError("This installation has no cloud environment.");
   const { workspaceId, agentId } = input;
-  const session = await oneAtATime(agentId, async () => {
+  const { id, note, idleMs } = await oneAtATime(agentId, async () => {
     const limits = await cloudLimits(deps, workspaceId, agentId);
     const idleMs = limits.idleMinutes * MIN;
     const [found] = await deps.db
@@ -226,9 +226,9 @@ async function withCloud<T>(
       throw new ToolInputError("You have no environment. Ask a person to give you one in your settings.");
     const row = await settle(deps, found, idleMs);
     const u = await used(deps, row, agentId);
-    if (u.month >= limits.monthlyMinutes * 60 || u.day >= limits.dailyMinutes * 60) {
+    const monthly = u.month >= limits.monthlyMinutes * 60;
+    if (monthly || u.day >= limits.dailyMinutes * 60) {
       if (row.cloudSince) await closeCloud(deps, agentId, "pause");
-      const monthly = u.month >= limits.monthlyMinutes * 60;
       throw new ToolInputError(
         monthly
           ? `Your cloud environment used this month's ${limits.monthlyMinutes} minutes. Tell the person; whoever edits you can raise it in your environment settings.`
@@ -260,7 +260,6 @@ async function withCloud<T>(
     inflight.set(agentId, (inflight.get(agentId) ?? 0) + 1);
     return { id, note, idleMs };
   });
-  const { id, note, idleMs } = session;
   try {
     return { data: await fn(provider, id), note };
   } finally {

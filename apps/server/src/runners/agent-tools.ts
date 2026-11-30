@@ -261,7 +261,7 @@ async function onRunner<O extends RunnerOp, T>(
 }
 
 /** What the runner answers to a `write`. */
-export interface WriteResult {
+interface WriteResult {
   path: string;
   bytes: number;
 }
@@ -285,7 +285,7 @@ export function execText(r: ExecResult): string {
 }
 
 /** The agent has a secret delivered on the runner (a variable or a file the commands read). */
-export async function hasSecrets(ctx: ToolContext): Promise<boolean> {
+async function hasSecrets(ctx: ToolContext): Promise<boolean> {
   const [row] = await ctx.deps.db
     .select({ id: secretPrompts.id })
     .from(secretPrompts)

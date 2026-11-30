@@ -12,9 +12,7 @@ import type {
   ReadResult,
 } from "@vanr/engine/runner-protocol";
 
-export const CLOUD_OPS = ["exec", "read", "write", "list"] as const;
-export type CloudOp = (typeof CLOUD_OPS)[number];
-export const isCloudOp = (op: string): op is CloudOp => (CLOUD_OPS as readonly string[]).includes(op);
+export type CloudOp = "exec" | "read" | "write" | "list";
 
 export interface CloudResults {
   exec: ExecResult;
@@ -229,6 +227,7 @@ export const cloudPath = (path: string) => posix.resolve(CLOUD_HOME, path);
 /** Cap of what a command returns and of what streams live to the screen (the runner's own). */
 const OUTPUT_MAX = 2_000_000;
 const STREAM_MAX = 1_000_000;
+const LIST_MAX = 5000;
 
 /** Keeps only the end of the output: a command that prints without end doesn't fill the server's memory. */
 class OutputTail {
@@ -374,10 +373,8 @@ export class E2BProvider implements ComputerProvider {
       this.handles.set(id, sbx);
       return true;
     } catch (err) {
-      if (
-        (err as { name?: string })?.name === "NotFoundError" ||
-        (err as { name?: string })?.name === "SandboxNotFoundError"
-      ) {
+      const name = (err as { name?: string })?.name;
+      if (name === "NotFoundError" || name === "SandboxNotFoundError") {
         this.handles.delete(id);
         return false;
       }
@@ -470,9 +467,7 @@ export class E2BProvider implements ComputerProvider {
     args: OpArgs<O>,
     opts: CloudCallOpts,
   ): Promise<CloudResults[O]> {
-    const sbx = await this.handle(id);
-    const result = await this.run(sbx, op, args, opts);
-    return result as CloudResults[O];
+    return (await this.run(await this.handle(id), op, args, opts)) as CloudResults[O];
   }
 
   private async run(
@@ -528,19 +523,16 @@ export class E2BProvider implements ComputerProvider {
         opts.signal?.removeEventListener("abort", onAbort);
       }
       if (canceled) exitCode = 130;
-      const stdout = out.value();
-      const stderr = err.value();
-      const result: ExecResult = {
+      return {
         exitCode,
-        stdout,
-        stderr,
+        stdout: out.value(),
+        stderr: err.value(),
         truncated: out.cut || err.cut,
         timedOut,
         durationMs: Date.now() - started,
         // E2B doesn't say which hosts it blocked: the cloud has no domain request.
         blocked: [],
-      };
-      return result;
+      } satisfies ExecResult;
     }
     if (op === "read") {
       const a = args as OpArgs<"read">;
@@ -568,8 +560,7 @@ export class E2BProvider implements ComputerProvider {
     const a = args as OpArgs<"list">;
     const path = cloudPath(a.path);
     const entries = await sbx.files.list(path);
-    const LIST_MAX = 5000;
-    const result: ListResult = {
+    return {
       path,
       entries: entries.slice(0, LIST_MAX).map((e) => ({
         name: e.name,
@@ -577,8 +568,7 @@ export class E2BProvider implements ComputerProvider {
         size: e.size ?? 0,
       })),
       truncated: entries.length > LIST_MAX,
-    };
-    return result;
+    } satisfies ListResult;
   }
 }
 

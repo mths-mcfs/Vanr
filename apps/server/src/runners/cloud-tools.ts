@@ -5,7 +5,7 @@
 import { judgeScreen } from "@vanr/engine/command-policy";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_ACTIONS, COMPUTER_TOOL, COMPUTER_TOOLSET, SCREEN } from "@vanr/engine/models/computer";
-import type { ExecResult, ListResult, ReadResult } from "@vanr/engine/runner-protocol";
+import type { OpArgs } from "@vanr/engine/runner-protocol";
 import { TERMINAL_SIZE } from "@vanr/engine/terminal";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -60,7 +60,7 @@ async function onCloud(ctx: ToolContext, opts: { allowStopped?: boolean } = {}):
     .select({ environmentId: agents.environmentId })
     .from(agents)
     .where(and(eq(agents.id, ctx.agent.id), eq(agents.workspaceId, ctx.workspaceId)));
-  if (a?.environmentId || (ctx.runRunnerId !== undefined && ctx.runRunnerId !== null))
+  if (a?.environmentId || ctx.runRunnerId != null)
     throw new ToolInputError(
       "Your environment was changed during this conversation, so this run can't use it. A new message starts a run on it.",
     );
@@ -106,7 +106,7 @@ function onTheCloud<I>(def: CloudTool<I>): ToolDef<I> {
     async run(ctx, input, planned) {
       if (!plannedForCloud.safeParse(planned?.payload).success)
         throw new ToolInputError("This call was not planned for your cloud environment; nothing was done.");
-      await onCloud(ctx, allowStopped ? { allowStopped: true } : {});
+      await onCloud(ctx, { allowStopped: allowStopped === true });
       return run(ctx, input);
     },
   };
@@ -115,7 +115,7 @@ function onTheCloud<I>(def: CloudTool<I>): ToolDef<I> {
 async function call<O extends CloudOp>(
   ctx: ToolContext,
   op: O,
-  args: Parameters<typeof cloudCall<O>>[1]["args"],
+  args: OpArgs<O>,
   opts: { timeoutMs?: number; stream?: boolean } = {},
 ): Promise<CloudResults[O]> {
   const data = await cloudCall(ctx.deps, {
@@ -147,7 +147,7 @@ const executeCode = defineStored(
       await gated(ctx, "execute_code", input.command);
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
-      const data: ExecResult = await call(
+      const data = await call(
         ctx,
         "exec",
         { command: input.command, cwd: input.cwd, timeoutSeconds, pty: TERMINAL_SIZE },
@@ -168,7 +168,7 @@ const readFile = define(
       return { reads: [{ flag: "A", source: `read_file ${input.path}` }] };
     },
     async run(ctx, input) {
-      const data: ReadResult = await call(ctx, "read", { path: input.path, maxBytes: 200_000 });
+      const data = await call(ctx, "read", { path: input.path, maxBytes: 200_000 });
       if (data.encoding === "base64") return `${data.path} is a binary file (${data.size} bytes).`;
       return `${data.path} (${data.size} bytes${data.truncated ? ", cut" : ""})\n\n${data.content}`;
     },
@@ -206,7 +206,7 @@ const listFiles = define(
     effect: "K0",
     input: z.object({ path: z.string().trim().max(1024).default(".") }),
     async run(ctx, input) {
-      const data: ListResult = await call(ctx, "list", { path: input.path || "." });
+      const data = await call(ctx, "list", { path: input.path || "." });
       if (data.entries.length === 0) return `${data.path} is empty.`;
       const lines = data.entries.map(
         (e) => `${e.kind === "dir" ? `${e.name}/` : e.name}${e.kind === "file" ? ` (${e.size} B)` : ""}`,
@@ -317,7 +317,7 @@ const setEnvironment = (status: "running" | "stopped") =>
     }),
   );
 
-export const CLOUD_TOOLS: readonly ToolDef<unknown>[] = [
+const CLOUD_TOOLS: readonly ToolDef<unknown>[] = [
   executeCode,
   readFile,
   writeFile,
@@ -351,7 +351,7 @@ const screenInput = z.object({
 });
 
 /** The action in a few words, for the approval card and the run steps. */
-export function screenSummary(a: ScreenAction): string {
+function screenSummary(a: ScreenAction): string {
   const at = a.coordinate ? ` at (${a.coordinate[0]}, ${a.coordinate[1]})` : "";
   switch (a.action) {
     case "type": {
