@@ -561,7 +561,7 @@ export default {
   "approval.modeHint.skip":
     "{name} roda sem perguntar. Uma exclusão que o leitor de comandos reconhece, e um comando cujo programa não dá para ler sem rodar, esperam uma pessoa.",
   "approval.skipWarning":
-    "No Pular, nada confere o que {name} faz no runner antes de rodar. Use só num runner de teste.",
+    "No Pular, só o leitor de comandos olha o que {name} faz no runner antes de rodar. Use só num runner de teste.",
   "approval.workspaceRequires":
     "O espaço de trabalho exige aprovação de todo comando: vale o Manual, o que quer que esteja escolhido aqui.",
   "approval.noSandbox":

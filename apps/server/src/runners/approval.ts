@@ -1,6 +1,6 @@
 // When the agent's commands and file writes wait for a person, apart from the sandbox. The rule is pure
 // (`@vanr/engine/command-policy`); here live the database reads and the verdict's translation into the tool's
-// plan: deleting goes up to K3 (always a person, no "remember" and no model reviewer), the rest that asks becomes
+// plan: a recognized delete goes up to K3 (a person, no "remember" and no model reviewer), the rest that asks becomes
 // `policy: "ask"`, and a deny refuses before the gate.
 import {
   COMMAND_APPROVAL_MODES,

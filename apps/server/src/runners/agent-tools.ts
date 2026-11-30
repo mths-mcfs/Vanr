@@ -308,8 +308,8 @@ export async function gated(ctx: ToolContext, tool: string, command: string) {
 }
 
 /**
- * The agent's policy decides whether a person looks before the command runs: deleting goes up to K3 (always a
- * person), a "deny" rule refuses without running. The workspace that requires approval puts the agent in manual.
+ * The agent's policy decides whether a person looks before the command runs: a delete the reader recognizes goes
+ * up to K3 (a person decides), a "deny" rule refuses without running. The workspace that requires approval puts the agent in manual.
  */
 export async function commandPlan(
   ctx: ToolContext,

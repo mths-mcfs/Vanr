@@ -568,7 +568,7 @@ export default {
   "approval.modeHint.skip":
     "{name} runs without asking. A delete the command reader recognizes, and a command whose program can't be read without running it, wait for a person.",
   "approval.skipWarning":
-    "With Skip, nothing checks what {name} does on the runner before it runs. Use it only on a test runner.",
+    "With Skip, only the command reader looks at what {name} does on the runner before it runs. Use it only on a test runner.",
   "approval.workspaceRequires":
     "The workspace requires approval for every command: Manual applies, whatever is chosen here.",
   "approval.noSandbox": "This runner's sandbox is off. Without it, Auto asks a person for every command.",

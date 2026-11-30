@@ -508,6 +508,61 @@ describe("review attacks", () => {
       expect({ c, kind: judgeCommand(c, skipped).kind }).toEqual({ c, kind: "ask" });
   });
 
+  test("round 4: single quotes, numbers and value positions don't ask; nested -c and every stdin spelling are read", () => {
+    // r4-sol-S1: text in single quotes is literal, `0xff` and `$#` are numbers, `-v` after the format is a value.
+    for (const cmd of [
+      "git grep -nF -- '${VERSION:0:7}'",
+      "printf '%s\\n' '-v'",
+      "echo $((0xff + 1)) $((2#101)) $(($# + 1))",
+      "[[ $# -eq 0 ]] && echo none",
+      "[[ $? -ne 0 ]] || [[ ${#arr[@]} -gt 0 ]]",
+      "source -- scripts/check.sh",
+      ". -- scripts/check.sh",
+      "tar -cf a.tar -- --to-command-notes.txt",
+      "docker exec app sh -c 'ls'",
+      "docker exec app bash -e -c 'ls'",
+      "docker run --rm img bash",
+      "docker run --rm -it img bash -l",
+      "bash dev/setup.sh",
+    ])
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "run" });
+    expect(judgeCommand('echo "${x:0:7}"', skipped).kind).toBe("ask");
+    expect(judgeCommand("printf -v x '%s' y", skipped).kind).toBe("ask");
+    // r4-sol-S2, r4-acc-N2, r4-acc-S1: a nested shell's `-c` after options, and its input however it is spelled.
+    for (const cmd of [
+      "docker exec app bash -e -c '[[ $n -gt 0 ]]'",
+      "docker exec app bash --noprofile -c 'test -v CI'",
+      "eatmydata sh -e -c 'r${u}m -rf build'",
+      "eatmydata bash -l -c 'r${u}m -rf build'",
+      "echo 'r${u}m -rf build' | bash //dev/stdin",
+      "echo 'r${u}m -rf build' | sh //dev/stdin",
+      "echo 'r${u}m -rf build' | bash /./dev/stdin",
+      "echo 'r${u}m -rf build' | bash ../../../../../../../../dev/stdin",
+      "echo 'r${u}m -rf build' | bash //proc/self/fd/0",
+      "echo 'r${u}m -rf build' | . //dev/stdin",
+      "echo 'r${u}m -rf build' | source /./dev/fd/0",
+      "echo 'r${u}m -rf build' | source -- /dev/stdin",
+      "echo 'r${u}m -rf build' | bash --rcfile /dev/stdin -i x.sh",
+      "bash --init-file x.sh",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      const refused = judgeCommand(cmd, { ...auto, rules: [rule("command", "rm", "deny")] });
+      expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
+    }
+    // r4-acc-S2: a delete the reader recognizes, started by a program it doesn't know, asks as a delete.
+    for (const cmd of [
+      "eatmydata git clean -fdx",
+      "eatmydata find build -delete",
+      "dbus-run-session -- rsync -a --delete empty/ build/",
+      "systemd-inhibit --what=idle git clean -fdx",
+      "xvfb-run -a find build -delete",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, skipped).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, deletes: analyzeCommand(cmd).deletes.length > 0 }).toEqual({ cmd, deletes: true });
+    }
+  });
+
   test("sudo -k, -v and -l run nothing; sudo -s and -i run a shell", () => {
     for (const c of ["sudo -k", "sudo -v", "sudo -l", "doas -L"])
       expect({ c, kind: judgeCommand(c, { ...skipped, rules: [denyPush] }).kind }).toEqual({

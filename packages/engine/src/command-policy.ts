@@ -4,7 +4,7 @@
 //   manual  every action asks, except the ones an "allow" rule covers;
 //   auto    runs on its own inside the sandbox; asks for what deletes, what can't be read without running
 //           and what a rule says to ask about; without a sandbox on the runner, asks as in manual;
-//   skip    nothing asks (the screen warns that nothing checks the actions), except what deletes.
+//   skip    nothing asks (the screen warns that only this reader checks the actions), except what deletes.
 // A delete the reader recognizes asks, in every mode and even with an "allow" rule. A "deny" rule by prefix
 // refuses without running, also inside `sh -c`, `sudo`, `xargs`, `find -exec`. The reader sees text, not what
 // runs: a name built while the command runs (`r${u}m`) inside a form it reads is out of its reach, so on a
@@ -64,6 +64,8 @@ interface Scan {
   tokens: Token[];
   /** Texts of `$(…)`, `` `…` `` and `<(…)`: they run as commands. */
   subs: string[];
+  /** Expansions outside single quotes where bash runs a word's text as code (`evaluatedAt`). */
+  evaluated: string[];
 }
 
 const OPS = [
@@ -106,9 +108,34 @@ function closeParen(src: string, from: number): number {
   return src.length;
 }
 
+/** `${name}` and its `${name:-word}`, `${name#pattern}`... family: no part of it is evaluated as code. */
+const PLAIN_EXPANSION =
+  /^#?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])(?:\[(?:[@*]|\d+)\])?(?:\}|:?[-=+?]|##?|%%?|\/|\^|,)/;
+/** Numbers in arithmetic: decimal, `0xff`, `2#101`, and `$#`, `$?`, which only hold numbers. */
+const NUMBERS = /\b0[xX][\da-fA-F]+\b|\b\d+#[\dA-Za-z@_]+|\$[#?]|\b\d+\b/g;
+
+/**
+ * At a `$` outside single quotes: does bash evaluate text as code here? Arithmetic on a name (`$((x))`, `$[x]`),
+ * and every `${…}` outside the plain family (`${!x}`, `${x@P}`, `${a[x]}`, `${x:offset}`). A variable holding
+ * `a[$(…)]` runs the `$(…)`.
+ */
+function evaluatedAt(src: string, i: number): string | null {
+  const next = src[i + 1];
+  if (next === "[") return "arithmetic";
+  if (next === "{") return PLAIN_EXPANSION.test(src.slice(i + 2)) ? null : "text run as code";
+  if (next !== "(" || src[i + 2] !== "(") return null;
+  const body = src.slice(i + 3, closeParen(src, i + 2) - 2).replace(NUMBERS, "");
+  return /[A-Za-z_$`]/.test(body) ? "arithmetic on a name" : null;
+}
+
 function scan(src: string): Scan {
   const tokens: Token[] = [];
   const subs: string[] = [];
+  const evaluated: string[] = [];
+  const evaluates = (at: number) => {
+    const why = evaluatedAt(src, at);
+    if (why) evaluated.push(why);
+  };
   let word = "";
   let inWord = false;
   let dyn = false;
@@ -149,12 +176,13 @@ function scan(src: string): Scan {
       inWord = true;
       while (i < src.length && src[i] !== '"') {
         const d = src[i] as string;
+        if (d === "$") evaluates(i);
         if (d === "\\" && i + 1 < src.length) {
           word += src[i + 1];
           i += 2;
         } else if (d === "$" && src[i + 1] === "(") {
           const end = closeParen(src, i + 2);
-          subs.push(src.slice(i + 2, end - 1));
+          if (src[i + 2] !== "(") subs.push(src.slice(i + 2, end - 1));
           dyn = true;
           i = end;
         } else if (d === "`") {
@@ -172,9 +200,11 @@ function scan(src: string): Scan {
       i++;
       continue;
     }
+    if (c === "$") evaluates(i);
     if (c === "$" && src[i + 1] === "(") {
       const end = closeParen(src, i + 2);
-      subs.push(src.slice(i + 2, end - 1));
+      // `$((…))` is arithmetic, not a command: `evaluatedAt` judges it.
+      if (src[i + 2] !== "(") subs.push(src.slice(i + 2, end - 1));
       dyn = true;
       inWord = true;
       i = end;
@@ -222,7 +252,7 @@ function scan(src: string): Scan {
     i++;
   }
   flush();
-  return { tokens, subs };
+  return { tokens, subs, evaluated };
 }
 
 const REDIRECTS = new Set([">", ">>", "<", "<<", "<<<", "&>", "<>"]);
@@ -301,8 +331,12 @@ const COMMAND_VARIABLES = new Set([
 ]);
 /** Builtins whose `NAME=value` operands are assignments. */
 const DECLARERS = new Set(["export", "declare", "typeset", "local", "readonly"]);
-/** A file the code of `bash FILE` or `source FILE` can't be read from: the input, a descriptor, a substitution. */
-const STREAM_FILE = /^(?:-|\/dev\/|\/proc\/)/;
+/**
+ * A file `bash FILE` or `source FILE` reads its input through: `-`, anything under /dev or /proc however it is
+ * spelled (`//dev/stdin`, `../../dev/stdin`).
+ */
+const isStream = (file: string) =>
+  file === "-" || /^(?:\/|(?:\.\.\/)+)(?:dev|proc)\//.test(normalizePath(file));
 /** Interpreters and the options that carry code on the command line. */
 const INLINE: Record<string, string[]> = {
   python: ["-c"],
@@ -540,23 +574,6 @@ function assignment(word: string, dynamic: boolean, ctx: Ctx) {
   else if (COMMAND_VARIABLES.has(name)) script(word.slice(m[0].length), dynamic, ctx);
 }
 
-/** `${name}` and its `${name:-word}`, `${name#pattern}`... family: no part of it is evaluated as code. */
-const PLAIN_EXPANSION =
-  /^#?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])(?:\[(?:[@*]|\d+)\])?(?:\}|:?[-=+?]|##?|%%?|\/|\^|,)/;
-
-/**
- * Where bash evaluates a word's text as code: arithmetic on a name (`$((x))`, `$[x]`), and every `${…}` outside
- * the plain family (`${!x}`, `${x@P}`, `${a[x]}`, `${x:offset}`). A variable holding `a[$(…)]` runs the `$(…)`.
- */
-function evaluatedText(src: string, ctx: Ctx) {
-  for (const m of src.matchAll(/\$(\(\(|\[|\{)/g)) {
-    const at = m.index + m[0].length;
-    if (m[1] === "{" ? !PLAIN_EXPANSION.test(src.slice(at)) : m[1] === "[") unread(ctx, "text run as code");
-    else if (m[1] === "((" && /[A-Za-z_$`]/.test(src.slice(at, closeParen(src, at - 1) - 2)))
-      unread(ctx, "arithmetic on a name");
-  }
-}
-
 /** Without the options, best effort: the first word that isn't one (for a wrapper the reader doesn't follow). */
 const pastDashes = (argv: string[]) => {
   const k = argv.findIndex((w, i) => i > 0 && !w.startsWith("-"));
@@ -568,8 +585,8 @@ function analyze(src: string, ctx: Ctx) {
     unread(ctx, "nested too deep");
     return;
   }
-  const { tokens, subs } = scan(src);
-  evaluatedText(src, ctx);
+  const { tokens, subs, evaluated } = scan(src);
+  for (const why of evaluated) unread(ctx, why);
   if (subs.length) ctx.facts.opaque.push("$(…)");
   if (tokens.some((t) => t.t === "word" && t.v === "<(…)")) unread(ctx, "process substitution");
   for (const s of subs) analyze(s, { ...ctx, depth: ctx.depth + 1 });
@@ -793,8 +810,9 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   }
   // `source FILE` runs that file, as `./FILE` does; from the input or a substitution it is unread.
   if (name === "source" || name === ".") {
-    const file = argv[1];
-    if (file === undefined || dyn[1] || STREAM_FILE.test(file)) unread(ctx, `${name} reads its input`);
+    const at = argv[1] === "--" ? 2 : 1;
+    const file = argv[at];
+    if (file === undefined || dyn[at] || isStream(file)) unread(ctx, `${name} reads its input`);
     return;
   }
   if (DECLARERS.has(name)) {
@@ -809,9 +827,9 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
     return;
   }
   if (evaluatesText(name, argv.slice(1))) unread(ctx, `${name} evaluates text`);
-  // A program that takes a command (`docker exec app sh -c '…'`): its shell's `-c` text is read.
-  const inner = argv.findIndex((w, k) => k > 0 && isShell(base(w)) && /^-[a-zA-Z]*c/.test(argv[k + 1] ?? ""));
-  if (inner > 0) shell(base(argv[inner] as string), argv.slice(inner), dyn.slice(inner), ctx);
+  // A program that takes a command (`docker exec app bash -e -c '…'`): its shell's `-c` text is read.
+  const inner = argv.findIndex((w, k) => k > 0 && isShell(base(w)) && (argv[k + 1] ?? "").startsWith("-"));
+  if (inner > 0) shell(base(argv[inner] as string), argv.slice(inner), dyn.slice(inner), ctx, true);
   const inline = Object.hasOwn(INLINE, name) ? INLINE[name] : undefined;
   if (inline) {
     const args = argv.slice(1);
@@ -859,10 +877,15 @@ function evaluatesText(name: string, args: string[]): boolean {
   if ((name === "test" || name === "[" || name === "[[") && args.includes("-v")) return true;
   if (name === "[[")
     return args.some(
-      (w, k) => ARITHMETIC_TESTS.has(w) && [args[k - 1], args[k + 1]].some((o) => !/^-?\d+$/.test(o ?? "")),
+      (w, k) =>
+        ARITHMETIC_TESTS.has(w) &&
+        [args[k - 1], args[k + 1]].some((o) => !/^(?:-?\d+|\$[#?]|\$\{#\w+(?:\[[@*]\])?\})$/.test(o ?? "")),
     );
-  if (name === "printf") return args.some((w) => w.startsWith("-v"));
-  if (name === "tar" || name === "gtar" || name === "bsdtar") return args.some((w) => TAR_RUNS.test(w));
+  if (name === "printf") return args[0]?.startsWith("-v") === true;
+  if (name === "tar" || name === "gtar" || name === "bsdtar") {
+    const end = args.indexOf("--");
+    return args.slice(0, end < 0 ? undefined : end).some((w) => TAR_RUNS.test(w));
+  }
   return false;
 }
 
@@ -885,10 +908,10 @@ function script(text: string, dynamic: boolean, ctx: Ctx) {
 
 /**
  * A shell: its options (`-e`, `-o errexit`, `--`), then with `-c` the first word left is the script, read when it
- * is literal. A script file runs as `./file` would. The rest (`/dev/stdin`, `<(…)`, its input, an option the
- * reader doesn't know) is unread.
+ * is literal. A script file runs as `./file` would. The rest (`/dev/stdin`, `<(…)`, its input, a startup file, an
+ * option the reader doesn't know) is unread. `nested`: a shell in another program's arguments, read for its `-c`.
  */
-function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
+function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx, nested = false) {
   let c = false;
   let stdin = false;
   let i = 1;
@@ -900,8 +923,8 @@ function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
       break;
     }
     if (w.startsWith("--")) {
-      if (SHELL_LONG_VALUES.has(w)) i++;
-      else if (!SHELL_LONG.has(w)) return unread(ctx, `${name} option`);
+      if (SHELL_LONG_VALUES.has(w)) return unread(ctx, `${name} ${w}`);
+      if (!SHELL_LONG.has(w)) return unread(ctx, `${name} option`);
       continue;
     }
     if (!/^[-+]./.test(w)) break;
@@ -920,7 +943,8 @@ function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
   }
   // No `-c`: a script file isn't read, as `./file` isn't; its input, `/dev/stdin` or a substitution is unread.
   const file = argv[i];
-  if (stdin || file === undefined || dyn[i] || STREAM_FILE.test(file)) unread(ctx, `${name} reads its input`);
+  if (!nested && (stdin || file === undefined || dyn[i] || isStream(file)))
+    unread(ctx, `${name} reads its input`);
 }
 
 const GLOB = /[*?[\]{}]/;
@@ -1145,12 +1169,14 @@ export function wordsOf(src: string): string[] {
 export function analyzeCommand(src: string): CommandFacts {
   const facts: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
   analyze(src, { facts, depth: 0 });
-  // Backstop: a program that deletes named anywhere (an unknown wrapper, `setpriv rm -rf x`) asks as a delete.
+  // Backstop: a delete the reader knows, started anywhere (an unknown wrapper: `eatmydata git clean -fdx`,
+  // `setpriv rm -rf x`), asks as a delete. Each word is read as a program, without following what it runs.
   if (!facts.deletes.length) {
-    const named = wordsOf(src)
-      .map(base)
-      .find((w) => DELETERS.has(w));
-    if (named) facts.deletes.push(`${named} (named in the command)`);
+    const all = wordsOf(src);
+    const found: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
+    for (let k = 0; k < all.length; k++)
+      deletes(base(all[k] as string), all.slice(k, k + 200), [], { facts: found, depth: MAX_DEPTH });
+    facts.deletes.push(...found.deletes.map((d) => `${d} (named in the command)`));
   }
   facts.deletes = [...new Set(facts.deletes)];
   facts.opaque = [...new Set(facts.opaque)];
