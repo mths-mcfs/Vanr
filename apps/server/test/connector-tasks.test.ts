@@ -3,7 +3,6 @@ import type { ConnectorTaskCard } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq } from "drizzle-orm";
-import { MAX_FAILURES } from "../src/integrations/connector-tasks";
 import { resetMcpModes } from "../src/integrations/mcp";
 import { toolsFor } from "../src/integrations/tools";
 import { postMessage } from "../src/messages";
@@ -97,6 +96,38 @@ async function ok(res: Promise<Called>, status = 200) {
 }
 
 let n = 0;
+/**
+ * The next `times` writes to messages that `hit` picks throw, as a database error would: the result message's
+ * insert, the card's write (`meta`) or the end of a post's effects (`effectsPending`). Gives back the restore.
+ */
+function failMessages(server: RunningServer, hit: "result" | "card" | "effects", times = 1) {
+  const db = server.deps.db;
+  const realInsert = db.insert.bind(db);
+  const realUpdate = db.update.bind(db);
+  let left = times;
+  const fail = (): never => {
+    left--;
+    throw new Error("injected");
+  };
+  if (hit === "result")
+    db.insert = ((table: Parameters<typeof realInsert>[0]) =>
+      left > 0 && table === messages ? fail() : realInsert(table)) as typeof db.insert;
+  else
+    db.update = ((table: Parameters<typeof realUpdate>[0]) => {
+      const q = realUpdate(table);
+      if (table !== messages) return q;
+      const set = q.set.bind(q);
+      const field = hit === "card" ? "meta" : "effectsPending";
+      return Object.assign(q, {
+        set: (values: Parameters<typeof set>[0]) => (left > 0 && field in values ? fail() : set(values)),
+      });
+    }) as typeof db.update;
+  return () => {
+    db.insert = realInsert;
+    db.update = realUpdate;
+  };
+}
+
 async function team(server: RunningServer, fake = mcp) {
   const ana = await signedIn(server, "Ana", `ana${++n}@tasks.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -582,7 +613,8 @@ describe("long tasks (the Tasks extension)", () => {
       expect(cancelled.status).toBe("cancelled");
       const remote = [...slow.tasks.values()].at(-1);
       expect(remote?.status).toBe("cancelled");
-      expect((await t.cancelTask(t.beto, taskId)).status).toBe(409);
+      // Cancel on an ended task answers with its card.
+      expect((await ok(t.cancelTask(t.beto, taskId))).status).toBe("cancelled");
       // A cancelled task is no longer polled.
       const gets = remote?.gets ?? 0;
       await durable.runtime.tick();
@@ -1162,23 +1194,13 @@ describe("round 3 review: answered questions, the end's publication, exact choic
       const taskId = String((await t.card())?.taskId);
       await due(taskId);
       await durable.runtime.tick();
-      const db = durable.deps.db;
-      const real = db.update.bind(db);
-      let failing = true;
-      db.update = ((table: Parameters<typeof real>[0]) => {
-        if (failing && table === messages) {
-          failing = false;
-          throw new Error("injected");
-        }
-        return real(table);
-      }) as typeof db.update;
+      const restore = failMessages(durable, "result");
       try {
         await due(taskId);
         await durable.runtime.tick();
       } finally {
-        db.update = real;
+        restore();
       }
-      expect(failing).toBe(false);
       const results = async () =>
         (await t.posted()).filter((m) => m.clientId === `connector-task-result:${taskId}`).length;
       expect([(await rowOf(durable, taskId))?.status, (await t.card())?.status, await results()]).toEqual([
@@ -1222,7 +1244,7 @@ describe("round 3 review: answered questions, the end's publication, exact choic
   );
 });
 
-describe("round 4 review: the retried publish", () => {
+describe("rounds 4 and 6: the retried publish, one step on a fresh row", () => {
   const rowOf = async (id: string) =>
     (await durable.deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id)))[0];
   const due = (id: string) =>
@@ -1230,60 +1252,45 @@ describe("round 4 review: the retried publish", () => {
       .update(connectorTasks)
       .set({ nextPollAt: new Date(0) })
       .where(eq(connectorTasks.id, id));
-  /** The card's write fails `times` times (Infinity: until `restore`). */
-  const failCardWrites = (times: number) => {
-    const db = durable.deps.db;
-    const real = db.update.bind(db);
-    let left = times;
-    db.update = ((table: Parameters<typeof real>[0]) => {
-      if (left > 0 && table === messages) {
-        left--;
-        throw new Error("injected");
-      }
-      return real(table);
-    }) as typeof db.update;
-    return () => {
-      db.update = real;
-    };
+  const tick = async (id: string) => {
+    await due(id);
+    await durable.runtime.tick();
   };
-  /** A task completed at the server whose first publish failed. */
-  const endedUnpublished = async (failures: number) => {
+  /** A task completed at the server; its publish then fails `failures` times on `hit`. */
+  const endedUnpublished = async (failures: number, hit: "result" | "card" | "effects" = "result") => {
     const t = await team(durable, slow);
     await t.ask("mcp_stock__count_stock", {});
     const taskId = String((await t.card())?.taskId);
-    await due(taskId);
-    await durable.runtime.tick();
-    const restore = failCardWrites(failures);
+    await tick(taskId);
+    const restore = failMessages(durable, hit, failures);
     try {
-      for (let i = 0; i < Math.min(failures, MAX_FAILURES); i++) {
-        await due(taskId);
-        await durable.runtime.tick();
-      }
+      for (let i = 0; i < failures; i++) await tick(taskId);
     } finally {
       restore();
     }
     const results = async () =>
-      (await t.posted()).filter((m) => m.clientId === `connector-task-result:${taskId}`).length;
+      (await t.posted()).filter((m) => m.clientId === `connector-task-result:${taskId}`);
     return { t, taskId, results };
   };
+  const cutTool = (t: Awaited<ReturnType<typeof team>>) =>
+    ok(
+      call(t.ana, "PUT", `${t.w}/connectors/custom/${t.conn}/tools`, {
+        label: "Stock",
+        tools: ["list_items", "create_item", "archive_item", "count_stock"].map((name) => ({
+          name,
+          access: name === "count_stock" ? "off" : "write",
+          label: "",
+        })),
+      }),
+    );
 
   test(
     "attack: access cut between the end and a retried publish: the task ends cancelled, without its result",
     async () => {
       const { t, taskId, results } = await endedUnpublished(1);
       expect((await rowOf(taskId))?.status).toBe("completed");
-      await ok(
-        call(t.ana, "PUT", `${t.w}/connectors/custom/${t.conn}/tools`, {
-          label: "Stock",
-          tools: ["list_items", "create_item", "archive_item", "count_stock"].map((name) => ({
-            name,
-            access: name === "count_stock" ? "off" : "write",
-            label: "",
-          })),
-        }),
-      );
-      await due(taskId);
-      await durable.runtime.tick();
+      await cutTool(t);
+      await tick(taskId);
       expect(await rowOf(taskId)).toMatchObject({
         status: "cancelled",
         statusMessage: "the agent no longer has this tool",
@@ -1291,27 +1298,102 @@ describe("round 4 review: the retried publish", () => {
         nextPollAt: null,
       });
       expect(await t.card()).toMatchObject({ status: "cancelled", result: null });
-      expect(await results()).toBe(0);
+      expect(await results()).toHaveLength(0);
     },
     SERVER_TEST_MS,
   );
 
   test(
-    "a publish that keeps failing ends as a failure the card shows; Cancel then publishes it instead of a 409",
+    "a publish that keeps failing is retried until it goes out, with no give-up ending",
     async () => {
-      const { t, taskId, results } = await endedUnpublished(MAX_FAILURES);
-      expect(await rowOf(taskId)).toMatchObject({ status: "failed", result: null, isError: true });
-      expect((await rowOf(taskId))?.nextPollAt === null).toBe(false);
+      const { t, taskId, results } = await endedUnpublished(12);
+      expect(await rowOf(taskId)).toMatchObject({ status: "completed", result: "count: 42", failures: 12 });
       expect((await t.card())?.status).toBe("working");
+      await tick(taskId);
+      expect(await t.card()).toMatchObject({ status: "completed", result: "count: 42" });
+      expect(await results()).toHaveLength(1);
+      expect((await rowOf(taskId))?.nextPollAt).toBeNull();
+    },
+    SERVER_TEST_MS,
+  );
+
+  /** Runs `between` right before the next write to connector_tasks reaches the database. */
+  const beforeNextTaskWrite = (between: () => Promise<void>) => {
+    const db = durable.deps.db;
+    const real = db.update.bind(db);
+    // Every step of the builder stays wrapped, so the wait lands where the write is awaited.
+    const deferred = <T extends object>(q: T): T =>
+      new Proxy(q, {
+        get(target, key) {
+          const v = Reflect.get(target, key);
+          if (key === "then")
+            return (done: (x: unknown) => unknown, failed: (e: unknown) => unknown) =>
+              between().then(() => (v as Promise<unknown>["then"]).call(target, done, failed));
+          return typeof v === "function" ? (...args: unknown[]) => deferred(v.apply(target, args)) : v;
+        },
+      });
+    db.update = ((table: Parameters<typeof real>[0]) => {
+      if (table !== connectorTasks) return real(table);
+      db.update = real;
+      return deferred(real(table));
+    }) as typeof db.update;
+  };
+
+  test(
+    "attack: Cancel overlaps the tick's publish after access is cut: no result, and Cancel publishes nothing",
+    async () => {
+      const { t, taskId, results } = await endedUnpublished(1);
+      expect(await rowOf(taskId)).toMatchObject({ status: "completed", result: "count: 42" });
+      await cutTool(t);
+      // The tick ends the task inside Cancel's window, between its read and its first write.
+      beforeNextTaskWrite(() => tick(taskId));
       const card = await ok(t.cancelTask(t.beto, taskId));
-      expect([card.status, card.statusMessage, card.result]).toEqual([
-        "failed",
-        "could not post the result",
-        null,
-      ]);
-      expect((await t.card())?.status).toBe("failed");
-      expect(await results()).toBe(0);
-      expect((await t.cancelTask(t.beto, taskId)).status).toBe(409);
+      expect([card.status, card.result]).toEqual(["cancelled", null]);
+      for (let i = 0; i < 2; i++) await tick(taskId);
+      expect(await rowOf(taskId)).toMatchObject({ status: "cancelled", result: null, nextPollAt: null });
+      expect(await t.card()).toMatchObject({ status: "cancelled", result: null });
+      expect(await results()).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Cancel on an ended task answers with the card the conversation shows, and leaves the publish to the tick",
+    async () => {
+      const { t, taskId, results } = await endedUnpublished(1);
+      const card = await ok(t.cancelTask(t.beto, taskId));
+      expect([card.status, card.result]).toEqual(["working", null]);
+      expect(await results()).toHaveLength(0);
+      expect((await rowOf(taskId))?.status).toBe("completed");
+      await tick(taskId);
+      expect(await t.card()).toMatchObject({ status: "completed", result: "count: 42" });
+      expect(await results()).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a result message committed before its effects failed proves the publish: the end is never rewritten",
+    async () => {
+      const { t, taskId, results } = await endedUnpublished(1, "effects");
+      expect((await results()).map((m) => m.effectsPending)).toEqual([true]);
+      // Access is cut after the result went out: the end stays completed, the card follows the message.
+      await cutTool(t);
+      const restore = failMessages(durable, "effects", 3);
+      try {
+        for (let i = 0; i < 3; i++) await tick(taskId);
+      } finally {
+        restore();
+      }
+      expect(await rowOf(taskId)).toMatchObject({ status: "completed", result: "count: 42" });
+      await tick(taskId);
+      expect(await rowOf(taskId)).toMatchObject({
+        status: "completed",
+        result: "count: 42",
+        nextPollAt: null,
+      });
+      expect(await t.card()).toMatchObject({ status: "completed", result: "count: 42" });
+      expect((await results()).map((m) => m.effectsPending)).toEqual([false]);
     },
     SERVER_TEST_MS,
   );

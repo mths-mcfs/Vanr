@@ -18,7 +18,7 @@ import type { AppDeps, WorkspaceMember } from "../context";
 import { type Asked, answererNow, mayAnswer, publishQuestion } from "../control";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
-import { postMessage } from "../messages";
+import { byClientId, postMessage } from "../messages";
 import type { ToolContext } from "../runtime/tools";
 import type { ConnectionRow } from "./access";
 import { markNeedsReconnect, mcpFor } from "./connectors";
@@ -45,7 +45,7 @@ const BATCH = 10;
 /** Each request of a poll: the tick's polls run side by side, so one slow server holds it this long at most. */
 const POLL_TIMEOUT_MS = 5_000;
 const LEASE_MS = 60_000;
-export const MAX_FAILURES = 8;
+const MAX_FAILURES = 8;
 /** Rounds of questions (MRTR) per call: a server that asks without end doesn't hold the run. */
 export const MAX_INPUT_ROUNDS = 3;
 const RESULT_MAX = 2000;
@@ -403,16 +403,25 @@ async function postResult(deps: AppDeps, row: ConnectorTaskRow): Promise<void> {
   });
 }
 
+/** The result message, when it went out: its client id is the proof, and after it the task's end never changes. */
+async function resultPosted(deps: AppDeps, row: ConnectorTaskRow): Promise<boolean> {
+  return (await byClientId(deps.db, row.channelId, row.agentId, `connector-task-result:${row.id}`)) !== null;
+}
+
 /**
- * The end reaches the conversation: the card, then the result. Until both are done the row stays due and the tick
- * repeats it, backing off like a failed poll; the result's client id keeps one message. Gives back the row as ended.
+ * The end reaches the conversation: the result, then the card. One step, under the task's lease (the claim of the
+ * tick, or the write that ended it) and on the row as it is now. Until it is done the row stays due and the tick
+ * repeats it, backing off like a failed poll.
  */
-async function publish(deps: AppDeps, ended: ConnectorTaskRow): Promise<ConnectorTaskRow> {
-  let row = ended;
+async function publish(deps: AppDeps, id: string): Promise<void> {
+  const [row] = await deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id));
+  if (!row || OPEN.includes(row.status) || row.nextPollAt === null) return;
+  let ended = row;
   try {
     // A result goes out only under the access the call was planned with: a retry, or a publish after a crash, may
     // come after the agent lost the tool or was archived. Then the task ends cancelled, without its result.
-    const access = row.result === null ? null : await toolAccess(deps, row);
+    const posted = row.status === "completed" && (await resultPosted(deps, row));
+    const access = posted || row.result === null ? null : await toolAccess(deps, row);
     if (access && !access.ok) {
       const stop = {
         status: "cancelled" as const,
@@ -420,47 +429,37 @@ async function publish(deps: AppDeps, ended: ConnectorTaskRow): Promise<Connecto
         result: null,
         isError: true,
       };
-      row = (await update(deps, row.id, stop, [row.status])) ?? row;
+      const next = await update(deps, row.id, stop, [row.status]);
+      if (!next) throw new Error("the task changed while it was published");
+      ended = next;
     }
-    await refreshCard(deps, row);
-    if (row.status === "completed") await postResult(deps, row);
-    await update(deps, row.id, { nextPollAt: null, leaseUntil: null }, [row.status]);
+    if (ended.status === "completed") await postResult(deps, ended);
+    await refreshCard(deps, ended);
+    await update(deps, row.id, { nextPollAt: null, leaseUntil: null }, [ended.status]);
   } catch (err) {
     log.warn("connector.task_publish_failed", { taskId: row.id, err });
     const failures = row.failures + 1;
-    // Past the cap, the end becomes a failure without its result, which the card shows once its write goes through.
-    const gaveUp =
-      failures >= MAX_FAILURES
-        ? {
-            status: "failed" as const,
-            statusMessage: "could not post the result",
-            result: null,
-            isError: true,
-          }
-        : {};
     const nextPollAt = after(deps.now(), Math.min(row.pollIntervalMs * 2 ** failures, 600_000));
-    row =
-      (await update(deps, row.id, { ...gaveUp, failures, nextPollAt, leaseUntil: null }, [row.status]).catch(
-        () => null,
-      )) ?? row;
+    await update(deps, row.id, { failures, nextPollAt, leaseUntil: null }, [ended.status]).catch(() => {});
   }
-  return row;
 }
 
-/** Ends a task still in one of the `from` states and publishes the end. */
+/** Ends a task still in one of the `from` states and publishes the end, holding the lease until it is out. */
 async function end(
   deps: AppDeps,
   id: string,
   set: Partial<typeof connectorTasks.$inferInsert> & { status: Status },
   from: readonly Status[] = OPEN,
 ): Promise<ConnectorTaskRow | null> {
+  const now = deps.now();
   const row = await update(
     deps,
     id,
-    { ...set, forms: null, failures: 0, nextPollAt: deps.now(), leaseUntil: null },
+    { ...set, forms: null, failures: 0, nextPollAt: now, leaseUntil: after(now, LEASE_MS) },
     from,
   );
-  return row && publish(deps, row);
+  if (row) await publish(deps, row.id);
+  return row;
 }
 
 async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client: McpClient): Promise<void> {
@@ -525,7 +524,7 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
 async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> {
   const row = await ensureCard(deps, claimed);
   if (!OPEN.includes(row.status)) {
-    await publish(deps, row);
+    await publish(deps, row.id);
     return;
   }
   const now = deps.now();
@@ -735,10 +734,17 @@ export async function cancelConnectorTask(
   const allowed = answerer === me.userId || can(me.role, "configure") || can(me.role, "manage_agents");
   if (!allowed) throw forbidden("Only the person who was asked or an admin can cancel");
   const claimed = await end(deps, row.id, { status: "cancelled", statusMessage: "cancelled" });
-  // Ended, but its card may still say otherwise (its publish keeps failing): it is published now.
-  if (!claimed && !OPEN.includes(row.status) && row.nextPollAt !== null)
-    return cardOf(await publish(deps, row), answerer);
-  if (!claimed) throw new HttpError(409, "connector_task.finished", "This task already finished");
+  // Already ended: the answer is its card as the conversation shows it. Publishing stays with the tick.
+  if (!claimed) {
+    const [card] = await deps.db
+      .select({ meta: messages.meta })
+      .from(connectorTasks)
+      .innerJoin(messages, eq(messages.id, connectorTasks.messageId))
+      .where(eq(connectorTasks.id, row.id));
+    // Written only by this module, from `cardOf`.
+    if (card?.meta.connectorTask) return card.meta.connectorTask as ConnectorTaskCard;
+    throw new HttpError(409, "connector_task.finished", "This task already finished");
+  }
   try {
     await (await clientOf(deps, row)).cancelTask(row.remoteTaskId);
   } catch (err) {

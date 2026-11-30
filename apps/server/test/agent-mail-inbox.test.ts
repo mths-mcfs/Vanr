@@ -596,10 +596,23 @@ describe("the agent's own mailbox", () => {
   );
 
   test(
+    "a style or script the 64 KB cut leaves open takes the rest: the stored text falls back to the preview",
+    async () => {
+      expect(htmlToText("<p>Kept</p><script>var a = 1;<p>gone</p>")).toBe("Kept");
+      const t = await team();
+      const { address } = await ok(call(t.ana, "POST", t.path), 201);
+      const html = `<html><head><style>${".c{color:#333}".repeat(6000)}</style></head><body><p>Code 271828.</p>`;
+      await deliver(server, received(address, "m-cut", { text: undefined, preview: "Code 271828.", html }));
+      expect(((await t.view()).messages as { text: string }[]).map((m) => m.text)).toEqual(["Code 271828."]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "attack: an HTML body built to stall the converter (512 KB of unclosed tags) converts in linear time",
     () => {
       const size = 512 * 1024;
-      for (const unit of ["<", "<a ", "<script", "<style><p>"]) {
+      for (const unit of ["<", "<a ", "<script", "<style><p>", "<!--", "<!-- <!-- -->"]) {
         const started = performance.now();
         htmlToText(unit.repeat(Math.ceil(size / unit.length)));
         expect([unit, performance.now() - started < 500]).toEqual([unit, true]);
