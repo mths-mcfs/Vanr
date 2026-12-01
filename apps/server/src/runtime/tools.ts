@@ -879,6 +879,7 @@ const postMessageTool = define({
     };
   },
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const channel = await channelByName(ctx, input.channel);
     if (channel.id === ctx.channel.id) throw new ToolInputError("To post here, reply normally");
     const delay = ctx.deps.config.undoSendMs;

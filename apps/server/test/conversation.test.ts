@@ -103,6 +103,45 @@ function holdModel() {
   return { begun, release };
 }
 
+/** Holds each of the next `count` model calls apart: call `i` waits until `calls[i].release()`. */
+function holdModelCalls(count: number) {
+  const opts = server.runtime["opts"];
+  const providerFor = opts.providerFor;
+  const calls = Array.from({ length: count }, () => {
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let started = () => {};
+    const begun = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    return { gate, begun, started, release: () => open() };
+  });
+  let made = 0;
+  opts.providerFor = async (agent) => {
+    const provider = await providerFor(agent);
+    if ("error" in provider) return provider;
+    return {
+      kind: provider.kind,
+      stream: (req) =>
+        (async function* () {
+          const call = calls[made++];
+          if (call) {
+            call.started();
+            await call.gate;
+          }
+          yield* provider.stream(req);
+        })(),
+    };
+  };
+  holds.push(() => {
+    opts.providerFor = providerFor;
+    for (const c of calls) c.release();
+  });
+  return calls;
+}
+
 let n = 0;
 const email = (who: string) => `${who}${++n}@conversation.test`;
 const done = () => settle(server);
@@ -553,7 +592,14 @@ describe("the queue and send now", () => {
       expect((await list(ana, w, general)).find((m) => m.id === waiting.id)?.receipts.queuedBy).toEqual([
         lia.id,
       ]);
+      // Its 👀, put there when the agent took it, would say work that never ends.
+      await db
+        .insert(schema.emojiReactions)
+        .values({ messageId: waiting.id, reaction: "👀", actorType: "agent", actorId: lia.id });
       await server.runtime.start();
+      expect(
+        await db.select().from(schema.emojiReactions).where(eq(schema.emojiReactions.messageId, waiting.id)),
+      ).toEqual([]);
       const shown = (await list(ana, w, general)).find((m) => m.id === waiting.id)?.receipts;
       expect(shown?.queuedBy ?? []).toEqual([]);
       expect(shown?.handled).toEqual([{ agentId: lia.id, runId: String(run?.id), status: "failed" }]);
@@ -739,6 +785,28 @@ describe("when the agent speaks", () => {
       await done();
       const [run] = await runsOf(ana, w, lia.id);
       expect(run?.what).toContain("new filter");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a triage that fails leaves the agent to answer",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      const runtime = server.runtime as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const triage = runtime.triage;
+      const restore = () => {
+        runtime.triage = triage as (...args: unknown[]) => unknown;
+      };
+      holds.push(restore);
+      runtime.triage = async () => {
+        restore();
+        throw new Error("database down");
+      };
+      await post(ana, w, general, { body: "anyone knows the shelf sizes?", clientId: "tf1" });
+      await done();
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
     },
     SERVER_TEST_MS,
   );
@@ -1226,6 +1294,32 @@ describe("the agent's private draft", () => {
       const seen = betoSocket.frames.filter((f) => isEvent(f, "message.reactions_updated"));
       expect(JSON.stringify(seen)).not.toContain("👍");
       betoSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a draft posted while its run still works keeps the run closed until it ends",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const [one, two] = holdModelCalls(2);
+      await post(ana, w, general, { body: `@${lia.handle} the kiln temperature?`, clientId: "mid1" });
+      await one?.begun;
+      const [run] = await runsOf(ana, w, lia.id);
+      await post(ana, w, general, { body: `@${lia.handle} and how long to cool?`, clientId: "mid2" });
+      one?.release();
+      // The first answer is a draft, and the run goes on to the second question.
+      await two?.begun;
+      await waitFor(async () => (await drafts(ana, w, general)).length === 1);
+      const [first] = await drafts(ana, w, general);
+      await ok(call(ana, "POST", `${w}/drafts/${first?.id}/post`, {}));
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      two?.release();
+      await done();
+      const [second] = await drafts(ana, w, general);
+      await ok(call(ana, "POST", `${w}/drafts/${second?.id}/post`, {}));
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(200);
     },
     SERVER_TEST_MS,
   );

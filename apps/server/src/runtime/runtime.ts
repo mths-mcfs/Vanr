@@ -477,6 +477,16 @@ export class AgentRuntime implements RuntimePort {
         reason: "interrupted",
       });
     }
+    // No run is going now: an agent's 👀 on a message it held (taken or waiting) says work that will never end.
+    await db
+      .delete(emojiReactions)
+      .where(
+        and(
+          eq(emojiReactions.reaction, ACK_REACTION),
+          eq(emojiReactions.actorType, "agent"),
+          sql`exists (select 1 from ${messageDispatches} where ${messageDispatches.messageId} = ${emojiReactions.messageId} and ${messageDispatches.agentId} = ${emojiReactions.actorId} and ${messageDispatches.state} in ('claimed', 'queued'))`,
+        ),
+      );
     // The queues lived in memory: a message still waiting for a run's end (cut mid-run, or after its end was written
     // and before the queue moved on) has nothing left to take it. It ends as failed, as a fall leaves it.
     await db
@@ -1060,7 +1070,13 @@ export class AgentRuntime implements RuntimePort {
     // agent already at work in this conversation gets the message without a triage.
     const verdicts = await Promise.all(
       candidates.map((c) =>
-        routed.reason === "auto" && !c.live ? this.triage(c.agent, row, channel) : Promise.resolve("reply"),
+        routed.reason === "auto" && !c.live
+          ? // A triage that fails (the database, the provider, the budget) leaves the agent to answer.
+            this.triage(c.agent, row, channel).catch((err: unknown) => {
+              log.warn("runtime.triage_failed", { agentId: c.agent.id, messageId: row.id, err: String(err) });
+              return "reply" as const;
+            })
+          : Promise.resolve("reply" as const),
       ),
     );
     // A message deleted during the triage reaches nobody, and leaves no receipt either.

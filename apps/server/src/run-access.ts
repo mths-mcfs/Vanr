@@ -1,7 +1,7 @@
 // Who sees a run: the rule lives in one place, for the lists (runs, inbox, live runs, the team) and the detail.
 import { can, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { readableChannelsSql } from "./channels";
 import { revealedDebateIds } from "./debates";
 import { notFound } from "./http";
@@ -30,14 +30,17 @@ export function readableRuns(db: Db, viewer: { workspaceId: string; userId: stri
 }
 
 /**
- * The draft-first runs that are public: every one of their drafts was posted and its message written
- * (`messageId`). A run with another draft still pending, or one discarded, stays the requester's: its steps hold
- * that draft's text. A post that is slow or fails never shows the run early.
+ * The draft-first runs that are public: the run ended, and every one of its drafts was posted and its message
+ * written (`messageId`). A run with another draft still pending, or one discarded, stays the requester's: its
+ * steps hold that draft's text. So does a run still going: a draft posted midway would open steps the run is
+ * still writing. A post that is slow or fails never shows the run early.
  */
 export function publishedDraftRuns(db: Db) {
   return db
     .select({ id: agentDrafts.runId })
     .from(agentDrafts)
+    .innerJoin(runs, eq(runs.id, agentDrafts.runId))
+    .where(notInArray(runs.status, ["queued", "running", "paused_for_input", "paused_for_approval"]))
     .groupBy(agentDrafts.runId)
     .having(sql`bool_and(${agentDrafts.status} = 'posted' and ${agentDrafts.messageId} is not null)`);
 }

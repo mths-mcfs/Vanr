@@ -11,7 +11,7 @@ import type { RunningServer } from "../src/server";
 import { type Answerer, doing, pairFake } from "./fake-runner";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
-import { memberOf, seedWorkspace } from "./seed";
+import { memberOf, seedChannel, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
 const { agents, secretPrompts, networkRequests, browserInterventions, memories, reminders, routines } =
@@ -115,7 +115,8 @@ describe("runner tools in a private draft", () => {
       const ana = await signedIn(server, "Ana", email("ana"));
       const { workspaceId, general } = await seedWorkspace(server, ana, "Kilns");
       const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
-      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const sales = await seedChannel(server, workspaceId, { name: "sales", members: [ana, caio] });
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general, sales] });
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: caio });
       // One memory saved outside a draft, for the edit and the forget to aim at.
       const saved = await run.call("remember", { text: "Kiln B runs hot" });
@@ -139,6 +140,13 @@ describe("runner tools in a private draft", () => {
           expect.stringContaining("private draft"),
         ]);
       }
+      // A post to another channel that a standing rule lets through without asking is still refused.
+      const ruled = await run.call(
+        "post_message",
+        { channel: "sales", text: "Client X gets 40% off" },
+        { ...draft, standingRule: async () => ({ id: "rule_standing" }) },
+      );
+      expect([ruled.isError, ruled.content]).toEqual([true, expect.stringContaining("private draft")]);
       expect(
         await server.deps.db
           .select({ text: memories.text, archived: memories.archived })
