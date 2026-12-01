@@ -542,7 +542,7 @@ export default {
   "outside.failed": "The calendars could not be loaded",
   "google.title": "Google Calendar",
   "google.body":
-    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. When a teammate asks an agent to find a time with you, it avoids those times without showing them. Disconnecting asks Google to remove those copies; one Vanr can't reach then goes when you connect that account again. Once you share one of your Google events here, only what you change goes back to it (its title, time, place or notes); teammates' changes stay in Vanr, and if a teammate deletes it here, it stays in your Google Calendar.",
+    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. When a teammate asks an agent to find a time with you, it avoids those times without showing them. Disconnecting asks Google to remove those copies; one Vanr can't reach then goes when you connect that account again. Once you share an event from your Google Calendar here, changes to it stay in Vanr, yours included, and the Google event is left as it was, even if it's deleted here.",
   "google.connect": "Connect Google Calendar",
   "google.connectedAs": "Connected as {email}",
   "google.counts": "{imported} from Google, {sent} sent to Google",

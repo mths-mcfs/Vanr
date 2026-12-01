@@ -541,7 +541,7 @@ export default {
   "outside.failed": "Não deu para carregar as agendas",
   "google.title": "Google Agenda",
   "google.body":
-    "Todo evento que você vê aqui, inclusive os do workspace criados por outras pessoas, vai para o seu Google Agenda, e os de lá vêm para cá, só para você. Quando alguém do time pede a um agente um horário com você, ele evita esses horários sem mostrá-los. Ao desconectar, o Vanr pede ao Google que apague essas cópias; uma que ele não alcançar sai quando você conectar essa conta de novo. Depois que você compartilha aqui um evento do seu Google, só o que você muda volta para ele (título, horário, local ou notas); as mudanças do time ficam no Vanr, e se alguém do time apagar o evento aqui, ele continua no seu Google Agenda.",
+    "Todo evento que você vê aqui, inclusive os do workspace criados por outras pessoas, vai para o seu Google Agenda, e os de lá vêm para cá, só para você. Quando alguém do time pede a um agente um horário com você, ele evita esses horários sem mostrá-los. Ao desconectar, o Vanr pede ao Google que apague essas cópias; uma que ele não alcançar sai quando você conectar essa conta de novo. Depois que você compartilha aqui um evento do seu Google Agenda, as mudanças nele ficam no Vanr, inclusive as suas, e o evento do Google fica como estava, mesmo se for apagado aqui.",
   "google.connect": "Conectar Google Agenda",
   "google.connectedAs": "Conectado como {email}",
   "google.counts": "{imported} do Google, {sent} enviados ao Google",
