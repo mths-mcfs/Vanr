@@ -681,11 +681,6 @@ export function registerChat(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await readableMessage(c, param(c, "messageId"));
     const input = await readJson(c, z.object({ body: z.string().max(MAX_BODY) }).strict());
-    await writableChannel(deps.db, {
-      workspaceId: me.workspaceId,
-      userId: me.userId,
-      channelId: row.channelId,
-    });
     return c.json(await editMessage(deps, me, row, input.body));
   });
 

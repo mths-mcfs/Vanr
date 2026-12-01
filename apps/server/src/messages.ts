@@ -15,7 +15,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { parseMentions } from "@vanr/engine/text";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
-import type { ChannelRow } from "./channels";
+import { type ChannelRow, writableChannel } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { badRequest, conflict, forbidden } from "./http";
@@ -895,6 +895,8 @@ export async function editMessage(
   if (row.authorKind !== "person" || row.authorId !== me.userId)
     throw forbidden("Only who wrote the message can edit it");
   if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
+  // Only once the edit is the author's: a refused one joins no one to the channel.
+  await writableChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId: row.channelId });
   const text = body.trim();
   if (!text && !metaOf(row).files?.length) throw badRequest("Message is empty", { field: "body" });
   if (text === row.body) return hydrateOne(db, row);

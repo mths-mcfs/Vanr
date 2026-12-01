@@ -448,6 +448,27 @@ describe("edit and delete", () => {
   );
 
   test(
+    "a refused edit joins no one to the channel",
+    async () => {
+      const { workspaceId, w, ana, beto } = await team();
+      const town = await seedChannel(server, workspaceId, { name: `town${n}`, members: [ana] });
+      const said = await post(ana, w, town, { body: "the market opens at nine", clientId: "j1" });
+      expect((await call(beto, "PATCH", `${w}/messages/${said.id}`, { body: "other" })).status).toBe(403);
+      const joined = await server.deps.db
+        .select()
+        .from(schema.channelMemberships)
+        .where(
+          and(
+            eq(schema.channelMemberships.channelId, town),
+            eq(schema.channelMemberships.memberId, beto.user.id),
+          ),
+        );
+      expect(joined).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a mention delivered again (its effects retried) counts once",
     async () => {
       const { workspaceId, w, general, ana, beto } = await team();
