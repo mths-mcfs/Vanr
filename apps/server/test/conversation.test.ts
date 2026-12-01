@@ -1086,7 +1086,7 @@ describe("when the agent speaks", () => {
         return {
           kind: provider.kind,
           stream: (req) => {
-            prompts.push(JSON.stringify(req.messages));
+            if (req.system === TRIAGE_SYSTEM) prompts.push(JSON.stringify(req.messages));
             return provider.stream(req);
           },
         };
@@ -1123,7 +1123,7 @@ describe("when the agent speaks", () => {
         return {
           kind: provider.kind,
           stream: (req) => {
-            prompts.push(JSON.stringify(req.messages));
+            if (req.system === TRIAGE_SYSTEM) prompts.push(JSON.stringify(req.messages));
             return provider.stream(req);
           },
         };
@@ -1680,7 +1680,7 @@ describe("the agent's private draft", () => {
     );
 
   test(
-    "the agent's owner stops someone else's private draft without seeing it; a plain member can't",
+    "the agent's owner stops someone else's private draft without seeing it, as an admin learns of it; a plain member can't",
     async () => {
       const { workspaceId, w, general, ana, beto, lia } = await team();
       const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
@@ -1702,14 +1702,22 @@ describe("the agent's private draft", () => {
       expect((await call(caio, "GET", privateDrafts)).status).toBe(403);
       expect((await call(caio, "POST", `${privateDrafts}/stop`)).status).toBe(403);
       expect((await call(beto, "GET", privateDrafts)).status).toBe(403);
-      // The owner learns only that one is running, and stops it.
-      const seen = await call(ana, "GET", privateDrafts);
-      expect(seen.body).toEqual({ running: 1 });
+      // An admin learns only that one is running.
+      expect((await call(ana, "GET", privateDrafts)).body).toEqual({ running: 1 });
       expect((await call(ana, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
-      const stopped = await call(ana, "POST", `${privateDrafts}/stop`);
+      // So does the agent's owner without manage_agents (Caio made the owner), who stops it.
+      await server.deps.db
+        .update(schema.agents)
+        .set({ ownerUserId: caio.user.id })
+        .where(eq(schema.agents.id, lia.id));
+      expect((await call(caio, "GET", privateDrafts)).body).toEqual({ running: 1 });
+      expect((await call(caio, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      const stopped = await call(caio, "POST", `${privateDrafts}/stop`);
       expect(stopped.body).toEqual({ stopped: 1 });
       model.release();
       await done();
+      // A round trip on the same socket: every frame sent before it has arrived.
+      await anaSocket.subscribe(general);
       const [after] = await server.deps.db
         .select()
         .from(schema.runs)
