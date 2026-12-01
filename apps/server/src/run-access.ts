@@ -6,7 +6,7 @@ import { readableChannelsSql } from "./channels";
 import { revealedDebateIds } from "./debates";
 import { notFound } from "./http";
 
-const { runs, browserLogEntries, agentDrafts } = schema;
+const { runs, browserLogEntries, agentDrafts, messages } = schema;
 
 /**
  * The workspace's runs the person may see: of a channel they read (or none), a delegation only to whoever reads
@@ -33,16 +33,20 @@ export function readableRuns(db: Db, viewer: { workspaceId: string; userId: stri
  * The draft-first runs that are public: the run ended, and every one of its drafts was posted and its message
  * written (`messageId`). A run with another draft still pending, or one discarded, stays the requester's: its
  * steps hold that draft's text. So does a run still going: a draft posted midway would open steps the run is
- * still writing. A post that is slow or fails never shows the run early.
+ * still writing. A post that is slow or fails never shows the run early. A draft the requester changed before
+ * posting keeps the run closed too: others read only what was posted, not what the agent first wrote.
  */
 export function publishedDraftRuns(db: Db) {
   return db
     .select({ id: agentDrafts.runId })
     .from(agentDrafts)
     .innerJoin(runs, eq(runs.id, agentDrafts.runId))
+    .leftJoin(messages, eq(messages.id, agentDrafts.messageId))
     .where(notInArray(runs.status, ["queued", "running", "paused_for_input", "paused_for_approval"]))
     .groupBy(agentDrafts.runId)
-    .having(sql`bool_and(${agentDrafts.status} = 'posted' and ${agentDrafts.messageId} is not null)`);
+    .having(
+      sql`bool_and(${agentDrafts.status} = 'posted' and ${agentDrafts.messageId} is not null and coalesce((${messages.meta} -> 'draft' ->> 'edited')::boolean, false) = false)`,
+    );
 }
 
 /**

@@ -185,6 +185,13 @@ export default {
   "profile.tabs": "Seções do agente",
   "profile.archived": "Este agente está arquivado: ele não responde mais e nada aqui pode mudar.",
   "profile.testModel": "Modelo de teste",
+  "profile.privateDrafts": {
+    one: "Um rascunho privado está sendo escrito para alguém. Só quem pediu o vê até publicá-lo.",
+    other:
+      "{count} rascunhos privados estão sendo escritos para outras pessoas. Só quem pediu vê cada um até publicá-lo.",
+  },
+  "profile.stopPrivateDrafts": "Parar",
+  "profile.privateDraftsStopped": "Parado",
   "tab.overview": "Visão geral",
   "tab.instructions": "Instruções",
   "tab.lab": "Laboratório",

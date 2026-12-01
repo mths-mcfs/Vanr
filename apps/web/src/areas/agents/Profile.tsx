@@ -108,6 +108,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
         )}
       </header>
       {archived && <Callout tone="warning">{t("profile.archived")}</Callout>}
+      {rights.editor && !archived && <PrivateDrafts workspaceId={workspaceId} agentId={a.id} />}
       <Tabs
         value={tab}
         onValueChange={(next) =>
@@ -160,6 +161,43 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
 }
 
 /** "Model · Claude Haiku 5.5", "Claude Code · on Studio Mac": what answers for the agent. */
+const PRIVATE_DRAFTS_REFRESH_MS = 30_000;
+
+/**
+ * Someone else's private drafts the agent is writing, for its owner and whoever manages agents: only how many, and a
+ * stop. Whose they are and what they hold stay with the person who asked.
+ */
+function PrivateDrafts({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const args = { workspaceId, agentId };
+  const drafts = useApiQuery("getPrivateDrafts", args, { refetchInterval: PRIVATE_DRAFTS_REFRESH_MS });
+  const stop = useApiMutation("stopPrivateDrafts", {
+    invalidates: () => [{ method: "getPrivateDrafts", args }],
+  });
+  if (!drafts.data) return null;
+  return (
+    <Callout
+      actions={
+        <Button
+          variant="danger"
+          disabled={stop.isPending}
+          onClick={() =>
+            stop.mutate(args, {
+              onSuccess: () => outcome.done(t("profile.privateDraftsStopped")),
+              onError: (error) => outcome.failed(error),
+            })
+          }
+        >
+          {t("profile.stopPrivateDrafts")}
+        </Button>
+      }
+    >
+      {t("profile.privateDrafts", { count: drafts.data })}
+    </Callout>
+  );
+}
+
 function HarnessLabel({ agent }: { agent: AgentDetail }) {
   const t = useMessages("agents");
   const models = useApiQuery("listModels", {});

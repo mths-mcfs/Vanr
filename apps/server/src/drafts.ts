@@ -108,6 +108,8 @@ export async function postDraft(
   // the same client id, which returns the message if it already went out.
   if (row.status !== "posted" || row.messageId) await close(deps, row, "posted");
   const text = body?.trim() || row.body;
+  // Changed before posting: the run stays the person's (`publishedDraftRuns`), so the post doesn't point to it.
+  const edited = text !== row.body;
   const link = (q: Pick<typeof deps.db, "update">, messageId: string) =>
     q
       .update(agentDrafts)
@@ -135,8 +137,8 @@ export async function postDraft(
         await link(tx, inserted.id);
       },
       threadId: row.threadId,
-      meta: { ...(row.meta as MessageMeta), draft: { by: me.userId, edited: text !== row.body } },
-      runId: row.runId,
+      meta: { ...(row.meta as MessageMeta), draft: { by: me.userId, edited } },
+      runId: edited ? undefined : row.runId,
     });
     message = posted.message;
     // A message written before the link was part of its insert: link it now.

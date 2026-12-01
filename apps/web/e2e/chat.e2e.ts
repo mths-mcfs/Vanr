@@ -237,8 +237,8 @@ test.describe("chat", () => {
     });
     expect(drafting.ok()).toBe(true);
     // What the member can see of the agent's runs, and of the agent's messages in #general.
-    const runsSeen = async () => {
-      const listed = await other.get(`${base}/runs?agentId=${agent.id}`);
+    const runsSeen = async (by = other) => {
+      const listed = await by.get(`${base}/runs?agentId=${agent.id}`);
       expect(listed.ok()).toBe(true);
       return ((await listed.json()) as { runs: unknown[] }).runs.length;
     };
@@ -273,9 +273,9 @@ test.describe("chat", () => {
     await expect(answer).toBeVisible();
     await expect(answer.getByText(t("chat", "post.draftEdited", { name: owner.name }))).toBeVisible();
     await expect(card).toHaveCount(0);
-    // Posted: the member reads the answer and its run.
-    await expect.poll(runsSeen).toBe(1);
-    expect(await agentPostsSeen()).toBe(1);
+    // Posted after an edit: the member reads the answer, and the run (with what the agent first wrote) stays private.
+    await expect.poll(agentPostsSeen).toBe(1);
+    expect(await runsSeen()).toBe(0);
 
     // The owner fixes their question in place: no new run, no second answer.
     const question = log.getByRole("article").filter({ hasText: "what time do we open on Saturday?" });
@@ -288,7 +288,8 @@ test.describe("chat", () => {
     const fixed = log.getByRole("article").filter({ hasText: "what time do we open on Sunday?" });
     await expect(fixed.getByText(t("chat", "post.edited"))).toBeVisible();
     await page.waitForTimeout(1500);
-    expect(await runsSeen()).toBe(1);
+    // Counted as the owner: the edited draft's run is theirs alone.
+    expect(await runsSeen(api)).toBe(1);
     await expect(page.getByRole("region", { name: t("chat", "draft.label", { agent: "Kiln" }) })).toHaveCount(
       0,
     );

@@ -286,9 +286,10 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     if (requester === undefined) {
       rec.claimedBy.push(r.agentId);
       if (r.runId && r.status) rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
-    } else if (authors.get(r.messageId) !== requester && (r.status === "failed" || r.status === "canceled")) {
-      // Someone else's message, held behind a private draft, ended unfinished: they learn that, not the run. The
-      // requester's own has its draft card; nobody reads the agent as still working.
+    } else if (authors.get(r.messageId) !== requester && r.status === "failed") {
+      // Someone else's message, held behind a private draft, was cut: they learn that, not the run. The requester's
+      // own has its draft card, and a "stop" that stopped the run asked for nothing; nobody reads the agent as
+      // still working.
       rec.interruptedBy = [...(rec.interruptedBy ?? []), r.agentId];
     }
   }

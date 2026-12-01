@@ -590,6 +590,7 @@ export class AgentRuntime implements RuntimePort {
       activeRuns: bind("activeRuns"),
       liveRun: bind("liveRun"),
       liveInfo: bind("liveInfo"),
+      draftRuns: bind("draftRuns"),
       cancel: bind("cancel"),
       dropFences: bind("dropFences"),
       onRunEnd: bind("onRunEnd"),
@@ -784,6 +785,17 @@ export class AgentRuntime implements RuntimePort {
   liveInfo(runId: string): { initiatedBy: string | null; ownerUserId: string } | null {
     const l = this.live.get(runId);
     return l ? stopInfo(l) : null;
+  }
+
+  draftRuns(
+    workspaceId: string,
+    agentId: string,
+  ): { runId: string; draftFor: string; ownerUserId: string }[] {
+    return [...this.live.values()].flatMap((l) =>
+      l.workspaceId === workspaceId && l.agent.id === agentId && l.draftFor
+        ? [{ runId: l.runId, draftFor: l.draftFor, ownerUserId: stopInfo(l).ownerUserId }]
+        : [],
+    );
   }
 
   // ---- control ----
@@ -1636,8 +1648,8 @@ export class AgentRuntime implements RuntimePort {
     if (ending(live)) return true;
     if (live.plan && !canUsePlan(who, live.plan)) return true;
     // A draft run is its requester's alone: someone else's message becomes the next run, with an answer of its own,
-    // and never lands in another person's draft.
-    if (live.draftFor && who !== live.draftFor) return true;
+    // and never lands in another person's draft. A "stop" from someone who may stop it stops it.
+    if (live.draftFor && who !== live.draftFor && !stops) return true;
     if (!stops && who !== null && who !== live.person.id && live.person.pinned) return true;
     return barred;
   }

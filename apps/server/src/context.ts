@@ -153,6 +153,8 @@ export interface RuntimePort {
   liveRun(runId: string): { workspaceId: string; channelId: string } | null;
   /** What `mayStopRun` reads of a live run: its initiator and the agent's owner. Caller: routes/agents. */
   liveInfo(runId: string): { initiatedBy: string | null; ownerUserId: string } | null;
+  /** The agent's live private draft runs: whose draft and the agent's owner. Caller: routes/agents. */
+  draftRuns(workspaceId: string, agentId: string): { runId: string; draftFor: string; ownerUserId: string }[];
   /** Stops the run; false when it had already ended. Callers: assignments/engine, the assignment engine and routes/agents. */
   cancel(runId: string, actorUserId: string | null, fence?: RunFence): boolean;
   /** Forgets the fences of finished work: the key itself, or every key under `prefix`. Caller: the assignment engine. */

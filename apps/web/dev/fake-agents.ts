@@ -76,6 +76,8 @@ export class FakeAgents {
   delegations: (T.Team["delegations"][number] & { workspaceId: string })[] = [];
   /** The run the next skill draft says it came from a private channel. */
   privateRuns = new Set<string>();
+  /** Someone else's private drafts each agent is writing, by agent id: only how many. */
+  readonly privateDrafts = new Map<string, number>();
 
   constructor(private readonly host: Host) {}
 
@@ -86,6 +88,7 @@ export class FakeAgents {
     this.runs = [];
     this.delegations = [];
     this.privateRuns = new Set();
+    this.privateDrafts.clear();
   }
 
   seed(): void {
@@ -440,6 +443,14 @@ export class FakeAgents {
       }),
 
       getAgent: withAgent((scope, agent) => reply(200, this.detail(agent, scope))),
+      getPrivateDrafts: asEditor((_scope, agent) =>
+        reply(200, { running: this.privateDrafts.get(agent.id) ?? 0 }),
+      ),
+      stopPrivateDrafts: asEditor((_scope, agent) => {
+        const stopped = this.privateDrafts.get(agent.id) ?? 0;
+        this.privateDrafts.delete(agent.id);
+        return reply(200, { stopped });
+      }),
       // The whole list of channels with each one's reply mode, as the server replaces it.
       setAgentChannels: asLiveEditor((_scope, agent, params) => {
         const list = Array.isArray(params.channels) ? params.channels : [];

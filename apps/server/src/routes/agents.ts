@@ -32,7 +32,7 @@ import { keyPreview } from "@vanr/engine/seal";
 import { HANDLE_RE } from "@vanr/engine/text";
 import { activitiesFromSteps, planFromSteps, type StoredStep } from "@vanr/engine/work-state";
 import { and, asc, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { type InstructionVersionRow, initialInstructions, writeInstructions } from "../agent-memory";
 import {
@@ -837,6 +837,31 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (!mayStopRun(me, info)) throw forbidden();
     runtime.cancel(row.id, me.userId);
     return c.body(null, 204);
+  });
+
+  // Someone else's private draft runs of this agent, for whoever may stop them (the agent's owner, whoever manages
+  // agents): only how many, never whose, which run or what they hold. The person who asked sees their own run.
+  const othersDrafts = async (c: Context<AppEnv>) => {
+    const me = requireMember(c);
+    const { db, runtime } = c.get("deps");
+    const row = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
+    if (!mayStopRun(me, { ownerUserId: row.ownerUserId, initiatedBy: null })) throw forbidden();
+    return {
+      me,
+      runtime,
+      runs: runtime.draftRuns(me.workspaceId, row.id).filter((r) => r.draftFor !== me.userId),
+    };
+  };
+
+  app.get(`${WORKSPACE}/agents/:agentId/private-drafts`, async (c) => {
+    const { runs } = await othersDrafts(c);
+    return c.json({ running: runs.length });
+  });
+
+  app.post(`${WORKSPACE}/agents/:agentId/private-drafts/stop`, async (c) => {
+    const { me, runtime, runs } = await othersDrafts(c);
+    const stopped = runs.filter((r) => runtime.cancel(r.runId, me.userId)).length;
+    return c.json({ stopped });
   });
 
   app.get(`${WORKSPACE}/channels/:channelId/active-runs`, async (c) => {

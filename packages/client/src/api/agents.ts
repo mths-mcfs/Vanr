@@ -120,6 +120,17 @@ export const agents = {
     s.object({ run: C.Run, steps: s.array(C.RunStep) }),
   ),
   cancelRun: e("POST", "/api/v1/workspaces/:workspaceId/runs/:runId/cancel", NOTHING),
+  /** Someone else's private drafts the agent is writing: only how many, for whoever may stop them. */
+  getPrivateDrafts: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/private-drafts",
+    s.field("running", s.number),
+  ),
+  stopPrivateDrafts: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/private-drafts/stop",
+    s.field("stopped", s.number),
+  ),
   /** null when the channel is gone. */
   listChannelActiveRuns: e(
     "GET",

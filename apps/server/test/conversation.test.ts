@@ -1404,6 +1404,79 @@ describe("the agent's private draft", () => {
     );
 
   test(
+    "the agent's owner stops someone else's private draft without seeing it; a plain member can't",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
+      await draftFirst(ana, w, lia.id, [general]);
+      const anaSocket = await TestSocket.open(ana.browser, workspaceId);
+      await anaSocket.subscribe(general);
+      const model = holdModel();
+      const asked = await post(beto, w, general, {
+        body: `@${lia.handle} draft my resignation, reason ZEBRA-88`,
+        clientId: "ps1",
+      });
+      await model.begun;
+      const [run] = await server.deps.db
+        .select()
+        .from(schema.runs)
+        .where(eq(schema.runs.sourceMessageId, asked.id));
+      const privateDrafts = `${w}/agents/${lia.id}/private-drafts`;
+      // A plain member neither learns of it nor stops it; the requester has their own Stop.
+      expect((await call(caio, "GET", privateDrafts)).status).toBe(403);
+      expect((await call(caio, "POST", `${privateDrafts}/stop`)).status).toBe(403);
+      expect((await call(beto, "GET", privateDrafts)).status).toBe(403);
+      // The owner learns only that one is running, and stops it.
+      const seen = await call(ana, "GET", privateDrafts);
+      expect(seen.body).toEqual({ running: 1 });
+      expect((await call(ana, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      const stopped = await call(ana, "POST", `${privateDrafts}/stop`);
+      expect(stopped.body).toEqual({ stopped: 1 });
+      model.release();
+      await done();
+      const [after] = await server.deps.db
+        .select()
+        .from(schema.runs)
+        .where(eq(schema.runs.id, String(run?.id)));
+      expect(after?.status).toBe("canceled");
+      expect((await call(ana, "GET", privateDrafts)).body).toEqual({ running: 0 });
+      // Nothing the owner got names the run or carries its work: no run frame reached them.
+      expect(JSON.stringify(anaSocket.frames)).not.toContain(String(run?.id));
+      expect(
+        anaSocket.frames.filter((f) => f.type === "event" && (f.event as RealtimeFrame).runId),
+      ).toHaveLength(0);
+      expect((await call(ana, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      anaSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a stop typed by the agent's owner stops someone else's private draft",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const model = holdModel();
+      const asked = await post(beto, w, general, { body: `@${lia.handle} write my notice`, clientId: "ps2" });
+      await model.begun;
+      const halt = await post(ana, w, general, { body: `@${lia.handle} stop`, clientId: "ps3" });
+      model.release();
+      await done();
+      const started = await server.deps.db
+        .select({ source: schema.runs.sourceMessageId, status: schema.runs.status })
+        .from(schema.runs)
+        .where(eq(schema.runs.agentId, lia.id));
+      expect(started).toEqual([{ source: asked.id, status: "canceled" }]);
+      // The stop asked for nothing: it reads neither as answered nor as unfinished, and names no run.
+      const receipts = (await list(ana, w, general)).find((m) => m.id === halt.id)?.receipts;
+      expect(receipts?.handled).toEqual([]);
+      expect(receipts?.claimedBy).toEqual([]);
+      expect(receipts?.interruptedBy ?? []).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "only the requester sees the draft and the run; it posts once, with the edit mark",
     async () => {
       const { workspaceId, w, general, ana, beto, lia } = await team();
@@ -1450,20 +1523,32 @@ describe("the agent's private draft", () => {
       expect(posted).toMatchObject({
         author: { type: "agent", id: lia.id },
         body: "Saturday we open 8 to 12.",
-        runId: run?.id,
+        runId: null,
         meta: { draft: { by: ana.user.id, edited: true } },
       });
       await eventFor(betoSocket, "message.posted", (e) => (e.message as Message).id === posted.id);
       const again = await call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {});
       expect(again.body.error.code).toBe("draft.gone");
       expect(await drafts(ana, w, general)).toEqual([]);
-      // Posted, the run is no longer a secret.
-      expect((await ok<{ run: Run }>(call(beto, "GET", `${w}/runs/${run?.id}`))).run.id).toBe(
-        String(run?.id),
-      );
+      // Changed before it was posted: the others read only what was posted. The run, with what the agent first
+      // wrote, stays Ana's, and nothing names it.
       expect(await agentLines(beto, w, general)).toHaveLength(1);
-      expect(await handledFor(beto, asked.id)).toEqual([
-        { agentId: lia.id, runId: String(run?.id), status: "answered" },
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      expect((await runsOf(beto, w, lia.id)).map((r) => r.id)).not.toContain(run?.id);
+      expect(await handledFor(beto, asked.id)).toEqual([]);
+      expect(JSON.stringify(await list(beto, w, general))).not.toContain(String(run?.id));
+
+      // Posted as the agent wrote it, the run is no longer a secret.
+      const monday = await post(ana, w, general, { body: `@${lia.handle} and Monday?`, clientId: "d3" });
+      await done();
+      const [third] = await drafts(ana, w, general);
+      await ok(call(ana, "POST", `${w}/drafts/${third?.id}/post`, {}));
+      expect((await ok<{ run: Run }>(call(beto, "GET", `${w}/runs/${third?.runId}`))).run.id).toBe(
+        String(third?.runId),
+      );
+      expect(await agentLines(beto, w, general)).toHaveLength(2);
+      expect(await handledFor(beto, monday.id)).toEqual([
+        { agentId: lia.id, runId: String(third?.runId), status: "answered" },
       ]);
 
       // Discarding: it leaves the list and never posts afterwards.
@@ -1473,7 +1558,7 @@ describe("the agent's private draft", () => {
       expect((await call(ana, "POST", `${w}/drafts/${second?.id}/discard`)).status).toBe(204);
       expect(await drafts(ana, w, general)).toEqual([]);
       expect((await call(ana, "POST", `${w}/drafts/${second?.id}/post`, {})).status).toBe(409);
-      expect(await agentLines(beto, w, general)).toHaveLength(1);
+      expect(await agentLines(beto, w, general)).toHaveLength(2);
       // A discarded draft's run stays the requester's, and nothing says it answered.
       expect((await call(beto, "GET", `${w}/runs/${second?.runId}`)).status).toBe(404);
       expect(await handledFor(beto, sunday.id)).toEqual([]);

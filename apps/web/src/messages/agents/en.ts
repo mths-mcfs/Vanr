@@ -186,6 +186,13 @@ export default {
   "profile.tabs": "Agent sections",
   "profile.archived": "This agent is archived: it no longer answers, and nothing here can change.",
   "profile.testModel": "Test model",
+  "profile.privateDrafts": {
+    one: "A private draft is being written for someone. Only the person who asked sees it until they post it.",
+    other:
+      "{count} private drafts are being written for others. Only the person who asked sees each one until they post it.",
+  },
+  "profile.stopPrivateDrafts": "Stop",
+  "profile.privateDraftsStopped": "Stopped",
   "tab.overview": "Overview",
   "tab.instructions": "Instructions",
   "tab.lab": "Lab",

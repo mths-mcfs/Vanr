@@ -55,6 +55,25 @@ describe("an agent's profile", () => {
     );
   });
 
+  test("its owner learns only that someone's private draft is being written, and can stop it", async () => {
+    const server = newServer();
+    server.agentWork.privateDrafts.set("agt_scout", 1);
+    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_ana", server });
+    const note = await screen.findByText(/A private draft is being written for someone/);
+    await app.user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(screen.queryByText(/A private draft is being written/) === null).toBe(true));
+    expect(note.textContent).not.toContain("run_");
+    expect(app.server.calls.some((call) => call.method === "stopPrivateDrafts")).toBe(true);
+  });
+
+  test("a member who may not stop the agent's runs is told nothing about private drafts", async () => {
+    const server = newServer();
+    server.agentWork.privateDrafts.set("agt_scout", 1);
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
+    await screen.findByRole("list", { name: "Channels it is in" });
+    expect(screen.queryByText(/private draft/i) === null).toBe(true);
+  });
+
   test("whoever may not change the agent reads its mode in each channel", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
     const where = await screen.findByRole("list", { name: "Channels it is in" });
