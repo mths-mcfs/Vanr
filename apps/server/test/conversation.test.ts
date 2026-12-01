@@ -264,6 +264,32 @@ async function failNextTransaction<T>(body: () => Promise<T>): Promise<T> {
 /** Holds the next database transaction until `release`; `begun` resolves when it is waiting. */
 const holdNextTransaction = () => gateMethod(server.deps.db, "transaction", true);
 
+/** Holds the next database transaction that code in `file` opens until `release`; `begun` resolves when it waits. */
+function holdTransactionFrom(file: string) {
+  const { db } = server.deps;
+  const transaction = db.transaction;
+  let open = () => {};
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  let started = () => {};
+  const begun = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  db.transaction = ((...args: Parameters<typeof transaction>) => {
+    if (!new Error().stack?.includes(file)) return transaction.apply(db, args);
+    db.transaction = transaction;
+    started();
+    return gate.then(() => transaction.apply(db, args));
+  }) as typeof transaction;
+  const release = () => {
+    db.transaction = transaction;
+    open();
+  };
+  holds.push(release);
+  return { begun, release };
+}
+
 /**
  * Holds every call of the runtime's `triage` (before it reads the message) or `classify` (the model's call, after
  * that read) until `release`; `begun` resolves when the first one is waiting.
@@ -341,6 +367,81 @@ describe("edit and delete", () => {
         "message.posted",
         (e) => (e.message as Message).id === reply.id && (e.message as Message).meta.replyTo?.excerpt === "",
       );
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a post deleted before its mention notice is written leaves no notice of its text",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      const [member] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      // The author sees the post and deletes it while the notice is still on its way.
+      const hold = holdTransactionFrom("notifications.ts");
+      const posting = post(ana, w, general, {
+        body: `@${member?.handle} the code is SECRET-188B`,
+        clientId: "dn1",
+      });
+      await hold.begun;
+      const [said] = await server.deps.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(and(eq(schema.messages.channelId, general), eq(schema.messages.clientId, "dn1")));
+      expect((await call(ana, "DELETE", `${w}/messages/${said?.id}`)).status).toBe(204);
+      hold.release();
+      await posting;
+      const notices = await server.deps.db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.workspaceId, workspaceId));
+      expect(JSON.stringify(notices)).not.toContain("SECRET-188B");
+      // Frames come in order: once a later notice arrives, any the post sent has arrived before it.
+      await post(ana, w, general, { body: `@${member?.handle} next topic`, clientId: "dn2" });
+      await eventFor(socket, "notification.shown", (e) => JSON.stringify(e).includes("next topic"));
+      expect(JSON.stringify(socket.frames)).not.toContain("SECRET-188B");
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a post deleted before it goes out reaches no one: no message and no notice with its text",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const [member] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      // The post is written and held before its broadcast (at its search entry); the delete lands meanwhile.
+      const hold = holdTransactionFrom("search-index.ts");
+      const posting = post(ana, w, general, {
+        body: `@${member?.handle} the code is SECRET-188A`,
+        clientId: "da1",
+      });
+      await hold.begun;
+      const [said] = await server.deps.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(and(eq(schema.messages.channelId, general), eq(schema.messages.clientId, "da1")));
+      expect((await call(ana, "DELETE", `${w}/messages/${said?.id}`)).status).toBe(204);
+      await eventFor(socket, "message.deleted", (e) => e.messageId === said?.id);
+      hold.release();
+      await posting;
+      const later = await post(ana, w, general, { body: "next topic", clientId: "da2" });
+      await eventFor(socket, "message.posted", (e) => (e.message as Message).id === later.id);
+      expect(JSON.stringify(socket.frames)).not.toContain("SECRET-188A");
+      const notices = await server.deps.db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.workspaceId, workspaceId));
+      expect(JSON.stringify(notices)).not.toContain("SECRET-188A");
       socket.close();
     },
     SERVER_TEST_MS,

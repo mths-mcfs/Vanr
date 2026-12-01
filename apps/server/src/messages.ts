@@ -578,7 +578,7 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
     throw err;
   }
   const message = toMessage(row);
-  await settlePost(deps, row, message, channel, root, input.then);
+  await settlePost(deps, row, channel, root, input.then);
   return { message, created: true };
 }
 
@@ -646,21 +646,20 @@ export async function resumePost(
   await settling.get(row.id)?.catch(() => {});
   if (row.effectsPending) {
     const root = row.threadId ? await messageInWorkspace(deps.db, row.workspaceId, row.threadId) : null;
-    await settlePost(deps, row, toMessage(row), channel, root, then, row.createdAt);
+    await settlePost(deps, row, channel, root, then, row.createdAt);
   }
   return hydrateOne(deps.db, row);
 }
 
 /**
  * The post's effects, then the caller's; the post is settled once they all ran. One settle per post at a time: a
- * resend joins the one under way, and a resend's settle reads the mark again first (another may have just
- * finished). Each effect is safe to run again except the notices, whose count a resend after a failure past them
- * can raise once more. `at` is the reply's time for the thread (the post's own, on a resend).
+ * resend joins the one under way, and each settle reads the post again right before it goes out (another may
+ * have just finished it, or a delete come). Each effect is safe to run again except the notices, whose count a
+ * resend after a failure past them can raise once more. `at` is the reply's time for the thread (the post's own, on a resend).
  */
 function settlePost(
   deps: AppDeps,
   posted: MessageRow,
-  shown: Message,
   channel: ChannelRow,
   root: MessageRow | null,
   then: PostEffects | undefined,
@@ -668,25 +667,17 @@ function settlePost(
 ): Promise<void> {
   const running = settling.get(posted.id);
   if (running) return running;
-  let row = posted;
-  let message = shown;
   const work = (async () => {
-    if (resent) {
-      // The post as it is now: a delete or an edit since it was read goes out as it is, and a deleted one not at all.
-      const [now] = await deps.db.select().from(messages).where(eq(messages.id, row.id));
-      if (!now?.effectsPending) return;
-      if (now.deletedAt) {
-        await deps.db.update(messages).set({ effectsPending: false }).where(eq(messages.id, row.id));
-        return;
-      }
-      row = now;
-      message = toMessage(now);
-    }
-    const author = { type: row.authorKind, id: row.authorId };
-    await reindex(deps, { kind: "message", id: row.id });
+    const author = { type: posted.authorKind, id: posted.authorId };
+    await reindex(deps, { kind: "message", id: posted.id });
     // A draft whose run is still closed goes to the channel without the run, and to its requester with it.
     const closed =
-      message.runId && metaOf(row).draft ? await closedDraftRuns(deps.db, [message.runId]) : null;
+      posted.runId && metaOf(posted).draft ? await closedDraftRuns(deps.db, [posted.runId]) : null;
+    // The post as it is now, read right before it goes out: an edit since goes out as it is, and a deleted one (or
+    // one another settle finished) not at all.
+    const [row] = await deps.db.select().from(messages).where(eq(messages.id, posted.id));
+    if (!row?.effectsPending || row.deletedAt) return;
+    const message = toMessage(row);
     const requester = message.runId ? closed?.get(message.runId) : undefined;
     if (requester) {
       deps.hub.toChannel(

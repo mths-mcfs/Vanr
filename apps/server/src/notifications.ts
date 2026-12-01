@@ -236,6 +236,16 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
   // A first notice that loses the insert to another one waits for it (the unique index) and adds to it.
   const once = input.once && input.source.messageId ? input.source.messageId : null;
   const row = await db.transaction(async (tx) => {
+    if (once) {
+      // The message locked as it is now: a delete that came first leaves no notice, and one that comes later waits
+      // for this write and then takes the text from it.
+      const [live] = await tx
+        .select({ deletedAt: schema.messages.deletedAt })
+        .from(schema.messages)
+        .where(eq(schema.messages.id, once))
+        .for("share");
+      if (!live || live.deletedAt) return null;
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       const [old] = await tx.select().from(notifications).where(key).for("update");
       if (old && once && (old.source.messageId === once || countedOf(old.source).includes(once)))

@@ -91,6 +91,15 @@ describe("editing and deleting", () => {
     );
     expect(within(gone).getByText("This message was deleted.")).toBeDefined();
     expect(screen.queryByText("secret-word") === null).toBe(true);
+    // Its post, still going out when the delete came, arrives after it: the mark stays.
+    await act(async () =>
+      server.emit(WS, {
+        type: "message.posted",
+        message: message({ id: "msg_gone", body: "secret-word" }),
+      }),
+    );
+    expect(within(gone).getByText("This message was deleted.")).toBeDefined();
+    expect(screen.queryByText("secret-word") === null).toBe(true);
   });
 });
 

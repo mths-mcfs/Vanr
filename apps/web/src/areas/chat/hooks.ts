@@ -94,7 +94,11 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     if (list.length === 0) return;
     setKnown((current) => {
       const next = new Map(current);
-      for (const message of list) next.set(message.id, message);
+      for (const message of list) {
+        // A deleted message stays the mark: a version that still has it (a post that was going out) comes late.
+        if (next.get(message.id)?.deletedAt && !message.deletedAt) continue;
+        next.set(message.id, message);
+      }
       return next;
     });
   }, []);
