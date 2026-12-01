@@ -472,6 +472,46 @@
       "notNull": true,
       "default": null,
       "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "attempted_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "page_token",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "full_scan_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "imported_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "seen_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
     }
   ],
   "constraints": [

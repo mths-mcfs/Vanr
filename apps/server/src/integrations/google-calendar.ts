@@ -67,6 +67,8 @@ export interface GoogleEventInput {
   start: { dateTime: string } | { date: string };
   end: { dateTime: string } | { date: string };
   origin: string | null;
+  /** On a copy sent from here: the entry and occurrence it is a copy of, to find it again after a reconnection. */
+  entry?: string | null;
 }
 
 const tokenResponse = z.object({
@@ -82,7 +84,11 @@ export interface GoogleCalendarApi {
   /** Exchanges the returned code for the tokens and the account's email (from the `id_token`, straight from Google). */
   exchange(input: { code: string; redirectUri: string }): Promise<Required<GoogleTokens> & { email: string }>;
   refresh(refreshToken: string): Promise<GoogleTokens>;
-  list(token: string, q: { syncToken?: string | null; pageToken?: string }): Promise<GooglePage>;
+  /** With `timeMin`/`timeMax` (never with a `syncToken`): only the events in that span, for days the window adds. */
+  list(
+    token: string,
+    q: { syncToken?: string | null; pageToken?: string; timeMin?: Date; timeMax?: Date },
+  ): Promise<GooglePage>;
   /**
    * With `id` (base32hex, 5 to 1024 characters) the event is born with it; an id that already exists in the
    * calendar, even of a deleted event, gives `GoogleError` 409.
@@ -106,7 +112,9 @@ const body = (e: GoogleEventInput) => ({
   location: e.location ?? "",
   start: e.start,
   end: e.end,
-  ...(e.origin ? { extendedProperties: { private: { origin: e.origin } } } : {}),
+  ...(e.origin
+    ? { extendedProperties: { private: { origin: e.origin, ...(e.entry ? { entry: e.entry } : {}) } } }
+    : {}),
 });
 
 export function createGoogleCalendarApi(
@@ -180,6 +188,8 @@ export function createGoogleCalendarApi(
       const params = new URLSearchParams({ singleEvents: "true", maxResults: "250", showDeleted: "true" });
       if (q.syncToken) params.set("syncToken", q.syncToken);
       if (q.pageToken) params.set("pageToken", q.pageToken);
+      if (q.timeMin) params.set("timeMin", q.timeMin.toISOString());
+      if (q.timeMax) params.set("timeMax", q.timeMax.toISOString());
       const res = await call(`${EVENTS}?${params}`, { token });
       if (res.status === 410) throw new GoogleGone("The sync token expired");
       if (!res.ok) await fail(res, "events.list");

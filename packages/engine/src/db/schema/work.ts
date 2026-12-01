@@ -560,6 +560,14 @@ export const googleCalendarConnections = pgTable(
     channelTokenHash: text("channel_token_hash"),
     channelExpiresAt: ts("channel_expires_at"),
     syncedAt: ts("synced_at"),
+    /** When a round last started, failing or not: the sweep takes the longest waiting first. */
+    attemptedAt: ts("attempted_at"),
+    /** Where a read stopped at the page cap: the next round goes on from there. */
+    pageToken: text("page_token"),
+    /** A full read under way since then: what it sees gets this mark, and what didn't get it leaves at its end. */
+    fullScanAt: ts("full_scan_at"),
+    /** Events from Google up to this time came in; the window moving past it reads the days it adds. */
+    importedUntil: ts("imported_until"),
     syncingUntil: ts("syncing_until"),
     dirty: boolean("dirty").notNull().default(false),
     /** Last error (`reconnect` when Google refused the refresh token). */
@@ -590,6 +598,8 @@ export const googleCalendarPairs = pgTable(
     hash: text("hash").notNull(),
     /** The occurrence's start: what leaves the window behind stays on Google as it was. */
     start: ts("start").notNull(),
+    /** The full read that last saw the copy on Google (its `fullScanAt`). */
+    seenAt: ts("seen_at"),
   },
   (t) => [
     uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),

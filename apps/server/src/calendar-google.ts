@@ -16,9 +16,10 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, zonedTime } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  canSeeEvent,
   type EventRow,
   eventsInRange,
   expand,
@@ -26,6 +27,7 @@ import {
   publishEvent,
   recordChange,
   timezoneOf,
+  toEvent,
 } from "./calendar";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { HttpError } from "./http";
@@ -56,12 +58,16 @@ const IMPORT_AHEAD = 365 * DAY;
 export const GOOGLE_SWEEP_MS = 15 * 60_000;
 const RENEW_BEFORE_MS = DAY;
 const LEASE_MS = 2 * 60_000;
-/** Writes to Google per round; the rest goes in the next one, without blowing the quota. */
-const MAX_WRITES = 200;
-const MAX_PAGES = 200;
+/**
+ * Writes to Google and pages read per round: the rest goes in the next one, without blowing the quota. A variable
+ * so the tests reach the caps with a few events.
+ */
+export const GOOGLE_LIMITS = { writes: 200, pages: 200 };
 const STATE_TTL_MS = 10 * 60_000;
 /** Google refused the refresh: only connecting again fixes it. */
 export const RECONNECT = "reconnect";
+/** The link is being removed: a round still running drops what it sends. */
+const UNLINKING = "unlinking";
 export const GOOGLE_HOOK_PATH = "/api/v1/hooks/google-calendar";
 /** A browser navigation: Google's return comes with the session cookie, and the session says who came back. */
 export const GOOGLE_CALLBACK_PATH = "/api/v1/calendar/google/callback";
@@ -229,37 +235,70 @@ export async function googleCallback(
   return `${back}?google=connected`;
 }
 
-/** Unlinking: the channel stops and what came from Google leaves here. The copies sent stay on their calendar. */
+/**
+ * Unlinking: the rounds stop, what came from Google leaves here and the copies sent from here leave the person's
+ * Google Calendar (while the token still works; with Google refusing it, they stay there).
+ */
 export async function googleDisconnect(deps: AppDeps, me: WorkspaceMember) {
   const conn = await connOf(deps, me.workspaceId, me.userId);
   if (conn) await dropConnection(deps, conn);
 }
 
+/** The membership ended: the calendar unlinks as if the person had disconnected it. */
+export async function googleForget(deps: AppDeps, workspaceId: string, userId: string) {
+  const conn = await connOf(deps, workspaceId, userId);
+  if (conn) await dropConnection(deps, conn);
+}
+
 async function dropConnection(deps: AppDeps, conn: Conn) {
   const { db } = deps;
-  if (conn.channelId && conn.channelResourceId && deps.google) {
-    const channel = { id: conn.channelId, resourceId: conn.channelResourceId };
-    await accessFor(deps, conn)
-      .then((token) => apiOf(deps).stop(token, channel))
+  // A round under way loses its lease at its next step, and no new one starts meanwhile.
+  await db
+    .update(googleCalendarConnections)
+    .set({ syncingUntil: new Date(deps.now().getTime() + 10 * LEASE_MS), error: UNLINKING })
+    .where(eq(googleCalendarConnections.id, conn.id));
+  let token: string | null = null;
+  if (deps.google)
+    token = await accessFor(deps, conn).catch((err) => {
+      log.warn("google_calendar.unlink_token_failed", { err });
+      return null;
+    });
+  if (token && conn.channelId && conn.channelResourceId)
+    await apiOf(deps)
+      .stop(token, { id: conn.channelId, resourceId: conn.channelResourceId })
       .catch((err) => log.warn("google_calendar.stop_failed", { err }));
-  }
-  const imported = await db
-    .select({ entryId: googleCalendarPairs.entryId })
-    .from(googleCalendarPairs)
-    .where(and(eq(googleCalendarPairs.connectionId, conn.id), eq(googleCalendarPairs.origin, "google")));
-  await db.delete(googleCalendarConnections).where(eq(googleCalendarConnections.id, conn.id));
-  const ids = imported.map((r) => r.entryId);
-  for (let i = 0; i < ids.length; i += 500) {
-    const gone = await db
+  // The imported events, the copies' links and the link leave together, under the link's lock: an import or a
+  // copy's link can't land in between (a round that sent a copy meanwhile removes it itself, see `push`).
+  const { gone, sent } = await db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({ id: googleCalendarConnections.id })
+      .from(googleCalendarConnections)
+      .where(eq(googleCalendarConnections.id, conn.id))
+      .for("update");
+    if (!locked) return { gone: [], sent: [] };
+    const sent = await tx
+      .select({ googleId: googleCalendarPairs.googleId })
+      .from(googleCalendarPairs)
+      .where(and(eq(googleCalendarPairs.connectionId, conn.id), eq(googleCalendarPairs.origin, "here")));
+    const imported = tx
+      .select({ entryId: googleCalendarPairs.entryId })
+      .from(googleCalendarPairs)
+      .where(and(eq(googleCalendarPairs.connectionId, conn.id), eq(googleCalendarPairs.origin, "google")));
+    const rows = await tx
       .delete(calendarEntries)
-      .where(
-        and(
-          eq(calendarEntries.workspaceId, conn.workspaceId),
-          inArray(calendarEntries.id, ids.slice(i, i + 500)),
-        ),
-      )
+      .where(and(eq(calendarEntries.workspaceId, conn.workspaceId), inArray(calendarEntries.id, imported)))
       .returning();
-    for (const row of gone) publishDeleted(deps, row, "all", null);
+    await tx.delete(googleCalendarConnections).where(eq(googleCalendarConnections.id, conn.id));
+    return { gone: rows, sent };
+  });
+  for (const row of gone) publishDeleted(deps, row, "all", null);
+  if (token && sent.length > 0) {
+    const api = apiOf(deps);
+    const removing = (async () => {
+      for (const { googleId } of sent)
+        await api.remove(token, googleId).catch((err) => log.warn("google_calendar.remove_failed", { err }));
+    })();
+    deps.runtime.track(removing, "google_calendar.unlink");
   }
 }
 
@@ -351,7 +390,7 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
   let lease = new Date(now.getTime() + LEASE_MS);
   const [conn] = await db
     .update(googleCalendarConnections)
-    .set({ syncingUntil: lease, dirty: false })
+    .set({ syncingUntil: lease, dirty: false, attemptedAt: now })
     .where(
       and(
         eq(googleCalendarConnections.id, id),
@@ -370,26 +409,37 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
   }
   const mine = () =>
     and(eq(googleCalendarConnections.id, id), eq(googleCalendarConnections.syncingUntil, lease));
-  /** Before each page and each write: renews at half the term; lost, it stops here. */
+  /**
+   * Before each page and each write: the lease is still this round's, the link still exists and the person is still
+   * in the workspace (an unlinking or a removal takes effect at the next step), and the term starts again.
+   */
   const keep = async () => {
-    const t = deps.now().getTime();
-    if (lease.getTime() - t > LEASE_MS / 2) return;
-    const next = new Date(t + LEASE_MS);
+    const next = new Date(deps.now().getTime() + LEASE_MS);
     const [ok] = await db
       .update(googleCalendarConnections)
       .set({ syncingUntil: next })
-      .where(mine())
+      .where(and(mine(), stillMember))
       .returning({ id: googleCalendarConnections.id });
     if (!ok) throw new LeaseLost();
     lease = next;
   };
   let error: string | null = null;
+  let capped = false;
   try {
     const token = await accessFor(deps, conn);
     await ensureChannel(deps, conn, token);
     for (let round = 0; round < 3; round++) {
-      await pull(deps, conn, token, keep);
+      const read = await pull(deps, conn, token, keep);
       await push(deps, conn, token, keep);
+      // Stopped at the page cap: the next round goes on from there soon, and this one isn't a complete read.
+      if (!read) {
+        capped = true;
+        await db
+          .update(googleCalendarConnections)
+          .set({ dirty: true })
+          .where(eq(googleCalendarConnections.id, id));
+        break;
+      }
       const [again] = await db
         .update(googleCalendarConnections)
         .set({ dirty: false })
@@ -407,11 +457,14 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
   }
   await db
     .update(googleCalendarConnections)
-    .set({ syncingUntil: null, error, ...(error ? {} : { syncedAt: deps.now() }) })
+    .set({ syncingUntil: null, error, ...(error || capped ? {} : { syncedAt: deps.now() }) })
     .where(mine());
 }
 
-/** The tick's sweep: a calendar with a pending notice, read over 15 minutes ago, or with a channel to renew. */
+/**
+ * The tick's sweep: a calendar with a pending notice, tried over 15 minutes ago, or with a channel to renew. The
+ * longest waiting go first, so calendars that keep failing can't hold every turn.
+ */
 export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
   if (!deps.google) return 0;
   const now = deps.now();
@@ -425,13 +478,17 @@ export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
         stillMember,
         or(
           eq(googleCalendarConnections.dirty, true),
-          isNull(googleCalendarConnections.syncedAt),
-          lt(googleCalendarConnections.syncedAt, new Date(now.getTime() - GOOGLE_SWEEP_MS)),
+          isNull(googleCalendarConnections.attemptedAt),
+          lt(googleCalendarConnections.attemptedAt, new Date(now.getTime() - GOOGLE_SWEEP_MS)),
           lt(googleCalendarConnections.channelExpiresAt, new Date(now.getTime() + RENEW_BEFORE_MS)),
         ),
       ),
     )
-    .orderBy(asc(googleCalendarConnections.syncedAt))
+    .orderBy(
+      desc(googleCalendarConnections.dirty),
+      sql`${googleCalendarConnections.attemptedAt} asc nulls first`,
+      asc(googleCalendarConnections.id),
+    )
     .limit(limit);
   for (const r of due) deps.runtime.track(syncGoogle(deps, r.id), "google_calendar.sweep");
   return due.length;
@@ -511,7 +568,7 @@ function contentHere(e: CalendarEvent): Content {
   return { ...base, allDay: false, start: e.start, end: e.end };
 }
 
-function toGoogle(c: Content, origin: string | null): GoogleEventInput {
+function toGoogle(c: Content, origin: string | null, entry: string | null = null): GoogleEventInput {
   return {
     summary: c.title,
     description: c.description,
@@ -519,6 +576,7 @@ function toGoogle(c: Content, origin: string | null): GoogleEventInput {
     start: c.allDay ? { date: c.start } : { dateTime: c.start },
     end: c.allDay ? { date: c.end } : { dateTime: c.end },
     origin,
+    entry: origin ? entry : null,
   };
 }
 
@@ -554,49 +612,86 @@ const ownedBy = (row: EventRow, userId: string) => {
 
 // ---- from Google to here ----
 
-async function pull(deps: AppDeps, conn: Conn, token: string, keep: () => Promise<void>) {
+/**
+ * Reads from Google: incremental with the `syncToken`, full without one (the first time, or after a 410). A read
+ * that reaches the page cap keeps its cursor and the next round goes on from there; only a full read that reached
+ * its end removes what it didn't see. Then the days the import window gained since the last time are read too.
+ * Whether the read reached its end.
+ */
+async function pull(deps: AppDeps, conn: Conn, token: string, keep: () => Promise<void>): Promise<boolean> {
+  const { db } = deps;
   const api = apiOf(deps);
-  let full = !conn.syncToken;
+  const save = async (set: Partial<Conn>) => {
+    Object.assign(conn, set);
+    await db.update(googleCalendarConnections).set(set).where(eq(googleCalendarConnections.id, conn.id));
+  };
+  let restarted = false;
   for (;;) {
-    const seen = new Set<string>();
-    let pageToken: string | undefined;
-    let next: string | undefined;
-    let complete = false;
+    if (!conn.syncToken && !conn.fullScanAt) await save({ fullScanAt: deps.now(), pageToken: null });
+    const scan = conn.fullScanAt;
     try {
-      for (let page = 0; page < MAX_PAGES; page++) {
+      let next: string | undefined;
+      for (let page = 0; page < GOOGLE_LIMITS.pages; page++) {
         await keep();
-        const r = await api.list(token, { syncToken: full ? null : conn.syncToken, pageToken });
-        for (const item of r.items) {
-          seen.add(item.id);
-          await applyItem(deps, conn, item);
-        }
+        const r = await api.list(token, {
+          syncToken: scan ? null : conn.syncToken,
+          pageToken: conn.pageToken ?? undefined,
+        });
+        for (const item of r.items) await applyItem(deps, conn, item, scan);
         next = r.nextSyncToken ?? next;
-        pageToken = r.nextPageToken;
-        if (!pageToken) {
-          complete = true;
-          break;
+        if (r.nextPageToken) {
+          await save({ pageToken: r.nextPageToken });
+          continue;
         }
+        if (scan) await dropUnseen(deps, conn, scan);
+        await save({
+          syncToken: next ?? conn.syncToken,
+          pageToken: null,
+          fullScanAt: null,
+          ...(scan ? { importedUntil: new Date(scan.getTime() + IMPORT_AHEAD) } : {}),
+        });
+        return await backfill(deps, conn, token, keep, save);
       }
+      return false;
     } catch (err) {
-      if (err instanceof GoogleGone && !full) {
-        full = true;
+      // The token (or a resumed page) expired: one full read from the start.
+      if (err instanceof GoogleGone && !restarted) {
+        restarted = true;
+        await save({ syncToken: null, pageToken: null, fullScanAt: deps.now() });
         continue;
       }
       throw err;
     }
-    // A full read to the end: what didn't come was deleted there (or left the calendar).
-    if (full && complete) await dropUnseen(deps, conn, seen);
-    if (next) {
-      conn.syncToken = next;
-      await deps.db
-        .update(googleCalendarConnections)
-        .set({ syncToken: next })
-        .where(eq(googleCalendarConnections.id, conn.id));
-    }
-    return;
   }
 }
 
+/**
+ * The window moves a day at a time: an event already on Google that only now falls inside it never comes in an
+ * incremental read (it didn't change), so the days added since the last time are read on their own.
+ */
+async function backfill(
+  deps: AppDeps,
+  conn: Conn,
+  token: string,
+  keep: () => Promise<void>,
+  save: (set: Partial<Conn>) => Promise<void>,
+): Promise<boolean> {
+  const until = new Date(deps.now().getTime() + IMPORT_AHEAD);
+  const from = conn.importedUntil;
+  if (!from || until.getTime() - from.getTime() < DAY) return true;
+  let pageToken: string | undefined;
+  for (let page = 0; page < GOOGLE_LIMITS.pages; page++) {
+    await keep();
+    const r = await apiOf(deps).list(token, { timeMin: from, timeMax: until, pageToken });
+    for (const item of r.items) await applyItem(deps, conn, item, null);
+    pageToken = r.nextPageToken;
+    if (!pageToken) {
+      await save({ importedUntil: until });
+      return true;
+    }
+  }
+  return false;
+}
 async function pairByGoogleId(deps: AppDeps, connId: string, googleId: string): Promise<Pair | null> {
   const [l] = await deps.db
     .select()
@@ -620,36 +715,83 @@ async function eventRow(deps: AppDeps, conn: Conn, id: string): Promise<EventRow
   return row ?? null;
 }
 
-async function deleteHere(deps: AppDeps, conn: Conn, row: EventRow) {
-  await deps.db.delete(calendarEntries).where(eq(calendarEntries.id, row.id));
-  await recordChange(deps, {
-    workspaceId: conn.workspaceId,
-    entryId: row.id,
-    actor: { type: "person", id: conn.userId },
-    kind: "deleted",
-    before: row,
+/** The event and its link to Google leave together: a failure in between leaves neither behind. */
+async function deleteHere(deps: AppDeps, conn: Conn, row: EventRow, link: Pair) {
+  const gone = await deps.db.transaction(async (tx) => {
+    await tx.delete(googleCalendarPairs).where(pairWhere(link));
+    const [deleted] = await tx.delete(calendarEntries).where(eq(calendarEntries.id, row.id)).returning();
+    if (!deleted) return false;
+    await recordChange(
+      { ...deps, db: tx },
+      {
+        workspaceId: conn.workspaceId,
+        entryId: row.id,
+        actor: { type: "person", id: conn.userId },
+        kind: "deleted",
+        before: row,
+      },
+    );
+    return true;
   });
-  publishDeleted(deps, row, "all", null);
+  if (gone) publishDeleted(deps, row, "all", null);
+}
+
+/**
+ * Gone from Google (cancelled, or missing from a full read): an event that came from there leaves here, and so does
+ * the person's own event whose copy they deleted. A workspace event or one with other people stays: only its link
+ * goes, and the reconciliation sends the copy again.
+ */
+async function goneThere(deps: AppDeps, conn: Conn, link: Pair) {
+  const row = await eventRow(deps, conn, link.entryId);
+  if (row && (link.origin === "google" || (link.occurrence === "" && ownedBy(row, conn.userId))))
+    await deleteHere(deps, conn, row, link);
+  else await deps.db.delete(googleCalendarPairs).where(pairWhere(link));
+}
+
+/** What a copy sent from here says it is a copy of: entry and occurrence. */
+const entryMark = (entryId: string, occurrence: string) => `${entryId}|${occurrence}`;
+
+/**
+ * A copy of ours with no link (the link went with a disconnection, or the copy was sent with an id Google gave):
+ * the link comes back from the copy's mark, so the reconciliation changes it instead of sending another one.
+ */
+async function adopt(deps: AppDeps, conn: Conn, item: GoogleEvent, scan: Date | null): Promise<void> {
+  const [entryId, occurrence] = (item.extendedProperties?.private?.entry ?? "").split("|");
+  if (!entryId || occurrence === undefined || item.status === "cancelled") return;
+  const row = await eventRow(deps, conn, entryId);
+  const content = contentOfGoogle(item);
+  if (!row || !content) return;
+  await deps.db
+    .insert(googleCalendarPairs)
+    .values({
+      connectionId: conn.id,
+      entryId,
+      occurrence,
+      googleId: item.id,
+      origin: "here",
+      hash: hashOf(content),
+      start: new Date(occurrence || row.start),
+      seenAt: scan,
+    })
+    .onConflictDoNothing();
 }
 
 /**
  * An event read from Google. One that came from there enters, changes or leaves here. A copy sent from here
  * (`origin`): editing or deleting it there counts here only for an event of the person alone; for a workspace event
- * or one with other people, the one here rules and the copy comes back in the reconciliation.
+ * or one with other people, the one here rules and the copy comes back in the reconciliation. `scan`: the full read
+ * under way, which marks what it sees.
  */
-async function applyItem(deps: AppDeps, conn: Conn, item: GoogleEvent) {
+async function applyItem(deps: AppDeps, conn: Conn, item: GoogleEvent, scan: Date | null) {
   const { db } = deps;
   const ours = item.extendedProperties?.private?.origin === markerOf(conn);
   const link = await pairByGoogleId(deps, conn.id, item.id);
-  if (ours && !link) return;
+  if (ours && !link) return adopt(deps, conn, item, scan);
   if (item.status === "cancelled") {
-    if (!link) return;
-    const row = await eventRow(deps, conn, link.entryId);
-    await db.delete(googleCalendarPairs).where(pairWhere(link));
-    if (row && (link.origin === "google" || (link.occurrence === "" && ownedBy(row, conn.userId))))
-      await deleteHere(deps, conn, row);
+    if (link) await goneThere(deps, conn, link);
     return;
   }
+  if (link && scan) await db.update(googleCalendarPairs).set({ seenAt: scan }).where(pairWhere(link));
   const content = contentOfGoogle(item);
   if (!content) return;
   const hash = hashOf(content);
@@ -716,6 +858,7 @@ async function applyItem(deps: AppDeps, conn: Conn, item: GoogleEvent) {
       origin: "google",
       hash,
       start: created.start,
+      seenAt: scan,
     });
     return created;
   });
@@ -729,22 +872,30 @@ async function applyItem(deps: AppDeps, conn: Conn, item: GoogleEvent) {
   publishEvent(deps, row);
 }
 
-/** After the full read (the 410): what came from there and is no longer there leaves here. */
-async function dropUnseen(deps: AppDeps, conn: Conn, seen: Set<string>) {
+/** After a full read to its end: what it didn't see is gone from Google. */
+async function dropUnseen(deps: AppDeps, conn: Conn, scan: Date) {
   const links = await deps.db
     .select()
     .from(googleCalendarPairs)
-    .where(eq(googleCalendarPairs.connectionId, conn.id));
-  for (const l of links) {
-    if (seen.has(l.googleId)) continue;
-    await deps.db.delete(googleCalendarPairs).where(pairWhere(l));
-    if (l.origin !== "google") continue;
-    const row = await eventRow(deps, conn, l.entryId);
-    if (row) await deleteHere(deps, conn, row);
-  }
+    .where(
+      and(
+        eq(googleCalendarPairs.connectionId, conn.id),
+        or(isNull(googleCalendarPairs.seenAt), lt(googleCalendarPairs.seenAt, scan)),
+      ),
+    );
+  for (const l of links) await goneThere(deps, conn, l);
 }
 
 // ---- from here to there ----
+
+/** The link still exists, isn't being removed, and its person is still in the workspace. */
+async function linkAlive(deps: AppDeps, conn: Conn): Promise<boolean> {
+  const [row] = await deps.db
+    .select({ error: googleCalendarConnections.error })
+    .from(googleCalendarConnections)
+    .where(and(eq(googleCalendarConnections.id, conn.id), stillMember));
+  return !!row && row.error !== UNLINKING && row.error !== RECONNECT;
+}
 
 async function memberOf(deps: AppDeps, conn: Conn): Promise<WorkspaceMember | null> {
   const [m] = await deps.db
@@ -786,9 +937,10 @@ async function sendCopy(
 
 /**
  * The reconciliation: each occurrence the person sees in the window has its copy on Google with the same content;
- * what changed here changes there; what left here (deleted, no longer seen, a shortened series) leaves there. What
- * passed behind the window stays there as it was. An event that came from Google and was edited here goes back
- * without the copy mark.
+ * what changed here changes there; what left here (deleted, no longer seen, a shortened series) leaves there. An
+ * event already linked stays in step wherever it moves, inside the window or not (one moved past it, or one from
+ * Google further ahead than the window). What passed behind the window and was deleted here stays there as it was.
+ * An event that came from Google and was edited here goes back without the copy mark.
  */
 async function push(deps: AppDeps, conn: Conn, token: string, keep: () => Promise<void>) {
   const { db } = deps;
@@ -802,46 +954,48 @@ async function push(deps: AppDeps, conn: Conn, token: string, keep: () => Promis
     .select()
     .from(googleCalendarPairs)
     .where(eq(googleCalendarPairs.connectionId, conn.id));
-  const byKey = new Map(links.map((l) => [`${l.entryId}|${l.occurrence}`, l]));
+  const byKey = new Map(links.map((l) => [entryMark(l.entryId, l.occurrence), l]));
   const wanted = new Set<string>();
   let writes = 0;
-  for (const row of await eventsInRange(db, me, from, to))
-    for (const e of expand(row, from, to)) {
-      const occurrence = e.instanceStart ?? "";
-      const key = `${row.id}|${occurrence}`;
-      wanted.add(key);
-      const link = byKey.get(key);
-      const content = contentHere(e);
-      const hash = hashOf(content);
-      if (link?.hash === hash) continue;
-      if (writes >= MAX_WRITES) return;
-      writes++;
-      await keep();
-      if (link) {
-        try {
-          await api.patch(
-            token,
-            link.googleId,
-            toGoogle(content, link.origin === "here" ? markerOf(conn) : null),
-          );
-          await db
-            .update(googleCalendarPairs)
-            .set({ hash, start: new Date(e.start) })
-            .where(pairWhere(link));
-        } catch (err) {
-          // Deleted there midway: the pair leaves and the next round sends it again.
-          if (!notThere(err)) throw err;
-          await db.delete(googleCalendarPairs).where(pairWhere(link));
-        }
-        continue;
+  /** One occurrence in step: false once the round's writes ran out. */
+  const reconcile = async (row: EventRow, e: CalendarEvent): Promise<boolean> => {
+    const occurrence = e.instanceStart ?? "";
+    const link = byKey.get(entryMark(row.id, occurrence));
+    const content = contentHere(e);
+    const hash = hashOf(content);
+    if (link?.hash === hash) return true;
+    if (writes >= GOOGLE_LIMITS.writes) return false;
+    writes++;
+    await keep();
+    // A copy sent while a full read is under way exists on Google: that read counts it as seen.
+    const seenAt = conn.fullScanAt;
+    if (link) {
+      try {
+        await api.patch(
+          token,
+          link.googleId,
+          toGoogle(content, link.origin === "here" ? markerOf(conn) : null, entryMark(row.id, occurrence)),
+        );
+        await db
+          .update(googleCalendarPairs)
+          .set({ hash, start: new Date(e.start), ...(seenAt ? { seenAt } : {}) })
+          .where(pairWhere(link));
+      } catch (err) {
+        // Deleted there midway: the pair leaves and the next round sends it again.
+        if (!notThere(err)) throw err;
+        await db.delete(googleCalendarPairs).where(pairWhere(link));
       }
-      const id = await sendCopy(
-        api,
-        token,
-        copyIdOf(conn, row.id, occurrence),
-        toGoogle(content, markerOf(conn)),
-        keep,
-      );
+      return true;
+    }
+    const id = await sendCopy(
+      api,
+      token,
+      copyIdOf(conn, row.id, occurrence),
+      toGoogle(content, markerOf(conn), entryMark(row.id, occurrence)),
+      keep,
+    );
+    try {
+      await keep();
       await db
         .insert(googleCalendarPairs)
         .values({
@@ -852,15 +1006,34 @@ async function push(deps: AppDeps, conn: Conn, token: string, keep: () => Promis
           origin: "here",
           hash,
           start: new Date(e.start),
+          seenAt,
         })
         .onConflictDoNothing();
+    } catch (err) {
+      // Unlinked (or the person removed) while the copy was on its way: nothing would ever remove it, so it goes now.
+      if (!(await linkAlive(deps, conn)))
+        await api.remove(token, id).catch((e) => log.warn("google_calendar.remove_failed", { err: e }));
+      throw err;
+    }
+    return true;
+  };
+  for (const row of await eventsInRange(db, me, from, to))
+    for (const e of expand(row, from, to)) {
+      wanted.add(entryMark(row.id, e.instanceStart ?? ""));
+      if (!(await reconcile(row, e))) return;
     }
   for (const l of links) {
-    if (wanted.has(`${l.entryId}|${l.occurrence}`)) continue;
+    if (wanted.has(entryMark(l.entryId, l.occurrence))) continue;
+    const row = await eventRow(deps, conn, l.entryId);
+    // A single event still linked and still seen, now outside the window: it stays in step there.
+    if (row && l.occurrence === "" && !row.rule && canSeeEvent(row, me)) {
+      if (!(await reconcile(row, toEvent(row)))) return;
+      continue;
+    }
     if (l.origin === "here" && l.start < from) continue;
-    // It came from there and still exists here (outside the window): it stays.
-    if (l.origin === "google" && (await eventRow(deps, conn, l.entryId))) continue;
-    if (writes >= MAX_WRITES) return;
+    // It came from there and still exists here: it stays.
+    if (l.origin === "google" && row) continue;
+    if (writes >= GOOGLE_LIMITS.writes) return;
     writes++;
     await keep();
     await api.remove(token, l.googleId);

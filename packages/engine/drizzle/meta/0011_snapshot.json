@@ -1,5 +1,5 @@
 {
-  "id": "1925319c-5b9c-4fe6-bec1-25058bf22c9e",
+  "id": "3b9e485d-e2ce-428f-97eb-f01eaf2a417a",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -14128,6 +14128,30 @@
           "primaryKey": false,
           "notNull": false
         },
+        "attempted_at": {
+          "name": "attempted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "page_token": {
+          "name": "page_token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "full_scan_at": {
+          "name": "full_scan_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "imported_until": {
+          "name": "imported_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "syncing_until": {
           "name": "syncing_until",
           "type": "timestamp with time zone",
@@ -14256,6 +14280,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "seen_at": {
+          "name": "seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

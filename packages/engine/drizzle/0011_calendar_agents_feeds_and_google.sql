@@ -33,6 +33,10 @@ CREATE TABLE "google_calendar_connections" (
 	"channel_token_hash" text,
 	"channel_expires_at" timestamp with time zone,
 	"synced_at" timestamp with time zone,
+	"attempted_at" timestamp with time zone,
+	"page_token" text,
+	"full_scan_at" timestamp with time zone,
+	"imported_until" timestamp with time zone,
 	"syncing_until" timestamp with time zone,
 	"dirty" boolean DEFAULT false NOT NULL,
 	"error" text,
@@ -46,7 +50,8 @@ CREATE TABLE "google_calendar_pairs" (
 	"google_id" text NOT NULL,
 	"origin" text NOT NULL,
 	"hash" text NOT NULL,
-	"start" timestamp with time zone NOT NULL
+	"start" timestamp with time zone NOT NULL,
+	"seen_at" timestamp with time zone
 );
 --> statement-breakpoint
 CREATE TABLE "outside_busy_times" (
