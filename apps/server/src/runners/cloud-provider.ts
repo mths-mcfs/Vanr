@@ -314,6 +314,9 @@ async function targetSize(files: E2BSandbox["files"], path: string): Promise<num
   throw new ToolInputError(`Too many links to follow from ${path}.`);
 }
 
+/** The largest screenshot read back from the machine: a bigger one is refused before it fills the server's memory. */
+export const SHOT_MAX = 5_000_000;
+
 /** The largest file an append reads back to write it again (E2B has no append). */
 export const APPEND_MAX = 5_000_000;
 
@@ -367,7 +370,6 @@ export interface E2BSandbox {
     run(cmd: string, opts: E2BRunOpts & { background: true }): Promise<E2BCommandHandle>;
   };
   files: {
-    read(path: string, opts: { format: "bytes" }): Promise<Uint8Array>;
     read(path: string, opts: { format: "stream" }): Promise<ReadableStream<Uint8Array>>;
     /** Of the path itself (a link is not followed): `symlinkTarget` says where a link points. */
     getInfo(path: string): Promise<{ size: number; symlinkTarget?: string }>;
@@ -403,7 +405,8 @@ export class E2BProvider implements ComputerProvider {
   private readonly handles = new Map<string, E2BSandbox>();
   private readonly writing = new Map<string, Promise<unknown>>();
 
-  private async onePerFile<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  /** One write at a time per machine: two paths can name one file (a link, `a/../b`, a hard link). */
+  private async onePerMachine<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const mine = (this.writing.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
     const tail = mine.catch(() => {});
     this.writing.set(key, tail);
@@ -418,7 +421,7 @@ export class E2BProvider implements ComputerProvider {
 
   constructor(
     private readonly sdk: E2BSdk,
-    private readonly opts: { apiKey: string; template: string },
+    private readonly opts: { apiKey: string; template: string; stopWaitMs?: number },
   ) {
     this.hasScreen = opts.template === "desktop";
   }
@@ -520,7 +523,8 @@ export class E2BProvider implements ComputerProvider {
     await this.display(id, sbx);
     if (a.action === "screenshot") {
       await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, { envs: SCREEN_ENV });
-      const bytes = await sbx.files.read(SHOT_PATH, { format: "bytes" });
+      const bytes = await readUpTo(await sbx.files.read(SHOT_PATH, { format: "stream" }), SHOT_MAX + 1);
+      if (bytes.length > SHOT_MAX) throw new ScreenActionError("The screenshot is too large to send.");
       const size = pngSize(bytes);
       if (!size) throw new Error("The screenshot is not a PNG.");
       return {
@@ -564,7 +568,14 @@ export class E2BProvider implements ComputerProvider {
       const out = new OutputTail();
       const err = new OutputTail();
       let streamed = 0;
+      // The SDK adds each chunk to its own copy of the output before it calls back: emptied at each chunk, so that
+      // copy stays one chunk long and only the tails here keep the output.
+      let sdkCopy: { _stdout?: string; _stderr?: string } | null = null;
       const push = (to: OutputTail) => (d: string) => {
+        if (sdkCopy) {
+          sdkCopy._stdout = "";
+          sdkCopy._stderr = "";
+        }
         to.push(d);
         if (!opts.onOutput || streamed >= STREAM_MAX) return;
         const chunk = d.slice(0, STREAM_MAX - streamed);
@@ -593,6 +604,8 @@ export class E2BProvider implements ComputerProvider {
         onStdout: push(out),
         onStderr: push(err),
       });
+      sdkCopy = handle as unknown as typeof sdkCopy;
+      const done = handle.wait();
       let onAbort = () => {};
       const aborted = new Promise<void>((resolve) => {
         onAbort = () => {
@@ -604,7 +617,7 @@ export class E2BProvider implements ComputerProvider {
       if (opts.signal?.aborted) onAbort();
       else opts.signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        await Promise.race([handle.wait(), aborted]);
+        await Promise.race([done, aborted]);
       } catch (e) {
         const exit = exitOf(e);
         if (exit) exitCode = exit.exitCode;
@@ -615,7 +628,24 @@ export class E2BProvider implements ComputerProvider {
       } finally {
         opts.signal?.removeEventListener("abort", onAbort);
       }
-      if (canceled) exitCode = 130;
+      if (canceled) {
+        // 130 only once the machine says the command ended: until then it may still be changing files.
+        const ended = await Promise.race([
+          done.then(
+            () => true,
+            () => true,
+          ),
+          Bun.sleep(this.opts.stopWaitMs ?? 10_000).then(() => false),
+        ]);
+        if (!ended) {
+          const e = new ToolInputError(
+            "The run was stopped, but the cloud computer did not confirm that the command ended: it may still be running.",
+          );
+          e.reached = true;
+          throw e;
+        }
+        exitCode = 130;
+      }
       return {
         exitCode,
         stdout: out.value(),
@@ -643,9 +673,9 @@ export class E2BProvider implements ComputerProvider {
         a.encoding === "base64"
           ? new Uint8Array(Buffer.from(a.content, "base64"))
           : new TextEncoder().encode(a.content);
-      // E2B has no "append": it reads what is there and writes both, one write at a time per file, so two appends at
-      // once don't both start from the same old content.
-      return this.onePerFile(`${sbx.sandboxId}\n${path}`, async () => {
+      // E2B has no "append": it reads what is there and writes both, one write at a time per machine, so two appends
+      // at once don't both start from the same old content.
+      return this.onePerMachine(sbx.sandboxId, async () => {
         if (a.append && (await sbx.files.exists(path))) {
           // What is there is counted as it is read (one byte past the room says it is too big), not by its stated
           // size: through a link, that size is the link's.

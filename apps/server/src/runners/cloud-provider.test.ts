@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { solidPng } from "../../test/fake-cloud";
+import { ToolInputError } from "../runtime/tools";
 import {
   APPEND_MAX,
   cursorText,
@@ -24,6 +25,7 @@ import {
   e2bNetwork,
   ScreenActionError,
   screenCommand,
+  SHOT_MAX,
   screenProblem,
   shellQuote,
 } from "./cloud-provider";
@@ -40,6 +42,8 @@ function fakeSdk() {
   const up = { x: false, desk: false };
   const shell: string[] = [];
   const killed: string[] = [];
+  /** The background handles, as the SDK keeps them: with its own copy of the output. */
+  const handles: { _stdout: string; _stderr: string }[] = [];
   const run = (async (
     cmd: string,
     opts: {
@@ -80,6 +84,34 @@ function fakeSdk() {
           },
         };
       }
+      // `flood`: 10 MB in 1 MB chunks; like the SDK, each chunk goes into the handle's own copy before the callback.
+      if (cmd === "flood") {
+        const h = {
+          ...handle,
+          _stdout: "",
+          _stderr: "",
+          wait: async () => {
+            for (let i = 0; i < 10; i++) {
+              await Bun.sleep(1);
+              const d = "z".repeat(1024 * 1024);
+              h._stdout += d;
+              opts.onStdout?.(d);
+            }
+            return { exitCode: 0, stdout: h._stdout, stderr: "" };
+          },
+        };
+        handles.push(h);
+        return h;
+      }
+      // `stuck`: the kill fails and the command never says it ended.
+      if (cmd === "stuck")
+        return {
+          ...handle,
+          kill: async () => {
+            throw new Error("kill failed");
+          },
+          wait: () => new Promise<never>(() => {}),
+        };
       return { ...handle, wait: () => run(cmd, { ...opts, background: false }) };
     }
     if (cmd.includes("xdpyinfo") || cmd.includes("pgrep")) {
@@ -196,7 +228,7 @@ function fakeSdk() {
       },
     },
   };
-  return { sdk, calls, files, shell, up, killed, big, pulled };
+  return { sdk, calls, files, shell, up, killed, big, pulled, handles };
 }
 
 test("creates it pausing when idle (not deleting), with the workspace's network and the key", async () => {
@@ -503,6 +535,65 @@ test("through a link, an append and a cut read count the file it points to, not 
     await symlink("small.log", join(home, "s.log"));
     await p.call("sbx_1", "write", { path: "s.log", content: "b", encoding: "utf8", append: true }, {});
     expect(await readFile(join(home, "small.log"), "utf8")).toBe("ab");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("round 10: a screenshot past the cap is refused after reading only the cap", async () => {
+  const { sdk, big, pulled } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  await p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} });
+  big.set("/tmp/agent-screen.png", 300 * 1024 * 1024);
+  await expect(p.screen("sbx_1", { action: "screenshot" })).rejects.toThrow("too large");
+  expect(pulled.bytes).toBeLessThan(SHOT_MAX + 2 * 64 * 1024);
+});
+
+test("round 10: the SDK's own copy of a command's output stays one chunk long", async () => {
+  const { sdk, handles } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "base" });
+  const r = await p.call("sbx_1", "exec", { command: "flood" }, {});
+  expect(r).toMatchObject({ exitCode: 0 });
+  expect(r.stdout.length).toBe(2_000_000);
+  expect(handles[0]?._stdout.length).toBeLessThanOrEqual(1024 * 1024);
+});
+
+test("round 10: a stop the machine doesn't confirm isn't reported as cancelled", async () => {
+  const { sdk } = fakeSdk();
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "base", stopWaitMs: 50 });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 20);
+  const err = await p.call("sbx_1", "exec", { command: "stuck" }, { signal: ac.signal }).catch((e) => e);
+  expect(err).toBeInstanceOf(ToolInputError);
+  expect({ message: err.message, reached: err.reached }).toEqual({
+    message:
+      "The run was stopped, but the cloud computer did not confirm that the command ended: it may still be running.",
+    reached: true,
+  });
+});
+
+test("round 10: two appends at once through a link and its target keep both", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cloud-alias-"));
+  try {
+    const { sdk } = fakeSdk();
+    const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+    await p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} });
+    const disk = diskFiles(root);
+    // A slow read, so two appends that aren't serialized both read the old content.
+    const read = disk.read;
+    disk.read = (async (path: string, opts: { format: "stream" }) => {
+      await Bun.sleep(20);
+      return read(path, opts);
+    }) as E2BSandbox["files"]["read"];
+    Object.assign(await sdk.Sandbox.connect("sbx_1", {}), { files: disk });
+    const home = join(root, "home", "user");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "log.txt"), "a");
+    await symlink("log.txt", join(home, "alias.txt"));
+    const append = (path: string, content: string) =>
+      p.call("sbx_1", "write", { path, content, encoding: "utf8", append: true }, {});
+    await Promise.all([append("log.txt", "b"), append("alias.txt", "c")]);
+    expect(await readFile(join(home, "log.txt"), "utf8")).toBe("abc");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
