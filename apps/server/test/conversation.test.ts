@@ -5,7 +5,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { ActiveRun, Message, Recap, ReplyDraft, Run, ThreadInfo } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
+import { resumePost, resumeUnsettledAgentPosts } from "../src/messages";
 import type { RunningServer } from "../src/server";
 import {
   isEvent,
@@ -503,11 +505,35 @@ describe("the queue and send now", () => {
   );
 
   test(
+    "a queued message deleted while it waits leaves the queue receipt",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} the brake pads?`, clientId: "qd1" });
+      await model.begun;
+      const queued = await post(ana, w, general, {
+        body: `@${lia.handle} and the discs?`,
+        clientId: "qd2",
+        delivery: "queue",
+      });
+      const receipts = async () => (await list(ana, w, general)).find((m) => m.id === queued.id)?.receipts;
+      expect((await receipts())?.queuedBy).toEqual([lia.id]);
+      expect((await call(ana, "DELETE", `${w}/messages/${queued.id}`)).status).toBe(204);
+      expect((await receipts())?.queuedBy ?? []).toEqual([]);
+      model.release();
+      await done();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a message queued for a run the restart cut doesn't wait forever",
     async () => {
       const { w, general, ana, lia } = await team();
       const first = await post(ana, w, general, { body: `@${lia.handle} the tyre stock?`, clientId: "rs1" });
       const waiting = await post(ana, w, general, { body: "and the rims?", clientId: "rs2" });
+      const second = await post(ana, w, general, { body: `@${lia.handle} the valves?`, clientId: "rs3" });
+      const late = await post(ana, w, general, { body: "and the caps?", clientId: "rs4" });
       await done();
       const { db } = server.deps;
       const [run] = await db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, first.id));
@@ -519,6 +545,11 @@ describe("the queue and send now", () => {
       await db
         .insert(schema.messageDispatches)
         .values({ messageId: waiting.id, agentId: lia.id, state: "queued", runId: String(run?.id) });
+      // And a run whose end was written, the fall coming before its queue moved on.
+      const [ended] = await db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, second.id));
+      await db
+        .insert(schema.messageDispatches)
+        .values({ messageId: late.id, agentId: lia.id, state: "queued", runId: String(ended?.id) });
       expect((await list(ana, w, general)).find((m) => m.id === waiting.id)?.receipts.queuedBy).toEqual([
         lia.id,
       ]);
@@ -526,6 +557,9 @@ describe("the queue and send now", () => {
       const shown = (await list(ana, w, general)).find((m) => m.id === waiting.id)?.receipts;
       expect(shown?.queuedBy ?? []).toEqual([]);
       expect(shown?.handled).toEqual([{ agentId: lia.id, runId: String(run?.id), status: "failed" }]);
+      const lateShown = (await list(ana, w, general)).find((m) => m.id === late.id)?.receipts;
+      expect(lateShown?.queuedBy ?? []).toEqual([]);
+      expect(lateShown?.handled).toEqual([{ agentId: lia.id, runId: String(ended?.id), status: "failed" }]);
     },
     SERVER_TEST_MS,
   );
@@ -1404,9 +1438,10 @@ describe("the agent's private draft", () => {
       await done();
       const [draft] = await drafts(ana, w, general);
       const betoSocket = await TestSocket.open(beto.browser, workspaceId);
-      failUnread(beto.user.id);
+      const unread = failUnread(beto.user.id);
       const res = await call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {});
       expect(res.status).toBe(200);
+      expect(unread.failed()).toBe(1);
       const posted = res.body as Message;
       // The unread count that failed reaches Beto from the retry.
       await eventFor(betoSocket, "channel.unread", (e) => e.channelId === general);
@@ -1454,6 +1489,89 @@ describe("the agent's private draft", () => {
       await server.runtime.tick();
       expect(await pending()).toBe(false);
       await eventFor(betoSocket, "channel.unread", (e) => e.channelId === general);
+      betoSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a post whose effects keep failing doesn't hold back the next one",
+    async () => {
+      const { workspaceId, general, ana, beto, lia } = await team();
+      const quiet = await seedChannel(server, workspaceId, { name: `quiet${n}`, members: [ana] });
+      // Two agent posts left unsettled long ago: the older one's effects keep failing (Beto's unread count).
+      const left = (channelId: string, at: string) => ({
+        id: newId("msg"),
+        workspaceId,
+        channelId,
+        authorKind: "agent" as const,
+        authorId: lia.id,
+        body: "left unsettled",
+        effectsPending: true,
+        createdAt: new Date(at),
+      });
+      const [stuck, next] = [left(general, "2000-01-01T00:00:00Z"), left(quiet, "2000-01-02T00:00:00Z")];
+      await server.deps.db.insert(schema.messages).values([stuck, next]);
+      failUnread(beto.user.id, 100);
+      const pending = async (id: string) =>
+        (
+          await server.deps.db
+            .select({ pending: schema.messages.effectsPending })
+            .from(schema.messages)
+            .where(eq(schema.messages.id, id))
+        )[0]?.pending;
+      // One at a time: the first sweep tries the stuck one, the next one gets its turn after.
+      await resumeUnsettledAgentPosts(server.deps, 1);
+      expect([await pending(stuck.id), await pending(next.id)]).toEqual([true, true]);
+      await resumeUnsettledAgentPosts(server.deps, 1);
+      expect([await pending(stuck.id), await pending(next.id)]).toEqual([true, false]);
+      await server.deps.db
+        .update(schema.messages)
+        .set({ effectsPending: false })
+        .where(eq(schema.messages.id, stuck.id));
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a post deleted before its effects are resumed never goes out again",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Monday hours?`, clientId: "x4" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      const unread = failUnread(beto.user.id, 2);
+      const posted = await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
+      await waitFor(async () => unread.failed() === 2);
+      // A resume read the post before the delete, and runs after it.
+      const [stale] = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, posted.id));
+      expect(stale?.effectsPending).toBe(true);
+      expect((await call(ana, "DELETE", `${w}/messages/${posted.id}`)).status).toBe(204);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      await betoSocket.subscribe(general);
+      const [channel] = await server.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, general));
+      if (!stale || !channel) throw new Error("missing rows");
+      await resumePost(server.deps, stale, channel);
+      // Frames come in order: once a later message arrives, anything the resume sent has arrived before it.
+      const later = await post(ana, w, general, { body: "next topic", clientId: "x5" });
+      await eventFor(betoSocket, "message.posted", (e) => (e.message as Message).id === later.id);
+      expect(
+        betoSocket.frames.some(
+          (f) => isEvent(f, "message.posted") && (f.event.message as Message).id === posted.id,
+        ),
+      ).toBe(false);
+      const [row] = await server.deps.db
+        .select({ pending: schema.messages.effectsPending })
+        .from(schema.messages)
+        .where(eq(schema.messages.id, posted.id));
+      expect(row?.pending).toBe(false);
       betoSocket.close();
     },
     SERVER_TEST_MS,

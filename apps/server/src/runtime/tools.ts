@@ -338,7 +338,7 @@ export class ToolInputError extends Error {
 }
 
 export const DRAFT_REFUSAL =
-  "This reply is a private draft: actions the channel would see (a card, a reaction, a memory) only run when you are called without draft mode.";
+  "This reply is a private draft: actions the channel would see (a card, a reaction, a memory, a reminder or routine that posts later) only run when you are called without draft mode.";
 
 /** In a draft run, refused before anything is written: the row, its card or its announcement would reach the channel. */
 export function refuseInDraft(ctx: Pick<ToolContext, "draftFor">): void {
@@ -681,6 +681,7 @@ const scheduleReminder = define({
   effect: "K1",
   input: z.object({ text: z.string().trim().min(1).max(500), at: z.string().datetime({ offset: true }) }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const at = new Date(input.at);
     if (at.getTime() <= ctx.deps.now().getTime()) throw new ToolInputError("The time is in the past");
     const id = newId("rem");

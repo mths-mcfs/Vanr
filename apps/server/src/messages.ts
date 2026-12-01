@@ -540,13 +540,19 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
 
 /** How long an agent's post may stay unsettled before a tick runs its effects (one settling now isn't raced). */
 const UNSETTLED_AGENT_POST_MS = 60_000;
+/** A post whose effects failed again waits this long (doubling, up to an hour) before the next try. */
+const RESUME_BACKOFF_MS = 60_000;
+/** Posts whose resume failed, and when each may be tried again: they don't hold back the ones after them. */
+const resumeBackoff = new Map<string, { at: number; wait: number }>();
 
 /**
  * Agent posts whose effects a failure left undone (a draft's post whose retry failed too): nobody resends them, so
  * the tick runs their effects. Only agents' posts: a person's carries its routing, which only its resend runs.
  */
 export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Promise<void> {
-  const cutoff = new Date(deps.now().getTime() - UNSETTLED_AGENT_POST_MS);
+  const now = deps.now().getTime();
+  const cutoff = new Date(now - UNSETTLED_AGENT_POST_MS);
+  const waiting = [...resumeBackoff].filter(([, b]) => b.at > now).map(([id]) => id);
   const rows = await deps.db
     .select()
     .from(messages)
@@ -554,7 +560,9 @@ export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Prom
       and(
         eq(messages.effectsPending, true),
         eq(messages.authorKind, "agent"),
+        isNull(messages.deletedAt),
         lte(messages.createdAt, cutoff),
+        waiting.length > 0 ? notInArray(messages.id, waiting) : undefined,
       ),
     )
     .orderBy(asc(messages.createdAt))
@@ -567,10 +575,14 @@ export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Prom
     if (!channel) continue;
     try {
       await resumePost(deps, row, channel);
+      resumeBackoff.delete(row.id);
     } catch (err) {
-      log.warn("message.resume_failed", { messageId: row.id, err: String(err) });
+      const wait = Math.min((resumeBackoff.get(row.id)?.wait ?? RESUME_BACKOFF_MS / 2) * 2, 3_600_000);
+      resumeBackoff.set(row.id, { at: deps.now().getTime() + wait, wait });
+      log.warn("message.resume_failed", { messageId: row.id, retryInMs: wait, err: String(err) });
     }
   }
+  for (const [id, b] of resumeBackoff) if (b.at <= now - 24 * 3_600_000) resumeBackoff.delete(id);
 }
 
 /** Posts settling in this process now: a resend that comes meanwhile leaves them to the request that posted. */
@@ -603,22 +615,28 @@ export async function resumePost(
  */
 function settlePost(
   deps: AppDeps,
-  row: MessageRow,
-  message: Message,
+  posted: MessageRow,
+  shown: Message,
   channel: ChannelRow,
   root: MessageRow | null,
   then: PostEffects | undefined,
   resent: Date | null = null,
 ): Promise<void> {
-  const running = settling.get(row.id);
+  const running = settling.get(posted.id);
   if (running) return running;
+  let row = posted;
+  let message = shown;
   const work = (async () => {
     if (resent) {
-      const [mark] = await deps.db
-        .select({ pending: messages.effectsPending })
-        .from(messages)
-        .where(eq(messages.id, row.id));
-      if (!mark?.pending) return;
+      // The post as it is now: a delete or an edit since it was read goes out as it is, and a deleted one not at all.
+      const [now] = await deps.db.select().from(messages).where(eq(messages.id, row.id));
+      if (!now?.effectsPending) return;
+      if (now.deletedAt) {
+        await deps.db.update(messages).set({ effectsPending: false }).where(eq(messages.id, row.id));
+        return;
+      }
+      row = now;
+      message = toMessage(now);
     }
     const author = { type: row.authorKind, id: row.authorId };
     await reindex(deps, { kind: "message", id: row.id });
@@ -629,9 +647,9 @@ function settlePost(
     if ((await then?.(message)) === false) return;
     await deps.db.update(messages).set({ effectsPending: false }).where(eq(messages.id, row.id));
   })().finally(() => {
-    if (settling.get(row.id) === work) settling.delete(row.id);
+    if (settling.get(posted.id) === work) settling.delete(posted.id);
   });
-  settling.set(row.id, work);
+  settling.set(posted.id, work);
   return work;
 }
 
@@ -869,10 +887,17 @@ export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: Mes
         mentionedUserIds: [],
         deletedAt: deps.now(),
         deletedBy: me.userId,
+        // A deleted message's effects never run (a pending resume would publish it again).
+        effectsPending: false,
       })
       .where(and(eq(messages.id, row.id), isNull(messages.deletedAt)))
       .returning();
     if (!updated) return null;
+    // Waiting for an agent's run to end, it no longer waits: no run takes it, and its receipt says so.
+    await tx
+      .update(messageDispatches)
+      .set({ state: "handled", status: "canceled" })
+      .where(and(eq(messageDispatches.messageId, row.id), eq(messageDispatches.state, "queued")));
     await tx.delete(emojiReactions).where(eq(emojiReactions.messageId, row.id));
     await tx.delete(pins).where(eq(pins.messageId, row.id));
     await unindex(tx, deps, { kind: "message", id: row.id });

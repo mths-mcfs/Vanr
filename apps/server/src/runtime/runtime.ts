@@ -476,12 +476,13 @@ export class AgentRuntime implements RuntimePort {
         phase: "failed",
         reason: "interrupted",
       });
-      // A message that waited for its end has no queue left to wait in: it ends with the run, as a fall leaves it.
-      await db
-        .update(messageDispatches)
-        .set({ state: "handled", status: "failed" })
-        .where(and(eq(messageDispatches.runId, run.id), eq(messageDispatches.state, "queued")));
     }
+    // The queues lived in memory: a message still waiting for a run's end (cut mid-run, or after its end was written
+    // and before the queue moved on) has nothing left to take it. It ends as failed, as a fall leaves it.
+    await db
+      .update(messageDispatches)
+      .set({ state: "handled", status: "failed" })
+      .where(eq(messageDispatches.state, "queued"));
     await settleSessionsOfEndedRuns(this.deps, ACTIVE_STATUSES);
     // Last: a fall before this leaves the runs active, and the next boot does all of the above again for them.
     if (dead.length)
@@ -1493,11 +1494,14 @@ export class AgentRuntime implements RuntimePort {
       live.inbox = swap(live.inbox);
       live.after = swap(live.after);
     }
-    if (this.steering.has(row.id)) this.steering.set(row.id, row);
+    for (const attempt of this.steering.get(row.id) ?? []) attempt.row = row;
   }
 
-  /** Messages on their way into a run (`steer` awaits on the way): an edit or a delete meanwhile lands here. */
-  private readonly steering = new Map<string, MessageRow>();
+  /**
+   * Messages on their way into a run (`steer` awaits on the way), one entry per attempt (a message can go to two
+   * agents at once): an edit or a delete meanwhile lands in each.
+   */
+  private readonly steering = new Map<string, Set<{ row: MessageRow }>>();
 
   /** These messages as they are now, in the same order; a deleted one (or one gone) is left out. */
   private async current(rows: readonly MessageRow[]): Promise<MessageRow[]> {
@@ -1625,15 +1629,24 @@ export class AgentRuntime implements RuntimePort {
    * and starts the next run under the same admission, so `live.after` is still read after this.
    */
   private async steer(live: Live, row: MessageRow, keep = true): Promise<string | null> {
-    this.steering.set(row.id, row);
+    const attempt = { row };
+    const attempts = this.steering.get(row.id) ?? new Set();
+    attempts.add(attempt);
+    this.steering.set(row.id, attempts);
     try {
-      return await this.steerAs(live, row, keep);
+      return await this.steerAs(live, row, keep, attempt);
     } finally {
-      this.steering.delete(row.id);
+      attempts.delete(attempt);
+      if (attempts.size === 0 && this.steering.get(row.id) === attempts) this.steering.delete(row.id);
     }
   }
 
-  private async steerAs(live: Live, row: MessageRow, keep: boolean): Promise<string | null> {
+  private async steerAs(
+    live: Live,
+    row: MessageRow,
+    keep: boolean,
+    attempt: { row: MessageRow },
+  ): Promise<string | null> {
     const { db } = this.deps;
     const stop = await this.stopsRun(live, row);
     if (!(await this.defers(live, row, stop))) {
@@ -1645,7 +1658,7 @@ export class AgentRuntime implements RuntimePort {
           set: { state: "claimed", runId: live.runId },
         });
       if (!ending(live)) {
-        const took = await this.into(live, row, stop);
+        const took = await this.into(live, row, stop, attempt);
         if (took !== null) return took;
       }
       // Its last turn looked at the inbox during the write, or it was stopped: a "stop" for it is done with.
@@ -1661,7 +1674,12 @@ export class AgentRuntime implements RuntimePort {
    * The message joins the live run (its inbox, its answer to a question, or its stop). Null when the run closed
    * while it went in: no turn will hear it, so it is the next run's.
    */
-  private async into(live: Live, row: MessageRow, stop: boolean): Promise<string | null> {
+  private async into(
+    live: Live,
+    row: MessageRow,
+    stop: boolean,
+    attempt: { row: MessageRow },
+  ): Promise<string | null> {
     const who = personOf(row);
     if (who !== null && who !== live.person.id) live.person.id = null;
     this.emit(live, { type: "run.steered", messageId: row.id, ...(stop ? { stop: true } : {}) });
@@ -1677,7 +1695,7 @@ export class AgentRuntime implements RuntimePort {
     // Whether it is the asked person's is decided at this moment (`answerQuestion`): the owner may have changed.
     const q = live.waitingQuestion;
     if (q && !row.meta.workedIssue) {
-      const now = this.steering.get(row.id) ?? row;
+      const now = attempt.row;
       if (now.deletedAt) {
         await this.markHandled(live, [row.id], "canceled");
         return live.runId;
@@ -1714,7 +1732,7 @@ export class AgentRuntime implements RuntimePort {
     }
     // Handle and inbox together, after every wait: the run ends with what it heard, and it hears the message as it
     // is now (edited or deleted during those waits).
-    const now = this.steering.get(row.id) ?? row;
+    const now = attempt.row;
     if (now.deletedAt) {
       await this.markHandled(live, [row.id], "canceled");
       return live.runId;

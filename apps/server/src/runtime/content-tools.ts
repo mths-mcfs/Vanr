@@ -843,6 +843,7 @@ const createRoutineTool = defineStored({
     timezone: z.string().max(64).default("UTC"),
   }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const me = await asRequester(ctx);
     const parsed = parseSchedulePhrase(input.schedule, input.timezone, ctx.deps.now());
     if (!parsed.ok) throw new ToolInputError(`Couldn't understand the schedule (${parsed.code})`);
@@ -951,6 +952,7 @@ const updateRoutineTool = defineStored({
     active: z.boolean().optional(),
   }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const { db } = ctx.deps;
     const [found] = await db
       .select()

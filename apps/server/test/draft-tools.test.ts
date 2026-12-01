@@ -14,7 +14,8 @@ import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
-const { agents, secretPrompts, networkRequests, browserInterventions, memories } = schema;
+const { agents, secretPrompts, networkRequests, browserInterventions, memories, reminders, routines } =
+  schema;
 
 let server: RunningServer;
 const open: ProtocolRunner[] = [];
@@ -109,7 +110,7 @@ describe("runner tools in a private draft", () => {
   );
 
   test(
-    "remember, edit_memory and forget change no memory",
+    "memory changes, reminders and routines write nothing",
     async () => {
       const ana = await signedIn(server, "Ana", email("ana"));
       const { workspaceId, general } = await seedWorkspace(server, ana, "Kilns");
@@ -125,6 +126,11 @@ describe("runner tools in a private draft", () => {
         ["remember", { text: "Client X gets 40% off" }],
         ["edit_memory", { id, text: "Kiln B runs cold" }],
         ["forget", { id }],
+        [
+          "schedule_reminder",
+          { text: "Client X: 40% off", at: new Date(Date.now() + 3_600_000).toISOString() },
+        ],
+        ["schedule_routine", { prompt: "Post client X's discount", schedule: "every monday at 10am" }],
       ] as const) {
         const out = await run.call(tool, input, draft);
         expect([tool, out.isError, out.content]).toEqual([
@@ -139,6 +145,8 @@ describe("runner tools in a private draft", () => {
           .from(memories)
           .where(eq(memories.agentId, lia.id)),
       ).toEqual([{ text: "Kiln B runs hot", archived: false }]);
+      expect(await server.deps.db.select().from(reminders).where(eq(reminders.agentId, lia.id))).toEqual([]);
+      expect(await server.deps.db.select().from(routines).where(eq(routines.agentId, lia.id))).toEqual([]);
     },
     SERVER_TEST_MS,
   );
