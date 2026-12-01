@@ -1262,6 +1262,69 @@ describe("when the agent speaks", () => {
     SERVER_TEST_MS,
   );
 
+  /**
+   * The triage's model calls, recorded; the first one fails in transit, after `onFail` ran (the test's change to
+   * the conversation while the request was out).
+   */
+  function failFirstTriage(onFail: () => Promise<void>) {
+    const opts = server.runtime["opts"];
+    const providerFor = opts.providerFor;
+    const sent: { retries: number | undefined; prompt: string }[] = [];
+    opts.providerFor = async (agent) => {
+      const provider = await providerFor(agent);
+      if ("error" in provider) return provider;
+      return {
+        kind: provider.kind,
+        stream: (req) =>
+          (async function* () {
+            if (req.system === TRIAGE_SYSTEM) {
+              sent.push({ retries: req.retries, prompt: JSON.stringify(req.messages) });
+              if (sent.length === 1) {
+                await onFail();
+                throw new ModelError("network", "connection reset");
+              }
+            }
+            yield* provider.stream(req);
+          })(),
+      };
+    };
+    holds.push(() => {
+      opts.providerFor = providerFor;
+    });
+    return sent;
+  }
+
+  test(
+    "a triage call that fails in transit goes again from a fresh read, never as the transport's own retry",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      const sent = failFirstTriage(async () => {});
+      await post(ana, w, general, { body: "anyone knows the shelf sizes?", clientId: "tr1" });
+      await done();
+      expect(sent.map((s) => s.retries)).toEqual([0, 0]);
+      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a message deleted while a failed triage call was out reaches no model again",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      const sent = failFirstTriage(async () => {
+        const pin = (await list(ana, w, general)).find((m) => m.body === "my card pin is 5151")?.id;
+        expect((await call(ana, "DELETE", `${w}/messages/${pin}`)).status).toBe(204);
+      });
+      await post(ana, w, general, { body: "my card pin is 5151", clientId: "tr2" });
+      await done();
+      expect(sent).toHaveLength(1);
+      expect(await runsOf(ana, w, lia.id)).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
   test(
     "a triage verdict holds only for the words it read: a deleted message is dropped, an edited one is answered",
     async () => {

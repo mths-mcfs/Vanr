@@ -1520,7 +1520,10 @@ export class AgentRuntime implements RuntimePort {
         if (again === null || attempt >= TRIAGE_ATTEMPTS) return true;
         continue;
       }
-      return this.triageCall(agent, row, channel, provider, held.reservation, prompt);
+      const verdict = await this.triageCall(agent, row, channel, provider, held.reservation, prompt);
+      // A send that failed in transit goes again only from a fresh read, never as the same request body.
+      if (verdict !== "retry") return verdict;
+      if (attempt >= TRIAGE_ATTEMPTS) return true;
     }
   }
 
@@ -1531,7 +1534,7 @@ export class AgentRuntime implements RuntimePort {
     provider: ModelProvider,
     reservation: Reservation,
     prompt: string,
-  ): Promise<boolean> {
+  ): Promise<boolean | "retry"> {
     let usage = emptyUsage();
     let text = "";
     try {
@@ -1542,6 +1545,8 @@ export class AgentRuntime implements RuntimePort {
         tools: [],
         maxTokens: TRIAGE_MAX_TOKENS,
         signal: AbortSignal.timeout(TRIAGE_TIMEOUT_MS),
+        // The SDK would resend the same body after this read; `classify` retries from a fresh one instead.
+        retries: 0,
       })) {
         if (ev.type === "turn") {
           usage = ev.usage;
@@ -1551,7 +1556,8 @@ export class AgentRuntime implements RuntimePort {
     } catch (err) {
       await this.deps.ledger.release(reservation);
       log.warn("triage.failed", { agentId: agent.id, err: String(err) });
-      return true;
+      const transient = err instanceof ModelError && (err.code === "network" || err.code === "overloaded");
+      return transient ? "retry" : true;
     }
     const at = this.deps.now();
     await this.deps.ledger.settle(reservation, {
