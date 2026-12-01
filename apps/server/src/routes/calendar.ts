@@ -630,8 +630,8 @@ export function registerCalendar(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // A proposal: a participant, an admin or whoever reads the card's conversation sees it; a participant (or an
-  // admin) decides.
+  // A proposal: a participant or whoever reads the card's conversation sees it; a participant (or an admin who
+  // reads it) decides.
   app.get(`${WORKSPACE}/calendar/proposals/:proposalId`, async (c) => {
     const me = requireMember(c);
     const row = await proposalFor(c.get("deps"), me, param(c, "proposalId"), "read");
@@ -848,8 +848,8 @@ function publishProposal(deps: AppDeps, row: ProposalRow) {
 }
 
 /**
- * `read`: a participant, an admin or whoever reads the card's conversation. `decide`: a participant or an admin, and
- * only while it waits. Anyone else gets 404.
+ * `read`: a participant or whoever reads the card's conversation (an admin, for a proposal without one). `decide`: a
+ * participant or such an admin, and only while it waits. Anyone else gets 404.
  */
 async function proposalFor(deps: AppDeps, me: WorkspaceMember, id: string, mode: "read" | "decide") {
   const [row] = await deps.db
@@ -857,18 +857,19 @@ async function proposalFor(deps: AppDeps, me: WorkspaceMember, id: string, mode:
     .from(calendarProposals)
     .where(and(eq(calendarProposals.id, id), eq(calendarProposals.workspaceId, me.workspaceId)));
   if (!row) throw notFound("Proposal not found");
-  const decides = isPersonIn(row.participants, me.userId) || can(me.role, "configure");
-  const reads =
-    decides ||
-    (!!row.channelId &&
-      (await canReadChannel(deps.db, {
+  const participant = isPersonIn(row.participants, me.userId);
+  const admin = can(me.role, "configure");
+  // Configuring the workspace doesn't open a private conversation: with a card, an admin needs to read it.
+  const readsCard = row.channelId
+    ? await canReadChannel(deps.db, {
         workspaceId: me.workspaceId,
         userId: me.userId,
         channelId: row.channelId,
-      })));
-  if (!reads) throw notFound("Proposal not found");
+      })
+    : admin;
+  if (!participant && !readsCard) throw notFound("Proposal not found");
   if (mode === "read") return row;
-  if (!decides) throw forbidden("Only a participant decides");
+  if (!participant && !admin) throw forbidden("Only a participant decides");
   if (row.status !== "pending") throw proposalClosed();
   return row;
 }

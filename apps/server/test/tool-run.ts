@@ -118,7 +118,7 @@ export async function toolRun(
         const [row] = await (tx ?? server.deps.db)
           .insert(reversibleActions)
           .values({
-            id: newId("act"),
+            id: action.id ?? newId("act"),
             workspaceId: opts.workspaceId,
             agentId: opts.agent.id,
             runId,

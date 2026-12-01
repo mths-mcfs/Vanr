@@ -258,6 +258,35 @@ describe("calendar", () => {
   );
 
   test(
+    '"all" with the time moved on one occurrence: the whole series moves by the same difference',
+    async () => {
+      const { workspaceId, ana } = await team();
+      const weekly = await create(ana, workspaceId, {
+        title: "Meeting",
+        start: "2026-11-02T13:00:00Z",
+        end: "2026-11-02T14:00:00Z",
+        timezone: "America/Sao_Paulo",
+        rule: { freq: "weekly", weekdays: ["MO"], timezone: "America/Sao_Paulo" },
+      });
+      // On the third Monday, an hour later and half an hour longer, for every occurrence.
+      await update(ana, workspaceId, weekly.id, {
+        start: "2026-11-16T14:00:00Z",
+        end: "2026-11-16T15:30:00Z",
+        scope: "all",
+        instanceStart: "2026-11-16T13:00:00Z",
+      });
+      const month = await range(ana, workspaceId, "2026-11-01T00:00:00Z", "2026-11-24T00:00:00Z");
+      expect(month.events.map((x) => [x.start, x.end])).toEqual([
+        ["2026-11-02T14:00:00.000Z", "2026-11-02T15:30:00.000Z"],
+        ["2026-11-09T14:00:00.000Z", "2026-11-09T15:30:00.000Z"],
+        ["2026-11-16T14:00:00.000Z", "2026-11-16T15:30:00.000Z"],
+        ["2026-11-23T14:00:00.000Z", "2026-11-23T15:30:00.000Z"],
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     'split series: "all" from a part takes the family; "this and the following" takes the later parts',
     async () => {
       const { workspaceId, ana } = await team();

@@ -83,14 +83,24 @@ describe("occurrences", () => {
       new Date(Date.parse("2026-10-20T00:00:00Z") + 6993 * 60_000).toISOString(),
     ]);
     // A series that ended before from (999,999 minutes since 1990) spends no step at all.
-    const old: RecurrenceRule = { freq: "minutely", count: 999_999, timezone: "UTC", start: "1990-01-01T00:00:00Z" };
+    const old: RecurrenceRule = {
+      freq: "minutely",
+      count: 999_999,
+      timezone: "UTC",
+      start: "1990-01-01T00:00:00Z",
+    };
     const budget = { steps: 5 };
     expect(occurrences(old, { from: new Date("2026-10-20T00:00:00Z"), budget })).toEqual([]);
     expect(budget.steps).toBe(5);
   });
 
   test("a step budget shared between calls runs out and throws", () => {
-    const rule: RecurrenceRule = { freq: "daily", count: 100_000, timezone: "UTC", start: "1990-01-01T09:00:00Z" };
+    const rule: RecurrenceRule = {
+      freq: "daily",
+      count: 100_000,
+      timezone: "UTC",
+      start: "1990-01-01T09:00:00Z",
+    };
     const budget = { steps: 10_000 };
     const from = new Date("2026-10-20T00:00:00Z");
     occurrences(rule, { from, to: new Date("2026-10-21T00:00:00Z"), budget });

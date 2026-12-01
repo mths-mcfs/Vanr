@@ -302,7 +302,10 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
   // rule is one occurrence, for `count`, `until` and the next run. Instants only grow (times are sorted).
   let last = Number.NEGATIVE_INFINITY;
   // A day after the local day of `to` can still hold a time before it (time zone); `push` cuts the rest.
-  const lastDay = Math.min(first + MAX_DAYS, end ? dayNumber(localParts(end, tz)) + 2 : Number.POSITIVE_INFINITY);
+  const lastDay = Math.min(
+    first + MAX_DAYS,
+    end ? dayNumber(localParts(end, tz)) + 2 : Number.POSITIVE_INFINITY,
+  );
   for (let day = first; day < lastDay; day++) {
     spend(1);
     if (!dayMatches(rule, day, anchorDay)) continue;
