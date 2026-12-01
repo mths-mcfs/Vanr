@@ -887,17 +887,34 @@ const DELETERS = new Set([
   "truncate",
 ]);
 
-/** The git subcommand, without the global options (`-C folder`, `-c key=value`). */
-function gitSub(argv: string[]): { sub: string; rest: string[] } {
+const GIT_VALUE_OPTIONS = [
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--attr-source",
+  "--config-env",
+  "--shallow-file",
+];
+
+/** The git subcommand, without the global options (`-C folder`, `-c key=value`); `at` is its index. */
+function gitSub(argv: readonly string[]): { sub: string; rest: string[]; at: number } {
   let i = 1;
   while (i < argv.length) {
     const w = argv[i] as string;
-    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--attr-source", "--config-env"].includes(w))
-      i += 2;
+    if (GIT_VALUE_OPTIONS.includes(w)) i += 2;
     else if (w.startsWith("-")) i++;
     else break;
   }
-  return { sub: argv[i] ?? "", rest: argv.slice(i + 1) };
+  return { sub: argv[i] ?? "", rest: argv.slice(i + 1), at: i };
+}
+
+/** `git -C . push` and `git --no-pager push` are `git push` for the rules. */
+function gitNormal(argv: readonly string[]): readonly string[] {
+  if (base(argv[0] ?? "") !== "git") return argv;
+  const { sub, rest } = gitSub(argv);
+  return sub ? [argv[0] as string, sub, ...rest] : argv;
 }
 
 function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
@@ -923,18 +940,26 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
     return;
   }
   if (name === "git") {
-    for (let k = 1; k < argv.length - 1; k++) {
-      if (argv[k] !== "-c") continue;
-      const conf = argv[k + 1] as string;
+    const { sub, rest, at } = gitSub(argv);
+    const aliases: string[] = [];
+    for (let k = 1; k < at; k++) {
+      const w = argv[k] as string;
+      const env = w === "--config-env" || w.startsWith("--config-env=");
+      if (w !== "-c" && !env) continue;
+      const conf = w.startsWith("--config-env=") ? w.slice(13) : (argv[k + 1] ?? "");
       const eq = conf.indexOf("=");
       const key = (eq < 0 ? conf : conf.slice(0, eq)).toLowerCase();
-      const value = eq < 0 ? "" : conf.slice(eq + 1);
+      // `--config-env`'s value is the name of a variable: what it holds isn't on the command line.
+      const value = env ? null : eq < 0 ? "" : conf.slice(eq + 1);
       // An alias with `!` runs in the shell; the other keys say which program git calls.
-      if (key.startsWith("alias.") && value.trimStart().startsWith("!"))
+      if (key.startsWith("alias.") && value?.trimStart().startsWith("!"))
         script(value.trimStart().slice(1), dyn[k + 1] ?? true, ctx);
+      else if (key.startsWith("alias.")) aliases.push(env ? "*" : key.slice(6));
       else if (GIT_EXEC_KEYS.test(key)) ctx.facts.opaque.push(`git -c ${key}`);
     }
-    const { sub, rest } = gitSub(argv);
+    // The subcommand from a variable, or an alias set on the command line, isn't the word that runs.
+    if (dyn[at] || /[$`]/.test(sub)) unread(ctx, "git subcommand from a variable");
+    if (aliases.includes("*") || aliases.includes(sub.toLowerCase())) unread(ctx, "git alias");
     const r = (...flags: string[]) => rest.some((a) => flags.includes(a));
     const rShort = (letter: string) => rest.some((a) => /^-[a-zA-Z]+$/.test(a) && a.includes(letter));
     if (sub === "rm" || sub === "clean") out.push(`git ${sub}`);
@@ -1024,24 +1049,25 @@ const words = (s: string) => s.trim().split(/\s+/).filter(Boolean);
  * by name alone; "deny" stays wide).
  */
 function commandMatches(argv: readonly string[], prefix: string, exact = false): boolean {
-  const want = words(prefix);
   const head = base(argv[0] ?? "");
-  // `git -C . push` and `git --no-pager push` are `git push` for the rule.
-  const got =
-    head === "git"
-      ? (() => {
-          const { sub, rest } = gitSub([...argv]);
-          return sub ? ["git", sub, ...rest] : [...argv];
-        })()
-      : [...argv];
-  if (!want.length || want.length > got.length) return false;
-  return want.every((w, i) => {
-    if (i > 0) return got[i] === w;
-    if (exact && w.includes("/")) return normalizePath(argv[0] ?? "") === normalizePath(w);
-    const name = base(w);
-    // A name from a pattern (`/usr/bin/cur[l]`) matches the rule whose name the pattern reaches.
-    return head === name || (GLOB.test(head) && globRegex(head).test(name));
-  });
+  const starts = (got: readonly string[], want: readonly string[]) =>
+    want.length > 0 &&
+    want.length <= got.length &&
+    want.every((w, i) => {
+      if (i > 0) return got[i] === w;
+      if (exact && w.includes("/")) return normalizePath(argv[0] ?? "") === normalizePath(w);
+      const name = base(w);
+      // A name from a pattern (`/usr/bin/cur[l]`) matches the rule whose name the pattern reaches.
+      return head === name || (GLOB.test(head) && globRegex(head).test(name));
+    });
+  const want = words(prefix);
+  // As written, or without git's global options. An allow rule keeps its options (`allow git -C docs status`
+  // allows only that folder); deny and ask drop them too, and so reach every `git … push`.
+  return (
+    starts(argv, want) ||
+    starts(gitNormal(argv), want) ||
+    (!exact && starts(gitNormal(argv), gitNormal(want)))
+  );
 }
 
 /** A normalized path without touching the disk: `a/./b/../c` becomes `a/c`; relative stays relative. */

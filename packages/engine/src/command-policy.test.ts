@@ -643,6 +643,74 @@ describe("review attacks", () => {
     expect(judgeCommand("constructor x", auto).kind).toBe("run");
     expect(judgeCommand("python -c 'print(1)'", auto).kind).toBe("ask");
   });
+
+  test("round 10: a rule written with git's global options matches; allow keeps its folder", () => {
+    const kindWith = (r: CommandRule, cmd: string, mode: "auto" | "manual" = "auto") =>
+      judgeCommand(cmd, { mode, rules: [r], sandboxed: true });
+    for (const [prefix, cmd] of [
+      ["git -C /srv/prod push", "git -C /srv/prod push origin main"],
+      ["git -C /srv/prod push", "sh -c 'git -C /srv/prod push origin main'"],
+      ["git -C /srv/prod push", "git push origin main"],
+      ["git -C /srv/prod", "git -C /srv/prod push origin main"],
+      ["git --git-dir /srv/prod/.git push", "git --git-dir /srv/prod/.git push origin main"],
+      ["git -c push.default=current push", "git -c push.default=current push origin HEAD:main"],
+      ["git --no-pager log", "git --no-pager log"],
+      ["git -C docs status", "git -C docs status"],
+    ]) {
+      const deny = kindWith(rule("command", prefix as string, "deny"), cmd as string);
+      expect({ prefix, cmd, got: deny.kind }).toEqual({ prefix, cmd, got: "deny" });
+      const ask = kindWith(rule("command", prefix as string, "ask"), cmd as string);
+      expect({ prefix, cmd, got: ask.kind === "ask" ? ask.why : ask.kind }).toEqual({
+        prefix,
+        cmd,
+        got: ["rule"],
+      });
+    }
+    const allowDocs = rule("command", "git -C docs status", "allow");
+    expect(kindWith(allowDocs, "git -C docs status", "manual").kind).toBe("run");
+    expect(kindWith(allowDocs, "git -C other status", "manual").kind).toBe("ask");
+    expect(kindWith(allowDocs, "git status", "manual").kind).toBe("ask");
+  });
+
+  test("round 10: a git subcommand from a variable or an alias is unread: it asks, and a deny rule refuses", () => {
+    const denyPushClean = { ...auto, rules: [denyPush, rule("command", "git clean", "deny")] };
+    for (const cmd of [
+      "SUB=clean; git $SUB -fdx",
+      "git $SUB origin main",
+      'git "$SUB" origin main',
+      "git -C . $SUB origin main",
+      "git `echo push` origin main",
+      "git -c alias.nuke=clean nuke -fdx",
+      "git -c alias.nuke='clean -fdx' nuke",
+      "git -c alias.NUKE=clean nuke -fdx",
+      "X='clean -fdx' git --config-env alias.n=X n",
+      "X='clean -fdx' git --config-env=alias.n=X n",
+    ]) {
+      const v = judgeCommand(cmd, auto);
+      expect({ cmd, kind: v.kind, unread: v.kind === "ask" && v.opaque.length > 0 }).toEqual({
+        cmd,
+        kind: "ask",
+        unread: true,
+      });
+      expect({
+        cmd,
+        kind: judgeCommand(cmd, { ...auto, mode: "manual", rules: [rule("command", "git", "allow")] }).kind,
+      }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, denyPushClean).kind }).toEqual({ cmd, kind: "deny" });
+    }
+    // A literal subcommand, and an alias that isn't the subcommand, read as before.
+    for (const cmd of ["git status", "git -c alias.st=status log", "git -c color.ui=never log"])
+      expect({ cmd, kind: judgeCommand(cmd, denyPushClean).kind }).toEqual({ cmd, kind: "run" });
+  });
+
+  test("round 10: --shallow-file takes the next word, so it doesn't hide git clean", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    for (const cmd of ["git --shallow-file x clean -fdx", "git -C . --shallow-file x clean -fdx"]) {
+      const v = judgeCommand(cmd, auto);
+      expect({ cmd, why: v.kind === "ask" ? v.why : v.kind }).toEqual({ cmd, why: ["delete"] });
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
+    }
+  });
 });
 
 // Verdicts of the round 3 reader in sandboxed Auto / Auto with `deny rm`.
