@@ -490,6 +490,26 @@ export default {
   "memory.filesHelp": "Longer notes the agent keeps as files.",
   "memory.filesEmpty": "No memory files yet",
 
+  // The agent's own mailbox.
+  "inbox.title": "The agent's own mailbox",
+  "inbox.help":
+    "An address of {agent}'s own, to sign up for services and get their codes. Only whoever edits the agent sees its mail.",
+  "inbox.failed": "The agent's mailbox could not be loaded",
+  "inbox.create": "Create an address for {agent}",
+  "inbox.unavailable": "Agent mailboxes are not set up on this server.",
+  "inbox.cap": { one: "Sends up to {count} message a day", other: "Sends up to {count} messages a day" },
+  "inbox.empty": "No mail yet.",
+  "inbox.messages": "Mail",
+  "inbox.in": "In",
+  "inbox.out": "Out",
+  "inbox.noSubject": "(no subject)",
+  "inbox.remove": "Remove the address",
+  "inbox.removeTitle": "Remove {address}?",
+  "inbox.removeBody":
+    "Mail sent to it stops arriving, and the services signed up with it can't reach the agent.",
+  "inbox.removeYes": "Remove",
+  "inbox.keep": "Keep it",
+
   // The agent's own accounts and per-channel rules.
   "access.accounts": "The agent's own accounts",
   "access.accountsHelp": "Accounts made for the agent on other services, apart from the workspace's.",

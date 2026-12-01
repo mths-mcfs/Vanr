@@ -54,6 +54,35 @@ export const integrations = {
     C.CustomServer,
   ).body<T.SaveToolsInput>(),
   deleteConnectorCustom: e("DELETE", "/api/v1/workspaces/:workspaceId/connectors/custom/:customId", NOTHING),
+  /** Answers the questions an MCP server asked during a tool call (only the run's answerer can). */
+  answerConnectorTask: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/connector-tasks/:taskId/input",
+    C.ConnectorTaskCard,
+  ).body<T.ConnectorTaskInput>(),
+  cancelConnectorTask: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/connector-tasks/:taskId/cancel",
+    C.ConnectorTaskCard,
+  ),
+
+  getAgentMailInbox: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox",
+    C.AgentMailInboxView,
+  ),
+  createAgentMailInbox: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox",
+    C.AgentMailInbox,
+  ),
+  deleteAgentMailInbox: e("DELETE", "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox", NOTHING),
+
+  listMcpTokens: e("GET", "/api/v1/workspaces/:workspaceId/mcp-tokens", s.array(C.McpToken)),
+  createMcpToken: e("POST", "/api/v1/workspaces/:workspaceId/mcp-tokens", C.McpTokenCreated).body<{
+    name: string;
+  }>(),
+  revokeMcpToken: e("DELETE", "/api/v1/workspaces/:workspaceId/mcp-tokens/:tokenId", NOTHING),
 
   getAgentIdentity: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId/identity", C.AgentIdentity),
   createAgentIdentityConnection: e(

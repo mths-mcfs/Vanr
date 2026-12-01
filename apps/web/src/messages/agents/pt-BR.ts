@@ -483,6 +483,25 @@ export default {
   "memory.files": "Arquivos de memória",
   "memory.filesHelp": "Notas mais longas que o agente guarda como arquivos.",
   "memory.filesEmpty": "Nenhum arquivo de memória ainda",
+  // A caixa de e-mail própria do agente.
+  "inbox.title": "A caixa de e-mail do agente",
+  "inbox.help":
+    "Um endereço só de {agent}, para se cadastrar em serviços e receber os códigos deles. Só quem edita o agente vê os e-mails.",
+  "inbox.failed": "Não foi possível carregar a caixa de e-mail do agente",
+  "inbox.create": "Criar um endereço para {agent}",
+  "inbox.unavailable": "As caixas de e-mail de agentes não estão configuradas neste servidor.",
+  "inbox.cap": { one: "Envia até {count} mensagem por dia", other: "Envia até {count} mensagens por dia" },
+  "inbox.empty": "Nenhum e-mail ainda.",
+  "inbox.messages": "E-mails",
+  "inbox.in": "Recebido",
+  "inbox.out": "Enviado",
+  "inbox.noSubject": "(sem assunto)",
+  "inbox.remove": "Remover o endereço",
+  "inbox.removeTitle": "Remover {address}?",
+  "inbox.removeBody":
+    "Os e-mails mandados para ele deixam de chegar, e os serviços cadastrados com ele não alcançam mais o agente.",
+  "inbox.removeYes": "Remover",
+  "inbox.keep": "Manter",
 
   "access.accounts": "Contas próprias do agente",
   "access.accountsHelp":

@@ -110,6 +110,7 @@ export const BROWSER_EVENTS = {
   "network.requested": s.object({ agentId: opt(id), networkRequestId: opt(id) }),
   "network.updated": s.object({ agentId: opt(id), networkRequestId: opt(id) }),
   "connector.scope": s.object({ connectionId: opt(id), messageId: opt(id) }),
+  "connector.task": s.object({ messageId: opt(id), taskId: opt(id) }),
 
   // The agent's browser, seen live.
   // A binary frame on the wire (`@vanr/contract`'s live frame): the JPEG arrives raw, in `image`.

@@ -55,6 +55,7 @@ const {
   memories,
   reminders,
 } = schema;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const { files, issues, knowledgePages, messages, notifications, outbox, routineExecutions, routines, users } =
   schema;
 
@@ -430,6 +431,34 @@ export async function publishProposal(
 }
 
 // ---- questions ----
+
+/** Who a question or a task card waits on. `askedOwner`: no person was behind the run (rule A3). */
+export interface Asked {
+  agentId: string;
+  askedOwner: boolean;
+  askedUserId: string | null;
+}
+
+/**
+ * Rule A3 in one place, for every way an answer comes in (the card, the route, a reply in the conversation, a
+ * task's card): who may answer now. A question asked of a person is theirs; one asked of the agent's owner goes to
+ * whoever owns the agent at the moment of the answer. Read `FOR SHARE`: in a transaction, a change of owner waits
+ * for the answer or is seen by it. null = anyone who reads the channel.
+ */
+export async function answererNow(db: Db | Tx, asked: Asked): Promise<string | null> {
+  if (!asked.askedOwner) return asked.askedUserId;
+  const [agent] = await db
+    .select({ ownerUserId: agents.ownerUserId })
+    .from(agents)
+    .where(eq(agents.id, asked.agentId))
+    .for("share");
+  return agent?.ownerUserId ?? "";
+}
+
+export const mayAnswer = async (db: Db | Tx, asked: Asked, userId: string) => {
+  const who = await answererNow(db, asked);
+  return who === null || who === userId;
+};
 
 export function toQuestion(row: QuestionRow): AgentQuestion {
   return {

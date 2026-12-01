@@ -21,6 +21,7 @@ import { registerInvitations } from "./routes/invitations";
 import { registerIssueAi } from "./routes/issue-ai";
 import { registerIssueFields } from "./routes/issue-fields";
 import { registerIssues } from "./routes/issues";
+import { registerMcp } from "./routes/mcp";
 import { registerMemories } from "./routes/memories";
 import { registerNotifications } from "./routes/notifications";
 import { registerPush } from "./routes/push";
@@ -161,6 +162,7 @@ export function createApp(
   registerRoutines(app);
   registerSearch(app);
   registerConnectors(app);
+  registerMcp(app);
   registerIntegrations(app);
   registerRunners(app);
   registerRunnerRequests(app);

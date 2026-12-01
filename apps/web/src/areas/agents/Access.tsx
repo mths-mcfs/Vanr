@@ -12,6 +12,7 @@ import { Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
+import { MailInbox } from "./MailInbox.tsx";
 import { Reach } from "./Reach.tsx";
 import { Sources } from "./Sources.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
@@ -68,6 +69,7 @@ export function Access(props: Props) {
       <Section title={t("access.accounts")} help={t("access.accountsHelp")}>
         {accounts}
       </Section>
+      <MailInbox {...props} />
       {rules !== null && (
         <Section title={t("access.rules")} help={t("access.rulesHelp")}>
           {rules}

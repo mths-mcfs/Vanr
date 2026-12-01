@@ -2,12 +2,12 @@ import { can, type Member, type Person, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { handleFrom, uniqueHandle } from "@vanr/engine/text";
-import { and, count, eq, inArray, ne } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, ne } from "drizzle-orm";
 import { archiveOrphans, lockPrivateChannels } from "./channels";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, forbidden, HttpError, notFound } from "./http";
 
-const { members, users, workspaces, channels, channelMemberships } = schema;
+const { members, users, workspaces, channels, channelMemberships, mcpTokens } = schema;
 
 /** Handles already taken in the workspace. People and agents share the same @ namespace. */
 export async function takenHandles(db: Db, workspaceId: string): Promise<Set<string>> {
@@ -227,6 +227,17 @@ export async function removeMember(
       await assertAnotherOwner(tx, workspaceId, target);
     }
     await tx.delete(members).where(and(eq(members.workspaceId, workspaceId), eq(members.userId, target)));
+    // Their MCP tokens end with the membership: rejoining doesn't bring an old one back.
+    await tx
+      .update(mcpTokens)
+      .set({ revokedAt: at })
+      .where(
+        and(
+          eq(mcpTokens.workspaceId, workspaceId),
+          eq(mcpTokens.userId, target),
+          isNull(mcpTokens.revokedAt),
+        ),
+      );
     const workspaceChannels = tx
       .select({ id: channels.id })
       .from(channels)

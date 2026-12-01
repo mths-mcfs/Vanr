@@ -96,6 +96,60 @@
     overflow-wrap: anywhere;
   }
 
+  .agent-inbox__address {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .agent-inbox__list {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .agent-inbox__row {
+    border-block-start: 1px solid var(--vr-border);
+  }
+
+  .agent-inbox__row > summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding-block: var(--vr-space-2);
+    cursor: pointer;
+  }
+
+  .agent-inbox__who {
+    color: var(--vr-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .agent-inbox__subject {
+    flex: 1 1 12rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .agent-inbox__text {
+    max-height: 20rem;
+    margin: 0 0 var(--vr-space-3);
+    padding: var(--vr-space-3);
+    overflow: auto;
+    border-radius: var(--vr-radius-1);
+    background: var(--vr-bg-sunken);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-sm);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .agent-plain,
   .agent-picks {
     display: flex;

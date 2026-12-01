@@ -302,3 +302,172 @@ export const workspaceStorage = pgTable("workspace_storage", {
   transfer: jsonb("transfer").$type<StorageMigrationRow>(),
   updatedAt: updatedAt(),
 });
+
+/** A field of a form an MCP server asked for (`elicitation/create`), already checked. */
+export interface StoredFormField {
+  key: string;
+  title: string;
+  kind: "text" | "number" | "integer" | "boolean" | "choice";
+  choices: string[];
+  required: boolean;
+}
+
+export interface StoredInputForm {
+  key: string;
+  message: string;
+  fields: StoredFormField[];
+}
+
+export type ConnectorTaskStatus =
+  | "working"
+  | "input_required"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+/**
+ * A long task of an MCP server (the Tasks extension): its durable handle. The runtime's tick polls the due ones
+ * (`next_poll_at`), taking each with `FOR UPDATE SKIP LOCKED` and a lease (`lease_until`), so two instances
+ * never poll the same task.
+ */
+export const connectorTasks = pgTable(
+  "connector_tasks",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    connectionId: text("connection_id")
+      .notNull()
+      .references(() => connections.id, { onDelete: "cascade" }),
+    channelId: text("channel_id").notNull(),
+    threadId: text("thread_id"),
+    runId: text("run_id"),
+    /** The person who asked the agent; null when no person started the run (the agent's owner answers then). */
+    requestedBy: text("requested_by"),
+    /** The tool's name on the server, its label and the connection's name, as the conversation shows them. */
+    tool: text("tool").notNull(),
+    toolLabel: text("tool_label").notNull(),
+    label: text("label").notNull(),
+    remoteTaskId: text("remote_task_id").notNull(),
+    /**
+     * The tool's access and whether a person approved the call, as it was planned: every answer and poll after it
+     * goes out only under the same (a tool moved to "ask for approval" since then stops the task).
+     */
+    access: text("access", { enum: ["read", "write", "approval", "off"] })
+      .$type<ToolAccessLevel>()
+      .notNull(),
+    asks: boolean("asks").notNull(),
+    status: text("status", {
+      enum: ["working", "input_required", "completed", "failed", "cancelled", "expired"],
+    })
+      .$type<ConnectorTaskStatus>()
+      .notNull(),
+    statusMessage: text("status_message"),
+    pollIntervalMs: integer("poll_interval_ms").notNull(),
+    /** When the tick takes it next: a poll while open, the card and result while an ended task isn't published. */
+    nextPollAt: ts("next_poll_at"),
+    expiresAt: ts("expires_at"),
+    leaseUntil: ts("lease_until"),
+    /** Open questions (`input_required`), and the ones declined without asking. */
+    forms: jsonb("forms").$type<StoredInputForm[]>(),
+    declined: jsonb("declined").$type<string[]>(),
+    /** Keys of the questions the server took an answer for: a poll that only repeats them is still `working`. */
+    answered: jsonb("answered").$type<string[]>().notNull().default([]),
+    result: text("result"),
+    isError: boolean("is_error").notNull().default(false),
+    /** Rounds of questions the server asked, inline and on the card; past the cap, the task is cancelled. */
+    rounds: integer("rounds").notNull().default(0),
+    /** Polls in a row that failed (network, server down); past the cap, the task fails. */
+    failures: integer("failures").notNull().default(0),
+    /** The card's message in the conversation. */
+    messageId: text("message_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex("connector_tasks_remote_uq").on(t.connectionId, t.remoteTaskId),
+    index("connector_tasks_due_idx").on(t.status, t.nextPollAt),
+  ],
+);
+
+/**
+ * The agent's own mailbox, at a provider of mailboxes for agents (AgentMail; in memory in tests). One per agent.
+ * Mail that arrives comes through the signed webhook and is kept in `agent_mail_inbox_messages`; the agent reads and
+ * sends with the `inbox_*` tools.
+ */
+export const agentMailInboxes = pgTable(
+  "agent_mail_inboxes",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    provider: text("provider", { enum: ["agentmail", "memory"] }).notNull(),
+    /** The mailbox's id at the provider (AgentMail's `inbox_id`). */
+    remoteId: text("remote_id").notNull(),
+    address: text("address").notNull(),
+    /** Sends per day (a 24 h window, the atomic quota in `integration_usage`). */
+    dailySendCap: integer("daily_send_cap").notNull().default(20),
+    createdBy: text("created_by"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("agent_mail_inboxes_agent_uq").on(t.agentId),
+    uniqueIndex("agent_mail_inboxes_remote_uq").on(t.provider, t.remoteId),
+  ],
+);
+
+export const agentMailInboxMessages = pgTable(
+  "agent_mail_inbox_messages",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    inboxId: text("inbox_id")
+      .notNull()
+      .references(() => agentMailInboxes.id, { onDelete: "cascade" }),
+    /** The message's id at the provider: the same delivery repeated is stored once. */
+    remoteId: text("remote_id").notNull(),
+    direction: text("direction", { enum: ["in", "out"] }).notNull(),
+    /** The conversation an `out` mail was sent from: only that channel's readers see it. Null for incoming mail. */
+    channelId: text("channel_id"),
+    from: text("from").notNull(),
+    to: jsonb("to").$type<string[]>().notNull(),
+    cc: jsonb("cc").$type<string[]>().notNull().default([]),
+    subject: text("subject").notNull(),
+    text: text("text").notNull(),
+    at: ts("at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("agent_mail_inbox_messages_remote_uq").on(t.inboxId, t.remoteId),
+    index("agent_mail_inbox_messages_inbox_idx").on(t.inboxId, t.at),
+  ],
+);
+
+/**
+ * A personal token for the product's own MCP server: an outside agent (a coding assistant) searches and reads what
+ * the person reads, nothing more. Only the SHA-256 is kept; the token is shown once, when created.
+ */
+export const mcpTokens = pgTable(
+  "mcp_tokens",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    /** The last 4 characters, so the person recognizes the token in the list. */
+    hint: text("hint").notNull(),
+    createdAt: createdAt(),
+    expiresAt: ts("expires_at").notNull(),
+    lastUsedAt: ts("last_used_at"),
+    revokedAt: ts("revoked_at"),
+  },
+  (t) => [
+    uniqueIndex("mcp_tokens_hash_uq").on(t.tokenHash),
+    index("mcp_tokens_user_idx").on(t.workspaceId, t.userId),
+  ],
+);

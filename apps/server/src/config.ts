@@ -30,6 +30,19 @@ const EnvSchema = z.object({
    * definitions go over the limit; `off` always sends all of them (back to the old behaviour).
    */
   TOOL_SEARCH: z.enum(["auto", "off"]).default("auto"),
+  /** How long a connector's long task is followed inside the call before it becomes a durable task. */
+  CONNECTOR_TASK_INLINE_MS: z.coerce.number().int().min(0).max(120_000).default(15_000),
+  /**
+   * The agent's own mailbox: `agentmail` (the default when there is a key) or `memory` (tests and journeys, no
+   * network). With neither, the feature is off.
+   */
+  AGENT_INBOX: z.enum(["agentmail", "memory"]).optional(),
+  AGENTMAIL_API_KEY: z.string().optional(),
+  /** AgentMail's webhook secret, `whsec_…` (a Svix signature). */
+  AGENTMAIL_WEBHOOK_SECRET: z.string().optional(),
+  AGENTMAIL_API_URL: z.string().url().default("https://api.agentmail.to/v0"),
+  /** A domain of your own registered at AgentMail; without it, the provider's default. */
+  AGENTMAIL_DOMAIN: z.string().optional(),
   /** Pause between chunks of the fake provider, so the stream shows in dev. */
   FAKE_MODEL_DELAY_MS: z.coerce.number().int().min(0).max(5000).default(40),
   /** Undo window of the agent's email and post; 0 sends at once. */
@@ -117,6 +130,7 @@ export interface Config {
     | { provider: "workspace_only" };
   /** `auto`: defers the tools that are not pinned when the definitions are heavy. */
   toolSearch: "auto" | "off";
+  connectorTaskInlineMs: number;
   webDist: string;
   /** Extra origins that Better Auth and the WebSockets accept, besides the public URL. */
   trustedOrigins: string[];
@@ -149,11 +163,23 @@ export interface Config {
       oauthClient: { clientId: string; clientSecret: string } | null;
     } | null;
     composio: { apiKey: string; apiUrl: string; authConfigs: { gmail?: string; outlook?: string } } | null;
+    agentInbox:
+      | {
+          provider: "agentmail";
+          apiKey: string;
+          webhookSecret: string;
+          apiUrl: string;
+          domain: string | null;
+        }
+      | { provider: "memory"; webhookSecret: string }
+      | null;
   };
 }
 
 export const VERSION = "0.1.0";
 const DEV_SECRET = "dev-secret-only-for-local-use-change-me";
+/** The webhook secret of the in-memory mailbox provider (tests and journeys sign with it). */
+export const MEMORY_INBOX_SECRET = `whsec_${Buffer.from("memory-inbox-secret-for-tests!").toString("base64")}`;
 /** Vite in dev: the default extra origin outside production. */
 const DEV_ORIGIN = "http://localhost:5173";
 
@@ -179,6 +205,9 @@ function parseOrigins(raw: string | undefined): string[] {
 /** Reads the configuration from the environment. Invalid values stop the boot with zod's message. */
 export function loadConfig(env: Record<string, string | undefined>): Config {
   const e = EnvSchema.parse(env);
+  const inbox = e.AGENT_INBOX ?? (e.AGENTMAIL_API_KEY ? "agentmail" : null);
+  if (inbox === "agentmail" && (!e.AGENTMAIL_API_KEY || !e.AGENTMAIL_WEBHOOK_SECRET))
+    throw new Error("AGENT_INBOX=agentmail needs AGENTMAIL_API_KEY and AGENTMAIL_WEBHOOK_SECRET");
   const port = e.PORT;
   const dataDir = e.DATA_DIR;
   const production = e.NODE_ENV === "production";
@@ -211,6 +240,9 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     if (!e.ANTHROPIC_API_KEY) throw new Error("MODEL_PROVIDER=anthropic requires ANTHROPIC_API_KEY");
     model = { provider: "anthropic", apiKey: e.ANTHROPIC_API_KEY };
   }
+  // The memory mailbox signs its webhook with a secret anyone can read in this code.
+  if (production && inbox === "memory")
+    throw new Error("AGENT_INBOX=memory is not accepted in production (use agentmail, or leave it off)");
   if (production && e.SEARCH_EMBEDDER === "fake")
     throw new Error("SEARCH_EMBEDDER=fake is not accepted in production (use voyage or off)");
   const embedderKind = e.SEARCH_EMBEDDER ?? (e.VOYAGE_API_KEY ? "voyage" : "off");
@@ -241,6 +273,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     mail,
     model,
     toolSearch: e.TOOL_SEARCH,
+    connectorTaskInlineMs: e.CONNECTOR_TASK_INLINE_MS,
     webDist: e.WEB_DIST ?? new URL("../../web/dist", import.meta.url).pathname,
     trustedOrigins: trustedOrigins.length ? trustedOrigins : [DEV_ORIGIN],
     push: {
@@ -285,6 +318,18 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
             },
           }
         : null,
+      agentInbox:
+        inbox === "agentmail"
+          ? {
+              provider: "agentmail",
+              apiKey: e.AGENTMAIL_API_KEY ?? "",
+              webhookSecret: e.AGENTMAIL_WEBHOOK_SECRET ?? "",
+              apiUrl: e.AGENTMAIL_API_URL.replace(/\/$/, ""),
+              domain: e.AGENTMAIL_DOMAIN ?? null,
+            }
+          : inbox === "memory"
+            ? { provider: "memory", webhookSecret: e.AGENTMAIL_WEBHOOK_SECRET ?? MEMORY_INBOX_SECRET }
+            : null,
     },
   };
 }
