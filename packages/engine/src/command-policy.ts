@@ -4,8 +4,9 @@
 //   manual  every action asks, except the ones an "allow" rule covers;
 //   auto    runs on its own inside the sandbox; asks for what deletes, what can't be read without running
 //           and what a rule says to ask about; without a sandbox on the runner, asks as in manual.
-// A delete the reader recognizes always asks, in every mode and even with an "allow" rule. A "deny" rule by
-// prefix refuses without running, also inside `sh -c`, `sudo`, `xargs`, `find -exec`.
+// A delete the reader recognizes asks, in every mode and even with an "allow" rule, except behind a program
+// it doesn't know (`eatmydata git clean -fdx`, `bundle exec git clean -fdx`), a family tracked in #180. A
+// "deny" rule by prefix refuses without running, also inside `sh -c`, `sudo`, `xargs`, `find -exec`.
 //
 // The reader takes as read only what fits a closed grammar: simple commands whose program is named literally
 // (with the wrappers it knows, each read by its table of options), pipelines, lists (`&&`, `||`, `;`), the
@@ -16,12 +17,11 @@
 // `hash`, `exec`...), a function definition, an assignment the shell runs as code (`PS4`, `BASH_ENV`...), a
 // shell whose code comes from a file, its input or a substitution, an unknown wrapper option and a command too
 // long or too nested. A shell running a script file (`bash x.sh`, `source x`) is unread too, while `./x.sh` is a
-// program. Backstops then look at every word, inside quotes too: a delete the reader knows (`rm`, `git clean`,
-// `find -delete`), read from any word up to the end of its command, asks even behind an unknown program
-// (`eatmydata git clean -fdx`), and a program a deny rule names never runs. Not read, and so not caught: a name
-// built at run time behind a program the reader doesn't know (`setarch x86_64 ${y}m -rf x`), and text bash
-// evaluates as arithmetic (`(( x ))`, `let`, `printf -v`). Code passed inline to an interpreter (`python -c`) is
-// opaque (Auto asks), and a script the agent wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
+// program. A backstop then looks at every word, inside quotes too: the name of a program that deletes (`rm`) or
+// that a deny rule names never lets the command run. Not read, and so not caught: a name built at run time
+// behind a program the reader doesn't know (`setarch x86_64 ${y}m -rf x`), and text bash evaluates as
+// arithmetic (`(( x ))`, `let`, `printf -v`). Code passed inline to an interpreter (`python -c`) is opaque
+// (Auto asks), and a script the agent wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
 
 import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 
@@ -892,7 +892,8 @@ function gitSub(argv: string[]): { sub: string; rest: string[] } {
   let i = 1;
   while (i < argv.length) {
     const w = argv[i] as string;
-    if (w === "-C" || w === "-c" || w === "--git-dir" || w === "--work-tree" || w === "--namespace") i += 2;
+    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--attr-source", "--config-env"].includes(w))
+      i += 2;
     else if (w.startsWith("-")) i++;
     else break;
   }
@@ -999,46 +1000,15 @@ export function wordsOf(src: string): string[] {
     .filter(Boolean);
 }
 
-/**
- * The text cut where a command ends (`;`, `&`, `|`, a newline, parentheses, redirections). Inside quotes only at a
- * newline or next to a space (`'cd x; rm y'`), so a pattern such as `'(o|a)'` stays whole.
- */
-function commandParts(src: string): string[] {
-  const parts: string[] = [];
-  let quote = "";
-  let from = 0;
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i] as string;
-    if (c === "\\" && quote !== "'") i++;
-    else if (quote ? c === quote : c === "'" || c === '"') quote = quote ? "" : c;
-    else if (/[;&|\n()<>]/.test(c) && (!quote || c === "\n" || /\s/.test(`${src[i - 1]}${src[i + 1]}`))) {
-      parts.push(src.slice(from, i));
-      from = i + 1;
-    }
-  }
-  return [...parts, src.slice(from)];
-}
-
-/** The same words with `key=value` kept whole: `git -c a=b clean` reaches `gitSub` as git spells it. */
-const wordsWithValues = (src: string) =>
-  src
-    .replace(/['"\\]/g, "")
-    .split(/[\s;&|()<>`]+/)
-    .filter(Boolean);
-
 export function analyzeCommand(src: string): CommandFacts {
   const facts: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
   analyze(src, { facts, depth: 0 });
-  // Backstop: a delete the reader knows, started anywhere (an unknown wrapper: `eatmydata git clean -fdx`,
-  // `bundle exec find build -delete`), asks as a delete. Each word is read as a program, without following what
-  // it runs, and each window stops at the end of its command: `git checkout -b x && git add .` checks out no file.
+  // Backstop: a program that deletes named anywhere (an unknown wrapper, `setpriv rm -rf x`) asks as a delete.
   if (!facts.deletes.length) {
-    const found: CommandFacts = { commands: [], deletes: [], opaque: [], unread: [] };
-    for (const part of commandParts(src))
-      for (const all of [wordsOf(part), wordsWithValues(part)])
-        for (let k = 0; k < all.length; k++)
-          deletes(base(all[k] as string), all.slice(k, k + 200), [], { facts: found, depth: MAX_DEPTH });
-    facts.deletes.push(...found.deletes.map((d) => `${d} (named in the command)`));
+    const named = wordsOf(src)
+      .map(base)
+      .find((w) => DELETERS.has(w));
+    if (named) facts.deletes.push(`${named} (named in the command)`);
   }
   facts.deletes = [...new Set(facts.deletes)];
   facts.opaque = [...new Set(facts.opaque)];

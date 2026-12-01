@@ -517,44 +517,26 @@ describe("review attacks", () => {
     ).toBe("deny");
   });
 
-  test("round 7: a delete the reader knows asks behind a program it doesn't know, past an allow rule on that program", () => {
+  test("git options that take the next word don't hide the subcommand from a delete or a deny rule", () => {
     const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
-    for (const [cmd, launcher] of [
-      ["eatmydata git clean -fdx", "eatmydata"],
-      ["eatmydata find build -delete", "eatmydata"],
-      ["dbus-run-session -- rsync -a --delete empty/ build/", "dbus-run-session"],
-      ["systemd-inhibit --what=idle git clean -fdx", "systemd-inhibit"],
-      ["xvfb-run -a find build -delete", "xvfb-run"],
-      ["bundle exec git clean -fdx", "bundle exec"],
-      ["pnpm exec find build -delete", "pnpm exec"],
-      ["npx --yes find build -delete", "npx"],
-    ] as const) {
-      const allowed: ApprovalPolicy = {
-        mode: "manual",
-        rules: [rule("command", launcher, "allow")],
-        sandboxed: true,
-      };
-      for (const policy of [auto, allowed]) {
-        const v = judgeCommand(cmd, policy);
-        expect({ cmd, why: v.kind === "ask" ? v.why : v.kind }).toEqual({ cmd, why: ["delete"] });
-      }
-      if (cmd.includes("git clean"))
-        expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
-    }
-    expect(
-      judgeCommand("eatmydata rm -rf build", { ...auto, rules: [rule("command", "rm", "deny")] }).kind,
-    ).toBe("deny");
-    // A pattern in quotes doesn't cut its command, and a nested shell's text keeps its delete.
     for (const cmd of [
-      "sh -c 'cd x; eatmydata git clean -fdx'",
-      "eatmydata find . -regex '.*\\.(o|a)$' -delete",
-      "eatmydata rsync -a --exclude='a;b' --delete x/ y/",
-      "eatmydata git -c core.quotepath=off clean -fdx",
+      "git --attr-source HEAD clean -fdx",
+      "git --attr-source=HEAD clean -fdx",
+      "git --config-env core.x=HOME clean -fdx",
+      "git --config-env=core.x=HOME clean -fdx",
+    ]) {
+      const v = judgeCommand(cmd, auto);
+      expect({ cmd, why: v.kind === "ask" ? v.why : v.kind }).toEqual({ cmd, why: ["delete"] });
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
+    }
+    for (const cmd of [
+      "git --attr-source HEAD reset --hard",
+      "git --config-env core.x=HOME push --force origin main",
     ])
       expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
   });
 
-  test("round 7: the delete backstop stops at the end of each command", () => {
+  test("round 5: a compound command whose words name no delete runs", () => {
     for (const cmd of [
       'git checkout -b feat/x && git add . && git commit -m "wip"',
       "git checkout main && ./scripts/test.sh",
@@ -578,7 +560,7 @@ describe("review attacks", () => {
     }
   });
 
-  test("round 7: the delete backstop changes no verdict of the round 4 common commands nor of the round 3 forms", () => {
+  test("the round 4 common commands and the round 3 forms keep the round 3 reader's verdicts", () => {
     const denyRm = { ...auto, rules: [rule("command", "rm", "deny")] };
     for (const snapshot of [COMMON_ROUND_4, FORMS_ROUND_3])
       for (const [want, cmds] of Object.entries(snapshot))
@@ -663,7 +645,7 @@ describe("review attacks", () => {
   });
 });
 
-// Verdicts of the round 3 reader in sandboxed Auto / Auto with `deny rm`, kept as they were before the backstop.
+// Verdicts of the round 3 reader in sandboxed Auto / Auto with `deny rm`.
 const COMMON_ROUND_4: Record<string, string[]> = {
   "run/run": [
     "npm test",
