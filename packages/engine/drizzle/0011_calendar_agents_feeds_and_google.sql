@@ -61,8 +61,7 @@ CREATE TABLE "google_calendar_pairs" (
 	"origin" text NOT NULL,
 	"hash" text NOT NULL,
 	"start" timestamp with time zone NOT NULL,
-	"seen_at" timestamp with time zone,
-	"ruled_here" boolean DEFAULT false NOT NULL
+	"seen_at" timestamp with time zone
 );
 --> statement-breakpoint
 CREATE TABLE "outside_busy_times" (
@@ -86,6 +85,7 @@ CREATE TABLE "outside_calendars" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
+ALTER TABLE "calendar_entries" ADD COLUMN "ruled_here" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 ALTER TABLE "calendar_proposals" ADD COLUMN "options" jsonb DEFAULT '[]'::jsonb NOT NULL;--> statement-breakpoint
 ALTER TABLE "calendar_proposals" ADD COLUMN "chosen" integer;--> statement-breakpoint
 ALTER TABLE "calendar_proposals" ADD COLUMN "decided_by" text;--> statement-breakpoint

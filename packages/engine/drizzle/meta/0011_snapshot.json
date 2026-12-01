@@ -1,5 +1,5 @@
 {
-  "id": "850face1-27de-4e85-9eb0-c6950012e807",
+  "id": "e8199440-8b03-4922-9c6a-b9f675abeb97",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -13574,6 +13574,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "ruled_here": {
+          "name": "ruled_here",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14386,13 +14393,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
-        },
-        "ruled_here": {
-          "name": "ruled_here",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
       "indexes": {

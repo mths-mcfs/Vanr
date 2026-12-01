@@ -11,6 +11,7 @@ import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Called, call, ws } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
+import { seedAgent, toolRun } from "./tool-run";
 
 const DAY = 86_400_000;
 const BASE = Date.parse("2026-11-02T12:00:00Z");
@@ -43,6 +44,8 @@ class FakeGoogle {
   n = 0;
   email = "ana@gmail.test";
   access = "";
+  /** Every access token given since the reset: two links of one account each keep theirs. */
+  tokens = new Set<string>();
   refreshFails = false;
   /** What the person allowed on the consent screen. */
   granted = "openid email https://www.googleapis.com/auth/calendar.events";
@@ -69,6 +72,7 @@ class FakeGoogle {
 
   reset(email: string) {
     this.events.clear();
+    this.tokens.clear();
     this.email = email;
     this.refreshFails = false;
     this.granted = "openid email https://www.googleapis.com/auth/calendar.events";
@@ -112,6 +116,7 @@ class FakeGoogle {
           if (form.get("code") !== "good-code") return json(400, { error: "invalid_grant" });
           await this.onExchange?.();
           this.access = `at-${++this.n}`;
+          this.tokens.add(this.access);
           return json(200, {
             access_token: this.access,
             refresh_token: `rt-${this.n}`,
@@ -123,10 +128,11 @@ class FakeGoogle {
         this.refreshes++;
         if (this.refreshFails) return json(400, { error: "invalid_grant" });
         this.access = `at-${++this.n}`;
+        this.tokens.add(this.access);
         return json(200, { access_token: this.access, expires_in: 3600 });
       }
       if (url.origin !== "https://www.googleapis.com") return json(500, { error: `unexpected ${url.href}` });
-      if (new Headers(init.headers).get("authorization") !== `Bearer ${this.access}`)
+      if (!this.tokens.has(new Headers(init.headers).get("authorization")?.replace(/^Bearer /, "") ?? ""))
         return json(401, { error: "unauthorized" });
       const path = url.pathname.replace("/calendar/v3", "");
       if (path === "/calendars/primary/events" && method === "GET") {
@@ -246,9 +252,9 @@ const ok = (res: Called, status = 200) => {
 async function team(account: string) {
   google.reset(account);
   const ana = await signedIn(server, "Ana", `ana${++n}@gcal.test`);
-  const { workspaceId } = await seedWorkspace(server, ana, `Agenda ${n}`);
+  const { workspaceId, general } = await seedWorkspace(server, ana, `Agenda ${n}`);
   const beto = await memberOf(server, workspaceId, "Beto", `beto${n}@gcal.test`);
-  return { ana, beto, workspaceId, w: ws(workspaceId) };
+  return { ana, beto, workspaceId, general, w: ws(workspaceId) };
 }
 
 const status = async (p: Person, w: string) =>
@@ -1709,5 +1715,215 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     } finally {
       skew = 0;
     }
+  }, 60_000);
+});
+
+describe("Google Calendar: copies nothing tracks, who rules an import, and whose changes go back", () => {
+  const entries = (workspaceId: string) =>
+    server.deps.db
+      .select()
+      .from(schema.calendarEntries)
+      .where(eq(schema.calendarEntries.workspaceId, workspaceId));
+  const entry = async (workspaceId: string, title: string) => {
+    const row = (await entries(workspaceId)).find((e) => e.title === title);
+    if (!row) throw new Error(`no event ${title}`);
+    return row;
+  };
+  const sync = (p: Person, w: string) => call(p, "POST", `${w}/calendar/google/sync`);
+  const both = (a: Person, b: Person) => [
+    { type: "person", id: a.user.id },
+    { type: "person", id: b.user.id },
+  ];
+
+  test("a copy sent under an id Google chose by a round that outlived its lease joins the removals: disconnecting leaves none", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-latefallback@gmail.test");
+    await connect(ana, workspaceId);
+    const conn = await connection(workspaceId, ana.user.id);
+    await createEvent(beto, w, {
+      title: "Review",
+      start: hour(14, 2),
+      end: hour(15, 2),
+      participants: both(ana, beto),
+    });
+    await settle();
+    const [first] = google.byTitle("Review");
+    // Ana deletes the copy on Google: the shared event stays here, and its copy goes again under an id Google picks.
+    google.edit(first?.id ?? "", { status: "cancelled" });
+    // The send at the copy's own id answers 409 at once; the one under Google's id is held past the lease.
+    google.holds.push({ reached: () => {}, release: Promise.resolve() });
+    const late = holdNextInsert();
+    try {
+      const slow = syncGoogle(server.deps, conn.id);
+      await late.atInsert;
+      skew += 3 * 60_000;
+      await syncGoogle(server.deps, conn.id);
+      expect(google.byTitle("Review")).toHaveLength(1);
+      late.release();
+      await slow;
+      await settle();
+      // The late copy lands too, and nothing pairs it: it is kept for removal.
+      expect(google.byTitle("Review")).toHaveLength(2);
+      expect(await cleanups(workspaceId)).toHaveLength(1);
+      await disconnect(ana, w);
+      await settle();
+      expect(google.byTitle("Review")).toEqual([]);
+      connected.pop();
+    } finally {
+      late.release();
+      skew = 0;
+    }
+  }, 60_000);
+
+  test("a copy with the person's mark that nothing tracks leaves Google: a second one of a paired event, and an earlier link's when that account links again", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-strays@gmail.test");
+    await connect(ana, workspaceId);
+    await createEvent(beto, w, {
+      title: "Review",
+      start: hour(14, 2),
+      end: hour(15, 2),
+      participants: both(ana, beto),
+    });
+    await settle();
+    const [copy] = google.byTitle("Review");
+    if (!copy) throw new Error("no copy");
+    const stray = () =>
+      google.put({
+        summary: "Review",
+        start: copy.start,
+        end: copy.end,
+        extendedProperties: copy.extendedProperties,
+      });
+    // A second copy of the same occurrence (a send that ended after its round lost the calendar).
+    stray();
+    ok(await sync(ana, w));
+    await settle();
+    expect(google.byTitle("Review").map((e) => e.id)).toEqual([copy.id]);
+    // After disconnecting, a stray of that link lands: linking the account again takes it off.
+    await disconnect(ana, w);
+    connected.pop();
+    await settle();
+    expect(google.byTitle("Review")).toEqual([]);
+    stray();
+    await connect(ana, workspaceId);
+    await settle();
+    const left = google.byTitle("Review");
+    expect(left).toHaveLength(1);
+    expect(left[0]?.extendedProperties?.private?.entry).not.toBe(copy.extendedProperties?.private?.entry);
+    expect(await titles(beto, w)).toEqual(["Review"]);
+  }, 60_000);
+
+  test("an import Vanr rules stays when Google deletes it: after a replacement copy and unsharing, and with an agent invited", async () => {
+    const { ana, beto, workspaceId, general, w } = await team("ana-rules@gmail.test");
+    const lunchThere = google.put({
+      summary: "Lunch",
+      start: { dateTime: hour(12, 2) },
+      end: { dateTime: hour(13, 2) },
+    });
+    const pitchThere = google.put({
+      summary: "Pitch",
+      start: { dateTime: hour(15, 2) },
+      end: { dateTime: hour(16, 2) },
+    });
+    await connect(ana, workspaceId);
+    const lunch = await entry(workspaceId, "Lunch");
+    await updateEvent(ana, w, lunch.id, { participants: both(ana, beto) });
+    await settle();
+    // Deleted on Google: Lunch stays here, and a copy of it goes back.
+    google.edit(lunchThere, { status: "cancelled" });
+    ok(await sync(ana, w));
+    await settle();
+    const [replacement] = google.byTitle("Lunch");
+    expect(replacement?.id).not.toBe(lunchThere);
+    // Beto leaves it, then Ana deletes the replacement on Google: it is still a Vanr event.
+    await updateEvent(ana, w, lunch.id, { participants: [{ type: "person", id: ana.user.id }] });
+    await settle();
+    google.edit(replacement?.id ?? "", { status: "cancelled" });
+    ok(await sync(ana, w));
+    await settle();
+    expect(await titles(ana, w)).toContain("Lunch");
+    // An agent invited shares it too: Google's deletion doesn't reach it.
+    const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+    const pitch = await entry(workspaceId, "Pitch");
+    await updateEvent(ana, w, pitch.id, {
+      participants: [
+        { type: "person", id: ana.user.id },
+        { type: "agent", id: lia.id },
+      ],
+    });
+    await settle();
+    google.edit(pitchThere, { status: "cancelled" });
+    ok(await sync(ana, w));
+    await settle();
+    expect(await titles(ana, w)).toContain("Pitch");
+  }, 60_000);
+
+  test("A36: a teammate's change or deletion of a shared import stays in Vanr; the person's own change reaches their Google event", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-a36@gmail.test");
+    const there = google.put({
+      summary: "Client call",
+      start: { dateTime: hour(9, 2) },
+      end: { dateTime: hour(10, 2) },
+    });
+    await connect(ana, workspaceId);
+    const call = await entry(workspaceId, "Client call");
+    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
+    await settle();
+    const before = google.events.get(there);
+    await updateEvent(beto, w, call.id, { title: "Moved by Beto", start: hour(14, 2), end: hour(15, 2) });
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)).toMatchObject({ summary: "Client call", start: before?.start });
+    await updateEvent(ana, w, call.id, { title: "Client call (final)" });
+    await settle();
+    expect(google.events.get(there)?.summary).toBe("Client call (final)");
+    await removeEvent(beto, w, call.id);
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)?.summary).toBe("Client call (final)");
+    expect(google.events.get(there)?.status).not.toBe("cancelled");
+  }, 60_000);
+
+  test("the free-time search doesn't trust a first Google read that still has pages left", async () => {
+    const { ana, workspaceId, general, w } = await team("ana-firstread@gmail.test");
+    google.put({ summary: "Far 1", start: { dateTime: hour(9, 5) }, end: { dateTime: hour(10, 5) } });
+    google.put({ summary: "Far 2", start: { dateTime: hour(11, 5) }, end: { dateTime: hour(12, 5) } });
+    // On the second page: a meeting over today's first free half hour.
+    google.put({ summary: "Board", start: { dateTime: hour(12, 0) }, end: { dateTime: hour(14, 0) } });
+    const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+    const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+    const pages = GOOGLE_LIMITS.pages;
+    try {
+      GOOGLE_LIMITS.pages = 1;
+      await connect(ana, workspaceId);
+      expect(await titles(ana, w)).toEqual(["Far 1", "Far 2"]);
+      const blind = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(blind.content).toContain("hasn't been read in full");
+      ok(await sync(ana, w));
+      const seen = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(seen.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
+    } finally {
+      GOOGLE_LIMITS.pages = pages;
+    }
+  }, 60_000);
+
+  test("the same Google account linked in two workspaces: one's copies don't come into the other", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-twice@gmail.test");
+    const { workspaceId: other } = await seedWorkspace(server, ana, "Elsewhere");
+    await connect(ana, workspaceId);
+    await connect(ana, other);
+    await createEvent(beto, w, {
+      title: "Acquisition talk",
+      description: "price is 40M",
+      start: hour(15, 3),
+      end: hour(16, 3),
+      participants: both(ana, beto),
+    });
+    await settle();
+    expect(google.byTitle("Acquisition talk")).toHaveLength(1);
+    ok(await sync(ana, ws(other)));
+    ok(await sync(ana, w));
+    await settle();
+    expect(await titles(ana, ws(other))).toEqual([]);
+    expect(google.byTitle("Acquisition talk")).toHaveLength(1);
   }, 60_000);
 });

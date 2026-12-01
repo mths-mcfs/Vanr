@@ -21,6 +21,7 @@ for (const [start, end, day, next] of [
       createdBy: { type: "person", id: "u" },
       location: null,
       description: null,
+      ruledHere: false,
       createdAt: new Date(0),
       updatedAt: new Date(0),
     };

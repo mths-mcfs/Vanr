@@ -42,8 +42,15 @@ import {
 } from "./integrations/google-calendar";
 import { log } from "./logger";
 
-const { googleCalendarConnections, googleCalendarPairs, googleCalendarCleanups, calendarEntries, members } =
-  schema;
+const {
+  googleCalendarConnections,
+  googleCalendarPairs,
+  googleCalendarCleanups,
+  calendarEntries,
+  calendarEntryChanges,
+  members,
+  reversibleActions,
+} = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /** The connection's person is still in its workspace: one who left stops syncing, in or out. */
@@ -331,17 +338,17 @@ async function unlinkHere(deps: AppDeps, conn: Conn): Promise<EventRow[]> {
   const imported = db
     .select({ entryId: googleCalendarPairs.entryId })
     .from(googleCalendarPairs)
-    .where(
-      and(
-        eq(googleCalendarPairs.connectionId, conn.id),
-        eq(googleCalendarPairs.origin, "google"),
-        eq(googleCalendarPairs.ruledHere, false),
-      ),
-    );
+    .where(and(eq(googleCalendarPairs.connectionId, conn.id), eq(googleCalendarPairs.origin, "google")));
   const rows = await db
     .select()
     .from(calendarEntries)
-    .where(and(eq(calendarEntries.workspaceId, conn.workspaceId), inArray(calendarEntries.id, imported)))
+    .where(
+      and(
+        eq(calendarEntries.workspaceId, conn.workspaceId),
+        inArray(calendarEntries.id, imported),
+        eq(calendarEntries.ruledHere, false),
+      ),
+    )
     .for("update");
   const own = rows.filter((r) => ownedBy(r, conn.userId));
   if (own.length > 0)
@@ -573,6 +580,8 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
         .returning({ id: googleCalendarConnections.id });
       if (!again) break;
     }
+    // What this round found nothing tracks goes now.
+    await removeReserved(deps, conn, token);
   } catch (err) {
     if (err instanceof LeaseLost) {
       log.warn("google_calendar.lease_lost", { id });
@@ -730,17 +739,16 @@ function rowFields(c: Content, timezone: string) {
   };
 }
 
-/** The person's own event: theirs, single, and with them as its only person (one with nobody is the workspace's). */
-const ownedBy = (row: EventRow, userId: string) => {
-  const people = row.participants.filter((p) => p.type === "person");
-  return (
-    row.createdBy.type === "person" &&
-    row.createdBy.id === userId &&
-    !row.rule &&
-    people.length > 0 &&
-    people.every((p) => p.id === userId)
-  );
-};
+/**
+ * The person's own event: theirs, single, and with them as its only participant (an invited agent shares it; one with
+ * nobody is the workspace's).
+ */
+const ownedBy = (row: EventRow, userId: string) =>
+  row.createdBy.type === "person" &&
+  row.createdBy.id === userId &&
+  !row.rule &&
+  row.participants.length > 0 &&
+  row.participants.every((p) => p.type === "person" && p.id === userId);
 
 // ---- from Google to here ----
 
@@ -886,21 +894,38 @@ async function lockedRow(tx: Db, conn: Conn, id: string): Promise<EventRow | nul
  * one here rules, and its event on Google follows it.
  */
 const followsGoogle = (row: EventRow, link: Pair, userId: string) =>
-  link.occurrence === "" && !link.ruledHere && ownedBy(row, userId);
+  link.occurrence === "" && !row.ruledHere && ownedBy(row, userId);
 
-/** In the transaction of a change here: an import that stopped being its person's own single event stays a Vanr one. */
+/**
+ * In the transaction of a change here: an import that stopped being its person's own single event stays a Vanr one.
+ * The mark is on the event, so a replacement copy (its Google original cancelled) doesn't hand it back to Google.
+ */
 export async function ruleHereIfShared(db: Db, row: EventRow) {
-  if (row.createdBy.type === "person" && ownedBy(row, row.createdBy.id)) return;
+  if (row.ruledHere || (row.createdBy.type === "person" && ownedBy(row, row.createdBy.id))) return;
   await db
-    .update(googleCalendarPairs)
+    .update(calendarEntries)
     .set({ ruledHere: true })
     .where(
       and(
-        eq(googleCalendarPairs.entryId, row.id),
-        eq(googleCalendarPairs.origin, "google"),
-        eq(googleCalendarPairs.ruledHere, false),
+        eq(calendarEntries.id, row.id),
+        sql`exists (select 1 from ${googleCalendarPairs} where ${googleCalendarPairs.entryId} = ${calendarEntries.id} and ${googleCalendarPairs.origin} = 'google')`,
       ),
     );
+}
+
+/**
+ * A36: what changed here goes back to a person's own Google event only when the last change was theirs, in person or
+ * through an agent they asked. A teammate's or an admin's change stays here.
+ */
+async function lastChangeBy(db: Db, entryId: string, userId: string): Promise<boolean> {
+  const [c] = await db
+    .select({ actor: calendarEntryChanges.actor, requester: reversibleActions.requesterUserId })
+    .from(calendarEntryChanges)
+    .leftJoin(reversibleActions, eq(reversibleActions.id, calendarEntryChanges.actionId))
+    .where(eq(calendarEntryChanges.entryId, entryId))
+    .orderBy(desc(calendarEntryChanges.at), desc(calendarEntryChanges.id))
+    .limit(1);
+  return !!c && (c.actor.type === "person" ? c.actor.id === userId : c.requester === userId);
 }
 
 /**
@@ -947,30 +972,70 @@ async function goneThere(
   return (d) => publishDeleted(d, row, "all", null);
 }
 
-/**
- * A copy of this link with no pair (sent with an id Google gave, its pair lost): the pair comes back from the copy's
- * mark, so the reconciliation changes it instead of sending another one. A copy of an earlier link is on its way out
- * and stays unlinked: neither taken nor, once removed, counted as the person deleting the event.
- */
-async function adopt(tx: Db, conn: Conn, item: GoogleEvent, scan: Date | null): Promise<Announce> {
-  const [entryId, occurrence, connId] = (item.extendedProperties?.private?.entry ?? "").split("|");
-  if (!entryId || occurrence === undefined || connId !== conn.id || item.status === "cancelled") return;
-  const row = await lockedRow(tx, conn, entryId);
-  const content = contentOfGoogle(item);
-  if (!row || !content) return;
-  await tx
-    .insert(googleCalendarPairs)
+/** A copy sent from here that nothing tracks: it joins the removals, which go once Google confirms. */
+const reserve = (tx: Db, deps: AppDeps, conn: Conn, googleId: string) =>
+  tx
+    .insert(googleCalendarCleanups)
     .values({
-      connectionId: conn.id,
-      entryId,
-      occurrence,
-      googleId: item.id,
-      origin: "here",
-      hash: hashOf(content),
-      start: new Date(occurrence || row.start),
-      seenAt: scan,
+      workspaceId: conn.workspaceId,
+      userId: conn.userId,
+      email: conn.email,
+      googleId,
+      createdAt: deps.now(),
     })
     .onConflictDoNothing();
+
+async function reserved(db: Db, conn: Conn, googleId: string): Promise<boolean> {
+  const [r] = await db
+    .select({ id: googleCalendarCleanups.googleId })
+    .from(googleCalendarCleanups)
+    .where(
+      and(
+        eq(googleCalendarCleanups.workspaceId, conn.workspaceId),
+        eq(googleCalendarCleanups.userId, conn.userId),
+        eq(googleCalendarCleanups.email, conn.email),
+        eq(googleCalendarCleanups.googleId, googleId),
+      ),
+    );
+  return !!r;
+}
+
+/**
+ * A copy of this link with no pair (its pair lost before it was saved): the pair comes back from the copy's mark, so
+ * the reconciliation changes it instead of sending another one. Any other copy with this person's mark is one nothing
+ * tracks (an earlier link's, one of an event gone from here, or a second copy of an occurrence already paired, sent
+ * by a round that outlived its lease): it joins the removals, and once removed it doesn't count as the person
+ * deleting the event.
+ */
+async function adopt(
+  deps: AppDeps,
+  tx: Db,
+  conn: Conn,
+  item: GoogleEvent,
+  scan: Date | null,
+): Promise<Announce> {
+  if (item.status === "cancelled") return;
+  const [entryId, occurrence, connId] = (item.extendedProperties?.private?.entry ?? "").split("|");
+  const row = entryId && connId === conn.id ? await lockedRow(tx, conn, entryId) : null;
+  const content = contentOfGoogle(item);
+  const [paired] =
+    row && content && occurrence !== undefined && !(await reserved(tx, conn, item.id))
+      ? await tx
+          .insert(googleCalendarPairs)
+          .values({
+            connectionId: conn.id,
+            entryId: row.id,
+            occurrence,
+            googleId: item.id,
+            origin: "here",
+            hash: hashOf(content),
+            start: new Date(occurrence || row.start),
+            seenAt: scan,
+          })
+          .onConflictDoNothing()
+          .returning({ id: googleCalendarPairs.googleId })
+      : [];
+  if (!paired) await reserve(tx, deps, conn, item.id);
 }
 
 /**
@@ -994,12 +1059,15 @@ async function applyLocked(
   item: GoogleEvent,
   scan: Date | null,
 ): Promise<Announce> {
-  const ours = item.extendedProperties?.private?.origin === markerOf(conn);
+  const origin = item.extendedProperties?.private?.origin;
+  // A copy Vanr placed for another workspace or person (the same Google account linked there): never an event here.
+  const ours = origin === markerOf(conn);
+  if (origin && !ours) return;
   const seen = await pairByGoogleId({ ...deps, db: tx }, conn.id, item.id);
   const { row, link } = seen ? await lockedPairOf(tx, conn, seen) : { row: null, link: null };
   // Its pair went while the event's lock was awaited: the next read sees the item again.
   if (seen && !link) return;
-  if (ours && !link) return adopt(tx, conn, item, scan);
+  if (ours && !link) return adopt(deps, tx, conn, item, scan);
   if (item.status === "cancelled") return link ? goneThere(deps, tx, conn, link, row) : undefined;
   if (link && scan) await tx.update(googleCalendarPairs).set({ seenAt: scan }).where(pairWhere(link));
   const content = contentOfGoogle(item);
@@ -1010,10 +1078,7 @@ async function applyLocked(
     const follows = !!row && followsGoogle(row, link, conn.userId);
     // Deleted here: the reconciliation deletes it there. The one here rules: the pair keeps the content from there,
     // and the reconciliation sees the difference and redoes it.
-    await tx
-      .update(googleCalendarPairs)
-      .set({ hash, ...(row && !follows && link.origin === "google" ? { ruledHere: true } : {}) })
-      .where(pairWhere(link));
+    await tx.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
     if (!row || !follows) return;
     const [updated] = await tx
       .update(calendarEntries)
@@ -1116,8 +1181,8 @@ const notThere = (err: unknown) => err instanceof GoogleError && (err.status ===
 
 /**
  * Sends the copy with its id. 409: an event already has it (another round, a crash before the pair). It is taken,
- * with the content from here, only when it carries this link's mark for this occurrence; otherwise, or when Google
- * won't let it be changed (deleted for good), a new one goes with an id Google gives.
+ * with the content from here, only when it carries this link's mark for this occurrence and isn't on its way out;
+ * otherwise, or when Google won't let it be changed (deleted for good), a new one goes with an id Google gives.
  */
 async function sendCopy(
   api: GoogleCalendarApi,
@@ -1125,6 +1190,7 @@ async function sendCopy(
   id: string,
   e: GoogleEventInput,
   keep: () => Promise<void>,
+  leaving: () => Promise<boolean>,
 ) {
   try {
     return (await api.insert(token, e, id)).id;
@@ -1137,7 +1203,13 @@ async function sendCopy(
   const mark = there?.extendedProperties?.private;
   // Checked again before each write: another round may have taken over while Google answered.
   await keep();
-  if (there && there.status !== "cancelled" && mark?.origin === e.origin && mark?.entry === e.entry) {
+  if (
+    there &&
+    there.status !== "cancelled" &&
+    mark?.origin === e.origin &&
+    mark?.entry === e.entry &&
+    !(await leaving())
+  ) {
     try {
       await api.patch(token, id, e);
       return id;
@@ -1154,7 +1226,8 @@ async function sendCopy(
  * what changed here changes there; what left here (deleted, no longer seen, a shortened series) leaves there. An
  * event already linked stays in step wherever it moves, inside the window or not (one moved past it, or one from
  * Google further ahead than the window). What passed behind the window and was deleted here stays there as it was.
- * An event that came from Google and was edited here goes back without the copy mark.
+ * An event that came from Google and was edited or deleted here goes back without the copy mark, only when the last
+ * change was its person's own.
  */
 async function push(deps: AppDeps, round: Round, token: string) {
   const { db } = deps;
@@ -1180,6 +1253,7 @@ async function push(deps: AppDeps, round: Round, token: string) {
     const content = contentHere(e);
     const hash = hashOf(content);
     if (link?.hash === hash) return true;
+    if (link?.origin === "google" && !(await lastChangeBy(db, row.id, conn.userId))) return true;
     if (writes >= GOOGLE_LIMITS.writes) return false;
     writes++;
     await keep();
@@ -1207,12 +1281,14 @@ async function push(deps: AppDeps, round: Round, token: string) {
       }
       return true;
     }
+    const own = copyIdOf(deps.config.authSecret, conn.id, row.id, occurrence);
     const id = await sendCopy(
       api,
       token,
-      copyIdOf(deps.config.authSecret, conn.id, row.id, occurrence),
+      own,
       toGoogle(content, markerOf(conn), copyMark(conn, row.id, occurrence)),
       keep,
+      () => reserved(db, conn, own),
     );
     try {
       await keep();
@@ -1236,6 +1312,13 @@ async function push(deps: AppDeps, round: Round, token: string) {
       // Unlinked (or the person removed) while the copy was on its way: nothing would ever remove it, so it goes now.
       if (!(await linkAlive(deps, conn)))
         await api.remove(token, id).catch((e) => log.warn("google_calendar.remove_failed", { err: e }));
+      // Lost the lease with a copy under an id Google chose: no later round finds it by its id, so unless a round
+      // already took it (under the event's lock, as `adopt` does), it joins the removals.
+      else if (id !== own)
+        await db.transaction(async (tx) => {
+          await lockedRow(tx, conn, row.id);
+          if (!(await pairByGoogleId({ ...deps, db: tx }, conn.id, id))) await reserve(tx, deps, conn, id);
+        });
       throw err;
     }
     return true;
@@ -1257,8 +1340,11 @@ async function push(deps: AppDeps, round: Round, token: string) {
       continue;
     }
     if (l.origin === "here" && l.start < from) continue;
-    // It came from there and still exists here: it stays.
-    if (l.origin === "google" && row) continue;
+    // It came from there and still exists here: it stays. Deleted here by someone else: it stays there too.
+    if (l.origin === "google" && (row || !(await lastChangeBy(db, l.entryId, conn.userId)))) {
+      if (!row) await db.delete(googleCalendarPairs).where(pairWhere(l));
+      continue;
+    }
     if (writes >= GOOGLE_LIMITS.writes) return;
     writes++;
     await keep();
