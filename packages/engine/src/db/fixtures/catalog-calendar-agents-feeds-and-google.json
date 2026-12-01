@@ -579,7 +579,7 @@
       "collation": null
     },
     {
-      "table": "google_calendar_pairs",
+      "table": "calendar_entries",
       "name": "ruled_here",
       "type": "boolean",
       "notNull": true,
@@ -931,8 +931,8 @@
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
     },
     {
-      "table": "google_calendar_pairs",
-      "name": "google_calendar_pairs_ruled_here_not_null",
+      "table": "calendar_entries",
+      "name": "calendar_entries_ruled_here_not_null",
       "type": "n",
       "definition": "NOT NULL ruled_here"
     }
