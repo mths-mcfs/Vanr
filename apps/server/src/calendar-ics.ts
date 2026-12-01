@@ -334,8 +334,8 @@ const missed = (error: string) =>
 /**
  * Whose outside calendars can't vouch for their time until `to`: one with no complete read since it was added or
  * since a read found events it couldn't keep, or whose last complete read doesn't reach that far; or a Google
- * Calendar whose full read hasn't reached its end (the first one, or one after a 410) or whose import doesn't reach
- * `to` yet. Their free time there isn't known.
+ * Calendar whose read stopped before its last page (a full one, the first or after a 410, or an incremental one at
+ * the page cap) or whose import doesn't reach `to` yet. Their free time there isn't known.
  */
 export async function unreadOutside(
   deps: AppDeps,
@@ -366,6 +366,7 @@ export async function unreadOutside(
         inArray(googleCalendarConnections.userId, [...userIds]),
         or(
           isNotNull(googleCalendarConnections.fullScanAt),
+          isNotNull(googleCalendarConnections.pageToken),
           isNull(googleCalendarConnections.importedUntil),
           lt(googleCalendarConnections.importedUntil, to),
         ),

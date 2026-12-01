@@ -1059,10 +1059,12 @@ async function applyLocked(
   item: GoogleEvent,
   scan: Date | null,
 ): Promise<Announce> {
-  const origin = item.extendedProperties?.private?.origin;
-  // A copy Vanr placed for another workspace or person (the same Google account linked there): never an event here.
-  const ours = origin === markerOf(conn);
-  if (origin && !ours) return;
+  const mark = item.extendedProperties?.private;
+  const ours = mark?.origin === markerOf(conn);
+  // A copy Vanr placed for another workspace or person (the same Google account linked there) is never an event
+  // here. It carries Vanr's mark: a 32-hex `origin` and an `entry|occurrence|link`. Another app's `origin` is an
+  // ordinary event.
+  if (!ours && /^[0-9a-f]{32}$/.test(mark?.origin ?? "") && mark?.entry?.split("|").length === 3) return;
   const seen = await pairByGoogleId({ ...deps, db: tx }, conn.id, item.id);
   const { row, link } = seen ? await lockedPairOf(tx, conn, seen) : { row: null, link: null };
   // Its pair went while the event's lock was awaited: the next read sees the item again.
@@ -1340,11 +1342,9 @@ async function push(deps: AppDeps, round: Round, token: string) {
       continue;
     }
     if (l.origin === "here" && l.start < from) continue;
-    // It came from there and still exists here: it stays. Deleted here by someone else: it stays there too.
-    if (l.origin === "google" && (row || !(await lastChangeBy(db, l.entryId, conn.userId)))) {
-      if (!row) await db.delete(googleCalendarPairs).where(pairWhere(l));
-      continue;
-    }
+    // It came from there and still exists here: it stays. Deleted here by someone else: it stays there too, and its
+    // pair stays, so a full read doesn't bring the original back as a new event.
+    if (l.origin === "google" && (row || !(await lastChangeBy(db, l.entryId, conn.userId)))) continue;
     if (writes >= GOOGLE_LIMITS.writes) return;
     writes++;
     await keep();

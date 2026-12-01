@@ -1881,6 +1881,12 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     ok(await sync(ana, w));
     expect(google.events.get(there)?.summary).toBe("Client call (final)");
     expect(google.events.get(there)?.status).not.toBe("cancelled");
+    // A full read (the read token expired) sees the original again: it doesn't come back as a new event here.
+    google.gone = true;
+    ok(await sync(ana, w));
+    await settle();
+    expect(await titles(ana, w)).toEqual([]);
+    expect(google.events.get(there)?.status).not.toBe("cancelled");
   }, 60_000);
 
   test("the free-time search doesn't trust a first Google read that still has pages left", async () => {
@@ -1901,6 +1907,17 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       ok(await sync(ana, w));
       const seen = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
       expect(seen.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
+      // An incremental read stopped at the page cap: the meeting on its next page isn't known yet either.
+      google.put({ summary: "Far 3", start: { dateTime: hour(9, 6) }, end: { dateTime: hour(10, 6) } });
+      google.put({ summary: "Far 4", start: { dateTime: hour(11, 6) }, end: { dateTime: hour(12, 6) } });
+      google.put({ summary: "Review", start: { dateTime: hour(14, 0) }, end: { dateTime: hour(16, 0) } });
+      ok(await sync(ana, w));
+      expect(await titles(ana, w)).not.toContain("Review");
+      const capped = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(capped.content).toContain("hasn't been read in full");
+      ok(await sync(ana, w));
+      const after = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(after.content.split("\n")[0]).toContain("(2026-11-02T16:00:00.000Z)");
     } finally {
       GOOGLE_LIMITS.pages = pages;
     }
@@ -1911,6 +1928,13 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const { workspaceId: other } = await seedWorkspace(server, ana, "Elsewhere");
     await connect(ana, workspaceId);
     await connect(ana, other);
+    // Another app's own mark is an ordinary event: it comes in.
+    google.put({
+      summary: "Client follow-up",
+      start: { dateTime: hour(10, 3) },
+      end: { dateTime: hour(11, 3) },
+      extendedProperties: { private: { origin: "crm" } },
+    });
     await createEvent(beto, w, {
       title: "Acquisition talk",
       description: "price is 40M",
@@ -1923,7 +1947,7 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     ok(await sync(ana, ws(other)));
     ok(await sync(ana, w));
     await settle();
-    expect(await titles(ana, ws(other))).toEqual([]);
+    expect(await titles(ana, ws(other))).toEqual(["Client follow-up"]);
     expect(google.byTitle("Acquisition talk")).toHaveLength(1);
   }, 60_000);
 });
