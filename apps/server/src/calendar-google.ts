@@ -1441,7 +1441,9 @@ async function push(deps: AppDeps, round: Round, token: string) {
     writes++;
     await keep();
     try {
-      await api.update(token, link.googleId, fieldsOf(p.pending));
+      const fields = fieldsOf(p.pending);
+      const sent = fields.start && fields.end ? fields : await fitting(link.googleId, fields);
+      if (Object.keys(sent).length > 0) await api.update(token, link.googleId, sent);
     } catch (err) {
       if (!notThere(err)) throw err;
       await db.delete(googleCalendarPairs).where(pairWhere(link));
@@ -1452,6 +1454,23 @@ async function push(deps: AppDeps, round: Round, token: string) {
       .set({ pending: null })
       .where(and(pairWhere(link), sql`${googleCalendarPairs.pending} = ${JSON.stringify(p.pending)}::jsonb`));
     return true;
+  };
+  /**
+   * One end of the time alone has to fit the other end Google holds (the same form, and the start first). One that
+   * doesn't stays here: the other end isn't taken from here, where it can be a teammate's change (A36), and a write
+   * Google refuses would be tried again every round.
+   */
+  const fitting = async (googleId: string, fields: GoogleEventFields): Promise<GoogleEventFields> => {
+    const mine = fields.start ?? fields.end;
+    if (!mine) return fields;
+    const there = await api.get(token, googleId);
+    const other = fields.start ? there?.end : there?.start;
+    const at = (w: { date?: string; dateTime?: string }) =>
+      Date.parse(w.date ? `${w.date}T00:00:00Z` : (w.dateTime ?? ""));
+    const [first, last] = fields.start ? [mine, other] : [other, mine];
+    const fits = !!first && !!last && "date" in mine === !!other?.date && at(first) < at(last);
+    const { start: _start, end: _end, ...rest } = fields;
+    return fits ? fields : rest;
   };
   /** One occurrence in step: false once the round's writes ran out. */
   const reconcile = async (row: EventRow, e: CalendarEvent): Promise<boolean> => {

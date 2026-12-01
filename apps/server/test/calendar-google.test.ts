@@ -217,6 +217,11 @@ class FakeGoogle {
       if (e.status === "cancelled" && (method !== "PATCH" || this.deletedPatch === "gone"))
         return json(404, { error: "not found" });
       if (method === "PATCH") {
+        // As Google: both ends of the same form, the start first.
+        const next = { ...e, ...JSON.parse(body) };
+        const at = (w: When) => Date.parse(w.dateTime ?? `${w.date}T00:00:00Z`);
+        if (!next.start.date !== !next.end.date || at(next.start) >= at(next.end))
+          return json(400, { error: "invalid time range" });
         this.patches.push({ id: e.id, body: JSON.parse(body) });
         this.edit(e.id, JSON.parse(body));
         return json(200, { id: e.id });
@@ -2037,6 +2042,36 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     await settle();
     ok(await sync(ana, w));
     expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
+    // An end alone that doesn't fit the start Google holds stays here, and the sync goes on: Beto moves the start
+    // to 6:00, then Ana moves the end to 8:00, before Google's 9:00 start.
+    await updateEvent(beto, w, call.id, { start: hour(6, 2), end: hour(11, 2) });
+    await settle();
+    await updateEvent(ana, w, call.id, { end: hour(8, 2) });
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
+    // Beto makes it a whole day, then Ana moves its last day: a date can't sit beside Google's time.
+    await updateEvent(beto, w, call.id, {
+      allDay: true,
+      start: "2026-11-04T00:00:00.000Z",
+      end: "2026-11-05T00:00:00.000Z",
+      timezone: "UTC",
+    });
+    await settle();
+    await updateEvent(ana, w, call.id, {
+      allDay: true,
+      start: "2026-11-04T00:00:00.000Z",
+      end: "2026-11-06T00:00:00.000Z",
+      timezone: "UTC",
+    });
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
+    // The sync isn't stuck: Ana's next rename goes.
+    await updateEvent(ana, w, call.id, { title: "Still in sync" });
+    await settle();
+    expect(google.events.get(there)?.summary).toBe("Still in sync");
+    expect((await connection(workspaceId, ana.user.id)).error).toBe(null);
   }, 60_000);
 
   test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {
