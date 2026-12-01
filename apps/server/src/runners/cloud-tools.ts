@@ -199,6 +199,8 @@ const executeCode = defineStored(
     plan: (ctx, input) => commandPlan(ctx, input, CLOUD_SANDBOXED),
     async run(ctx, input) {
       await gated(ctx, "execute_code", input.command);
+      // Read again after an assignment's approval wait: the admin may have turned the cloud off during it.
+      await onCloud(ctx);
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
       const data = await call(
@@ -207,7 +209,8 @@ const executeCode = defineStored(
         { command: input.command, cwd: input.cwd, timeoutSeconds, pty: TERMINAL_SIZE },
         { timeoutMs: timeoutSeconds * 1000, stream: true },
       );
-      return { content: execText(data), isError: data.exitCode !== 0 };
+      // It reached the machine: a failing command may have changed files, so a routine's key stays.
+      return { content: execText(data), isError: data.exitCode !== 0, reached: true };
     },
   }),
 );
@@ -481,15 +484,19 @@ const screenTool = define(
       };
     },
     async run(ctx, input) {
-      // Read again at the moment it runs: an action approved after the workspace turned the screen off doesn't run.
+      // In an assignment, its autonomy decides whether changing the screen goes on its own or waits for a person.
+      if (!LOOK_ACTIONS.includes(input.action)) {
+        await gated(ctx, "computer", screenSummary(input));
+        await onCloud(ctx);
+      }
+      // Read again at the moment it runs, after any approval: an action approved after the workspace turned the
+      // screen off doesn't run.
       const [policy] = await ctx.deps.db
         .select({ cloudScreen: sandboxPolicies.cloudScreen })
         .from(sandboxPolicies)
         .where(eq(sandboxPolicies.workspaceId, ctx.workspaceId));
       if (!policy?.cloudScreen)
         throw new ToolInputError("Screen control is turned off in this workspace. Tell the person.");
-      // In an assignment, its autonomy decides whether changing the screen goes on its own or waits for a person.
-      if (!LOOK_ACTIONS.includes(input.action)) await gated(ctx, "computer", screenSummary(input));
       const out = await cloudScreen(ctx.deps, {
         workspaceId: ctx.workspaceId,
         agentId: ctx.agent.id,

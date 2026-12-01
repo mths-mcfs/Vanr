@@ -8,18 +8,20 @@ import { newId } from "@vanr/engine/ids";
 import { COMPUTER_HALTED, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelContent, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
+import { createAssignment, wake } from "../src/assignments/engine";
 import { postMessage } from "../src/messages";
 import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
 import { pngSize } from "../src/runners/cloud-provider";
+import { cloudToolsFor } from "../src/runners/cloud-tools";
 import type { RunningServer } from "../src/server";
 import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
-import { channelRow, seedAgent } from "./tool-run";
+import { channelRow, seedAgent, toolRun } from "./tool-run";
 
-const { agentEnvironments, cloudUsage, messages, runEvents, runs } = schema;
+const { agentEnvironments, assignmentCommands, cloudUsage, effectKeys, messages, runEvents, runs } = schema;
 const MIN = 60_000;
 let clock = Date.parse("2026-10-22T10:00:00.000Z");
 const cloud = new FakeCloud(() => clock);
@@ -614,6 +616,103 @@ describe("the cloud environment, review attacks", () => {
       // The short op that came during the long one didn't move the pause closer.
       expect(cloud.vms.get(id)?.pauseAt).toBeGreaterThanOrEqual(clock + 30 * MIN);
       await long;
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "round 10: a command or a screen action approved in an assignment after the admin turned it off doesn't run",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudScreen: true });
+      await t.toCloud();
+      const row = await createAssignment(server.deps, {
+        workspaceId: t.workspaceId,
+        agentId: t.lia.id,
+        agentHandle: t.lia.handle,
+        channelId: t.general,
+        ownerId: t.ana.user.id,
+        title: "Tidy up",
+        goal: "The house is tidy",
+        executor: "agent",
+        runnerId: null,
+        commandPolicy: "always",
+        plan: ["Kitchen"],
+      });
+      const tools = await cloudToolsFor({ deps: server.deps, agent: t.lia });
+      const run = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent: t.lia,
+        channelId: t.general,
+        asker: t.ana,
+        tools,
+      });
+      const seen = new Set<string>();
+      /** The tool waits for the assignment's approval; the admin changes the settings; then a person allows it. */
+      const allowedAfter = async (tool: string, input: unknown, change: object) => {
+        const before = cloud.log.length;
+        const out = run.call(tool, input, { threadId: row.threadId });
+        let id = "";
+        await waitFor(async () => {
+          const pending = await server.deps.db
+            .select({ id: assignmentCommands.id })
+            .from(assignmentCommands)
+            .where(and(eq(assignmentCommands.assignmentId, row.id), eq(assignmentCommands.state, "pending")));
+          id = pending.find((c) => !seen.has(c.id))?.id ?? "";
+          return id !== "";
+        });
+        seen.add(id);
+        expect((await t.settings(change)).status).toBe(200);
+        expect(wake(id, "allowed")).toBe(true);
+        return { ...(await out), log: cloud.log.slice(before) };
+      };
+      const screen = await allowedAfter(
+        "computer",
+        { action: "left_click", coordinate: [10, 20] },
+        { cloudScreen: false },
+      );
+      expect(screen).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("Screen control is turned off"),
+      });
+      expect(screen.log.filter((l) => l.startsWith("screen left_click"))).toEqual([]);
+      await t.settings({ cloudScreen: true });
+      const exec = await allowedAfter("execute_code", { command: "echo ran-after-off" }, { enabled: false });
+      expect(exec).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("Cloud environments are turned off"),
+      });
+      expect(exec.log.filter((l) => l.startsWith("exec "))).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "round 10: a routine's cloud command that ran and failed keeps its key, so the retry doesn't run it again",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const tools = await cloudToolsFor({ deps: server.deps, agent: t.lia });
+      const run = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent: t.lia,
+        channelId: t.general,
+        tools,
+      });
+      const effectKey = `routine:${newId("rr")}`;
+      const input = { command: "echo x >> once.txt; exit 1" };
+      const first = await run.call("execute_code", input, { effectKey });
+      expect(first).toMatchObject({ isError: true, content: expect.stringContaining("exit code: 1") });
+      const before = execCount();
+      const retry = await run.call("execute_code", input, { effectKey });
+      expect(retry).toMatchObject({ isError: true, content: expect.stringContaining("Not repeated") });
+      expect(execCount()).toBe(before);
+      const keys = await server.deps.db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.workspaceId, t.workspaceId));
+      expect(keys.map((k) => k.status)).toEqual(["failed"]);
     },
     SERVER_TEST_MS,
   );

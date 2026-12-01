@@ -294,6 +294,8 @@ export interface ToolResult {
   images?: ToolImage[];
   /** What the call read from outside, found only when it ran (a search that brought an email): raises the flag. */
   reads?: RiskReason[];
+  /** An error that came back from the outside service (a command that ran and failed): its effect key stays. */
+  reached?: boolean;
 }
 
 /** What `runTool` returns: always with `isError`. */
@@ -1214,7 +1216,10 @@ export async function runTool(
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
           };
-    if (typeof out !== "string") for (const r of out.reads ?? []) ctx.risk.raise(r);
+    if (typeof out !== "string") {
+      for (const r of out.reads ?? []) ctx.risk.raise(r);
+      reached = out.reached === true;
+    }
   } catch (caught) {
     ctx.risk.record(call);
     for (const r of plan.reads) ctx.risk.raise(r);
