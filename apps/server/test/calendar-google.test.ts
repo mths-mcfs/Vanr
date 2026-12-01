@@ -2014,6 +2014,39 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(google.byTitle("Acquisition talk")).toHaveLength(1);
   }, 60_000);
 
+  test("A39: an import shared and then deleted while a round is under way keeps its Google original", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-a39race@gmail.test");
+    // Further ahead than the copies' window: the round meets it only in its pairs, read before the share.
+    const there = google.put({
+      summary: "Offsite",
+      start: { dateTime: hour(9, 200) },
+      end: { dateTime: hour(10, 200) },
+    });
+    await connect(ana, workspaceId);
+    const notes = await createEvent(ana, w, {
+      title: "Notes",
+      start: hour(14, 2),
+      end: hour(15, 2),
+      participants: [{ type: "person", id: ana.user.id }],
+    });
+    await settle();
+    const offsite = await entry(workspaceId, "Offsite");
+    // The round holds on its copy patch, after it read the pairs; meanwhile Ana shares the import, then deletes it.
+    const held = holdNextPatch();
+    try {
+      await updateEvent(ana, w, notes.id, { title: "Notes (final)" });
+      await held.atPatch;
+      await updateEvent(ana, w, offsite.id, { participants: both(ana, beto) });
+      await removeEvent(ana, w, offsite.id);
+    } finally {
+      held.release();
+    }
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)?.status).not.toBe("cancelled");
+    expect(google.events.get(there)?.summary).toBe("Offsite");
+  }, 60_000);
+
   test("Google busy times follow Google: what Google saved after Vanr's write, an all-day event's own zone, and Free", async () => {
     const { ana, workspaceId, w } = await team("ana-busyfollow@gmail.test");
     await server.deps.db

@@ -1331,6 +1331,14 @@ async function push(deps: AppDeps, round: Round, token: string) {
     await reserve(db, deps, conn, googleId);
     await removeReserved(deps, conn, token);
   };
+  /** The import's pair as it is now: frozen, or gone meanwhile. */
+  const frozenNow = async (l: Pair) => {
+    const [now] = await db
+      .select({ frozen: googleCalendarPairs.frozen })
+      .from(googleCalendarPairs)
+      .where(pairWhere(l));
+    return now?.frozen ?? true;
+  };
   /** After Vanr writes to the person's own Google event, its busy time is the one Google confirmed. */
   const busyFrom = (saved: GoogleEvent) =>
     db.transaction(async (tx) => {
@@ -1434,8 +1442,9 @@ async function push(deps: AppDeps, round: Round, token: string) {
     }
     if (l.origin === "here" && l.start < from) continue;
     // It came from there and still exists here: it stays. Deleted here once shared in Vanr: it stays there too, and
-    // its pair stays, so a full read doesn't bring the original back as a new event (A39).
-    if (l.origin === "google" && (row || l.frozen)) continue;
+    // its pair stays, so a full read doesn't bring the original back as a new event (A39). The pair is read again
+    // after the event: a share made during this round committed before the delete that followed it.
+    if (l.origin === "google" && (row || (await frozenNow(l)))) continue;
     if (writes >= GOOGLE_LIMITS.writes) return;
     writes++;
     await keep();
