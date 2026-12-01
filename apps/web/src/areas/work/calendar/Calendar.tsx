@@ -1,10 +1,10 @@
 // The calendar shared by people and their agents: a day by the hour, a week of day columns, a month, or a
 // two-week agenda. Each
 // day shows people's things first (events, busy time from their other calendars, due issues) and then, under an
-// "Agents" rule in each agent's own color, what the agents will do: routine runs with their cost and "skip this
-// run", open sessions, the issues an agent carries. The agents' proposals wait above. An event moves to another
-// day, or in the day view to another hour, by dragging it (with an Undo); its dialog sets the exact time and keeps
-// its history. The calendar is read on opening, on every
+// "Agents" rule, one lane per agent in its own color, what the agents will do: routine runs with their cost and
+// "skip this run", open sessions, the issues an agent carries. The agents' proposals wait above. In the day view an
+// empty hour opens a new event at that hour. An event moves to another day, or in the day view to another hour, by
+// dragging it (with an Undo); its dialog sets the exact time and keeps its history. The calendar is read on opening, on every
 // change pushed to the page, and every minute.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
@@ -28,6 +28,7 @@ import {
   draggable,
   type Entry,
   hoursOf,
+  lanesOf,
   movedTo,
   rangeOf,
   stepOf,
@@ -62,15 +63,15 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   const [view, setView] = useState<View>("week");
   const [who, setWho] = useState<Who>("all");
   const [anchor, setAnchor] = useState(() => new Date(clock.now()));
-  const [creatingOn, setCreatingOn] = useState<Date | null>(null);
+  const [creating, setCreating] = useState<{ day: Date; at?: Date } | null>(null);
   const [open, setOpen] = useState<CalendarEvent | null>(null);
   const [run, setRun] = useState<CalendarRoutineRun | null>(null);
   const [connecting, setConnecting] = useState(false);
   // The button that opened the new-event form gets the focus back when it closes.
   const opener = useRef<HTMLElement | null>(null);
-  const create = (day: Date) => {
+  const create = (day: Date, at?: Date) => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setCreatingOn(day);
+    setCreating(at === undefined ? { day } : { day, at });
   };
   useDocumentTitle(shell("route.calendar"));
   useGoogleReturn(workspaceId);
@@ -196,11 +197,12 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
       {header}
       {toolbar}
       {body}
-      {creatingOn !== null && (
+      {creating !== null && (
         <EventFormDialog
           workspaceId={workspaceId}
-          day={creatingOn}
-          onClose={() => setCreatingOn(null)}
+          day={creating.day}
+          {...(creating.at !== undefined && { at: creating.at })}
+          onClose={() => setCreating(null)}
           returnFocus={() => opener.current?.focus()}
         />
       )}
@@ -283,8 +285,13 @@ function useMove(workspaceId: string) {
     if (to.start === event.start) return;
     const back = { start: event.start, end: event.end };
     update.mutate(
-      // Only while it is still where this screen shows it: a move someone made meanwhile stays.
-      { workspaceId, eventId: event.id, body: { ...to, ifStart: event.start, ifEnd: event.end } },
+      // Only while it is still single and where this screen shows it: a move someone made meanwhile stays, and one
+      // that became a series meanwhile isn't moved whole.
+      {
+        workspaceId,
+        eventId: event.id,
+        body: { ...to, ifStart: event.start, ifEnd: event.end, ifSingle: true },
+      },
       {
         onSuccess: () =>
           toast.push({
@@ -304,7 +311,11 @@ function useMove(workspaceId: string) {
               onAction: () =>
                 update.mutate(
                   // Only while it is still where this move put it: a later move by someone else stays.
-                  { workspaceId, eventId: event.id, body: { ...back, ifStart: to.start, ifEnd: to.end } },
+                  {
+                    workspaceId,
+                    eventId: event.id,
+                    body: { ...back, ifStart: to.start, ifEnd: to.end, ifSingle: true },
+                  },
                   { onSuccess: () => outcome.done(t("cal.movedBack", { title: event.title })) },
                 ),
             },
@@ -322,7 +333,8 @@ interface ViewProps {
   today: string;
   onOpen: (event: CalendarEvent) => void;
   onRun: (run: CalendarRoutineRun) => void;
-  onCreate: (day: Date) => void;
+  /** A new event on a day, or at an hour of it. */
+  onCreate: (day: Date, at?: Date) => void;
   onMove: (event: CalendarEvent, day: Date, hour?: number) => void;
 }
 
@@ -405,19 +417,14 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
               onRun={onRun}
               drag={drag}
             />
-            {agents.length > 0 && (
-              <div className="work-day__agents">
-                <h3 className="work-day__rule">{t("cal.agents")}</h3>
-                <Entries
-                  workspaceId={workspaceId}
-                  entries={agents}
-                  tones={tones}
-                  onOpen={onOpen}
-                  onRun={onRun}
-                  drag={drag}
-                />
-              </div>
-            )}
+            <AgentLanes
+              workspaceId={workspaceId}
+              entries={agents}
+              tones={tones}
+              onOpen={onOpen}
+              onRun={onRun}
+              drag={drag}
+            />
           </section>
         );
       })}
@@ -440,7 +447,9 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
     day,
   );
   const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
-  const { whole, hours } = hoursOf(parts.get(key) ?? { people: [], agents: [] });
+  const { people, agents } = parts.get(key) ?? { people: [], agents: [] };
+  // People's things by the hour; the agents' in their lanes below.
+  const { whole, hours } = hoursOf({ people, agents: [] });
   const drag = {
     can: (event: CalendarEvent) => draggable(event) && mayEdit(event),
     start: (event: CalendarEvent) => {
@@ -470,7 +479,8 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
       <Entries workspaceId={workspaceId} entries={whole} tones={tones} onOpen={onOpen} onRun={onRun} />
       <div className="work-dayview__hours">
         {HOURS.map((hour) => {
-          const at = time.format(new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour));
+          const slot = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour);
+          const at = time.format(slot);
           return (
             // biome-ignore lint/a11y/useSemanticElements: an hour is a drop target, not a form's fieldset.
             <div
@@ -493,9 +503,14 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
                 if (moving !== null) onMove(moving, day, hour);
               }}
             >
-              <span className="work-dayview__time" aria-hidden="true">
+              <button
+                type="button"
+                className="work-dayview__time"
+                aria-label={t("cal.addAt", { time: at })}
+                onClick={() => onCreate(day, slot)}
+              >
                 {at}
-              </span>
+              </button>
               <Entries
                 workspaceId={workspaceId}
                 entries={hours.get(hour) ?? []}
@@ -508,7 +523,62 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
           );
         })}
       </div>
+      <AgentLanes
+        workspaceId={workspaceId}
+        entries={agents}
+        tones={tones}
+        onOpen={onOpen}
+        onRun={onRun}
+        drag={drag}
+      />
     </section>
+  );
+}
+
+/** The agents' part of a day: one lane per agent, under its name and in its color. */
+function AgentLanes({
+  workspaceId,
+  entries,
+  tones,
+  onOpen,
+  onRun,
+  drag,
+}: {
+  workspaceId: string;
+  entries: Entry[];
+  tones: Tones;
+  onOpen: (event: CalendarEvent) => void;
+  onRun: (run: CalendarRoutineRun) => void;
+  drag?: { can: (event: CalendarEvent) => boolean; start: (event: CalendarEvent) => void; end: () => void };
+}) {
+  const t = useMessages("work");
+  const actors = useActors(workspaceId);
+  if (entries.length === 0) return null;
+  return (
+    <div className="work-day__agents">
+      <h3 className="work-day__rule">{t("cal.agents")}</h3>
+      {lanesOf(entries).map((lane) => {
+        const name = lane.doer === null ? "" : actors.name(lane.doer);
+        return (
+          <section
+            key={lane.key}
+            className="work-lane"
+            aria-label={name}
+            data-tone={lane.doer?.type === "agent" ? tones(lane.doer.id) : undefined}
+          >
+            <h4 className="work-lane__name">{name}</h4>
+            <Entries
+              workspaceId={workspaceId}
+              entries={lane.entries}
+              tones={tones}
+              onOpen={onOpen}
+              onRun={onRun}
+              {...(drag !== undefined && { drag })}
+            />
+          </section>
+        );
+      })}
+    </div>
   );
 }
 
@@ -636,18 +706,13 @@ function Agenda({ workspaceId, days, parts, tones, today, onOpen, onRun }: ViewP
           >
             <h2 className="work-agenda__name">{dayName.format(startOfDay(day))}</h2>
             <Entries workspaceId={workspaceId} entries={people} tones={tones} onOpen={onOpen} onRun={onRun} />
-            {agents.length > 0 && (
-              <div className="work-day__agents">
-                <h3 className="work-day__rule">{t("cal.agents")}</h3>
-                <Entries
-                  workspaceId={workspaceId}
-                  entries={agents}
-                  tones={tones}
-                  onOpen={onOpen}
-                  onRun={onRun}
-                />
-              </div>
-            )}
+            <AgentLanes
+              workspaceId={workspaceId}
+              entries={agents}
+              tones={tones}
+              onOpen={onOpen}
+              onRun={onRun}
+            />
           </section>
         );
       })}

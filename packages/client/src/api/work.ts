@@ -145,7 +145,7 @@ export const work = {
     "PATCH",
     "/api/v1/workspaces/:workspaceId/calendar/events/:eventId",
     C.CalendarEvent,
-  ).body<Partial<CalendarEventBody> & SeriesScope & { ifStart?: string; ifEnd?: string }>(),
+  ).body<Partial<CalendarEventBody> & SeriesScope & { ifStart?: string; ifEnd?: string; ifSingle?: true }>(),
   deleteCalendarEvent: e(
     "DELETE",
     "/api/v1/workspaces/:workspaceId/calendar/events/:eventId",

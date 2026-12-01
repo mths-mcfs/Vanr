@@ -1,7 +1,8 @@
 // An event's form, new or to change: its title, when (a time span, or whole days), whether it repeats (every day,
 // every weekday, every week on its first day, or in the person's own words, in the browser's time zone), where,
-// and notes. A new one starts at 10:00 for an hour on the day it was opened from. In a series the person picks
-// which part the change reaches, as for a deletion.
+// and notes. A new one starts at the slot it was opened from, or at 10:00 on that day, for an hour; a time in the
+// person's words moves it there. In a series the person picks which part the change reaches, as for a deletion.
+// A change sends only what the person touched.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, RecurrenceRule } from "@vanr/contract";
 import {
@@ -18,7 +19,7 @@ import {
   SelectItem,
   Textarea,
 } from "@vanr/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../issues/shared.tsx";
@@ -72,6 +73,7 @@ const wholeDays = (event: CalendarEvent) => ({
 export function EventFormDialog({
   workspaceId,
   day,
+  at,
   event,
   onClose,
   returnFocus,
@@ -79,6 +81,8 @@ export function EventFormDialog({
   workspaceId: string;
   /** The day a new event opens on. */
   day?: Date;
+  /** The slot a new event opens at (an empty hour clicked). */
+  at?: Date;
   /** The occurrence to change; without it the form makes a new event. */
   event?: CalendarEvent;
   onClose: () => void;
@@ -91,8 +95,8 @@ export function EventFormDialog({
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const words = useRuleWords();
-  const opened = day ?? new Date();
-  const ten = new Date(opened.getFullYear(), opened.getMonth(), opened.getDate(), 10);
+  const opened = at ?? day ?? new Date();
+  const ten = at ?? new Date(opened.getFullYear(), opened.getMonth(), opened.getDate(), 10);
   const days = event === undefined ? undefined : wholeDays(event);
   const series = event !== undefined && event.rule !== null && event.instanceStart !== null;
   const [title, setTitle] = useState(event?.title ?? "");
@@ -103,7 +107,8 @@ export function EventFormDialog({
   );
   const [firstDay, setFirstDay] = useState(days?.first ?? dayKey(opened));
   const [lastDay, setLastDay] = useState(days?.last ?? dayKey(opened));
-  const [repeats, setRepeats] = useState<Repeats>(event?.rule ? "same" : "none");
+  const initialRepeats: Repeats = event?.rule ? "same" : "none";
+  const [repeats, setRepeats] = useState<Repeats>(initialRepeats);
   const [phrase, setPhrase] = useState("");
   const [location, setLocation] = useState(event?.location ?? "");
   const [notes, setNotes] = useState(event?.description ?? "");
@@ -154,6 +159,19 @@ export function EventFormDialog({
           ? null
           : ruleFor(repeats, from, timezone);
   const waiting = repeatable && repeats === "phrase" && understood === undefined;
+  // "Every Monday at 15:00": the event moves to that time, keeping its length, so what is saved and the dates shown
+  // below are the series' real times.
+  const phraseTime = repeatable && repeats === "phrase" && !allDay ? understood?.times?.[0] : undefined;
+  useEffect(() => {
+    if (phraseTime === undefined || start.slice(11) === phraseTime) return;
+    const was = fromLocalInput(start);
+    const moved = fromLocalInput(`${start.slice(0, 10)}T${phraseTime}`);
+    if (was === undefined || moved === undefined) return;
+    const ends = fromLocalInput(end);
+    const length = ends !== undefined && ends > was ? ends.getTime() - was.getTime() : 3_600_000;
+    setStart(toLocalInput(moved));
+    setEnd(toLocalInput(new Date(moved.getTime() + length)));
+  }, [phraseTime, start, end]);
   const ready =
     title.trim() !== "" && from !== undefined && to !== undefined && !backwards && !waiting && !saving;
   const phraseWrong =
@@ -193,7 +211,12 @@ export function EventFormDialog({
       );
       return;
     }
-    // Only what moved is sent: an untouched time leaves the series where it is.
+    // Only what the person touched is sent: an untouched field leaves the event (or the series) as it is now.
+    const touched = {
+      ...(text.title !== event.title && { title: text.title }),
+      ...(text.location !== event.location && { location: text.location }),
+      ...(text.description !== event.description && { description: text.description }),
+    };
     const retimed =
       allDay !== event.allDay ||
       (allDay
@@ -204,13 +227,18 @@ export function EventFormDialog({
         workspaceId,
         eventId: event.id,
         body: {
-          ...text,
+          ...touched,
           ...(retimed && { start: from.toISOString(), end: to.toISOString(), allDay, timezone }),
-          ...(rule !== undefined && { rule }),
-          // A single event changes only while it is still where this screen saw it; a series names its part.
+          ...(rule !== undefined && repeats !== initialRepeats && { rule }),
+          // A single event changes only while it is still single and where this screen saw it; a series names its
+          // part.
           ...(series
             ? { scope, ...(event.instanceStart !== null && { instanceStart: event.instanceStart }) }
-            : { ifStart: event.start, ifEnd: event.end }),
+            : {
+                ifStart: event.start,
+                ifEnd: event.end,
+                ...(event.rule === null && { ifSingle: true as const }),
+              }),
         },
       },
       {
@@ -236,9 +264,12 @@ export function EventFormDialog({
       ? t("cal.repeat.next", {
           dates: new Intl.ListFormat(locale).format(
             nextStarts(rule, from).map((at) =>
-              new Intl.DateTimeFormat(locale, { weekday: "short", day: "numeric", month: "short" }).format(
-                at,
-              ),
+              new Intl.DateTimeFormat(locale, {
+                weekday: "short",
+                day: "numeric",
+                month: "short",
+                ...(!allDay && { hour: "numeric", minute: "2-digit" }),
+              }).format(at),
             ),
           ),
         })

@@ -67,7 +67,7 @@ export interface GoogleEventInput {
   start: { dateTime: string } | { date: string };
   end: { dateTime: string } | { date: string };
   origin: string | null;
-  /** On a copy sent from here: the entry and occurrence it is a copy of, to find it again after a reconnection. */
+  /** On a copy sent from here: the entry, occurrence and link it is a copy of, so that link finds it again. */
   entry?: string | null;
 }
 
@@ -95,6 +95,8 @@ export interface GoogleCalendarApi {
    */
   insert(token: string, e: GoogleEventInput, id?: string): Promise<{ id: string }>;
   patch(token: string, id: string, e: GoogleEventInput): Promise<void>;
+  /** The event with this id (a deleted one comes as `cancelled`); null when the calendar has none. */
+  get(token: string, id: string): Promise<GoogleEvent | null>;
   /** Deleted there (404, 410) counts as deleted. */
   remove(token: string, id: string): Promise<void>;
   watch(
@@ -211,6 +213,12 @@ export function createGoogleCalendarApi(
         body: JSON.stringify(body(e)),
       });
       if (!res.ok) await fail(res, "events.patch");
+    },
+    async get(token, id) {
+      const res = await call(`${EVENTS}/${encodeURIComponent(id)}`, { token });
+      if (res.status === 404 || res.status === 410) return null;
+      if (!res.ok) await fail(res, "events.get");
+      return googleEvent.parse(await res.json());
     },
     async remove(token, id) {
       const res = await call(`${EVENTS}/${encodeURIComponent(id)}`, { method: "DELETE", token });

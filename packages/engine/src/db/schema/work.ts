@@ -518,6 +518,8 @@ export const outsideCalendars = pgTable(
     /** The address's host, so the screen shows it without revealing the secret path. */
     host: text("host").notNull(),
     fetchedAt: ts("fetched_at"),
+    /** The last read that reached its end: the busy times kept are from then. */
+    readAt: ts("read_at"),
     error: text("error"),
     createdAt: createdAt(),
   },
@@ -568,6 +570,9 @@ export const googleCalendarConnections = pgTable(
     fullScanAt: ts("full_scan_at"),
     /** Events from Google up to this time came in; the window moving past it reads the days it adds. */
     importedUntil: ts("imported_until"),
+    /** The days the window gained, read up to here; with `backfillToken`, where that read stopped at the cap. */
+    backfillTo: ts("backfill_to"),
+    backfillToken: text("backfill_token"),
     syncingUntil: ts("syncing_until"),
     dirty: boolean("dirty").notNull().default(false),
     /** Last error (`reconnect` when Google refused the refresh token). */
@@ -605,6 +610,23 @@ export const googleCalendarPairs = pgTable(
     uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),
     uniqueIndex("google_calendar_pairs_google_uq").on(t.connectionId, t.googleId),
   ],
+);
+
+/**
+ * Copies sent from here that leave the person's Google Calendar (an unlink, or another account replacing the link):
+ * kept until Google confirms the removal. One Google refused then goes when the person links that account again.
+ */
+export const googleCalendarCleanups = pgTable(
+  "google_calendar_cleanups",
+  {
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    /** The Google account that holds the copy: only a link to that account can remove it. */
+    email: text("email").notNull(),
+    googleId: text("google_id").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("google_calendar_cleanups_uq").on(t.workspaceId, t.userId, t.email, t.googleId)],
 );
 
 // ---- Notifications ----

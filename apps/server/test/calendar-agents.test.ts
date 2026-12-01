@@ -767,6 +767,50 @@ describe("calendar with agents", () => {
   );
 
   test(
+    "the card's link fails to save: the proposal still shows to the invitees and the tool doesn't fail into a retry",
+    async () => {
+      const t = await team();
+      const { workspaceId, beto, call: tool } = t;
+      const [handle] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      const real = server.deps.db;
+      server.deps.db = new Proxy(real, {
+        get: (db, key) => {
+          if (key === "update")
+            return (table: Parameters<typeof real.update>[0]) => {
+              if (table !== schema.calendarProposals) return db.update(table);
+              return { set: () => ({ where: () => Promise.reject(new Error("the link write failed")) }) };
+            };
+          const v = Reflect.get(db, key, db);
+          return typeof v === "function" ? v.bind(db) : v;
+        },
+      });
+      const start = BASE + DAY + 5 * HOUR;
+      let answer: { content: string };
+      try {
+        answer = await tool("propose_calendar_event", {
+          title: "Linked late",
+          start: iso(start),
+          end: iso(start + HOUR),
+          handles: [`@${handle?.handle}`],
+        });
+      } finally {
+        server.deps.db = real;
+      }
+      expect(answer.content).toContain("Proposed");
+      expect((await week(t, beto)).proposals.map((p) => p.title)).toEqual(["Linked late"]);
+      const rows = await server.deps.db
+        .select()
+        .from(schema.calendarProposals)
+        .where(eq(schema.calendarProposals.workspaceId, workspaceId));
+      expect(rows).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an invitee who can't read the card's conversation is sent to the calendar, and the notice still reaches them",
     async () => {
       const t = await team();
@@ -953,6 +997,48 @@ describe("calendar with agents", () => {
         .where(eq(schema.calendarProposals.id, soon));
       expect(row?.status).toBe("pending");
       expect((await week(t)).proposals.map((p) => p.id)).toContain(kept);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an outside calendar never read to its end: no time is suggested over it, until a read reaches its end",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, call: tool } = t;
+      // A daily series at 9:00 São Paulo the reader can't follow: the first read is incomplete and keeps nothing.
+      icsBodies.set(
+        "/first.ics",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      );
+      await ok(
+        call(ana, workspaceId, "POST", "/calendar/outside-calendars", {
+          name: "Personal",
+          url: "https://93.184.215.14/first.ics",
+        }),
+        201,
+      );
+      const [cal] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.workspaceId, workspaceId));
+      expect(cal?.error).toBe("calendar.outside_incomplete");
+      const blind = await tool("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(blind.content).toContain("hasn't been read in full");
+      expect(blind.content).toContain("(yours)");
+      expect(blind.content).not.toContain("America/Sao_Paulo");
+      // The same time as a plain event: the next read reaches its end, and 9:00 is busy.
+      icsBodies.set(
+        "/first.ics",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      );
+      await server.deps.db
+        .update(schema.outsideCalendars)
+        .set({ fetchedAt: new Date(BASE - DAY) })
+        .where(eq(schema.outsideCalendars.id, cal?.id ?? ""));
+      await refreshDueOutsideCalendars(server.deps, 50);
+      const seen = await tool("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(seen.content.split("\n")[0]).toContain("2026-11-02 10:00");
     },
     SERVER_TEST_MS,
   );

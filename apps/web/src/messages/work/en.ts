@@ -457,6 +457,7 @@ export default {
   "cal.connect": "Connect calendars",
   "cal.empty": "Nothing planned here: no events, routine runs or due issues.",
   "cal.agents": "Agents",
+  "cal.addAt": "Add an event at {time}",
   "cal.busy": "Busy",
   "cal.busyAt": "Busy {time}",
   "cal.more": { one: "{count} more", other: "{count} more" },
@@ -538,7 +539,7 @@ export default {
   "outside.failed": "The calendars could not be loaded",
   "google.title": "Google Calendar",
   "google.body":
-    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. Disconnecting asks Google to remove those copies; one Google no longer lets Vanr reach stays there.",
+    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. When a teammate asks an agent to find a time with you, it avoids those times without showing them. Disconnecting asks Google to remove those copies; one Vanr can't reach then goes when you connect that account again.",
   "google.connect": "Connect Google Calendar",
   "google.connectedAs": "Connected as {email}",
   "google.counts": "{imported} from Google, {sent} sent to Google",
@@ -575,6 +576,8 @@ export default {
   "error.calendar.all_day_span": "An all-day event ends on a later day than it starts.",
   "error.calendar.proposal_closed": "Someone already answered this proposal.",
   "error.calendar.changed_since": "Someone moved the event after you, so it stays where they put it.",
+  "error.calendar.became_series":
+    "Someone made this event repeat after you opened it, so nothing changed. Open it again to choose which part to change.",
 
   "recur.failed": "The routines could not be loaded",
   "recur.lead": "Work an agent does on its own, on a schedule or when something happens.",

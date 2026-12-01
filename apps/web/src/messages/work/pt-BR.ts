@@ -456,6 +456,7 @@ export default {
   "cal.connect": "Conectar agendas",
   "cal.empty": "Nada planejado aqui: nenhum evento, execução de rotina ou prazo de tarefa.",
   "cal.agents": "Agentes",
+  "cal.addAt": "Adicionar evento às {time}",
   "cal.busy": "Ocupado",
   "cal.busyAt": "Ocupado {time}",
   "cal.more": { one: "mais {count}", other: "mais {count}" },
@@ -537,7 +538,7 @@ export default {
   "outside.failed": "Não deu para carregar as agendas",
   "google.title": "Google Agenda",
   "google.body":
-    "Todo evento que você vê aqui, inclusive os do workspace criados por outras pessoas, vai para o seu Google Agenda, e os de lá vêm para cá, só para você. Ao desconectar, o Vanr pede ao Google que apague essas cópias; uma que o Google não deixar mais alcançar fica lá.",
+    "Todo evento que você vê aqui, inclusive os do workspace criados por outras pessoas, vai para o seu Google Agenda, e os de lá vêm para cá, só para você. Quando alguém do time pede a um agente um horário com você, ele evita esses horários sem mostrá-los. Ao desconectar, o Vanr pede ao Google que apague essas cópias; uma que ele não alcançar sai quando você conectar essa conta de novo.",
   "google.connect": "Conectar Google Agenda",
   "google.connectedAs": "Conectado como {email}",
   "google.counts": "{imported} do Google, {sent} enviados ao Google",
@@ -574,6 +575,8 @@ export default {
   "error.calendar.proposal_closed": "Alguém já respondeu a esta sugestão.",
   "error.calendar.changed_since":
     "Alguém mudou o evento depois de você, então ele fica onde a pessoa deixou.",
+  "error.calendar.became_series":
+    "Alguém fez este evento se repetir depois que você o abriu, então nada mudou. Abra de novo para escolher que parte mudar.",
 
   "recur.failed": "Não deu para carregar as rotinas",
   "recur.lead": "Trabalho que um agente faz sozinho, num horário ou quando algo acontece.",

@@ -6,7 +6,8 @@
     "google_calendar_connections",
     "google_calendar_pairs",
     "outside_busy_times",
-    "outside_calendars"
+    "outside_calendars",
+    "google_calendar_cleanups"
   ],
   "columns": [
     {
@@ -512,6 +513,70 @@
       "notNull": false,
       "default": null,
       "collation": null
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "email",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "backfill_to",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "backfill_token",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "read_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
     }
   ],
   "constraints": [
@@ -820,6 +885,42 @@
       "name": "outside_calendars_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_email_not_null",
+      "type": "n",
+      "definition": "NOT NULL email"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_google_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL google_id"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
     }
   ],
   "indexes": [
@@ -887,6 +988,11 @@
       "table": "outside_calendars",
       "name": "outside_calendars_user_idx",
       "definition": "CREATE INDEX outside_calendars_user_idx ON public.outside_calendars USING btree (workspace_id, user_id)"
+    },
+    {
+      "table": "google_calendar_cleanups",
+      "name": "google_calendar_cleanups_uq",
+      "definition": "CREATE UNIQUE INDEX google_calendar_cleanups_uq ON public.google_calendar_cleanups USING btree (workspace_id, user_id, email, google_id)"
     }
   ],
   "sequences": [],

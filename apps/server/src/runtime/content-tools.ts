@@ -7,7 +7,7 @@ import { newId } from "@vanr/engine/ids";
 import { localParts } from "@vanr/engine/recurrence";
 import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
-import { and, asc, desc, eq, ilike, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace } from "../agents";
 import {
@@ -23,6 +23,7 @@ import {
   ruleOf,
   timezoneOf,
 } from "../calendar";
+import { unreadOutside } from "../calendar-ics";
 import { canReadChannel, channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
 import {
@@ -829,6 +830,16 @@ const findFreeTime = defineStored({
     const people = [...new Set([me.userId, ...(await personIds(ctx, input.handles))])];
     const from = ctx.deps.now();
     const to = new Date(from.getTime() + input.days * 86_400_000);
+    // An outside calendar not read to its end would show its busy time as free: no time is suggested over it.
+    const unread = await unreadOutside(ctx.deps, ctx.workspaceId, people, to);
+    if (unread.length > 0) {
+      const who = await ctx.deps.db
+        .select({ userId: members.userId, handle: members.handle })
+        .from(members)
+        .where(and(eq(members.workspaceId, ctx.workspaceId), inArray(members.userId, unread)));
+      const names = who.map((m) => (m.userId === me.userId ? "yours" : `@${m.handle}`)).join(", ");
+      return `Can't tell when everyone is free: an outside calendar (${names}) hasn't been read in full, so its busy times aren't known. Ask its owner to check it on the calendar's Connect screen, or try without them.`;
+    }
     const busy: [number, number][] = [];
     for (const userId of people) {
       const view = { ...me, userId };
@@ -944,10 +955,13 @@ const proposeEvent = defineStored({
       log.warn("calendar.proposal_card_after_save_failed", { proposalId: row.id, err });
       cardId = saved.id;
     }
+    // The card already makes the proposal visible (by its client id): the link is a shortcut, and failing to save it
+    // doesn't fail the proposal, which a retry would duplicate.
     await ctx.deps.db
       .update(calendarProposals)
       .set({ messageId: cardId })
-      .where(eq(calendarProposals.id, row.id));
+      .where(eq(calendarProposals.id, row.id))
+      .catch((err) => log.warn("calendar.proposal_link_failed", { proposalId: row.id, err }));
     // The proposal exists from here: a notice that fails doesn't stop the others, nor a second proposal.
     let missed = 0;
     for (const userId of people.filter((id) => id !== me.userId)) {

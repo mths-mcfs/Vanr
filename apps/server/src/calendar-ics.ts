@@ -17,7 +17,7 @@ import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/eng
 import { newId } from "@vanr/engine/ids";
 import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, desc, eq, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { agentNames } from "./agents";
 import { eventsInRange, expand, timezoneOf } from "./calendar";
 import { skippedRuns } from "./calendar-agenda";
@@ -316,6 +316,36 @@ export async function addOutsideCalendar(
   return refreshOutsideCalendar(deps, row);
 }
 
+/** How far ahead a read keeps busy times. */
+const OUTSIDE_AHEAD_MS = 90 * DAY;
+
+/**
+ * Whose outside calendars can't vouch for their time until `to`: one never read to its end (the first read failed or
+ * stopped), or whose last full read doesn't reach that far. Their free time there isn't known.
+ */
+export async function unreadOutside(
+  deps: AppDeps,
+  workspaceId: string,
+  userIds: readonly string[],
+  to: Date,
+): Promise<string[]> {
+  if (userIds.length === 0) return [];
+  const rows = await deps.db
+    .selectDistinct({ userId: outsideCalendars.userId })
+    .from(outsideCalendars)
+    .where(
+      and(
+        eq(outsideCalendars.workspaceId, workspaceId),
+        inArray(outsideCalendars.userId, [...userIds]),
+        or(
+          isNull(outsideCalendars.readAt),
+          lt(outsideCalendars.readAt, new Date(to.getTime() - OUTSIDE_AHEAD_MS)),
+        ),
+      ),
+    );
+  return rows.map((r) => r.userId);
+}
+
 /** Reads the calendar and replaces its busy times. A failure stays in `error` (the screen shows it), without throwing. */
 export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): Promise<OutsideCalendar> {
   const at = deps.now();
@@ -336,7 +366,7 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
     const tz = await timezoneOf(deps.db, row.workspaceId, row.userId);
     busy = busyFromIcs(
       text,
-      { from: new Date(at.getTime() - 7 * DAY), to: new Date(at.getTime() + 90 * DAY) },
+      { from: new Date(at.getTime() - 7 * DAY), to: new Date(at.getTime() + OUTSIDE_AHEAD_MS) },
       { timezone: tz, limit: OUTSIDE_BUSY_MAX + 1 },
     );
     // More than are kept would show the rest as free: the old ones stay and the screen says why.
@@ -366,7 +396,10 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
           })),
         );
     }
-    await tx.update(outsideCalendars).set({ fetchedAt: at, error }).where(eq(outsideCalendars.id, row.id));
+    await tx
+      .update(outsideCalendars)
+      .set({ fetchedAt: at, error, ...(error ? {} : { readAt: at }) })
+      .where(eq(outsideCalendars.id, row.id));
   });
   const [fresh] = await deps.db.select().from(outsideCalendars).where(eq(outsideCalendars.id, row.id));
   return toOutside(deps, fresh ?? row);

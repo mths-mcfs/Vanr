@@ -13,7 +13,7 @@ import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, occurrences } from "@vanr/engine/recurrence";
-import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, type SQL } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -72,8 +72,15 @@ import { forbidden, HttpError, notFound, param, readJson, readQuery } from "../h
 import { checkRule, ruleSchema } from "../routines";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { calendarEntries, calendarProposals, outsideCalendars, googleCalendarConnections, agents, members } =
-  schema;
+const {
+  calendarEntries,
+  calendarProposals,
+  outsideCalendars,
+  googleCalendarConnections,
+  agents,
+  members,
+  messages,
+} = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /** Longest range one request expands. */
@@ -107,6 +114,7 @@ export const updateEventBody = z
     ...scopeFields,
     ifStart: z.iso.datetime({ offset: true }),
     ifEnd: z.iso.datetime({ offset: true }),
+    ifSingle: z.literal(true),
   })
   .partial()
   .strict() satisfies z.ZodType<CalendarEventPatch>;
@@ -262,7 +270,7 @@ export async function editEvent(
   visible: EventRow,
   input: z.infer<typeof updateEventBody>,
 ): Promise<{ saved: EventRow[]; reply: EventRow; changes: Change[] }> {
-  const { scope = "all", instanceStart, ifStart, ifEnd, ...patch } = input;
+  const { scope = "all", instanceStart, ifStart, ifEnd, ifSingle, ...patch } = input;
   if (patch.timezone !== undefined && !isTimezone(patch.timezone))
     throw new HttpError(400, "rule.timezone", "Unknown time zone");
   if (patch.participants) await checkParticipants(deps, me.workspaceId, patch.participants);
@@ -275,6 +283,9 @@ export async function editEvent(
       (ifEnd && row.end.getTime() !== Date.parse(ifEnd))
     )
       throw new HttpError(409, "calendar.changed_since", "Someone moved the event after you");
+    // A screen that saw a single event doesn't move or rewrite the series it became meanwhile.
+    if (ifSingle && row.rule)
+      throw new HttpError(409, "calendar.became_series", "The event became a series after you opened it");
     // The right is checked again on the locked row: a participant removed meanwhile no longer edits.
     requireEditor(row, me);
     const timezone = patch.timezone ?? row.timezone;
@@ -584,8 +595,13 @@ export function registerCalendar(app: Hono<AppEnv>) {
         and(
           eq(calendarProposals.workspaceId, me.workspaceId),
           eq(calendarProposals.status, "pending"),
-          // One made in a conversation shows once its card is there (an older one has neither).
-          or(isNull(calendarProposals.channelId), isNotNull(calendarProposals.messageId)),
+          // One made in a conversation shows once its card is there (an older one has neither). The card itself says
+          // so, by its client id: a link to it that failed to save doesn't hide the proposal.
+          or(
+            isNull(calendarProposals.channelId),
+            isNotNull(calendarProposals.messageId),
+            sql`exists (select 1 from ${messages} where ${messages.channelId} = ${calendarProposals.channelId} and ${messages.clientId} = 'calendar-proposal:' || ${calendarProposals.id})`,
+          ),
           gte(calendarProposals.end, from),
           lt(calendarProposals.start, to),
           // A proposal whose times have all passed no longer counts: it doesn't show week after week.

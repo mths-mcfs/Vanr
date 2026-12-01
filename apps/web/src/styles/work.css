@@ -1011,11 +1011,68 @@
     outline-offset: -3px;
   }
 
+  /* One lane per agent: its name in its ink over its own entries. */
+
+  .work-lane {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+  }
+
+  .work-lane__name {
+    margin: 0;
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: 600;
+    color: var(--vr-fg-muted);
+  }
+
+  .work-lane[data-tone="amber"] .work-lane__name {
+    color: var(--vr-agent-amber-ink);
+  }
+
+  .work-lane[data-tone="clay"] .work-lane__name {
+    color: var(--vr-agent-clay-ink);
+  }
+
+  .work-lane[data-tone="cobalt"] .work-lane__name {
+    color: var(--vr-agent-cobalt-ink);
+  }
+
+  .work-lane[data-tone="ink"] .work-lane__name {
+    color: var(--vr-agent-ink-ink);
+  }
+
+  .work-lane[data-tone="moss"] .work-lane__name {
+    color: var(--vr-agent-moss-ink);
+  }
+
+  .work-lane[data-tone="rose"] .work-lane__name {
+    color: var(--vr-agent-rose-ink);
+  }
+
+  .work-lane[data-tone="teal"] .work-lane__name {
+    color: var(--vr-agent-teal-ink);
+  }
+
+  .work-lane[data-tone="violet"] .work-lane__name {
+    color: var(--vr-agent-violet-ink);
+  }
+
   .work-dayview__time {
+    padding: 0;
+    border: 0;
+    background: none;
+    text-align: start;
+    cursor: pointer;
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
     color: var(--vr-fg-muted);
     font-variant-numeric: tabular-nums;
+  }
+
+  .work-dayview__time:hover {
+    color: var(--vr-fg);
   }
 
   .work-agenda {

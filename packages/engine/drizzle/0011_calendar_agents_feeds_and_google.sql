@@ -19,6 +19,14 @@ CREATE TABLE "calendar_ics_feeds" (
 	"revoked_at" timestamp with time zone
 );
 --> statement-breakpoint
+CREATE TABLE "google_calendar_cleanups" (
+	"workspace_id" text NOT NULL,
+	"user_id" text NOT NULL,
+	"email" text NOT NULL,
+	"google_id" text NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "google_calendar_connections" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
@@ -37,6 +45,8 @@ CREATE TABLE "google_calendar_connections" (
 	"page_token" text,
 	"full_scan_at" timestamp with time zone,
 	"imported_until" timestamp with time zone,
+	"backfill_to" timestamp with time zone,
+	"backfill_token" text,
 	"syncing_until" timestamp with time zone,
 	"dirty" boolean DEFAULT false NOT NULL,
 	"error" text,
@@ -70,6 +80,7 @@ CREATE TABLE "outside_calendars" (
 	"url" text NOT NULL,
 	"host" text NOT NULL,
 	"fetched_at" timestamp with time zone,
+	"read_at" timestamp with time zone,
 	"error" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
@@ -81,6 +92,7 @@ ALTER TABLE "calendar_proposals" ADD COLUMN "channel_id" text;--> statement-brea
 ALTER TABLE "calendar_proposals" ADD COLUMN "message_id" text;--> statement-breakpoint
 ALTER TABLE "calendar_entry_changes" ADD CONSTRAINT "calendar_entry_changes_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "calendar_ics_feeds" ADD CONSTRAINT "calendar_ics_feeds_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "google_calendar_cleanups" ADD CONSTRAINT "google_calendar_cleanups_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "google_calendar_connections" ADD CONSTRAINT "google_calendar_connections_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "google_calendar_pairs" ADD CONSTRAINT "google_calendar_pairs_connection_id_google_calendar_connections_id_fk" FOREIGN KEY ("connection_id") REFERENCES "public"."google_calendar_connections"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "outside_busy_times" ADD CONSTRAINT "outside_busy_times_calendar_id_outside_calendars_id_fk" FOREIGN KEY ("calendar_id") REFERENCES "public"."outside_calendars"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
@@ -89,6 +101,7 @@ ALTER TABLE "outside_calendars" ADD CONSTRAINT "outside_calendars_workspace_id_w
 CREATE INDEX "calendar_entry_changes_entry_idx" ON "calendar_entry_changes" USING btree ("entry_id","at");--> statement-breakpoint
 CREATE UNIQUE INDEX "calendar_ics_feeds_token_uq" ON "calendar_ics_feeds" USING btree ("token_hash");--> statement-breakpoint
 CREATE UNIQUE INDEX "calendar_ics_feeds_live_uq" ON "calendar_ics_feeds" USING btree ("workspace_id","user_id") WHERE revoked_at is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "google_calendar_cleanups_uq" ON "google_calendar_cleanups" USING btree ("workspace_id","user_id","email","google_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "google_calendar_connections_user_uq" ON "google_calendar_connections" USING btree ("workspace_id","user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "google_calendar_connections_channel_uq" ON "google_calendar_connections" USING btree ("channel_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "google_calendar_pairs_entry_uq" ON "google_calendar_pairs" USING btree ("connection_id","entry_id","occurrence");--> statement-breakpoint

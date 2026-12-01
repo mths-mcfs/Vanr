@@ -2,7 +2,13 @@
 // calendars, due issues nobody delegated) and what the agents will do (routine runs, open sessions, the due
 // issues an agent carries, the events an agent made). The views, the month's cells, where a dragged event lands
 // and the next dates of a repeating event are worked out here, without a screen.
-import type { CalendarEvent, CalendarRange, CalendarRoutineRun, RecurrenceRule } from "@vanr/contract";
+import type {
+  ActorRef,
+  CalendarEvent,
+  CalendarRange,
+  CalendarRoutineRun,
+  RecurrenceRule,
+} from "@vanr/contract";
 import { occurrences } from "@vanr/engine/recurrence";
 import { addDays, dayKey, startOfDay, startOfWeek } from "../time.ts";
 
@@ -46,6 +52,41 @@ export function isAgents(entry: Entry): boolean {
     case "busy":
       return false;
   }
+}
+
+/** Who does an agents' entry: the agent that runs it, carries it or made it. */
+export function doerOf(entry: Entry): ActorRef | null {
+  switch (entry.kind) {
+    case "run":
+      return { type: "agent", id: entry.run.agentId };
+    case "session":
+      return { type: "agent", id: entry.session.agentId };
+    case "due":
+      return entry.due.delegate;
+    case "event":
+      return agentMade(entry.event) ? entry.event.createdBy : null;
+    case "busy":
+      return null;
+  }
+}
+
+export interface Lane {
+  key: string;
+  doer: ActorRef | null;
+  entries: Entry[];
+}
+
+/** The agents' part, one lane per agent in the order each first comes in the day; each lane keeps the day's order. */
+export function lanesOf(entries: Entry[]): Lane[] {
+  const lanes = new Map<string, Lane>();
+  for (const entry of entries) {
+    const doer = doerOf(entry);
+    const key = doer === null ? "" : `${doer.type}:${doer.id}`;
+    const lane = lanes.get(key) ?? { key, doer, entries: [] };
+    lane.entries.push(entry);
+    lanes.set(key, lane);
+  }
+  return [...lanes.values()];
 }
 
 /** The first and the last instant (exclusive) a view shows around `anchor`. */

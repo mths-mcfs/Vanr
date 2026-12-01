@@ -816,6 +816,8 @@ export class FakeWork {
         // "Only this one" of a series: the occurrence leaves it and becomes a single event, which the change reaches.
         // It must still be one of the series (a resend after it left is a 404), and it leaves only once the change
         // is valid.
+        if (params.ifSingle === true && found.rule !== null)
+          return fail(409, "calendar.became_series", "The event became a series after you opened it");
         const instance = text(params.instanceStart);
         let event = found;
         let detached = false;

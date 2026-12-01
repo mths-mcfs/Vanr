@@ -133,15 +133,16 @@ export async function toolRun(
         if (!row) throw new Error("action not recorded");
         actions.push(row.id);
       },
-      async postCard(body, meta) {
+      async postCard(body, meta, card) {
         cards.push({ body, meta });
+        // As the runtime posts it: with the tool's client id, when it gives one.
         const { message } = await postMessage(server.deps, {
           workspaceId: opts.workspaceId,
           channel,
           author: { type: "agent", id: opts.agent.id },
           body,
           meta,
-          clientId: null,
+          clientId: card?.clientId ?? null,
         });
         return message;
       },

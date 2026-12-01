@@ -168,7 +168,7 @@ export interface SeriesScope {
 
 /**
  * Body of `updateCalendarEvent`. `ifStart` and `ifEnd`: only while the event still starts and ends then (an Undo of
- * one's own move).
+ * one's own move). `ifSingle`: only while it still isn't a series (a screen that saw a single event).
  */
 export type CalendarEventPatch = Partial<CalendarEventInput> &
-  SeriesScope & { ifStart?: string; ifEnd?: string };
+  SeriesScope & { ifStart?: string; ifEnd?: string; ifSingle?: true };

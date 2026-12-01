@@ -1115,6 +1115,42 @@ describe("at the same time", () => {
     expect([kept.start, kept.end]).toEqual(["2026-11-12T14:00:00.000Z", "2026-11-12T15:00:00.000Z"]);
   });
 
+  test("a change for a single event stops once someone made it a series: the series keeps its rule and its time", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const event = await create(ana, workspaceId, {
+      title: "Review",
+      start: "2026-11-10T14:00:00Z",
+      end: "2026-11-10T15:00:00Z",
+      participants: [{ type: "person", id: beto.user.id }],
+    });
+    // Beto opened it as a single event; Ana makes it repeat every Tuesday, with the same times.
+    await update(ana, workspaceId, event.id, { rule: { freq: "weekly", weekdays: ["TU"], timezone: "UTC" } });
+    const drag = await call(beto, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      start: "2026-11-10T16:00:00Z",
+      end: "2026-11-10T17:00:00Z",
+      ifStart: "2026-11-10T14:00:00Z",
+      ifEnd: "2026-11-10T15:00:00Z",
+      ifSingle: true,
+    });
+    expect([drag.status, drag.json.error.code]).toEqual([409, "calendar.became_series"]);
+    const rename = await call(beto, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      title: "Review (final)",
+      ifStart: "2026-11-10T14:00:00Z",
+      ifEnd: "2026-11-10T15:00:00Z",
+      ifSingle: true,
+    });
+    expect([rename.status, rename.json.error.code]).toEqual([409, "calendar.became_series"]);
+    const [row] = await server.deps.db
+      .select()
+      .from(schema.calendarEntries)
+      .where(eq(schema.calendarEntries.id, event.id));
+    expect([row?.title, row?.start.toISOString(), row?.rule?.freq]).toEqual([
+      "Review",
+      "2026-11-10T14:00:00.000Z",
+      "weekly",
+    ]);
+  });
+
   test(
     "two confirmations of one proposal make one event; the other gets proposal_closed",
     async () => {
