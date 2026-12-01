@@ -386,6 +386,18 @@ export class FakeWork {
       .map(one);
   }
 
+  /**
+   * What a saved event answers: a series its first occurrence, which may come days or weeks after its start (a
+   * weekday series from a Saturday, a monthly one); one with none left, the event as saved.
+   */
+  private firstOf(event: FakeEvent): T.CalendarEvent {
+    const start = new Date(event.start);
+    const [first] = this.occurrences(event, start, new Date(start.getTime() + 2 * 366 * 86_400_000));
+    if (first !== undefined) return first;
+    const { workspaceId: _w, exdates: _x, until: _u, ...rest } = event;
+    return { ...rest, seriesId: null, instanceStart: null };
+  }
+
   private seesEvent(scope: Scope, event: FakeEvent): boolean {
     const people = event.participants.filter((each) => each.type === "person");
     return (
@@ -730,13 +742,7 @@ export class FakeWork {
           createdBy: { type: "person", id: scope.user.id },
         });
         this.events.push(event);
-        // The first occurrence the rule allows, which may be days after the start (a weekday series from a Saturday).
-        const [first] = this.occurrences(
-          event,
-          new Date(event.start),
-          new Date(Date.parse(event.start) + 15 * 86_400_000),
-        );
-        return reply(201, first);
+        return reply(201, this.firstOf(event));
       }),
       deleteCalendarEvent: within((scope, params) => {
         const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
@@ -871,13 +877,7 @@ export class FakeWork {
           at: this.host.now().toISOString(),
           undone: false,
         });
-        // A series answers with its first occurrence, which may come days after its start.
-        const [first] = this.occurrences(
-          event,
-          new Date(event.start),
-          new Date(Date.parse(event.start) + 15 * 86_400_000),
-        );
-        return first === undefined ? fail(500, "internal", "No occurrence") : reply(200, first);
+        return reply(200, this.firstOf(event));
       }),
       listCalendarEventChanges: within((scope, params) => {
         const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));

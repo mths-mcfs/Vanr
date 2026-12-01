@@ -725,6 +725,20 @@ describe("the test server, as the server", () => {
     expect(server.work.events.filter((event) => event.title === "Tuesday only")).toHaveLength(1);
   });
 
+  test("a series whose first occurrence is weeks away answers with it", async () => {
+    const { send } = api();
+    const made = await send("POST", "/events", {
+      title: "Monthly",
+      start: "2026-11-10T09:00:00.000Z",
+      end: "2026-11-10T10:00:00.000Z",
+      timezone: "UTC",
+    });
+    const changed = await send("PATCH", `/events/${made.json.id}`, {
+      rule: { freq: "monthly", byMonthDay: [1], timezone: "UTC" },
+    });
+    expect([changed.status, changed.json.start]).toEqual([200, "2026-12-01T09:00:00.000Z"]);
+  });
+
   test("each day of a whole-day series is its local day across a clock change", async () => {
     const { send } = api();
     const made = await send("POST", "/events", {
