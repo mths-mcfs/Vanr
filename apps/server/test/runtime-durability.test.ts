@@ -19,7 +19,7 @@ import { RunnerCallError } from "../src/runners/hub";
 import type { RunningServer } from "../src/server";
 import { pairFake } from "./fake-runner";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
-import { gate, outcome, wrapQuery } from "./lock-double";
+import { afterRunRow, gate, outcome, wrapQuery } from "./lock-double";
 import type { ProtocolRunner } from "./protocol-runner";
 import { call, seedAgent, ws } from "./route-calls";
 import { type Person, seedWorkspace } from "./seed";
@@ -114,44 +114,6 @@ function onWrite(
             return (row: Any) => wrap(v.call(b, row), row);
           },
         });
-      };
-    },
-  });
-  return () => {
-    server.deps.db = real;
-  };
-}
-
-/**
- * Runs `hold` once, after the first transaction that writes a run's row commits (holding inside it would hold the
- * whole in-memory database).
- */
-function afterRunRow(server: RunningServer, hold: () => Promise<void>) {
-  const real = server.deps.db;
-  let first = true;
-  server.deps.db = new Proxy(real, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop, target);
-      if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
-      return async (fn: (tx: Any) => Promise<unknown>, ...rest: Any[]) => {
-        let wroteRun = false;
-        const watched = (tx: Any) =>
-          new Proxy(tx, {
-            get(t, p) {
-              const v = Reflect.get(t, p, t);
-              if (p !== "insert") return typeof v === "function" ? v.bind(t) : v;
-              return (table: unknown) => {
-                if (table === runs) wroteRun = true;
-                return t.insert(table);
-              };
-            },
-          });
-        const out = await (target as Any).transaction((tx: Any) => fn(watched(tx)), ...rest);
-        if (wroteRun && first) {
-          first = false;
-          await hold();
-        }
-        return out;
       };
     },
   });
@@ -263,10 +225,17 @@ describe("one conversation, one admission", () => {
       const offRouted = hub.on((e) => {
         if (e.type === "message.routed" && ++routed === 2) release.open();
       });
-      const restore = afterRunRow(server, async () => {
+      const real = server.deps.db;
+      let first = true;
+      server.deps.db = afterRunRow(real, async () => {
+        if (!first) return;
+        first = false;
         held.open();
         await release.opened;
       });
+      const restore = () => {
+        server.deps.db = real;
+      };
       try {
         const a = say("first, about the order");
         await held.opened;
