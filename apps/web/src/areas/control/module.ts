@@ -9,6 +9,7 @@ import { ApprovalsScreen } from "./approvals/Approvals.tsx";
 import { AccessSection } from "./connections/AccessMatrix.tsx";
 import { ConnectorsSection } from "./connections/Connectors.tsx";
 import { DataSourcesSection } from "./connections/DataSources.tsx";
+import { McpAccessSection } from "./connections/McpAccess.tsx";
 import { UsageSection } from "./connections/Usage.tsx";
 import { ProposalsScreen } from "./proposals/Proposals.tsx";
 
@@ -22,4 +23,5 @@ export const settings: AreaModule<"control">["settings"] = {
   "data-sources": DataSourcesSection,
   access: AccessSection,
   usage: UsageSection,
+  mcp: McpAccessSection,
 };

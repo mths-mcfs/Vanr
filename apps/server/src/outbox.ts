@@ -39,10 +39,30 @@ const postItem = z.object({
   clientId: z.string().min(1),
 });
 
+/** A mail from the agent's own mailbox (`agent-mail-inbox.ts` sends it through the mailbox provider). */
+const agentMailItem = z.object({
+  inboxId: z.string().min(1),
+  /** The conversation it was sent from: only that channel's readers see the sent copy. */
+  channelId: z.string().min(1),
+  mail: z.object({
+    to: z.array(z.string().min(1)).min(1),
+    cc: z.array(z.string().min(1)),
+    subject: z.string(),
+    text: z.string(),
+  }),
+  usageId: z.string().min(1),
+  /** A person approved the send: a channel that now asks for approval stops one that wasn't. */
+  approved: z.boolean().default(false),
+});
+
 export type MailItem = z.infer<typeof mailItem>;
 export type PostItem = z.infer<typeof postItem>;
+export type AgentMailItem = z.infer<typeof agentMailItem>;
 
-type Item = { kind: "mail"; payload: MailItem } | { kind: "post"; payload: PostItem };
+type Item =
+  | { kind: "mail"; payload: MailItem }
+  | { kind: "post"; payload: PostItem }
+  | { kind: "agent_mail"; payload: AgentMailItem };
 
 /** How many due items one pass delivers (the next pass takes the rest). */
 export const DELIVER_BATCH = 50;
@@ -97,10 +117,10 @@ export async function queueSend(ctx: OutboxRun, item: Item & { title: string }):
     if (!inserted) throw new Error("outbox insert returned nothing");
     await ctx.recordAction(
       {
-        kind: item.kind === "mail" ? "mail_sent" : "message_posted",
+        kind: item.kind === "post" ? "message_posted" : "mail_sent",
         target: { type: "outbox", id: inserted.id, title: item.title },
         params: { outboxId: inserted.id, sendAt: sendAt.toISOString() },
-        ...(item.kind === "mail" ? { revertibleUntil: sendAt } : {}),
+        ...(item.kind === "post" ? {} : { revertibleUntil: sendAt }),
       },
       tx,
     );
@@ -169,7 +189,11 @@ async function deliver(deps: AppDeps, id: string): Promise<boolean> {
   let out = false;
   try {
     if (row.kind === "post") await deliverPost(deps, row);
-    else await deliverMail(deps, row);
+    else if (row.kind === "agent_mail") {
+      // Loaded here: the mailbox module defines tools, which import the outbox.
+      const { deliverAgentMail } = await import("./integrations/agent-mail-inbox");
+      await deliverAgentMail(deps, row, payloadOf(row, agentMailItem));
+    } else await deliverMail(deps, row);
     out = true;
     await db.update(outbox).set({ status: "sent", sentAt: deps.now() }).where(eq(outbox.id, row.id));
   } catch (err) {
@@ -186,7 +210,8 @@ async function deliver(deps: AppDeps, id: string): Promise<boolean> {
       // one transaction, so the reservation never comes back without the item failing, nor stays held after it.
       await db.transaction(async (tx) => {
         await tx.update(outbox).set({ status: "failed", error }).where(eq(outbox.id, row.id));
-        await giveQuotaBack(tx, row);
+        // The agent's own mailbox keeps a failed send's unit (E20): the provider may have sent it.
+        if (row.kind !== "agent_mail") await giveQuotaBack(tx, row);
         await tx
           .update(reversibleActions)
           .set({
@@ -284,8 +309,8 @@ type Tx = Parameters<Parameters<AppDeps["db"]["transaction"]>[0]>[0];
 
 /** Gives an email's quota reservation back, in the caller's transaction (a post holds none). */
 async function giveQuotaBack(tx: Tx, row: OutboxRow) {
-  if (row.kind !== "mail") return;
-  const parsed = mailItem.safeParse(row.payload);
+  if (row.kind === "post") return;
+  const parsed = (row.kind === "mail" ? mailItem : agentMailItem).safeParse(row.payload);
   if (parsed.success) await tx.delete(integrationUsage).where(eq(integrationUsage.id, parsed.data.usageId));
 }
 

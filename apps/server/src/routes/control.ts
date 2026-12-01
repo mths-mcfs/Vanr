@@ -559,7 +559,8 @@ export function registerControl(app: Hono<AppEnv>) {
     const input = await readJson(
       c,
       z.union([
-        z.object({ choice: z.string().trim().min(1).max(200) }),
+        // As sent: an option is matched exactly against the stored ones (`"standard "` is not `"standard"`).
+        z.object({ choice: z.string().min(1).max(200) }),
         z.object({ text: z.string().trim().min(1).max(4000) }),
       ]),
     );
@@ -569,9 +570,6 @@ export function registerControl(app: Hono<AppEnv>) {
       .where(and(eq(questions.id, param(c, "questionId")), eq(questions.workspaceId, me.workspaceId)));
     if (!row) throw notFound("Question not found");
     await readableChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId: row.channelId });
-    // Only whoever was asked answers: the answer becomes a decision in another person's run.
-    if (row.askedUserId && row.askedUserId !== me.userId)
-      throw forbidden("Only the person who was asked can answer");
     if (row.status !== "open") throw conflict("question.closed", "The question is no longer open");
     let answer: string;
     if ("choice" in input) {
@@ -580,8 +578,10 @@ export function registerControl(app: Hono<AppEnv>) {
       }
       answer = input.choice;
     } else answer = input.text;
-    // The runtime closes the question and wakes the run that waits on it, if one still does.
+    // The runtime closes the question and wakes the run that waits on it, if one still does. Only whoever was asked
+    // answers (the answer becomes a decision in another person's run): it checks who that is now (rule A3).
     const next = await runtime.answerQuestion(row.id, answer, me.userId);
+    if (next === "not_asked") throw forbidden("Only the person who was asked can answer");
     if (!next) throw conflict("question.closed", "The question is no longer open");
     return c.json(toQuestion(next) satisfies AgentQuestion);
   });

@@ -13,12 +13,13 @@ import {
   type ScopeGrant,
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { PRODUCT } from "@vanr/product";
 import { and, eq, isNull, ne } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { agentInWorkspace, channelViewer, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, type Ctx, requireUser, type WorkspaceMember } from "../context";
-import { forbidden, notFound, param, readJson, unauthorized } from "../http";
+import { errorBody, forbidden, notFound, param, readBodyText, readJson, unauthorized } from "../http";
 import {
   accessView,
   activeConnections,
@@ -27,8 +28,18 @@ import {
   replaceGrants,
   validateGrants,
 } from "../integrations/access";
-import { catalogResponse } from "../integrations/catalog";
 import {
+  createInbox,
+  inboxView,
+  MAX_INBOX_WEBHOOK_BODY,
+  receiveInboxWebhook,
+  removeInbox,
+} from "../integrations/agent-mail-inbox";
+import { catalogResponse } from "../integrations/catalog";
+import { answerConnectorTask, cancelConnectorTask } from "../integrations/connector-tasks";
+import {
+  callbackUrl,
+  clientMetadataUrl,
   connectCustom,
   connectionById,
   connectWithKey,
@@ -58,6 +69,7 @@ import {
   scopeTarget,
   setChannelRules,
 } from "../integrations/identity";
+import { clientMetadataDocument } from "../integrations/oauth";
 import { expectedVersion, versionOf } from "../integrations/versions";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
@@ -65,6 +77,21 @@ const { connections, agents } = schema;
 
 const nextPath = z.string().trim().min(1).max(500);
 const toolAccess = z.enum(["read", "write", "approval", "off"]);
+/** The answer to a task's questions: each field's value is checked against the stored form. */
+const taskInput = z.object({
+  responses: z
+    .record(
+      z.string().max(200),
+      z.discriminatedUnion("action", [
+        z.object({
+          action: z.literal("accept"),
+          values: z.record(z.string().max(100), z.union([z.string().max(2000), z.number(), z.boolean()])),
+        }),
+        z.object({ action: z.literal("decline") }),
+      ]),
+    )
+    .refine((r) => Object.keys(r).length <= 20, "too many answers"),
+});
 const grant = z.object({ connectionId: z.string().max(64), scope: z.string().min(1).max(200) });
 
 const keyInput = z.object({
@@ -146,6 +173,20 @@ const redirect = (to: string) =>
   new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store" } });
 
 export function registerConnectors(app: Hono<AppEnv>) {
+  // The OAuth client's document (CIMD): public, without a session. The authorization server fetches it here.
+  app.get("/api/v1/oauth/client-metadata.json", (c) => {
+    const deps = c.get("deps");
+    c.header("cache-control", "public, max-age=3600");
+    return c.json(
+      clientMetadataDocument({
+        clientId: clientMetadataUrl(deps),
+        redirectUri: callbackUrl(deps),
+        clientName: PRODUCT.name,
+        clientUri: deps.config.publicUrl,
+      }),
+    );
+  });
+
   app.get("/api/v1/connectors/catalog", (c) => {
     requireUser(c);
     // The connectors' OAuth uses dynamic client registration: it doesn't depend on the server's configuration.
@@ -252,6 +293,45 @@ export function registerConnectors(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     await disconnect(deps, await customById(deps, me.workspaceId, param(c, "customId")));
     return c.body(null, 204);
+  });
+
+  // ---- connectors' long tasks (the MCP Tasks extension) ----
+
+  app.post(`${WORKSPACE}/connector-tasks/:taskId/input`, async (c) => {
+    const me = requireMember(c);
+    const input = await readJson(c, taskInput);
+    return c.json(await answerConnectorTask(c.get("deps"), me, param(c, "taskId"), input));
+  });
+
+  app.post(`${WORKSPACE}/connector-tasks/:taskId/cancel`, async (c) => {
+    const me = requireMember(c);
+    return c.json(await cancelConnectorTask(c.get("deps"), me, param(c, "taskId")));
+  });
+
+  // ---- the agent's own mailbox: only whoever edits the agent ----
+
+  app.get(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) =>
+    c.json(await inboxView(c.get("deps"), requireMember(c), param(c, "agentId"))),
+  );
+  app.post(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) =>
+    c.json(await createInbox(c.get("deps"), requireMember(c), param(c, "agentId")), 201),
+  );
+  app.delete(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) => {
+    await removeInbox(c.get("deps"), requireMember(c), param(c, "agentId"));
+    return c.body(null, 204);
+  });
+
+  // The mailbox provider's webhook (AgentMail signs in the Svix format; the Standard Webhooks `webhook-*` headers
+  // are taken too). No session: the signature is the only credential.
+  app.post("/api/v1/hooks/agent-mail", async (c) => {
+    const raw = await readBodyText(c.req.raw, MAX_INBOX_WEBHOOK_BODY);
+    const header = (name: string) => c.req.header(`svix-${name}`) ?? c.req.header(`webhook-${name}`);
+    const out = await receiveInboxWebhook(
+      c.get("deps"),
+      { id: header("id"), timestamp: header("timestamp"), signature: header("signature") },
+      raw,
+    );
+    return out.status === 200 ? c.json(out.body) : c.json(errorBody(out.code, out.message), out.status);
   });
 
   // The extra scope step: the workspace authorizes what the service asked for (a workspace account: `configure`;

@@ -23,7 +23,7 @@ describe("the settings frame", () => {
   test("a member does not get Storage in the list, and its address says why", async () => {
     await renderApp({ path: at("general"), signedInAs: "usr_iris" });
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(sections()).toEqual(["General", "Profile", "Members", "Runners"]);
+    expect(sections()).toEqual(["General", "Profile", "Members", "Runners", "MCP access"]);
   });
 
   test("a member who opens Storage by its address sees it is for admins, and no form", async () => {

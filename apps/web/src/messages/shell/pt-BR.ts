@@ -97,6 +97,7 @@ export default {
   "settings.data-sources": "Fontes de dados",
   "settings.access": "Acesso",
   "settings.usage": "Uso",
+  "settings.mcp": "Acesso por MCP",
   "settings.sections": "Seções",
   "settings.locked.title": "Esta seção é para admins",
   "settings.locked.body": "Peça a um admin deste espaço de trabalho se algo aqui precisar mudar.",

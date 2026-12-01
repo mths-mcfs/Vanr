@@ -180,7 +180,20 @@ export async function connectionSecrets(deps: AppDeps, row: ConnectionRow): Prom
 const unreachable = (err: unknown, secrets: readonly string[]) =>
   new HttpError(400, "connector.unreachable", outsideText(err, secrets) || "Server unreachable");
 
-const callbackUrl = (deps: AppDeps) => `${deps.config.publicUrl}/api/v1/connectors/oauth/callback`;
+export const callbackUrl = (deps: AppDeps) => `${deps.config.publicUrl}/api/v1/connectors/oauth/callback`;
+/** The address of the client metadata document (CIMD): it is the `client_id` itself. */
+export const clientMetadataUrl = (deps: AppDeps) =>
+  `${deps.config.publicUrl}/api/v1/oauth/client-metadata.json`;
+
+/**
+ * The authorization server can fetch the document only from a public https address. In development, with the
+ * local network allowed, localhost over http counts (the test server lives there).
+ */
+export function cimdReachable(deps: Pick<AppDeps, "config">): boolean {
+  const url = new URL(deps.config.publicUrl);
+  if (url.protocol === "https:") return true;
+  return deps.config.integrations.allowPrivateNetworks && ["localhost", "127.0.0.1"].includes(url.hostname);
+}
 
 /** Only back into the app: an absolute path, without a scheme or a host. */
 export function safeReturnTo(raw: string, workspaceId: string): string {
@@ -402,7 +415,11 @@ async function liveSecret(deps: AppDeps, row: ConnectionRow): Promise<ConnSecret
 }
 
 /** The connection's MCP client; refreshes the OAuth token when it is about to expire. */
-export async function mcpFor(deps: AppDeps, row: ConnectionRow): Promise<McpClient> {
+export async function mcpFor(
+  deps: AppDeps,
+  row: ConnectionRow,
+  opts: { timeoutMs?: number } = {},
+): Promise<McpClient> {
   if (!row.serverUrl) throw new McpError("Connection has no server address");
   const secret = await liveSecret(deps, row);
   const client = new McpClient({
@@ -410,6 +427,7 @@ export async function mcpFor(deps: AppDeps, row: ConnectionRow): Promise<McpClie
     fetch: deps.fetchExternal,
     policy: netPolicy(deps.config.integrations),
     headers: headersFor(secret),
+    ...opts,
   });
   sentBy.set(client, [...secretsOf(secret), ...addressSecrets(row.serverUrl)]);
   return client;
@@ -556,6 +574,9 @@ async function beginOAuth(
   // The credential is bound to the issuer: a client registered with another issuer doesn't serve here.
   let client: { clientId: string; clientSecret: string | null } | null =
     reuse && reuse.issuer === server.issuer ? reuse : null;
+  // CIMD first: without registering, the client_id is our document's URL. Without CIMD, dynamic registration.
+  if (!client && server.client_id_metadata_document_supported === true && cimdReachable(deps))
+    client = { clientId: clientMetadataUrl(deps), clientSecret: null };
   if (!client) {
     if (!server.registration_endpoint)
       throw new HttpError(400, "connector.oauth_unavailable", "This server does not offer OAuth sign-in");

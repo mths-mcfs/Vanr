@@ -139,6 +139,8 @@ export const questions = pgTable(
     messageId: text("message_id"),
     /** Who asked the agent: the person the question "needs". */
     askedUserId: text("asked_user_id"),
+    /** Asked of the agent's owner (no person behind the run): whoever owns the agent when the answer comes. */
+    askedOwner: boolean("asked_owner").notNull().default(false),
     text: text("text").notNull(),
     choices: jsonb("choices").$type<string[]>().notNull().default([]),
     status: text("status", { enum: ["open", "answered", "expired"] })
@@ -220,7 +222,7 @@ export const outbox = pgTable(
     workspaceId: workspace(),
     agentId: agent(),
     runId: text("run_id"),
-    kind: text("kind", { enum: ["mail", "post"] }).notNull(),
+    kind: text("kind", { enum: ["mail", "post", "agent_mail"] }).notNull(),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
     sendAt: ts("send_at").notNull(),
     status: text("status", { enum: ["pending", "sending", "sent", "canceled", "failed"] })

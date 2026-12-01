@@ -95,6 +95,14 @@ describe("production fails closed", () => {
     expect(loadConfig({ SEARCH_EMBEDDER: "fake" }).search.embedder).toEqual({ kind: "fake" });
   });
 
+  test("agent mailbox: AGENT_INBOX=memory does not start", () => {
+    expect(() => loadConfig({ ...PROD, AGENT_INBOX: "memory" })).toThrow("AGENT_INBOX=memory");
+    expect(loadConfig(PROD).integrations.agentInbox).toBeNull();
+    expect(loadConfig({ AGENT_INBOX: "memory" }).integrations.agentInbox).toMatchObject({
+      provider: "memory",
+    });
+  });
+
   test("origins: TRUSTED_ORIGINS required and no localhost injected", () => {
     expect(() => loadConfig(without("TRUSTED_ORIGINS"))).toThrow("TRUSTED_ORIGINS");
     expect(() => loadConfig({ ...PROD, TRUSTED_ORIGINS: " , " })).toThrow("TRUSTED_ORIGINS");

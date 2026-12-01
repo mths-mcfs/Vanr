@@ -236,12 +236,52 @@ function decodeBody(body: string, encoding: string, charset: string): string {
   return decode(bytes, charset);
 }
 
-const htmlToText = (html: string) =>
-  html
-    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li|tr|h\d)>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
+/** A tag that becomes a new line: a line break or a block's end. */
+const BREAK = /^(br\s*\/?|\/(p|div|li|tr|h\d))$/i;
+const RAW = ["script", "style"] as const;
+
+/**
+ * Readable text of an HTML body, in one pass: comments, script and style go with their content (left open, they
+ * take the rest, as in a browser), a line break or a block's end becomes a new line, every other tag goes. Linear
+ * on any input, since the body comes from outside: each search either moves forward or ends the scan.
+ */
+export function htmlToText(html: string): string {
+  // ASCII only, so the indexes stay those of `html`.
+  const lower = html.replace(/[A-Z]+/g, (s) => s.toLowerCase());
+  let out = "";
+  let i = 0;
+  for (;;) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) {
+      out += html.slice(i);
+      break;
+    }
+    out += html.slice(i, lt);
+    if (html.startsWith("<!--", lt)) {
+      const close = html.indexOf("-->", lt + 2);
+      if (close === -1) break;
+      i = close + 3;
+      continue;
+    }
+    const gt = html.indexOf(">", lt + 1);
+    if (gt === -1) {
+      out += html.slice(lt);
+      break;
+    }
+    const raw = RAW.find(
+      (name) => lower.startsWith(name, lt + 1) && /[\s/>]/.test(html[lt + 1 + name.length] ?? ""),
+    );
+    if (raw) {
+      const close = lower.indexOf(`</${raw}`, gt);
+      const end = close === -1 ? -1 : html.indexOf(">", close);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (BREAK.test(html.slice(lt + 1, gt))) out += "\n";
+    i = gt + 1;
+  }
+  return out
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -250,6 +290,7 @@ const htmlToText = (html: string) =>
     .replace(/&amp;/g, "&")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
 
 /** Text of the part (recursive in multipart): prefers text/plain, falls back to converted HTML. */
 function textOf(

@@ -93,6 +93,57 @@ export interface ReplyRef {
   threadId: string | null;
 }
 
+/** A field of a form an outside service asked for (MCP `elicitation/create`). */
+export interface ConnectorFormField {
+  key: string;
+  title: string;
+  kind: "text" | "number" | "integer" | "boolean" | "choice";
+  choices: string[];
+  required: boolean;
+}
+
+export interface ConnectorInputForm {
+  key: string;
+  message: string;
+  fields: ConnectorFormField[];
+}
+
+export type ConnectorTaskStatus =
+  | "working"
+  | "input_required"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface ConnectorTaskCard {
+  /** The task's id here (not the service's). */
+  taskId: string;
+  connectionId: string;
+  /** The connection's name. */
+  label: string;
+  tool: string;
+  /**
+   * Who answers the service's questions: the person who asked the agent, or the agent's owner when no person
+   * started the run. That person, or an admin, cancels.
+   */
+  answerer: string | null;
+  status: ConnectorTaskStatus;
+  statusMessage: string | null;
+  forms: ConnectorInputForm[];
+  /** The result (up to 2,000 characters) once it ended. */
+  result: string | null;
+  isError: boolean;
+}
+
+/** The answer to a task's questions: a value per field of each form, or a decline. */
+export interface ConnectorTaskInput {
+  responses: Record<
+    string,
+    { action: "accept"; values: Record<string, string | number | boolean> } | { action: "decline" }
+  >;
+}
+
 /** Meta keys that render as cards. The card reads the state of the entity it points to. */
 export interface MessageMeta {
   replyTo?: ReplyRef;
@@ -122,6 +173,11 @@ export interface MessageMeta {
     /** Label of the tool that needed it. */
     tool: string;
   };
+  /**
+   * A connector's long task (the MCP Tasks extension): it runs at the service after the run ended. The card shows
+   * its progress, the service's questions (`input_required`) and the result.
+   */
+  connectorTask?: ConnectorTaskCard;
   /** Run answer: how many tools the agent called before it (absent when no tool was called). */
   toolSteps?: number;
   /** Written by the test model (no Anthropic key), not by the agent's model. */

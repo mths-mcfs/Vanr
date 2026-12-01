@@ -209,6 +209,29 @@ function safeEndpoints(meta: AuthServerMetadata, net: NetPolicy): AuthServerMeta
   return meta;
 }
 
+/**
+ * The client metadata document (CIMD, MCP spec 2025-11-25 onwards): the `client_id` is this document's https URL,
+ * and the authorization server fetches it to learn the name and the redirect addresses. Nothing here is secret; the
+ * redirect only goes to our callback.
+ */
+export function clientMetadataDocument(input: {
+  clientId: string;
+  redirectUri: string;
+  clientName: string;
+  clientUri: string;
+}): Record<string, unknown> {
+  return {
+    client_id: input.clientId,
+    client_name: input.clientName,
+    client_uri: input.clientUri,
+    application_type: "web",
+    redirect_uris: [input.redirectUri],
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  };
+}
+
 /** Dynamic registration: the server returns a client_id that is ours alone. */
 export async function registerClient(
   fetchFn: typeof fetch,

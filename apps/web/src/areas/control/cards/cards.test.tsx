@@ -3,12 +3,13 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { AgentQuestion, MessageMeta, Role } from "@vanr/contract";
+import type { AgentQuestion, ConnectorTaskCard, MessageMeta, Role } from "@vanr/contract";
 import type { ReactNode } from "react";
 import { newServer, newTestRuntime } from "../../../../test/app.tsx";
 import { AppProviders } from "../../../app/context.tsx";
 import { useDirectory } from "../shared.tsx";
 import { ConnectorScopeCard } from "./ConnectorScope.tsx";
+import { ConnectorTaskCardView } from "./ConnectorTask.tsx";
 import { QuestionCard } from "./Question.tsx";
 
 const WORKSPACE = "workspace_birchwood";
@@ -236,5 +237,103 @@ describe("the fake's rule for more connector scope, as the server's", () => {
     if (keyed === undefined) throw new Error("the key connected");
     keyed.scopeRequest = { scope: "charges:write", tool: "Refund" };
     expect(ask(server, JONAS.userId, keyed.id)).toEqual([400, "connector.no_scope_request"]);
+  });
+});
+
+describe("a long task of an MCP connector", () => {
+  const card = (fields: Partial<ConnectorTaskCard> = {}): ConnectorTaskCard => ({
+    taskId: "ctask_stock",
+    connectionId: "conn_stock",
+    label: "Stockroom",
+    tool: "count_stock",
+    answerer: "usr_ana",
+    status: "input_required",
+    statusMessage: null,
+    forms: [
+      {
+        key: "batch",
+        message: "Which batch should be counted?",
+        fields: [{ key: "batch", title: "Batch", kind: "text", choices: [], required: true }],
+      },
+    ],
+    result: null,
+    isError: false,
+    ...fields,
+  });
+  /** The card's message, where the fake server keeps the task as the real one does. */
+  function withTask(server: ReturnType<typeof newServer>, task: ConnectorTaskCard) {
+    const [first] = server.state.messages;
+    if (first === undefined) throw new Error("the seed has no message");
+    server.state.messages.push({
+      ...first,
+      id: "msg_task",
+      author: { type: "agent", id: "agt_scout" },
+      meta: { connectorTask: task },
+    });
+  }
+
+  test("the answerer fills in the service's question and sends it", async () => {
+    const server = newServer();
+    withTask(server, card());
+    await show(ANA, server, (props) => (
+      <ConnectorTaskCardView workspaceId={WORKSPACE} card={card()} agentId="agt_scout" {...props} />
+    ));
+    const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
+    expect(within(region).getByText("Which batch should be counted?")).toBeDefined();
+    const user = userEvent.setup();
+    await user.type(within(region).getByLabelText(/Batch/), "B-7");
+    await user.click(within(region).getByRole("button", { name: "Send answer" }));
+    await waitFor(() =>
+      expect(server.state.messages.find((m) => m.id === "msg_task")?.meta.connectorTask?.status).toBe(
+        "working",
+      ),
+    );
+  });
+
+  test("someone else sees who it waits for and can't answer; a plain member can't cancel", async () => {
+    const server = newServer();
+    withTask(server, card());
+    await show(TOMAS, server, (props) => (
+      <ConnectorTaskCardView workspaceId={WORKSPACE} card={card()} agentId="agt_scout" {...props} />
+    ));
+    const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
+    expect(within(region).getByText("Waiting for Ana Beatriz Souza to answer.")).toBeDefined();
+    expect(within(region).queryAllByRole("button", { name: "Send answer" }).length).toBe(0);
+    expect(within(region).queryAllByRole("button", { name: "Cancel task" }).length).toBe(0);
+    expect(within(region).getByLabelText(/Batch/).hasAttribute("disabled")).toBe(true);
+  });
+
+  test("an admin cancels a task that is still working", async () => {
+    const server = newServer();
+    const working = card({ status: "working", forms: [], statusMessage: "Counting shelf 3" });
+    withTask(server, working);
+    await show(JONAS, server, (props) => (
+      <ConnectorTaskCardView workspaceId={WORKSPACE} card={working} agentId="agt_scout" {...props} />
+    ));
+    const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
+    expect(within(region).getByText("Counting shelf 3")).toBeDefined();
+    await userEvent.setup().click(within(region).getByRole("button", { name: "Cancel task" }));
+    await waitFor(() =>
+      expect(server.state.messages.find((m) => m.id === "msg_task")?.meta.connectorTask?.status).toBe(
+        "cancelled",
+      ),
+    );
+  });
+
+  test("the service's result shows as text, never as markup", async () => {
+    const server = newServer();
+    const done = card({
+      status: "completed",
+      forms: [],
+      result: "<b>count: 42</b> <img src=x onerror=alert(1)>",
+    });
+    await show(ANA, server, (props) => (
+      <ConnectorTaskCardView workspaceId={WORKSPACE} card={done} agentId="agt_scout" {...props} />
+    ));
+    const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
+    expect(within(region).getByText("Done")).toBeDefined();
+    expect(region.querySelectorAll("b, img").length).toBe(0);
+    expect(region.textContent).toContain("<b>count: 42</b>");
+    expect(within(region).queryAllByRole("button", { name: "Cancel task" }).length).toBe(0);
   });
 });
