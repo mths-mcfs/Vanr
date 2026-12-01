@@ -833,12 +833,16 @@ const findFreeTime = defineStored({
     // An outside calendar not read to its end would show its busy time as free: no time is suggested over it.
     const unread = await unreadOutside(ctx.deps, ctx.workspaceId, people, to);
     if (unread.length > 0) {
+      // Who has such a calendar is named only in the asker's own DM: elsewhere the conversation would learn it.
+      const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
       const who = await ctx.deps.db
         .select({ userId: members.userId, handle: members.handle })
         .from(members)
         .where(and(eq(members.workspaceId, ctx.workspaceId), inArray(members.userId, unread)));
-      const names = who.map((m) => (m.userId === me.userId ? "yours" : `@${m.handle}`)).join(", ");
-      return `Can't tell when everyone is free: an outside calendar (${names}) hasn't been read in full, so its busy times aren't known. Ask its owner to check it on the calendar's Connect screen, or try without them.`;
+      const whose = ownDm
+        ? `(${who.map((m) => (m.userId === me.userId ? "yours" : `@${m.handle}`)).join(", ")})`
+        : `of ${[unread.includes(me.userId) && "yours", unread.some((id) => id !== me.userId) && "someone you named"].filter(Boolean).join(" or ")}`;
+      return `Can't tell when everyone is free: an outside calendar ${whose} hasn't been read in full, so its busy times aren't known. Ask its owner to check it on the calendar's Connect screen, or try without them.`;
     }
     const busy: [number, number][] = [];
     for (const userId of people) {

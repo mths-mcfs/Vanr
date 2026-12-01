@@ -8,7 +8,7 @@ import { schema } from "@vanr/engine/db";
 import { busyFromIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { refreshDueOutsideCalendars } from "../src/calendar-ics";
+import { refreshDueOutsideCalendars, refreshOutsideCalendar } from "../src/calendar-ics";
 import { openDm } from "../src/channels";
 import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
@@ -26,6 +26,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 /** Outside calendars served by the test: the path picks the ICS. */
 const icsBodies = new Map<string, string>();
+/** Holds the next answer for a path (read when asked, sent when released): a slow calendar. */
+const icsHolds = new Map<string, { reached: () => void; release: Promise<void> }>();
 const external: typeof fetch = Object.assign(
   async (input: string | URL | Request) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -38,6 +40,12 @@ const external: typeof fetch = Object.assign(
       return new Response(`BEGIN:VCALENDAR\r\n${ev.repeat(20_000)}END:VCALENDAR\r\n`);
     }
     const text = icsBodies.get(url.pathname);
+    const hold = icsHolds.get(url.pathname);
+    if (hold) {
+      icsHolds.delete(url.pathname);
+      hold.reached();
+      await hold.release;
+    }
     return text
       ? new Response(text, { headers: { "content-type": "text/calendar" } })
       : new Response("nope", { status: 404 });
@@ -1025,7 +1033,7 @@ describe("calendar with agents", () => {
       expect(cal?.error).toBe("calendar.outside_incomplete");
       const blind = await tool("find_available_time", { durationMinutes: 30, days: 1 });
       expect(blind.content).toContain("hasn't been read in full");
-      expect(blind.content).toContain("(yours)");
+      expect(blind.content).toContain("an outside calendar of yours");
       expect(blind.content).not.toContain("America/Sao_Paulo");
       // The same time as a plain event: the next read reaches its end, and 9:00 is busy.
       icsBodies.set(
@@ -1065,6 +1073,91 @@ describe("calendar with agents", () => {
       expect(failed?.error).toBe("calendar.outside_not_ics");
       const still = await tool("find_available_time", { durationMinutes: 30, days: 1 });
       expect(still.content).toContain("hasn't been read in full");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an older read of an outside calendar that ends late doesn't undo what a newer read found",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, call: tool } = t;
+      icsBodies.set("/late.ics", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
+      await ok(
+        call(ana, workspaceId, "POST", "/calendar/outside-calendars", {
+          name: "Late",
+          url: "https://93.184.215.14/late.ics",
+        }),
+        201,
+      );
+      const [cal] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.workspaceId, workspaceId));
+      if (!cal) throw new Error("no calendar");
+      // The older read gets an empty calendar and answers late.
+      let reached = () => {};
+      let release = () => {};
+      const atFetch = new Promise<void>((r) => {
+        reached = r;
+      });
+      icsHolds.set("/late.ics", { reached, release: new Promise<void>((r) => (release = r)) });
+      const older = refreshOutsideCalendar(server.deps, cal);
+      await atFetch;
+      try {
+        // Meanwhile a newer read finds a series it can't follow: the busy times can't be vouched for.
+        icsBodies.set(
+          "/late.ics",
+          "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        expect((await refreshOutsideCalendar(server.deps, cal)).error).toBe("calendar.outside_incomplete");
+      } finally {
+        release();
+      }
+      await older;
+      const [after] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.id, cal.id));
+      expect([after?.error, after?.readAt]).toEqual(["calendar.outside_incomplete", null]);
+      expect((await tool("find_available_time", { durationMinutes: 30, days: 1 })).content).toContain(
+        "hasn't been read in full",
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a time search blocked by a colleague's unread outside calendar names them only in the asker's own DM",
+    async () => {
+      const t = await team();
+      const { workspaceId, beto, lia, call: tool } = t;
+      icsBodies.set(
+        "/beto.ics",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      );
+      await ok(
+        call(beto, workspaceId, "POST", "/calendar/outside-calendars", {
+          name: "Personal",
+          url: "https://93.184.215.14/beto.ics",
+        }),
+        201,
+      );
+      const [b] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      const handle = `@${b?.handle}`;
+      const inChannel = (await tool("find_available_time", { handles: [handle] })).content;
+      expect(inChannel).toContain("an outside calendar of someone you named hasn't been read in full");
+      expect(inChannel).not.toContain(handle);
+      const dm = await openDm(server.deps.db, {
+        workspaceId,
+        userId: t.ana.user.id,
+        other: { type: "agent", id: lia.id },
+      });
+      const own = await toolRun(server, { workspaceId, agent: lia, channelId: dm, asker: t.ana });
+      expect((await own.call("find_available_time", { handles: [handle] })).content).toContain(`(${handle})`);
     },
     SERVER_TEST_MS,
   );

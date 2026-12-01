@@ -17,7 +17,7 @@ import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/eng
 import { newId } from "@vanr/engine/ids";
 import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, desc, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { agentNames } from "./agents";
 import { eventsInRange, expand, timezoneOf } from "./calendar";
 import { skippedRuns } from "./calendar-agenda";
@@ -29,8 +29,16 @@ import { columnsOf, visibleIssuesSql } from "./issues";
 import { readCapped } from "./routes/routines";
 import { anchorOf, canSeeRoutine, seriesRule, triggersOf } from "./routines";
 
-const { calendarIcsFeeds, outsideCalendars, outsideBusyTimes, members, issues, routines, workspaces } =
-  schema;
+const {
+  calendarIcsFeeds,
+  outsideCalendars,
+  outsideBusyTimes,
+  googleCalendarConnections,
+  members,
+  issues,
+  routines,
+  workspaces,
+} = schema;
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const DAY = 86_400_000;
@@ -325,8 +333,9 @@ const missed = (error: string) =>
 
 /**
  * Whose outside calendars can't vouch for their time until `to`: one with no complete read since it was added or
- * since a read found events it couldn't keep, or whose last complete read doesn't reach that far. Their free time
- * there isn't known.
+ * since a read found events it couldn't keep, or whose last complete read doesn't reach that far; or a Google
+ * Calendar whose full read hasn't reached its end (the first one, or one after a 410) or whose import doesn't reach
+ * `to` yet. Their free time there isn't known.
  */
 export async function unreadOutside(
   deps: AppDeps,
@@ -335,7 +344,7 @@ export async function unreadOutside(
   to: Date,
 ): Promise<string[]> {
   if (userIds.length === 0) return [];
-  const rows = await deps.db
+  const ics = await deps.db
     .selectDistinct({ userId: outsideCalendars.userId })
     .from(outsideCalendars)
     .where(
@@ -348,12 +357,35 @@ export async function unreadOutside(
         ),
       ),
     );
-  return rows.map((r) => r.userId);
+  const google = await deps.db
+    .select({ userId: googleCalendarConnections.userId })
+    .from(googleCalendarConnections)
+    .where(
+      and(
+        eq(googleCalendarConnections.workspaceId, workspaceId),
+        inArray(googleCalendarConnections.userId, [...userIds]),
+        or(
+          isNotNull(googleCalendarConnections.fullScanAt),
+          isNull(googleCalendarConnections.importedUntil),
+          lt(googleCalendarConnections.importedUntil, to),
+        ),
+      ),
+    );
+  return [...new Set([...ics, ...google].map((r) => r.userId))];
 }
 
 /** Reads the calendar and replaces its busy times. A failure stays in `error` (the screen shows it), without throwing. */
 export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): Promise<OutsideCalendar> {
   const at = deps.now();
+  // Each read stamps the calendar with a later `fetchedAt` than any before it: only the latest one started publishes,
+  // so an older read that ends late doesn't bring back busy times or a completeness a newer one took back.
+  const [stamp] = await deps.db
+    .update(outsideCalendars)
+    .set({
+      fetchedAt: sql`greatest(${at.toISOString()}::timestamptz, ${outsideCalendars.fetchedAt} + interval '1 millisecond')`,
+    })
+    .where(eq(outsideCalendars.id, row.id))
+    .returning({ at: outsideCalendars.fetchedAt });
   let error: string | null = null;
   let busy: { start: Date; end: Date }[] = [];
   try {
@@ -388,6 +420,17 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
             : "calendar.outside_failed";
   }
   await deps.db.transaction(async (tx) => {
+    const [latest] = await tx
+      .select({ id: outsideCalendars.id })
+      .from(outsideCalendars)
+      .where(
+        and(
+          eq(outsideCalendars.id, row.id),
+          stamp?.at ? eq(outsideCalendars.fetchedAt, stamp.at) : sql`false`,
+        ),
+      )
+      .for("update");
+    if (!latest) return;
     if (!error) {
       await tx.delete(outsideBusyTimes).where(eq(outsideBusyTimes.calendarId, row.id));
       if (busy.length)
@@ -405,7 +448,7 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
       .update(outsideCalendars)
       // A complete read vouches for the busy times kept; one that found events it couldn't keep takes that back
       // until the next complete read, whatever happens in between. Another failure leaves it as it was.
-      .set({ fetchedAt: at, error, ...(error ? (missed(error) ? { readAt: null } : {}) : { readAt: at }) })
+      .set({ error, ...(error ? (missed(error) ? { readAt: null } : {}) : { readAt: at }) })
       .where(eq(outsideCalendars.id, row.id));
   });
   const [fresh] = await deps.db.select().from(outsideCalendars).where(eq(outsideCalendars.id, row.id));
