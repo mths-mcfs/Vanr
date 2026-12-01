@@ -743,22 +743,22 @@ function toGoogle(c: Content, origin: string | null, entry: string | null = null
 
 /** The Google fields of what a person changed here, with the values of their change. */
 function fieldsOf(p: GooglePending): GoogleEventFields {
-  const t = p.time;
-  const start = t && new Date(t.start);
-  const end = t && new Date(t.end);
+  const at = (t: { at: string }, back = 0) => new Date(Date.parse(t.at) - back);
   return {
     ...(p.title !== undefined && { summary: clean(p.title).title }),
     ...(p.location !== undefined && { location: p.location ?? "" }),
     ...(p.description !== undefined && { description: p.description ?? "" }),
-    ...(t &&
-      start &&
-      end &&
-      (t.allDay
-        ? {
-            start: { date: localDate(start, t.timezone) },
-            end: { date: nextDate(localDate(new Date(end.getTime() - 1), t.timezone)) },
-          }
-        : { start: { dateTime: start.toISOString() }, end: { dateTime: end.toISOString() } })),
+    ...(p.start && {
+      start: p.start.allDay
+        ? { date: localDate(at(p.start), p.start.timezone) }
+        : { dateTime: at(p.start).toISOString() },
+    }),
+    // All day: Google's end is the day after the last one.
+    ...(p.end && {
+      end: p.end.allDay
+        ? { date: nextDate(localDate(at(p.end, 1), p.end.timezone)) }
+        : { dateTime: at(p.end).toISOString() },
+    }),
   };
 }
 
@@ -788,21 +788,13 @@ export async function queueOwnChange(
       : [];
   const by = c.actor.type === "person" ? c.actor.id : asked?.by;
   if (!by) return;
-  const retimed =
-    a.start.getTime() !== b.start.getTime() ||
-    a.end.getTime() !== b.end.getTime() ||
-    a.allDay !== b.allDay ||
-    a.timezone !== b.timezone;
+  // Whole days or the zone changed: both ends change form.
+  const reshaped = a.allDay !== b.allDay || a.timezone !== b.timezone;
+  const side = (d: Date) => ({ at: d.toISOString(), allDay: a.allDay, timezone: a.timezone });
   const pending: GooglePending = {
     ...(a.title !== b.title && { title: a.title }),
-    ...(retimed && {
-      time: {
-        start: a.start.toISOString(),
-        end: a.end.toISOString(),
-        allDay: a.allDay,
-        timezone: a.timezone,
-      },
-    }),
+    ...((reshaped || a.start.getTime() !== b.start.getTime()) && { start: side(a.start) }),
+    ...((reshaped || a.end.getTime() !== b.end.getTime()) && { end: side(a.end) }),
     ...(a.location !== b.location && { location: a.location }),
     ...(a.description !== b.description && { description: a.description }),
   };

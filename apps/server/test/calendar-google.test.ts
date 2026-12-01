@@ -2030,6 +2030,13 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       location: "Room 2",
       start: before?.start,
     });
+    // Beto moves only the start; Ana then moves only the end: the start on Google stays hers.
+    await updateEvent(beto, w, call.id, { start: hour(9, 2).replace(":00:00", ":30:00"), end: hour(10, 2) });
+    await settle();
+    await updateEvent(ana, w, call.id, { end: hour(11, 2) });
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
   }, 60_000);
 
   test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {

@@ -601,7 +601,9 @@ export const googleCalendarConnections = pgTable(
 /** Fields a person changed here, with their values, waiting to go to their own Google event. */
 export interface GooglePending {
   title?: string;
-  time?: { start: string; end: string; allDay: boolean; timezone: string };
+  /** Each end of the time on its own: a teammate's move of the other end stays here. */
+  start?: { at: string; allDay: boolean; timezone: string };
+  end?: { at: string; allDay: boolean; timezone: string };
   location?: string | null;
   description?: string | null;
 }
