@@ -1581,8 +1581,9 @@ export class AgentRuntime implements RuntimePort {
           try {
             return (await this.steer(live, row)) !== null;
           } catch (err) {
-            // The claim didn't go in: the message waits where it was, for a retry or the next run.
-            if (!live.after.some((m) => m.id === messageId)) live.after.splice(at, 0, row);
+            // The claim didn't go in: the message waits where it was, as it is now (deleted meanwhile, it doesn't).
+            const [now] = await this.current([row]).catch(() => [row]);
+            if (now && !live.after.some((m) => m.id === messageId)) live.after.splice(at, 0, now);
             throw err;
           }
         })) || steered;

@@ -4,6 +4,7 @@
 // hears of it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { RiskTracker } from "@vanr/engine/effects";
 import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ToolContext } from "../src/runtime/tools";
@@ -140,6 +141,32 @@ describe("runner tools in a private draft", () => {
           expect.stringContaining("private draft"),
         ]);
       }
+      // With all three risks in the run (the rule of two), the call would go to the reviewer: a draft asks none.
+      let reviewed = 0;
+      const risk = new RiskTracker();
+      risk.raise({ flag: "A", source: "email from x@outside.test" });
+      risk.raise({ flag: "B", source: "the shop's customer list" });
+      risk.raise({ flag: "C", source: "a message out" });
+      const reacted = await run.call(
+        "schedule_reminder",
+        { text: "Client X: 40% off", at: new Date(Date.now() + 3_600_000).toISOString() },
+        {
+          ...draft,
+          risk,
+          review: async () => {
+            reviewed++;
+            return null;
+          },
+          // As the runtime answers in a draft: rejected, no card.
+          requestApproval: async () => ({
+            id: "",
+            decision: "rejected",
+            reason: "private draft",
+            byName: "Draft mode",
+          }),
+        },
+      );
+      expect([reacted.isError, reviewed]).toEqual([true, 0]);
       // A post to another channel that a standing rule lets through without asking is still refused.
       const ruled = await run.call(
         "post_message",

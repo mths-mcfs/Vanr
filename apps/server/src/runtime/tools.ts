@@ -1358,7 +1358,9 @@ async function shortcutOf(
     const rule = await ctx.standingRule(tool, plan.rule.key);
     if (rule) return { kind: "allow", by: { kind: "rule", ruleId: rule.id } };
   }
-  if (reviewable(decision)) {
+  // A draft run asks no reviewer: the reviewer's run would show the action to the channel, and the draft's
+  // approval path refuses it anyway.
+  if (reviewable(decision) && !ctx.draftFor) {
     const verdict = await ctx.review({
       tool,
       effect: decision.effect,

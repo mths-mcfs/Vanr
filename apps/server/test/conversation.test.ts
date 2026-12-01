@@ -560,6 +560,7 @@ describe("the queue and send now", () => {
       );
       // The write did fail: the message shows no agent waiting yet.
       const sent = (await list(ana, w, general)).find((m) => m.body === body.body);
+      expect(sent).toBeDefined();
       expect(sent?.receipts.queuedBy ?? []).toEqual([]);
       const queued = await post(ana, w, general, body);
       expect((await list(ana, w, general)).find((m) => m.id === queued.id)?.receipts.queuedBy).toEqual([
