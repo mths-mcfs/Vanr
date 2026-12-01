@@ -754,15 +754,17 @@ function rowFields(c: Content, timezone: string) {
 }
 
 /**
- * The person's own event: theirs, single, and with them as its only participant (an invited agent shares it; one with
- * nobody is the workspace's).
+ * Theirs, with them as its only participant: nobody else sees it (an invited agent shares it; one with nobody is the
+ * workspace's).
  */
-const ownedBy = (row: EventRow, userId: string) =>
+const alone = (row: EventRow, userId: string) =>
   row.createdBy.type === "person" &&
   row.createdBy.id === userId &&
-  !row.rule &&
   row.participants.length > 0 &&
   row.participants.every((p) => p.type === "person" && p.id === userId);
+
+/** The person's own event: theirs alone, and single. */
+const ownedBy = (row: EventRow, userId: string) => alone(row, userId) && !row.rule;
 
 // ---- from Google to here ----
 
@@ -904,19 +906,20 @@ async function lockedRow(tx: Db, conn: Conn, id: string): Promise<EventRow | nul
 
 /**
  * Google's edits and deletion count here only for the person's own single event (E28), whichever side it came from.
- * An import shared in Vanr (a teammate added, made a series) is a Vanr event from then on, even unshared later: the
- * one here rules, and its event on Google follows it.
+ * An import shared in Vanr (a teammate, an agent or the workspace added) is a Vanr event from then on, even unshared
+ * later: the one here rules, and its Google original is left as it was (A39). One made a series stays out while it
+ * repeats, and follows Google again once single (E32).
  */
 const followsGoogle = (row: EventRow, link: Pair, userId: string) =>
   link.occurrence === "" && !row.ruledHere && ownedBy(row, userId);
 
 /**
- * In the transaction of a change here: an import that stopped being its person's own single event stays a Vanr one.
- * The mark is on the event, so a replacement copy (its Google original cancelled) doesn't hand it back to Google, and
+ * In the transaction of a change here: an import shared with someone else (a teammate, an agent, the workspace) stays a
+ * Vanr one; a repeat alone doesn't share it (E32). The mark is on the event, so a replacement copy (its Google original cancelled) doesn't hand it back to Google, and
  * on its import's pair, so Vanr never writes to that Google original again, deleted here included (A39).
  */
 export async function ruleHereIfShared(db: Db, row: EventRow) {
-  if (row.ruledHere || (row.createdBy.type === "person" && ownedBy(row, row.createdBy.id))) return;
+  if (row.ruledHere || (row.createdBy.type === "person" && alone(row, row.createdBy.id))) return;
   const frozen = await db
     .update(googleCalendarPairs)
     .set({ frozen: true })
@@ -1077,6 +1080,23 @@ async function keepBusy(deps: AppDeps, tx: Db, conn: Conn, item: GoogleEvent, sc
     });
 }
 
+/** Of these events, the single imports kept by their person that Google marks Free: not busy (E32). */
+export async function freeImports(db: Db, rows: readonly EventRow[]): Promise<Set<string>> {
+  const ids = rows.filter((r) => !r.ruledHere && !r.rule).map((r) => r.id);
+  if (ids.length === 0) return new Set();
+  const free = await db
+    .select({ entryId: googleCalendarPairs.entryId })
+    .from(googleCalendarPairs)
+    .where(
+      and(
+        inArray(googleCalendarPairs.entryId, ids),
+        eq(googleCalendarPairs.origin, "google"),
+        eq(googleCalendarPairs.free, true),
+      ),
+    );
+  return new Set(free.map((f) => f.entryId));
+}
+
 /** The busy times read from these people's Google Calendars in [from, to), up to `limit`. */
 export function googleBusyOf(
   db: Db,
@@ -1136,15 +1156,21 @@ async function applyLocked(
   if (ours && !link) return adopt(deps, tx, conn, item, scan);
   if (!ours) await keepBusy(deps, tx, conn, item, scan);
   if (item.status === "cancelled") return link ? goneThere(deps, tx, conn, link, row) : undefined;
-  if (link && scan) await tx.update(googleCalendarPairs).set({ seenAt: scan }).where(pairWhere(link));
+  // Marked Free in Google: it shows here, but the time search doesn't count it (E32).
+  const free = link?.origin === "google" ? item.transparency === "transparent" : undefined;
+  if (link && (scan || (free !== undefined && free !== link.free)))
+    await tx
+      .update(googleCalendarPairs)
+      .set({ ...(scan ? { seenAt: scan } : {}), ...(free !== undefined ? { free } : {}) })
+      .where(pairWhere(link));
   const content = contentOfGoogle(item);
   if (!content) return;
   const hash = hashOf(content);
   if (link) {
     if (link.hash === hash) return;
     const follows = !!row && followsGoogle(row, link, conn.userId);
-    // Deleted here: the reconciliation deletes it there. The one here rules: the pair keeps the content from there,
-    // and the reconciliation sees the difference and redoes it.
+    // Deleted here, or shared in Vanr: the pair keeps the content from there, and the Google original is left as it
+    // is (A39).
     await tx.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
     // Its own change coming back (what went from here): nothing changes here.
     if (!row || !follows || hashOf(contentHere(toEvent(row))) === hash) return;
@@ -1196,6 +1222,7 @@ async function applyLocked(
     hash,
     start: created.start,
     seenAt: scan,
+    free: item.transparency === "transparent",
   });
   await recordChange(
     { ...deps, db: tx },
@@ -1361,6 +1388,15 @@ async function push(deps: AppDeps, round: Round, token: string) {
     const seenAt = conn.fullScanAt;
     if (link) {
       const copy = link.origin === "here";
+      // Read again right before the write, the event first: a share, a repeat or a delete may have committed while
+      // this round waited on another write (A39).
+      if (!copy) {
+        const [now] = await db
+          .select()
+          .from(calendarEntries)
+          .where(and(eq(calendarEntries.id, row.id), eq(calendarEntries.workspaceId, conn.workspaceId)));
+        if (!now || !followsGoogle(now, link, conn.userId) || (await frozenNow(link))) return true;
+      }
       try {
         const saved = await api.patch(
           token,

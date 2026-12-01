@@ -23,7 +23,7 @@ import {
   ruleOf,
   timezoneOf,
 } from "../calendar";
-import { googleBusyOf } from "../calendar-google";
+import { freeImports, googleBusyOf } from "../calendar-google";
 import { unreadOutside } from "../calendar-ics";
 import { canReadChannel, channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
@@ -848,8 +848,13 @@ const findFreeTime = defineStored({
     const busy: [number, number][] = [];
     for (const userId of people) {
       const view = { ...me, userId };
-      for (const r of await eventsInRange(ctx.deps.db, view, from, to))
+      const rows = await eventsInRange(ctx.deps.db, view, from, to);
+      // An import marked Free in Google shows on the calendar but leaves its time free, as in Google (E32).
+      const free = await freeImports(ctx.deps.db, rows);
+      for (const r of rows) {
+        if (free.has(r.id)) continue;
         for (const e of expand(r, from, to)) busy.push([Date.parse(e.start), Date.parse(e.end)]);
+      }
     }
     // One more than the read keeps: past it, the times left out would look free. Google's busy times count even
     // where no event here shows them (a copy from another workspace, an import a teammate deleted here).

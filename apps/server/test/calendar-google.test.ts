@@ -2099,6 +2099,156 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(Object.keys(await busy()).sort()).toEqual([board, trip].sort());
   }, 60_000);
 
+  const marks = async (entryId: string) => {
+    const [pair] = await server.deps.db
+      .select({ frozen: schema.googleCalendarPairs.frozen, free: schema.googleCalendarPairs.free })
+      .from(schema.googleCalendarPairs)
+      .where(
+        and(eq(schema.googleCalendarPairs.entryId, entryId), eq(schema.googleCalendarPairs.origin, "google")),
+      );
+    const [row] = await server.deps.db
+      .select({ ruledHere: schema.calendarEntries.ruledHere })
+      .from(schema.calendarEntries)
+      .where(eq(schema.calendarEntries.id, entryId));
+    return { ...pair, ...row };
+  };
+
+  test("A39: a round waiting on another write doesn't PATCH an import its person shared meanwhile", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-a39wait@gmail.test");
+    const there = google.put({
+      summary: "Client meeting",
+      start: { dateTime: hour(14, 2) },
+      end: { dateTime: hour(15, 2) },
+    });
+    await connect(ana, workspaceId);
+    const notes = await createEvent(ana, w, {
+      title: "Notes",
+      start: hour(9, 2),
+      end: hour(10, 2),
+      participants: [{ type: "person", id: ana.user.id }],
+    });
+    await settle();
+    const [copy] = google.byTitle("Notes");
+    const meeting = await entry(workspaceId, "Client meeting");
+    // Changes the next round will send, written straight to the events (no round starts for them): the copy's first.
+    for (const [id, title] of [
+      [notes.id, "Notes (final)"],
+      [meeting.id, "Owner edit waiting to sync"],
+    ])
+      await server.deps.db
+        .update(schema.calendarEntries)
+        .set({ title })
+        .where(eq(schema.calendarEntries.id, id ?? ""));
+    const sent = google.patches.length;
+    const held = holdNextPatch();
+    let round: Promise<void> = Promise.resolve();
+    try {
+      round = syncGoogle(server.deps, (await connection(workspaceId, ana.user.id)).id);
+      await held.atPatch;
+      await updateEvent(ana, w, meeting.id, { participants: both(ana, beto) });
+      expect(await marks(meeting.id)).toMatchObject({ frozen: true, ruledHere: true });
+      expect(google.patches.slice(sent)).toEqual([]);
+    } finally {
+      held.release();
+    }
+    await round;
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.patches.slice(sent).map((p) => p.id)).toEqual([copy?.id ?? "no copy"]);
+    expect(google.events.get(there)?.summary).toBe("Client meeting");
+  }, 60_000);
+
+  test("renaming a tentative import of the person's own keeps it tentative in Google; a copy still goes confirmed", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-tentative@gmail.test");
+    const there = google.put({
+      summary: "Maybe lunch",
+      status: "tentative",
+      start: { dateTime: hour(12, 2) },
+      end: { dateTime: hour(13, 2) },
+    });
+    await connect(ana, workspaceId);
+    await updateEvent(ana, w, (await entry(workspaceId, "Maybe lunch")).id, { title: "Maybe lunch (Fri)" });
+    await settle();
+    expect(google.events.get(there)).toMatchObject({ summary: "Maybe lunch (Fri)", status: "tentative" });
+    const review = await createEvent(beto, w, {
+      title: "Review",
+      start: hour(15, 2),
+      end: hour(16, 2),
+      participants: both(ana, beto),
+    });
+    await settle();
+    await updateEvent(beto, w, review.id, { title: "Review moved" });
+    await settle();
+    const [copy] = google.byTitle("Review moved");
+    expect(google.patches.filter((p) => p.id === copy?.id).at(-1)?.body.status).toBe("confirmed");
+  }, 60_000);
+
+  test("E32: a repeat on a private import doesn't freeze it; sharing with a teammate, an agent or the workspace does", async () => {
+    const { ana, beto, workspaceId, general, w } = await team("ana-e32@gmail.test");
+    const there = google.put({
+      summary: "Client meeting",
+      start: { dateTime: hour(14, 2) },
+      end: { dateTime: hour(15, 2) },
+    });
+    for (const [summary, h] of [
+      ["Team", 9],
+      ["Bot", 10],
+      ["All", 11],
+    ] as const)
+      google.put({ summary, start: { dateTime: hour(h, 3) }, end: { dateTime: hour(h + 1, 3) } });
+    await connect(ana, workspaceId);
+    const meeting = await entry(workspaceId, "Client meeting");
+    await updateEvent(ana, w, meeting.id, { rule: { freq: "daily", count: 3, timezone: "UTC" } });
+    await settle();
+    expect(await marks(meeting.id)).toMatchObject({ frozen: false, ruledHere: false });
+    await updateEvent(ana, w, meeting.id, { rule: null });
+    await settle();
+    await updateEvent(ana, w, meeting.id, { title: "Client meeting (moved)" });
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)?.summary).toBe("Client meeting (moved)");
+    expect(await marks(meeting.id)).toMatchObject({ frozen: false, ruledHere: false });
+    const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+    for (const [title, participants] of [
+      ["Team", both(ana, beto)],
+      [
+        "Bot",
+        [
+          { type: "person", id: ana.user.id },
+          { type: "agent", id: lia.id },
+        ],
+      ],
+      ["All", []],
+    ] as const) {
+      const row = await entry(workspaceId, title);
+      await updateEvent(ana, w, row.id, { participants });
+      expect(await marks(row.id)).toMatchObject({ frozen: true, ruledHere: true });
+    }
+  }, 60_000);
+
+  test("E32: an event marked Free in Google shows here but the time search leaves its time free, until Google marks it busy", async () => {
+    const { ana, workspaceId, general, w } = await team("ana-freeimport@gmail.test");
+    const focus = google.put({
+      summary: "Focus (Free)",
+      transparency: "transparent",
+      start: { dateTime: hour(12, 0) },
+      end: { dateTime: hour(14, 0) },
+    });
+    await connect(ana, workspaceId);
+    expect(await titles(ana, w)).toEqual(["Focus (Free)"]);
+    const row = await entry(workspaceId, "Focus (Free)");
+    expect(await marks(row.id)).toMatchObject({ free: true });
+    const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+    const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+    const free = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+    expect(free.content.split("\n")[0]).toContain("(2026-11-02T12:30:00.000Z)");
+    google.edit(focus, { transparency: "opaque" });
+    ok(await sync(ana, w));
+    expect(await marks(row.id)).toMatchObject({ free: false });
+    const busy = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+    expect(busy.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
+  }, 60_000);
+
   test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {
     const { ana, beto, workspaceId, general, w } = await team("ana-busy@gmail.test");
     const board = google.put({

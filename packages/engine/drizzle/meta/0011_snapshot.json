@@ -1,5 +1,5 @@
 {
-  "id": "f106d8c5-a897-4d5a-9305-f0c830b8c2bf",
+  "id": "f931281d-58ed-4505-8e14-0b5c23e08a2c",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -14519,6 +14519,13 @@
         },
         "frozen": {
           "name": "frozen",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "free": {
+          "name": "free",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,

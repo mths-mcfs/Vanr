@@ -617,6 +617,8 @@ export const googleCalendarPairs = pgTable(
      * On an import shared in Vanr (A39): Vanr never writes to its Google original again, not even to delete it.
      */
     frozen: boolean("frozen").notNull().default(false),
+    /** On an import: marked Free in Google, so the time search doesn't count it as busy (E32). */
+    free: boolean("free").notNull().default(false),
   },
   (t) => [
     uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),

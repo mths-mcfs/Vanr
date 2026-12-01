@@ -119,9 +119,11 @@ export const vanrMark = (e: GoogleEvent | null | undefined) => ({
   entry: e?.extendedProperties?.private?.[VANR_ENTRY],
 });
 
-/** `confirmed` also brings back an event deleted there while the one here still holds (patch). */
+/**
+ * On a copy, `confirmed` also brings back one deleted there while the one here still holds (patch). An import keeps
+ * the status its person gave it in Google (a tentative event stays tentative).
+ */
 const body = (e: GoogleEventInput) => ({
-  status: "confirmed",
   summary: e.summary,
   description: e.description ?? "",
   location: e.location ?? "",
@@ -129,6 +131,7 @@ const body = (e: GoogleEventInput) => ({
   end: e.end,
   ...(e.origin
     ? {
+        status: "confirmed",
         extendedProperties: {
           private: { [VANR_ORIGIN]: e.origin, ...(e.entry ? { [VANR_ENTRY]: e.entry } : {}) },
         },
