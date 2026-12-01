@@ -60,6 +60,10 @@ const EXTRAS: Record<string, string> = {
   listChannelDrafts: "the agent's drafts only the requester sees (P34); the route came after the table",
   postDraft: "posts an agent's draft as its message (P34); the route came after the table",
   discardDraft: "discards an agent's draft (P34); the route came after the table",
+  getPrivateDrafts:
+    "how many private drafts an agent writes for others, for its owner and admins (P34, A27); after the table",
+  stopPrivateDrafts:
+    "stops an agent's private drafts for others without showing them (P34, A27); after the table",
 };
 
 const rows: Row[] = table.methods;
