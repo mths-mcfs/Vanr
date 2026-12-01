@@ -719,9 +719,10 @@ describe("review attacks", () => {
       });
       expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
     }
-    // A literal key with a value from a variable reads as before.
-    for (const cmd of ['git -c "color.ui=$C" log', "git -c color.ui=never log"])
-      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "run" });
+    // A literal key with a literal value reads as before. With a value from a variable, the quotes are gone by
+    // now, so it reads as `-c k=$V`, which can add a word: it asks (round 12, as `git -C "$DIR"`).
+    expect(judgeCommand("git -c color.ui=never log", denyClean).kind).toBe("run");
+    expect(judgeCommand('git -c "color.ui=$C" log', auto).kind).toBe("ask");
   });
 
   test("round 11: git autocorrect and a subcommand from a pattern are unread: they ask, and a deny rule refuses", () => {
@@ -797,8 +798,53 @@ describe("review attacks", () => {
       });
       expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
     }
-    for (const cmd of ["git -C src status", "git -c color.ui=never log", 'git -c "color.ui=$C" log'])
+    for (const cmd of ["git -C src status", "git -c color.ui=never log"])
       expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "run" });
+  });
+
+  test("round 13: a variable in a git config value can add the subcommand: it asks, and a deny rule refuses", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    const allowGit = { ...auto, mode: "manual" as const, rules: [rule("command", "git", "allow")] };
+    for (const cmd of [
+      'V="y clean"; git -c core.x=$V -fdx',
+      'V="y clean"; git -c core.x=${V} -fdx',
+      "git -c core.x=$(echo y clean) -fdx",
+      "git --config-env core.x=$V -fdx",
+      'V="y push"; git -c core.x=$V origin HEAD:main',
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, allowGit).kind }).toEqual({ cmd, kind: "ask" });
+      const deny = cmd.includes("push") ? { ...auto, rules: [denyPush] } : denyClean;
+      expect({ cmd, kind: judgeCommand(cmd, deny).kind }).toEqual({ cmd, kind: "deny" });
+    }
+  });
+
+  test("round 13: only an active shell pattern in a git option is unread; a quoted or plain bracket or brace isn't", () => {
+    const pushDenied = { ...auto, rules: [denyPush] };
+    for (const cmd of [
+      "git -C 'source [archive]' status --short",
+      "git --attr-source='HEAD@{0}' check-attr text -- package.json",
+      "git --attr-source='HEAD^{tree}' check-attr text -- package.json",
+      "git --attr-source=HEAD@{0} check-attr text -- package.json",
+      "git --attr-source=HEAD^{tree} check-attr text -- package.json",
+      "git -C src\\[x] status",
+      "git -c 'core.x=a[b]' status",
+      "git -c core.x=a* status",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "run" });
+      expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "run" });
+    }
+    for (const cmd of [
+      "git -[C] . clean -fdx",
+      "git -C * -fdx",
+      "git -{C,c} . clean -fdx",
+      "git -c c[o]re.x=y status",
+      "git -C {.,x} status",
+      "git -C {a..c} status",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "deny" });
+    }
   });
 
   test("round 10: --shallow-file takes the next word, so it doesn't hide git clean", () => {

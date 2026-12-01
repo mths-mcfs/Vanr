@@ -57,7 +57,8 @@ export type Verdict =
 const MAX_DEPTH = 6;
 const MAX_COMMANDS = 500;
 
-type Token = { t: "word"; v: string; dyn: boolean } | { t: "op"; v: string };
+/** `glob`: the index of the word's first unquoted, unescaped pattern character (`*`, `?`, `[`, a `{` that expands), or -1. */
+type Token = { t: "word"; v: string; dyn: boolean; glob: number } | { t: "op"; v: string };
 
 interface Scan {
   tokens: Token[];
@@ -92,11 +93,13 @@ function scan(src: string): Scan {
   let word = "";
   let inWord = false;
   let dyn = false;
+  let glob = -1;
   const flush = () => {
-    if (inWord) tokens.push({ t: "word", v: word, dyn });
+    if (inWord) tokens.push({ t: "word", v: word, dyn, glob });
     word = "";
     inWord = false;
     dyn = false;
+    glob = -1;
   };
   let i = 0;
   while (i < src.length) {
@@ -173,7 +176,7 @@ function scan(src: string): Scan {
       flush();
       const end = closeParen(src, i + 2);
       subs.push(src.slice(i + 2, end - 1));
-      tokens.push({ t: "word", v: "<(…)", dyn: true });
+      tokens.push({ t: "word", v: "<(…)", dyn: true, glob: -1 });
       i = end;
       continue;
     }
@@ -197,6 +200,10 @@ function scan(src: string): Scan {
       continue;
     }
     if (c === "$") dyn = true;
+    // A brace expands only with a `,` or a `..` inside (`HEAD@{0}` stays as it is).
+    const close = c === "{" ? src.indexOf("}", i) : -1;
+    const inner = close < 0 ? "" : src.slice(i + 1, close);
+    if (glob < 0 && ("*?[".includes(c) || inner.includes(",") || inner.includes(".."))) glob = word.length;
     word += c;
     inWord = true;
     i++;
@@ -507,11 +514,13 @@ function analyze(src: string, ctx: Ctx) {
   for (const s of subs) analyze(s, { ...ctx, depth: ctx.depth + 1 });
   let argv: string[] = [];
   let dyn: boolean[] = [];
+  let glob: number[] = [];
   let i = 0;
   const end = () => {
-    if (argv.length) simple(argv, dyn, ctx);
+    if (argv.length) simple(argv, dyn, glob, ctx);
     argv = [];
     dyn = [];
+    glob = [];
   };
   while (i < tokens.length) {
     const tok = tokens[i] as Token;
@@ -550,12 +559,13 @@ function analyze(src: string, ctx: Ctx) {
     }
     argv.push(tok.v);
     dyn.push(tok.dyn);
+    glob.push(tok.glob);
     i++;
   }
   end();
 }
 
-function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
+function simple(rawArgv: string[], rawDyn: boolean[], rawGlob: number[], ctx: Ctx) {
   const { facts } = ctx;
   if (facts.commands.length >= MAX_COMMANDS) {
     if (!facts.unread.includes("too many commands")) unread(ctx, "too many commands");
@@ -569,6 +579,7 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
   }
   let argv = rawArgv.slice(at);
   let dyn = rawDyn.slice(at);
+  let glob = rawGlob.slice(at);
   // Wrappers that run the rest as a command.
   let guard = 0;
   for (; guard < 20 && argv.length; guard++) {
@@ -661,6 +672,7 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
     if ((name === "sudo" || name === "doas") && next >= argv.length) unread(ctx, `${name} runs a shell`);
     argv = argv.slice(next);
     dyn = dyn.slice(next);
+    glob = glob.slice(next);
   }
   if (guard >= 20) unread(ctx, "too many wrappers");
   if (!argv.length) return;
@@ -670,8 +682,9 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
     const parts = (brace[1] as string).split(",");
     argv = [...parts, ...argv.slice(1)];
     dyn = [...parts.map(() => false), ...dyn.slice(1)];
+    glob = [...parts.map((p) => p.search(/[*?[]/)), ...glob.slice(1)];
     facts.opaque.push("brace expansion");
-    simple(argv, dyn, ctx);
+    simple(argv, dyn, glob, ctx);
     return;
   }
   const head = argv[0] as string;
@@ -739,7 +752,7 @@ function simple(rawArgv: string[], rawDyn: boolean[], ctx: Ctx) {
       for (const text of run === true ? [] : run) script(text, false, ctx);
     }
   }
-  deletes(name, argv, dyn, ctx);
+  deletes(name, argv, dyn, glob, ctx);
 }
 
 function script(text: string, dynamic: boolean, ctx: Ctx) {
@@ -917,7 +930,7 @@ function gitNormal(argv: readonly string[]): readonly string[] {
   return sub ? [argv[0] as string, sub, ...rest] : argv;
 }
 
-function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
+function deletes(name: string, argv: string[], dyn: boolean[], glob: number[], ctx: Ctx) {
   const out = ctx.facts.deletes;
   const args = argv.slice(1);
   const has = (...flags: string[]) => args.some((a) => flags.includes(a));
@@ -934,7 +947,8 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
       const tail = args.slice(x + 1);
       const stop = tail.findIndex((a) => a === ";" || a === "+");
       const sub = stop < 0 ? tail : tail.slice(0, stop);
-      if (sub.length) simple(sub, dyn.slice(x + 2, x + 2 + sub.length), ctx);
+      if (sub.length)
+        simple(sub, dyn.slice(x + 2, x + 2 + sub.length), glob.slice(x + 2, x + 2 + sub.length), ctx);
       x += sub.length;
     }
     return;
@@ -962,12 +976,13 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
       else if (key === "help.autocorrect") unread(ctx, "git autocorrect");
       else if (GIT_EXEC_KEYS.test(key)) ctx.facts.opaque.push(`git -c ${key}`);
     }
-    // An option from a variable or a pattern (`git -[C] . clean`, `git -C $X`) can change which word is the
-    // subcommand.
+    // An option from a variable or a shell pattern (`git -[C] . clean`, `git -C $X`, `git -c k=$V`) can change
+    // which word is the subcommand; a config value's pattern can't (every match keeps the `key=`).
     for (let k = 1; k < at; k++) {
       const w = argv[k] as string;
       const conf = argv[k - 1] === "-c" || argv[k - 1] === "--config-env";
-      if (conf ? GLOB.test(w.split("=")[0] as string) : dyn[k] || GLOB.test(w))
+      const g = glob[k] ?? 0;
+      if (dyn[k] || (g >= 0 && !(conf && w.includes("=") && g > w.indexOf("="))))
         unread(ctx, "git option from a variable or a pattern");
     }
     // The subcommand from a variable or a pattern (`git [c]lean`), or an alias of that name set on the command
