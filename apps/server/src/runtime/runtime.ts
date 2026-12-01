@@ -1551,7 +1551,7 @@ export class AgentRuntime implements RuntimePort {
         });
     } catch (err) {
       // Not written, not queued: a resend of the post finds it out of the queue and queues it again.
-      live.after = live.after.filter((m) => m !== row);
+      live.after = live.after.filter((m) => m.id !== row.id);
       throw err;
     }
     // A draft run is the requester's alone: the channel learns the message waits, not which run holds it.

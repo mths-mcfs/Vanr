@@ -558,6 +558,9 @@ describe("the queue and send now", () => {
         () => call(ana, "POST", `${w}/channels/${general}/messages`, body),
         1,
       );
+      // The write did fail: the message shows no agent waiting yet.
+      const sent = (await list(ana, w, general)).find((m) => m.body === body.body);
+      expect(sent?.receipts.queuedBy ?? []).toEqual([]);
       const queued = await post(ana, w, general, body);
       expect((await list(ana, w, general)).find((m) => m.id === queued.id)?.receipts.queuedBy).toEqual([
         lia.id,
