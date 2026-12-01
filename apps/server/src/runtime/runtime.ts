@@ -1703,6 +1703,7 @@ export class AgentRuntime implements RuntimePort {
           authorName: await this.personName(live),
         },
         personId: requesterOf(live.trigger),
+        testerId: (live.trigger.meta as MessageMeta).routine?.test ? personOf(live.trigger) : null,
         runRunnerId: live.runner?.id ?? null,
         personStore: () => {
           if (live.person.id) live.person.pinned = true;

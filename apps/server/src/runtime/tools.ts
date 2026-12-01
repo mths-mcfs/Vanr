@@ -96,6 +96,8 @@ export interface ToolContext {
   trigger: { id: string; authorId: string; authorName: string } | null;
   /** The person who started the run (the message's author, if a person): the origin of what the run writes. */
   personId?: string | null;
+  /** In a routine test, the person testing: they asked (rule A3), so a connector's questions go to them. */
+  testerId?: string | null;
   /**
    * The runner lent to the agent when the run started (null: none). The run's admission checked who may use
    * that one, so the run keeps it: a runner swapped in mid-run isn't used (`runners/agent-tools.ts`).

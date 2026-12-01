@@ -13,6 +13,7 @@ import { eventMatches, patternProblem } from "../src/routines";
 import { personSaid } from "../src/runtime/reviewer";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
+import { startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { wrapQuery } from "./lock-double";
 import { addToChannel, type Called, call, seedAgent, ws } from "./route-calls";
@@ -24,9 +25,13 @@ const HOUR = 60 * MIN;
 let server: RunningServer;
 /** Every request the model got: what each run reads of its conversation. */
 const seen: ModelRequest[] = [];
+/** A connector whose `archive_item` asks a question before it acts (MRTR). */
+const stock = startFakeMcp({ modern: true });
 beforeAll(async () => {
   const fake = fakeProvider();
   server = await startTestServer({
+    env: { ALLOW_PRIVATE_NETWORKS: "true" },
+    fetchExternal: fetch,
     now: () => new Date(Date.now() + skew),
     modelProvider: {
       kind: "fake",
@@ -37,7 +42,10 @@ beforeAll(async () => {
     },
   });
 }, SERVER_TEST_MS);
-afterAll(() => server.stop(), SERVER_TEST_MS);
+afterAll(async () => {
+  await server.stop();
+  stock.stop();
+}, SERVER_TEST_MS);
 
 let n = 0;
 const email = (who: string) => `${who}${++n}@routines-p1.test`;
@@ -1640,6 +1648,94 @@ describe("review round 11", () => {
       const [run] = await runsOf(r.id);
       const fromTest = ok(await spec({ threadId: run?.threadId, messageId: run?.threadId })).spec;
       expect(JSON.stringify(fromTest).includes("Draft-only")).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("review round 12", () => {
+  test(
+    "a connector's question in a routine test goes to the tester; a real run of the routine still asks the owner",
+    async () => {
+      const { workspaceId, w, base, routine, ana, lia } = await team();
+      const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+      const started = ok(
+        await call(ana, "POST", `${w}/connectors/custom`, {
+          serverUrl: stock.url,
+          apiKey: stock.apiKey,
+          label: "Stock",
+          nextPath: "/",
+        }),
+      );
+      const conn: string = started.server.id;
+      ok(
+        await call(ana, "PUT", `${w}/connectors/custom/${conn}/tools`, {
+          label: "Stock",
+          tools: ["archive_item", "count_stock"].map((name) => ({ name, access: "read", label: "" })),
+        }),
+      );
+      ok(await call(ana, "PUT", `${w}/agents/${lia.id}/access`, { connectors: { [conn]: true } }));
+      const archive = (name: string) => `[[tool:mcp_stock__archive_item ${JSON.stringify({ name })}]]`;
+      const asked = async (text: string) => {
+        let found: typeof schema.questions.$inferSelect | undefined;
+        await waitFor(async () => {
+          const open = await server.deps.db
+            .select()
+            .from(schema.questions)
+            .where(and(eq(schema.questions.workspaceId, workspaceId), eq(schema.questions.status, "open")));
+          found = open.find((q) => q.text.includes(text));
+          return found !== undefined;
+        });
+        if (!found) throw new Error("no question");
+        return found;
+      };
+      // Beto, who doesn't own the agent, tests a draft in his DM; the owner doesn't see that routine.
+      const r = ok(
+        await call(beto, "POST", base, {
+          agentId: lia.id,
+          prompt: archive("published-item"),
+          target: { kind: "dm" },
+          trigger: { kind: "webhook" },
+          active: true,
+        }),
+        201,
+      );
+      ok(await call(beto, "PUT", `${routine(r.id)}/draft`, { prompt: archive("SECRETDRAFT-payroll") }));
+      ok(await call(beto, "POST", `${routine(r.id)}/test`, {}));
+      const question = await asked("SECRETDRAFT-payroll");
+      expect([question.askedUserId, question.askedOwner]).toEqual([beto.user.id, false]);
+      ok(await call(beto, "POST", `${w}/questions/${question.id}/answer`, { choice: "Yes" }));
+      await settle();
+      expect(stock.retries.some((x) => JSON.stringify(x.inputResponses).includes("true"))).toBe(true);
+      const [tested] = (await runsOf(r.id)).filter((x) => x.trigger === "test");
+      expect(tested?.status).toBe("ok");
+      const owners = await server.deps.db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.userId, ana.user.id));
+      expect(JSON.stringify(owners).includes("SECRETDRAFT")).toBe(false);
+      // A long task that asks during a test: its question and its card are the tester's too.
+      ok(
+        await call(beto, "PUT", `${routine(r.id)}/draft`, {
+          prompt: `SECRETDRAFT-count [[tool:mcp_stock__count_stock {"ask":true}]]`,
+        }),
+      );
+      ok(await call(beto, "POST", `${routine(r.id)}/test`, {}));
+      const batch = await asked("Stock");
+      expect([batch.askedUserId, batch.askedOwner]).toEqual([beto.user.id, false]);
+      ok(await call(beto, "POST", `${w}/questions/${batch.id}/answer`, { text: "B2" }));
+      await settle();
+      const tasks = await server.deps.db
+        .select()
+        .from(schema.connectorTasks)
+        .where(eq(schema.connectorTasks.workspaceId, workspaceId));
+      expect(tasks.map((x) => [x.requestedBy, x.status])).toEqual([[beto.user.id, "completed"]]);
+
+      // The published version, fired for real: nobody waits on it, so rule A3 still asks the agent's owner.
+      const { secret, url } = ok(await call(beto, "POST", `${routine(r.id)}/webhook-secret`));
+      expect((await signedPost(url, secret, "r12", "{}")).status).toBe(202);
+      const real = await asked("published-item");
+      expect([real.askedUserId, real.askedOwner]).toEqual([ana.user.id, true]);
     },
     SERVER_TEST_MS,
   );
