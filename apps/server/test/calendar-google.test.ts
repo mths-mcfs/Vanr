@@ -533,6 +533,41 @@ describe("Google Calendar both ways", () => {
     }
   }, 60_000);
 
+  test("a round that lost its lease while inserting doesn't overwrite the newer copy the next round sent", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-stale@gmail.test");
+    await connect(ana, workspaceId);
+    const first = holdNextInsert();
+    const until = async (done: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 100 && !(await done()); i++) await new Promise((r) => setTimeout(r, 50));
+    };
+    try {
+      const event = await createEvent(beto, w, {
+        title: "Review",
+        start: hour(14, 2),
+        end: hour(15, 2),
+        participants: [
+          { type: "person", id: ana.user.id },
+          { type: "person", id: beto.user.id },
+        ],
+      });
+      await first.atInsert;
+      // Past the first round's lease, the rename wakes another round, which sends the copy with the new title.
+      skew += 3 * 60_000;
+      await updateEvent(beto, w, event.id, { title: "Review moved" });
+      await until(() => google.byTitle("Review moved").length === 1);
+      await until(async () => (await connection(workspaceId, ana.user.id)).syncingUntil === null);
+      expect(google.byTitle("Review moved")).toHaveLength(1);
+      // The first round's insert answers 409; it has no lease left, so it stops before patching the old title.
+      first.release();
+      await settle();
+      expect(google.byTitle("Review")).toEqual([]);
+      expect(google.byTitle("Review moved")).toHaveLength(1);
+    } finally {
+      first.release();
+      skew = 0;
+    }
+  }, 60_000);
+
   test("attack: a notice at the push address without the channel's token doesn't wake the read", async () => {
     const { ana, workspaceId, w } = await team("ana3@gmail.test");
     await connect(ana, workspaceId);

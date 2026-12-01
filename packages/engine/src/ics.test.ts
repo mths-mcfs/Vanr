@@ -165,6 +165,14 @@ describe("incoming ICS: busy time only", () => {
     ]);
   });
 
+  test("the occurrence that ends as the range starts doesn't use up the limit", () => {
+    const text = cal("UID:d\r\nDTSTART:20261031T000000Z\r\nDTEND:20261101T000000Z\r\nRRULE:FREQ=DAILY");
+    expect(iso(busyFromIcs(text, range, { limit: 2 }))).toEqual([
+      ["2026-11-01T00:00:00.000Z", "2026-11-02T00:00:00.000Z"],
+      ["2026-11-02T00:00:00.000Z", "2026-11-03T00:00:00.000Z"],
+    ]);
+  });
+
   test("an every-other-week series whose weeks start on Sunday stays one event", () => {
     expect(
       ruleFromRrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;WKST=SU", new Date("2026-11-01T09:00:00Z"), "UTC"),

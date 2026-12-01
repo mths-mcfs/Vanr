@@ -761,12 +761,20 @@ const notThere = (err: unknown) => err instanceof GoogleError && (err.status ===
  * is adopted with the content from here. If Google won't let it be changed (deleted for good), a new one goes with an
  * id Google gives.
  */
-async function sendCopy(api: GoogleCalendarApi, token: string, id: string, e: GoogleEventInput) {
+async function sendCopy(
+  api: GoogleCalendarApi,
+  token: string,
+  id: string,
+  e: GoogleEventInput,
+  keep: () => Promise<void>,
+) {
   try {
     return (await api.insert(token, e, id)).id;
   } catch (err) {
     if (!(err instanceof GoogleError && err.status === 409)) throw err;
   }
+  // A round that lost the lease while inserting must not overwrite the copy another round already sent.
+  await keep();
   try {
     await api.patch(token, id, e);
     return id;
@@ -832,6 +840,7 @@ async function push(deps: AppDeps, conn: Conn, token: string, keep: () => Promis
         token,
         copyIdOf(conn, row.id, occurrence),
         toGoogle(content, markerOf(conn)),
+        keep,
       );
       await db
         .insert(googleCalendarPairs)

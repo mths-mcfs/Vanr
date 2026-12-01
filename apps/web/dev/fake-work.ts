@@ -809,7 +809,11 @@ export class FakeWork {
         if (!editsEvent(scope, event))
           return fail(403, "forbidden", "Only who created the event can change it");
         const ifStart = text(params.ifStart);
-        if (ifStart !== undefined && Date.parse(ifStart) !== Date.parse(event.start))
+        const ifEnd = text(params.ifEnd);
+        if (
+          (ifStart !== undefined && Date.parse(ifStart) !== Date.parse(event.start)) ||
+          (ifEnd !== undefined && Date.parse(ifEnd) !== Date.parse(event.end))
+        )
           return fail(409, "calendar.changed_since", "Someone moved the event after you");
         const start = text(params.start) ?? event.start;
         const end = text(params.end) ?? event.end;

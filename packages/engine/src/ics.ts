@@ -289,8 +289,9 @@ export function busyFromIcs(
     }
     const skip = overridden.get(e.uid);
     const from = new Date(range.from.getTime() - e.durationMs);
-    // Occurrences taken out don't use up the limit of the ones that stay.
-    const room = limit + e.exdates.size + (skip?.size ?? 0);
+    // Occurrences taken out don't use up the limit of the ones that stay, nor does the one that ends exactly at
+    // `range.from` (read from `from`, then left out by the overlap test in `push`).
+    const room = limit + e.exdates.size + (skip?.size ?? 0) + 1;
     for (const at of occurrences(e.rule, { from, to: range.to, limit: room, anchor: e.start.at, budget })) {
       const t = at.getTime();
       if (e.exdates.has(t) || skip?.has(t)) continue;

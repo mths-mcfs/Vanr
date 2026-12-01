@@ -287,7 +287,7 @@ describe("views, who, and moving things", () => {
     const moved = app.server.work.events.find((event) => event.id === "evt_review");
     expect([moved?.start, moved?.end]).toEqual(["2026-11-14T14:00:00.000Z", "2026-11-14T15:00:00.000Z"]);
     expect(await within(day(/^Saturday/)).findByRole("button", { name: /Print run review/ })).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "Undo" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(await screen.findByText("“Print run review” is back where it was")).toBeDefined();
     expect(moved?.start).toBe("2026-11-12T14:00:00.000Z");
     expect(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ })).toBeDefined();
@@ -304,11 +304,29 @@ describe("views, who, and moving things", () => {
     expect(await screen.findByText("“Print run review” moved to Saturday, November 14")).toBeDefined();
     const moved = app.server.work.events.find((event) => event.id === "evt_review");
     if (moved !== undefined) moved.start = "2026-11-15T14:00:00.000Z";
-    await app.user.click(screen.getByRole("button", { name: "Undo" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(
       await screen.findByText("Someone moved the event after you, so it stays where they put it."),
     ).toBeDefined();
     expect(moved?.start).toBe("2026-11-15T14:00:00.000Z");
+  });
+
+  test("Undo doesn't put back an event whose end someone else changed after", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
+    const dataTransfer = { setData: () => undefined, effectAllowed: "" };
+    fireEvent.dragStart(review, { dataTransfer });
+    fireEvent.dragOver(day(/^Saturday/), { dataTransfer });
+    fireEvent.drop(day(/^Saturday/), { dataTransfer });
+    expect(await screen.findByText("“Print run review” moved to Saturday, November 14")).toBeDefined();
+    const moved = app.server.work.events.find((event) => event.id === "evt_review");
+    if (moved !== undefined) moved.end = "2026-11-14T16:00:00.000Z";
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(
+      await screen.findByText("Someone moved the event after you, so it stays where they put it."),
+    ).toBeDefined();
+    expect([moved?.start, moved?.end]).toEqual(["2026-11-14T14:00:00.000Z", "2026-11-14T16:00:00.000Z"]);
   });
 
   test("an event an agent made moves by dragging for someone in it", async () => {

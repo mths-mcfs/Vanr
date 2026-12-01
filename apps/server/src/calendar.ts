@@ -97,8 +97,9 @@ export function endAfterMove(
     (Date.parse(localDate(base.end, spanTz)) - Date.parse(localDate(base.start, spanTz))) / 86_400_000;
   return shiftDays(start, days, tz);
 }
-export const shiftDays = (at: Date, days: number, tz: string) => {
-  const p = localParts(at, tz);
+/** `days` after the local day of `at` in `fromTz`, at midnight in `tz`. */
+export const shiftDays = (at: Date, days: number, tz: string, fromTz = tz) => {
+  const p = localParts(at, fromTz);
   return zonedTime({ y: p.y, m: p.m, d: p.d + days }, 0, 0, tz);
 };
 export const eventEnd = (row: EventRow, start: Date) => endAfterMove(row, start, row.allDay, row.timezone);

@@ -293,7 +293,7 @@ function useMove(workspaceId: string) {
               onAction: () =>
                 update.mutate(
                   // Only while it is still where this move put it: a later move by someone else stays.
-                  { workspaceId, eventId: event.id, body: { ...back, ifStart: to.start } },
+                  { workspaceId, eventId: event.id, body: { ...back, ifStart: to.start, ifEnd: to.end } },
                   { onSuccess: () => outcome.done(t("cal.movedBack", { title: event.title })) },
                 ),
             },

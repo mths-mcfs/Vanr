@@ -780,6 +780,22 @@ describe("time zones and limits", () => {
         start: "2026-11-02T05:00:00Z",
       });
       expect([shifted.start, shifted.end]).toEqual(["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"]);
+      // The same move into another zone: the 23-hour spring-forward day in New York is still one day in Bogota.
+      const spring = await create(ana, workspaceId, {
+        title: "Spring",
+        allDay: true,
+        timezone: tz,
+        start: "2026-03-08T05:00:00Z",
+        end: "2026-03-09T04:00:00Z",
+        rule: { freq: "daily", count: 2, timezone: tz },
+      });
+      const bogota = await update(ana, workspaceId, spring.id, {
+        scope: "all",
+        instanceStart: "2026-03-08T05:00:00Z",
+        start: "2026-03-09T05:00:00Z",
+        timezone: "America/Bogota",
+      });
+      expect([bogota.start, bogota.end]).toEqual(["2026-03-09T05:00:00.000Z", "2026-03-10T05:00:00.000Z"]);
 
       // A daily 09:00 in New York moved to UTC without a rule: it is 13:00Z every day, also after 1 November.
       const ny = await create(ana, workspaceId, {
@@ -1068,6 +1084,37 @@ describe("who may call", () => {
 });
 
 describe("at the same time", () => {
+  test("an Undo with ifStart and ifEnd goes back only while the event is where the move put it", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const event = await create(ana, workspaceId, {
+      title: "Review",
+      start: "2026-11-12T14:00:00Z",
+      end: "2026-11-12T15:00:00Z",
+      participants: [{ type: "person", id: beto.user.id }],
+    });
+    await update(ana, workspaceId, event.id, { start: "2026-11-14T14:00:00Z", end: "2026-11-14T15:00:00Z" });
+    // Someone else stretches it: the start is the same, the end isn't.
+    await update(beto, workspaceId, event.id, { end: "2026-11-14T16:00:00Z" });
+    const back = { start: "2026-11-12T14:00:00Z", end: "2026-11-12T15:00:00Z" };
+    const stale = await call(ana, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      ...back,
+      ifStart: "2026-11-14T14:00:00Z",
+      ifEnd: "2026-11-14T15:00:00Z",
+    });
+    expect([stale.status, stale.json.error.code]).toEqual([409, "calendar.changed_since"]);
+    const moved = await call(ana, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      ...back,
+      ifStart: "2026-11-13T14:00:00Z",
+    });
+    expect([moved.status, moved.json.error.code]).toEqual([409, "calendar.changed_since"]);
+    const kept = await update(ana, workspaceId, event.id, {
+      ...back,
+      ifStart: "2026-11-14T14:00:00Z",
+      ifEnd: "2026-11-14T16:00:00Z",
+    });
+    expect([kept.start, kept.end]).toEqual(["2026-11-12T14:00:00.000Z", "2026-11-12T15:00:00.000Z"]);
+  });
+
   test(
     "two confirmations of one proposal make one event; the other gets proposal_closed",
     async () => {

@@ -101,7 +101,12 @@ const scopeFields = {
 };
 export const createEventBody = z.object(eventFields).strict() satisfies z.ZodType<CalendarEventInput>;
 export const updateEventBody = z
-  .object({ ...eventFields, ...scopeFields, ifStart: z.iso.datetime({ offset: true }) })
+  .object({
+    ...eventFields,
+    ...scopeFields,
+    ifStart: z.iso.datetime({ offset: true }),
+    ifEnd: z.iso.datetime({ offset: true }),
+  })
   .partial()
   .strict() satisfies z.ZodType<CalendarEventPatch>;
 
@@ -256,7 +261,7 @@ export async function editEvent(
   visible: EventRow,
   input: z.infer<typeof updateEventBody>,
 ): Promise<{ saved: EventRow[]; reply: EventRow; changes: Change[] }> {
-  const { scope = "all", instanceStart, ifStart, ...patch } = input;
+  const { scope = "all", instanceStart, ifStart, ifEnd, ...patch } = input;
   if (patch.timezone !== undefined && !isTimezone(patch.timezone))
     throw new HttpError(400, "rule.timezone", "Unknown time zone");
   if (patch.participants) await checkParticipants(deps, me.workspaceId, patch.participants);
@@ -264,7 +269,10 @@ export async function editEvent(
   return historied(deps, me, async (tx) => {
     await lockFamily(tx, visible);
     const row = await lockedEvent(tx, visible);
-    if (ifStart && row.start.getTime() !== Date.parse(ifStart))
+    if (
+      (ifStart && row.start.getTime() !== Date.parse(ifStart)) ||
+      (ifEnd && row.end.getTime() !== Date.parse(ifEnd))
+    )
       throw new HttpError(409, "calendar.changed_since", "Someone moved the event after you");
     // The right is checked again on the locked row: a participant removed meanwhile no longer edits.
     requireEditor(row, me);
@@ -356,13 +364,15 @@ export async function editEvent(
         const occ = checkOccurrence(row, instanceStart);
         const moved = new Date(patch.start);
         if (patch.allDay ?? row.allDay) {
-          // Whole days move by local days: a day across a daylight saving change is 23 or 25 hours.
+          // Whole days move by local days: a day across a daylight saving change is 23 or 25 hours. The days the
+          // series had are read in its own zone; the new ones in the zone it moves to.
           const tz = patch.timezone ?? row.timezone;
-          const days = (Date.parse(localDate(moved, tz)) - Date.parse(localDate(occ, tz))) / 86_400_000;
-          const start = shiftDays(row.start, days, tz);
+          const days =
+            (Date.parse(localDate(moved, tz)) - Date.parse(localDate(occ, row.timezone))) / 86_400_000;
+          const start = shiftDays(row.start, days, tz, row.timezone);
           const span = patch.end ? { start: moved, end: new Date(patch.end) } : row;
           patch.start = start.toISOString();
-          patch.end = endAfterMove(span, start, true, tz).toISOString();
+          patch.end = endAfterMove(span, start, true, tz, patch.end ? tz : row.timezone).toISOString();
         } else {
           const length = patch.end
             ? new Date(patch.end).getTime() - moved.getTime()
