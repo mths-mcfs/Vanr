@@ -8,6 +8,7 @@ import postgres from "postgres";
 import { type Catalog, type CatalogQuery, readCatalog } from "./catalog";
 import expected from "./fixtures/catalog.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
+import calendarAgents from "./fixtures/catalog-calendar-agents-feeds-and-google.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
@@ -36,6 +37,7 @@ const additions: Partial<Catalog>[] = [
   issueDelegates,
   connectorsP1,
   routineVersions,
+  calendarAgents,
 ];
 
 const sections = [

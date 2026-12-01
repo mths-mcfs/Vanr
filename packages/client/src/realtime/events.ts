@@ -163,6 +163,10 @@ export const BROWSER_EVENTS = {
   "issue_column.list_updated": s.object({ columns: s.array(C.IssueColumn) }),
   "calendar_event.saved": s.object({ event: C.CalendarEvent }),
   "calendar_event.removed": s.object({ eventId: id, instanceStart: opt(s.string) }),
+  /** The person's pending proposals changed (a new one, or one decided): the calendar asks again. */
+  "calendar_proposal.list_updated": s.object({}),
+  /** A proposal was decided: its card asks again, through what the reader may see. */
+  "calendar_proposal.updated": s.object({ proposalId: id }),
   "routine.event": s.object({ routineId: id, runId: opt(id) }),
   "notification.shown": s.object({ notification: C.AppNotification }),
   "notification.hidden": s.object({ id }),

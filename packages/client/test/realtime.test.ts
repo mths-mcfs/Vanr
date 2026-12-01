@@ -46,7 +46,7 @@ describe("event table", () => {
   test("every event name in the server's table is either delivered or listed as not for browsers", () => {
     const covered = [...Object.keys(BROWSER_EVENTS), ...Object.keys(NOT_BROWSER_EVENTS)].sort();
     expect(covered).toEqual([...table.events].sort());
-    expect(table.events).toHaveLength(134);
+    expect(table.events).toHaveLength(136);
   });
 
   test("no name is in both lists", () => {

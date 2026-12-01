@@ -1,0 +1,855 @@
+{
+  "extensions": [],
+  "tables": [
+    "calendar_entry_changes",
+    "calendar_ics_feeds",
+    "google_calendar_connections",
+    "google_calendar_pairs",
+    "outside_busy_times",
+    "outside_calendars"
+  ],
+  "columns": [
+    {
+      "table": "calendar_entry_changes",
+      "name": "action_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "actor",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "after",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "before",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "entry_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "revoked_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "token_hash",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_proposals",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_proposals",
+      "name": "chosen",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_proposals",
+      "name": "decided_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_proposals",
+      "name": "message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "calendar_proposals",
+      "name": "options",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "access_token",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "channel_expires_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "channel_resource_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "channel_token_hash",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "dirty",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "email",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "refresh_token",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "sync_token",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "synced_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "syncing_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "token_expires_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "connection_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "entry_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "hash",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "occurrence",
+      "type": "text",
+      "notNull": true,
+      "default": "''::text",
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "origin",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "start",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "calendar_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "end",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "start",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "fetched_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "host",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "url",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "outside_calendars",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_actor_not_null",
+      "type": "n",
+      "definition": "NOT NULL actor"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL at"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_entry_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL entry_id"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_token_hash_not_null",
+      "type": "n",
+      "definition": "NOT NULL token_hash"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "calendar_proposals",
+      "name": "calendar_proposals_options_not_null",
+      "type": "n",
+      "definition": "NOT NULL options"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_access_token_not_null",
+      "type": "n",
+      "definition": "NOT NULL access_token"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_dirty_not_null",
+      "type": "n",
+      "definition": "NOT NULL dirty"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_email_not_null",
+      "type": "n",
+      "definition": "NOT NULL email"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_refresh_token_not_null",
+      "type": "n",
+      "definition": "NOT NULL refresh_token"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_token_expires_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL token_expires_at"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_connection_id_google_calendar_connections",
+      "type": "f",
+      "definition": "FOREIGN KEY (connection_id) REFERENCES google_calendar_connections(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_connection_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL connection_id"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_entry_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL entry_id"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_google_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL google_id"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_hash_not_null",
+      "type": "n",
+      "definition": "NOT NULL hash"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_occurrence_not_null",
+      "type": "n",
+      "definition": "NOT NULL occurrence"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_origin_not_null",
+      "type": "n",
+      "definition": "NOT NULL origin"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_start_not_null",
+      "type": "n",
+      "definition": "NOT NULL start"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_calendar_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL calendar_id"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_calendar_id_outside_calendars_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (calendar_id) REFERENCES outside_calendars(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_end_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"end\""
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_start_not_null",
+      "type": "n",
+      "definition": "NOT NULL start"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_host_not_null",
+      "type": "n",
+      "definition": "NOT NULL host"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_url_not_null",
+      "type": "n",
+      "definition": "NOT NULL url"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_entry_idx",
+      "definition": "CREATE INDEX calendar_entry_changes_entry_idx ON public.calendar_entry_changes USING btree (entry_id, at)"
+    },
+    {
+      "table": "calendar_entry_changes",
+      "name": "calendar_entry_changes_pkey",
+      "definition": "CREATE UNIQUE INDEX calendar_entry_changes_pkey ON public.calendar_entry_changes USING btree (id)"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_pkey",
+      "definition": "CREATE UNIQUE INDEX calendar_ics_feeds_pkey ON public.calendar_ics_feeds USING btree (id)"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_token_uq",
+      "definition": "CREATE UNIQUE INDEX calendar_ics_feeds_token_uq ON public.calendar_ics_feeds USING btree (token_hash)"
+    },
+    {
+      "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_user_idx",
+      "definition": "CREATE INDEX calendar_ics_feeds_user_idx ON public.calendar_ics_feeds USING btree (workspace_id, user_id)"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_channel_uq",
+      "definition": "CREATE UNIQUE INDEX google_calendar_connections_channel_uq ON public.google_calendar_connections USING btree (channel_id)"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_pkey",
+      "definition": "CREATE UNIQUE INDEX google_calendar_connections_pkey ON public.google_calendar_connections USING btree (id)"
+    },
+    {
+      "table": "google_calendar_connections",
+      "name": "google_calendar_connections_user_uq",
+      "definition": "CREATE UNIQUE INDEX google_calendar_connections_user_uq ON public.google_calendar_connections USING btree (workspace_id, user_id)"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_entry_uq",
+      "definition": "CREATE UNIQUE INDEX google_calendar_pairs_entry_uq ON public.google_calendar_pairs USING btree (connection_id, entry_id, occurrence)"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_google_uq",
+      "definition": "CREATE UNIQUE INDEX google_calendar_pairs_google_uq ON public.google_calendar_pairs USING btree (connection_id, google_id)"
+    },
+    {
+      "table": "outside_busy_times",
+      "name": "outside_busy_times_user_idx",
+      "definition": "CREATE INDEX outside_busy_times_user_idx ON public.outside_busy_times USING btree (workspace_id, user_id, start)"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_pkey",
+      "definition": "CREATE UNIQUE INDEX outside_calendars_pkey ON public.outside_calendars USING btree (id)"
+    },
+    {
+      "table": "outside_calendars",
+      "name": "outside_calendars_user_idx",
+      "definition": "CREATE INDEX outside_calendars_user_idx ON public.outside_calendars USING btree (workspace_id, user_id)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

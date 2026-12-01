@@ -230,6 +230,10 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "issue_column.list_updated": { keys: (_p, ctx) => [ws(ctx)("listIssueColumns")] },
   "calendar_event.saved": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },
   "calendar_event.removed": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },
+  "calendar_proposal.list_updated": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },
+  "calendar_proposal.updated": {
+    keys: (p, ctx) => [ws(ctx)("getCalendar"), ws(ctx)("getCalendarProposal", { proposalId: p.proposalId })],
+  },
   "routine.event": {
     keys: (p, ctx) => [ws(ctx)("listRoutines"), ws(ctx)("listRoutineRuns", { routineId: p.routineId })],
   },

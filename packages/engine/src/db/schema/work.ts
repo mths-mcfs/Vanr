@@ -451,9 +451,149 @@ export const calendarProposals = pgTable(
       .notNull()
       .default("pending"),
     eventId: text("event_id"),
+    /**
+     * The times offered, 1 to 3, in the agent's order. `start` and `end` hold the interval that covers them all (for
+     * the range query); the chosen one becomes the event.
+     */
+    options: jsonb("options").$type<{ start: string; end: string }[]>().notNull().default([]),
+    /** Index of the chosen time, and who chose it or dismissed the proposal. */
+    chosen: integer("chosen"),
+    decidedBy: text("decided_by"),
+    /** Conversation where the card was posted: whoever reads it sees the proposal; a participant picks there. */
+    channelId: text("channel_id"),
+    messageId: text("message_id"),
     createdAt: createdAt(),
   },
   (t) => [index("calendar_proposals_workspace_idx").on(t.workspaceId, t.start)],
+);
+
+/**
+ * Who changed each calendar entry: before and after each change, with its author (person or agent). An agent's
+ * change carries the id of its undoable action (`agent_actions`); undoing it brings `before` back.
+ */
+export const calendarEntryChanges = pgTable(
+  "calendar_entry_changes",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    entryId: text("entry_id").notNull(),
+    actor: jsonb("actor").$type<Actor>().notNull(),
+    kind: text("kind", { enum: ["created", "updated", "deleted", "undone"] }).notNull(),
+    before: jsonb("before").$type<Record<string, unknown>>(),
+    after: jsonb("after").$type<Record<string, unknown>>(),
+    actionId: text("action_id"),
+    at: ts("at").notNull(),
+  },
+  (t) => [index("calendar_entry_changes_entry_idx").on(t.entryId, t.at)],
+);
+
+/** A person's outgoing ICS feed: the token leaves only once, at creation; only its hash is kept. Revoking ends it. */
+export const calendarIcsFeeds = pgTable(
+  "calendar_ics_feeds",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    createdAt: createdAt(),
+    revokedAt: ts("revoked_at"),
+  },
+  (t) => [
+    uniqueIndex("calendar_ics_feeds_token_uq").on(t.tokenHash),
+    index("calendar_ics_feeds_user_idx").on(t.workspaceId, t.userId),
+  ],
+);
+
+/** An outside calendar (a secret ICS address, sealed): only its busy times come in, without title or place. */
+export const outsideCalendars = pgTable(
+  "outside_calendars",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull(),
+    /** Address sealed with `seal`: the secret link of a Google or Apple calendar gives the whole calendar. */
+    url: text("url").notNull(),
+    /** The address's host, so the screen shows it without revealing the secret path. */
+    host: text("host").notNull(),
+    fetchedAt: ts("fetched_at"),
+    error: text("error"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("outside_calendars_user_idx").on(t.workspaceId, t.userId)],
+);
+
+export const outsideBusyTimes = pgTable(
+  "outside_busy_times",
+  {
+    calendarId: text("calendar_id")
+      .notNull()
+      .references(() => outsideCalendars.id, { onDelete: "cascade" }),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    start: ts("start").notNull(),
+    end: ts("end").notNull(),
+  },
+  (t) => [index("outside_busy_times_user_idx").on(t.workspaceId, t.userId, t.start)],
+);
+
+/**
+ * A person's Google Calendar, synced both ways. Tokens are sealed (`seal`). `syncToken` marks the last incremental
+ * read; the push channel (`channel*`) expires and is renewed before it does; `syncingUntil` is the lease of whoever
+ * syncs now, and `dirty` says a notice (or a change here) arrived during the sync, which then runs again at its end.
+ */
+export const googleCalendarConnections = pgTable(
+  "google_calendar_connections",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    email: text("email").notNull(),
+    accessToken: text("access_token").notNull(),
+    refreshToken: text("refresh_token").notNull(),
+    tokenExpiresAt: ts("token_expires_at").notNull(),
+    syncToken: text("sync_token"),
+    channelId: text("channel_id"),
+    channelResourceId: text("channel_resource_id"),
+    /** Hash of the channel's token: Google's notice carries the token, and only the channel's owner knows it. */
+    channelTokenHash: text("channel_token_hash"),
+    channelExpiresAt: ts("channel_expires_at"),
+    syncedAt: ts("synced_at"),
+    syncingUntil: ts("syncing_until"),
+    dirty: boolean("dirty").notNull().default(false),
+    /** Last error (`reconnect` when Google refused the refresh token). */
+    error: text("error"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("google_calendar_connections_user_uq").on(t.workspaceId, t.userId),
+    uniqueIndex("google_calendar_connections_channel_uq").on(t.channelId),
+  ],
+);
+
+/**
+ * A pair between an entry here (or one occurrence of a series, `occurrence` holding its start) and the event on
+ * Google. `origin`: `here` was sent from here; `google` came from there and became an entry here. `hash` is the
+ * content from the last time both sides matched: a difference says who changed.
+ */
+export const googleCalendarPairs = pgTable(
+  "google_calendar_pairs",
+  {
+    connectionId: text("connection_id")
+      .notNull()
+      .references(() => googleCalendarConnections.id, { onDelete: "cascade" }),
+    entryId: text("entry_id").notNull(),
+    occurrence: text("occurrence").notNull().default(""),
+    googleId: text("google_id").notNull(),
+    origin: text("origin", { enum: ["here", "google"] }).notNull(),
+    hash: text("hash").notNull(),
+    /** The occurrence's start: what leaves the window behind stays on Google as it was. */
+    start: ts("start").notNull(),
+  },
+  (t) => [
+    uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),
+    uniqueIndex("google_calendar_pairs_google_uq").on(t.connectionId, t.googleId),
+  ],
 );
 
 // ---- Notifications ----

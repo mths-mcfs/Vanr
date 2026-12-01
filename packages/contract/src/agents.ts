@@ -177,6 +177,7 @@ export interface InstructionVersion {
 export type AgentActionKind =
   | "base_rows_upserted"
   | "calendar_event_created"
+  | "calendar_event_updated"
   | "channel_created"
   | "file_created"
   | "file_updated"
