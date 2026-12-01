@@ -1081,7 +1081,9 @@ describe("at the same time", () => {
         .select()
         .from(schema.calendarEntries)
         .where(eq(schema.calendarEntries.workspaceId, workspaceId));
-      expect(events.map((e) => e.title)).toEqual(["Sync"]);
+      expect(events.map((e) => [e.title, e.start.toISOString()])).toEqual([
+        ["Sync", "2026-11-04T13:00:00.000Z"],
+      ]);
     },
     SERVER_TEST_MS,
   );
