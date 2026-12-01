@@ -6,9 +6,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import type { ActiveRun, Message, Recap, ReplyDraft, Run, ThreadInfo } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray } from "drizzle-orm";
+import { ModelError } from "@vanr/engine/models/types";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { resumePost, resumeUnsettledAgentPosts } from "../src/messages";
 import { notifyForMessage } from "../src/notify-sources";
+import { TRIAGE_SYSTEM } from "../src/runtime/triage";
 import type { RunningServer } from "../src/server";
 import {
   isEvent,
@@ -622,10 +624,82 @@ describe("the queue and send now", () => {
     SERVER_TEST_MS,
   );
 
+  /** Every title a runs row was ever written with, from here on (a trigger keeps them past a later delete). */
+  async function runTitlesWritten() {
+    const { db } = server.deps;
+    await db.execute(sql`create table if not exists test_run_titles (what text)`);
+    await db.execute(
+      sql.raw(
+        "create or replace function test_log_run_title() returns trigger language plpgsql as $$ begin insert into test_run_titles values (new.what); return new; end $$",
+      ),
+    );
+    await db.execute(sql`drop trigger if exists test_run_titles on runs`);
+    await db.execute(
+      sql`create trigger test_run_titles after insert on runs for each row execute function test_log_run_title()`,
+    );
+    holds.push(() => void db.execute(sql`drop trigger if exists test_run_titles on runs`));
+    return async () =>
+      (
+        (await db.execute(sql`select what from test_run_titles`)) as unknown as { rows: { what: string }[] }
+      ).rows.map((r) => r.what);
+  }
+
+  /**
+   * Holds the next run's start at its first write (its row, or the transaction that writes it): `begun` resolves
+   * there, and `release` lets it go on.
+   */
+  async function holdRunWrite() {
+    const next = gateMethod(server.runtime, "startRun", true);
+    const { db } = server.deps;
+    const insert = db.insert;
+    const transaction = db.transaction;
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let started = () => {};
+    const begun = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const restore = () => {
+      db.insert = insert;
+      db.transaction = transaction;
+    };
+    holds.push(() => {
+      restore();
+      open();
+    });
+    return {
+      /** Once the run's start began: from here its first write waits. */
+      arm: async () => {
+        await next.begun;
+        db.insert = ((target: Parameters<typeof insert>[0]) => {
+          if (target !== schema.runs) return insert.call(db, target);
+          restore();
+          return {
+            values: (row: never) => {
+              started();
+              return gate.then(() => insert.call(db, target).values(row));
+            },
+          };
+        }) as unknown as typeof insert;
+        db.transaction = ((...args: Parameters<typeof transaction>) => {
+          restore();
+          started();
+          return gate.then(() => transaction.apply(db, args));
+        }) as unknown as typeof transaction;
+        next.release();
+        await begun;
+      },
+      release: open,
+    };
+  }
+
   test(
-    "a queued message deleted while its run's row is written leaves no run behind",
+    "a queued message deleted just before its run's row is written: no row ever holds its text",
     async () => {
       const { w, general, ana, beto, lia } = await team();
+      const titles = await runTitlesWritten();
       const model = holdModel();
       await post(ana, w, general, { body: `@${lia.handle} tell me about clutches`, clientId: "fw1" });
       await model.begun;
@@ -634,42 +708,56 @@ describe("the queue and send now", () => {
         clientId: "fw2",
         delivery: "queue",
       });
-      // The next run read its message (still there) and is writing its row: the delete lands in between.
-      const { db } = server.deps;
-      const insert = db.insert;
-      let open = () => {};
-      const gate = new Promise<void>((resolve) => {
-        open = resolve;
-      });
-      let started = () => {};
-      const begun = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      db.insert = ((target: Parameters<typeof insert>[0]) => {
-        if (target !== schema.runs) return insert.call(db, target);
-        db.insert = insert;
-        return {
-          values: (row: never) => {
-            started();
-            return gate.then(() => insert.call(db, target).values(row));
-          },
-        };
-      }) as unknown as typeof insert;
-      holds.push(() => {
-        db.insert = insert;
-        open();
-      });
+      const write = await holdRunWrite();
       model.release();
-      await begun;
+      await write.arm();
       expect((await call(ana, "DELETE", `${w}/messages/${gone.id}`)).status).toBe(204);
-      open();
+      write.release();
       await done();
+      expect((await titles()).filter((t) => t.includes("ZEBRA-77"))).toEqual([]);
       const written = await server.deps.db
         .select({ source: schema.runs.sourceMessageId })
         .from(schema.runs)
         .where(eq(schema.runs.agentId, lia.id));
       expect(written.map((r) => r.source)).not.toContain(gone.id);
       expect(JSON.stringify(await runsOf(beto, w, lia.id))).not.toContain("ZEBRA-77");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a run whose start fails while checking its message leaves no row with the message's title",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} tell me about brakes`, clientId: "fw3" });
+      await model.begun;
+      const queued = await post(ana, w, general, {
+        body: `@${lia.handle} the gate code is ZEBRA-78`,
+        clientId: "fw4",
+        delivery: "queue",
+      });
+      // The next run's start: its first write waits, and the transaction after it fails.
+      const next = gateMethod(server.runtime, "startRun", true);
+      const { db } = server.deps;
+      const transaction = db.transaction;
+      holds.push(() => {
+        db.transaction = transaction;
+      });
+      model.release();
+      await next.begun;
+      db.transaction = (() => {
+        db.transaction = transaction;
+        return Promise.reject(new Error("database down"));
+      }) as unknown as typeof transaction;
+      next.release();
+      await done();
+      const written = await server.deps.db
+        .select({ source: schema.runs.sourceMessageId })
+        .from(schema.runs)
+        .where(eq(schema.runs.agentId, lia.id));
+      expect(written.map((r) => r.source)).not.toContain(queued.id);
+      expect(JSON.stringify(await runsOf(beto, w, lia.id))).not.toContain("ZEBRA-78");
     },
     SERVER_TEST_MS,
   );

@@ -1857,31 +1857,33 @@ export class AgentRuntime implements RuntimePort {
     // A public channel with draft-first: what the run would post becomes the requester's draft. Decided before
     // the run exists, so no other person's message joins it first.
     const draftFor = await this.draftTarget(agent, channel, input.trigger, input.threadId);
-    // The trigger as it is now: an edited one is summed up as edited.
-    const [now] = await db.select().from(messages).where(eq(messages.id, input.trigger.id));
-    const trigger = now ?? input.trigger;
-    await db.insert(runs).values({
-      id: runId,
-      draftForUserId: draftFor,
-      workspaceId: channel.workspaceId,
-      agentId: agent.id,
-      channelId: channel.id,
-      threadId: input.threadId,
-      sourceMessageId: trigger.id,
-      status: "queued",
-      what: whatOf(trigger.body),
-      model: agent.model,
-      createdAt: at,
+    // The trigger as it is now, under its row lock, and the run's row in the same commit: a delete that wrote first
+    // starts nothing, and a later one finds the run and clears its title (`forgetMessageText`). An edited trigger is
+    // summed up as edited.
+    const trigger = await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select()
+        .from(messages)
+        .where(eq(messages.id, input.trigger.id))
+        .for("update");
+      if (locked?.deletedAt) return null;
+      const row = locked ?? input.trigger;
+      await tx.insert(runs).values({
+        id: runId,
+        draftForUserId: draftFor,
+        workspaceId: channel.workspaceId,
+        agentId: agent.id,
+        channelId: channel.id,
+        threadId: input.threadId,
+        sourceMessageId: row.id,
+        status: "queued",
+        what: whatOf(row.body),
+        model: agent.model,
+        createdAt: at,
+      });
+      return row;
     });
-    // A deleted trigger starts nothing. A delete that wrote its row before the run's did can't clear the run's
-    // title (`forgetMessageText`): waiting on its row lock, the run sees it and goes. A later one finds the run.
-    const gone = await db.transaction(async (tx) => {
-      const [locked] = await tx.select().from(messages).where(eq(messages.id, trigger.id)).for("update");
-      if (!locked?.deletedAt) return false;
-      await tx.delete(runs).where(eq(runs.id, runId));
-      return true;
-    });
-    if (gone) throw new TriggerGone();
+    if (!trigger) throw new TriggerGone();
     await db
       .insert(messageDispatches)
       .values({ messageId: trigger.id, agentId: agent.id, state: "claimed", runId })

@@ -122,6 +122,44 @@ function onWrite(
   };
 }
 
+/**
+ * Runs `hold` once, after the first transaction that writes a run's row commits (holding inside it would hold the
+ * whole in-memory database).
+ */
+function afterRunRow(server: RunningServer, hold: () => Promise<void>) {
+  const real = server.deps.db;
+  let first = true;
+  server.deps.db = new Proxy(real, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+      return async (fn: (tx: Any) => Promise<unknown>, ...rest: Any[]) => {
+        let wroteRun = false;
+        const watched = (tx: Any) =>
+          new Proxy(tx, {
+            get(t, p) {
+              const v = Reflect.get(t, p, t);
+              if (p !== "insert") return typeof v === "function" ? v.bind(t) : v;
+              return (table: unknown) => {
+                if (table === runs) wroteRun = true;
+                return t.insert(table);
+              };
+            },
+          });
+        const out = await (target as Any).transaction((tx: Any) => fn(watched(tx)), ...rest);
+        if (wroteRun && first) {
+          first = false;
+          await hold();
+        }
+        return out;
+      };
+    },
+  });
+  return () => {
+    server.deps.db = real;
+  };
+}
+
 let n = 0;
 const email = (who: string) => `${who}${++n}@durability.test`;
 
@@ -217,22 +255,17 @@ describe("one conversation, one admission", () => {
     async () => {
       const { lia, dm, say } = await dmTeam(server);
       const hub = watchHub(server);
-      // A holds right after its run row is written, before its run is on the air; B is let go up to its
-      // admission (its `message.routed` goes out right before it), and only then A goes on.
+      // A holds right after its run row is written (its transaction committed), before its run is on the air; B
+      // is let go up to its admission (its `message.routed` goes out right before it), and only then A goes on.
       const held = gate();
       const release = gate();
       let routed = 0;
       const offRouted = hub.on((e) => {
         if (e.type === "message.routed" && ++routed === 2) release.open();
       });
-      let first = true;
-      const restore = onWrite(server, "insert", runs, (q) => {
-        if (!first) return q;
-        first = false;
-        return wrapQuery(q, async () => {
-          held.open();
-          await release.opened;
-        });
+      const restore = afterRunRow(server, async () => {
+        held.open();
+        await release.opened;
       });
       try {
         const a = say("first, about the order");
