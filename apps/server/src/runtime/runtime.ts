@@ -38,7 +38,7 @@ import {
 } from "@vanr/engine/usage";
 import { toolDetail } from "@vanr/engine/work-state";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { failInterruptedAgentJobs } from "../agent-lab";
 import { memoryPrompt } from "../agent-memory";
 import {
@@ -438,6 +438,8 @@ export class AgentRuntime implements RuntimePort {
   private readonly wakes = new Set<ReturnType<typeof setTimeout>>();
   private ticking = false;
   private stopped = false;
+  /** What ended runs left waiting and couldn't fail (the database fell again): each sweep tries it again. */
+  private readonly unfailed: { live: Live; messageIds: string[] }[] = [];
   private readonly approvalWaiters = new Map<string, (o: ApprovalOutcome) => void>();
   /** A person's edit of a waiting approval: the run revalidates and plans again. */
   private readonly approvalRevisers = new Map<string, ApprovalRequest["revise"]>();
@@ -2010,16 +2012,43 @@ export class AgentRuntime implements RuntimePort {
         if (!(err instanceof RuntimeStopping)) log.error("runtime.followup_failed", { runId, err });
         // What no next run took is left as a fall leaves it: handled with this run as failed, its work blocked.
         const left = (queued ?? live.after).slice(taken).map((m) => m.id);
-        await this.markHandled(live, left, "failed");
-        await syncSessions(this.deps, {
-          workspaceId: live.workspaceId,
-          runId: live.runId,
-          messageIds: left,
-          wholeRun: false,
-          phase: "failed",
-          reason: "interrupted",
+        await this.failLeft(live, left).catch((failed) => {
+          log.error("runtime.followup_unfailed", { runId, err: failed });
+          this.unfailed.push({ live, messageIds: left });
         });
       }
+    });
+  }
+
+  /**
+   * Fails with the ended run what no next run took and isn't handled yet (a delete meanwhile canceled it), and
+   * closes its issue work. Safe to run again: a retry after a fall midway announces no end twice.
+   */
+  private async failLeft(live: Live, messageIds: string[]) {
+    if (messageIds.length === 0) return;
+    const waiting = await this.deps.db
+      .select({ messageId: messageDispatches.messageId })
+      .from(messageDispatches)
+      .where(
+        and(
+          inArray(messageDispatches.messageId, messageIds),
+          eq(messageDispatches.agentId, live.agent.id),
+          ne(messageDispatches.state, "handled"),
+        ),
+      );
+    const still = new Set(waiting.map((d) => d.messageId));
+    await this.markHandled(
+      live,
+      messageIds.filter((id) => still.has(id)),
+      "failed",
+    );
+    await syncSessions(this.deps, {
+      workspaceId: live.workspaceId,
+      runId: live.runId,
+      messageIds,
+      wholeRun: false,
+      phase: "failed",
+      reason: "interrupted",
     });
   }
 
@@ -3552,6 +3581,8 @@ export class AgentRuntime implements RuntimePort {
     this.ticking = true;
     try {
       const { db } = this.deps;
+      for (const left of this.unfailed.splice(0))
+        await this.failLeft(left.live, left.messageIds).catch(() => this.unfailed.push(left));
       await this.expireWaits();
       // The inbox: a settled request closes its notice, snoozed ones and reminders come back, retention, push and email.
       await notificationTick(this.deps);

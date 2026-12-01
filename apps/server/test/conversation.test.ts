@@ -924,6 +924,80 @@ describe("the queue and send now", () => {
   );
 
   test(
+    "queued requests whose handoff and its failure both fall are failed by the next sweep, each once",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const model = holdModel();
+      await post(ana, w, general, {
+        body: `@${lia.handle} tell a long story about gearboxes`,
+        clientId: "hd1",
+      });
+      await model.begun;
+      const waiting: string[] = [];
+      for (const [i, body] of ["and tyres?", "and brakes?"].entries()) {
+        const row = await post(ana, w, general, {
+          body: `@${lia.handle} ${body}`,
+          clientId: `hd${i + 2}`,
+          delivery: "queue",
+        });
+        await eventFor(socket, "message.queued", (e) => e.messageId === row.id);
+        waiting.push(row.id);
+      }
+      // The run ends, the read of its queue fails, and so does the second write that fails what waited.
+      const runtime = server.runtime as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const current = runtime.current;
+      const { db } = server.deps;
+      const update = db.update;
+      let writes = -1;
+      const restore = () => {
+        runtime.current = current as (...args: unknown[]) => unknown;
+        db.update = update;
+      };
+      holds.push(restore);
+      runtime.current = async () => {
+        runtime.current = current as (...args: unknown[]) => unknown;
+        writes = 0;
+        throw new Error("database down");
+      };
+      db.update = ((target: Parameters<typeof update>[0]) => {
+        if (target !== schema.messageDispatches || writes < 0 || ++writes !== 2)
+          return update.call(db, target);
+        db.update = update;
+        throw new Error("database down");
+      }) as typeof update;
+      model.release();
+      await done();
+      restore();
+      const dispatches = () =>
+        server.deps.db
+          .select({ state: schema.messageDispatches.state, status: schema.messageDispatches.status })
+          .from(schema.messageDispatches)
+          .where(
+            and(
+              inArray(schema.messageDispatches.messageId, waiting),
+              eq(schema.messageDispatches.agentId, lia.id),
+            ),
+          );
+      expect((await dispatches()).map((d) => d.state).sort()).toEqual(["handled", "queued"]);
+      await server.runtime.tick();
+      expect(await dispatches()).toEqual([
+        { state: "handled", status: "failed" },
+        { state: "handled", status: "failed" },
+      ]);
+      const later = await post(ana, w, general, { body: "next topic", clientId: "hd4" });
+      await eventFor(socket, "message.posted", (e) => (e.message as Message).id === later.id);
+      for (const id of waiting) {
+        const ends = socket.frames.filter((f) => isEvent(f, "message.handled") && f.event.messageId === id);
+        expect(ends).toHaveLength(1);
+      }
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a message deleted while it joins a live run doesn't reach the model",
     async () => {
       const { w, general, ana, lia } = await team();
