@@ -1,0 +1,161 @@
+// What each day of the calendar holds, split in two: what people have (events, busy time from their other
+// calendars, due issues nobody delegated) and what the agents will do (routine runs, open sessions, the due
+// issues an agent carries, the events an agent made). The views, the month's cells, where a dragged event lands
+// and the next dates of a repeating event are worked out here, without a screen.
+import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
+import { addDays, dayKey, startOfDay, startOfWeek } from "../time.ts";
+
+export const VIEWS = ["week", "month", "agenda"] as const;
+export type View = (typeof VIEWS)[number];
+
+/** Whose things show: everything, only people's, or only what the agents will do. */
+export const WHO = ["all", "people", "agents"] as const;
+export type Who = (typeof WHO)[number];
+
+/** How many days the agenda lists from the day it starts. */
+export const AGENDA_DAYS = 14;
+
+type Due = CalendarRange["dueItems"][number];
+type Session = CalendarRange["sessions"][number];
+
+export type Entry =
+  | { kind: "event"; key: string; at: number; allDay: boolean; event: CalendarEvent }
+  | { kind: "busy"; key: string; at: number; end: number }
+  | { kind: "due"; key: string; due: Due }
+  | { kind: "run"; key: string; at: number; run: CalendarRoutineRun }
+  | { kind: "session"; key: string; at: number; session: Session };
+
+export interface Day {
+  people: Entry[];
+  agents: Entry[];
+}
+
+const agentMade = (event: CalendarEvent) => event.createdBy.type === "agent";
+
+/** An entry belongs to the agents when an agent does it or made it. */
+export function isAgents(entry: Entry): boolean {
+  switch (entry.kind) {
+    case "run":
+    case "session":
+      return true;
+    case "due":
+      return entry.due.delegate !== null;
+    case "event":
+      return agentMade(entry.event);
+    case "busy":
+      return false;
+  }
+}
+
+/** The first and the last instant (exclusive) a view shows around `anchor`. */
+export function rangeOf(view: View, anchor: Date): { from: Date; to: Date; days: Date[] } {
+  if (view === "month") {
+    const days = monthCells(anchor);
+    const first = days[0] ?? startOfWeek(anchor);
+    return { from: first, to: addDays(first, days.length), days };
+  }
+  const from = view === "week" ? startOfWeek(anchor) : startOfDay(anchor);
+  const count = view === "week" ? 7 : AGENDA_DAYS;
+  const days = Array.from({ length: count }, (_, i) => addDays(from, i));
+  return { from, to: addDays(from, count), days };
+}
+
+/** The anchor a step back or forward lands on: a week, a month or the agenda's span. */
+export function stepOf(view: View, anchor: Date, by: -1 | 1): Date {
+  if (view === "month") return new Date(anchor.getFullYear(), anchor.getMonth() + by, 1);
+  return addDays(anchor, by * (view === "week" ? 7 : AGENDA_DAYS));
+}
+
+/** The month's 42 cells: six weeks from the Monday of the week the first day falls in. */
+export function monthCells(anchor: Date): Date[] {
+  const first = startOfWeek(new Date(anchor.getFullYear(), anchor.getMonth(), 1));
+  return Array.from({ length: 42 }, (_, i) => addDays(first, i));
+}
+
+/** What each local day holds, people's part and the agents' part, each all-day first and then by the hour. */
+export function dayParts(range: CalendarRange, days: Date[], who: Who = "all"): Map<string, Day> {
+  const out = new Map(days.map((day) => [dayKey(day), { people: [] as Entry[], agents: [] as Entry[] }]));
+  const put = (day: string, entry: Entry) => {
+    const agents = isAgents(entry);
+    if ((who === "people" && agents) || (who === "agents" && !agents)) return;
+    const slot = out.get(day);
+    if (slot) (agents ? slot.agents : slot.people).push(entry);
+  };
+  const keys = days.map(dayKey);
+  /** Every shown day [start, end) touches; an end on midnight doesn't reach the next day. */
+  const touched = (start: number, end: number) =>
+    days.filter((day) => start < addDays(day, 1).getTime() && Math.max(end, start + 1) > day.getTime());
+  for (const event of range.events) {
+    const key = `event:${event.id}:${event.start}`;
+    if (event.allDay && event.startDate !== null) {
+      // Only the shown days are walked, however long the event: a year-long one still shows this week.
+      const last = event.endDate ?? event.startDate;
+      for (const day of keys)
+        if (day >= event.startDate && day <= last)
+          put(day, { kind: "event", key, at: 0, allDay: true, event });
+    } else {
+      const start = Date.parse(event.start);
+      for (const day of touched(start, Date.parse(event.end)))
+        put(dayKey(day), {
+          kind: "event",
+          key,
+          at: Math.max(start, day.getTime()),
+          allDay: false,
+          event,
+        });
+    }
+  }
+  for (const busy of range.busy) {
+    const start = Date.parse(busy.start);
+    const end = Date.parse(busy.end);
+    for (const day of touched(start, end))
+      put(dayKey(day), { kind: "busy", key: `busy:${busy.start}`, at: Math.max(start, day.getTime()), end });
+  }
+  for (const run of range.routines) {
+    const at = new Date(run.at);
+    put(dayKey(at), { kind: "run", key: `run:${run.routineId}:${run.at}`, at: at.getTime(), run });
+  }
+  for (const session of range.sessions) {
+    const at = new Date(session.at);
+    put(dayKey(at), { kind: "session", key: `session:${session.sessionId}`, at: at.getTime(), session });
+  }
+  for (const due of range.dueItems) put(due.date, { kind: "due", key: `due:${due.issueId}`, due });
+  for (const day of out.values()) {
+    day.people.sort(order);
+    day.agents.sort(order);
+  }
+  return out;
+}
+
+/** All-day events, then the issues due, then the rest by the hour. */
+function order(a: Entry, b: Entry): number {
+  const rank = (entry: Entry) => (entry.kind === "event" && entry.allDay ? 0 : entry.kind === "due" ? 1 : 2);
+  const at = (entry: Entry) => ("at" in entry ? entry.at : 0);
+  return rank(a) - rank(b) || at(a) - at(b);
+}
+
+/** The same occurrence on another day, at the same local time and with the same length (a drag to that day). */
+export function movedTo(
+  event: Pick<CalendarEvent, "start" | "end">,
+  day: Date,
+): { start: string; end: string } {
+  const start = new Date(event.start);
+  const to = new Date(day.getFullYear(), day.getMonth(), day.getDate(), start.getHours(), start.getMinutes());
+  const length = Date.parse(event.end) - start.getTime();
+  return { start: to.toISOString(), end: new Date(to.getTime() + length).toISOString() };
+}
+
+/** Whether a drag may move this occurrence: a timed one, not a whole day, and not part of a series. */
+export function draggable(event: CalendarEvent): boolean {
+  return !event.allDay && event.rule === null;
+}
+
+/** The next `count` starts of a repeating choice from `start`, to show before the series is saved. */
+export function nextStarts(repeats: "daily" | "weekdays" | "weekly", start: Date, count = 3): Date[] {
+  const out: Date[] = [];
+  for (let at = start; out.length < count; at = addDays(at, repeats === "weekly" ? 7 : 1)) {
+    const day = at.getDay();
+    if (repeats !== "weekdays" || (day !== 0 && day !== 6)) out.push(at);
+  }
+  return out;
+}

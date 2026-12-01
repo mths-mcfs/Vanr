@@ -56,6 +56,23 @@ export class FakeWork {
   activity: FakeActivity[] = [];
   events: FakeEvent[] = [];
   proposals: FakeProposal[] = [];
+  /** Busy time from people's other calendars, by person. */
+  busy: { userId: string; start: string; end: string }[] = [];
+  /** Each event's history, newest first. */
+  changes: (T.CalendarEventChange & { workspaceId: string })[] = [];
+  /** Skipped routine runs, as `routineId|at`. */
+  skips = new Set<string>();
+  feeds = new Map<string, string>();
+  outside: (T.OutsideCalendar & { workspaceId: string; userId: string })[] = [];
+  google: T.GoogleCalendarStatus = {
+    configured: true,
+    email: null,
+    error: null,
+    imported: 0,
+    push: false,
+    sent: 0,
+    syncedAt: null,
+  };
   routines: FakeRoutine[] = [];
   runs: FakeRoutineRun[] = [];
   versions: FakeRoutineVersion[] = [];
@@ -72,6 +89,12 @@ export class FakeWork {
     this.activity = [];
     this.events = [];
     this.proposals = [];
+    this.busy = [];
+    this.changes = [];
+    this.skips = new Set();
+    this.feeds = new Map();
+    this.outside = [];
+    this.google = { ...this.google, email: null, error: null, imported: 0, sent: 0, syncedAt: null };
     this.routines = [];
     this.runs = [];
     this.versions = [];
@@ -607,6 +630,8 @@ export class FakeWork {
             number: issue.number,
             title: issue.title,
             date: issue.dueDate ?? "",
+            assignee: issue.assignee?.type === "person" ? issue.assignee : null,
+            delegate: issue.delegate ?? null,
           }));
         const routines = this.routines
           .filter(
@@ -628,14 +653,36 @@ export class FakeWork {
             at: routine.nextFireAt ?? "",
             agentId: routine.agentId,
             target: routine.target,
+            estimate: { calls: null, recent: null, upToUsd: routine.target.kind === "file" ? 0.4 : null },
+            canSkip: routine.createdBy === scope.user.id || configures(scope),
+            ...(this.skips.has(`${routine.id}|${routine.nextFireAt}`) && { skipped: true }),
           }));
+        const eventRoutines = this.routines
+          .filter(
+            (routine) =>
+              routine.workspaceId === scope.workspaceId && routine.active && seesRoutine(scope, routine),
+          )
+          .flatMap((routine) =>
+            routine.triggers
+              .filter((each) => each.kind === "email" || each.kind === "event" || each.kind === "webhook")
+              .map((each) => ({
+                routineId: routine.id,
+                name: routine.name,
+                agentId: routine.agentId,
+                kind: each.kind,
+              })),
+          );
         const proposals = this.proposals
           .filter((proposal) => proposal.workspaceId === scope.workspaceId && proposal.status === "pending")
           .filter((proposal) =>
             proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id),
           )
-          .map(({ workspaceId: _w, status: _s, ...rest }) => rest);
-        return reply(200, { events, dueItems, routines, proposals });
+          .map(({ workspaceId: _w, ...rest }) => rest);
+        const busy = this.busy
+          .filter((each) => each.userId === scope.user.id)
+          .filter((each) => Date.parse(each.start) < to.getTime() && Date.parse(each.end) > from.getTime())
+          .map(({ start, end }) => ({ start, end }));
+        return reply(200, { events, dueItems, routines, eventRoutines, proposals, busy, sessions: [] });
       }),
       createCalendarEvent: within((scope, params) => {
         const title = text(params.title)?.trim() ?? "";
@@ -696,17 +743,23 @@ export class FakeWork {
           return fail(404, "not_found", "Proposal not found");
         if (proposal.status !== "pending")
           return fail(409, "calendar.proposal_closed", "This proposal was already answered");
+        const option = typeof params.option === "number" ? params.option : 0;
+        const picked = proposal.options[option] ?? (option === 0 ? proposal : undefined);
+        if (picked === undefined) return fail(400, "calendar.proposal_option", "That time isn't offered");
         proposal.status = "confirmed";
+        proposal.chosen = option;
+        proposal.decidedBy = scope.user.id;
         const event = this.event(scope.workspaceId, {
           id: this.host.id("evt"),
           title: proposal.title,
-          start: proposal.start,
-          end: proposal.end,
+          start: picked.start,
+          end: picked.end,
           participants: proposal.participants,
           description: proposal.note,
           createdBy: { type: "agent", id: proposal.agentId },
         });
         this.events.push(event);
+        proposal.eventId = event.id;
         return reply(201, this.occurrences(event, new Date(event.start), new Date(event.end))[0]);
       }),
       dismissCalendarProposal: within((scope, params) => {
@@ -718,6 +771,138 @@ export class FakeWork {
         if (proposal.status !== "pending")
           return fail(409, "calendar.proposal_closed", "This proposal was already answered");
         proposal.status = "dismissed";
+        proposal.decidedBy = scope.user.id;
+        return reply(204, null);
+      }),
+      getCalendarProposal: within((scope, params) => {
+        const proposal = this.proposals.find(
+          (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
+        );
+        if (proposal === undefined) return fail(404, "not_found", "Proposal not found");
+        const { workspaceId: _w, ...rest } = proposal;
+        return reply(200, rest);
+      }),
+      updateCalendarEvent: within((scope, params) => {
+        const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
+        if (event === undefined) return fail(404, "not_found", "Event not found");
+        const start = text(params.start) ?? event.start;
+        const end = text(params.end) ?? event.end;
+        if (Date.parse(end) <= Date.parse(start))
+          return fail(400, "calendar.end_before_start", "The event must end after it starts");
+        const before = { title: event.title, start: event.start, end: event.end };
+        event.start = new Date(start).toISOString();
+        event.end = new Date(end).toISOString();
+        if (text(params.title) !== undefined) event.title = text(params.title) ?? event.title;
+        this.changes.unshift({
+          id: this.host.id("ech"),
+          workspaceId: scope.workspaceId,
+          eventId: event.id,
+          actionId: null,
+          actor: { type: "person", id: scope.user.id },
+          kind: "updated",
+          before,
+          after: { title: event.title, start: event.start, end: event.end },
+          at: this.host.now().toISOString(),
+          undone: false,
+        });
+        return reply(200, this.occurrences(event, new Date(event.start), new Date(event.end))[0]);
+      }),
+      listCalendarEventChanges: within((scope, params) => {
+        const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
+        if (event === undefined) return fail(404, "not_found", "Event not found");
+        return reply(200, {
+          changes: this.changes
+            .filter((each) => each.eventId === event.id)
+            .map(({ workspaceId: _w, ...rest }) => rest),
+        });
+      }),
+      getCalendarFeed: within((scope) => {
+        const made = this.feeds.get(`${scope.workspaceId}|${scope.user.id}`);
+        return reply(200, { active: made !== undefined, createdAt: made ?? null });
+      }),
+      createCalendarFeed: within((scope) => {
+        const at = this.host.now().toISOString();
+        this.feeds.set(`${scope.workspaceId}|${scope.user.id}`, at);
+        return reply(201, {
+          active: true,
+          createdAt: at,
+          url: `https://vanr.test/api/v1/calendar-feeds/ics_${this.host.id("tok")}.ics`,
+        });
+      }),
+      revokeCalendarFeed: within((scope) => {
+        this.feeds.delete(`${scope.workspaceId}|${scope.user.id}`);
+        return reply(204, null);
+      }),
+      listOutsideCalendars: within((scope) =>
+        reply(200, {
+          calendars: this.outside
+            .filter((each) => each.workspaceId === scope.workspaceId && each.userId === scope.user.id)
+            .map(({ workspaceId: _w, userId: _u, ...rest }) => rest),
+        }),
+      ),
+      addOutsideCalendar: within((scope, params) => {
+        let url: URL;
+        try {
+          url = new URL((text(params.url) ?? "").replace(/^webcals?:/, "https:"));
+        } catch {
+          return fail(400, "invalid_url", "That is not a valid address");
+        }
+        if (url.protocol !== "https:") return fail(400, "invalid_url", "Use an https:// address");
+        if (url.hostname === "localhost" || url.hostname.startsWith("10."))
+          return fail(400, "blocked_host", "That address is on a private network");
+        const calendar = {
+          id: this.host.id("ocal"),
+          workspaceId: scope.workspaceId,
+          userId: scope.user.id,
+          name: text(params.name) ?? "",
+          host: url.host,
+          busyCount: 0,
+          error: null,
+          fetchedAt: this.host.now().toISOString(),
+        };
+        this.outside.push(calendar);
+        const { workspaceId: _w, userId: _u, ...rest } = calendar;
+        return reply(201, rest);
+      }),
+      refreshOutsideCalendar: within((scope, params) => {
+        const calendar = this.outside.find(
+          (each) =>
+            each.id === params.calendarId &&
+            each.workspaceId === scope.workspaceId &&
+            each.userId === scope.user.id,
+        );
+        if (calendar === undefined) return fail(404, "not_found", "Calendar not found");
+        calendar.fetchedAt = this.host.now().toISOString();
+        const { workspaceId: _w, userId: _u, ...rest } = calendar;
+        return reply(200, rest);
+      }),
+      deleteOutsideCalendar: within((scope, params) => {
+        const before = this.outside.length;
+        this.outside = this.outside.filter(
+          (each) =>
+            !(
+              each.id === params.calendarId &&
+              each.workspaceId === scope.workspaceId &&
+              each.userId === scope.user.id
+            ),
+        );
+        return this.outside.length === before
+          ? fail(404, "not_found", "Calendar not found")
+          : reply(204, null);
+      }),
+      getGoogleCalendar: within(() => reply(200, this.google)),
+      connectGoogleCalendar: within(() =>
+        this.google.configured
+          ? reply(200, { url: "https://accounts.google.com/o/oauth2/v2/auth?state=fake" })
+          : fail(404, "calendar.google_unconfigured", "Google Calendar is not set up on this server"),
+      ),
+      syncGoogleCalendar: within(() => {
+        if (this.google.email === null) return fail(404, "not_found", "Google Calendar is not connected");
+        this.google.syncedAt = this.host.now().toISOString();
+        return reply(200, this.google);
+      }),
+      disconnectGoogleCalendar: within(() => {
+        this.google = { ...this.google, email: null, error: null, imported: 0, sent: 0, syncedAt: null };
         return reply(204, null);
       }),
     };
@@ -907,6 +1092,16 @@ export class FakeWork {
         }
         this.addRun(routine, { trigger: "manual", summary: "Done by hand." });
         return reply(200, this.viewRoutine(routine));
+      }, true),
+      skipRoutineRun: withRoutine((_scope, routine, params) => {
+        const at = new Date(String(params.at)).toISOString();
+        if (Date.parse(at) <= this.host.now().getTime())
+          return fail(400, "routine.skip_past", "That time has already passed");
+        if (routine.nextFireAt !== at)
+          return fail(400, "routine.skip_not_run", "The routine does not run then");
+        if (params.skip === true) this.skips.add(`${routine.id}|${at}`);
+        else this.skips.delete(`${routine.id}|${at}`);
+        return reply(200, { at, skipped: params.skip === true });
       }, true),
       estimateRoutine: withRoutine(() =>
         reply(200, { calls: null, upToUsd: 2, recent: { runs: 3, avgUsd: 0.12, maxUsd: 0.3 } }),

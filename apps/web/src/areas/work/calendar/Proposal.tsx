@@ -1,0 +1,146 @@
+// An agent's proposal: up to three times, each a button that books that one. The same card sits above the
+// calendar and in the conversation the agent posted it to. Whoever only reads the conversation sees the state
+// without the buttons; once someone picks, everyone sees which time won.
+import { isApiError } from "@vanr/client";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import type { CalendarProposal } from "@vanr/contract";
+import { Button } from "@vanr/ui";
+import { useState } from "react";
+import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { type Actors, useActors, useMyId, useOutcome } from "../issues/shared.tsx";
+import { PartError, PartLoading } from "../parts.tsx";
+
+export function ProposalCard({
+  workspaceId,
+  proposal,
+  actors,
+  onStale,
+}: {
+  workspaceId: string;
+  proposal: CalendarProposal;
+  actors: Actors;
+  /** A proposal answered elsewhere (409): whoever shows it reads again. */
+  onStale?: () => void;
+}) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const me = useMyId();
+  const outcome = useOutcome();
+  // Pending is kept per card: a mutation's own state follows only its latest call.
+  const [busy, setBusy] = useState(false);
+  const refresh = () => [
+    { method: "getCalendar" as const, args: { workspaceId } },
+    { method: "getCalendarProposal" as const, args: { workspaceId, proposalId: proposal.id } },
+  ];
+  const failed = (error: unknown) => {
+    outcome.failed(error);
+    if (isApiError(error) && error.status === 409) onStale?.();
+  };
+  const confirm = useApiMutation("confirmCalendarProposal", {
+    invalidates: refresh,
+    onSuccess: () => outcome.done(t("prop.picked", { title: proposal.title })),
+    onError: failed,
+    onSettled: () => setBusy(false),
+  });
+  const dismiss = useApiMutation("dismissCalendarProposal", {
+    invalidates: refresh,
+    onSuccess: () => outcome.done(t("week.dismissed")),
+    onError: failed,
+    onSettled: () => setBusy(false),
+  });
+  const when = new Intl.DateTimeFormat(locale, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const span = (option: { start: string; end: string }) =>
+    when.formatRange(new Date(option.start), new Date(option.end));
+  const options =
+    proposal.options.length > 0 ? proposal.options : [{ start: proposal.start, end: proposal.end }];
+  const invited = proposal.participants.some((each) => each.type === "person" && each.id === me);
+  const chosen = proposal.chosen === null ? undefined : options[proposal.chosen];
+
+  return (
+    <article className="work-proposal" aria-label={proposal.title}>
+      <p className="work-proposal__by">
+        {t("prop.card", { name: actors.name({ type: "agent", id: proposal.agentId }) })}
+      </p>
+      <p className="work-proposal__title">{proposal.title}</p>
+      {proposal.note !== null && proposal.note !== "" && <p>{proposal.note}</p>}
+      {proposal.status === "pending" ? (
+        invited ? (
+          <div className="work-proposal__actions">
+            {options.map((option, index) => (
+              <Button
+                key={option.start}
+                variant={index === 0 ? "primary" : "secondary"}
+                size="sm"
+                disabled={busy}
+                onClick={() => {
+                  setBusy(true);
+                  confirm.mutate({ workspaceId, proposalId: proposal.id, body: { option: index } });
+                }}
+              >
+                {options.length === 1 ? t("week.confirm") : t("prop.pick", { time: span(option) })}
+              </Button>
+            ))}
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setBusy(true);
+                dismiss.mutate({ workspaceId, proposalId: proposal.id });
+              }}
+            >
+              {t("week.dismiss")}
+            </Button>
+          </div>
+        ) : (
+          <>
+            <ul className="work-proposal__times">
+              {options.map((option) => (
+                <li key={option.start}>{span(option)}</li>
+              ))}
+            </ul>
+            <p className="page__muted">{t("prop.readOnly")}</p>
+          </>
+        )
+      ) : (
+        <p className="work-proposal__state" data-state={proposal.status}>
+          {proposal.status === "confirmed" && chosen !== undefined
+            ? t("prop.state.confirmed", { time: span(chosen) })
+            : t("prop.state.dismissed")}
+        </p>
+      )}
+    </article>
+  );
+}
+
+/** The card in a conversation: read by its id, so whoever reads the conversation sees its latest state. */
+export function ChatCalendarProposal({
+  workspaceId,
+  proposalId,
+}: {
+  workspaceId: string;
+  proposalId: string;
+}) {
+  const t = useMessages("work");
+  const actors = useActors(workspaceId);
+  const proposal = useApiQuery("getCalendarProposal", { workspaceId, proposalId });
+  if (proposal.isPending) return <PartLoading />;
+  if (proposal.isError && proposal.data === undefined)
+    return (
+      <PartError title={t("prop.failed")} error={proposal.error} onRetry={() => void proposal.refetch()} />
+    );
+  return (
+    <ProposalCard
+      workspaceId={workspaceId}
+      proposal={proposal.data}
+      actors={actors}
+      onStale={() => void proposal.refetch()}
+    />
+  );
+}

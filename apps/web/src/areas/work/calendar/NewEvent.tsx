@@ -29,6 +29,7 @@ import {
   weekdayName,
   weekdayOf,
 } from "../time.ts";
+import { nextStarts } from "./layout.ts";
 
 export const EVENT_TITLE_MAX = 200;
 export const LOCATION_MAX = 300;
@@ -197,7 +198,23 @@ export function NewEventDialog({
               </Field>
             </div>
           )}
-          <Field label={t("cal.field.repeat")}>
+          <Field
+            label={t("cal.field.repeat")}
+            {...(repeats !== "none" &&
+              from !== undefined && {
+                hint: t("cal.repeat.next", {
+                  dates: new Intl.ListFormat(locale).format(
+                    nextStarts(repeats, from).map((at) =>
+                      new Intl.DateTimeFormat(locale, {
+                        weekday: "short",
+                        day: "numeric",
+                        month: "short",
+                      }).format(at),
+                    ),
+                  ),
+                }),
+              })}
+          >
             <Select
               value={repeats}
               onValueChange={(value) => setRepeats(REPEATS.find((each) => each === value) ?? "none")}

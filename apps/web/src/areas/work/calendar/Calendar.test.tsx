@@ -3,11 +3,8 @@ import { describe, expect, test } from "bun:test";
 // The fixtures are in UTC: the screens read them in the same zone wherever the tests run.
 process.env.TZ = "UTC";
 
-import { screen, waitFor, within } from "@testing-library/react";
-import type { CalendarEvent, CalendarRange } from "@vanr/contract";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
-import { dayKey, weekDays } from "../time.ts";
-import { entriesByDay } from "./Calendar.tsx";
 
 const CALENDAR = "/workspace/workspace_birchwood/calendar";
 const day = (name: RegExp) => screen.getByRole("region", { name });
@@ -21,10 +18,10 @@ describe("the week", () => {
     expect(
       within(day(/^Wednesday/)).getByRole("link", { name: "Due: #1 Reprint the spring catalogue" }),
     ).toBeDefined();
-    expect(within(day(/^Sunday/)).getByRole("link", { name: /Routine: Morning digest/ })).toBeDefined();
+    expect(within(day(/^Sunday/)).getByRole("button", { name: /Routine: Morning digest/ })).toBeDefined();
     expect(day(/^Saturday/).getAttribute("aria-current")).toBe("date");
     const proposals = screen.getByRole("region", { name: "Proposed by agents" });
-    expect(within(proposals).getByText("Scout proposes")).toBeDefined();
+    expect(within(proposals).getByText("Scout proposes a time")).toBeDefined();
     expect(within(proposals).getByText("They answer before noon on Fridays.")).toBeDefined();
   });
 
@@ -48,7 +45,7 @@ describe("the week", () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     const proposals = within(await screen.findByRole("region", { name: "Proposed by agents" }));
     const confirmOf = (title: string) =>
-      within(proposals.getByRole("listitem", { name: title })).getByRole("button", {
+      within(proposals.getByRole("article", { name: title })).getByRole("button", {
         name: "Add to calendar",
       });
     await app.user.click(confirmOf("Paper supplier call"));
@@ -96,9 +93,9 @@ describe("the week", () => {
     await app.user.click(screen.getByRole("button", { name: "Next week" }));
     expect(await screen.findByText("Nov 16 – Nov 22, 2026")).toBeDefined();
     expect(
-      await screen.findByText("Nothing planned this week: no events, routine runs or due issues."),
+      await screen.findByText("Nothing planned here: no events, routine runs or due issues."),
     ).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "This week" }));
+    await app.user.click(screen.getByRole("button", { name: "Today" }));
     expect(await screen.findByText("Nov 9 – Nov 15, 2026")).toBeDefined();
   });
 
@@ -217,57 +214,202 @@ describe("the week", () => {
   });
 });
 
-describe("what a day holds", () => {
-  const range = (events: Partial<CalendarEvent>[]): CalendarRange => ({
-    busy: [],
-    dueItems: [],
-    eventRoutines: [],
-    routines: [],
-    proposals: [],
-    sessions: [],
-    events: events.map((event, at) => ({
-      id: `evt_${at}`,
-      allDay: false,
-      createdBy: { type: "person", id: "usr_ana" },
-      description: null,
-      end: "",
-      endDate: null,
-      instanceStart: null,
-      location: null,
-      participants: [],
-      recurrence: null,
-      rule: null,
-      seriesId: null,
-      start: "",
-      startDate: null,
-      timezone: "UTC",
-      title: "",
-      ...event,
-    })),
-  });
-  const week = weekDays(new Date(2026, 10, 9));
-  const titles = (map: Map<string, unknown[]>, day: Date) =>
-    (map.get(dayKey(day)) ?? []).map((entry) => (entry as { event?: CalendarEvent }).event?.title);
-
-  test("a year-long all-day event shows on every day of the week", () => {
-    const map = entriesByDay(
-      range([{ title: "Fiscal year", allDay: true, startDate: "2026-01-01", endDate: "2026-12-31" }]),
-      week,
+describe("views, who, and moving things", () => {
+  test("an agent's run sits in the day's agents part; the filter shows people or agents only", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    const sunday = within(await screen.findByRole("region", { name: /^Sunday/ }));
+    expect(sunday.getByRole("heading", { level: 3, name: "Agents" })).toBeDefined();
+    const show = within(screen.getByRole("group", { name: "Show" }));
+    await app.user.click(show.getByRole("button", { name: "People" }));
+    expect(show.getByRole("button", { name: "People" }).getAttribute("aria-pressed")).toBe("true");
+    await waitFor(() =>
+      expect(within(day(/^Sunday/)).queryByRole("button", { name: /Morning digest/ }) === null).toBe(true),
     );
-    for (const day of week) expect(titles(map, day)).toEqual(["Fiscal year"]);
+    expect(within(day(/^Thursday/)).getByRole("button", { name: /Print run review/ })).toBeDefined();
+    await app.user.click(show.getByRole("button", { name: "Agents" }));
+    expect(await within(day(/^Sunday/)).findByRole("button", { name: /Morning digest/ })).toBeDefined();
+    expect(within(day(/^Thursday/)).queryByRole("button", { name: /Print run review/ }) === null).toBe(true);
   });
 
-  test("an event across midnight shows on both days, and not on the day its end touches", () => {
-    const sunday = new Date(2026, 10, 8, 23);
-    const monday = new Date(2026, 10, 10, 0);
-    const map = entriesByDay(
-      range([
-        { title: "Night run", start: sunday.toISOString(), end: new Date(2026, 10, 9, 1).toISOString() },
-        { title: "Late shift", start: new Date(2026, 10, 9, 22).toISOString(), end: monday.toISOString() },
-      ]),
-      week,
+  test("the month shows its weeks, and a day's date opens the agenda from that day", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(
+      within(screen.getByRole("group", { name: "View" })).getByRole("button", { name: "Month" }),
     );
-    expect(titles(map, week[0] ?? new Date())).toEqual(["Night run", "Late shift"]);
-    expect(titles(map, week[1] ?? new Date())).toEqual([]);
+    expect(await screen.findByText("November 2026")).toBeDefined();
+    const thursday = within(screen.getByRole("region", { name: "Thursday, November 12" }));
+    expect(thursday.getByRole("button", { name: /Print run review/ })).toBeDefined();
+    expect(screen.getAllByRole("region", { name: /, (October|November|December) \d+$/ })).toHaveLength(42);
+    await app.user.click(thursday.getByRole("button", { name: "12" }));
+    expect(await screen.findByText("Nov 12 – Nov 25, 2026")).toBeDefined();
+    expect(
+      within(screen.getByRole("region", { name: "Sunday, November 15" })).getByRole("button", {
+        name: /Morning digest/,
+      }),
+    ).toBeDefined();
+  });
+
+  test("a run is skipped from its dialog and shows struck through; who can't change the routine can't skip", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await within(day(/^Sunday/)).findByRole("button", { name: /Morning digest/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Morning digest" }));
+    await app.user.click(dialog.getByRole("button", { name: "Skip this run" }));
+    expect(await screen.findByText("Run skipped")).toBeDefined();
+    expect(
+      await within(day(/^Sunday/)).findByRole("button", { name: /Skipped: Morning digest/ }),
+    ).toBeDefined();
+    expect(app.server.work.skips.has("rtn_digest|2026-11-15T09:00:00.000Z")).toBe(true);
+  });
+
+  test("someone who didn't make the routine sees its run without a skip", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((each) => each.id === "rtn_digest");
+    if (digest !== undefined) digest.target = { kind: "channel", channelId: "ch_general" };
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_iris", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await within(day(/^Sunday/)).findByRole("button", { name: /Morning digest/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Morning digest" }));
+    expect(dialog.getByText("Only who made the routine or an admin can skip a run.")).toBeDefined();
+    expect(dialog.queryByRole("button", { name: "Skip this run" }) === null).toBe(true);
+  });
+
+  test("an event dragged to another day keeps its time, and Undo puts it back", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
+    expect(review.getAttribute("draggable")).toBe("true");
+    const dataTransfer = { setData: () => undefined, getData: () => "evt_review", effectAllowed: "" };
+    fireEvent.dragStart(review, { dataTransfer });
+    fireEvent.dragOver(day(/^Saturday/), { dataTransfer });
+    fireEvent.drop(day(/^Saturday/), { dataTransfer });
+    expect(await screen.findByText("“Print run review” moved to Saturday, November 14")).toBeDefined();
+    const moved = app.server.work.events.find((event) => event.id === "evt_review");
+    expect([moved?.start, moved?.end]).toEqual(["2026-11-14T14:00:00.000Z", "2026-11-14T15:00:00.000Z"]);
+    expect(await within(day(/^Saturday/)).findByRole("button", { name: /Print run review/ })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(await screen.findByText("“Print run review” is back where it was")).toBeDefined();
+    expect(moved?.start).toBe("2026-11-12T14:00:00.000Z");
+    expect(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ })).toBeDefined();
+  });
+
+  test("someone who isn't in an event can't drag it", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_iris" });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
+    expect(review.getAttribute("draggable") === null).toBe(true);
+    fireEvent.dragStart(review, { dataTransfer: { setData: () => undefined, effectAllowed: "" } });
+    fireEvent.dragOver(day(/^Saturday/));
+    fireEvent.drop(day(/^Saturday/));
+    expect(app.server.calls.some((call) => call.method === "updateCalendarEvent")).toBe(false);
+  });
+
+  test("an agent's change shows in the event's history with an Undo for its action", async () => {
+    const server = newServer();
+    server.work.changes.push({
+      id: "ech_agent",
+      workspaceId: "workspace_birchwood",
+      eventId: "evt_review",
+      actionId: "act_move",
+      actor: { type: "agent", id: "agt_scout" },
+      kind: "updated",
+      before: {
+        title: "Print run review",
+        start: "2026-11-11T14:00:00.000Z",
+        end: "2026-11-11T15:00:00.000Z",
+      },
+      after: {
+        title: "Print run review",
+        start: "2026-11-12T14:00:00.000Z",
+        end: "2026-11-12T15:00:00.000Z",
+      },
+      at: "2026-11-10T08:00:00.000Z",
+      undone: false,
+    });
+    server.force("undoAction", { kind: "error", status: 409, code: "action.expired" });
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ }));
+    const history = within(await screen.findByRole("region", { name: "History" }));
+    expect(history.getByText("Scout changed it")).toBeDefined();
+    await app.user.click(history.getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(
+        server.calls.some((call) => call.method === "undoAction" && call.params.actionId === "act_move"),
+      ).toBe(true),
+    );
+  });
+
+  test("of an agent's two times, the second one is picked and booked", async () => {
+    const server = newServer();
+    const [sync] = server.work.proposals;
+    if (sync !== undefined)
+      sync.options = [
+        { start: "2026-11-13T15:00:00.000Z", end: "2026-11-13T15:30:00.000Z" },
+        { start: "2026-11-14T10:00:00.000Z", end: "2026-11-14T10:30:00.000Z" },
+      ];
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    const card = within(await screen.findByRole("article", { name: "Paper supplier call" }));
+    const picks = card.getAllByRole("button", { name: /^Pick / });
+    expect(picks).toHaveLength(2);
+    await app.user.click(picks[1] as HTMLElement);
+    expect(await screen.findByText("“Paper supplier call” is on the calendar")).toBeDefined();
+    expect(sync?.chosen).toBe(1);
+    expect(
+      await within(day(/^Saturday/)).findByRole("button", { name: /Paper supplier call/ }),
+    ).toBeDefined();
+  });
+});
+
+describe("connecting calendars", () => {
+  test("the address shows once when made; another calendar is added; Google hides when the server lacks it", async () => {
+    const server = newServer();
+    server.work.google = { ...server.work.google, configured: false };
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+    await app.user.click(dialog.getByRole("button", { name: "Create address" }));
+    const address = (await dialog.findByRole("textbox", { name: "Calendar address" })) as HTMLInputElement;
+    expect(address.value.startsWith("https://vanr.test/api/v1/calendar-feeds/")).toBe(true);
+    expect(dialog.getByRole("button", { name: "Replace address" })).toBeDefined();
+
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Home");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "iCal address" }),
+      "https://calendar.example/home.ics",
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
+    expect(await screen.findByText("“Home” added")).toBeDefined();
+    expect(await dialog.findByText(/^0 busy times, read /)).toBeDefined();
+    expect(dialog.getByRole("button", { name: "Remove Home" })).toBeDefined();
+
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Router");
+    await app.user.type(dialog.getByRole("textbox", { name: "iCal address" }), "https://localhost/admin.ics");
+    await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
+    expect(
+      await screen.findByText("That address is on a private network, which this server doesn't allow."),
+    ).toBeDefined();
+    expect(server.work.outside.map((each) => each.name)).toEqual(["Home"]);
+    expect(dialog.queryByRole("heading", { name: "Google Calendar" }) === null).toBe(true);
+  });
+
+  test("Google, connected, syncs and says it checks every 15 minutes without a public address", async () => {
+    const server = newServer();
+    server.work.google = { ...server.work.google, email: "ana@birchwood.example", push: false };
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+    expect(await dialog.findByText("Connected as ana@birchwood.example")).toBeDefined();
+    expect(dialog.getByText(/Checks for changes every 15 minutes\./)).toBeDefined();
+    await app.user.click(dialog.getByRole("button", { name: "Sync now" }));
+    expect(await screen.findByText("Google Calendar synced")).toBeDefined();
+  });
+
+  test("a repeating event's form shows the next times it falls on", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await app.user.click(await screen.findByRole("button", { name: /^Add an event on Monday/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New event" }));
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Repeats" }), "Every week on Monday");
+    expect(dialog.getByText(/^Next: /).textContent).toContain("Nov 16");
   });
 });

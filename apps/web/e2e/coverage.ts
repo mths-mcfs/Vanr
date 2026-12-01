@@ -253,7 +253,7 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 23,
     name: "A routine and the calendar",
-    status: "partial",
+    status: "covered",
     by: [
       {
         file: "calendar-routines.e2e.ts",
@@ -267,9 +267,11 @@ export const COVERAGE: readonly Journey[] = [
         file: "calendar-routines.e2e.ts",
         test: "an edit is tested on its draft, published as the next version, and a failure alerts the owner",
       },
+      {
+        file: "calendar-routines.e2e.ts",
+        test: "an agent's routine answers in the direct conversation, a run is skipped, an event is dragged back and forth, and a proposal is picked",
+      },
     ],
-    missing: "Confirming an agent's calendar proposal.",
-    rest: "P32",
   },
   {
     journey: 24,

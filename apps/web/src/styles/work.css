@@ -575,13 +575,61 @@
     font-size: 0.92em;
   }
 
-  /* ---------- the week ---------- */
+  /* ---------- the calendar ---------- */
+
+  .work-cal__head {
+    margin-block-end: 0;
+  }
 
   .work-cal__nav {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
+  }
+
+  .work-cal__bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-3) var(--vr-space-5);
+  }
+
+  .work-choice {
+    display: inline-flex;
+    min-inline-size: 0;
+    margin: 0;
+    border: 0;
+    padding: 2px;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-choice__option {
+    min-height: var(--vr-control-sm);
+    padding: 0 var(--vr-space-3);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    cursor: pointer;
+  }
+
+  .work-choice__option:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-choice__option[aria-pressed="true"] {
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-choice__option:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 1px;
   }
 
   .work-cal__empty,
@@ -613,8 +661,14 @@
     border-bottom: var(--vr-border) solid var(--vr-line);
   }
 
-  .work-day.is-today {
+  .work-day[data-today] {
     background-color: var(--vr-accent-wash);
+  }
+
+  .work-day[data-drop] {
+    background-color: var(--vr-bg-active);
+    outline: 2px dashed var(--vr-accent);
+    outline-offset: -3px;
   }
 
   .work-day__head {
@@ -663,6 +717,32 @@
     list-style: none;
   }
 
+  /* What the agents will do sits under its own rule, at the foot of the day. */
+  .work-day__agents {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin-block-start: auto;
+    padding-block-start: var(--vr-space-2);
+  }
+
+  .work-day__rule {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-day__rule::after {
+    content: "";
+    flex: 1;
+    border-top: var(--vr-border) dashed var(--vr-line-control);
+  }
+
   .work-entry {
     display: flex;
     flex-wrap: wrap;
@@ -697,17 +777,125 @@
     border-inline-start-color: var(--vr-accent);
   }
 
-  .work-entry--event.is-all-day {
+  .work-entry--event[data-all-day] {
     background-color: var(--vr-accent-wash);
   }
 
-  .work-entry--routine {
-    border-inline-start-style: dashed;
-    color: var(--vr-fg-muted);
+  .work-entry--event[draggable="true"] {
+    cursor: grab;
   }
 
   .work-entry--due {
     border-inline-start-color: var(--vr-warning-fg);
+  }
+
+  .work-entry--busy {
+    border-inline-start-color: var(--vr-fg-subtle);
+    background-color: var(--vr-bg-sunken);
+    background-image: repeating-linear-gradient(
+      135deg,
+      var(--vr-bg-sunken) 0 6px,
+      var(--vr-bg-canvas) 6px 12px
+    );
+    color: var(--vr-fg-muted);
+    cursor: default;
+  }
+
+  .work-entry--session svg {
+    align-self: center;
+    color: var(--vr-fg-muted);
+  }
+
+  /* An agent's line: its own ink on the edge, its wash behind; a run is dashed, since it hasn't happened. */
+
+  .work-entry[data-tone="teal"],
+  .work-agent-chip[data-tone="teal"] {
+    border-inline-start-color: var(--vr-agent-teal-ink);
+    background-color: var(--vr-agent-teal-wash);
+  }
+
+  .work-entry--session[data-tone="teal"] svg {
+    color: var(--vr-agent-teal-ink);
+  }
+
+  .work-entry[data-tone="cobalt"],
+  .work-agent-chip[data-tone="cobalt"] {
+    border-inline-start-color: var(--vr-agent-cobalt-ink);
+    background-color: var(--vr-agent-cobalt-wash);
+  }
+
+  .work-entry--session[data-tone="cobalt"] svg {
+    color: var(--vr-agent-cobalt-ink);
+  }
+
+  .work-entry[data-tone="amber"],
+  .work-agent-chip[data-tone="amber"] {
+    border-inline-start-color: var(--vr-agent-amber-ink);
+    background-color: var(--vr-agent-amber-wash);
+  }
+
+  .work-entry--session[data-tone="amber"] svg {
+    color: var(--vr-agent-amber-ink);
+  }
+
+  .work-entry[data-tone="rose"],
+  .work-agent-chip[data-tone="rose"] {
+    border-inline-start-color: var(--vr-agent-rose-ink);
+    background-color: var(--vr-agent-rose-wash);
+  }
+
+  .work-entry--session[data-tone="rose"] svg {
+    color: var(--vr-agent-rose-ink);
+  }
+
+  .work-entry[data-tone="violet"],
+  .work-agent-chip[data-tone="violet"] {
+    border-inline-start-color: var(--vr-agent-violet-ink);
+    background-color: var(--vr-agent-violet-wash);
+  }
+
+  .work-entry--session[data-tone="violet"] svg {
+    color: var(--vr-agent-violet-ink);
+  }
+
+  .work-entry[data-tone="moss"],
+  .work-agent-chip[data-tone="moss"] {
+    border-inline-start-color: var(--vr-agent-moss-ink);
+    background-color: var(--vr-agent-moss-wash);
+  }
+
+  .work-entry--session[data-tone="moss"] svg {
+    color: var(--vr-agent-moss-ink);
+  }
+
+  .work-entry[data-tone="clay"],
+  .work-agent-chip[data-tone="clay"] {
+    border-inline-start-color: var(--vr-agent-clay-ink);
+    background-color: var(--vr-agent-clay-wash);
+  }
+
+  .work-entry--session[data-tone="clay"] svg {
+    color: var(--vr-agent-clay-ink);
+  }
+
+  .work-entry[data-tone="ink"],
+  .work-agent-chip[data-tone="ink"] {
+    border-inline-start-color: var(--vr-agent-ink-ink);
+    background-color: var(--vr-agent-ink-wash);
+  }
+
+  .work-entry--session[data-tone="ink"] svg {
+    color: var(--vr-agent-ink-ink);
+  }
+
+  .work-entry--run {
+    border-inline-start-style: dashed;
+  }
+
+  .work-entry--run[data-skipped] {
+    background-color: transparent;
+    color: var(--vr-fg-subtle);
+    text-decoration: line-through;
   }
 
   .work-entry__time {
@@ -719,6 +907,138 @@
 
   .work-entry__repeat {
     color: var(--vr-fg-subtle);
+  }
+
+  .work-month {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    border-top: var(--vr-border) solid var(--vr-line);
+    border-inline-start: var(--vr-border) solid var(--vr-line);
+  }
+
+  .work-month__weekday {
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border-inline-end: var(--vr-border) solid var(--vr-line);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-month__cell {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    min-height: 7rem;
+    padding: var(--vr-space-1);
+    border-inline-end: var(--vr-border) solid var(--vr-line);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+  }
+
+  .work-month__cell[data-outside] {
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-month__cell[data-today] {
+    background-color: var(--vr-accent-wash);
+  }
+
+  .work-month__date,
+  .work-month__more {
+    align-self: flex-start;
+    padding: 0 var(--vr-space-1);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: var(--vr-fg);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .work-month__date {
+    font-family: var(--vr-font-title);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .work-month__cell[data-outside] .work-month__date {
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-month__more {
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-month__date:hover,
+  .work-month__more:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-month__date:focus-visible,
+  .work-month__more:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .work-agenda {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-5);
+    max-width: 44rem;
+  }
+
+  .work-agenda__day {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .work-agenda__name {
+    margin: 0;
+    font-family: var(--vr-font-title);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .work-agenda__day[data-today] .work-agenda__name {
+    color: var(--vr-accent);
+  }
+
+  .work-agenda .work-day__agents {
+    margin-block-start: 0;
+  }
+
+  .work-onevent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--vr-space-2) var(--vr-space-3);
+    margin-block-end: var(--vr-space-4);
+  }
+
+  .work-onevent ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-agent-chip {
+    padding: 2px var(--vr-space-2);
+    border: var(--vr-border) dashed var(--vr-line-control);
+    border-inline-start-width: 2px;
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg);
   }
 
   .work-proposals {
@@ -763,8 +1083,143 @@
 
   .work-proposal__actions {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--vr-space-2);
     margin-block-start: var(--vr-space-2);
+  }
+
+  .work-proposal__times {
+    margin: 0;
+    padding-inline-start: var(--vr-space-4);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-proposal__state {
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-proposal__state[data-state="confirmed"] {
+    color: var(--vr-success-fg);
+  }
+
+  .work-history {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-history__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1) var(--vr-space-3);
+    padding-inline-start: var(--vr-space-3);
+    border-inline-start: 2px solid var(--vr-line-control);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-history__item[data-actor="agent"] {
+    border-inline-start-style: dashed;
+    border-inline-start-color: var(--vr-accent);
+  }
+
+  .work-history__item p {
+    flex-basis: 100%;
+    margin: 0;
+  }
+
+  .work-history__undone {
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-run--skipped {
+    text-decoration: line-through;
+  }
+
+  .work-connect {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-6);
+  }
+
+  .work-connect__part {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .work-connect__part > p {
+    margin: 0;
+  }
+
+  .work-connect__actions,
+  .work-connect__made {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .work-connect__made .vr-field {
+    flex: 1 1 16rem;
+  }
+
+  .work-connect__form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+    align-items: end;
+    gap: var(--vr-space-2);
+  }
+
+  .work-connect__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-connect__row {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-connect__row > div {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .work-connect__row p {
+    margin: 0;
+    overflow-wrap: anywhere;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-connect__name {
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-connect__error {
+    color: var(--vr-danger-fg);
+  }
+
+  .work-month__count {
+    display: none;
   }
 
   .work-facts {
@@ -1308,6 +1763,32 @@
 
     .work-day {
       min-height: 0;
+    }
+
+    .work-day__agents {
+      margin-block-start: 0;
+    }
+
+    .work-month__cell {
+      min-height: 4rem;
+    }
+
+    .work-month__cell .work-day__entries,
+    .work-month__more {
+      display: none;
+    }
+
+    .work-month__count {
+      display: block;
+      align-self: center;
+      width: var(--vr-space-2);
+      height: var(--vr-space-2);
+      border-radius: 50%;
+      background-color: var(--vr-accent);
+    }
+
+    .work-connect__form {
+      grid-template-columns: minmax(0, 1fr);
     }
 
     .work-board {
