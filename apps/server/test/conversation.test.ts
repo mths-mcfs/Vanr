@@ -4,7 +4,7 @@
 // requester's until the posted message exists (a slow and a failed post included).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { ActiveRun, Message, Recap, ReplyDraft, Run, ThreadInfo } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { ModelError } from "@vanr/engine/models/types";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -22,6 +22,7 @@ import {
   TestSocket,
   waitFor,
 } from "./harness";
+import { gate, wrapQuery } from "./lock-double";
 import { addToChannel, call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
@@ -291,6 +292,36 @@ function holdTransactionFrom(file: string) {
 }
 
 /**
+ * The database where the `n`th read of a message row (in a transaction or not) holds until `release`, after its
+ * result came back; `begun` resolves when it holds.
+ */
+function holdMessageRead(n: number) {
+  const held = gate();
+  const release = gate();
+  let reads = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: the double wraps drizzle's builders, whatever their type
+  const done = async (q: any) => {
+    if (!q.toSQL().sql.includes('from "messages"') || ++reads !== n) return;
+    held.open();
+    await release.opened;
+  };
+  const tap = <T extends object>(target: T): T =>
+    new Proxy(target, {
+      get(t, p) {
+        const value = Reflect.get(t, p, t);
+        if (typeof value !== "function") return value;
+        if (p === "select") return (...args: unknown[]) => wrapQuery(value.apply(t, args), done);
+        if (p === "transaction")
+          return (fn: (tx: object) => unknown, ...rest: unknown[]) =>
+            value.call(t, (tx: object) => fn(tap(tx)), ...rest);
+        return value.bind(t);
+      },
+    });
+  holds.push(release.open);
+  return { db: tap(server.deps.db) as Db, begun: held.opened, release: release.open };
+}
+
+/**
  * Holds every call of the runtime's `triage` (before it reads the message) or `classify` (the model's call, after
  * that read) until `release`; `begun` resolves when the first one is waiting.
  */
@@ -464,6 +495,50 @@ describe("edit and delete", () => {
           ),
         );
       expect(joined).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a delete that lands between a post's last read and its send waits until the post went out",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const said = await post(ana, w, general, { body: "the code is SECRET-188W", clientId: "dw1" });
+      await done();
+      // Its effects left pending, as after a first request that fell midway: a resume sends it.
+      const [row] = await server.deps.db
+        .update(schema.messages)
+        .set({ effectsPending: true })
+        .where(eq(schema.messages.id, said.id))
+        .returning();
+      const [channel] = await server.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, general));
+      if (!row || !channel) throw new Error("missing rows");
+      // The resume's second read of the post (its search entry's is the first) has come back, before the send.
+      const read = holdMessageRead(2);
+      const resuming = resumePost({ ...server.deps, db: read.db }, row, channel);
+      await read.begun;
+      const deleting = call(ana, "DELETE", `${w}/messages/${said.id}`);
+      await Promise.race([deleting, Bun.sleep(300)]);
+      read.release();
+      await resuming;
+      expect((await deleting).status).toBe(204);
+      const later = await post(ana, w, general, { body: "next topic", clientId: "dw2" });
+      await eventFor(socket, "message.posted", (e) => (e.message as Message).id === later.id);
+      const seen = socket.frames.flatMap((f) => {
+        if (isEvent(f, "message.deleted") && f.event.messageId === said.id) return ["deleted"];
+        const message = isEvent(f, "message.posted") ? (f.event.message as Message) : null;
+        return message?.id === said.id ? [message.body ? "posted:text" : "posted:mark"] : [];
+      });
+      // The first send (before the resume) and the resume's both come before the delete.
+      expect(seen.slice(-2)).toEqual(["deleted", "posted:mark"]);
+      expect(seen.lastIndexOf("posted:text")).toBeLessThan(seen.indexOf("deleted"));
+      expect(seen.filter((x) => x === "posted:text")).toHaveLength(2);
+      socket.close();
     },
     SERVER_TEST_MS,
   );

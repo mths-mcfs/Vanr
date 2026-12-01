@@ -674,20 +674,25 @@ function settlePost(
     // A draft whose run is still closed goes to the channel without the run, and to its requester with it.
     const closed =
       posted.runId && metaOf(posted).draft ? await closedDraftRuns(deps.db, [posted.runId]) : null;
-    // The post as it is now, read right before it goes out: an edit since goes out as it is, and a deleted one (or
-    // one another settle finished) not at all.
-    const [row] = await deps.db.select().from(messages).where(eq(messages.id, posted.id));
-    if (!row?.effectsPending || row.deletedAt) return;
-    const message = toMessage(row);
-    const requester = message.runId ? closed?.get(message.runId) : undefined;
-    if (requester) {
-      deps.hub.toChannel(
-        channel.id,
-        { type: "message.posted", message: { ...message, runId: null } },
-        { exceptUserId: requester },
-      );
-      deps.hub.toUser(row.workspaceId, requester, { type: "message.posted", message });
-    } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
+    // The post as it is now, held while it goes out: a delete waits for these frames, and one that came first (or
+    // another settle that finished) leaves nothing to send. An edit since goes out as it is.
+    const sent = await deps.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(messages).where(eq(messages.id, posted.id)).for("share");
+      if (!row?.effectsPending || row.deletedAt) return null;
+      const message = toMessage(row);
+      const requester = message.runId ? closed?.get(message.runId) : undefined;
+      if (requester) {
+        deps.hub.toChannel(
+          channel.id,
+          { type: "message.posted", message: { ...message, runId: null } },
+          { exceptUserId: requester },
+        );
+        deps.hub.toUser(row.workspaceId, requester, { type: "message.posted", message });
+      } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
+      return { row, message };
+    });
+    if (!sent) return;
+    const { row, message } = sent;
     if (!row.threadId) await announceUnread(deps, channel.id, author);
     if (root) await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });
     await notifyForMessage(deps, { row, channel, author });
