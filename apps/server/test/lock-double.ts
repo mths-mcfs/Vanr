@@ -256,3 +256,22 @@ export function afterRunRow(db: Db, after: () => Promise<void>): Db {
     },
   });
 }
+
+/**
+ * The database whose first transaction runs as is and whose later ones run on `then`: a post's search entry,
+ * which reads the same row first, comes before the transaction a test holds.
+ */
+export function afterFirstTransaction(db: Db, then: Db): Db {
+  let first = true;
+  return new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+      return (...args: Any[]) => {
+        const use = first ? target : then;
+        first = false;
+        return (use as Any).transaction(...args);
+      };
+    },
+  });
+}
