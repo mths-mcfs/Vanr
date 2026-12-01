@@ -198,7 +198,7 @@ export function EventFormDialog({
       allDay !== event.allDay ||
       (allDay
         ? firstDay !== days?.first || lastDay !== days?.last
-        : from.getTime() !== Date.parse(event.start) || to.getTime() !== Date.parse(event.end));
+        : start !== toLocalInput(new Date(event.start)) || end !== toLocalInput(new Date(event.end)));
     update.mutate(
       {
         workspaceId,

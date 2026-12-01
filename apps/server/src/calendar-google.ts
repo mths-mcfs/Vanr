@@ -440,6 +440,8 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
           .where(eq(googleCalendarConnections.id, id));
         break;
       }
+      // The last pass leaves a request that came meanwhile marked: the sweep picks it up first.
+      if (round === 2) break;
       const [again] = await db
         .update(googleCalendarConnections)
         .set({ dirty: false })

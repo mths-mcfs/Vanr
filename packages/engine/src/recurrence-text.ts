@@ -206,7 +206,8 @@ type ParsedRule = { ok: true; rule: RecurrenceRule } | { ok: false; code: string
 
 /** Understands repetition phrases. No AI: only the most common forms, in pt and en. */
 export function parseRulePhrase(phrase: string, timezone: string): ParsedRule {
-  const text = normalize(phrase);
+  // "Every other week" is every 2 weeks, whatever days follow.
+  const text = normalize(phrase).replace(/\bevery (?:other|second|2nd) weeks?\b/g, "every 2 weeks");
   if (!text) return { ok: false, code: "rule.empty" };
   const times = timesIn(text);
   if (times && times.length === 0) return { ok: false, code: "rule.time" };
@@ -249,11 +250,6 @@ export function parseRulePhrase(phrase: string, timezone: string): ParsedRule {
         : days;
     return withTimes({ freq: "monthly", weekdays: realDays, bySetPos: [pos], timezone });
   }
-  // "Every other Monday", "every second Monday": every two weeks on that day.
-  if (days.length && /\bevery (?:other|second|2nd)\b/.test(text))
-    return withTimes({ freq: "weekly", interval: 2, weekdays: days, timezone });
-  // Without "of the month" a position means nothing here: saying so beats dropping it.
-  if (pos !== null && days.length) return { ok: false, code: "rule.not_understood" };
 
   m =
     /\b(?:todo mes|mensalmente|every month|monthly)(?: no| on)?(?: dia| day| the)? (\d{1,2})\b/.exec(text) ??
@@ -276,6 +272,11 @@ export function parseRulePhrase(phrase: string, timezone: string): ParsedRule {
       timezone,
     });
   }
+  // "Every other Monday", "every second Monday": every two weeks on that day.
+  if (days.length && /\bevery (?:other|second|2nd)\b/.test(text))
+    return withTimes({ freq: "weekly", interval: 2, weekdays: days, timezone });
+  // Without "of the month" a position means nothing here: saying so beats dropping it.
+  if (pos !== null && days.length) return { ok: false, code: "rule.not_understood" };
   m = /\b(?:a cada|every) (\d+) ?(semanas?|weeks?)\b/.exec(text);
   if (m)
     return withTimes({

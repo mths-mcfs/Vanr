@@ -379,6 +379,37 @@ describe("the estimated cost of each future run and “skip this one”", () => 
   );
 
   test(
+    "a time that comes while the skip waits for the routine's lock isn't skipped",
+    async () => {
+      jumpTo("2026-11-03T12:59:00Z");
+      const t = await team();
+      const r = await routine(t, "Standup", { kind: "channel", channelId: t.general });
+      const time = "2026-11-03T13:00:00.000Z";
+      const real = server.deps.db;
+      server.deps.db = new Proxy(real, {
+        get: (db, key) => {
+          if (key === "transaction")
+            return (...args: Parameters<typeof real.transaction>) => {
+              jumpTo("2026-11-03T13:00:30Z");
+              return db.transaction(...args);
+            };
+          const v = Reflect.get(db, key, db);
+          return typeof v === "function" ? v.bind(db) : v;
+        },
+      });
+      try {
+        const res = await skip(t, t.ana, r.id, time, true);
+        expect([res.status, res.body.error?.code]).toEqual([400, "routine.skip_past"]);
+      } finally {
+        server.deps.db = real;
+        skew = 0;
+      }
+      expect((await executionsOf(r.id)).filter((x) => x.status === "skipped")).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a schedule edit that lands while a skip is being written leaves no skip for a time the routine no longer has",
     async () => {
       const t = await team();

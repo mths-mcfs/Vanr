@@ -135,7 +135,7 @@ function checkTimes(start: Date, end: Date) {
 }
 
 /** An all-day event ends on a later local day than it starts (midnight to midnight in its time zone). */
-function checkAllDay(allDay: boolean, start: Date, end: Date, timezone: string) {
+export function checkAllDay(allDay: boolean, start: Date, end: Date, timezone: string) {
   if (allDay && localDate(end, timezone) <= localDate(start, timezone))
     throw new HttpError(400, "calendar.all_day_span", "An all-day event ends on a later day than it starts");
 }
@@ -590,7 +590,19 @@ export function registerCalendar(app: Hono<AppEnv>) {
           // A proposal whose times have all passed no longer counts: it doesn't show week after week.
           gte(calendarProposals.end, deps.now()),
         ),
-      );
+      )
+      .then((rows) => {
+        // The span covers every option; each option is read on its own: one of them in the range, and one that
+        // can still be picked (a time that already began can't).
+        const now = deps.now().getTime();
+        return rows.filter((row) => {
+          const options = optionsOf(row);
+          return (
+            options.some((o) => Date.parse(o.end) > from.getTime() && Date.parse(o.start) < to.getTime()) &&
+            options.some((o) => Date.parse(o.start) >= now)
+          );
+        });
+      });
     const body: CalendarRange = {
       events,
       routines,
@@ -708,6 +720,9 @@ export function registerCalendar(app: Hono<AppEnv>) {
         .where(and(eq(calendarProposals.id, proposal.id), eq(calendarProposals.status, "pending")))
         .returning();
       if (!claimed) throw proposalClosed();
+      // The time may have begun while the claim waited for its lock: the claim goes back.
+      if (new Date(slot.start) < deps.now())
+        throw new HttpError(400, "calendar.past", "That time already passed: pick another one");
       const [row] = await tx
         .insert(calendarEntries)
         .values({

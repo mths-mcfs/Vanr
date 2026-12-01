@@ -341,12 +341,16 @@ export async function timezoneOf(db: Db, workspaceId: string, userId: string): P
 }
 
 /** The people's busy times from their outside calendars (incoming ICS), in the range. */
+/** How many outside busy times one read returns at most. */
+export const BUSY_LIMIT = 2000;
+
 export async function busyOf(
   db: Db,
   workspaceId: string,
   userIds: readonly string[],
   from: Date,
   to: Date,
+  limit = BUSY_LIMIT,
 ): Promise<{ userId: string; start: Date; end: Date }[]> {
   if (userIds.length === 0) return [];
   return db
@@ -360,5 +364,5 @@ export async function busyOf(
         gt(outsideBusyTimes.end, from),
       ),
     )
-    .limit(2000);
+    .limit(limit);
 }

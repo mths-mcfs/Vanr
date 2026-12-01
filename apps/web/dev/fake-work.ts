@@ -6,7 +6,7 @@
 // event's creator, its participants or an admin delete it, as only a routine's creator or an admin changes
 // it. Never part of the production build.
 import type * as T from "@vanr/contract";
-import { nextRuns } from "@vanr/engine/recurrence";
+import { nextRuns, occurrences } from "@vanr/engine/recurrence";
 import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
@@ -372,28 +372,20 @@ export class FakeWork {
         ? [one(new Date(event.start))]
         : [];
     }
-    const codes = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-    const out: T.CalendarEvent[] = [];
-    for (
-      let at = new Date(event.start);
-      at < to && out.length < 500;
-      at = new Date(at.getTime() + 86_400_000)
-    ) {
-      if (event.until !== null && at.toISOString() >= event.until) break;
-      // The weekday where the rule lives, as the server reads it.
-      const local = new Intl.DateTimeFormat("en-US", {
-        weekday: "short",
-        timeZone: event.rule.timezone || event.timezone,
-      })
-        .format(at)
-        .slice(0, 2)
-        .toUpperCase();
-      const day = (codes.includes(local) ? local : codes[at.getUTCDay()]) as T.Weekday;
-      const fits = event.rule.freq === "daily" || (event.rule.weekdays ?? []).includes(day);
-      if (fits && !event.exdates.includes(at.toISOString()) && at.getTime() + length > from.getTime())
-        out.push(one(at));
-    }
-    return out;
+    // The engine's own expansion, as the server: the interval, the weekdays where the rule lives, the count.
+    const { times: _times, ...rule } = event.rule;
+    const starts = occurrences(
+      {
+        ...rule,
+        timezone: rule.timezone || event.timezone,
+        start: event.start,
+        ...(event.until !== null && { until: new Date(Date.parse(event.until) - 1).toISOString() }),
+      },
+      { from: new Date(from.getTime() - length), to, limit: 500 },
+    );
+    return starts
+      .filter((at) => !event.exdates.includes(at.toISOString()) && at.getTime() + length > from.getTime())
+      .map(one);
   }
 
   private seesEvent(scope: Scope, event: FakeEvent): boolean {
@@ -813,10 +805,27 @@ export class FakeWork {
         return reply(200, rest);
       }),
       updateCalendarEvent: within((scope, params) => {
-        const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
-        if (event === undefined) return fail(404, "not_found", "Event not found");
-        if (!editsEvent(scope, event))
+        const found = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
+        if (found === undefined) return fail(404, "not_found", "Event not found");
+        if (!editsEvent(scope, found))
           return fail(403, "forbidden", "Only who created the event can change it");
+        // "Only this one" of a series: the occurrence leaves it and becomes a single event, which the change reaches.
+        const instance = text(params.instanceStart);
+        let event = found;
+        if (found.rule !== null && params.scope === "this" && instance !== undefined) {
+          const at = new Date(instance);
+          found.exdates.push(at.toISOString());
+          const { workspaceId: _w, exdates: _x, until: _u, ...fields } = found;
+          event = this.event(scope.workspaceId, {
+            ...fields,
+            id: this.host.id("evt"),
+            start: at.toISOString(),
+            end: new Date(at.getTime() + Date.parse(found.end) - Date.parse(found.start)).toISOString(),
+            rule: null,
+            recurrence: null,
+          });
+          this.events.push(event);
+        }
         const ifStart = text(params.ifStart);
         const ifEnd = text(params.ifEnd);
         if (

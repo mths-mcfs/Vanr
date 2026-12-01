@@ -10,10 +10,11 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { refreshDueOutsideCalendars } from "../src/calendar-ics";
 import { openDm } from "../src/channels";
+import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
-import { seedAgent, toolRun, undo } from "./tool-run";
+import { channelRow, seedAgent, toolRun, undo } from "./tool-run";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -479,6 +480,72 @@ describe("calendar with agents", () => {
   );
 
   test(
+    "an agent's edit: an event made private while it was on its way isn't changed for an admin outside it; a whole day stays whole",
+    async () => {
+      const t = await team();
+      const { ana, beto, caio, call: tool } = t;
+      const start = BASE + DAY + 4 * HOUR;
+      const open = await createEvent(t, beto, { title: "Open", start: iso(start), end: iso(start + HOUR) });
+      // Ana (an admin) asks; Beto makes it private for himself and Caio as the edit starts.
+      const real = server.deps.db;
+      let hidden = false;
+      server.deps.db = new Proxy(real, {
+        get: (db, key) => {
+          if (key === "transaction")
+            return async (...a: Parameters<typeof real.transaction>) => {
+              if (!hidden) {
+                hidden = true;
+                await db
+                  .update(schema.calendarEntries)
+                  .set({
+                    participants: [
+                      { type: "person", id: beto.user.id },
+                      { type: "person", id: caio.user.id },
+                    ],
+                  })
+                  .where(eq(schema.calendarEntries.id, open.id));
+              }
+              return db.transaction(...a);
+            };
+          const v = Reflect.get(db, key, db);
+          return typeof v === "function" ? v.bind(db) : v;
+        },
+      });
+      let out: { isError: boolean; content: string };
+      try {
+        out = await tool("update_calendar_event", { eventId: open.id, title: "Renamed by Ana" });
+      } finally {
+        server.deps.db = real;
+      }
+      expect(hidden).toBe(true);
+      expect(out.isError).toBe(true);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.calendarEntries)
+        .where(eq(schema.calendarEntries.id, open.id));
+      expect(row?.title).toBe("Open");
+
+      // A whole day from São Paulo's midnight: ending at noon the same day is refused, as in the form.
+      const day = await createEvent(t, ana, {
+        title: "Offsite",
+        start: "2026-11-05T03:00:00.000Z",
+        end: "2026-11-06T03:00:00.000Z",
+        allDay: true,
+        timezone: "America/Sao_Paulo",
+      });
+      const noon = await tool("update_calendar_event", { eventId: day.id, end: "2026-11-05T15:00:00.000Z" });
+      expect(noon.isError).toBe(true);
+      const moved = await tool("update_calendar_event", {
+        eventId: day.id,
+        start: "2026-11-06T03:00:00.000Z",
+        end: "2026-11-07T03:00:00.000Z",
+      });
+      expect(moved.isError).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "the history shows each version only to who saw it: never had it, lost it, invited in the renaming edit",
     async () => {
       const t = await team();
@@ -628,6 +695,78 @@ describe("calendar with agents", () => {
   );
 
   test(
+    "a card saved before a later step failed keeps its proposal; a notice that fails doesn't stop the others",
+    async () => {
+      const t = await team();
+      const { workspaceId, beto, caio, call: tool } = t;
+      const handles = await server.deps.db
+        .select({ userId: schema.members.userId, handle: schema.members.handle })
+        .from(schema.members)
+        .where(eq(schema.members.workspaceId, workspaceId));
+      const handleOf = (id: string) => `@${handles.find((h) => h.userId === id)?.handle}`;
+      const channel = await channelRow(server, t.general);
+      const real = server.deps.db;
+      let failNext = false;
+      let posted = "";
+      server.deps.db = new Proxy(real, {
+        get: (db, key) => {
+          if (key === "transaction")
+            return (...a: Parameters<typeof real.transaction>) => {
+              if (failNext) {
+                failNext = false;
+                throw new Error("the notice store is down");
+              }
+              return db.transaction(...a);
+            };
+          const v = Reflect.get(db, key, db);
+          return typeof v === "function" ? v.bind(db) : v;
+        },
+      });
+      const start = BASE + DAY + 5 * HOUR;
+      let answer: { content: string };
+      try {
+        answer = await tool(
+          "propose_calendar_event",
+          {
+            title: "Saved card",
+            start: iso(start),
+            end: iso(start + HOUR),
+            handles: [handleOf(beto.user.id), handleOf(caio.user.id)],
+          },
+          {
+            // The card is saved, then a step after it fails; the next write (Beto's notice) fails too.
+            postCard: async (body, meta, opts) => {
+              const { message } = await postMessage(server.deps, {
+                workspaceId,
+                channel,
+                author: { type: "agent", id: t.lia.id },
+                body,
+                meta,
+                clientId: opts?.clientId ?? null,
+              });
+              posted = message.id;
+              failNext = true;
+              throw new Error("publishing the card failed");
+            },
+          },
+        );
+      } finally {
+        server.deps.db = real;
+      }
+      expect(answer.content).toContain("1 participant(s) didn't get the notice");
+      const [proposal] = await server.deps.db
+        .select()
+        .from(schema.calendarProposals)
+        .where(eq(schema.calendarProposals.workspaceId, workspaceId));
+      expect(proposal?.messageId).toBe(posted);
+      expect((await notices(t, beto)).some((x) => x.kind === "calendar_proposal")).toBe(false);
+      expect((await notices(t, caio)).some((x) => x.kind === "calendar_proposal")).toBe(true);
+      expect((await week(t, caio)).proposals.map((p) => p.title)).toEqual(["Saved card"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an invitee who can't read the card's conversation is sent to the calendar, and the notice still reaches them",
     async () => {
       const t = await team();
@@ -746,6 +885,108 @@ describe("calendar with agents", () => {
       );
       expect(event.start).toBe(iso(okStart + DAY));
       ws.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a proposal shows by its options: none in the range or none left to pick keeps it off; a time begun while claiming is refused",
+    async () => {
+      const t = await team();
+      const { ana, lia, workspaceId } = t;
+      const at = now().getTime();
+      const proposal = async (title: string, options: { start: number; end: number }[]) => {
+        const id = newId("prp");
+        await server.deps.db.insert(schema.calendarProposals).values({
+          id,
+          workspaceId,
+          agentId: lia.id,
+          title,
+          start: new Date(Math.min(...options.map((o) => o.start))),
+          end: new Date(Math.max(...options.map((o) => o.end))),
+          participants: [{ type: "person", id: ana.user.id }],
+          options: options.map((o) => ({ start: iso(o.start), end: iso(o.end) })),
+        });
+        return id;
+      };
+      // Days before the week and weeks after it: the span covers the week, no option is in it.
+      await proposal("Around", [
+        { start: at - 2 * DAY, end: at - 2 * DAY + HOUR },
+        { start: at + 18 * DAY, end: at + 18 * DAY + HOUR },
+      ]);
+      // Its only time began a quarter of an hour ago: it can't be picked any more.
+      await proposal("Begun", [{ start: at - HOUR / 4, end: at + HOUR }]);
+      const kept = await proposal("Kept", [
+        { start: at - HOUR / 4, end: at + HOUR },
+        { start: at + 2 * DAY, end: at + 2 * DAY + HOUR },
+      ]);
+      expect((await week(t)).proposals.map((p) => p.title)).toEqual(["Kept"]);
+
+      // A time still ahead at the first check that begins while the claim waits: the claim goes back.
+      const soon = await proposal("Soon", [{ start: at + 5 * 60_000, end: at + HOUR }]);
+      const clock = server.deps.now;
+      const db = server.deps.db;
+      server.deps.db = new Proxy(db, {
+        get: (real, key) => {
+          if (key === "transaction")
+            return (...args: Parameters<typeof db.transaction>) => {
+              server.deps.now = () => new Date(at + 10 * 60_000);
+              return real.transaction(...args);
+            };
+          const v = Reflect.get(real, key, real);
+          return typeof v === "function" ? v.bind(real) : v;
+        },
+      });
+      try {
+        const late = await call(ana, workspaceId, "POST", `/calendar/proposals/${soon}/confirm`, {
+          option: 0,
+        });
+        expect(late.status).toBe(400);
+        expect(late.json.error.code).toBe("calendar.past");
+      } finally {
+        server.deps.db = db;
+        server.deps.now = clock;
+      }
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.calendarProposals)
+        .where(eq(schema.calendarProposals.id, soon));
+      expect(row?.status).toBe("pending");
+      expect((await week(t)).proposals.map((p) => p.id)).toContain(kept);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "more outside busy times than one read holds: no time is suggested as free",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, call: tool } = t;
+      icsBodies.set("/many.ics", "BEGIN:VCALENDAR\r\nEND:VCALENDAR");
+      await ok(
+        call(ana, workspaceId, "POST", "/calendar/outside-calendars", {
+          name: "Busy",
+          url: "https://93.184.215.14/many.ics",
+        }),
+        201,
+      );
+      const [cal] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.workspaceId, workspaceId));
+      // Seconds-long busy times in the evening: one past what a read keeps.
+      const evening = Date.parse("2026-11-02T23:00:00Z");
+      await server.deps.db.insert(schema.outsideBusyTimes).values(
+        Array.from({ length: 2001 }, (_, i) => ({
+          workspaceId,
+          calendarId: cal?.id ?? "",
+          userId: ana.user.id,
+          start: new Date(evening + i * 1000),
+          end: new Date(evening + i * 1000 + 500),
+        })),
+      );
+      const answer = await tool("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(answer.content).toContain("Too many busy times");
     },
     SERVER_TEST_MS,
   );

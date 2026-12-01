@@ -11,7 +11,9 @@ import { and, asc, desc, eq, ilike, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace } from "../agents";
 import {
+  BUSY_LIMIT,
   busyOf,
+  canSeeEvent,
   eventEnd,
   eventFor,
   eventsInRange,
@@ -54,7 +56,7 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { notify } from "../notifications";
-import { publishProposals, requireEditor } from "../routes/calendar";
+import { checkAllDay, publishProposals, requireEditor } from "../routes/calendar";
 import {
   canSeeRoutine,
   DEFAULT_POLICY,
@@ -833,8 +835,11 @@ const findFreeTime = defineStored({
       for (const r of await eventsInRange(ctx.deps.db, view, from, to))
         for (const e of expand(r, from, to)) busy.push([Date.parse(e.start), Date.parse(e.end)]);
     }
-    for (const b of await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to))
-      busy.push([b.start.getTime(), b.end.getTime()]);
+    // One more than the read keeps: past it, the times left out would look free.
+    const outside = await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to, BUSY_LIMIT + 1);
+    if (outside.length > BUSY_LIMIT)
+      return "Too many busy times in these calendars to check them all: try fewer days or fewer people.";
+    for (const b of outside) busy.push([b.start.getTime(), b.end.getTime()]);
     const slots: string[] = [];
     // Every zone's offset is a multiple of 15 minutes: a 15-minute grid in UTC holds each local :00 and :30.
     const step = 15 * 60_000;
@@ -920,43 +925,60 @@ const proposeEvent = defineStored({
       .returning();
     if (!row) throw new Error("proposal insert failed");
     // Without its card a proposal stays off the calendar (it has a conversation and no message yet): a card that
-    // fails takes the proposal with it, and a card posted again for the same proposal is the same message.
-    let card: Awaited<ReturnType<typeof ctx.postCard>>;
+    // never got saved takes the proposal with it, and a card posted again for the same proposal is the same message.
+    // One saved before a later step failed is in the conversation: the proposal stays, linked to it.
+    const clientId = `calendar-proposal:${row.id}`;
+    let cardId: string;
     try {
-      card = await ctx.postCard(
-        input.title,
-        { calendarProposal: { proposalId: row.id } },
-        { clientId: `calendar-proposal:${row.id}` },
-      );
+      cardId = (await ctx.postCard(input.title, { calendarProposal: { proposalId: row.id } }, { clientId }))
+        .id;
     } catch (err) {
-      await ctx.deps.db.delete(calendarProposals).where(eq(calendarProposals.id, row.id));
-      throw err;
+      const [saved] = await ctx.deps.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(and(eq(schema.messages.channelId, ctx.channel.id), eq(schema.messages.clientId, clientId)));
+      if (!saved) {
+        await ctx.deps.db.delete(calendarProposals).where(eq(calendarProposals.id, row.id));
+        throw err;
+      }
+      log.warn("calendar.proposal_card_after_save_failed", { proposalId: row.id, err });
+      cardId = saved.id;
     }
     await ctx.deps.db
       .update(calendarProposals)
-      .set({ messageId: card.id })
+      .set({ messageId: cardId })
       .where(eq(calendarProposals.id, row.id));
+    // The proposal exists from here: a notice that fails doesn't stop the others, nor a second proposal.
+    let missed = 0;
     for (const userId of people.filter((id) => id !== me.userId)) {
-      // An invitee who can't read this conversation picks on the calendar, where the proposal also shows.
-      const reads = await canReadChannel(ctx.deps.db, {
-        workspaceId: ctx.workspaceId,
-        userId,
-        channelId: ctx.channel.id,
-      });
-      await notify(ctx.deps, {
-        workspaceId: ctx.workspaceId,
-        userId,
-        kind: "calendar_proposal",
-        groupKey: `calendar_proposal:${row.id}`,
-        actor: self(ctx),
-        source: reads
-          ? { channelId: ctx.channel.id, messageId: card.id, label: input.title }
-          : { calendarProposalId: row.id, label: input.title },
-        latest: { title: input.title, start: slots[0]?.start.toISOString() ?? "" },
-      });
+      try {
+        // An invitee who can't read this conversation picks on the calendar, where the proposal also shows.
+        const reads = await canReadChannel(ctx.deps.db, {
+          workspaceId: ctx.workspaceId,
+          userId,
+          channelId: ctx.channel.id,
+        });
+        await notify(ctx.deps, {
+          workspaceId: ctx.workspaceId,
+          userId,
+          kind: "calendar_proposal",
+          groupKey: `calendar_proposal:${row.id}`,
+          actor: self(ctx),
+          source: reads
+            ? { channelId: ctx.channel.id, messageId: cardId, label: input.title }
+            : { calendarProposalId: row.id, label: input.title },
+          latest: { title: input.title, start: slots[0]?.start.toISOString() ?? "" },
+        });
+      } catch (err) {
+        missed++;
+        log.warn("calendar.proposal_notice_failed", { proposalId: row.id, userId, err });
+      }
     }
     publishProposals(ctx.deps, ctx.workspaceId, participants);
-    return `Proposed "${input.title}" with ${slots.length} time(s) (${row.id}). A participant picks one in this conversation; nothing is booked until then.`;
+    const proposed = `Proposed "${input.title}" with ${slots.length} time(s) (${row.id}). A participant picks one in this conversation; nothing is booked until then.`;
+    return missed === 0
+      ? proposed
+      : `${proposed} ${missed} participant(s) didn't get the notice: don't propose again, tell them in the conversation.`;
   },
 });
 
@@ -987,12 +1009,15 @@ const updateEvent = defineStored({
         .from(calendarEntries)
         .where(eq(calendarEntries.id, seen.id))
         .for("update");
-      if (!row) throw new ToolInputError("Event not found");
+      // Seen again too: an event made private meanwhile isn't changed by whom it no longer shows to.
+      if (!row || !canSeeEvent(row, me)) throw new ToolInputError("Event not found");
       await domain(Promise.resolve().then(() => requireEditor(row, me)));
       if (ruleOf(row)) throw new ToolInputError("This event repeats: ask the person to change the series");
       const start = input.start ? new Date(input.start) : row.start;
       const end = input.end ? new Date(input.end) : input.start ? eventEnd(row, start) : row.end;
       if (end <= start) throw new ToolInputError("The event must end after it starts");
+      // As a person's change: a whole-day event still ends on a later day in its time zone.
+      await domain(Promise.resolve().then(() => checkAllDay(row.allDay, start, end, row.timezone)));
       if ((input.start || input.end) && start < ctx.deps.now())
         throw new ToolInputError("That time is in the past: pick a future time");
       const [saved] = await tx

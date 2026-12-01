@@ -537,7 +537,7 @@ export default {
   "outside.failed": "Não deu para carregar as agendas",
   "google.title": "Google Agenda",
   "google.body":
-    "Todo evento que você vê aqui, inclusive os do workspace criados por outras pessoas, vai para o seu Google Agenda, e os de lá vêm para cá, só para você. Ao desconectar, essas cópias saem do seu Google Agenda.",
+    "Todo evento que você vê aqui, inclusive os do workspace criados por outras pessoas, vai para o seu Google Agenda, e os de lá vêm para cá, só para você. Ao desconectar, o Vanr pede ao Google que apague essas cópias; uma que o Google não deixar mais alcançar fica lá.",
   "google.connect": "Conectar Google Agenda",
   "google.connectedAs": "Conectado como {email}",
   "google.counts": "{imported} do Google, {sent} enviados ao Google",

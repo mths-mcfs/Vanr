@@ -262,7 +262,8 @@ export async function removeMember(
       );
     await tx
       .update(googleCalendarConnections)
-      .set({ error: RECONNECT })
+      // The running round loses its lease too: its ending can't clear the mark.
+      .set({ error: RECONNECT, syncingUntil: null })
       .where(
         and(
           eq(googleCalendarConnections.workspaceId, workspaceId),

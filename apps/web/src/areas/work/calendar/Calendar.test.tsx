@@ -532,7 +532,7 @@ describe("connecting calendars", () => {
     expect(await dialog.findByText("Connected as ana@birchwood.example")).toBeDefined();
     // What goes to Google, and that disconnecting takes it off.
     expect(dialog.getByText(/including workspace events other people made/)).toBeDefined();
-    expect(dialog.getByText(/Disconnecting takes those copies off your Google Calendar\./)).toBeDefined();
+    expect(dialog.getByText(/Disconnecting asks Google to remove those copies/)).toBeDefined();
     expect(dialog.getByText(/Checks for changes every 15 minutes\./)).toBeDefined();
     await app.user.click(dialog.getByRole("button", { name: "Sync now" }));
     expect(await screen.findByText("Google Calendar synced")).toBeDefined();
@@ -577,6 +577,27 @@ describe("connecting calendars", () => {
     expect(saved?.description).toBe("Bring the proofs");
   });
 
+  test("renaming an event whose start has seconds leaves its time alone", async () => {
+    const server = newServer();
+    const seeded = server.work.events.find((event) => event.id === "evt_review");
+    if (seeded !== undefined) seeded.start = "2026-11-12T14:00:45.000Z";
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ }));
+    await app.user.click(
+      within(await screen.findByRole("dialog", { name: "Print run review" })).getByRole("button", {
+        name: "Edit event",
+      }),
+    );
+    const form = within(await screen.findByRole("dialog", { name: "Edit event" }));
+    await app.user.type(form.getByRole("textbox", { name: "Title" }), " (final)");
+    await app.user.click(form.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("“Print run review (final)” saved")).toBeDefined();
+    expect(server.work.events.find((event) => event.id === "evt_review")?.start).toBe(
+      "2026-11-12T14:00:45.000Z",
+    );
+  });
+
   test("a series is made from the person's own words, with the next dates before it is saved", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: /^Add an event on Monday/ }));
@@ -592,6 +613,15 @@ describe("connecting calendars", () => {
     const saved = app.server.work.events.find((event) => event.title === "Stand-up");
     expect(saved?.rule?.interval).toBe(2);
     expect(saved?.rule?.weekdays).toEqual(["MO"]);
+    // On the calendar too: this Monday, not the next, then the one after.
+    expect(await within(day(/^Monday/)).findByRole("button", { name: /Stand-up/ })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Next week" }));
+    await screen.findByRole("region", { name: "Monday, November 16" });
+    expect(within(day(/^Monday/)).queryByRole("button", { name: /Stand-up/ }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Next week" }));
+    expect(
+      await within(day(/^Monday, November 23/)).findByRole("button", { name: /Stand-up/ }),
+    ).toBeDefined();
   });
 
   test("words that aren't a repetition say so and can't be sent", async () => {
@@ -618,11 +648,30 @@ describe("connecting calendars", () => {
     const open = within(await screen.findByRole("dialog", { name: "Desk check" }));
     await app.user.click(open.getByRole("button", { name: "Edit event" }));
     const form = within(await screen.findByRole("dialog", { name: "Edit event" }));
-    expect(form.getByRole("radio", { name: "Only this one" })).toBeDefined();
     expect(form.queryByRole("combobox", { name: "Repeats" }) === null).toBe(true);
-    await app.user.click(form.getByRole("radio", { name: "Every occurrence" }));
-    await chooseOption(app, form.getByRole("combobox", { name: "Repeats" }), "Every weekday");
+    // Only this one: Tuesday's takes the new title, Monday's keeps its own.
+    const title = form.getByRole("textbox", { name: "Title" });
+    await app.user.clear(title);
+    await app.user.type(title, "Desk check (moved)");
     await app.user.click(form.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("“Desk check (moved)” saved")).toBeDefined();
+    expect(
+      await within(day(/^Tuesday/)).findByRole("button", { name: /Desk check \(moved\)/ }),
+    ).toBeDefined();
+    expect(within(day(/^Monday/)).getByRole("button", { name: /Desk check/ }).textContent).not.toContain(
+      "moved",
+    );
+
+    await app.user.click(await within(day(/^Wednesday/)).findByRole("button", { name: /Desk check/ }));
+    await app.user.click(
+      within(await screen.findByRole("dialog", { name: "Desk check" })).getByRole("button", {
+        name: "Edit event",
+      }),
+    );
+    const whole = within(await screen.findByRole("dialog", { name: "Edit event" }));
+    await app.user.click(whole.getByRole("radio", { name: "Every occurrence" }));
+    await chooseOption(app, whole.getByRole("combobox", { name: "Repeats" }), "Every weekday");
+    await app.user.click(whole.getByRole("button", { name: "Save changes" }));
     expect(await screen.findByText("“Desk check” saved")).toBeDefined();
     const saved = app.server.work.events.find((event) => event.title === "Desk check");
     expect(saved?.rule?.weekdays).toEqual(["MO", "TU", "WE", "TH", "FR"]);

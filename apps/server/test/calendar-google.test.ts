@@ -6,6 +6,7 @@ import type { CalendarEvent, CalendarRange, GoogleCalendarStatus } from "@vanr/c
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray } from "drizzle-orm";
 import { GOOGLE_LIMITS, googleSweep, syncGoogle } from "../src/calendar-google";
+import { removeMember } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Called, call, ws } from "./route-calls";
@@ -55,6 +56,8 @@ class FakeGoogle {
   deletedPatch: "restore" | "gone" = "restore";
   /** Hold the next inserts, one each, until released (a round that outlives its lease). */
   holds: { reached: () => void; release: Promise<void> }[] = [];
+  /** Runs at each list (a notice that arrives while a read is under way). */
+  onList: (() => Promise<void>) | null = null;
 
   reset(email: string) {
     this.events.clear();
@@ -114,6 +117,7 @@ class FakeGoogle {
         return json(401, { error: "unauthorized" });
       const path = url.pathname.replace("/calendar/v3", "");
       if (path === "/calendars/primary/events" && method === "GET") {
+        await this.onList?.();
         const st = url.searchParams.get("syncToken");
         if (st && (this.gone || !st.startsWith("st-"))) {
           this.gone = false;
@@ -904,6 +908,7 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     const path = new URL(feed.url).pathname;
     expect((await beto.browser.fetch(path)).status).toBe(200);
     // Two shared events to send: the round stops at the first insert, and Beto is removed meanwhile.
+    const inserts = google.inserts;
     const held = holdNextInsert();
     for (const title of ["First", "Second"])
       await createEvent(ana, w, {
@@ -923,6 +928,7 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     }
     await settle();
     // The insert that was already at Google went; the next write didn't, and the copies sent leave Google.
+    expect(google.inserts).toBe(inserts + 1);
     expect(google.byTitle("Second")).toEqual([]);
     expect(google.live().filter((e) => e.extendedProperties?.private?.origin)).toEqual([]);
     expect(
@@ -938,6 +944,112 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     expect((await beto.browser.fetch(path)).status).toBe(404);
     connected.pop();
   }, 60_000);
+});
+
+test("a round that ends after its person was removed doesn't clear the mark that asks for a new consent", async () => {
+  const { ana, beto, workspaceId } = await team("beto-ending@gmail.test");
+  await connect(beto, workspaceId);
+  const conn = await connection(workspaceId, beto.user.id);
+  const real = server.deps.db;
+  let removed = false;
+  // Beto is removed just as the round writes its ending, after its last step checked he was still in.
+  server.deps.db = new Proxy(real, {
+    get: (db, key) => {
+      if (key !== "update") {
+        const v = Reflect.get(db, key, db);
+        return typeof v === "function" ? v.bind(db) : v;
+      }
+      return (table: Parameters<typeof real.update>[0]) => {
+        const update = db.update(table);
+        if (table !== schema.googleCalendarConnections || removed) return update;
+        return {
+          set: (values: Record<string, unknown>) => {
+            const set = update.set(values);
+            if (!("syncingUntil" in values) || values.syncingUntil !== null) return set;
+            return {
+              where: async (...a: Parameters<typeof set.where>) => {
+                removed = true;
+                await removeMember(real, {
+                  workspaceId,
+                  actorId: ana.user.id,
+                  target: beto.user.id,
+                  at: new Date(),
+                });
+                return set.where(...a);
+              },
+            };
+          },
+        };
+      };
+    },
+  });
+  try {
+    await syncGoogle(server.deps, conn.id);
+  } finally {
+    server.deps.db = real;
+  }
+  expect(removed).toBe(true);
+  expect((await connection(workspaceId, beto.user.id)).error).toBe("reconnect");
+  connected.pop();
+});
+
+test("a notice that comes during the round's last pass stays pending for the sweep", async () => {
+  const { ana, workspaceId } = await team("ana-busy@gmail.test");
+  await connect(ana, workspaceId);
+  const conn = await connection(workspaceId, ana.user.id);
+  // Every read gets a notice while it runs: each pass has one more to answer, the last one included.
+  google.onList = async () => {
+    await server.deps.db
+      .update(schema.googleCalendarConnections)
+      .set({ dirty: true })
+      .where(eq(schema.googleCalendarConnections.id, conn.id));
+  };
+  try {
+    await syncGoogle(server.deps, conn.id);
+  } finally {
+    google.onList = null;
+  }
+  expect((await connection(workspaceId, ana.user.id)).dirty).toBe(true);
+});
+
+test("a removal whose debate cleanup fails still unlinks the person's Google calendar", async () => {
+  const { ana, beto, workspaceId, w } = await team("beto-seats@gmail.test");
+  await connect(beto, workspaceId);
+  const real = server.deps.db;
+  server.deps.db = new Proxy(real, {
+    get: (db, key) => {
+      if (key === "select")
+        return (...a: Parameters<typeof real.select>) => {
+          const select = db.select(...a);
+          return new Proxy(select, {
+            get: (q, k) => {
+              if (k === "from")
+                return (table: Parameters<typeof select.from>[0]) => {
+                  if (table === schema.debates) throw new Error("debates unavailable");
+                  return q.from(table);
+                };
+              const v = Reflect.get(q, k, q);
+              return typeof v === "function" ? v.bind(q) : v;
+            },
+          });
+        };
+      const v = Reflect.get(db, key, db);
+      return typeof v === "function" ? v.bind(db) : v;
+    },
+  });
+  try {
+    expect((await call(ana, "DELETE", `${w}/members/${beto.user.id}`)).status).toBe(500);
+  } finally {
+    server.deps.db = real;
+  }
+  await settle();
+  expect(
+    await server.deps.db
+      .select()
+      .from(schema.googleCalendarConnections)
+      .where(eq(schema.googleCalendarConnections.workspaceId, workspaceId)),
+  ).toEqual([]);
+  connected.pop();
 });
 
 test("someone who left the workspace: the sweep no longer reads their Google calendar", async () => {

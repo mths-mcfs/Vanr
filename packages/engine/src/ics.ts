@@ -186,8 +186,8 @@ interface VEvent {
   rule: RecurrenceRule | null;
   /** An RRULE the engine can't follow. */
   unsupported: boolean;
-  /** RDATE: more starts of the same event. */
-  rdates: number[];
+  /** RDATE: more starts of the same event; a PERIOD one carries its own length. */
+  rdates: { at: number; ms: number | null }[];
   exdates: Set<number>;
   recurrenceId: number | null;
   free: boolean;
@@ -241,13 +241,20 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
       const w = parseWhen({ ...p, value: v }, fallbackTz);
       if (w) exdates.add(w.at.getTime());
     }
-  // RDATE: dates or date-times; a PERIOD ("start/end" or "start/duration") counts its start.
+  // RDATE: dates or date-times, or a PERIOD ("start/end" or "start/duration") that lasts its own length.
   let unsupported = false;
-  const rdates: number[] = [];
+  const rdates: { at: number; ms: number | null }[] = [];
   for (const p of list.filter((x) => x.name === "RDATE"))
     for (const v of p.value.split(",")) {
-      const w = parseWhen({ ...p, value: v.split("/")[0] ?? "" }, fallbackTz);
-      if (w) rdates.push(w.at.getTime());
+      const [from = "", until] = v.split("/");
+      const w = parseWhen({ ...p, value: from }, fallbackTz);
+      let ms: number | null = null;
+      if (w && until !== undefined) {
+        const to = /^[+-]?P/i.test(until) ? null : parseWhen({ ...p, value: until }, fallbackTz);
+        ms = to ? to.at.getTime() - w.at.getTime() : parseDuration(until);
+      }
+      if (w && (until === undefined || (ms !== null && Number.isFinite(ms) && ms >= 0)))
+        rdates.push({ at: w.at.getTime(), ms });
       else unsupported = true;
     }
   const rule = rrule ? ruleFromRrule(rrule.value.trim(), start.at, tz) : null;
@@ -305,10 +312,10 @@ export function busyFromIcs(
       overridden.set(e.uid, set);
     }
   const out: Interval[] = [];
-  const push = (e: VEvent, start: number) => {
+  const push = (e: VEvent, start: number, ms: number | null = null) => {
     // A whole day ends at the local midnight `days` later: 23 or 25 hours on a clock change.
-    let end = start + Math.max(e.durationMs, 0);
-    if (e.days !== null) {
+    let end = start + Math.max(ms ?? e.durationMs, 0);
+    if (ms === null && e.days !== null) {
       const p = localParts(new Date(start), e.tz);
       end = zonedTime({ y: p.y, m: p.m, d: p.d + e.days }, 0, 0, e.tz).getTime();
     }
@@ -319,10 +326,22 @@ export function busyFromIcs(
     if (e.free) continue;
     if (e.unsupported) throw new IcsIncompleteError(`a repeat of ${e.uid || "an event"} can't be followed`);
     const skip = overridden.get(e.uid);
-    const taken = (t: number) => e.exdates.has(t) || !!skip?.has(t);
-    if (e.recurrenceId === null) for (const t of e.rdates) if (!taken(t)) push(e, t);
-    if (!e.rule || e.recurrenceId !== null) {
+    // A start the series reaches twice (DTSTART, RRULE and RDATE alike) is one occurrence.
+    const seen = new Set<number>();
+    const taken = (t: number) => seen.has(t) || e.exdates.has(t) || !!skip?.has(t);
+    const once = (t: number, ms: number | null = null) => {
+      if (taken(t)) return;
+      seen.add(t);
+      push(e, t, ms);
+    };
+    if (e.recurrenceId !== null) {
       push(e, e.start.at.getTime());
+      continue;
+    }
+    for (const r of e.rdates) once(r.at, r.ms);
+    if (!e.rule) {
+      // EXDATE can take out the start itself.
+      once(e.start.at.getTime());
       continue;
     }
     // A whole day can last 25 hours: the occurrence that starts a day before `from` may still reach it.
@@ -344,7 +363,7 @@ export function busyFromIcs(
       if (err instanceof RecurrenceTruncatedError) throw new IcsIncompleteError(err.message);
       throw err;
     }
-    for (const at of starts) if (!taken(at.getTime())) push(e, at.getTime());
+    for (const at of starts) once(at.getTime());
   }
   return out.sort((a, b) => a.start.getTime() - b.start.getTime()).slice(0, limit);
 }

@@ -538,7 +538,7 @@ export default {
   "outside.failed": "The calendars could not be loaded",
   "google.title": "Google Calendar",
   "google.body":
-    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. Disconnecting takes those copies off your Google Calendar.",
+    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. Disconnecting asks Google to remove those copies; one Google no longer lets Vanr reach stays there.",
   "google.connect": "Connect Google Calendar",
   "google.connectedAs": "Connected as {email}",
   "google.counts": "{imported} from Google, {sent} sent to Google",

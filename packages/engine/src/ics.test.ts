@@ -219,6 +219,29 @@ describe("incoming ICS: busy time only", () => {
     ]);
   });
 
+  test("an RDATE period lasts its own length; a start reached twice counts once; EXDATE takes out the start", () => {
+    const text = cal(
+      "UID:p\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nRDATE;VALUE=PERIOD:20261105T090000Z/PT3H,20261106T090000Z/20261106T093000Z",
+      "UID:d\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nRDATE:20261102T120000Z",
+      "UID:x\r\nDTSTART:20261103T150000Z\r\nDTEND:20261103T160000Z\r\nRDATE:20261107T150000Z\r\nEXDATE:20261103T150000Z",
+    );
+    expect(iso(busyFromIcs(text, range))).toEqual([
+      ["2026-11-02T09:00:00.000Z", "2026-11-02T10:00:00.000Z"],
+      ["2026-11-02T12:00:00.000Z", "2026-11-02T13:00:00.000Z"],
+      ["2026-11-03T12:00:00.000Z", "2026-11-03T13:00:00.000Z"],
+      ["2026-11-04T12:00:00.000Z", "2026-11-04T13:00:00.000Z"],
+      ["2026-11-05T09:00:00.000Z", "2026-11-05T12:00:00.000Z"],
+      ["2026-11-06T09:00:00.000Z", "2026-11-06T09:30:00.000Z"],
+      ["2026-11-07T15:00:00.000Z", "2026-11-07T16:00:00.000Z"],
+    ]);
+    expect(() =>
+      busyFromIcs(
+        cal("UID:b\r\nDTSTART:20261102T090000Z\r\nRDATE;VALUE=PERIOD:20261105T090000Z/soon"),
+        range,
+      ),
+    ).toThrow(IcsIncompleteError);
+  });
+
   test("an occurrence taken out doesn't use up the limit of the ones left", () => {
     const text = cal(
       "UID:x\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEXDATE:20261102T090000Z",
