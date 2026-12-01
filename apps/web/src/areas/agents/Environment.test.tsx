@@ -82,6 +82,21 @@ describe("the agent's environment", () => {
     expect(screen.getByText(/A folder rule applies only to the files the agent writes/)).toBeDefined();
   });
 
+  test("the development server refuses a mode the product doesn't have", async () => {
+    const server = newServer();
+    const path = "/api/v1/workspaces/workspace_birchwood/agents/agt_scout/environment/approval";
+    const put = (mode: string) =>
+      server.fetch({ session: server.sessionFor("usr_ana") })(path, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode, rules: [] }),
+      });
+    expect((await put("skip")).status).toBe(400);
+    expect(server.runnerWork.commandPolicies.get("agt_scout")).toBeUndefined();
+    expect((await put("manual")).status).toBe(200);
+    expect(server.runnerWork.commandPolicies.get("agt_scout")?.mode).toBe("manual");
+  });
+
   test("a member sees the command approval without changing it", async () => {
     await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
     await screen.findByRole("radiogroup", { name: "When a person approves" });

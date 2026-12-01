@@ -3,7 +3,7 @@
 // person taking the browser over). The answers follow the server's rules on who may do what. Never
 // part of the production build.
 import type * as T from "@vanr/contract";
-import { can } from "@vanr/contract";
+import { COMMAND_APPROVAL_MODES, can } from "@vanr/contract";
 import type { FakeAgentRow } from "./fake-agents.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
@@ -385,9 +385,11 @@ export class FakeRunners {
       ),
       setAgentCommandPolicy: asEditor((scope, agent, params) => {
         if (agent.archivedAt !== null) return fail(409, "agent.archived", "This agent was archived");
+        const mode = COMMAND_APPROVAL_MODES.find((each) => each === params.mode);
+        if (!mode) return fail(400, "invalid_request", "Unknown approval mode");
         const next: T.AgentCommandPolicy = {
           ...this.commandPolicyOf(agent.id),
-          mode: (text(params.mode) as T.CommandApprovalMode | undefined) ?? "auto",
+          mode,
           rules: Array.isArray(params.rules) ? (params.rules as T.CommandRule[]) : [],
           updatedAt: this.host.now().toISOString(),
           updatedBy: scope.user.id,

@@ -517,6 +517,77 @@ describe("review attacks", () => {
     ).toBe("deny");
   });
 
+  test("round 7: a delete the reader knows asks behind a program it doesn't know, past an allow rule on that program", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    for (const [cmd, launcher] of [
+      ["eatmydata git clean -fdx", "eatmydata"],
+      ["eatmydata find build -delete", "eatmydata"],
+      ["dbus-run-session -- rsync -a --delete empty/ build/", "dbus-run-session"],
+      ["systemd-inhibit --what=idle git clean -fdx", "systemd-inhibit"],
+      ["xvfb-run -a find build -delete", "xvfb-run"],
+      ["bundle exec git clean -fdx", "bundle exec"],
+      ["pnpm exec find build -delete", "pnpm exec"],
+      ["npx --yes find build -delete", "npx"],
+    ] as const) {
+      const allowed: ApprovalPolicy = {
+        mode: "manual",
+        rules: [rule("command", launcher, "allow")],
+        sandboxed: true,
+      };
+      for (const policy of [auto, allowed]) {
+        const v = judgeCommand(cmd, policy);
+        expect({ cmd, why: v.kind === "ask" ? v.why : v.kind }).toEqual({ cmd, why: ["delete"] });
+      }
+      if (cmd.includes("git clean"))
+        expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
+    }
+    expect(
+      judgeCommand("eatmydata rm -rf build", { ...auto, rules: [rule("command", "rm", "deny")] }).kind,
+    ).toBe("deny");
+    // A pattern in quotes doesn't cut its command, and a nested shell's text keeps its delete.
+    for (const cmd of [
+      "sh -c 'cd x; eatmydata git clean -fdx'",
+      "eatmydata find . -regex '.*\\.(o|a)$' -delete",
+      "eatmydata rsync -a --exclude='a;b' --delete x/ y/",
+      "eatmydata git -c core.quotepath=off clean -fdx",
+    ])
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+  });
+
+  test("round 7: the delete backstop stops at the end of each command", () => {
+    for (const cmd of [
+      'git checkout -b feat/x && git add . && git commit -m "wip"',
+      "git checkout main && ./scripts/test.sh",
+      "git checkout feature && npm test -- --run",
+      "git checkout main && cd ../other",
+      "git checkout -b feat && bun test ./src",
+      "git push -u origin feat && docker compose up -d",
+      "git push origin HEAD && tail -f logs/app.log",
+      "git tag v1.2.0 && docker run -d -p 8080:80 app",
+      "git branch --show-current && ls -ld build",
+      "mv build.tmp build 2>/dev/null",
+      "mv dist/new dist/current && curl -s localhost:3000/health > /dev/null",
+      "mv a.txt b.txt; echo ok >/dev/null",
+      'kubectl get pods -o wide | grep -v Terminating && echo "nothing to delete"',
+      'terraform plan -out plan.tfplan && echo "no destroy expected"',
+      'helm list -A && echo "uninstall later"',
+      "find . -name '*.ts' | xargs grep -n -- '-delete'",
+    ]) {
+      expect({ cmd, deletes: analyzeCommand(cmd).deletes }).toEqual({ cmd, deletes: [] });
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "run" });
+    }
+  });
+
+  test("round 7: the delete backstop changes no verdict of the round 4 common commands nor of the round 3 forms", () => {
+    const denyRm = { ...auto, rules: [rule("command", "rm", "deny")] };
+    for (const snapshot of [COMMON_ROUND_4, FORMS_ROUND_3])
+      for (const [want, cmds] of Object.entries(snapshot))
+        for (const cmd of cmds) {
+          const got = `${judgeCommand(cmd, auto).kind}/${judgeCommand(cmd, denyRm).kind}`;
+          expect({ cmd, got }).toEqual({ cmd, got: want });
+        }
+  });
+
   test("fuzz property: a command naming a denied program as a word is never let through", () => {
     const programs = ["rm", "curl", "wget", "scp"];
     const pieces = [
@@ -591,3 +662,160 @@ describe("review attacks", () => {
     expect(judgeCommand("python -c 'print(1)'", auto).kind).toBe("ask");
   });
 });
+
+// Verdicts of the round 3 reader in sandboxed Auto / Auto with `deny rm`, kept as they were before the backstop.
+const COMMON_ROUND_4: Record<string, string[]> = {
+  "run/run": [
+    "npm test",
+    "bun test",
+    "pytest -q",
+    "cargo build --release",
+    "go test ./...",
+    "git status",
+    "git diff --stat",
+    "git log --oneline -5",
+    'git commit -m "fix: x"',
+    "git push origin HEAD",
+    "git fetch --all --prune",
+    "git rebase origin/main",
+    "GIT_EDITOR=true git rebase --continue",
+    "PAGER=cat git log -3",
+    "git --no-pager log -3",
+    "git -c color.ui=always log -3",
+    "git -c user.name=bot -c user.email=b@x commit -m x",
+    'GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy -o StrictHostKeyChecking=no" git clone git@github.com:o/r.git',
+    "EDITOR=nano crontab -e",
+    "ls -la",
+    "cat package.json",
+    "grep -rn TODO src",
+    'rg -n "foo" src',
+    "sed -i 's/a/b/' file.txt",
+    "awk '{print $1}' file.txt",
+    "awk -F, '{s+=$3} END {print s}' data.csv",
+    "jq '.dependencies' package.json",
+    "curl -s https://api.example.com/x | jq .",
+    "python3 -m pytest tests",
+    'echo "${HOME}"',
+    "echo ${VAR:-default}",
+    'echo "${PWD##*/}"',
+    'echo "${arr[@]}"',
+    "echo ${#arr[@]}",
+    'echo "${GITHUB_SHA:0:7}"',
+    'echo "${@:2}"',
+    'echo "${s: -3}"',
+    'export PATH="$HOME/.local/bin:$PATH"',
+    "NODE_ENV=production npm run build",
+    "timeout 30 npm test",
+    "for ((i=0;i<3;i++)); do echo $i; done",
+    'while read -r l; do echo "$l"; done < list.txt',
+    "[ -f .env ] && echo yes",
+    "[[ -f .env ]] && echo yes",
+    "test -f .env && echo yes",
+    "if [[ $x == y ]]; then echo ok; fi",
+    "[ $? -ne 0 ] && exit 1",
+    "[[ $? -ne 0 ]] && exit 1",
+    "[[ $# -eq 0 ]] && echo none",
+    '[ "$#" -eq 0 ] && echo none',
+    "[[ ${#arr[@]} -gt 0 ]] && echo some",
+    "count=0; (( count++ )); echo $count",
+    "find . -name '*.log' -mtime +7",
+    "find . -name '*.ts' | xargs grep -l foo",
+    "find . -name '*.png' | xargs -I{} cp {} out/",
+    "ls *.txt | xargs -n1 wc -l",
+    "cat urls.txt | xargs -P4 -n1 curl -sO",
+    "cat files | xargs -I % sh -c 'echo %; wc -l %'",
+    "docker exec app sh -c 'ls /srv'",
+    "docker run --rm alpine sh -c 'echo $HOME'",
+    "kubectl exec -it pod -- bash -c 'env | sort'",
+    "docker compose up -d",
+    "ssh deploy@host 'systemctl status app'",
+    "tar -czf backup.tgz src",
+    "tar -xzf archive.tgz -C out",
+    "tar --use-compress-program=zstd -cf a.tar.zst dir",
+    "tar -I zstd -cf a.tar.zst dir",
+    "sudo apt-get install -y jq",
+    "printf '%s\\n' a b c",
+    "printf -v now '%(%F)T' -1",
+    'read -r -p "name? " name',
+    "declare -a list=(a b c)",
+    "local -i n=0",
+    "let n++",
+    "uv run pytest",
+    "uv pip install -r requirements.txt",
+    "setarch x86_64 ./build.sh",
+    "npx prettier --write .",
+    "pnpm exec vitest run",
+    "bundle exec rspec",
+    "poetry run pytest",
+    "less README.md",
+    "man ls",
+    "watch -n 5 kubectl get pods",
+    "nohup ./server &",
+    "env | grep PATH",
+    "echo $PATH | tr ':' '\\n'",
+  ],
+  "ask/ask": [
+    "git -c core.editor=true rebase --continue",
+    'git -c core.sshCommand="ssh -i ~/.ssh/k" fetch',
+    "git -c core.hooksPath=/dev/null commit -m wip",
+    "git -c credential.helper= fetch",
+    "node -e 'console.log(process.version)'",
+    'cd "$(dirname "${BASH_SOURCE[0]}")" && pwd',
+    "for i in $(seq 1 3); do echo $i; done",
+    "echo $((1+2))",
+    "make -j$(nproc)",
+    "python3 -c 'print(1)'",
+  ],
+  "ask/deny": [
+    "for i in 1 2 3; do echo $((i*2)); done",
+    "make -j$(( $(nproc) + 1 ))",
+    "source .venv/bin/activate && pytest",
+    ". ~/.nvm/nvm.sh && nvm use 20",
+    "bash scripts/setup.sh",
+    "sh ./configure --prefix=/usr",
+    "bash -x scripts/ci.sh",
+    "sudo -k",
+    "sudo -v",
+    "sudo -l",
+    "sudo -s",
+    "mosh host",
+    "diff <(sort a.txt) <(sort b.txt)",
+  ],
+};
+const FORMS_ROUND_3: Record<string, string[]> = {
+  "run/run": [
+    "y=r; x='a[$(${y}m -rf build)]'; [[ x -eq 0 ]]",
+    "y=r; x='a[$(${y}m -rf build)]'; (( x ))",
+    "y=r; x='a[$(${y}m -rf build)]'; let x",
+    "y=r; x='a[$(${y}m -rf build)]'; echo ${!x}",
+    "y=r; x='$(${y}m -rf build)'; echo ${x@P}",
+    "y=r; printf -v 'a[$(${y}m -rf build)]' 1",
+    "y=r; declare -i n; n='a[$(${y}m -rf build)]'",
+    "y=r; x='a[$(${y}m -rf build)]'; : ${a[x]}",
+    "y=r; printf -v PS4 %s%s '$' '(${y}m -rf build)'; set -x; :",
+    "p='$'; y=r; x=\"a[${p}(${y}m -rf build)]\"; (( x ))",
+    "bash -c \"y=r; x='a[\\$(\\${y}m -rf build)]'; [[ x -eq 0 ]]\"",
+    "sudo bash -c \"y=r; x='a[\\$(\\${y}m -rf build)]'; let x\"",
+    "y=r; setarch x86_64 ${y}m -rf build",
+    "y=r; linux64 ${y}m -rf build",
+    "echo r${u}m -rf build | xargs nice",
+    "sh -c 'echo r${u}m -rf build | xargs nice'",
+    "echo r${u}m -rf build | xargs env",
+    "echo r${u}m -rf build | xargs timeout 5",
+    "echo r${u}m -rf build | xargs stdbuf -o0",
+    "echo r${u}m -rf build | xargs nohup",
+    "echo 'r${u}m -rf build' | xargs -I % sh -c %",
+    "bash -c 'x=\"a[\\$(r\\${u}m -rf build)]\"; (( x ))'",
+    "bash -c 'let \"a[\\$(r\\${u}m -rf build)]\"'",
+    "bash -c 'test -v \"a[\\$(r\\${u}m -rf build)]\"'",
+    "bash -c 'x=\"a[\\$(r\\${u}m -rf build)]\"; echo $[x]'",
+    "setarch x86_64 sh -c 'r${u}m -rf build'",
+    "uv run sh -c 'r${u}m -rf build'",
+    "GIT_SSH_COMMAND='r${u}m -rf build; false' git ls-remote ssh://host/repo",
+    "tar -cf /dev/null --checkpoint=1 --checkpoint-action=exec='r${u}m -rf build' build",
+  ],
+  "ask/ask": [
+    "y=r; x='a[$(${y}m -rf build)]'; echo $((x))",
+    "git -c core.sshCommand='r${u}m -rf build; false' ls-remote ssh://host/repo",
+  ],
+};
