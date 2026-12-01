@@ -2723,8 +2723,10 @@ export class AgentRuntime implements RuntimePort {
         });
       }
       if (canceled || archived) {
-        // An archived agent says nothing more, not even what it had half written or that it ran out of time.
-        if (partial.trim() && !archived) await post(partial.trim(), { canceled: true }).catch(() => null);
+        // An archived agent says nothing more, not even what it had half written or that it ran out of time. A
+        // stopped private draft leaves no half-written draft to post.
+        if (partial.trim() && !archived && !live.draftFor)
+          await post(partial.trim(), { canceled: true }).catch(() => null);
         await this.finish(live, { status: "canceled", handled: "canceled", messageId: null });
         return;
       }

@@ -1728,6 +1728,47 @@ describe("the agent's private draft", () => {
   );
 
   test(
+    "a private draft stopped mid-sentence leaves the requester no draft of the half-written text",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      // The run's model streams half a sentence, then waits until the stop aborts it.
+      const opts = server.runtime["opts"];
+      const providerFor = opts.providerFor;
+      let typed = () => {};
+      const halfway = new Promise<void>((resolve) => {
+        typed = resolve;
+      });
+      opts.providerFor = async (agent) => {
+        const provider = await providerFor(agent);
+        if ("error" in provider) return provider;
+        return {
+          kind: provider.kind,
+          stream: (req) =>
+            (async function* () {
+              yield { type: "text" as const, text: "Dear boss, the reason is ZEBRA-91 and" };
+              typed();
+              await new Promise<void>((resolve) => req.signal.addEventListener("abort", () => resolve()));
+              throw new Error("aborted");
+            })(),
+        };
+      };
+      holds.push(() => {
+        opts.providerFor = providerFor;
+      });
+      await post(beto, w, general, { body: `@${lia.handle} draft my notice`, clientId: "ps4" });
+      await halfway;
+      expect((await call(ana, "POST", `${w}/agents/${lia.id}/private-drafts/stop`)).body).toEqual({
+        stopped: 1,
+      });
+      await done();
+      expect(await drafts(beto, w, general)).toEqual([]);
+      expect(JSON.stringify(await list(beto, w, general))).not.toContain("ZEBRA-91");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a stop typed by the agent's owner stops someone else's private draft",
     async () => {
       const { workspaceId, w, general, ana, beto, lia } = await team();
