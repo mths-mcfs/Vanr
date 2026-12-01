@@ -2,6 +2,7 @@
 // "New" line goes.
 import { describe, expect, test } from "bun:test";
 import type { DirectoryMember, Message } from "@vanr/contract";
+import { parseMentions } from "@vanr/engine/text";
 import { answering, mentionedAgents } from "./Composer.tsx";
 import { firstUnreadId, rowsOf } from "./MessageLog.tsx";
 
@@ -32,6 +33,30 @@ describe("who answers", () => {
       silenced: ["agt_zed"],
       reason: "mention",
     });
+  });
+
+  test("the composer reads mentions as the server routes them, next to punctuation too", () => {
+    const mentionOnly = [agent("agt_lia", "lia"), agent("agt_rui", "rui")];
+    expect(answering("(@lia) can you help?", mentionOnly, { isDm: false })).toMatchObject({
+      ids: ["agt_lia"],
+      reason: "mention",
+    });
+    const handleOf = new Map([
+      ["agt_lia", "lia"],
+      ["agt_rui", "rui"],
+    ]);
+    for (const text of [
+      "(@lia) can you help?",
+      "@lia, @rui: both?",
+      "ping @LIA!",
+      "mail lia@shop.test",
+      "@@lia",
+      "[@rui]",
+      "@lia_x and @rui-",
+    ])
+      expect(mentionedAgents(text, mentionOnly).map((id) => handleOf.get(id))).toEqual(
+        parseMentions(text).filter((handle) => handle === "lia" || handle === "rui"),
+      );
   });
 
   test("without a mention: the agents on auto, else nobody; in a DM, its agent", () => {

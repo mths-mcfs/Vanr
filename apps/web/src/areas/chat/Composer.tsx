@@ -6,6 +6,7 @@
 // already at work here, the person picks whether the message joins its run now or waits for its end.
 import type { DirectoryMember, Message } from "@vanr/contract";
 import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
+import { parseMentions } from "@vanr/engine/text";
 import { AgentSigil, Avatar, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
 import {
   Bold,
@@ -117,15 +118,14 @@ export type Audience = {
 
 /** The agents mentioned in a text, in the order they appear. */
 export function mentionedAgents(text: string, people: readonly DirectoryMember[]): string[] {
-  const found = people.flatMap((entry) => {
-    if (entry.type !== "agent" || entry.handle === null) return [];
-    const at = new RegExp(
-      `(^|\\s)@${entry.handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_])`,
-      "iu",
-    ).exec(text);
-    return at === null ? [] : [{ id: entry.id, index: at.index }];
-  });
-  return found.sort((a, b) => a.index - b.index).map((entry) => entry.id);
+  const byHandle = new Map(
+    people.flatMap((entry) =>
+      entry.type === "agent" && entry.handle !== null
+        ? [[entry.handle.toLowerCase(), entry.id] as const]
+        : [],
+    ),
+  );
+  return parseMentions(text).flatMap((handle) => byHandle.get(handle) ?? []);
 }
 
 /** Who answers a text here, by the rule the server routes with. */
