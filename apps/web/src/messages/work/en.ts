@@ -422,6 +422,7 @@ export default {
   "cal.phrase.hint": "For example: “every other Monday”, “last Friday of the month”.",
   "cal.phrase.wrong": "That wasn't understood. Try “every other Monday”.",
   "cal.phrase.failed": "The words couldn't be checked.",
+  "cal.phrase.oneTime": "An event repeats at one time of day. Make one event for each time.",
   "cal.endBeforeStart": "It has to end after it starts.",
   "cal.create": "Create event",
   "cal.created": "“{title}” added",

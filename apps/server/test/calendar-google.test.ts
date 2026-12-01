@@ -60,6 +60,10 @@ class FakeGoogle {
   deleteFails = false;
   /** Hold the next deletes, one each, until released (a removal still on its way). */
   deleteHolds: { reached: () => void; release: Promise<void> }[] = [];
+  /** Hold the next reads of one event, one each, until released (Google slow to answer). */
+  getHolds: { reached: () => void; release: Promise<void> }[] = [];
+  /** Runs at each code exchange (something that happens while the person is on the consent screen). */
+  onExchange: (() => Promise<void>) | null = null;
   /** Runs at each list (a notice that arrives while a read is under way). */
   onList: (() => Promise<void>) | null = null;
 
@@ -77,6 +81,8 @@ class FakeGoogle {
     this.holds = [];
     this.deleteFails = false;
     this.deleteHolds = [];
+    this.getHolds = [];
+    this.onExchange = null;
   }
   put(e: Omit<GEvent, "id" | "seq"> & { id?: string }): string {
     const id = e.id ?? `g${++this.n}`;
@@ -104,6 +110,7 @@ class FakeGoogle {
         const form = new URLSearchParams(body);
         if (form.get("grant_type") === "authorization_code") {
           if (form.get("code") !== "good-code") return json(400, { error: "invalid_grant" });
+          await this.onExchange?.();
           this.access = `at-${++this.n}`;
           return json(200, {
             access_token: this.access,
@@ -180,7 +187,12 @@ class FakeGoogle {
       const e = m?.[1] ? this.events.get(decodeURIComponent(m[1])) : undefined;
       if (!e) return json(404, { error: "not found" });
       if (method === "GET") {
-        const { seq: _, ...shown } = e;
+        const hold = this.getHolds.shift();
+        if (hold) {
+          hold.reached();
+          await hold.release;
+        }
+        const { seq: _, ...shown } = { ...e, ...this.events.get(e.id) };
         return json(200, shown);
       }
       if (e.status === "cancelled" && (method !== "PATCH" || this.deletedPatch === "gone"))
@@ -301,6 +313,21 @@ function holdNextDelete() {
     }),
   });
   return { atDelete, release };
+}
+
+function holdNextGet() {
+  let reached = () => {};
+  let release = () => {};
+  const atGet = new Promise<void>((r) => {
+    reached = r;
+  });
+  google.getHolds.push({
+    reached,
+    release: new Promise<void>((r) => {
+      release = r;
+    }),
+  });
+  return { atGet, release };
 }
 
 async function connection(workspaceId: string, userId: string) {
@@ -1226,12 +1253,23 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     await settle();
     const held = holdNextDelete();
     try {
+      const [old] = google.byTitle("Gym");
       await disconnect(ana, w);
       await held.atDelete;
-      // Linked again while that removal waits at Google (the helper would wait for it to end).
+      // Linked again while that removal waits at Google (the helper would wait for it to end), and the new link's
+      // own removal of it fails for now: its first read sees the old copy still there.
+      google.deleteFails = true;
       const state = (await consentUrl(ana, w)).searchParams.get("state") ?? "";
       expect((await callback(ana, `code=good-code&state=${encodeURIComponent(state)}`)).status).toBe(302);
       ok(await sync(ana, w));
+      expect(google.events.get(old?.id ?? "")?.status).not.toBe("cancelled");
+      const conn = await connection(workspaceId, ana.user.id);
+      const pairs = await server.deps.db
+        .select()
+        .from(schema.googleCalendarPairs)
+        .where(eq(schema.googleCalendarPairs.connectionId, conn.id));
+      expect(pairs.map((p) => p.googleId)).not.toContain(old?.id ?? "");
+      google.deleteFails = false;
       held.release();
       await settle();
       ok(await sync(ana, w));
@@ -1248,7 +1286,7 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const stateOf = async () => (await consentUrl(ana, w)).searchParams.get("state") ?? "";
     const [second, first] = [await stateOf(), await stateOf()];
     connected.push(() => disconnect(ana, w));
-    // The second account's return pauses right after it read the link, when it reads it outside a transaction.
+    // The second account's return pauses right after it read the link, inside its transaction or out of it.
     const real = server.deps.db;
     let armed = true;
     let reached = () => {};
@@ -1259,53 +1297,70 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const gate = new Promise<void>((r) => {
       open = r;
     });
-    server.deps.db = new Proxy(real, {
-      get: (db, key) => {
-        if (key === "select")
-          return (...fields: Parameters<typeof real.select>) => {
-            const select = db.select(...fields);
-            return new Proxy(select, {
-              get: (sel, k) => {
-                if (k !== "from") return Reflect.get(sel, k, sel);
-                return (table: Parameters<typeof select.from>[0]) => {
-                  const from = sel.from(table);
-                  if (table !== schema.googleCalendarConnections || !armed) return from;
-                  return new Proxy(from, {
-                    get: (f, kk) => {
-                      if (kk !== "where") {
-                        const v = Reflect.get(f, kk, f);
-                        return typeof v === "function" ? v.bind(f) : v;
-                      }
-                      return (...a: Parameters<typeof from.where>) => {
-                        armed = false;
-                        return f.where(...a).then(async (rows) => {
-                          reached();
-                          await gate;
-                          return rows;
-                        });
-                      };
-                    },
-                  });
-                };
-              },
-            });
+    // A query on the link that, once awaited, waits at the gate after it read.
+    const gated = <Q extends object>(q: Q): Q =>
+      new Proxy(q, {
+        get: (target, k) => {
+          const v = Reflect.get(target, k, target);
+          if (k === "then")
+            return (ok: (rows: unknown) => unknown, ko: (err: unknown) => unknown) =>
+              (v as (a: unknown, b?: unknown) => Promise<unknown>)
+                .call(target, async (rows: unknown) => {
+                  reached();
+                  await gate;
+                  return rows;
+                })
+                .then(ok, ko);
+          if (typeof v !== "function") return v;
+          return (...a: unknown[]) => {
+            const r = v.apply(target, a);
+            return r && typeof r === "object" && "then" in r ? gated(r) : r;
           };
-        const v = Reflect.get(db, key, db);
-        return typeof v === "function" ? v.bind(db) : v;
-      },
-    });
+        },
+      });
+    const pausing = <D extends object>(target: D): D =>
+      new Proxy(target, {
+        get: (db, key) => {
+          const v = Reflect.get(db, key, db);
+          if (key === "transaction")
+            return (fn: (tx: unknown) => unknown, ...rest: unknown[]) =>
+              (v as (...a: unknown[]) => unknown).call(db, (tx: object) => fn(pausing(tx)), ...rest);
+          if (key === "select")
+            return (...fields: unknown[]) => {
+              const select = (v as (...a: unknown[]) => { from: (t: unknown) => object }).apply(db, fields);
+              return new Proxy(select, {
+                get: (sel, k) => {
+                  if (k !== "from") return Reflect.get(sel, k, sel);
+                  return (table: unknown) => {
+                    const from = sel.from(table);
+                    if (table !== schema.googleCalendarConnections || !armed) return from;
+                    armed = false;
+                    return gated(from);
+                  };
+                },
+              });
+            };
+          return typeof v === "function" ? v.bind(db) : v;
+        },
+      });
+    server.deps.db = pausing(real);
+    let firstDone = false;
     try {
       google.reset("ana-second@gmail.test");
       const back = callback(ana, `code=good-code&state=${encodeURIComponent(second)}`);
-      await Promise.race([atRead, back]);
-      armed = false;
-      await settle();
-      // The fake now shows the first account's calendar.
+      await atRead;
+      // The first account's return comes while the second holds its read of the link.
       google.reset("ana-first@gmail.test");
-      expect((await callback(ana, `code=good-code&state=${encodeURIComponent(first)}`)).status).toBe(302);
-      await settle();
+      const front = callback(ana, `code=good-code&state=${encodeURIComponent(first)}`).then((res) => {
+        firstDone = true;
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      // It decides only after the second one is written.
+      expect(firstDone).toBe(false);
       open();
       expect((await back).status).toBe(302);
+      expect((await front).status).toBe(302);
       await settle();
     } finally {
       open();
@@ -1321,7 +1376,9 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
       .select()
       .from(schema.googleCalendarPairs)
       .where(eq(schema.googleCalendarPairs.connectionId, conn.id));
-    expect(pairs.map((p) => p.googleId).sort()).toEqual(google.byTitle("Gym").map((e) => e.id));
+    const live = new Set(google.live().map((e) => e.id));
+    expect(pairs.length).toBeGreaterThan(0);
+    expect(pairs.filter((p) => !live.has(p.googleId))).toEqual([]);
   }, 60_000);
 
   test("a round that lost its lease mid-page doesn't apply its stale cancellation or move the cursor", async () => {
@@ -1406,11 +1463,19 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     google.edit(gid, { status: "cancelled" });
     ok(await sync(ana, w));
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
+    // Beto leaves the dinner: it is Ana's alone again, but it stays a Vanr event. Google's rename doesn't reach it.
+    const dinner = (await entries(workspaceId)).find((e) => e.title === "Dinner");
+    await updateEvent(ana, w, dinner?.id ?? "", { participants: [{ type: "person", id: ana.user.id }] });
+    await settle();
+    const dinnerThere = google.byTitle("Dinner")[0]?.id ?? "";
+    google.edit(dinnerThere, { summary: "Dinner moved" });
+    ok(await sync(ana, w));
+    expect(await titles(ana, w)).toEqual(["Dinner", "Lunch"]);
     // Disconnecting: the dinner, still linked as it came from Google, stays too.
     expect(await status(ana, w)).toMatchObject({ imported: 1 });
     await disconnect(ana, w);
     await settle();
-    expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
+    expect(await titles(beto, w)).toEqual(["Lunch"]);
     expect(await titles(ana, w)).toEqual(["Dinner", "Lunch"]);
     connected.pop();
   }, 60_000);
@@ -1485,6 +1550,70 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     expect(await titles(ana, w)).toEqual(["New"]);
   }, 60_000);
 
+  test("a round that lost its lease while Google answered which event holds the copy's id doesn't write its older copy", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-slowget@gmail.test");
+    await connect(ana, workspaceId);
+    const conn = await connection(workspaceId, ana.user.id);
+    await own(ana, w, "Marker");
+    await settle();
+    const origin = google.byTitle("Marker")[0]?.extendedProperties?.private?.origin ?? "";
+    const insert = holdNextInsert();
+    const get = holdNextGet();
+    try {
+      const event = await createEvent(beto, w, {
+        title: "Review",
+        start: hour(14, 2),
+        end: hour(15, 2),
+        participants: [
+          { type: "person", id: ana.user.id },
+          { type: "person", id: beto.user.id },
+        ],
+      });
+      await insert.atInsert;
+      // A copy of this link already sits at the id (a crash before its pair): the insert answers 409.
+      const id = copyIdOf(server.deps.config.authSecret, conn.id, event.id, "");
+      google.put({
+        id,
+        summary: "Review",
+        start: { dateTime: hour(14, 2) },
+        end: { dateTime: hour(15, 2) },
+        extendedProperties: { private: { origin, entry: `${event.id}||${conn.id}` } },
+      });
+      insert.release();
+      await get.atGet;
+      // Past the lease, the rename wakes another round, which takes the copy and writes the new title.
+      skew += 3 * 60_000;
+      await updateEvent(beto, w, event.id, { title: "Review moved" });
+      await syncGoogle(server.deps, conn.id);
+      expect(google.events.get(id)?.summary).toBe("Review moved");
+      get.release();
+      await settle();
+      expect(google.events.get(id)?.summary).toBe("Review moved");
+      expect(google.byTitle("Review")).toEqual([]);
+    } finally {
+      insert.release();
+      get.release();
+      skew = 0;
+    }
+  }, 60_000);
+
+  test("a consent that ends after its person left the workspace links nothing", async () => {
+    const { ana, beto, workspaceId, w } = await team("beto-leaving@gmail.test");
+    const state = (await consentUrl(beto, w)).searchParams.get("state") ?? "";
+    google.onExchange = async () => {
+      google.onExchange = null;
+      ok(await call(ana, "DELETE", `${w}/members/${beto.user.id}`), 204);
+    };
+    const res = await callback(beto, `code=good-code&state=${encodeURIComponent(state)}`);
+    expect(res.headers.get("location")).toContain("google=failed");
+    await settle();
+    const rows = await server.deps.db
+      .select()
+      .from(schema.googleCalendarConnections)
+      .where(eq(schema.googleCalendarConnections.workspaceId, workspaceId));
+    expect(rows).toEqual([]);
+  }, 60_000);
+
   test("a backfill stopped at the page cap goes on from its page next round, and its window moves once it ends", async () => {
     const { ana, workspaceId, w } = await team("ana-backfill@gmail.test");
     for (let i = 0; i < 5; i++)
@@ -1517,7 +1646,8 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const ids = [`gcon_dirty_${n}`, `gcon_overdue_${n}`];
     for (const [i, id] of ids.entries()) {
       const p = await memberOf(server, workspaceId, `Order ${i}`, `order${i}-${n}@gcal.test`);
-      const tried = new Date(at - (i === 0 ? 60_000 : 20 * 60_000));
+      // Overdue by only half a minute: still ahead of a notice on a calendar tried a minute ago.
+      const tried = new Date(at - (i === 0 ? 60_000 : 15 * 60_000 + 30_000));
       await server.deps.db.insert(schema.googleCalendarConnections).values({
         id,
         workspaceId,

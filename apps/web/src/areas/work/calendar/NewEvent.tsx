@@ -162,6 +162,8 @@ export function EventFormDialog({
   // "Every Monday at 15:00": the event moves to that time, keeping its length, so what is saved and the dates shown
   // below are the series' real times.
   const phraseTime = repeatable && repeats === "phrase" && !allDay ? understood?.times?.[0] : undefined;
+  // An event repeats at its own start time only: "at 9:00 and 15:00" would save one of them, so it isn't sent.
+  const manyTimes = repeatable && repeats === "phrase" && !allDay && (understood?.times?.length ?? 0) > 1;
   useEffect(() => {
     if (phraseTime === undefined || start.slice(11) === phraseTime) return;
     const was = fromLocalInput(start);
@@ -173,7 +175,13 @@ export function EventFormDialog({
     setEnd(toLocalInput(new Date(moved.getTime() + length)));
   }, [phraseTime, start, end]);
   const ready =
-    title.trim() !== "" && from !== undefined && to !== undefined && !backwards && !waiting && !saving;
+    title.trim() !== "" &&
+    from !== undefined &&
+    to !== undefined &&
+    !backwards &&
+    !waiting &&
+    !manyTimes &&
+    !saving;
   const phraseWrong =
     repeats === "phrase" &&
     phrase.trim() !== "" &&
@@ -383,6 +391,7 @@ export function EventFormDialog({
               label={t("cal.field.phrase")}
               hint={next ?? t("cal.phrase.hint")}
               {...(phraseWrong && { error: t("cal.phrase.wrong") })}
+              {...(manyTimes && { error: t("cal.phrase.oneTime") })}
             >
               <Input
                 value={phrase}

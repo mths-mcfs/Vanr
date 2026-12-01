@@ -52,6 +52,7 @@ import {
   googleDisconnect,
   googleHook,
   googleStatus,
+  ruleHereIfShared,
   syncGoogle,
 } from "../calendar-google";
 import {
@@ -248,7 +249,7 @@ async function recordChanges(deps: AppDeps, actor: ActorRef, changes: Change[]) 
 }
 
 /** A write and the history of what it changed, in one transaction: a stop in between leaves neither. */
-function historied<T extends { changes: Change[] }>(
+function historied<T extends { changes: Change[]; saved?: EventRow[] }>(
   deps: AppDeps,
   me: WorkspaceMember,
   body: (tx: Tx) => Promise<T>,
@@ -256,6 +257,8 @@ function historied<T extends { changes: Change[] }>(
   return deps.db.transaction(async (tx) => {
     const out = await body(tx);
     await recordChanges({ ...deps, db: tx }, personRef(me), out.changes);
+    // An event from Google that is now shared or repeats stays ruled from here, even if that is undone later.
+    for (const row of out.saved ?? []) await ruleHereIfShared(tx, row);
     return out;
   });
 }

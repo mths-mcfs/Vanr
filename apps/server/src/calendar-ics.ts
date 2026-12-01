@@ -321,7 +321,8 @@ const OUTSIDE_AHEAD_MS = 90 * DAY;
 
 /**
  * Whose outside calendars can't vouch for their time until `to`: one never read to its end (the first read failed or
- * stopped), or whose last full read doesn't reach that far. Their free time there isn't known.
+ * stopped), one whose latest read found events it couldn't keep (the busy times kept miss them), or one whose last
+ * full read doesn't reach that far. Their free time there isn't known.
  */
 export async function unreadOutside(
   deps: AppDeps,
@@ -339,6 +340,7 @@ export async function unreadOutside(
         inArray(outsideCalendars.userId, [...userIds]),
         or(
           isNull(outsideCalendars.readAt),
+          inArray(outsideCalendars.error, ["calendar.outside_incomplete", "calendar.outside_too_complex"]),
           lt(outsideCalendars.readAt, new Date(to.getTime() - OUTSIDE_AHEAD_MS)),
         ),
       ),

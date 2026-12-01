@@ -1,5 +1,5 @@
 {
-  "id": "7be04798-4504-411c-9150-52a6153c7748",
+  "id": "850face1-27de-4e85-9eb0-c6950012e807",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -14386,6 +14386,13 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "ruled_here": {
+          "name": "ruled_here",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {

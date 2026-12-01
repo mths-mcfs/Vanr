@@ -1039,6 +1039,18 @@ describe("calendar with agents", () => {
       await refreshDueOutsideCalendars(server.deps, 50);
       const seen = await tool("find_available_time", { durationMinutes: 30, days: 1 });
       expect(seen.content.split("\n")[0]).toContain("2026-11-02 10:00");
+      // A later read can't follow the series again: the busy times kept miss it, so no time is suggested.
+      icsBodies.set(
+        "/first.ics",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      );
+      await server.deps.db
+        .update(schema.outsideCalendars)
+        .set({ fetchedAt: new Date(BASE - DAY) })
+        .where(eq(schema.outsideCalendars.id, cal?.id ?? ""));
+      await refreshDueOutsideCalendars(server.deps, 50);
+      const again = await tool("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(again.content).toContain("hasn't been read in full");
     },
     SERVER_TEST_MS,
   );

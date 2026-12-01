@@ -421,6 +421,7 @@ export default {
   "cal.phrase.hint": "Por exemplo: “a cada 2 semanas na segunda”, “última sexta do mês”.",
   "cal.phrase.wrong": "Não deu pra entender. Tente “a cada 2 semanas na segunda”.",
   "cal.phrase.failed": "Não deu pra conferir essas palavras.",
+  "cal.phrase.oneTime": "Um evento se repete num só horário do dia. Crie um evento para cada horário.",
   "cal.endBeforeStart": "Precisa terminar depois de começar.",
   "cal.create": "Criar evento",
   "cal.created": "“{title}” adicionado",

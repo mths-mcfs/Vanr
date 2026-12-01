@@ -17,7 +17,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, zonedTime } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, eq, inArray, isNull, lt, notInArray, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, lt, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   canSeeEvent,
@@ -234,8 +234,14 @@ export async function googleCallback(
     error: null,
   };
   // Two consents of the same person at once go one after the other: each compares the account with the link it finds.
-  const { id, old } = await deps.db.transaction(async (tx) => {
+  const done = await deps.db.transaction(async (tx) => {
     await lockPerson(tx, st.w, st.u);
+    // Still in the workspace when the link is written: a removal that came during the consent left nothing to undo.
+    const [still] = await tx
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, st.w), eq(members.userId, st.u)));
+    if (!still) return null;
     const [current] = await tx
       .select()
       .from(googleCalendarConnections)
@@ -259,8 +265,9 @@ export async function googleCallback(
       .returning({ id: googleCalendarConnections.id });
     return { id: row?.id ?? fresh.id, old: null };
   });
-  if (old) finishUnlink(deps, old.conn, old.gone);
-  deps.runtime.track(syncGoogle(deps, id), "google_calendar.connect");
+  if (!done) return `${back}?google=failed`;
+  if (done.old) finishUnlink(deps, done.old.conn, done.old.gone);
+  deps.runtime.track(syncGoogle(deps, done.id), "google_calendar.connect");
   return `${back}?google=connected`;
 }
 
@@ -324,7 +331,13 @@ async function unlinkHere(deps: AppDeps, conn: Conn): Promise<EventRow[]> {
   const imported = db
     .select({ entryId: googleCalendarPairs.entryId })
     .from(googleCalendarPairs)
-    .where(and(eq(googleCalendarPairs.connectionId, conn.id), eq(googleCalendarPairs.origin, "google")));
+    .where(
+      and(
+        eq(googleCalendarPairs.connectionId, conn.id),
+        eq(googleCalendarPairs.origin, "google"),
+        eq(googleCalendarPairs.ruledHere, false),
+      ),
+    );
   const rows = await db
     .select()
     .from(calendarEntries)
@@ -576,12 +589,16 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
 
 /**
  * The tick's sweep: a calendar with a pending notice, tried over 15 minutes ago, or with a channel to renew. The
- * longest waiting go first, so calendars that keep failing can't hold every turn; a pending notice counts as 15
- * minutes more of waiting, so it goes ahead of a calendar tried a moment before but never of one already overdue.
+ * calendars already overdue go first, the longest waiting first, so calendars that keep failing can't hold every
+ * turn; then those with a pending notice.
  */
 export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
   if (!deps.google) return 0;
   const now = deps.now();
+  const overdue = or(
+    isNull(googleCalendarConnections.attemptedAt),
+    lt(googleCalendarConnections.attemptedAt, new Date(now.getTime() - GOOGLE_SWEEP_MS)),
+  );
   const due = await deps.db
     .select({ id: googleCalendarConnections.id })
     .from(googleCalendarConnections)
@@ -592,14 +609,15 @@ export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
         stillMember,
         or(
           eq(googleCalendarConnections.dirty, true),
-          isNull(googleCalendarConnections.attemptedAt),
-          lt(googleCalendarConnections.attemptedAt, new Date(now.getTime() - GOOGLE_SWEEP_MS)),
+          overdue,
           lt(googleCalendarConnections.channelExpiresAt, new Date(now.getTime() + RENEW_BEFORE_MS)),
         ),
       ),
     )
     .orderBy(
-      sql`case when ${googleCalendarConnections.dirty} then ${googleCalendarConnections.attemptedAt} - ${GOOGLE_SWEEP_MS} * interval '1 millisecond' else ${googleCalendarConnections.attemptedAt} end asc nulls first`,
+      sql`${overdue} desc`,
+      desc(googleCalendarConnections.dirty),
+      sql`${googleCalendarConnections.attemptedAt} asc nulls first`,
       asc(googleCalendarConnections.id),
     )
     .limit(limit);
@@ -862,11 +880,26 @@ async function lockedRow(tx: Db, conn: Conn, id: string): Promise<EventRow | nul
 
 /**
  * Google's edits and deletion count here only for the person's own single event (E28), whichever side it came from.
- * An import shared in Vanr (a teammate added, made a series) is a Vanr event from then on: the one here rules, and
- * its event on Google follows it.
+ * An import shared in Vanr (a teammate added, made a series) is a Vanr event from then on, even unshared later: the
+ * one here rules, and its event on Google follows it.
  */
 const followsGoogle = (row: EventRow, link: Pair, userId: string) =>
-  link.occurrence === "" && ownedBy(row, userId);
+  link.occurrence === "" && !link.ruledHere && ownedBy(row, userId);
+
+/** In the transaction of a change here: an import that stopped being its person's own single event stays a Vanr one. */
+export async function ruleHereIfShared(db: Db, row: EventRow) {
+  if (row.createdBy.type === "person" && ownedBy(row, row.createdBy.id)) return;
+  await db
+    .update(googleCalendarPairs)
+    .set({ ruledHere: true })
+    .where(
+      and(
+        eq(googleCalendarPairs.entryId, row.id),
+        eq(googleCalendarPairs.origin, "google"),
+        eq(googleCalendarPairs.ruledHere, false),
+      ),
+    );
+}
 
 /** What a write under the lease announces once its transaction commits. */
 type Announce = ((deps: AppDeps) => void) | undefined;
@@ -951,10 +984,14 @@ async function applyLocked(
   if (link) {
     if (link.hash === hash) return;
     const row = await lockedRow(tx, conn, link.entryId);
-    await tx.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
+    const follows = !!row && followsGoogle(row, link, conn.userId);
     // Deleted here: the reconciliation deletes it there. The one here rules: the pair keeps the content from there,
     // and the reconciliation sees the difference and redoes it.
-    if (!row || !followsGoogle(row, link, conn.userId)) return;
+    await tx
+      .update(googleCalendarPairs)
+      .set({ hash, ...(row && !follows && link.origin === "google" ? { ruledHere: true } : {}) })
+      .where(pairWhere(link));
+    if (!row || !follows) return;
     const [updated] = await tx
       .update(calendarEntries)
       .set({ ...rowFields(content, row.timezone), updatedAt: deps.now() })
@@ -1077,6 +1114,8 @@ async function sendCopy(
   await keep();
   const there = await api.get(token, id);
   const mark = there?.extendedProperties?.private;
+  // Checked again before each write: another round may have taken over while Google answered.
+  await keep();
   if (there && there.status !== "cancelled" && mark?.origin === e.origin && mark?.entry === e.entry) {
     try {
       await api.patch(token, id, e);
@@ -1084,6 +1123,7 @@ async function sendCopy(
     } catch (err) {
       if (!notThere(err)) throw err;
     }
+    await keep();
   }
   return (await api.insert(token, e)).id;
 }

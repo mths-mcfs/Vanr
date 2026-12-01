@@ -61,7 +61,8 @@ CREATE TABLE "google_calendar_pairs" (
 	"origin" text NOT NULL,
 	"hash" text NOT NULL,
 	"start" timestamp with time zone NOT NULL,
-	"seen_at" timestamp with time zone
+	"seen_at" timestamp with time zone,
+	"ruled_here" boolean DEFAULT false NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "outside_busy_times" (

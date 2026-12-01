@@ -747,6 +747,22 @@ describe("connecting calendars", () => {
     expect([still?.title, still?.rule]).toEqual(["Print run review", { freq: "daily", timezone: "UTC" }]);
   });
 
+  test("words with two times of day say an event repeats at one, and can't be sent", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await app.user.click(await screen.findByRole("button", { name: /^Add an event on Monday/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New event" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "Title" }), "Twice");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Repeats" }), "In my own words");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "How it repeats" }),
+      "every Monday at 9:00 and 15:00",
+    );
+    expect(
+      await dialog.findByText("An event repeats at one time of day. Make one event for each time."),
+    ).toBeDefined();
+    expect(dialog.getByRole("button", { name: "Create event" }).hasAttribute("disabled")).toBe(true);
+  });
+
   test("words that aren't a repetition say so and can't be sent", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: /^Add an event on Monday/ }));

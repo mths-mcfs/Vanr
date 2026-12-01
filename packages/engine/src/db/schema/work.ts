@@ -605,6 +605,8 @@ export const googleCalendarPairs = pgTable(
     start: ts("start").notNull(),
     /** The full read that last saw the copy on Google (its `fullScanAt`). */
     seenAt: ts("seen_at"),
+    /** An import shared in Vanr: the one here rules for good, even if it is unshared later. */
+    ruledHere: boolean("ruled_here").notNull().default(false),
   },
   (t) => [
     uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),
