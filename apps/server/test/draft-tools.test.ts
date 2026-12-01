@@ -28,6 +28,7 @@ import { memberOf, seedChannel, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
 const {
+  agentEnvironments,
   agents,
   secretPrompts,
   networkRequests,
@@ -354,29 +355,65 @@ describe("runner tools in a private draft", () => {
       const page = await run.call("add_wiki_page", { title: "Layoff procedure", body: "Carla's exit" });
       const slug = /layoff-procedure[a-z0-9-]*/.exec(page.content)?.[0];
       expect(slug).toBeTruthy();
+      // The agent's environment is running, so a runner read would mark it used.
+      await server.deps.db
+        .insert(agentEnvironments)
+        .values({ agentId: t.lia.id, workspaceId: t.workspaceId, status: "running" });
       const ctx = run.ctx({ draftFor: t.caio.user.id });
       const writesAllowed: string[] = [];
       const notRefused: string[] = [];
+      const mailbox = "shop@draft-tools.test";
+      // A valid input for every allowed tool, so each one gets past its input check and runs its body.
       const inputs: Record<string, unknown> = {
+        search: { query: "Carla", limit: 5 },
+        use_skill: { name: "exit-procedure", part: 1 },
+        open_skill_file: { skill: "exit-procedure", path: "SKILL.md" },
+        update_plan: { steps: [{ text: "Read the procedure", status: "done" }] },
+        delegate_to_agent: { handle: "nobody", question: "When does Carla leave?" },
+        list_reminders: {},
+        list_issues: {},
+        list_drive_files: {},
+        read_drive_file: { fileId: "fil_none" },
         open_wiki_page: { slug },
-        search: { query: "Carla" },
+        list_events: {},
+        find_available_time: { handles: [t.lia.handle], durationMinutes: 30, days: 1 },
+        list_routines: {},
+        read_debate: { debateId: "deb_none" },
+        list_bases: {},
+        read_base_schema: { base: "Staff" },
+        query_base: { base: "Staff", limit: 5 },
+        db_list_tables: { database: "hr" },
+        db_describe_table: { database: "hr", table: "people" },
+        db_query: { database: "hr", sql: "select 1" },
+        mail_read: { account: mailbox, uid: 1 },
+        mail_search: { account: mailbox },
+        mail_folders: { account: mailbox },
+        inbox_list: {},
+        inbox_read: { id: "eml_none" },
+        environment_status: {},
+        read_file: { path: "/work/carla-exit.txt" },
+        list_files: { path: "/work" },
       };
+      expect([...DRAFT_ALLOWED].filter((name) => !(name in inputs))).toEqual([]);
       // The allowed tools, run in the draft, change no row anywhere. A first pass outside the draft does the
       // workspace's one-time setup (a read can make the default board), so only the draft's writes would count.
       const outside = run.ctx({});
       for (const tool of all.filter((tool) => allowedInDraft(tool)))
         await runTool(outside, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
       const before = await tableDigests();
+      const invalid: string[] = [];
       for (const tool of all) {
         if (allowedInDraft(tool)) {
           if (tool.effect !== "K0") writesAllowed.push(tool.name);
           // The fake runner's answers don't fit every read: a read that fails still must not write.
-          await runTool(ctx, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
+          const out = await runTool(ctx, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
+          if (out?.content.startsWith("Invalid input")) invalid.push(tool.name);
           continue;
         }
         const out = await runTool(ctx, [tool], tool.name, {});
         if (out.content !== DRAFT_REFUSAL) notRefused.push(tool.name);
       }
+      expect(invalid).toEqual([]);
       expect(writesAllowed).toEqual([]);
       expect(notRefused).toEqual([]);
       expect(await tableDigests()).toEqual(before);
