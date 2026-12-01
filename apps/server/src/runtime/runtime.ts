@@ -1973,12 +1973,15 @@ export class AgentRuntime implements RuntimePort {
           log.error("runtime.run_end_listener_failed", { runId, err });
         }
       }
-      // The queue as it is now: a message deleted while it waited doesn't go, and an edited one goes as edited.
-      const queued = await this.current(live.after);
-      const dropped = live.after.filter((m) => !queued.some((q) => q.id === m.id)).map((m) => m.id);
-      if (dropped.length > 0) await this.markHandled(live, dropped, "canceled");
+      // Null until the queue's read below came back: a failed read fails every message that waited.
+      let queued: MessageRow[] | null = null;
       let taken = 0;
       try {
+        // The queue as it is now: a message deleted while it waited doesn't go, and an edited one goes as edited.
+        queued = await this.current(live.after);
+        const kept = new Set(queued.map((q) => q.id));
+        const dropped = live.after.filter((m) => !kept.has(m.id)).map((m) => m.id);
+        if (dropped.length > 0) await this.markHandled(live, dropped, "canceled");
         // The first that is still there when its run starts: one deleted meanwhile is passed over.
         for (;;) {
           const next = queued[taken];
@@ -2006,7 +2009,7 @@ export class AgentRuntime implements RuntimePort {
       } catch (err) {
         if (!(err instanceof RuntimeStopping)) log.error("runtime.followup_failed", { runId, err });
         // What no next run took is left as a fall leaves it: handled with this run as failed, its work blocked.
-        const left = queued.slice(taken).map((m) => m.id);
+        const left = (queued ?? live.after).slice(taken).map((m) => m.id);
         await this.markHandled(live, left, "failed");
         await syncSessions(this.deps, {
           workspaceId: live.workspaceId,

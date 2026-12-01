@@ -772,6 +772,52 @@ describe("the queue and send now", () => {
   );
 
   test(
+    "a queued request whose handoff read fails is failed with the run, not left waiting",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const model = holdModel();
+      await post(ana, w, general, {
+        body: `@${lia.handle} tell a long story about gearboxes`,
+        clientId: "hr1",
+      });
+      await model.begun;
+      const waiting = await post(ana, w, general, {
+        body: `@${lia.handle} and tyres?`,
+        clientId: "hr2",
+        delivery: "queue",
+      });
+      await eventFor(socket, "message.queued", (e) => e.messageId === waiting.id);
+      // The run ends and the read of its queue fails once.
+      const runtime = server.runtime as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const current = runtime.current;
+      const restore = () => {
+        runtime.current = current as (...args: unknown[]) => unknown;
+      };
+      holds.push(restore);
+      runtime.current = async () => {
+        restore();
+        throw new Error("database down");
+      };
+      model.release();
+      await done();
+      const [dispatch] = await server.deps.db
+        .select()
+        .from(schema.messageDispatches)
+        .where(
+          and(
+            eq(schema.messageDispatches.messageId, waiting.id),
+            eq(schema.messageDispatches.agentId, lia.id),
+          ),
+        );
+      expect(dispatch).toMatchObject({ state: "handled", status: "failed" });
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a message deleted while it joins a live run doesn't reach the model",
     async () => {
       const { w, general, ana, lia } = await team();
