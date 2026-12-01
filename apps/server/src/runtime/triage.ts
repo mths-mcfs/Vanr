@@ -14,6 +14,8 @@ export const TRIAGE_CONTEXT = 8;
 const TRIAGE_BODY_CHARS = 1000;
 /** Past this, the agent answers (the person doesn't wait on the triage). */
 export const TRIAGE_TIMEOUT_MS = 20_000;
+/** Times the triage reads the conversation again when it changed while the call was being set up; then the agent answers. */
+export const TRIAGE_ATTEMPTS = 3;
 
 export const TRIAGE_SYSTEM = `You decide whether one AI agent in a team chat should reply to the newest message. The agent joins conversations without being mentioned, so most messages are not for it.
 

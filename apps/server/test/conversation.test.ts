@@ -683,9 +683,13 @@ describe("the queue and send now", () => {
         clientId: "dt1",
       });
       await done();
-      expect(JSON.stringify(await runsOf(beto, w, lia.id))).toContain("ZEBRA-66");
+      const [run] = await runsOf(beto, w, lia.id);
+      expect(JSON.stringify(run)).toContain("ZEBRA-66");
       expect((await call(ana, "DELETE", `${w}/messages/${asked.id}`)).status).toBe(204);
-      expect(JSON.stringify(await runsOf(beto, w, lia.id))).not.toContain("ZEBRA-66");
+      // The run stays in the history, without the words.
+      const [after] = (await runsOf(beto, w, lia.id)).filter((r) => r.id === run?.id);
+      expect(after?.id).toBe(String(run?.id));
+      expect(JSON.stringify(after)).not.toContain("ZEBRA-66");
     },
     SERVER_TEST_MS,
   );
@@ -960,6 +964,58 @@ describe("when the agent speaks", () => {
       await done();
       const [run] = await runsOf(ana, w, lia.id);
       expect(run?.what).toContain("new filter");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an earlier message deleted while the triage looks up its model is not in what the model reads",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      // Said while Lia answers only when called: no triage reads it then.
+      const pin = await post(ana, w, general, { body: "my card pin is 4343", clientId: "tc1" });
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      const opts = server.runtime["opts"];
+      const providerFor = opts.providerFor;
+      const prompts: string[] = [];
+      let open = () => {};
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      let started = () => {};
+      const begun = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let first = true;
+      opts.providerFor = async (agent) => {
+        if (first) {
+          first = false;
+          started();
+          await gate;
+        }
+        const provider = await providerFor(agent);
+        if ("error" in provider) return provider;
+        return {
+          kind: provider.kind,
+          stream: (req) => {
+            prompts.push(JSON.stringify(req.messages));
+            return provider.stream(req);
+          },
+        };
+      };
+      holds.push(() => {
+        opts.providerFor = providerFor;
+        open();
+      });
+      const posting = post(ana, w, general, { body: "anyone know the printer queue?", clientId: "tc2" });
+      await begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${pin.id}`)).status).toBe(204);
+      open();
+      await posting;
+      await done();
+      // The triage still decided, from the conversation as it was by then.
+      expect(prompts.some((p) => p.includes("printer queue"))).toBe(true);
+      expect(prompts.filter((p) => p.includes("4343"))).toEqual([]);
     },
     SERVER_TEST_MS,
   );
@@ -1607,14 +1663,21 @@ describe("the agent's private draft", () => {
         clientId: "wk1",
       });
       await done();
-      // The live receipts Beto got end with the agent no longer working on it, and no run named.
-      const routed = await eventFor(
-        betoSocket,
-        "message.routed",
-        (e) =>
-          e.messageId === asked.id && Array.isArray(e.claimedBy) && (e.claimedBy as string[]).length === 0,
-      );
-      expect(JSON.stringify(routed)).not.toContain("run_");
+      // The live receipts Beto got end with the agent no longer working on it, and no run named: no later claim
+      // or receipt puts the agent back to work.
+      const lastWord = () =>
+        betoSocket.frames
+          .filter(
+            (f) =>
+              (isEvent(f, "message.routed") || isEvent(f, "message.claimed")) &&
+              f.event.messageId === asked.id,
+          )
+          .at(-1);
+      await waitFor(async () => {
+        const last = lastWord();
+        return !!last && isEvent(last, "message.routed") && (last.event.claimedBy as string[]).length === 0;
+      });
+      expect(JSON.stringify(lastWord())).not.toContain("run_");
       const [draft] = await drafts(ana, w, general);
       expect((await call(ana, "POST", `${w}/drafts/${draft?.id}/discard`)).status).toBe(204);
       for (const who of [ana, beto]) {

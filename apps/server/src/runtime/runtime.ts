@@ -131,6 +131,7 @@ import {
   toolSpecs,
 } from "./tools";
 import {
+  TRIAGE_ATTEMPTS,
   TRIAGE_CONTEXT,
   TRIAGE_MAX_TOKENS,
   TRIAGE_MODEL,
@@ -1418,7 +1419,13 @@ export class AgentRuntime implements RuntimePort {
   }
 
   /** The triage's call: whether the agent has something to say to this message. */
-  private async classify(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<boolean> {
+  /**
+   * The triage's input as the conversation is now: the message and the ones before it, minus any deleted or
+   * retracted. null once the message itself was deleted or edited.
+   */
+  private async triageInput(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<string | null> {
+    const [now] = await this.current([row]);
+    if (!now || now.body !== row.body) return null;
     const { db } = this.deps;
     const where = row.threadId
       ? and(
@@ -1466,28 +1473,48 @@ export class AgentRuntime implements RuntimePort {
       m.authorKind === "agent"
         ? `@${handles.get(m.authorId)?.handle ?? "agent"}`
         : (names.get(m.authorId) ?? "person");
-    const prompt = triagePrompt(
+    return triagePrompt(
       { name: agent.name, handle: agent.handle, role: agent.role, instructions: agent.instructions },
       recent.map((m) => ({ who: who(m), body: m.body })),
       { who: who({ authorKind: "person", authorId: row.authorId }), body: row.body },
     );
-    const provider = await this.opts.providerFor(agent);
-    if ("error" in provider) return true;
-    const held = await this.reserveCall({
-      agent,
-      model: TRIAGE_MODEL,
-      channelId: channel.id,
-      promptBytes: utf8Bytes(TRIAGE_SYSTEM) + utf8Bytes(prompt),
-      maxTokens: TRIAGE_MAX_TOKENS,
-    });
-    if (!held.ok) return true;
-    // Last look before the model reads it: the lookup and the reservation awaited. Deleted or edited meanwhile, no
-    // model reads these words (the triage then drops it, or leaves an edited one to the agent).
-    const [now] = await this.current([row]);
-    if (!now || now.body !== row.body) {
-      await this.deps.ledger.release(held.reservation);
-      return true;
+  }
+
+  private async classify(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<boolean> {
+    for (let attempt = 1; ; attempt++) {
+      const prompt = await this.triageInput(agent, row, channel);
+      if (prompt === null) return true;
+      const provider = await this.opts.providerFor(agent);
+      if ("error" in provider) return true;
+      const held = await this.reserveCall({
+        agent,
+        model: TRIAGE_MODEL,
+        channelId: channel.id,
+        promptBytes: utf8Bytes(TRIAGE_SYSTEM) + utf8Bytes(prompt),
+        maxTokens: TRIAGE_MAX_TOKENS,
+      });
+      if (!held.ok) return true;
+      // Last look before the model reads it: the lookup and the reservation awaited. The message deleted or edited
+      // meanwhile reaches no model (the triage drops it, or leaves an edited one to the agent); one before it that
+      // changed is read again.
+      const again = await this.releasing(held.reservation, () => this.triageInput(agent, row, channel));
+      if (again !== prompt) {
+        await this.deps.ledger.release(held.reservation);
+        if (again === null || attempt >= TRIAGE_ATTEMPTS) return true;
+        continue;
+      }
+      return this.triageCall(agent, row, channel, provider, held.reservation, prompt);
     }
+  }
+
+  private async triageCall(
+    agent: AgentRow,
+    row: MessageRow,
+    channel: ChannelRow,
+    provider: ModelProvider,
+    reservation: Reservation,
+    prompt: string,
+  ): Promise<boolean> {
     let usage = emptyUsage();
     let text = "";
     try {
@@ -1505,12 +1532,12 @@ export class AgentRuntime implements RuntimePort {
         }
       }
     } catch (err) {
-      await this.deps.ledger.release(held.reservation);
+      await this.deps.ledger.release(reservation);
       log.warn("triage.failed", { agentId: agent.id, err: String(err) });
       return true;
     }
     const at = this.deps.now();
-    await this.deps.ledger.settle(held.reservation, {
+    await this.deps.ledger.settle(reservation, {
       workspaceId: agent.workspaceId,
       agentId: agent.id,
       userId: row.authorId,
