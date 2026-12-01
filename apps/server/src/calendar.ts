@@ -144,7 +144,10 @@ export function expand(row: EventRow, from: Date, to: Date): CalendarEvent[] {
 }
 
 /** Who sees it: the creator and the participants; an event without participants belongs to the whole workspace. */
-export function canSeeEvent(row: EventRow, me: Pick<WorkspaceMember, "userId">): boolean {
+export function canSeeEvent(
+  row: Pick<EventRow, "createdBy" | "participants">,
+  me: Pick<WorkspaceMember, "userId">,
+): boolean {
   if (row.createdBy.type === "person" && row.createdBy.id === me.userId) return true;
   const people = row.participants.filter((p) => p.type === "person");
   return people.length === 0 || people.some((p) => p.id === me.userId);
@@ -284,17 +287,27 @@ export async function recordChange(
 }
 
 /**
- * What the history shows of each side: when and what it was called. Notes, place and people stay out, since the
- * reader may not have been among those who saw that version.
+ * What the history shows of each side: when and what it was called, and only to a reader who saw that version (its
+ * creator, one of its people, or anyone when it had no people). Notes, place and people stay out.
  */
-function shown(side: unknown): Partial<CalendarEvent> | null {
+function shown(
+  side: unknown,
+  createdBy: ActorRef,
+  reader: Pick<WorkspaceMember, "userId">,
+): Partial<CalendarEvent> | null {
   if (!side) return null;
-  const { title, start, end, allDay } = side as Partial<CalendarEvent>;
+  const { title, start, end, allDay, participants } = side as Partial<CalendarEvent>;
+  if (!canSeeEvent({ createdBy, participants: participants ?? [] }, reader)) return null;
   return { title, start, end, allDay };
 }
 
-/** The event's history, newest first; `undone` comes from the agent's action. */
-export async function changesOf(db: Db, entryId: string): Promise<CalendarEventChange[]> {
+/** The event's history as `reader` may see it, newest first; `undone` comes from the agent's action. */
+export async function changesOf(
+  db: Db,
+  event: Pick<EventRow, "id" | "createdBy">,
+  reader: Pick<WorkspaceMember, "userId">,
+): Promise<CalendarEventChange[]> {
+  const entryId = event.id;
   const rows = await db
     .select({ c: calendarEntryChanges, undoneAt: reversibleActions.revertedAt })
     .from(calendarEntryChanges)
@@ -307,8 +320,8 @@ export async function changesOf(db: Db, entryId: string): Promise<CalendarEventC
     eventId: c.entryId,
     actor: c.actor,
     kind: c.kind,
-    before: shown(c.before),
-    after: shown(c.after),
+    before: shown(c.before, event.createdBy, reader),
+    after: shown(c.after, event.createdBy, reader),
     actionId: c.actionId,
     undone: !!undoneAt,
     at: c.at.toISOString(),

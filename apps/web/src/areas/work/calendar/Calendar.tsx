@@ -276,7 +276,8 @@ function useMove(workspaceId: string) {
     if (to.start === event.start) return;
     const back = { start: event.start, end: event.end };
     update.mutate(
-      { workspaceId, eventId: event.id, body: to },
+      // Only while it is still where this screen shows it: a move someone made meanwhile stays.
+      { workspaceId, eventId: event.id, body: { ...to, ifStart: event.start, ifEnd: event.end } },
       {
         onSuccess: () =>
           toast.push({

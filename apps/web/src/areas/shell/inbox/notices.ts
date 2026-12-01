@@ -21,7 +21,8 @@ export function destinationOf(notice: AppNotification, workspaceId: string): Des
     return { route: "assignment", params: { workspaceId, assignmentId: source.assignmentId } };
   }
   if (source.routineId !== undefined) return { route: "routines", params: { workspaceId } };
-  if (source.calendarEventId !== undefined) return { route: "calendar", params: { workspaceId } };
+  if (source.calendarEventId !== undefined || source.calendarProposalId !== undefined)
+    return { route: "calendar", params: { workspaceId } };
   if (notice.kind === "dm" && actor !== undefined) {
     return actor.type === "agent"
       ? { route: "dmAgent", params: { workspaceId, agentId: actor.id } }

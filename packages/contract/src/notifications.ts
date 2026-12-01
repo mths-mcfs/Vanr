@@ -140,6 +140,8 @@ export interface AppNotification {
     assignmentId?: string;
     /** The calendar event a calendar notice is about. */
     calendarEventId?: string;
+    /** An agent's calendar proposal, for an invitee who can't read the conversation its card is in. */
+    calendarProposalId?: string;
     channelId?: string;
     debateId?: string;
     dmId?: string;

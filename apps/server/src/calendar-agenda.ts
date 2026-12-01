@@ -24,6 +24,7 @@ import {
   timedTrigger,
   triggersOf,
   USER_SKIP,
+  visibleRunsSql,
 } from "./routines";
 
 const { routines, routineExecutions, issues, issueSessions } = schema;
@@ -98,6 +99,8 @@ export async function routineSlots(
           inArray(routineExecutions.routineId, ids),
           inArray(routineExecutions.status, ["queued", "pending"]),
           sql`${routineExecutions.trigger} is distinct from 'test'`,
+          // A run recorded for a conversation the reader doesn't read stays out, as in the routine's history.
+          visibleRunsSql(deps.db, me),
           gte(when, from),
           lt(when, to),
         ),
@@ -119,6 +122,31 @@ export async function routineSlots(
     }
   }
   return { routines: await withCosts(deps, me, visible, list, start, to), eventRoutines };
+}
+
+/** The runs someone chose to skip, as `routineId|ISO time`: the agenda strikes them through, the feed leaves them out. */
+export async function skippedRuns(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  ids: string[],
+  from: Date,
+  to: Date,
+): Promise<Set<string>> {
+  if (ids.length === 0 || from >= to) return new Set();
+  const rows = await deps.db
+    .select({ routineId: routineExecutions.routineId, at: routineExecutions.scheduledFor })
+    .from(routineExecutions)
+    .where(
+      and(
+        inArray(routineExecutions.routineId, ids),
+        eq(routineExecutions.status, "skipped"),
+        eq(routineExecutions.reason, USER_SKIP),
+        visibleRunsSql(deps.db, me),
+        gte(routineExecutions.scheduledFor, from),
+        lt(routineExecutions.scheduledFor, to),
+      ),
+    );
+  return new Set(rows.map((s) => `${s.routineId}|${s.at?.toISOString()}`));
 }
 
 /**
@@ -146,24 +174,7 @@ async function withCosts(
       ),
     ),
   );
-  const skipped = new Set(
-    ids.length && from < to
-      ? (
-          await deps.db
-            .select({ routineId: routineExecutions.routineId, at: routineExecutions.scheduledFor })
-            .from(routineExecutions)
-            .where(
-              and(
-                inArray(routineExecutions.routineId, ids),
-                eq(routineExecutions.status, "skipped"),
-                eq(routineExecutions.reason, USER_SKIP),
-                gte(routineExecutions.scheduledFor, from),
-                lt(routineExecutions.scheduledFor, to),
-              ),
-            )
-        ).map((s) => `${s.routineId}|${s.at?.toISOString()}`)
-      : [],
-  );
+  const skipped = await skippedRuns(deps, me, ids, from, to);
   const editable = new Set(shown.filter((r) => canEditRoutine(me, r)).map((r) => r.id));
   return list
     .flatMap((x) => {

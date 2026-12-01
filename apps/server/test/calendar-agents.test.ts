@@ -9,6 +9,7 @@ import { busyFromIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { refreshDueOutsideCalendars } from "../src/calendar-ics";
+import { openDm } from "../src/channels";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
@@ -235,6 +236,81 @@ describe("calendar with agents", () => {
       const left = await week(t, caio);
       expect(left.dueItems.map((d) => d.issueId)).toEqual([open.id]);
       expect(left.sessions.map((s) => s.issueId)).toEqual([open.id]);
+      expect(left.routines.some((x) => x.name === "Private")).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a queued or skipped run recorded for a private conversation stays with its readers after the routine moves",
+    async () => {
+      const t = await team();
+      const { ana, beto, caio, lia } = t;
+      const secret = await seedChannel(server, t.workspaceId, {
+        name: "secret",
+        visibility: "private",
+        members: [ana, caio],
+      });
+      await server.deps.db
+        .insert(schema.channelMemberships)
+        .values({ channelId: secret, memberType: "agent", memberId: lia.id });
+      const id = await routine(t, {
+        name: "Moved",
+        channelId: secret,
+        trigger: {
+          kind: "schedule",
+          rule: { freq: "daily", times: ["10:00"], timezone: "America/Sao_Paulo" },
+        },
+      });
+      const queuedAt = "2026-11-04T18:00:00.000Z";
+      const skippedAt = "2026-11-03T13:00:00.000Z";
+      await server.deps.db.insert(schema.routineExecutions).values([
+        {
+          id: newId("rexe"),
+          routineId: id,
+          at: now(),
+          status: "queued",
+          trigger: "schedule",
+          scheduledFor: new Date(queuedAt),
+          channelId: secret,
+        },
+        {
+          id: newId("rexe"),
+          routineId: id,
+          at: now(),
+          status: "skipped",
+          reason: "user",
+          trigger: "schedule",
+          scheduledFor: new Date(skippedAt),
+          channelId: secret,
+        },
+      ]);
+      // The routine now posts to #general: everyone sees its times, but not what was recorded for #secret.
+      await server.deps.db
+        .update(schema.routines)
+        .set({ target: { kind: "channel", channelId: t.general } })
+        .where(eq(schema.routines.id, id));
+      const marks = async (who: Person) => {
+        const runs = (await week(t, who)).routines.filter((x) => x.name === "Moved");
+        return {
+          some: runs.length > 0,
+          queued: runs.filter((x) => x.queued).map((x) => x.at),
+          skipped: runs.filter((x) => x.skipped).map((x) => x.at),
+        };
+      };
+      expect(await marks(caio)).toEqual({ some: true, queued: [queuedAt], skipped: [skippedAt] });
+      // Beto never read #secret.
+      expect(await marks(beto)).toEqual({ some: true, queued: [], skipped: [] });
+      // Caio leaves it.
+      await server.deps.db
+        .delete(schema.channelMemberships)
+        .where(
+          and(
+            eq(schema.channelMemberships.channelId, secret),
+            eq(schema.channelMemberships.memberId, caio.user.id),
+          ),
+        );
+      expect(await marks(caio)).toEqual({ some: true, queued: [], skipped: [] });
     },
     SERVER_TEST_MS,
   );
@@ -309,6 +385,33 @@ describe("calendar with agents", () => {
         .update(schema.calendarEntries)
         .set({ allDay: false })
         .where(eq(schema.calendarEntries.id, event.id));
+      // Made a series after the agent's move: putting the old time back would move every occurrence.
+      await tool("update_calendar_event", { eventId: event.id, start: iso(moved + 2 * HOUR) });
+      const fourth = (await changesOf(t, event.id))[0];
+      await ok(
+        call(ana, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+          rule: { freq: "daily", count: 3, timezone: "America/Sao_Paulo" },
+        }),
+      );
+      expect(await undo(ana, workspaceId, fourth?.actionId ?? "")).toEqual({
+        status: 409,
+        code: "action.changed_since",
+      });
+      await server.deps.db
+        .update(schema.calendarEntries)
+        .set({ rule: null })
+        .where(eq(schema.calendarEntries.id, event.id));
+      // Moved to another time zone after it: the same.
+      await tool("update_calendar_event", { eventId: event.id, start: iso(moved + 3 * HOUR) });
+      const fifth = (await changesOf(t, event.id))[0];
+      await server.deps.db
+        .update(schema.calendarEntries)
+        .set({ timezone: "Europe/Lisbon" })
+        .where(eq(schema.calendarEntries.id, event.id));
+      expect(await undo(ana, workspaceId, fifth?.actionId ?? "")).toEqual({
+        status: 409,
+        code: "action.changed_since",
+      });
 
       // Caio asked the agent while taking part; Beto then opened the event to everyone without him: Caio still
       // sees it, but putting it back is a change he can no longer make.
@@ -371,6 +474,192 @@ describe("calendar with agents", () => {
       });
       expect((await tool("update_calendar_event", { eventId: own.id, title: "Taken" })).isError).toBe(true);
       expect((await week(t, beto)).events.find((e) => e.id === own.id)?.title).toBe("Beto's only");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the history shows each version only to who saw it: never had it, lost it, invited in the renaming edit",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, beto, caio } = t;
+      const read = (who: Person, id: string) =>
+        call(who, workspaceId, "GET", `/calendar/events/${id}/changes`);
+      const titles = async (who: Person, id: string) =>
+        (await ok<{ changes: CalendarEventChange[] }>(read(who, id))).changes.map((c) => [
+          c.before?.title ?? null,
+          c.after?.title ?? null,
+        ]);
+      const edit = (id: string, data: unknown) =>
+        ok(call(ana, workspaceId, "PATCH", `/calendar/events/${id}`, data));
+      const pair = [
+        { type: "person", id: ana.user.id },
+        { type: "person", id: beto.user.id },
+      ];
+      // Never had it: a private event opened to the workspace keeps its private past from Caio.
+      const plan = await createEvent(t, ana, {
+        title: "Private: restructuring plan",
+        start: iso(BASE + DAY + 2 * HOUR),
+        end: iso(BASE + DAY + 3 * HOUR),
+        participants: pair,
+      });
+      expect((await read(caio, plan.id)).status).toBe(404);
+      await edit(plan.id, { title: "Team sync", participants: [] });
+      expect(await titles(caio, plan.id)).toEqual([
+        [null, "Team sync"],
+        [null, null],
+      ]);
+      expect(await titles(beto, plan.id)).toEqual([
+        ["Private: restructuring plan", "Team sync"],
+        [null, "Private: restructuring plan"],
+      ]);
+      // Invited in the same edit that renamed it: Caio sees the new name, not the old one.
+      const secret = await createEvent(t, ana, {
+        title: "Secret",
+        start: iso(BASE + DAY + 4 * HOUR),
+        end: iso(BASE + DAY + 5 * HOUR),
+        participants: pair,
+      });
+      await edit(secret.id, { title: "Open", participants: [...pair, { type: "person", id: caio.user.id }] });
+      expect(await titles(caio, secret.id)).toEqual([
+        [null, "Open"],
+        [null, null],
+      ]);
+      // Lost it: out of the event, Caio reads nothing; back in a later version, only what he was in shows.
+      const one = await createEvent(t, ana, {
+        title: "One",
+        start: iso(BASE + DAY + 6 * HOUR),
+        end: iso(BASE + DAY + 7 * HOUR),
+        participants: [{ type: "person", id: caio.user.id }],
+      });
+      await edit(one.id, { title: "Two", participants: [{ type: "person", id: beto.user.id }] });
+      expect((await read(caio, one.id)).status).toBe(404);
+      await edit(one.id, { title: "Three", participants: [] });
+      expect(await titles(caio, one.id)).toEqual([
+        [null, "Three"],
+        ["One", null],
+        [null, "One"],
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "list_events in a shared conversation shows the person's private events as busy only; in their DM, in full",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, lia, call: tool } = t;
+      const start = BASE + DAY + 2 * HOUR;
+      const window = { from: iso(BASE), to: iso(BASE + 3 * DAY) };
+      const mine = await createEvent(t, ana, {
+        title: "Dentist",
+        start: iso(start),
+        end: iso(start + HOUR),
+        location: "Clinic",
+        participants: [{ type: "person", id: ana.user.id }],
+      });
+      await createEvent(t, ana, {
+        title: "All hands",
+        start: iso(start + 3 * HOUR),
+        end: iso(start + 4 * HOUR),
+      });
+      const shared = (await tool("list_events", window)).content;
+      expect(shared).toContain("All hands");
+      expect(shared).toContain("busy");
+      expect(shared).not.toContain("Dentist");
+      expect(shared).not.toContain("Clinic");
+      expect(shared).not.toContain(mine.id);
+      const dm = await openDm(server.deps.db, {
+        workspaceId,
+        userId: ana.user.id,
+        other: { type: "agent", id: lia.id },
+      });
+      const own = await toolRun(server, { workspaceId, agent: lia, channelId: dm, asker: ana });
+      const inDm = (await own.call("list_events", window)).content;
+      expect(inDm).toContain(`[${mine.id}]`);
+      expect(inDm).toContain("Dentist · Clinic");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a proposal whose card fails to post doesn't stay pending; one still waiting for its card stays off the calendar",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, beto, call: tool } = t;
+      const [handle] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      const start = BASE + DAY + 3 * HOUR;
+      // The run fails with it (it is not the agent's input that is wrong).
+      await expect(
+        tool(
+          "propose_calendar_event",
+          { title: "Lost card", start: iso(start), end: iso(start + HOUR), handles: [`@${handle?.handle}`] },
+          {
+            postCard: async () => {
+              throw new Error("the conversation is gone");
+            },
+          },
+        ),
+      ).rejects.toThrow("the conversation is gone");
+      expect(await server.deps.db.select().from(schema.calendarProposals)).toEqual([]);
+      expect((await notices(t, beto)).some((x) => x.kind === "calendar_proposal")).toBe(false);
+      // Recorded with its conversation but no card yet (a crash between the two): nobody sees it pending.
+      await server.deps.db.insert(schema.calendarProposals).values({
+        id: newId("prop"),
+        workspaceId,
+        agentId: t.lia.id,
+        title: "Half made",
+        start: new Date(start),
+        end: new Date(start + HOUR),
+        options: [{ start: iso(start), end: iso(start + HOUR) }],
+        participants: [
+          { type: "person", id: ana.user.id },
+          { type: "person", id: beto.user.id },
+        ],
+        channelId: t.general,
+        createdAt: now(),
+      });
+      expect((await week(t, beto)).proposals).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an invitee who can't read the card's conversation is sent to the calendar, and the notice still reaches them",
+    async () => {
+      const t = await team();
+      const { workspaceId, ana, beto } = t;
+      const oneToOne = await seedChannel(server, workspaceId, {
+        name: "one-to-one",
+        visibility: "private",
+        members: [ana],
+      });
+      const agent = await seedAgent(server, workspaceId, ana, { name: "Rui", channels: [oneToOne] });
+      const run = await toolRun(server, { workspaceId, agent, channelId: oneToOne, asker: ana });
+      const [handle] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      const start = BASE + DAY + 3 * HOUR;
+      const proposed = await run.call("propose_calendar_event", {
+        title: "Planning",
+        start: iso(start),
+        end: iso(start + HOUR),
+        handles: [`@${handle?.handle}`],
+      });
+      expect(proposed.isError).toBe(false);
+      const notice = (await notices(t, beto)).find((x) => x.kind === "calendar_proposal");
+      // No conversation in the source: it opens the calendar, and delivery has no channel to refuse it for.
+      expect(notice?.source).toEqual({ calendarProposalId: expect.any(String), label: "Planning" });
+      const [p] = (await week(t, beto)).proposals;
+      expect(p).toMatchObject({
+        id: notice?.source.calendarProposalId,
+        title: "Planning",
+        status: "pending",
+      });
     },
     SERVER_TEST_MS,
   );
@@ -479,12 +768,17 @@ describe("calendar with agents", () => {
         end: iso(at + HOUR),
         participants: [{ type: "person", id: beto.user.id }],
       });
-      await routine(t, {
+      const summary = await routine(t, {
         name: "Summary",
         trigger: {
           kind: "schedule",
           rule: { freq: "daily", times: ["09:00"], timezone: "America/Sao_Paulo" },
         },
+      });
+      const onceAt = iso(BASE + DAY + 5 * HOUR);
+      const once = await routine(t, {
+        name: "Just once",
+        trigger: { kind: "once", at: onceAt, timezone: "UTC" },
       });
       // A timed trigger after an event trigger: the feed reads every trigger, not only the first.
       await routine(t, {
@@ -535,6 +829,16 @@ describe("calendar with agents", () => {
       expect(busyFromIcs(ics, { from: new Date(BASE), to: new Date(BASE + 2 * DAY) }).length).toBeGreaterThan(
         1,
       );
+      // "Skip this one" takes that run off the feed: the one-time routine goes, and one day of the daily one.
+      expect(ics).toContain("SUMMARY:Just once · Lia");
+      const skipped = "2026-11-04T12:00:00.000Z";
+      expect(ics).toContain(`routine-${summary}-${skipped}@vanr`);
+      await ok(call(ana, workspaceId, "POST", `/routines/${once}/skips`, { at: onceAt, skip: true }));
+      await ok(call(ana, workspaceId, "POST", `/routines/${summary}/skips`, { at: skipped, skip: true }));
+      const fewer = await (await get(path)).text();
+      expect(fewer).not.toContain("Just once");
+      expect(fewer).not.toContain(`routine-${summary}-${skipped}@vanr`);
+      expect(fewer).toContain(`routine-${summary}-2026-11-05T12:00:00.000Z@vanr`);
       // The token doesn't come back through the API and isn't stored in clear.
       expect(JSON.stringify(await ok(call(ana, workspaceId, "GET", "/calendar/feed")))).not.toContain("ics_");
       const token = path.split("/").at(-1)?.replace(".ics", "") ?? "";

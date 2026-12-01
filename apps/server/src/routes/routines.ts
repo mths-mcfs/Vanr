@@ -680,12 +680,20 @@ export function registerRoutines(app: Hono<AppEnv>) {
     );
     const at = new Date(input.at);
     if (at <= deps.now()) throw new HttpError(400, "routine.skip_past", "That time has already passed");
-    if (!runsAt(row, at))
-      throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
-    if (input.skip) await skipRun(deps, row, at, c.get("user")?.name ?? me.handle);
-    else if ((await unskipRuns(deps, row.id, at)) === 0 && at <= deps.now())
-      // The time came while the request ran: the skip is history now.
-      throw new HttpError(400, "routine.skip_past", "That time has already passed");
+    // Checked and written under the lock an edit of the routine takes: a new schedule saved meanwhile either
+    // comes first (and this time is checked against it) or waits for the skip and then clears it.
+    await deps.db.transaction(async (tx) => {
+      const scoped = { ...deps, db: tx };
+      const [locked] = await tx.select().from(routines).where(eq(routines.id, row.id)).for("no key update");
+      if (!locked || !(await canSeeRoutine(scoped, me, locked))) throw notFound("Routine not found");
+      requireEditor(me, locked);
+      if (!runsAt(locked, at))
+        throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
+      if (input.skip) await skipRun(scoped, locked, at, c.get("user")?.name ?? me.handle);
+      else if ((await unskipRuns(scoped, locked.id, at)) === 0 && at <= deps.now())
+        // The time came while the request ran: the skip is history now.
+        throw new HttpError(400, "routine.skip_past", "That time has already passed");
+    });
     return c.json({ at: at.toISOString(), skipped: input.skip });
   });
 

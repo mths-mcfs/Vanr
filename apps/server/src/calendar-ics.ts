@@ -20,6 +20,7 @@ import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, asc, count, desc, eq, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { agentNames } from "./agents";
 import { eventsInRange, expand, timezoneOf } from "./calendar";
+import { skippedRuns } from "./calendar-agenda";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, HttpError, notFound } from "./http";
@@ -142,6 +143,14 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
   const visible = [];
   for (const r of active) if (await canSeeRoutine(deps, me, r)) visible.push(r);
   const names = await agentNames(db, [...new Set(visible.map((r) => r.agentId))]);
+  // A run someone skipped won't happen: it leaves the feed, as it is struck through on the calendar.
+  const skipped = await skippedRuns(
+    deps,
+    me,
+    visible.map((r) => r.id),
+    now,
+    to,
+  );
   for (const r of visible) {
     const anchor = anchorOf(r);
     const agent = names.get(r.agentId)?.name ?? "";
@@ -156,6 +165,7 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
     }
     for (const t of [...times].sort((a, b) => a - b)) {
       const at = new Date(t);
+      if (skipped.has(`${r.id}|${at.toISOString()}`)) continue;
       out.push({
         uid: `routine-${r.id}-${at.toISOString()}@vanr`,
         start: at,

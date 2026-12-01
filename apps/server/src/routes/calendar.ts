@@ -13,7 +13,7 @@ import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, occurrences } from "@vanr/engine/recurrence";
-import { and, asc, eq, gte, inArray, isNull, lt, ne, or, type SQL } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, type SQL } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -583,6 +583,8 @@ export function registerCalendar(app: Hono<AppEnv>) {
         and(
           eq(calendarProposals.workspaceId, me.workspaceId),
           eq(calendarProposals.status, "pending"),
+          // One made in a conversation shows once its card is there (an older one has neither).
+          or(isNull(calendarProposals.channelId), isNotNull(calendarProposals.messageId)),
           gte(calendarProposals.end, from),
           lt(calendarProposals.start, to),
           // A proposal whose times have all passed no longer counts: it doesn't show week after week.
@@ -608,7 +610,7 @@ export function registerCalendar(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await eventFor(deps.db, me, param(c, "eventId"));
-    return c.json({ changes: await changesOf(deps.db, row.id) });
+    return c.json({ changes: await changesOf(deps.db, row, me) });
   });
 
   app.post(`${WORKSPACE}/calendar/events`, async (c) => {

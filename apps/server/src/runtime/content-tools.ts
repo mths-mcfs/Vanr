@@ -1,7 +1,7 @@
 // The agents' content tools: Drive, wiki, issues, calendar, routines and debates. The agent reads only what it
 // sees (the channels it is in, or what belongs to the whole workspace) and, when a person asked, also only what
 // they see. What it creates or changes becomes an action that can be undone.
-import type { ActorRef, IssueStage, RoutineTrigger } from "@vanr/contract";
+import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { localParts } from "@vanr/engine/recurrence";
@@ -21,7 +21,7 @@ import {
   ruleOf,
   timezoneOf,
 } from "../calendar";
-import { channelInWorkspace } from "../channels";
+import { canReadChannel, channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
 import {
   agentCanSeeDebate,
@@ -761,7 +761,7 @@ function localLabel(at: Date, tz: string): string {
 const listEvents = defineStored({
   name: "list_events",
   description:
-    "List calendar events of the person asking between two dates (default: the next 7 days), with ids and local times.",
+    "List calendar events of the person asking between two dates (default: the next 7 days), with ids and local times. Outside the person's DM, events only some people see (their own, or imported from Google) show as busy time without details.",
   effect: "K0",
   input: z.object({
     from: z.iso.datetime({ offset: true }).optional(),
@@ -775,15 +775,20 @@ const listEvents = defineStored({
     if (to < from) throw new ToolInputError("The range ends before it starts: `to` must be after `from`");
     const events = (await eventsInRange(ctx.deps.db, me, from, to)).flatMap((r) => expand(r, from, to));
     if (events.length === 0) return `No events. (Times are in ${tz}.)`;
+    // The result stays in this conversation: outside the person's own DM, an event that only some people see
+    // (theirs, or a copy from their Google Calendar) is just busy time.
+    const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
+    const shared = (e: CalendarEvent) => ownDm || !e.participants.some((p) => p.type === "person");
     return [
       `Times in ${tz}.`,
       ...events
         .sort((a, b) => a.start.localeCompare(b.start))
         .slice(0, 50)
-        .map(
-          (e) =>
-            `[${e.id}${e.recurrence ? " · repeats" : ""}] ${localLabel(new Date(e.start), tz)} → ${localLabel(new Date(e.end), tz)} (${e.start}) · ${e.title}${e.location ? ` · ${e.location}` : ""}`,
-        ),
+        .map((e) => {
+          const when = `${localLabel(new Date(e.start), tz)} → ${localLabel(new Date(e.end), tz)} (${e.start})`;
+          if (!shared(e)) return `[private] ${when} · busy`;
+          return `[${e.id}${e.recurrence ? " · repeats" : ""}] ${when} · ${e.title}${e.location ? ` · ${e.location}` : ""}`;
+        }),
     ].join("\n");
   },
 });
@@ -914,21 +919,42 @@ const proposeEvent = defineStored({
       })
       .returning();
     if (!row) throw new Error("proposal insert failed");
-    const card = await ctx.postCard(input.title, { calendarProposal: { proposalId: row.id } });
+    // Without its card a proposal stays off the calendar (it has a conversation and no message yet): a card that
+    // fails takes the proposal with it, and a card posted again for the same proposal is the same message.
+    let card: Awaited<ReturnType<typeof ctx.postCard>>;
+    try {
+      card = await ctx.postCard(
+        input.title,
+        { calendarProposal: { proposalId: row.id } },
+        { clientId: `calendar-proposal:${row.id}` },
+      );
+    } catch (err) {
+      await ctx.deps.db.delete(calendarProposals).where(eq(calendarProposals.id, row.id));
+      throw err;
+    }
     await ctx.deps.db
       .update(calendarProposals)
       .set({ messageId: card.id })
       .where(eq(calendarProposals.id, row.id));
-    for (const userId of people.filter((id) => id !== me.userId))
+    for (const userId of people.filter((id) => id !== me.userId)) {
+      // An invitee who can't read this conversation picks on the calendar, where the proposal also shows.
+      const reads = await canReadChannel(ctx.deps.db, {
+        workspaceId: ctx.workspaceId,
+        userId,
+        channelId: ctx.channel.id,
+      });
       await notify(ctx.deps, {
         workspaceId: ctx.workspaceId,
         userId,
         kind: "calendar_proposal",
         groupKey: `calendar_proposal:${row.id}`,
         actor: self(ctx),
-        source: { channelId: ctx.channel.id, messageId: card.id, label: input.title },
+        source: reads
+          ? { channelId: ctx.channel.id, messageId: card.id, label: input.title }
+          : { calendarProposalId: row.id, label: input.title },
         latest: { title: input.title, start: slots[0]?.start.toISOString() ?? "" },
       });
+    }
     publishProposals(ctx.deps, ctx.workspaceId, participants);
     return `Proposed "${input.title}" with ${slots.length} time(s) (${row.id}). A participant picks one in this conversation; nothing is booked until then.`;
   },

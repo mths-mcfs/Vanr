@@ -362,4 +362,75 @@ describe("the estimated cost of each future run and “skip this one”", () => 
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "a schedule edit that lands while a skip is being written leaves no skip for a time the routine no longer has",
+    async () => {
+      const t = await team();
+      const r = await routine(t, "Digest", { kind: "channel", channelId: t.general });
+      const tomorrow = "2026-11-03T13:00:00.000Z";
+      // The edit runs at the last moment before the skip writes: as it starts its transaction, or (with no
+      // transaction) just before the insert of the skip.
+      const real = server.deps.db;
+      let edited = false;
+      const editFirst = async () => {
+        if (edited) return;
+        edited = true;
+        ok(
+          await call(t.ana, "PATCH", `${t.w}/routines/${r.id}`, {
+            triggers: [{ ...daily, rule: { ...daily.rule, times: ["11:00"] } }],
+          }),
+        );
+      };
+      const pass = <T extends object>(target: T, key: string | symbol) => {
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      };
+      const late = <T extends object>(query: T) =>
+        new Proxy(query, {
+          get: (q, key) =>
+            key === "then"
+              ? (ok: (v: unknown) => unknown, ko: (e: unknown) => unknown) =>
+                  editFirst().then(() => (q as unknown as Promise<unknown>).then(ok, ko))
+              : pass(q, key),
+        });
+      server.deps.db = new Proxy(real, {
+        get: (db, key) => {
+          if (key === "transaction")
+            return async (...args: Parameters<typeof real.transaction>) => {
+              await editFirst();
+              return db.transaction(...args);
+            };
+          if (key === "insert")
+            return (table: Parameters<typeof real.insert>[0]) => {
+              const insert = db.insert(table);
+              if (table !== schema.routineExecutions) return insert;
+              return new Proxy(insert, {
+                get: (i, k) =>
+                  k === "values"
+                    ? (...v: Parameters<typeof insert.values>) =>
+                        new Proxy(i.values(...v), {
+                          get: (q, kk) =>
+                            kk === "onConflictDoNothing"
+                              ? (...c: unknown[]) =>
+                                  late((q.onConflictDoNothing as (...a: unknown[]) => object)(...c))
+                              : pass(q, kk),
+                        })
+                    : pass(i, k),
+              });
+            };
+          return pass(db, key);
+        },
+      });
+      try {
+        const res = await skip(t, t.ana, r.id, tomorrow, true);
+        expect(edited).toBe(true);
+        expect([res.status, res.body.error?.code]).toEqual([400, "routine.skip_not_run"]);
+      } finally {
+        server.deps.db = real;
+      }
+      expect((await executionsOf(r.id)).filter((x) => x.status === "skipped")).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
 });

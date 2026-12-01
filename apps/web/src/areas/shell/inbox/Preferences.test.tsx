@@ -169,6 +169,11 @@ describe("where a notice leads", () => {
     });
     expect(destinationOf({ ...base, source: { channelId: "c", threadId: "t" } }, ws)?.route).toBe("thread");
     expect(destinationOf({ ...base, source: { channelId: "c" } }, ws)?.route).toBe("channel");
+    // An agent's proposal for someone who can't read the conversation its card is in: the calendar shows it.
+    expect(destinationOf({ ...base, source: { calendarProposalId: "p" } }, ws)).toEqual({
+      route: "calendar",
+      params: { workspaceId: ws },
+    });
     expect(
       destinationOf(
         { ...base, kind: "dm", actors: [{ type: "agent", id: "agt" }], source: { dmId: "x" } },

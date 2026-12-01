@@ -267,7 +267,17 @@ const eventSide = z.object({
   end: z.string(),
   location: z.string().nullable().optional(),
   allDay: z.boolean().optional(),
+  timezone: z.string().optional(),
+  rule: z.unknown().optional(),
 });
+
+/** Same JSON whatever the key order (a rule read back from jsonb). */
+const canonical = (v: unknown): string =>
+  JSON.stringify(v ?? null, (_k, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b)))
+      : x,
+  );
 
 /**
  * Swaps the event between the before and the after of the agent's change, if nobody changed it since, and records
@@ -303,6 +313,12 @@ async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, dir
   const now = eventSnapshot(event);
   for (const k of EVENT_FIELDS)
     if ((now[k] ?? null) !== (from[k] ?? null)) throw changed("Someone changed the event after the agent");
+  // Made a series or moved to another zone since: putting the old times back would move the whole series.
+  if (
+    (from.timezone !== undefined && now.timezone !== from.timezone) ||
+    ("rule" in from && canonical(now.rule) !== canonical(from.rule))
+  )
+    throw changed("Someone changed the event after the agent");
   const [restored] = await deps.db
     .update(calendarEntries)
     .set({

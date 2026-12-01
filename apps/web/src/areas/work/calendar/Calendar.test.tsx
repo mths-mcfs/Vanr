@@ -311,6 +311,22 @@ describe("views, who, and moving things", () => {
     expect(moved?.start).toBe("2026-11-15T14:00:00.000Z");
   });
 
+  test("a drag from a stale screen doesn't replace a move someone made meanwhile", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
+    const event = app.server.work.events.find((each) => each.id === "evt_review");
+    if (event !== undefined) event.start = "2026-11-12T13:00:00.000Z";
+    const dataTransfer = { setData: () => undefined, effectAllowed: "" };
+    fireEvent.dragStart(review, { dataTransfer });
+    fireEvent.dragOver(day(/^Saturday/), { dataTransfer });
+    fireEvent.drop(day(/^Saturday/), { dataTransfer });
+    expect(
+      await screen.findByText("Someone moved the event after you, so it stays where they put it."),
+    ).toBeDefined();
+    expect(event?.start).toBe("2026-11-12T13:00:00.000Z");
+  });
+
   test("Undo doesn't put back an event whose end someone else changed after", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
     await screen.findByRole("region", { name: /^Thursday/ });
