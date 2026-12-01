@@ -577,9 +577,9 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
     }
     throw err;
   }
-  const message = toMessage(row);
-  await settlePost(deps, row, channel, root, input.then);
-  return { message, created: true };
+  // The answer is what went out: a quote whose message was deleted meanwhile is blank in it too.
+  const settled = await settlePost(deps, row, channel, root, input.then);
+  return { message: settled ?? toMessage(row), created: true };
 }
 
 /** How long an agent's post may stay unsettled before a tick runs its effects (one settling now isn't raced). */
@@ -630,7 +630,7 @@ export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Prom
 }
 
 /** Posts settling in this process now: a resend that comes meanwhile leaves them to the request that posted. */
-const settling = new Map<string, Promise<void>>();
+const settling = new Map<string, Promise<Message | null>>();
 
 /**
  * A resend of a post already written: what the first request left undone runs now (it failed, or the server fell
@@ -665,7 +665,7 @@ function settlePost(
   root: MessageRow | null,
   then: PostEffects | undefined,
   resent: Date | null = null,
-): Promise<void> {
+): Promise<Message | null> {
   const running = settling.get(posted.id);
   if (running) return running;
   const work = (async () => {
@@ -679,18 +679,7 @@ function settlePost(
     const sent = await deps.db.transaction(async (tx) => {
       const [row] = await tx.select().from(messages).where(eq(messages.id, posted.id)).for("share");
       if (!row?.effectsPending || row.deletedAt) return null;
-      let message = toMessage(row);
-      // The quoted message held too: its delete waits for this frame, and one that came first blanks the quote.
-      const quote = message.meta.replyTo;
-      if (quote) {
-        const [source] = await tx
-          .select({ deletedAt: messages.deletedAt, meta: messages.meta })
-          .from(messages)
-          .where(eq(messages.id, quote.messageId))
-          .for("share");
-        if (!source || source.deletedAt || isRetracted(source))
-          message = { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
-      }
+      const message = await withLiveQuote(tx, toMessage(row));
       const requester = message.runId ? closed?.get(message.runId) : undefined;
       if (requester) {
         deps.hub.toChannel(
@@ -702,18 +691,35 @@ function settlePost(
       } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
       return { row, message };
     });
-    if (!sent) return;
+    if (!sent) return null;
     const { row, message } = sent;
     if (!row.threadId) await announceUnread(deps, channel.id, author);
     if (root) await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });
     await notifyForMessage(deps, { row, channel, author });
-    if ((await then?.(message)) === false) return;
+    if ((await then?.(message)) === false) return message;
     await deps.db.update(messages).set({ effectsPending: false }).where(eq(messages.id, row.id));
+    return message;
   })().finally(() => {
     if (settling.get(posted.id) === work) settling.delete(posted.id);
   });
   settling.set(posted.id, work);
   return work;
+}
+
+/**
+ * The message with its quote blank when the quoted message is gone, deleted or retracted. The quoted row is held
+ * FOR SHARE until `tx` ends: its delete waits for what goes out in `tx`, then republishes the quote blank.
+ */
+async function withLiveQuote(tx: Tx, message: Message): Promise<Message> {
+  const quote = message.meta.replyTo;
+  if (!quote) return message;
+  const [source] = await tx
+    .select({ deletedAt: messages.deletedAt, meta: messages.meta })
+    .from(messages)
+    .where(eq(messages.id, quote.messageId))
+    .for("share");
+  if (source && !source.deletedAt && !isRetracted(source)) return message;
+  return { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
 }
 
 /**
@@ -933,19 +939,21 @@ export async function editMessage(
   await reindex(deps, { kind: "message", id: row.id });
   deps.runtime.messageChanged(updated);
   const message = await hydrateOne(db, updated);
-  // Held while it goes out: a delete waits for this frame, and one that came first leaves nothing to send.
-  const live = await db.transaction(async (tx) => {
+  // Held while it goes out, with its quote: a delete of either waits for this frame, and one that came first
+  // leaves nothing to send (the message) or a blank quote (the quoted one). The answer is what went out.
+  const sent = await db.transaction(async (tx) => {
     const [now] = await tx
       .select({ deletedAt: messages.deletedAt })
       .from(messages)
       .where(eq(messages.id, row.id))
       .for("share");
-    if (!now || now.deletedAt) return false;
-    deps.hub.toChannel(row.channelId, { type: "message.updated", message });
-    return true;
+    if (!now || now.deletedAt) return null;
+    const out = await withLiveQuote(tx, message);
+    deps.hub.toChannel(row.channelId, { type: "message.updated", message: out });
+    return out;
   });
-  if (!live) throw conflict("message.deleted", "This message was deleted");
-  return message;
+  if (!sent) throw conflict("message.deleted", "This message was deleted");
+  return sent;
 }
 
 /**

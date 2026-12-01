@@ -265,8 +265,11 @@ async function failNextTransaction<T>(body: () => Promise<T>): Promise<T> {
 /** Holds the next database transaction until `release`; `begun` resolves when it is waiting. */
 const holdNextTransaction = () => gateMethod(server.deps.db, "transaction", true);
 
-/** Holds the next database transaction that code in `file` opens until `release`; `begun` resolves when it waits. */
-function holdTransactionFrom(file: string) {
+/**
+ * Holds the next database transaction that code in `file` opens (after letting `skip` of them through) until
+ * `release`; `begun` resolves when it waits.
+ */
+function holdTransactionFrom(file: string, skip = 0) {
   const { db } = server.deps;
   const transaction = db.transaction;
   let open = () => {};
@@ -278,7 +281,7 @@ function holdTransactionFrom(file: string) {
     started = resolve;
   });
   db.transaction = ((...args: Parameters<typeof transaction>) => {
-    if (!new Error().stack?.includes(file)) return transaction.apply(db, args);
+    if (!new Error().stack?.includes(file) || skip-- > 0) return transaction.apply(db, args);
     db.transaction = transaction;
     started();
     return gate.then(() => transaction.apply(db, args));
@@ -559,7 +562,7 @@ describe("edit and delete", () => {
   };
 
   test(
-    "a reply whose quoted message is deleted while the reply goes out carries no quoted text",
+    "a reply whose quoted message is deleted while the reply goes out carries no quoted text, in its answer too",
     async () => {
       const { workspaceId, w, general, ana, beto } = await team();
       const socket = await TestSocket.open(beto.browser, workspaceId);
@@ -573,6 +576,7 @@ describe("edit and delete", () => {
       expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(204);
       hold.release();
       const reply = await replying;
+      expect(reply.meta.replyTo?.excerpt).toBe("");
       await done();
       const quotes = await quotesAfterDelete(socket, {
         quoted: said.id,
@@ -622,6 +626,35 @@ describe("edit and delete", () => {
       });
       expect(quotes.length).toBeGreaterThan(1);
       expect(quotes.every((q) => q === "")).toBe(true);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an edit of a reply whose quoted message is deleted before the edit goes out carries no quoted text",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(ana.browser, workspaceId);
+      await socket.subscribe(general);
+      const said = await post(ana, w, general, { body: "the code is SECRET-Q-EDIT", clientId: "qe1" });
+      const reply = await post(beto, w, general, { body: "agreed", clientId: "qe2", replyTo: said.id });
+      await done();
+      // The edit is written and read back with its quote; its send (after its search entry's) waits.
+      const hold = holdTransactionFrom("messages.ts", 1);
+      const editing = call(beto, "PATCH", `${w}/messages/${reply.id}`, { body: "agreed, really" });
+      await hold.begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(204);
+      hold.release();
+      const answer = await editing;
+      expect(answer.status).toBe(200);
+      expect((answer.body as Message).meta.replyTo?.excerpt).toBe("");
+      const updated = await eventFor(
+        socket,
+        "message.updated",
+        (e) => (e.message as Message).id === reply.id,
+      );
+      expect((updated.message as Message).meta.replyTo?.excerpt).toBe("");
       socket.close();
     },
     SERVER_TEST_MS,
