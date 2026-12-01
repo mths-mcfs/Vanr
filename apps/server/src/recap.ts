@@ -50,8 +50,8 @@ function take(me: WorkspaceMember, now: number): void {
 }
 
 /**
- * The points of the model's answer: one "- text [n][m]" line per point. A number outside 1..total goes; a line
- * without text goes; at most `RECAP_POINTS`.
+ * The points of the model's answer: one "- text [n][m]" line per point. A number outside 1..total goes, and a point
+ * left with no source goes with it (a claim nobody can check); a line without text goes; at most `RECAP_POINTS`.
  */
 export function parseRecap(text: string, total: number): RecapPoint[] {
   const points: RecapPoint[] = [];
@@ -65,10 +65,21 @@ export function parseRecap(text: string, total: number): RecapPoint[] {
       ),
     ];
     const clean = body.replace(/\s*(\[\d{1,4}\])+\s*/g, " ").trim();
-    if (!clean) continue;
+    if (!clean || sources.length === 0) continue;
     points.push({ text: clean.slice(0, 400), sources });
     if (points.length >= RECAP_POINTS) break;
   }
+  return points;
+}
+
+/**
+ * The recap's points from the model's answer. An answer with text but no point that cites a message is out of format
+ * and fails: no uncited claim goes to the person. No text at all is an empty recap.
+ */
+export function recapPointsOf(text: string, total: number): RecapPoint[] {
+  const points = parseRecap(text, total);
+  if (!points.length && text.trim())
+    throw new HttpError(502, "recap.failed", "The recap could not be made; try again");
   return points;
 }
 
@@ -203,8 +214,5 @@ export async function recapConversation(
     if (err instanceof HttpError) throw err;
     throw new HttpError(502, "recap.failed", "The recap could not be made; try again");
   }
-  const points = parseRecap(text, rows.length);
-  // Out of format: the text goes as a single point without a source (better than nothing for whoever asked).
-  if (!points.length && text.trim()) points.push({ text: text.trim().slice(0, 400), sources: [] });
-  return { points, sources, covered: rows.length, testModel: false };
+  return { points: recapPointsOf(text, rows.length), sources, covered: rows.length, testModel: false };
 }
