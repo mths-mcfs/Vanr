@@ -89,7 +89,7 @@ interface StartOptions {
   runtime?: (port: RuntimePort) => RuntimePort;
   /** Tests: every agent uses this provider (scripted or simulated) in place of the lookup's. */
   modelProvider?: ModelProvider;
-  /** Tests: a fake cloud machine (the real one is E2B, with its key). */
+  /** Tests: a fake cloud machine (the real one, E2B, is locked off until #180). */
   cloud?: ComputerProvider;
   /** The runtime's sweep (waits, notifications, routines, the send queue, reminders); 0 turns the timer off. */
   tickEveryMs?: number;

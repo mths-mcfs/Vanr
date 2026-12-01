@@ -56,7 +56,7 @@ export interface AppDeps {
   sql: GuardedConnector;
   /** Paired runners connected now and the RPC with them. */
   runners: RunnerHub;
-  /** The cloud machine (E2B with its key; a fake one in tests); null = only paired runners. */
+  /** The cloud machine (locked off until #180; a fake one in tests); null = only paired runners. */
   cloud: ComputerProvider | null;
   /** Web Push (VAPID): public key and encrypted sending. */
   push: PushSender;

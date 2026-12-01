@@ -1428,12 +1428,14 @@ export class AgentRuntime implements RuntimePort {
     const [runner] = agent.environmentId
       ? await db.select().from(runners).where(eq(runners.id, agent.environmentId))
       : [];
-    const [env] = runner
-      ? []
-      : await db
-          .select({ cloud: agentEnvironments.cloud })
-          .from(agentEnvironments)
-          .where(eq(agentEnvironments.agentId, agent.id));
+    // Without a provider, a row that still says cloud gives the run no cloud computer.
+    const [env] =
+      runner || !this.deps.cloud
+        ? []
+        : await db
+            .select({ cloud: agentEnvironments.cloud })
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, agent.id));
     await db.insert(runs).values({
       id: runId,
       workspaceId: channel.workspaceId,

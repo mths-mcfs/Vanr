@@ -12,7 +12,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
 import { postMessage } from "../src/messages";
 import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
-import { pngSize } from "../src/runners/cloud-provider";
+import { cloudProviderFor, pngSize } from "../src/runners/cloud-provider";
 import { cloudToolsFor } from "../src/runners/cloud-tools";
 import type { RunningServer } from "../src/server";
 import { FakeCloud } from "./fake-cloud";
@@ -21,7 +21,16 @@ import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 import { channelRow, racing, seedAgent, toolRun } from "./tool-run";
 
-const { agentEnvironments, assignmentCommands, cloudUsage, effectKeys, messages, runEvents, runs } = schema;
+const {
+  agentEnvironments,
+  assignmentCommands,
+  cloudUsage,
+  effectKeys,
+  messageDispatches,
+  messages,
+  runEvents,
+  runs,
+} = schema;
 const MIN = 60_000;
 let clock = Date.parse("2026-10-22T10:00:00.000Z");
 const cloud = new FakeCloud(() => clock);
@@ -101,6 +110,51 @@ const machineOf = async (agentId: string) =>
     ?.cloudSandboxId ?? "";
 
 describe("the cloud environment", () => {
+  test(
+    "locked off until #180: with E2B_API_KEY set, no provider, no cloud choice, and an old cloud row gives no cloud",
+    async () => {
+      const locked = await startTestServer({
+        env: { E2B_API_KEY: "e2b_test_key" },
+        now: () => new Date(clock),
+      });
+      try {
+        expect(locked.deps.config.cloud?.apiKey).toBe("e2b_test_key");
+        expect(await cloudProviderFor(locked.deps.config)).toBeNull();
+        expect(locked.deps.cloud).toBeNull();
+        const t = await setup(locked);
+        expect((await t.settings()).body.available).toBe(false);
+        const chose = await t.toCloud();
+        expect({ status: chose.status, code: chose.body.error?.code }).toEqual({
+          status: 409,
+          code: "sandbox.not_set_up",
+        });
+        // A row left from before the lock still says cloud: the run gets no cloud tools and no cloud computer, so a
+        // member's message joins the owner's run as on an agent with no environment.
+        await locked.deps.db
+          .insert(agentEnvironments)
+          .values({ agentId: t.lia.id, workspaceId: t.workspaceId, cloud: true })
+          .onConflictDoUpdate({ target: agentEnvironments.agentId, set: { cloud: true } });
+        const ran = await t.ask("execute_code", { command: "echo hi" });
+        expect(ran).toEqual({ result: expect.stringContaining("Unknown tool execute_code"), isError: true });
+        const runOf = async (messageId: string) =>
+          (
+            await locked.deps.db
+              .select({ runId: messageDispatches.runId })
+              .from(messageDispatches)
+              .where(eq(messageDispatches.messageId, messageId))
+          )[0]?.runId;
+        const long = await t.say(`@${t.lia.handle} [[slow:300]] tell me a long story about bread`, false);
+        await waitFor(async () => locked.deps.runtime.isBusy(t.lia.id));
+        const joined = await t.say(`@${t.lia.handle} and about butter`, false, t.beto);
+        await settle(locked);
+        expect(await runOf(joined)).toBe(await runOf(long));
+      } finally {
+        await locked.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
   test(
     "no provider, no cloud; with one, only with the workspace's sandbox on and by whoever edits the agent",
     async () => {

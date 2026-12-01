@@ -70,7 +70,7 @@ const EnvSchema = z.object({
   /** Search embeddings: `voyage` (with VOYAGE_API_KEY), `fake` (tests and dev) or `off`. Default: voyage with a key, else off. */
   SEARCH_EMBEDDER: z.enum(["voyage", "fake", "off"]).optional(),
   VOYAGE_API_KEY: z.string().optional(),
-  /** The cloud machine: with the key, agents can work on an E2B machine. Without it, only paired runners. */
+  /** The cloud machine's E2B key. The cloud computer stays locked off until #180, even with it (`cloudProviderFor`). */
   E2B_API_KEY: z.string().min(1).optional(),
   /** The machine's template: `desktop` has a screen, for screen control. */
   E2B_TEMPLATE: z.string().min(1).default("desktop"),
