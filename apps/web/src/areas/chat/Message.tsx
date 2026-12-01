@@ -164,6 +164,11 @@ function Receipts({ message }: { message: Message }) {
         key: `claimed-${agentId}`,
         text: t("receipt.working", { agent: directory.agentName(agentId) }),
       })),
+    ...(receipts.interruptedBy ?? []).map((agentId) => ({
+      key: `interrupted-${agentId}`,
+      text: lookup(HANDLED.failed, { agent: directory.agentName(agentId) }) ?? "",
+      tone: "danger",
+    })),
     ...receipts.handled.map((entry) => ({
       key: `handled-${entry.agentId}-${entry.runId}`,
       text: lookup(HANDLED[entry.status], { agent: directory.agentName(entry.agentId) }) ?? "",

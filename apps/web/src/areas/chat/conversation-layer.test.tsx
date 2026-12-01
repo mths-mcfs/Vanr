@@ -95,6 +95,40 @@ describe("editing and deleting", () => {
 });
 
 describe("the queue", () => {
+  test("work that ended inside someone else's private draft stops reading as working, and reads as unfinished", async () => {
+    const server = newServer();
+    server.state.messages.push(
+      message({
+        id: "msg_held",
+        author: { type: "person", id: "usr_ana" },
+        body: "@scout the brake discs?",
+        receipts: { claimedBy: ["agt_scout"], handled: [], viewedBy: ["agt_scout"] },
+      }),
+    );
+    await open("/channel/ch_general", "usr_ana", server);
+    const held = await post(/Ana Beatriz Souza/);
+    expect(within(held).getByText("Scout picked this up")).toBeDefined();
+    // The server's receipts now: no longer working, ended unfinished, and no run named.
+    const stored = server.state.messages.find((m) => m.id === "msg_held");
+    if (stored)
+      stored.receipts = { claimedBy: [], handled: [], viewedBy: ["agt_scout"], interruptedBy: ["agt_scout"] };
+    await act(async () => {
+      server.emit(
+        WS,
+        {
+          type: "message.routed",
+          messageId: "msg_held",
+          claimedBy: [],
+          viewedBy: ["agt_scout"],
+          interruptedBy: ["agt_scout"],
+        },
+        "ch_general",
+      );
+    });
+    await waitFor(() => expect(within(held).queryByText("Scout picked this up") === null).toBe(true));
+    expect(within(held).getByText("Scout couldn't answer")).toBeDefined();
+  });
+
   test("a message waiting for the agent's run is sent into it now by its author", async () => {
     const server = newServer();
     server.state.messages.push(

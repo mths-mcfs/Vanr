@@ -79,6 +79,8 @@ export interface MessageReceipts {
   blocked?: { agentId: string; reason: string }[];
   claimedBy: string[];
   handled: { agentId: string; runId: string; status: HandledStatus }[];
+  /** Agents whose work on it ended unfinished inside a run the reader can't see (a private draft's): no run named. */
+  interruptedBy?: string[];
   /** Agents in which the message waits for the run's end (the queue). */
   queuedBy?: string[];
   referenced?: string[];

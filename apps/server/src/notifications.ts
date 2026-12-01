@@ -179,6 +179,11 @@ interface NotifyInput {
   waiting?: boolean;
   source: AppNotification["source"];
   latest: AppNotification["latest"];
+  /**
+   * The message this notice is about counts once: a notice for it again (its post's effects retried) delivers
+   * again but doesn't add to the count or bring a done notice back.
+   */
+  once?: boolean;
 }
 
 function classifyFor(input: NotifyInput, waiting: boolean, settings: NotificationSettings) {
@@ -227,6 +232,8 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
   const row = await db.transaction(async (tx) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const [old] = await tx.select().from(notifications).where(key).for("update");
+      if (old && input.once && input.source.messageId && old.source.messageId === input.source.messageId)
+        return old.doneAt ? null : old;
       if (old) {
         const reopened = !!old.doneAt;
         const actors = input.actor

@@ -8,6 +8,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
 import { resumePost, resumeUnsettledAgentPosts } from "../src/messages";
+import { notifyForMessage } from "../src/notify-sources";
 import type { RunningServer } from "../src/server";
 import {
   isEvent,
@@ -344,6 +345,48 @@ describe("edit and delete", () => {
   );
 
   test(
+    "a mention delivered again (its effects retried) counts once",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const [member] = await server.deps.db
+        .select({ handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+      const said = await post(ana, w, general, {
+        body: `@${member?.handle} the pads came in`,
+        clientId: "mc1",
+      });
+      await done();
+      const notice = async () =>
+        (
+          await server.deps.db
+            .select({ count: schema.notifications.count })
+            .from(schema.notifications)
+            .where(
+              and(
+                eq(schema.notifications.userId, beto.user.id),
+                eq(schema.notifications.groupKey, `mention:${said.id}`),
+              ),
+            )
+        )[0]?.count;
+      expect(await notice()).toBe(1);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, said.id));
+      const [channel] = await server.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, general));
+      if (!row || !channel) throw new Error("missing rows");
+      await notifyForMessage(server.deps, { row, channel, author: { type: "person", id: ana.user.id } });
+      await notifyForMessage(server.deps, { row, channel, author: { type: "person", id: ana.user.id } });
+      expect(await notice()).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a delete whose announcement fails is finished by the repeat",
     async () => {
       const { workspaceId, w, general, ana, beto } = await team();
@@ -540,6 +583,109 @@ describe("the queue and send now", () => {
         .where(eq(schema.runEvents.runId, String(run?.id)));
       expect(JSON.stringify(events)).not.toContain("ZEBRA-88");
       expect((await agentLines(ana, w, general)).map((m) => m.body).join("\n")).not.toContain("ZEBRA-88");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the first queued message deleted while its run starts starts nothing: the next one goes, and no title keeps it",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} tell me about gearboxes`, clientId: "fq1" });
+      await model.begun;
+      const gone = await post(ana, w, general, {
+        body: `@${lia.handle} the safe code is ZEBRA-55`,
+        clientId: "fq2",
+        delivery: "queue",
+      });
+      const kept = await post(ana, w, general, {
+        body: `@${lia.handle} and tyres?`,
+        clientId: "fq3",
+        delivery: "queue",
+      });
+      // The first run ends and the next one is about to start from the first queued message: it waits there.
+      const next = gateMethod(server.runtime, "startRun", true);
+      model.release();
+      await next.begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${gone.id}`)).status).toBe(204);
+      next.release();
+      await done();
+      const started = await server.deps.db
+        .select({ source: schema.runs.sourceMessageId, what: schema.runs.what })
+        .from(schema.runs)
+        .where(eq(schema.runs.agentId, lia.id));
+      expect(started.map((r) => r.source)).not.toContain(gone.id);
+      expect(started.map((r) => r.source)).toContain(kept.id);
+      expect(JSON.stringify(await runsOf(beto, w, lia.id))).not.toContain("ZEBRA-55");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a queued message deleted while its run's row is written leaves no run behind",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} tell me about clutches`, clientId: "fw1" });
+      await model.begun;
+      const gone = await post(ana, w, general, {
+        body: `@${lia.handle} the alarm code is ZEBRA-77`,
+        clientId: "fw2",
+        delivery: "queue",
+      });
+      // The next run read its message (still there) and is writing its row: the delete lands in between.
+      const { db } = server.deps;
+      const insert = db.insert;
+      let open = () => {};
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      let started = () => {};
+      const begun = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      db.insert = ((target: Parameters<typeof insert>[0]) => {
+        if (target !== schema.runs) return insert.call(db, target);
+        db.insert = insert;
+        return {
+          values: (row: never) => {
+            started();
+            return gate.then(() => insert.call(db, target).values(row));
+          },
+        };
+      }) as unknown as typeof insert;
+      holds.push(() => {
+        db.insert = insert;
+        open();
+      });
+      model.release();
+      await begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${gone.id}`)).status).toBe(204);
+      open();
+      await done();
+      const written = await server.deps.db
+        .select({ source: schema.runs.sourceMessageId })
+        .from(schema.runs)
+        .where(eq(schema.runs.agentId, lia.id));
+      expect(written.map((r) => r.source)).not.toContain(gone.id);
+      expect(JSON.stringify(await runsOf(beto, w, lia.id))).not.toContain("ZEBRA-77");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a message deleted after its run started leaves the run's title",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} the vault code is ZEBRA-66`,
+        clientId: "dt1",
+      });
+      await done();
+      expect(JSON.stringify(await runsOf(beto, w, lia.id))).toContain("ZEBRA-66");
+      expect((await call(ana, "DELETE", `${w}/messages/${asked.id}`)).status).toBe(204);
+      expect(JSON.stringify(await runsOf(beto, w, lia.id))).not.toContain("ZEBRA-66");
     },
     SERVER_TEST_MS,
   );
@@ -814,6 +960,69 @@ describe("when the agent speaks", () => {
       await done();
       const [run] = await runsOf(ana, w, lia.id);
       expect(run?.what).toContain("new filter");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a message deleted while the triage looks up its model reaches no model",
+    async () => {
+      const { workspaceId, w, general, ana, lia } = await team();
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      // The triage's provider lookup waits; every prompt that reaches a model is kept.
+      const opts = server.runtime["opts"];
+      const providerFor = opts.providerFor;
+      const prompts: string[] = [];
+      let open = () => {};
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      let started = () => {};
+      const begun = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      opts.providerFor = async (agent) => {
+        started();
+        await gate;
+        const provider = await providerFor(agent);
+        if ("error" in provider) return provider;
+        return {
+          kind: provider.kind,
+          stream: (req) => {
+            prompts.push(JSON.stringify(req.messages));
+            return provider.stream(req);
+          },
+        };
+      };
+      holds.push(() => {
+        opts.providerFor = providerFor;
+        open();
+      });
+      const posting = post(ana, w, general, { body: "my card pin is 4242", clientId: "tb1" });
+      await begun;
+      const pin = (await list(ana, w, general)).find((m) => m.body === "my card pin is 4242")?.id;
+      expect((await call(ana, "DELETE", `${w}/messages/${pin}`)).status).toBe(204);
+      open();
+      await posting;
+      await done();
+      expect(prompts.filter((p) => p.includes("4242"))).toEqual([]);
+      expect(await runsOf(ana, w, lia.id)).toEqual([]);
+      const triaged = await server.deps.db
+        .select()
+        .from(schema.usageLines)
+        .where(and(eq(schema.usageLines.agentId, lia.id), eq(schema.usageLines.source, "triage")));
+      expect(triaged).toEqual([]);
+      // Its budget reservation doesn't stay open.
+      const reserved = await server.deps.db
+        .select()
+        .from(schema.usageReservations)
+        .where(
+          and(
+            eq(schema.usageReservations.workspaceId, workspaceId),
+            eq(schema.usageReservations.status, "open"),
+          ),
+        );
+      expect(reserved).toEqual([]);
     },
     SERVER_TEST_MS,
   );
@@ -1297,6 +1506,68 @@ describe("the agent's private draft", () => {
         await server.deps.db.select().from(schema.debates).where(eq(schema.debates.workspaceId, workspaceId)),
       ).toEqual([]);
       expect(await agentLines(ana, w, general)).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "once a draft run ends, nobody reads the agent as still working, and after a discard neither",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      await betoSocket.subscribe(general);
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} the stock of pads?`,
+        clientId: "wk1",
+      });
+      await done();
+      // The live receipts Beto got end with the agent no longer working on it, and no run named.
+      const routed = await eventFor(
+        betoSocket,
+        "message.routed",
+        (e) =>
+          e.messageId === asked.id && Array.isArray(e.claimedBy) && (e.claimedBy as string[]).length === 0,
+      );
+      expect(JSON.stringify(routed)).not.toContain("run_");
+      const [draft] = await drafts(ana, w, general);
+      expect((await call(ana, "POST", `${w}/drafts/${draft?.id}/discard`)).status).toBe(204);
+      for (const who of [ana, beto]) {
+        const receipts = (await list(who, w, general)).find((m) => m.id === asked.id)?.receipts;
+        expect(receipts?.claimedBy).not.toContain(lia.id);
+        expect(receipts?.handled).toEqual([]);
+      }
+      betoSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "someone's request held behind another's draft and cut at boot reads as unfinished, with no run named",
+    async () => {
+      const { w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} the stock of pads?`, clientId: "wk2" });
+      await done();
+      const [run] = await runsOf(ana, w, lia.id);
+      const waiting = await post(beto, w, general, {
+        body: `@${lia.handle} and the discs?`,
+        clientId: "wk3",
+      });
+      await done();
+      // As a fall leaves it: Beto's message queued for the draft run's end.
+      await server.deps.db
+        .insert(schema.messageDispatches)
+        .values({ messageId: waiting.id, agentId: lia.id, state: "queued", runId: String(run?.id) })
+        .onConflictDoUpdate({
+          target: [schema.messageDispatches.messageId, schema.messageDispatches.agentId],
+          set: { state: "queued", runId: String(run?.id) },
+        });
+      await server.runtime.start();
+      const receipts = (await list(beto, w, general)).find((m) => m.id === waiting.id)?.receipts;
+      expect(receipts?.claimedBy).not.toContain(lia.id);
+      expect(receipts?.interruptedBy).toEqual([lia.id]);
+      expect(JSON.stringify(receipts)).not.toContain(String(run?.id));
     },
     SERVER_TEST_MS,
   );

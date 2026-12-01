@@ -84,6 +84,7 @@ import {
   type MessageRow,
   postMessage,
   reactionsFor,
+  receiptsFor,
   resumeUnsettledAgentPosts,
   shownBody,
 } from "../messages";
@@ -246,6 +247,9 @@ class StepLimit extends Error {
     this.name = "StepLimit";
   }
 }
+
+/** The run's trigger was deleted before the run could start from it: no run starts. */
+class TriggerGone extends Error {}
 
 /** The server is stopping: no run starts. */
 class RuntimeStopping extends Error {
@@ -1122,6 +1126,9 @@ export class AgentRuntime implements RuntimePort {
             key: p.key,
             trigger: current,
             replyMeta: volunteered ? { joined: true } : undefined,
+          }).catch((err: unknown) => {
+            // Deleted while its run was being written: nothing to answer.
+            if (!(err instanceof TriggerGone)) throw err;
           });
       });
   }
@@ -1462,6 +1469,13 @@ export class AgentRuntime implements RuntimePort {
       maxTokens: TRIAGE_MAX_TOKENS,
     });
     if (!held.ok) return true;
+    // Last look before the model reads it: the lookup and the reservation awaited. Deleted or edited meanwhile, no
+    // model reads these words (the triage then drops it, or leaves an edited one to the agent).
+    const [now] = await this.current([row]);
+    if (!now || now.body !== row.body) {
+      await this.deps.ledger.release(held.reservation);
+      return true;
+    }
     let usage = emptyUsage();
     let text = "";
     try {
@@ -1777,7 +1791,7 @@ export class AgentRuntime implements RuntimePort {
     limits?: RunLimits;
   }): Promise<string> {
     const { db, hub } = this.deps;
-    const { agent, channel, trigger } = input;
+    const { agent, channel } = input;
     if (this.stopped) throw new RuntimeStopping();
     const runId = newId("run");
     const at = this.deps.now();
@@ -1786,7 +1800,10 @@ export class AgentRuntime implements RuntimePort {
       : [];
     // A public channel with draft-first: what the run would post becomes the requester's draft. Decided before
     // the run exists, so no other person's message joins it first.
-    const draftFor = await this.draftTarget(agent, channel, trigger, input.threadId);
+    const draftFor = await this.draftTarget(agent, channel, input.trigger, input.threadId);
+    // The trigger as it is now: an edited one is summed up as edited.
+    const [now] = await db.select().from(messages).where(eq(messages.id, input.trigger.id));
+    const trigger = now ?? input.trigger;
     await db.insert(runs).values({
       id: runId,
       draftForUserId: draftFor,
@@ -1800,6 +1817,15 @@ export class AgentRuntime implements RuntimePort {
       model: agent.model,
       createdAt: at,
     });
+    // A deleted trigger starts nothing. A delete that wrote its row before the run's did can't clear the run's
+    // title (`forgetMessageText`): waiting on its row lock, the run sees it and goes. A later one finds the run.
+    const gone = await db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(messages).where(eq(messages.id, trigger.id)).for("update");
+      if (!locked?.deletedAt) return false;
+      await tx.delete(runs).where(eq(runs.id, runId));
+      return true;
+    });
+    if (gone) throw new TriggerGone();
     await db
       .insert(messageDispatches)
       .values({ messageId: trigger.id, agentId: agent.id, state: "claimed", runId })
@@ -1884,12 +1910,23 @@ export class AgentRuntime implements RuntimePort {
       const queued = await this.current(live.after);
       const dropped = live.after.filter((m) => !queued.some((q) => q.id === m.id)).map((m) => m.id);
       if (dropped.length > 0) await this.markHandled(live, dropped, "canceled");
-      const [next, ...rest] = queued;
-      if (!next) return;
       let taken = 0;
       try {
-        await this.startRun({ ...live, trigger: next, replyMeta: undefined, limits: undefined });
-        taken = 1;
+        // The first that is still there when its run starts: one deleted meanwhile is passed over.
+        for (;;) {
+          const next = queued[taken];
+          if (!next) return;
+          try {
+            await this.startRun({ ...live, trigger: next, replyMeta: undefined, limits: undefined });
+            taken++;
+            break;
+          } catch (err) {
+            if (!(err instanceof TriggerGone)) throw err;
+            await this.markHandled(live, [next.id], "canceled");
+            taken++;
+          }
+        }
+        const rest = queued.slice(taken);
         const nextLive = this.liveOf(live.key);
         if (!nextLive) return;
         for (const row of rest) {
@@ -2750,6 +2787,21 @@ export class AgentRuntime implements RuntimePort {
         .where(and(eq(messageDispatches.messageId, messageId), eq(messageDispatches.agentId, live.agent.id)));
       this.emit(live, { type: "message.handled", messageId, status });
       await this.ack(live.channel.id, live.agent.id, messageId, false);
+    }
+    // "message.handled" of a draft run reaches only its requester: the channel gets the receipts as they read now,
+    // so nobody keeps reading the agent as working on it (and no run is named).
+    if (!live.draftFor || messageIds.length === 0) return;
+    const receipts = await receiptsFor(this.deps.db, messageIds);
+    for (const messageId of messageIds) {
+      const r = receipts.get(messageId);
+      if (!r) continue;
+      this.deps.hub.toChannel(live.channel.id, {
+        type: "message.routed",
+        messageId,
+        claimedBy: r.claimedBy,
+        viewedBy: r.viewedBy,
+        interruptedBy: r.interruptedBy ?? [],
+      });
     }
   }
 

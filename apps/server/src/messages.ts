@@ -243,14 +243,14 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     .where(inArray(messageDispatches.messageId, messageIds))
     .orderBy(asc(messageDispatches.at));
   // A draft run's outcome is the requester's until its drafts are posted, and stays theirs after a discard: its
-  // id and "answered" would tell everyone a hidden run exists and what it did.
+  // id and "answered" would tell everyone a hidden run exists and what it did. Hidden run → its requester.
   const runIds = [...new Set(rows.flatMap((r) => (r.state === "handled" && r.runId ? [r.runId] : [])))];
-  const hidden = new Set(
+  const hidden = new Map(
     runIds.length === 0
       ? []
       : (
           await db
-            .select({ id: schema.runs.id })
+            .select({ id: schema.runs.id, requester: schema.runs.draftForUserId })
             .from(schema.runs)
             .where(
               and(
@@ -259,7 +259,17 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
                 notInArray(schema.runs.id, publishedDraftRuns(db)),
               ),
             )
-        ).map((r) => r.id),
+        ).map((r) => [r.id, r.requester]),
+  );
+  const authors = new Map(
+    hidden.size === 0
+      ? []
+      : (
+          await db
+            .select({ id: messages.id, authorId: messages.authorId })
+            .from(messages)
+            .where(inArray(messages.id, messageIds))
+        ).map((m) => [m.id, m.authorId]),
   );
   for (const r of rows) {
     const rec = out.get(r.messageId) ?? noReceipts();
@@ -270,9 +280,16 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     }
     rec.viewedBy.push(r.agentId);
     if (r.state === "queued") rec.queuedBy = [...(rec.queuedBy ?? []), r.agentId];
-    if (r.state === "claimed" || r.state === "handled") rec.claimedBy.push(r.agentId);
-    if (r.state === "handled" && r.runId && r.status && !hidden.has(r.runId)) {
-      rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
+    if (r.state === "claimed") rec.claimedBy.push(r.agentId);
+    if (r.state !== "handled") continue;
+    const requester = r.runId ? hidden.get(r.runId) : undefined;
+    if (requester === undefined) {
+      rec.claimedBy.push(r.agentId);
+      if (r.runId && r.status) rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
+    } else if (authors.get(r.messageId) !== requester && (r.status === "failed" || r.status === "canceled")) {
+      // Someone else's message, held behind a private draft, ended unfinished: they learn that, not the run. The
+      // requester's own has its draft card; nobody reads the agent as still working.
+      rec.interruptedBy = [...(rec.interruptedBy ?? []), r.agentId];
     }
   }
   return out;
@@ -317,6 +334,8 @@ export async function forgetMessageText(q: Db | Tx, msg: { id: string; workspace
     .update(schema.routineExecutions)
     .set({ summary: null })
     .where(eq(schema.routineExecutions.messageId, msg.id));
+  // A run started from it summed it up in its title.
+  await q.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
   return q
     .update(schema.notifications)
     .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
