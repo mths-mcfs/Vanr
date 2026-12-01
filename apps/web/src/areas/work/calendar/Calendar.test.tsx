@@ -141,6 +141,7 @@ describe("the week", () => {
 
   test("someone who didn't add an event and isn't in it sees it without a delete", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_iris" });
+    await screen.findByRole("region", { name: /^Thursday/ });
     await app.user.click(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ }));
     const open = within(await screen.findByRole("dialog", { name: "Print run review" }));
     expect(open.getByText("Press room")).toBeDefined();
@@ -364,6 +365,7 @@ describe("views, who, and moving things", () => {
 
   test("a drag from a screen that saw a single event doesn't move the series it became", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
     const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
     const seen = app.server.work.events.find((event) => event.id === "evt_review");
     if (seen !== undefined) seen.rule = { freq: "daily", timezone: "UTC" };
@@ -379,6 +381,7 @@ describe("views, who, and moving things", () => {
 
   test("an event dragged to another day keeps its time, and Undo puts it back", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
     const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
     expect(review.getAttribute("draggable")).toBe("true");
     const dataTransfer = { setData: () => undefined, getData: () => "evt_review", effectAllowed: "" };
@@ -611,6 +614,7 @@ describe("connecting calendars", () => {
 
   test("an event is renamed, set to an exact time, given notes and a place from its dialog", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
     await app.user.click(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ }));
     const open = within(await screen.findByRole("dialog", { name: "Print run review" }));
     await app.user.click(open.getByRole("button", { name: "Edit event" }));

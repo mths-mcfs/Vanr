@@ -1023,7 +1023,7 @@
     margin: 0;
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
-    font-weight: 600;
+    font-weight: var(--vr-weight-medium);
     color: var(--vr-fg-muted);
   }
 
