@@ -24,8 +24,8 @@ import {
   type E2BSdk,
   e2bNetwork,
   ScreenActionError,
-  screenCommand,
   SHOT_MAX,
+  screenCommand,
   screenProblem,
   shellQuote,
 } from "./cloud-provider";

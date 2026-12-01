@@ -101,16 +101,24 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
       previous && previous !== runnerId ? [agentId] : [],
     );
     // The runner and the cloud flag change under the same lock: two target changes at once can't leave both.
-    if ((runnerId || cloud) && agent)
-      await tx
-        .insert(agentEnvironments)
-        .values({ agentId, workspaceId: agent.workspaceId, status: "running", cloud, lastUsedAt: deps.now() })
-        .onConflictDoUpdate({
-          target: agentEnvironments.agentId,
-          // A new target starts clean: a person's stop of the old one doesn't hold it.
-          set: { status: "running", cloud, stoppedBy: null, updatedAt: deps.now() },
-        });
-    else
+    if ((runnerId || cloud) && agent) {
+      // The same runner again (a retry of a swap whose cloud cleanup failed) keeps its state: a stop holds.
+      if (cloud || runnerId !== previous)
+        await tx
+          .insert(agentEnvironments)
+          .values({
+            agentId,
+            workspaceId: agent.workspaceId,
+            status: "running",
+            cloud,
+            lastUsedAt: deps.now(),
+          })
+          .onConflictDoUpdate({
+            target: agentEnvironments.agentId,
+            // A new target starts clean: a person's stop of the old one doesn't hold it.
+            set: { status: "running", cloud, stoppedBy: null, updatedAt: deps.now() },
+          });
+    } else
       await tx
         .update(agentEnvironments)
         .set({ cloud: false, updatedAt: deps.now() })

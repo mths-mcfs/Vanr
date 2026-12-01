@@ -751,6 +751,48 @@ describe("the cloud environment, review attacks", () => {
   );
 
   test(
+    "round 10: retrying a swap to a runner whose cloud cleanup failed keeps a person's stop",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      await exec(t, "true");
+      const id = await machineOf(t.lia.id);
+      const runnerId = newId("run");
+      await server.deps.db.insert(schema.runners).values({
+        id: runnerId,
+        workspaceId: t.workspaceId,
+        name: "ana-laptop",
+        tokenHash: newId("h"),
+        storeKey: "k",
+        pairedByUserId: t.ana.user.id,
+        executors: [],
+        access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+        cli: {},
+      });
+      const swap = () => call(t.ana, "PUT", `${t.env}/target`, { runnerId });
+      cloud.refusing.add("kill");
+      try {
+        expect((await swap()).status).toBe(502);
+      } finally {
+        cloud.refusing.delete("kill");
+      }
+      expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200);
+      expect((await swap()).status).toBe(200);
+      expect(cloud.log).toContain(`kill ${id}`);
+      const [state] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect({ status: state?.status, stopped: state?.stoppedBy === t.ana.user.id }).toEqual({
+        status: "stopped",
+        stopped: true,
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a deny rule on the machine's folder also refuses the same path written relative",
     async () => {
       const t = await setup();
