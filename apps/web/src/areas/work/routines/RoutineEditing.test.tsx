@@ -1,0 +1,461 @@
+import { describe, expect, test } from "bun:test";
+
+process.env.TZ = "UTC";
+
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { newServer, renderApp } from "../../../../test/app.tsx";
+import { RUNNING_REFRESH_MS } from "./Routines.tsx";
+
+const ROUTINES = "/workspace/workspace_birchwood/routines";
+const card = (name: string) => within(screen.getByRole("article", { name }));
+
+async function openEditor(app: Awaited<ReturnType<typeof renderApp>>, name: string) {
+  await screen.findByRole("article", { name });
+  await app.user.click(card(name).getByRole("button", { name: "Edit" }));
+  return within(await screen.findByRole("dialog", { name: `Edit ${name}` }));
+}
+type Dialog = Awaited<ReturnType<typeof openEditor>>;
+
+describe("editing a routine", () => {
+  test("a saved draft leaves what runs alone; publishing makes it the next version", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const digest = () => app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    let dialog = await openEditor(app, "Morning digest");
+    const instruction = dialog.getByRole("textbox", { name: "Instruction" });
+    await app.user.clear(instruction);
+    await app.user.type(instruction, "Sum up the print queue and the paper left.");
+    // The schedule it had stays when no new one is written.
+    expect(dialog.getByText("Now: Every day at 09:00. Write a new schedule to replace it.")).toBeDefined();
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    expect(await screen.findByText("Draft of Morning digest saved")).toBeDefined();
+    expect(digest()?.prompt).toBe("Sum up yesterday's print queue.");
+    expect(digest()?.version).toBe(1);
+    expect(digest()?.draft?.prompt).toBe("Sum up the print queue and the paper left.");
+    expect(await card("Morning digest").findByText("Draft")).toBeDefined();
+
+    dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getByText(/^Editing a draft over version 1\./)).toBeDefined();
+    expect((dialog.getByRole("textbox", { name: "Instruction" }) as HTMLTextAreaElement).value).toBe(
+      "Sum up the print queue and the paper left.",
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
+    expect(digest()?.version).toBe(2);
+    expect(digest()?.prompt).toBe("Sum up the print queue and the paper left.");
+    expect(digest()?.draft).toBeNull();
+    expect(digest()?.triggers).toEqual([
+      { kind: "schedule", rule: { freq: "daily", times: ["09:00"], timezone: "UTC" } },
+    ]);
+    // Each request says what the editor opened; publishing clears that draft in the same request.
+    const saved = app.server.calls.find((call) => call.method === "saveRoutineDraft");
+    expect([saved?.params.version, saved?.params.draftRevision]).toEqual([1, null]);
+    const publish = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect(publish?.params.version).toBe(1);
+    expect(publish?.params.draftRevision).toBeString();
+    expect(app.server.calls.some((call) => call.method === "discardRoutineDraft")).toBe(false);
+    await waitFor(() => expect(card("Morning digest").queryByText("Draft") === null).toBe(true));
+  });
+
+  test("a publication made in between isn't overwritten: the editor says to open it again", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) digest.version = 2;
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(
+      await dialog.findByText(
+        "Someone published this routine while you were editing. Close and open it again.",
+      ),
+    ).toBeDefined();
+    expect(digest?.name).toBe("Morning digest");
+  });
+
+  test("a draft saved from an editor opened before a publication is refused, not based on the newer one", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) digest.version = 2;
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    expect(
+      await dialog.findByText(
+        "Someone published this routine while you were editing. Close and open it again.",
+      ),
+    ).toBeDefined();
+    expect(digest?.draft).toBeNull();
+  });
+
+  test("a draft is discarded without touching what's published", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined)
+      digest.draft = {
+        ...digest,
+        prompt: "Something else.",
+        updatedAt: "2026-11-14T10:00:00.000Z",
+        updatedBy: "usr_ana",
+        baseVersion: 1,
+        revision: "rdr_1",
+      };
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByRole("button", { name: "Discard draft" }));
+    expect(await screen.findByText("Draft of Morning digest discarded")).toBeDefined();
+    expect(digest?.draft).toBeNull();
+    expect(digest?.prompt).toBe("Sum up yesterday's print queue.");
+    expect(digest?.version).toBe(1);
+  });
+
+  test("an event trigger carries its filter, and a second schedule or inbox isn't offered", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
+    const rows = () => dialog.getAllByRole("listitem");
+    const second = within(rows()[1] as HTMLElement);
+    await app.user.click(second.getByRole("combobox", { name: "Runs" }));
+    expect(screen.queryByRole("option", { name: "On a schedule" }) === null).toBe(true);
+    await app.user.click(await screen.findByRole("option", { name: "When something happens" }));
+    await app.user.click(second.getByRole("combobox", { name: "Only when done by" }));
+    await app.user.click(await screen.findByRole("option", { name: "Jonas Lind" }));
+    await app.user.type(second.getByRole("textbox", { name: "Only with one of the labels" }), "bug, urgent");
+    await app.user.type(
+      second.getByRole("textbox", { name: "Only when the title or text matches" }),
+      "paper",
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect((sent?.params.triggers as unknown[] | undefined)?.[1]).toEqual({
+      kind: "event",
+      event: "issue.created",
+      filter: { authors: ["person:usr_jonas"], labels: ["bug", "urgent"], match: "paper" },
+    });
+    expect(
+      await card("Morning digest").findByText("Every day at 09:00; When an issue is opened, filtered"),
+    ).toBeDefined();
+  });
+
+  test("an edit keeps what the form doesn't change: several authors, a debate target", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const event = {
+      kind: "event" as const,
+      event: "issue.created",
+      filter: { authors: ["person:usr_jonas", "person:usr_iris"] },
+    };
+    const target = { kind: "debate" as const, agentIds: ["agt_scout", "agt_tally"], roundLimit: 3 };
+    if (digest !== undefined) {
+      digest.triggers = [event];
+      digest.trigger = event;
+      digest.target = target;
+    }
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getAllByText("Jonas Lind, Íris Valença").length).toBeGreaterThan(0);
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest! published as version 2")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect(sent?.params.triggers).toEqual([event]);
+    expect(sent?.params.target).toEqual(target);
+  });
+
+  test("a debate target stays the one the editor opened after the list reads a new one", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const target = { kind: "debate" as const, agentIds: ["agt_scout", "agt_tally"], roundLimit: 3 };
+    if (digest !== undefined) digest.target = target;
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    if (digest !== undefined) digest.target = { kind: "file" };
+    await act(() => app.runtime.queryClient.invalidateQueries());
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "listRoutines").length).toBeGreaterThan(1),
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    expect(await screen.findByText("Draft of Morning digest saved")).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "saveRoutineDraft")?.params.target).toEqual(
+      target,
+    );
+  });
+
+  test("a version published while the editor is open isn't overwritten after the list reads it", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) digest.version = 2;
+    await act(() => app.runtime.queryClient.invalidateQueries());
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "listRoutines").length).toBeGreaterThan(1),
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(
+      await dialog.findByText(
+        "Someone published this routine while you were editing. Close and open it again.",
+      ),
+    ).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "updateRoutine")?.params.version).toBe(1);
+  });
+
+  test("up to 8 triggers, and the last one can't be removed", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.queryByRole("button", { name: "Remove this trigger" }) === null).toBe(true);
+    for (let added = 1; added < 8; added++) {
+      await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
+    }
+    expect(dialog.getAllByRole("combobox", { name: "Runs" }).length).toBe(8);
+    expect(dialog.queryByRole("button", { name: "Add a trigger" }) === null).toBe(true);
+  });
+
+  test("a routine that writes a document can't ask before it writes", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByText("Limits"));
+    const review = dialog.getByRole("checkbox", { name: "Ask me before it writes anything" });
+    expect(review.hasAttribute("disabled")).toBe(false);
+    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    await app.user.click(await screen.findByRole("option", { name: "As a document in Files" }));
+    expect(review.hasAttribute("disabled")).toBe(true);
+    expect(
+      dialog.getByText("A routine that writes a document or opens a debate can't ask first."),
+    ).toBeDefined();
+  });
+
+  test("a member who only reads a routine has no way to edit or test it", async () => {
+    await renderApp({ path: ROUTINES, signedInAs: "usr_iris" });
+    await screen.findByRole("article", { name: "Invoice watcher" });
+    expect(card("Invoice watcher").queryByRole("button", { name: "Edit" }) === null).toBe(true);
+    expect(card("Invoice watcher").queryByRole("button", { name: "Test" }) === null).toBe(true);
+  });
+});
+
+describe("testing, replaying and restoring", () => {
+  test("a test shows what it would do and leaves the routine as it was", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    await screen.findByRole("article", { name: "Morning digest" });
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const lastRun = digest?.lastRun;
+    await app.user.click(card("Morning digest").getByRole("button", { name: "Test" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Test Morning digest" }));
+    // Without a draft there's only what's published to test.
+    expect(dialog.queryByRole("radiogroup") === null).toBe(true);
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "An example of what the trigger would bring" }),
+      "Paper: 2",
+    );
+    const start = dialog.getByRole("button", { name: "Start the test" });
+    fireEvent.click(start);
+    fireEvent.click(start);
+    expect(await screen.findByText("Test of Morning digest started")).toBeDefined();
+    const runs = within(await card("Morning digest").findByRole("list", { name: "Recent runs" }));
+    expect(runs.getByText("Test")).toBeDefined();
+    expect(runs.getByText("Would do")).toBeDefined();
+    expect(runs.getByText("would go ahead")).toBeDefined();
+    const sent = app.server.calls.filter((call) => call.method === "testRoutine");
+    expect(new Set(sent.map((call) => call.params.key)).size).toBe(1);
+    expect(sent[0]?.params.sample).toBe("Paper: 2");
+    expect(app.server.work.runs.filter((run) => run.trigger === "test").length).toBe(1);
+    expect(digest?.version).toBe(1);
+    expect(digest?.lastRun).toEqual(lastRun ?? null);
+  });
+
+  test("with a draft, the test picks the draft or what's published", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined)
+      digest.draft = {
+        ...digest,
+        updatedAt: "2026-11-14T10:00:00.000Z",
+        updatedBy: "usr_ana",
+        baseVersion: 1,
+        revision: "rdr_1",
+      };
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    await screen.findByRole("article", { name: "Morning digest" });
+    await app.user.click(card("Morning digest").getByRole("button", { name: "Test" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Test Morning digest" }));
+    await app.user.click(dialog.getByRole("radio", { name: "The published version" }));
+    await app.user.click(dialog.getByRole("button", { name: "Start the test" }));
+    await screen.findByText("Test of Morning digest started");
+    expect(app.server.calls.find((call) => call.method === "testRoutine")?.params.draft).toBe(false);
+  });
+
+  test("a real run is replayed; a test run isn't offered for replay", async () => {
+    const server = newServer();
+    server.work.runs.unshift({
+      ...(server.work.runs[0] as (typeof server.work.runs)[number]),
+      id: "rrun_test",
+      trigger: "test",
+      wouldDo: [],
+    });
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    await screen.findByRole("article", { name: "Morning digest" });
+    await app.user.click(card("Morning digest").getByRole("button", { name: "Details of Morning digest" }));
+    const runs = within(await card("Morning digest").findByRole("list", { name: "Recent runs" }));
+    expect(runs.getAllByRole("button", { name: "Replay" }).length).toBe(1);
+    await app.user.click(runs.getByRole("button", { name: "Replay" }));
+    expect(await screen.findByText("Replay of Morning digest started")).toBeDefined();
+    const replayed = app.server.work.runs.find((run) => run.trigger === "replay");
+    expect(replayed?.replayOf).toBe("rrun_1");
+  });
+
+  test("an older version is restored as a new one, after confirming", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    const instruction = dialog.getByRole("textbox", { name: "Instruction" });
+    await app.user.clear(instruction);
+    await app.user.type(instruction, "Changed.");
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    await screen.findByText("Morning digest published as version 2");
+    await app.user.click(card("Morning digest").getByRole("button", { name: "Details of Morning digest" }));
+    const versions = within(await card("Morning digest").findByRole("list", { name: "Versions" }));
+    expect(versions.getByText("Running now")).toBeDefined();
+    expect(versions.queryByRole("button", { name: "Restore version 2" }) === null).toBe(true);
+    await app.user.click(versions.getByRole("button", { name: "Restore version 1" }));
+    const confirm = within(await screen.findByRole("alertdialog", { name: "Restore version 1?" }));
+    await app.user.click(confirm.getByRole("button", { name: "Restore version 1" }));
+    expect(await screen.findByText("Morning digest restored as version 3")).toBeDefined();
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    expect([digest?.version, digest?.prompt]).toEqual([3, "Sum up yesterday's print queue."]);
+    expect(await versions.findByText("Restored from version 1")).toBeDefined();
+  });
+
+  test("the run history reads again while a run is going, until it ends", async () => {
+    const server = newServer();
+    const first = server.work.runs[0] as (typeof server.work.runs)[number];
+    first.status = "running";
+    first.finishedAt = null;
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    await screen.findByRole("article", { name: "Morning digest" });
+    await app.user.click(card("Morning digest").getByRole("button", { name: "Details of Morning digest" }));
+    const runs = within(await card("Morning digest").findByRole("list", { name: "Recent runs" }));
+    expect(runs.getByText("Running")).toBeDefined();
+    const reads = () => app.server.calls.filter((call) => call.method === "listRoutineRuns").length;
+    const before = reads();
+    first.status = "ok";
+    first.finishedAt = "2026-11-14T09:01:00.000Z";
+    await waitFor(() => expect(runs.getByText("Done")).toBeDefined(), { timeout: RUNNING_REFRESH_MS * 2 });
+    const settled = reads();
+    expect(settled).toBeGreaterThan(before);
+    // Once it ended, the history stops reading on its own.
+    await new Promise((done) => setTimeout(done, RUNNING_REFRESH_MS + 500));
+    expect(reads()).toBe(settled);
+  }, 20_000);
+
+  test("a name-only edit sends each event filter field back exactly as it was saved", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const trigger = {
+      kind: "event" as const,
+      event: "issue.created",
+      filter: { labels: ["purchases, urgent"], match: " paper " },
+    };
+    if (digest !== undefined) digest.triggers = [trigger];
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    await waitFor(() =>
+      expect(app.server.calls.some((call) => call.method === "saveRoutineDraft")).toBe(true),
+    );
+    const saved = app.server.calls.find((call) => call.method === "saveRoutineDraft");
+    expect(saved?.params.triggers).toEqual([trigger]);
+  });
+
+  /** Ana's draft renamed version 1; someone else then published up to `latest`, each with a new instruction. */
+  const overtakenDraft = (latest: number) => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const first = server.work.versions.find((each) => each.routineId === "rtn_digest");
+    if (digest !== undefined && first?.content) {
+      digest.draft = {
+        ...digest,
+        name: "My name",
+        updatedAt: "2026-11-14T10:00:00.000Z",
+        updatedBy: "usr_ana",
+        baseVersion: 1,
+        revision: "rdr_1",
+      };
+      for (let n = 2; n <= latest; n++)
+        server.work.versions.push({
+          ...first,
+          n,
+          content: { ...first.content, prompt: `Someone else's v${n}.` },
+        });
+      digest.version = latest;
+      digest.prompt = `Someone else's v${latest}.`;
+    }
+    return { server, digest };
+  };
+
+  /** Types an instruction the draft's base didn't have, keeps the draft and publishes over `latest`. */
+  const keepAndPublish = async (
+    app: Awaited<ReturnType<typeof renderApp>>,
+    dialog: Dialog,
+    latest: number,
+  ) => {
+    expect(dialog.queryByText(/Both changed/) === null).toBe(true);
+    // The draft only renamed it; the instruction typed now would replace the newest version's.
+    const instruction = dialog.getByRole("textbox", { name: "Instruction" });
+    await app.user.clear(instruction);
+    await app.user.type(instruction, "My draft.");
+    expect(await dialog.findByText(/Both changed Instruction: keeping applies the draft's\.$/)).toBeDefined();
+    expect((dialog.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
+    await app.user.click(dialog.getByRole("button", { name: "Keep my draft" }));
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText(`My name published as version ${latest + 1}`)).toBeDefined();
+  };
+
+  test("an overtaken draft is kept only once its base is read, naming what the open form would replace", async () => {
+    const { server, digest } = overtakenDraft(2);
+    const held = server.hold("getRoutineVersion");
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getByText(/^Version 2 was published after this draft/)).toBeDefined();
+    const keep = () => dialog.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement;
+    expect(keep().disabled).toBe(true);
+    held.release();
+    await waitFor(() => expect(keep().disabled).toBe(false));
+    await keepAndPublish(app, dialog, 2);
+    expect([digest?.prompt, digest?.draft]).toEqual(["My draft.", null]);
+  });
+
+  test("a draft whose base is older than the newest 100 versions still names the conflict", async () => {
+    const { server, digest } = overtakenDraft(101);
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getByText(/^Version 101 was published after this draft/)).toBeDefined();
+    await waitFor(() =>
+      expect((dialog.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+    await keepAndPublish(app, dialog, 101);
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect([sent?.params.version, digest?.prompt, digest?.draft]).toEqual([101, "My draft.", null]);
+  });
+
+  test("a restore goes over the version its confirmation opened on", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const digest = app.server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    await screen.findByText("Morning digest! published as version 2");
+    await app.user.click(card("Morning digest!").getByRole("button", { name: "Details of Morning digest!" }));
+    const versions = within(await card("Morning digest!").findByRole("list", { name: "Versions" }));
+    await app.user.click(versions.getByRole("button", { name: "Restore version 1" }));
+    const confirm = within(await screen.findByRole("alertdialog", { name: "Restore version 1?" }));
+    // Someone publishes version 3 while the confirmation is open, and the list reads it.
+    if (digest !== undefined) digest.version = 3;
+    await act(() => app.runtime.queryClient.invalidateQueries());
+    await app.user.click(confirm.getByRole("button", { name: "Restore version 1" }));
+    await waitFor(() =>
+      expect(app.server.calls.some((call) => call.method === "restoreRoutineVersion")).toBe(true),
+    );
+    const sent = app.server.calls.find((call) => call.method === "restoreRoutineVersion");
+    expect([Number(sent?.params.version), digest?.version]).toEqual([2, 3]);
+  });
+});

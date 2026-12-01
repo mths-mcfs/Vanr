@@ -1,30 +1,40 @@
-// Routines: list, create, edit, pause, run now, history, duplicate, delete, understand schedule phrases ("every
-// Monday at 9am"), the webhook's secret and the public (signed) webhook that fires the routine from outside.
+// Routines: list, create, edit and publish (a new version), the draft, test, replay, the versions, pause, run now,
+// history, duplicate, delete, understand schedule phrases ("every Monday at 9am"), the webhook's secret and the
+// public (signed) webhook that fires the routine from outside.
 import type {
+  ActorRef,
   DescribeRuleBody,
   ParseRuleBody,
   ParseScheduleBody,
   RecurrenceRule,
   Routine,
+  RoutineContent,
+  RoutineDraftBody,
   RoutineDuplicateBody,
   RoutineEstimate,
+  RoutineFields,
   RoutineInput,
+  RoutinePatch,
+  RoutinePolicy,
   RoutineRun,
   RoutineRunBody,
+  RoutineStarted,
   RoutineTarget,
+  RoutineTestBody,
   RoutineTrigger,
+  RoutineVersion,
+  RoutineVersions,
   RoutineWebhookResult,
   RoutineWebhookSecret,
   RuleInfo,
   ScheduleParse,
 } from "@vanr/contract";
-import { can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, nextRuns, validateRule } from "@vanr/engine/recurrence";
 import { describeRule, parseRulePhrase, parseSchedulePhrase, upcoming } from "@vanr/engine/recurrence-text";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AgentRow, agentInWorkspace, seesSpend } from "../agents";
@@ -40,26 +50,40 @@ import {
 import { errorBody, forbidden, HttpError, notFound, param, readJson } from "../http";
 import { mailAccountById, mailboxesOf } from "../integrations/mail";
 import {
-  anchorOf,
+  canEditRoutine,
   canSeeRoutine,
   checkRule,
+  contentOf,
   contextChars,
+  DEFAULT_POLICY,
+  draftOf,
   fileRoutineSystem,
-  nextRunFor,
-  policyOf,
+  hasWebhook,
+  insertRoutine,
+  listedVersionOf,
+  patternProblem,
   policySchema,
+  type RoutineEdit,
   type RoutineRow,
+  readsContent,
+  rebased,
   registerFire,
   routineById,
   ruleSchema,
+  sameTriggers,
+  saveDraft,
+  saveRoutine,
   startRoutineRun,
   targetOf,
   targetSchema,
   toRoutine,
   toRoutines,
   toRun,
-  triggerOf,
   triggerSchema,
+  triggersOf,
+  triggersSchema,
+  versionOf,
+  versionsOf,
   visibleRunsSql,
   webhookUrl,
 } from "../routines";
@@ -80,12 +104,40 @@ const routineFields = {
   agentId: z.string().min(1),
   prompt: z.string().trim().min(1).max(10_000),
   target: targetSchema,
-  trigger: triggerSchema,
+  /** One trigger: the same as `triggers: [trigger]`. */
+  trigger: triggerSchema.optional(),
+  triggers: triggersSchema.optional(),
   policy: policySchema.optional(),
-  active: z.boolean().optional(),
 };
-const routineInput = z.object(routineFields).strict() satisfies z.ZodType<RoutineInput>;
-const routinePatch = z.object(routineFields).partial().strict() satisfies z.ZodType<Partial<RoutineInput>>;
+const routineInput = z
+  .object({ ...routineFields, active: z.boolean().optional() })
+  .strict() satisfies z.ZodType<RoutineInput>;
+const routinePatch = z
+  .object({
+    ...routineFields,
+    active: z.boolean().optional(),
+    version: z.number().int().min(1).optional(),
+    draftRevision: z.string().optional(),
+  })
+  .partial()
+  .strict() satisfies z.ZodType<RoutinePatch>;
+const draftBody = z
+  .object({ ...routineFields, version: z.number().int().min(1), draftRevision: z.string().nullable() })
+  .partial()
+  .strict() satisfies z.ZodType<RoutineDraftBody>;
+const testBody = z
+  .object({
+    key: z.string().trim().min(1).max(200).optional(),
+    sample: z.string().max(10_000).optional(),
+    draft: z.boolean().optional(),
+  })
+  .strict() satisfies z.ZodType<RoutineTestBody>;
+const replayBody = z.object({ key: z.string().trim().min(1).max(200).optional() }).strict();
+
+const triggersFrom = (input: { trigger?: RoutineTrigger; triggers?: RoutineTrigger[] }) =>
+  input.triggers ?? (input.trigger ? [input.trigger] : null);
+
+const personOf = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const runBody = z
   .object({ key: z.string().trim().min(1).max(200).optional() })
   .strict() satisfies z.ZodType<RoutineRunBody>;
@@ -135,33 +187,35 @@ function webhookSealer(deps: AppDeps): Sealer {
 }
 
 /**
- * Turning on needs a next time: a "once" that already passed and a series that ended (`until`, `count`) would stay
- * on without ever running. Event, email and webhook have no time.
- */
-function nextRunToActivate(trigger: RoutineTrigger, now: Date, anchor: Date): Date | null {
-  if (trigger.kind !== "schedule" && trigger.kind !== "once") return null;
-  const next = nextRunFor(trigger, now, anchor);
-  if (!next)
-    throw trigger.kind === "once"
-      ? new HttpError(400, "rule.past", "That time has passed", { code: "rule.past" })
-      : new HttpError(400, "rule.ended", "This schedule has no more runs", { code: "rule.ended" });
-  return next;
-}
-
-/**
- * Checks what only the server knows: the agent, the channel, the rule and the time. `askedBy` is whom the routine
- * runs for (its creator): a debate it opens is asked by that person.
+ * Checks what only the server knows: the agent, the channel, the rule, the time, the inbox and each trigger's
+ * filter. `askedBy` is whom the routine runs for (its creator): a debate it opens is asked by that person. With the
+ * routine as it was (`current`), a trigger already published isn't checked again: a "once" that already ran stays
+ * editable.
  */
 async function checkInput(
   deps: AppDeps,
   me: WorkspaceMember,
-  input: { agentId: string; target: RoutineTarget; trigger: RoutineTrigger },
+  input: {
+    agentId: string;
+    target: RoutineTarget;
+    triggers: RoutineTrigger[];
+    policy?: Partial<RoutinePolicy>;
+  },
   askedBy: string,
+  current?: RoutineRow,
 ) {
+  // Review mode holds the writes the agent makes through a tool. A file and a debate don't go through a tool (the
+  // routine saves the result): the mode would have nothing to hold, so it isn't accepted.
+  if (input.policy?.review && (input.target.kind === "file" || input.target.kind === "debate"))
+    throw new HttpError(
+      400,
+      "routine.review_target",
+      "Review mode only works for routines that answer in a conversation",
+    );
   const agent = await agentInWorkspace(deps.db, me.workspaceId, input.agentId);
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(deps.db, agent, me.userId);
-  const { target, trigger } = input;
+  const { target } = input;
   if (target.kind === "channel") {
     await writableChannel(deps.db, {
       workspaceId: me.workspaceId,
@@ -192,6 +246,22 @@ async function checkInput(
     }
     await requirePlanOwners(deps.db, table, askedBy);
   }
+  const kept = current ? triggersOf(current) : [];
+  // A kept inbox is checked again for a new agent: it reads the mailbox as the agent.
+  const newAgent = current !== undefined && current.agentId !== input.agentId;
+  for (const trigger of input.triggers)
+    if (!kept.some((k) => sameTriggers([k], [trigger])) || (newAgent && trigger.kind === "email"))
+      await checkTrigger(deps, me, agent, trigger);
+}
+
+async function checkTrigger(deps: AppDeps, me: WorkspaceMember, agent: AgentRow, trigger: RoutineTrigger) {
+  if (trigger.kind === "event" && trigger.filter?.match) {
+    const problem = await patternProblem(deps.db, trigger.filter.match);
+    if (problem)
+      throw new HttpError(400, problem, "The filter expression can't be used", {
+        pattern: trigger.filter.match,
+      });
+  }
   if (trigger.kind === "schedule") checkRule(trigger.rule);
   if (trigger.kind === "once") {
     if (!isTimezone(trigger.timezone)) throw new HttpError(400, "rule.timezone", "Unknown time zone");
@@ -218,8 +288,7 @@ async function checkInput(
 
 /** Only whoever created the routine or an admin changes it. */
 function requireEditor(me: WorkspaceMember, row: RoutineRow) {
-  if (row.createdBy !== me.userId && !can(me.role, "configure"))
-    throw forbidden("Only who created the routine or an admin can change it");
+  if (!canEditRoutine(me, row)) throw forbidden("Only who created the routine or an admin can change it");
 }
 
 /** The routine, if the person may see it (otherwise 404, the same as one that doesn't exist). */
@@ -235,6 +304,95 @@ const defaultName = (prompt: string) => {
   const line = prompt.split("\n")[0]?.trim() ?? "";
   return line.length > 60 ? `${line.slice(0, 59)}…` : line || "Routine";
 };
+
+const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineContent => ({
+  name: patch.name !== undefined ? patch.name || defaultName(patch.prompt ?? base.prompt) : base.name,
+  prompt: patch.prompt ?? base.prompt,
+  agentId: patch.agentId ?? base.agentId,
+  target: patch.target ?? base.target,
+  triggers: triggersFrom(patch) ?? base.triggers,
+  policy: patch.policy ? { ...base.policy, ...patch.policy } : base.policy,
+});
+
+function draftContent(row: RoutineRow): RoutineContent | null {
+  const d = draftOf(row);
+  if (!d) return null;
+  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, revision: _rev, ...content } = d;
+  return content;
+}
+
+const changed = () =>
+  new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
+
+/** A5: an editor who can't read the draft (where it answers) can't test, save over, publish or discard it. */
+async function draftHidden(deps: AppDeps, me: WorkspaceMember, row: RoutineRow): Promise<boolean> {
+  const d = draftOf(row);
+  return !!d && !(await readsContent(deps, me, row, d.target));
+}
+
+async function requireReadableDraft(deps: AppDeps, me: WorkspaceMember, row: RoutineRow) {
+  if (await draftHidden(deps, me, row))
+    throw new HttpError(409, "routine.draft_hidden", "Someone else is editing a draft of this routine");
+}
+
+/**
+ * The one way to change a routine's draft (save it, publish with it, discard it) and to publish or restore: in one
+ * transaction under the routine's row lock (a fire claiming it and another edit wait), it reads the routine and
+ * its draft, checks that the caller still sees the routine, reads the draft it touches (A5) and is on the version
+ * and draft revision it opened, and only then writes. `kept` carries a draft kept over a newer version (E13).
+ */
+async function lockedEdit(
+  c: Ctx,
+  /** What the screen opened (the version, the draft revision or null); `draft`: this edit writes or clears it. */
+  opened: { version?: number | undefined; draftRevision?: string | null | undefined; draft: boolean },
+  write: (
+    scoped: AppDeps,
+    row: RoutineRow,
+    me: WorkspaceMember,
+    kept: (content: RoutineContent) => RoutineContent,
+  ) => Promise<RoutineRow>,
+) {
+  const me = requireMember(c);
+  const deps = c.get("deps");
+  await routineOf(c, me, { edit: true });
+  const updated = await deps.db.transaction(async (tx) => {
+    const scoped = { ...deps, db: tx };
+    const [row] = await tx
+      .select()
+      .from(routines)
+      .where(and(eq(routines.id, param(c, "routineId")), eq(routines.workspaceId, me.workspaceId)))
+      .for("no key update");
+    if (!row || !(await canSeeRoutine(scoped, me, row))) throw notFound("Routine not found");
+    requireEditor(me, row);
+    if (opened.draft) await requireReadableDraft(scoped, me, row);
+    if (opened.version !== undefined && opened.version !== row.version) throw changed();
+    if (opened.draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== opened.draftRevision)
+      throw changed();
+    // The screen keeps a draft over the version it now knows of: only what the draft changed from its base goes.
+    const d = draftOf(row);
+    const base =
+      opened.draft && d && d.baseVersion !== row.version && opened.version === row.version
+        ? await versionOf(tx, row, d.baseVersion)
+        : null;
+    return write(scoped, row, me, (content) => (base ? rebased(base, content, contentOf(row)) : content));
+  });
+  return c.json<Routine>(await toRoutine(deps, me, updated));
+}
+
+/**
+ * Publishes a draft (with what a PATCH changed over it) or restores a version: the whole content is checked, and
+ * only triggers different from the published ones start the series again.
+ */
+async function publish(
+  scoped: AppDeps,
+  row: RoutineRow,
+  me: WorkspaceMember,
+  edit: Omit<RoutineEdit, "restart">,
+) {
+  await checkInput(scoped, me, edit.content, row.createdBy, row);
+  const restart = !sameTriggers(edit.content.triggers, triggersOf(row));
+  return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
+}
 
 function ruleInfo(rule: RecurrenceRule | null, now: Date): RuleInfo {
   if (!rule)
@@ -285,95 +443,183 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const input = await readJson(c, routineInput);
-    await checkInput(deps, me, input, me.userId);
-    const now = deps.now();
+    const triggers = triggersFrom(input);
+    if (!triggers) throw new HttpError(400, "routine.no_trigger", "Give the routine a trigger");
+    await checkInput(deps, me, { ...input, triggers }, me.userId);
     // It starts paused: turning it on is an explicit action (`active: true` here, or the switch later).
-    const active = input.active === true;
-    const [row] = await deps.db
-      .insert(routines)
-      .values({
-        id: newId("rtn"),
-        workspaceId: me.workspaceId,
+    const row = await insertRoutine(deps, {
+      workspaceId: me.workspaceId,
+      content: {
         name: input.name || defaultName(input.prompt),
         prompt: input.prompt,
         agentId: input.agentId,
         target: input.target,
-        trigger: input.trigger,
-        policy: input.policy ?? {},
-        active,
-        nextFireAt: active ? nextRunToActivate(input.trigger, now, now) : null,
-        hookId: input.trigger.kind === "webhook" ? newId("hook") : null,
-        createdBy: me.userId,
-        createdAt: now,
-      })
-      .returning();
-    if (!row) throw new Error("routine insert failed");
+        triggers,
+        policy: { ...DEFAULT_POLICY, ...input.policy },
+      },
+      active: input.active === true,
+      createdBy: me.userId,
+      author: personOf(me),
+    });
     return c.json<Routine>(await toRoutine(deps, me, row), 201);
   });
 
-  // One PATCH pauses/resumes and edits (only the fields that came). It reads, decides and writes under the
-  // routine's row lock: a fire claiming the routine at the same time waits, and so does another edit.
+  // One PATCH pauses/resumes and edits (only the fields that came). New content publishes a new version; the
+  // draft stays, unless the screen publishes from the draft it opened (`draftRevision`): then it goes in the same
+  // locked write, not in a second request a save could slip into.
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
-    const me = requireMember(c);
-    const deps = c.get("deps");
-    const id = param(c, "routineId");
-    await routineOf(c, me, { edit: true });
-    const patch = await readJson(c, routinePatch);
-    const updated = await deps.db.transaction(async (tx) => {
-      const scoped = { ...deps, db: tx };
-      const [row] = await tx
-        .select()
-        .from(routines)
-        .where(and(eq(routines.id, id), eq(routines.workspaceId, me.workspaceId)))
-        .for("no key update");
-      if (!row) throw notFound("Routine not found");
-      requireEditor(me, row);
-      const before = triggerOf(row);
-      const next = {
-        agentId: patch.agentId ?? row.agentId,
-        target: patch.target ?? targetOf(row),
-        trigger: patch.trigger ?? before,
-      };
-      if (patch.agentId || patch.target || patch.trigger) await checkInput(scoped, me, next, row.createdBy);
-      const active = patch.active ?? row.active;
-      const turnedOn = patch.active === true && !row.active;
-      const scheduleChanged = !!patch.trigger || turnedOn;
-      const triggerChanged = JSON.stringify(next.trigger) !== JSON.stringify(before);
-      // A trigger sent again starts the series again (the `count` restarts from here).
-      const anchor = patch.trigger ? deps.now() : anchorOf(row);
-      // Turning on again (or changing the time of one that is on) without a next time is an error, not a routine
-      // left on and stopped.
-      const nextFireAt =
-        scheduleChanged && active ? nextRunToActivate(next.trigger, deps.now(), anchor) : null;
-      const [saved] = await tx
+    const { version, draftRevision, active, ...fields } = await readJson(c, routinePatch);
+    const draft = draftRevision !== undefined;
+    // Publishing the draft it opened needs the version it opened (none: 0, which never matches), and starts from it.
+    const opened = { version: draft ? (version ?? 0) : version, draftRevision, draft };
+    return lockedEdit(c, opened, async (scoped, row, me, kept) => {
+      const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
+      const edit = { content, active: active ?? row.active, paused: active === false };
+      if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
+      // The screen sends the triggers on every publication: only different triggers start the series again (the
+      // `count` and a "once" that already ran stay as they were).
+      const sent = triggersFrom(fields);
+      const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
+      if (fields.agentId || fields.target || sent || fields.policy)
+        await checkInput(scoped, me, content, row.createdBy, row);
+      return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
+    });
+  });
+
+  // Two partial saves at once both stay. A screen that keeps a draft published over sends the current version,
+  // which becomes the draft's base.
+  app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
+    const { version, draftRevision, ...patch } = await readJson(c, draftBody);
+    return lockedEdit(c, { version, draftRevision, draft: true }, async (scoped, row, me, kept) => {
+      const content = kept(merged(draftContent(row) ?? contentOf(row), patch));
+      await checkInput(scoped, me, content, row.createdBy, row);
+      return saveDraft(scoped, row, content, me.userId, version);
+    });
+  });
+
+  // Discards the draft the screen opened (`?revision=`; none: it opened no draft): one saved since stays.
+  app.delete(`${WORKSPACE}/routines/:routineId/draft`, (c) =>
+    lockedEdit(c, { draftRevision: c.req.query("revision") ?? null, draft: true }, async (scoped, row) => {
+      const [cleared] = await scoped.db
         .update(routines)
-        .set({
-          ...(patch.name !== undefined
-            ? { name: patch.name || defaultName(patch.prompt ?? row.prompt) }
-            : {}),
-          ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
-          agentId: next.agentId,
-          target: next.target,
-          trigger: next.trigger,
-          active,
-          ...(patch.policy ? { policy: { ...policyOf(row), ...patch.policy } } : {}),
-          ...(scheduleChanged ? { nextFireAt } : {}),
-          ...(patch.trigger ? { scheduleFrom: anchor } : {}),
-          ...(active === false ? { nextFireAt: null } : {}),
-          // Turning it on, or a person's pause: no reason left over. A pause over the series' end (the last fire
-          // recorded, not yet started) is the person's, so that fire doesn't run.
-          ...(turnedOn || patch.active === false ? { pausedReason: null } : {}),
-          ...(next.trigger.kind === "webhook" && !row.hookId ? { hookId: newId("hook") } : {}),
-          ...(next.trigger.kind !== "webhook" ? { hookId: null, webhookSecret: null } : {}),
-          // Another inbox or folder: the cursor starts again (the first check only marks the position).
-          ...(triggerChanged ? { cursor: null } : {}),
-        })
+        .set({ draft: null })
         .where(eq(routines.id, row.id))
         .returning();
-      return saved;
+      if (!cleared) throw notFound("Routine not found");
+      return cleared;
+    }),
+  );
+
+  // Publishing the draft the caller opened (`?revision=`) follows a PATCH's rules for turning on.
+  app.post(`${WORKSPACE}/routines/:routineId/publish`, (c) =>
+    lockedEdit(
+      c,
+      { draftRevision: c.req.query("revision") ?? null, draft: true },
+      async (scoped, row, me) => {
+        const draft = draftContent(row);
+        if (!draft) throw new HttpError(400, "routine.no_draft", "There is no draft to publish");
+        if (draftOf(row)?.baseVersion !== row.version) throw changed();
+        return publish(scoped, row, me, { content: draft, active: row.active, clearDraft: true });
+      },
+    ),
+  );
+
+  app.get(`${WORKSPACE}/routines/:routineId/versions`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await routineOf(c, me);
+    const versions = await versionsOf(deps.db, row);
+    for (const v of versions)
+      if (v.content && !(await readsContent(deps, me, row, v.content.target))) v.content = null;
+    return c.json<RoutineVersions>({ versions });
+  });
+
+  app.get(`${WORKSPACE}/routines/:routineId/versions/:n`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await routineOf(c, me);
+    const n = Number(param(c, "n"));
+    if (!Number.isInteger(n) || n < 1) throw notFound("Version not found");
+    const version = await listedVersionOf(deps.db, row, n);
+    if (version.content && !(await readsContent(deps, me, row, version.content.target)))
+      version.content = null;
+    return c.json<RoutineVersion>(version);
+  });
+
+  // Restoring publishes a new version with the old one's content (the history isn't rewritten).
+  app.post(`${WORKSPACE}/routines/:routineId/versions/:n/restore`, async (c) => {
+    const n = Number(param(c, "n"));
+    if (!Number.isInteger(n) || n < 1) throw notFound("Version not found");
+    // Over the version the confirmation showed (`?version=`).
+    const version = Number(c.req.query("version"));
+    return lockedEdit(c, { version, draft: false }, async (scoped, row, me) => {
+      const content = await versionOf(scoped.db, row, n);
+      if (!(await readsContent(scoped, me, row, content.target))) throw notFound("Version not found");
+      return publish(scoped, row, me, { content, active: row.active, restoredFrom: n });
     });
-    if (!updated) throw notFound("Routine not found");
-    return c.json<Routine>(await toRoutine(deps, me, updated));
+  });
+
+  // Runs the draft (or the published version) on an example payload; writes only become "would do".
+  app.post(`${WORKSPACE}/routines/:routineId/test`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await routineOf(c, me, { edit: true });
+    const input = await readJson(c, testBody);
+    const hidden = await draftHidden(deps, me, row);
+    const useDraft = input.draft ?? (!!row.draft && !hidden);
+    if (useDraft && !draftOf(row)) throw new HttpError(400, "routine.no_draft", "There is no draft to test");
+    if (useDraft) await requireReadableDraft(deps, me, row);
+    const content = useDraft ? draftContent(row) : contentOf(row);
+    const reg = await registerFire(deps, row.id, {
+      trigger: "test",
+      key: input.key ? `test:${input.key}` : null,
+      // The example goes in as the outside content would: marked, so the gate decides as in a real run.
+      ...(input.sample
+        ? { context: { text: `Sample payload:\n${input.sample}`, untrusted: `test sample ${row.name}` } }
+        : {}),
+      // What was chosen runs as it is now, even if it changes while the test waits; its sample goes to the tester.
+      params: { by: me.userId, content: JSON.stringify(content), version: row.version },
+    });
+    if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.test");
+    return c.json<RoutineStarted>({
+      ...(await toRoutine(deps, me, row)),
+      running: true,
+      runId: reg.run?.id ?? null,
+    });
+  });
+
+  // Replays a run's payload on the published version.
+  app.post(`${WORKSPACE}/routines/:routineId/runs/:runId/replay`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await routineOf(c, me, { edit: true });
+    const { key } = await readJson(c, replayBody);
+    // Only a run the person sees: a run of a channel they don't read doesn't lend its payload.
+    const [source] = await deps.db
+      .select()
+      .from(routineExecutions)
+      .where(
+        and(
+          eq(routineExecutions.id, param(c, "runId")),
+          eq(routineExecutions.routineId, row.id),
+          visibleRunsSql(deps.db, me),
+        ),
+      );
+    if (!source) throw notFound("Run not found");
+    if (source.trigger === "test")
+      throw new HttpError(400, "routine.replay_test", "A test run can't be replayed");
+    const reg = await registerFire(deps, row.id, {
+      trigger: "replay",
+      key: `replay:${source.id}:${key ?? newId("k")}`,
+      ...(source.payload ? { context: source.payload } : {}),
+      replayOf: source.id,
+    });
+    if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.replay");
+    return c.json<RoutineStarted>({
+      ...(await toRoutine(deps, me, row)),
+      running: true,
+      runId: reg.run?.id ?? null,
+    });
   });
 
   app.delete(`${WORKSPACE}/routines/:routineId`, async (c) => {
@@ -426,8 +672,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
     // What the latest runs cost is spend: only with view_usage, and only the runs the person sees.
     const recent = seesSpend(me) ? await recentRoutineCosts(deps.db, row.id, me) : null;
     const [agent] = await speakerAgents(deps.db, me.workspaceId, [row.agentId]);
-    // The trigger can add outside content to the request (webhook, email, event): its ceiling counts.
-    const extra = contextChars(triggerOf(row));
+    // A trigger can add outside content to the request (webhook, email, event): the largest ceiling counts.
+    const extra = contextChars(triggersOf(row));
     let bound: { upToUsd: number; calls: number } | null = null;
     if (agent && target.kind === "file")
       bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
@@ -446,10 +692,17 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await routineOf(c, me);
+    // A test run runs the draft, with the tester's example: only whoever may change the routine sees it.
     const rows = await deps.db
       .select()
       .from(routineExecutions)
-      .where(and(eq(routineExecutions.routineId, row.id), visibleRunsSql(deps.db, me)))
+      .where(
+        and(
+          eq(routineExecutions.routineId, row.id),
+          visibleRunsSql(deps.db, me),
+          canEditRoutine(me, row) ? undefined : ne(routineExecutions.trigger, "test"),
+        ),
+      )
       .orderBy(desc(routineExecutions.at))
       .limit(30);
     return c.json<{ runs: RoutineRun[] }>({ runs: rows.map(toRun) });
@@ -460,38 +713,25 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await routineOf(c, me);
     const { name } = await readJson(c, duplicateBody);
-    const trigger = triggerOf(row);
+    const content = contentOf(row);
+    // A "once" already past doesn't count in the check: the copy starts paused and needs a new time to turn on.
     await checkInput(
       deps,
       me,
       {
-        agentId: row.agentId,
-        target: targetOf(row),
-        trigger:
-          trigger.kind === "once" && new Date(trigger.at) <= deps.now() ? { kind: "webhook" } : trigger,
+        ...content,
+        triggers: content.triggers.filter((t) => !(t.kind === "once" && new Date(t.at) <= deps.now())),
       },
       me.userId,
     );
-    const [copy] = await deps.db
-      .insert(routines)
-      .values({
-        id: newId("rtn"),
-        workspaceId: me.workspaceId,
-        name: name ?? `${row.name} (copy)`,
-        prompt: row.prompt,
-        agentId: row.agentId,
-        target: row.target,
-        trigger: row.trigger,
-        // The copy starts paused: whoever duplicated it reviews it before turning it on.
-        active: false,
-        nextFireAt: null,
-        policy: row.policy,
-        hookId: trigger.kind === "webhook" ? newId("hook") : null,
-        createdBy: me.userId,
-        createdAt: deps.now(),
-      })
-      .returning();
-    if (!copy) throw new Error("routine insert failed");
+    // The copy starts paused: whoever duplicated it reviews it before turning it on.
+    const copy = await insertRoutine(deps, {
+      workspaceId: me.workspaceId,
+      content: { ...content, name: name ?? `${row.name} (copy)` },
+      active: false,
+      createdBy: me.userId,
+      author: personOf(me),
+    });
     return c.json<Routine>(await toRoutine(deps, me, copy), 201);
   });
 
@@ -556,8 +796,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const hookId = param(c, "routineId");
     const [row] = await deps.db.select().from(routines).where(eq(routines.hookId, hookId));
-    if (!row || triggerOf(row).kind !== "webhook")
-      return c.json(errorBody("not_found", "Unknown webhook"), 404);
+    if (!row || !hasWebhook(triggersOf(row))) return c.json(errorBody("not_found", "Unknown webhook"), 404);
     if (!row.webhookSecret)
       return c.json(errorBody("webhook.no_secret", "Generate the webhook secret first"), 401);
     const length = Number(c.req.header("content-length") ?? "0");

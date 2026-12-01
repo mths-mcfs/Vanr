@@ -21,7 +21,7 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { fileBytes, fileFor, versionOf } from "./drive";
 import { HttpError, notFound } from "./http";
 import { columnsOf, type IssueRow } from "./issues";
-import { actorName } from "./messages";
+import { actorName, inMainFeed } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
 
@@ -171,7 +171,7 @@ async function conversationOf(deps: AppDeps, me: WorkspaceMember, input: IssueSp
   const rows = await db
     .select()
     .from(messages)
-    .where(and(inChannel, isNull(messages.threadId), until ? lte(messages.createdAt, until) : undefined))
+    .where(and(inChannel, inMainFeed, until ? lte(messages.createdAt, until) : undefined))
     .orderBy(desc(messages.createdAt))
     .limit(SPEC_LIMITS.messages);
   return rows.reverse();

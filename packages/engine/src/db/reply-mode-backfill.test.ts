@@ -11,7 +11,7 @@ import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { MIGRATIONS_DIR, schema } from "./index";
 
-const BACKFILL = "0011_reply_mode_backfill";
+const BACKFILL = "0012_reply_mode_backfill";
 
 /** The migrations folder without the backfill and everything after it. */
 function before(dir: string): void {

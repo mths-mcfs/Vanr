@@ -42,7 +42,17 @@ import {
   visibleIssuesSql,
 } from "../issues";
 import { log } from "../logger";
-import { anchorOf, canSeeRoutine, nextRunFor, type RoutineRow, targetOf } from "../routines";
+import {
+  canSeeRoutine,
+  DEFAULT_POLICY,
+  insertRoutine,
+  isTimed,
+  type RoutineRow,
+  contentOf as routineContent,
+  saveRoutine,
+  targetOf,
+  triggersOf,
+} from "../routines";
 import { requireCanTalk } from "../runners/plans";
 import { createPage, MAX_BODY, pageBySlug, recordRead, savePage } from "../wiki";
 import { audienceWithin, type WikiViewer } from "../wiki-access";
@@ -855,23 +865,27 @@ const createRoutineTool = defineStored({
       ctx.channel.kind === "dm"
         ? { kind: "dm" as const }
         : { kind: "channel" as const, channelId: ctx.channel.id };
-    const [row] = await ctx.deps.db
-      .insert(routines)
-      .values({
-        id: newId("rtn"),
+    let row: RoutineRow;
+    try {
+      row = await insertRoutine(ctx.deps, {
         workspaceId: ctx.workspaceId,
-        name: input.name || short(input.prompt.split("\n")[0] ?? "Routine", 60),
-        prompt: input.prompt,
-        agentId: ctx.agent.id,
-        target,
-        trigger,
+        content: {
+          name: input.name || short(input.prompt.split("\n")[0] ?? "Routine", 60),
+          prompt: input.prompt,
+          agentId: ctx.agent.id,
+          target,
+          triggers: [trigger],
+          policy: DEFAULT_POLICY,
+        },
         active: true,
-        nextFireAt: nextRunFor(trigger, ctx.deps.now()),
         createdBy: me.userId,
-        createdAt: ctx.deps.now(),
-      })
-      .returning();
-    if (!row) throw new Error("routine insert failed");
+        author: { type: "agent", id: ctx.agent.id },
+      });
+    } catch (err) {
+      if (err instanceof HttpError && err.code.startsWith("rule."))
+        throw new ToolInputError("That schedule has no future run");
+      throw err;
+    }
     await ctx.recordAction({
       kind: "routine_scheduled",
       target: { type: "routine", id: row.id, title: row.name },
@@ -965,51 +979,48 @@ const updateRoutineTool = defineStored({
       );
     if (!found || !(await seenRoutines(ctx, [found])).length)
       throw new ToolInputError(`Routine ${input.routineId} not found`);
-    // Only the instructions: nothing else is written, so a pause in between stays a pause.
-    if (input.schedule === undefined && input.active === undefined) {
-      const prompt = input.prompt;
-      if (!prompt) return "Nothing to change.";
-      await db.transaction(async (tx) => {
-        const [locked] = await tx.select().from(routines).where(eq(routines.id, found.id)).for("update");
-        if (!locked || JSON.stringify(locked.target) !== JSON.stringify(found.target))
-          throw new ToolInputError(`Routine ${input.routineId} changed; list your routines again`);
-        await tx.update(routines).set({ prompt }).where(eq(routines.id, locked.id));
-      });
-      return `Updated routine "${found.name}".`;
-    }
+    if (input.schedule === undefined && input.active === undefined && !input.prompt)
+      return "Nothing to change.";
     const parsed = input.schedule
       ? parseSchedulePhrase(input.schedule, input.timezone, ctx.deps.now())
       : null;
     if (parsed && !parsed.ok) throw new ToolInputError(`Couldn't understand the schedule (${parsed.code})`);
-    // The state, the schedule and the next run come from the row as it is under the lock, not from the read.
+    // The state, the schedule and the next run come from the row as it is under the lock, not from the read. A
+    // change of the content publishes a new version, by this agent.
     const row = await db.transaction(async (tx) => {
       const [locked] = await tx.select().from(routines).where(eq(routines.id, found.id)).for("update");
       if (!locked || JSON.stringify(locked.target) !== JSON.stringify(found.target))
         throw new ToolInputError(`Routine ${input.routineId} changed; list your routines again`);
-      const trigger: RoutineTrigger = !parsed?.ok
-        ? (locked.trigger as RoutineTrigger)
-        : parsed.kind === "once"
-          ? { kind: "once", at: parsed.at.toISOString(), timezone: input.timezone }
-          : { kind: "schedule", rule: parsed.rule };
-      const active = input.active ?? locked.active;
-      const now = ctx.deps.now();
-      // A new schedule starts the series again; without a change, it follows the series from before.
-      const anchor = input.schedule ? now : anchorOf(locked);
-      const nextFireAt = active ? nextRunFor(trigger, now, anchor) : null;
-      // On without a next time (a "once" that passed, a series that ended) it would never run.
-      if (active && !nextFireAt && (trigger.kind === "schedule" || trigger.kind === "once"))
-        throw new ToolInputError("That routine has no future run: give it a new schedule to turn it on");
-      await tx
-        .update(routines)
-        .set({
-          ...(input.prompt ? { prompt: input.prompt } : {}),
-          trigger,
-          active,
-          nextFireAt,
-          ...(input.schedule ? { scheduleFrom: anchor } : {}),
-          ...(active && !locked.active ? { pausedReason: null } : {}),
-        })
-        .where(eq(routines.id, locked.id));
+      let triggers = triggersOf(locked);
+      if (parsed?.ok) {
+        const trigger: RoutineTrigger =
+          parsed.kind === "once"
+            ? { kind: "once", at: parsed.at.toISOString(), timezone: input.timezone }
+            : { kind: "schedule", rule: parsed.rule };
+        // The new time replaces the routine's timed trigger; the other triggers stay.
+        const at = triggers.findIndex(isTimed);
+        triggers = at >= 0 ? triggers.map((t, i) => (i === at ? trigger : t)) : [trigger, ...triggers];
+      }
+      try {
+        await saveRoutine(
+          { ...ctx.deps, db: tx },
+          locked,
+          {
+            content: {
+              ...routineContent(locked),
+              ...(input.prompt ? { prompt: input.prompt } : {}),
+              triggers,
+            },
+            active: input.active ?? locked.active,
+            restart: !!input.schedule,
+          },
+          { type: "agent", id: ctx.agent.id },
+        );
+      } catch (err) {
+        if (err instanceof HttpError && err.code.startsWith("rule."))
+          throw new ToolInputError("That routine has no future run: give it a new schedule to turn it on");
+        throw err;
+      }
       return locked;
     });
     return `Updated routine "${row.name}".`;

@@ -1,0 +1,187 @@
+{
+  "extensions": [],
+  "tables": ["routine_versions"],
+  "columns": [
+    {
+      "table": "routine_executions",
+      "name": "replay_of",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_executions",
+      "name": "version",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_executions",
+      "name": "would_do",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "author",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "content",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "n",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "restored_from",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routines",
+      "name": "draft",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routines",
+      "name": "extra_triggers",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "routines",
+      "name": "version",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_author_not_null",
+      "type": "n",
+      "definition": "NOT NULL author"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_content_not_null",
+      "type": "n",
+      "definition": "NOT NULL content"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_n_not_null",
+      "type": "n",
+      "definition": "NOT NULL n"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_routine_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL routine_id"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_routine_id_routines_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (routine_id) REFERENCES routines(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "routines",
+      "name": "routines_extra_triggers_not_null",
+      "type": "n",
+      "definition": "NOT NULL extra_triggers"
+    },
+    {
+      "table": "routines",
+      "name": "routines_version_not_null",
+      "type": "n",
+      "definition": "NOT NULL version"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_n_uq",
+      "definition": "CREATE UNIQUE INDEX routine_versions_n_uq ON public.routine_versions USING btree (routine_id, n)"
+    },
+    {
+      "table": "routine_versions",
+      "name": "routine_versions_pkey",
+      "definition": "CREATE UNIQUE INDEX routine_versions_pkey ON public.routine_versions USING btree (id)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

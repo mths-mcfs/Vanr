@@ -826,13 +826,19 @@ export async function ensureThread(
   return created.length > 0;
 }
 
+/**
+ * The channel's own conversation: its top-level messages, without a routine test's opener. A test lives in a thread
+ * of its own (its opener is that thread's root), so neither the feed nor a run outside that thread reads the draft.
+ */
+export const inMainFeed = sql`(${messages.threadId} is null and (${messages.meta}->'routine'->>'test') is distinct from 'true')`;
+
 /** A channel's messages, in posting order. `before` is the id of the message used as the cursor. */
 export async function listMessages(
   db: Db,
   input: { channelId: string; threadId?: string; before?: string; limit: number },
 ): Promise<MessageRow[]> {
   const where = [eq(messages.channelId, input.channelId)];
-  where.push(input.threadId ? eq(messages.threadId, input.threadId) : isNull(messages.threadId));
+  where.push(input.threadId ? eq(messages.threadId, input.threadId) : inMainFeed);
   if (!input.threadId) {
     where.push(sql`not exists (
       select 1 from ${threads} t where t.id = ${messages.id} and t.source_channel_id is not null)`);

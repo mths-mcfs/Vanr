@@ -113,11 +113,12 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     if (latest.data !== undefined) upsert(latest.data);
   }, [latest.data, upsert]);
   // The events refetch only the latest page: these keep the older ones current too.
-  // The channel's main conversation takes messages outside threads; a thread, its root and its replies.
+  // The channel's main conversation takes messages outside threads (a routine test's opener has its own thread);
+  // a thread, its root and its replies.
   const here = (message: Message) =>
     message.channelId === channelId &&
     (threadId === undefined
-      ? message.threadId === null
+      ? message.threadId === null && message.meta.routine?.test !== true
       : message.threadId === threadId || message.id === threadId);
   useRealtimeEvent("message.posted", (event) => {
     if (here(event.payload.message)) upsert([event.payload.message]);

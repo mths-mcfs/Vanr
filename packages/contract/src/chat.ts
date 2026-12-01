@@ -236,7 +236,10 @@ export interface MessageMeta {
   canceled?: boolean;
   interrupted?: boolean;
   reminder?: { reminderId: string };
-  routine?: { name: string; routineId: string };
+  /** A request a routine posted; `test`: a test run (its writes don't run). */
+  routine?: { name: string; routineId: string; test?: boolean };
+  /** A routine's failure alert: `streak` failures in a row, `paused` when it paused itself. */
+  routineAlert?: { paused: boolean; routineId: string; runId: string; streak: number };
   /** Outside content pasted into the message (email, routine webhook): the run that reads it raises flag A with this source. */
   untrusted?: string;
   fromRoutine?: { name: string; routineId: string };

@@ -1,9 +1,10 @@
 // Issues, the calendar and routines for the fake server: the board's columns, the issues with their
 // criteria and timeline, handing one to an agent; events (daily and weekly series), agents' proposals;
-// routines, their runs, their webhook secret and a schedule read from plain words. The answers follow the
-// server's rules: an issue of a private channel the caller isn't in is a missing one, only an agent the
-// caller may talk to is handed work, and only an event's creator, its participants or an admin delete it,
-// as only a routine's creator or an admin changes it. Never part of the production build.
+// routines with their drafts, versions, test runs and replays, their runs, their webhook secret and a
+// schedule read from plain words. The answers follow the server's rules: an issue of a private channel
+// the caller isn't in is a missing one, only an agent the caller may talk to is handed work, and only an
+// event's creator, its participants or an admin delete it, as only a routine's creator or an admin changes
+// it. Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
@@ -41,6 +42,7 @@ export type FakeProposal = T.CalendarProposal & {
 };
 export type FakeRoutine = T.Routine & { workspaceId: string };
 export type FakeRoutineRun = T.RoutineRun & { routineId: string };
+export type FakeRoutineVersion = T.RoutineVersion & { routineId: string };
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
 const fail = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
@@ -56,6 +58,7 @@ export class FakeWork {
   proposals: FakeProposal[] = [];
   routines: FakeRoutine[] = [];
   runs: FakeRoutineRun[] = [];
+  versions: FakeRoutineVersion[] = [];
   /** The run-now keys already used. */
   runKeys = new Set<string>();
   /** Sessions, sub-issues, blocking, typed fields, saved views and the AI's answers. */
@@ -71,6 +74,7 @@ export class FakeWork {
     this.proposals = [];
     this.routines = [];
     this.runs = [];
+    this.versions = [];
     this.runKeys = new Set();
     this.extras.clear();
   }
@@ -223,8 +227,19 @@ export class FakeWork {
         summaryVars: null,
         threadId: "msg_digest",
         trigger: "schedule",
+        version: 1,
+        replayOf: null,
+        wouldDo: null,
       },
     ];
+    this.versions = this.routines.map((routine) => ({
+      routineId: routine.id,
+      n: 1,
+      author: { type: "person", id: routine.createdBy },
+      content: contentOf(routine),
+      createdAt: routine.createdAt,
+      restoredFrom: null,
+    }));
   }
 
   event(
@@ -269,11 +284,16 @@ export class FakeWork {
         maxMinutes: 30,
         retries: 2,
         pauseAfterFailures: 3,
+        alert: "dm",
+        review: false,
       },
       recentFires: [],
       running: false,
       webhookHasSecret: false,
       webhookUrl: null,
+      triggers: [fields.trigger],
+      version: 1,
+      draft: null,
       ...fields,
     };
   }
@@ -343,6 +363,54 @@ export class FakeWork {
         people.length === 0 ||
         people.some((each) => each.id === scope.user.id))
     );
+  }
+
+  /** A new published version with this content, as the server's `saveRoutine`. */
+  private publish(routine: FakeRoutine, content: T.RoutineContent, by: string, restoredFrom: number | null) {
+    const n = this.versions.some((each) => each.routineId === routine.id) ? routine.version + 1 : 1;
+    const [trigger = routine.trigger] = content.triggers;
+    Object.assign(routine, content, { trigger, version: n });
+    this.versions.push({
+      routineId: routine.id,
+      n,
+      author: { type: "person", id: by },
+      content,
+      createdAt: this.host.now().toISOString(),
+      restoredFrom,
+    });
+  }
+
+  /** A run that already ended well: the fake has no agent working. */
+  private addRun(
+    routine: FakeRoutine,
+    fields: Pick<T.RoutineRun, "trigger" | "summary"> & Partial<T.RoutineRun>,
+  ): FakeRoutineRun {
+    const at = this.host.now().toISOString();
+    const run: FakeRoutineRun = {
+      id: this.host.id("rrun"),
+      routineId: routine.id,
+      at,
+      attempt: 1,
+      channelId: "ch_general",
+      finishedAt: at,
+      messageId: null,
+      notBefore: null,
+      reason: null,
+      runId: null,
+      scheduledFor: null,
+      startedAt: at,
+      status: "ok",
+      summaryKey: null,
+      summaryVars: null,
+      threadId: null,
+      version: routine.version,
+      replayOf: null,
+      wouldDo: null,
+      ...fields,
+    };
+    this.runs.unshift(run);
+    if (run.trigger !== "test") routine.lastRun = { at, status: "ok" };
+    return run;
   }
 
   private viewRoutine(routine: FakeRoutine): T.Routine {
@@ -662,7 +730,10 @@ export class FakeWork {
         const agentId = text(params.agentId) ?? "";
         if (talks(scope, agentId) === undefined)
           return fail(403, "forbidden", "You can't talk to this agent");
-        const trigger = params.trigger as T.RoutineTrigger;
+        const triggers = (params.triggers as T.RoutineTrigger[] | undefined) ?? [
+          params.trigger as T.RoutineTrigger,
+        ];
+        const [trigger = { kind: "webhook" }] = triggers;
         const routine = this.routine(scope.workspaceId, {
           id: this.host.id("rtn"),
           name: text(params.name) ?? "Routine",
@@ -670,22 +741,130 @@ export class FakeWork {
           createdBy: scope.user.id,
           prompt: text(params.prompt) ?? "",
           trigger,
+          triggers,
           target: params.target as T.RoutineTarget,
           active: params.active === true,
           ...(params.policy !== undefined && { policy: params.policy as T.RoutinePolicy }),
-          ...(trigger.kind === "webhook" && {
+          ...(triggers.some((each) => each.kind === "webhook") && {
             webhookUrl: `https://vanr.test/api/v1/hooks/routines/${agentId}`,
           }),
         });
         this.routines.push(routine);
+        this.publish(routine, contentOf(routine), scope.user.id, null);
         return reply(201, this.viewRoutine(routine));
       }),
-      updateRoutine: withRoutine((_scope, routine, params) => {
+      // Published over the version the screen edited: another publication in between answers 409.
+      updateRoutine: withRoutine((scope, routine, params) => {
         if (typeof params.active === "boolean") {
           routine.active = params.active;
           if (params.active) routine.pausedReason = null;
         }
+        const edit = editOf(params);
+        if (Object.keys(edit).length === 0) return reply(200, this.viewRoutine(routine));
+        if (params.version !== undefined && params.version !== routine.version)
+          return fail(409, "routine.changed", "The routine changed since it was opened");
+        if (params.draftRevision !== undefined && routine.draft?.revision !== params.draftRevision)
+          return fail(409, "routine.changed", "The draft changed since it was opened");
+        this.publish(routine, { ...contentOf(routine), ...edit }, scope.user.id, null);
+        if (params.draftRevision !== undefined) routine.draft = null;
         return reply(200, this.viewRoutine(routine));
+      }, true),
+      saveRoutineDraft: withRoutine((scope, routine, params) => {
+        if (
+          (params.version !== undefined && params.version !== routine.version) ||
+          (params.draftRevision !== undefined && (routine.draft?.revision ?? null) !== params.draftRevision)
+        )
+          return fail(409, "routine.changed", "The routine changed since it was opened");
+        routine.draft = {
+          ...(routine.draft ?? contentOf(routine)),
+          ...editOf(params),
+          baseVersion:
+            typeof params.version === "number"
+              ? params.version
+              : (routine.draft?.baseVersion ?? routine.version),
+          revision: this.host.id("rdr"),
+          updatedAt: this.host.now().toISOString(),
+          updatedBy: scope.user.id,
+        };
+        return reply(200, this.viewRoutine(routine));
+      }, true),
+      discardRoutineDraft: withRoutine((_scope, routine, params) => {
+        if ((routine.draft?.revision ?? null) !== (params.revision ?? null))
+          return fail(409, "routine.changed", "The draft changed since it was opened");
+        routine.draft = null;
+        return reply(200, this.viewRoutine(routine));
+      }, true),
+      publishRoutineDraft: withRoutine((scope, routine, params) => {
+        if ((routine.draft?.revision ?? null) !== (params.revision ?? null))
+          return fail(409, "routine.changed", "The draft changed since it was opened");
+        if (routine.draft === null) return fail(400, "routine.no_draft", "There is no draft to publish");
+        if (routine.draft.baseVersion !== routine.version)
+          return fail(409, "routine.changed", "The routine changed since the draft was saved");
+        const {
+          updatedAt: _at,
+          updatedBy: _by,
+          baseVersion: _base,
+          revision: _rev,
+          ...content
+        } = routine.draft;
+        this.publish(routine, content, scope.user.id, null);
+        routine.draft = null;
+        return reply(200, this.viewRoutine(routine));
+      }, true),
+      listRoutineVersions: withRoutine((_scope, routine) =>
+        reply(200, {
+          versions: this.versions
+            .filter((each) => each.routineId === routine.id)
+            .map(({ routineId: _, ...rest }) => rest)
+            .slice(-100),
+        }),
+      ),
+      getRoutineVersion: withRoutine((_scope, routine, params) => {
+        const found = this.versions.find(
+          (each) => each.routineId === routine.id && each.n === Number(params.n),
+        );
+        if (found === undefined) return fail(404, "not_found", "Version not found");
+        const { routineId: _, ...rest } = found;
+        return reply(200, rest);
+      }),
+      restoreRoutineVersion: withRoutine((scope, routine, params) => {
+        const n = Number(params.n);
+        if (Number(params.version) !== routine.version)
+          return fail(409, "routine.changed", "The routine changed since it was opened");
+        const old = this.versions.find((each) => each.routineId === routine.id && each.n === n);
+        if (old?.content == null) return fail(404, "not_found", "Version not found");
+        this.publish(routine, old.content, scope.user.id, n);
+        return reply(200, this.viewRoutine(routine));
+      }, true),
+      // A test records what the writes would do and changes nothing; it lands in the creator's conversation.
+      testRoutine: withRoutine((_scope, routine, params) => {
+        const given = text(params.key);
+        const key = given === undefined ? undefined : `test:${routine.id}:${given}`;
+        if (key !== undefined && this.runKeys.has(key))
+          return reply(200, { ...this.viewRoutine(routine), running: true, runId: null });
+        if (key !== undefined) this.runKeys.add(key);
+        const draft = params.draft !== false && routine.draft !== null;
+        const run = this.addRun(routine, {
+          trigger: "test",
+          summary: draft ? "Tested the draft: nothing was changed." : "Tested: nothing was changed.",
+          wouldDo: [
+            {
+              decision: "allow",
+              effect: "K1",
+              title: "Post a message in the conversation",
+              tool: "send_message",
+            },
+          ],
+        });
+        return reply(200, { ...this.viewRoutine(routine), running: true, runId: run.id });
+      }, true),
+      replayRoutineRun: withRoutine((_scope, routine, params) => {
+        const source = this.runs.find((each) => each.id === params.runId && each.routineId === routine.id);
+        if (source === undefined) return fail(404, "not_found", "Run not found");
+        if (source.trigger === "test")
+          return fail(400, "routine.replay_test", "A test run can't be replayed");
+        const run = this.addRun(routine, { trigger: "replay", replayOf: source.id, summary: "Replayed." });
+        return reply(200, { ...this.viewRoutine(routine), running: true, runId: run.id });
       }, true),
       deleteRoutine: withRoutine((_scope, routine) => {
         this.routines = this.routines.filter((each) => each !== routine);
@@ -707,8 +886,11 @@ export class FakeWork {
           name: `${routine.name} (copy)`,
           active: false,
           createdBy: scope.user.id,
+          version: 1,
+          draft: null,
         };
         this.routines.push(copy);
+        this.publish(copy, contentOf(copy), scope.user.id, null);
         return reply(201, this.viewRoutine(copy));
       }),
       runRoutine: withRoutine((_scope, routine, params) => {
@@ -719,28 +901,7 @@ export class FakeWork {
           if (this.runKeys.has(key)) return reply(200, { ...this.viewRoutine(routine), running: true });
           this.runKeys.add(key);
         }
-        const at = this.host.now().toISOString();
-        this.runs.unshift({
-          id: this.host.id("rrun"),
-          routineId: routine.id,
-          at,
-          attempt: 1,
-          channelId: "ch_general",
-          finishedAt: at,
-          messageId: null,
-          notBefore: null,
-          reason: null,
-          runId: null,
-          scheduledFor: null,
-          startedAt: at,
-          status: "ok",
-          summary: "Done by hand.",
-          summaryKey: null,
-          summaryVars: null,
-          threadId: null,
-          trigger: "manual",
-        });
-        routine.lastRun = { at, status: "ok" };
+        this.addRun(routine, { trigger: "manual", summary: "Done by hand." });
         return reply(200, this.viewRoutine(routine));
       }, true),
       estimateRoutine: withRoutine(() =>
@@ -1075,4 +1236,24 @@ export class FakeWork {
       ...extras.operations(this.kit),
     };
   }
+}
+
+function contentOf(routine: T.Routine): T.RoutineContent {
+  const { agentId, name, policy, prompt, target, triggers } = routine;
+  return { agentId, name, policy, prompt, target, triggers };
+}
+
+/** The content fields a request sent, as the server reads an edit. */
+function editOf(params: Record<string, unknown>): Partial<T.RoutineContent> {
+  const triggers =
+    (params.triggers as T.RoutineTrigger[] | undefined) ??
+    (params.trigger === undefined ? undefined : [params.trigger as T.RoutineTrigger]);
+  return {
+    ...(typeof params.agentId === "string" && { agentId: params.agentId }),
+    ...(typeof params.name === "string" && { name: params.name }),
+    ...(params.policy !== undefined && { policy: params.policy as T.RoutinePolicy }),
+    ...(typeof params.prompt === "string" && { prompt: params.prompt }),
+    ...(params.target !== undefined && { target: params.target as T.RoutineTarget }),
+    ...(triggers !== undefined && { triggers }),
+  };
 }
