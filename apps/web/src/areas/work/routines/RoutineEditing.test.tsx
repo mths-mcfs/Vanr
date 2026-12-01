@@ -14,6 +14,7 @@ async function openEditor(app: Awaited<ReturnType<typeof renderApp>>, name: stri
   await app.user.click(card(name).getByRole("button", { name: "Edit" }));
   return within(await screen.findByRole("dialog", { name: `Edit ${name}` }));
 }
+type Dialog = Awaited<ReturnType<typeof openEditor>>;
 
 describe("editing a routine", () => {
   test("a saved draft leaves what runs alone; publishing makes it the next version", async () => {
@@ -363,10 +364,12 @@ describe("testing, replaying and restoring", () => {
     expect(saved?.params.triggers).toEqual([trigger]);
   });
 
-  test("an overtaken draft is kept only once the versions are read, naming what the open form would replace", async () => {
+  /** Ana's draft renamed version 1; someone else then published up to `latest`, each with a new instruction. */
+  const overtakenDraft = (latest: number) => {
     const server = newServer();
     const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
-    if (digest !== undefined) {
+    const first = server.work.versions.find((each) => each.routineId === "rtn_digest");
+    if (digest !== undefined && first?.content) {
       digest.draft = {
         ...digest,
         name: "My name",
@@ -375,10 +378,39 @@ describe("testing, replaying and restoring", () => {
         baseVersion: 1,
         revision: "rdr_1",
       };
-      digest.version = 2;
-      digest.prompt = "Someone else's v2.";
+      for (let n = 2; n <= latest; n++)
+        server.work.versions.push({
+          ...first,
+          n,
+          content: { ...first.content, prompt: `Someone else's v${n}.` },
+        });
+      digest.version = latest;
+      digest.prompt = `Someone else's v${latest}.`;
     }
-    const held = server.hold("listRoutineVersions");
+    return { server, digest };
+  };
+
+  /** Types an instruction the draft's base didn't have, keeps the draft and publishes over `latest`. */
+  const keepAndPublish = async (
+    app: Awaited<ReturnType<typeof renderApp>>,
+    dialog: Dialog,
+    latest: number,
+  ) => {
+    expect(dialog.queryByText(/Both changed/) === null).toBe(true);
+    // The draft only renamed it; the instruction typed now would replace the newest version's.
+    const instruction = dialog.getByRole("textbox", { name: "Instruction" });
+    await app.user.clear(instruction);
+    await app.user.type(instruction, "My draft.");
+    expect(await dialog.findByText(/Both changed Instruction: keeping applies the draft's\.$/)).toBeDefined();
+    expect((dialog.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
+    await app.user.click(dialog.getByRole("button", { name: "Keep my draft" }));
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText(`My name published as version ${latest + 1}`)).toBeDefined();
+  };
+
+  test("an overtaken draft is kept only once its base is read, naming what the open form would replace", async () => {
+    const { server, digest } = overtakenDraft(2);
+    const held = server.hold("getRoutineVersion");
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const dialog = await openEditor(app, "Morning digest");
     expect(dialog.getByText(/^Version 2 was published after this draft/)).toBeDefined();
@@ -386,17 +418,23 @@ describe("testing, replaying and restoring", () => {
     expect(keep().disabled).toBe(true);
     held.release();
     await waitFor(() => expect(keep().disabled).toBe(false));
-    expect(dialog.queryByText(/Both changed/) === null).toBe(true);
-    // The draft only renamed it; the instruction typed now would replace version 2's.
-    const instruction = dialog.getByRole("textbox", { name: "Instruction" });
-    await app.user.clear(instruction);
-    await app.user.type(instruction, "My draft.");
-    expect(await dialog.findByText(/Both changed Instruction: keeping applies the draft's\.$/)).toBeDefined();
-    expect((dialog.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
-    await app.user.click(keep());
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
-    expect(await screen.findByText("My name published as version 3")).toBeDefined();
+    await keepAndPublish(app, dialog, 2);
     expect([digest?.prompt, digest?.draft]).toEqual(["My draft.", null]);
+  });
+
+  test("a draft whose base is older than the newest 100 versions still names the conflict", async () => {
+    const { server, digest } = overtakenDraft(101);
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(dialog.getByText(/^Version 101 was published after this draft/)).toBeDefined();
+    await waitFor(() =>
+      expect((dialog.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+    await keepAndPublish(app, dialog, 101);
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect([sent?.params.version, digest?.prompt, digest?.draft]).toEqual([101, "My draft.", null]);
   });
 
   test("a restore goes over the version its confirmation opened on", async () => {

@@ -815,9 +815,18 @@ export class FakeWork {
         reply(200, {
           versions: this.versions
             .filter((each) => each.routineId === routine.id)
-            .map(({ routineId: _, ...rest }) => rest),
+            .map(({ routineId: _, ...rest }) => rest)
+            .slice(-100),
         }),
       ),
+      getRoutineVersion: withRoutine((_scope, routine, params) => {
+        const found = this.versions.find(
+          (each) => each.routineId === routine.id && each.n === Number(params.n),
+        );
+        if (found === undefined) return fail(404, "not_found", "Version not found");
+        const { routineId: _, ...rest } = found;
+        return reply(200, rest);
+      }),
       restoreRoutineVersion: withRoutine((scope, routine, params) => {
         const n = Number(params.n);
         if (Number(params.version) !== routine.version)

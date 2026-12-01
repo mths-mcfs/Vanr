@@ -58,6 +58,12 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions",
     s.field("versions", s.array(C.RoutineVersion)),
   ),
+  /** Version `n` at any age, as the list shows it. */
+  getRoutineVersion: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/routines/:routineId/versions/:n",
+    C.RoutineVersion,
+  ),
   /** Restores version `n` over the current `version` the caller saw (409 when it moved). */
   restoreRoutineVersion: e(
     "POST",

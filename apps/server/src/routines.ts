@@ -2071,6 +2071,26 @@ export async function versionsOf(db: Db, row: RoutineRow): Promise<RoutineVersio
   return list;
 }
 
+/** One version at any age, as the list shows it: the editor names a stale draft's conflicts against its base (E13). */
+export async function listedVersionOf(db: Db, row: RoutineRow, n: number): Promise<RoutineVersion> {
+  const [v] = await db
+    .select()
+    .from(routineVersions)
+    .where(and(eq(routineVersions.routineId, row.id), eq(routineVersions.n, n)));
+  if (v)
+    return {
+      n: v.n,
+      author: v.author,
+      restoredFrom: v.restoredFrom,
+      content: versionContent(v.content, row.id),
+      createdAt: v.createdAt.toISOString(),
+    };
+  // A current version saved before versions were stored is the one the list makes up first.
+  const [current] = n === row.version ? await versionsOf(db, row) : [];
+  if (current) return current;
+  throw notFound("Version not found");
+}
+
 export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<RoutineContent> {
   if (n === row.version) return contentOf(row);
   const [v] = await db

@@ -346,6 +346,7 @@ describe("the event filter and the edit", () => {
       expect(await listed(carla, r.id)).toBeUndefined();
       for (const [method, path] of [
         ["GET", `${routine(r.id)}/versions`],
+        ["GET", `${routine(r.id)}/versions/1`],
         ["GET", `${routine(r.id)}/runs`],
         ["POST", `${routine(r.id)}/test`],
         ["POST", `${routine(r.id)}/publish`],
@@ -646,6 +647,12 @@ describe("versions and replay", () => {
         [1, "first"],
       ]);
       expect(versions[0]?.author).toEqual({ type: "person", id: ana.user.id });
+      // One version at any age, as the list shows it.
+      expect(ok(await call(ana, "GET", `${routine(r.id)}/versions/1`))).toMatchObject({
+        n: 1,
+        content: { prompt: "first" },
+      });
+      expect((await call(ana, "GET", `${routine(r.id)}/versions/9`)).status).toBe(404);
       expect(ok(await call(ana, "POST", `${routine(r.id)}/versions/1/restore?version=2`))).toMatchObject({
         prompt: "first",
         version: 3,
@@ -1102,6 +1109,10 @@ describe("review round 1", () => {
         [2, false],
         [1, false],
       ]);
+      // Read alone, version 1 hides its content from the same people.
+      const first = async (who: Person) =>
+        ok(await call(who, "GET", `${routine(r.id)}/versions/1`)).content === null;
+      expect([await first(bob), await first(carla), await first(ana)]).toEqual([true, true, false]);
       expect((await listed(carla, r.id))?.draft).toBeNull();
       expect((await listed(ana, r.id))?.draft?.prompt).toBe("PRIVATE-DRAFT");
     },

@@ -55,6 +55,7 @@ const EXTRAS: Record<string, string> = {
   publishRoutineDraft:
     "publishes a routine's draft as its next version (P29); the route came after the table",
   listRoutineVersions: "a routine's published versions (P29); the route came after the table",
+  getRoutineVersion: "one routine version at any age (P29); the route came after the table",
   restoreRoutineVersion:
     "publishes an older version of a routine again (P29); the route came after the table",
   testRoutine:

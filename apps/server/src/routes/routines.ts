@@ -22,6 +22,7 @@ import type {
   RoutineTarget,
   RoutineTestBody,
   RoutineTrigger,
+  RoutineVersion,
   RoutineVersions,
   RoutineWebhookResult,
   RoutineWebhookSecret,
@@ -59,6 +60,7 @@ import {
   fileRoutineSystem,
   hasWebhook,
   insertRoutine,
+  listedVersionOf,
   patternProblem,
   policySchema,
   type RoutineEdit,
@@ -530,6 +532,18 @@ export function registerRoutines(app: Hono<AppEnv>) {
     for (const v of versions)
       if (v.content && !(await readsContent(deps, me, row, v.content.target))) v.content = null;
     return c.json<RoutineVersions>({ versions });
+  });
+
+  app.get(`${WORKSPACE}/routines/:routineId/versions/:n`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await routineOf(c, me);
+    const n = Number(param(c, "n"));
+    if (!Number.isInteger(n) || n < 1) throw notFound("Version not found");
+    const version = await listedVersionOf(deps.db, row, n);
+    if (version.content && !(await readsContent(deps, me, row, version.content.target)))
+      version.content = null;
+    return c.json<RoutineVersion>(version);
   });
 
   // Restoring publishes a new version with the old one's content (the history isn't rewritten).

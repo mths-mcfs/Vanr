@@ -205,9 +205,10 @@ export function RoutineEditor({
   const [baseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
   const [draftRevision] = useState(routine?.draft?.revision ?? null);
   const behind = routine !== undefined && draftRevision !== null && baseVersion !== routine.version;
-  const versions = useApiQuery(
-    "listRoutineVersions",
-    { workspaceId, routineId: routine?.id ?? "" },
+  // The draft's own base, however many versions came after it: the newest 100 may not hold it.
+  const baseRead = useApiQuery(
+    "getRoutineVersion",
+    { workspaceId, routineId: routine?.id ?? "", n: String(baseVersion) },
     { enabled: behind },
   );
   const [kept, setKept] = useState<string | null>(null);
@@ -344,7 +345,7 @@ export function RoutineEditor({
 
   // E13: what the form sends, against the draft's base and the newer version. The fields both changed are named
   // before keeping, and one more such field asks to keep again.
-  const base = versions.data?.find((each) => each.n === baseVersion)?.content;
+  const base = baseRead.data?.content;
   const sent = content();
   const differ = (a: unknown, b: unknown) => canonical(a) !== canonical(b);
   const pairs: [FieldLabel, unknown, unknown, unknown][] =
@@ -528,7 +529,7 @@ export function RoutineEditor({
             <Callout
               tone="warning"
               actions={
-                <Button size="sm" disabled={!versions.isSuccess} onClick={() => setKept(keeping)}>
+                <Button size="sm" disabled={!baseRead.isSuccess} onClick={() => setKept(keeping)}>
                   {t("recur.form.keepDraft")}
                 </Button>
               }
