@@ -933,7 +933,18 @@ export async function editMessage(
   await reindex(deps, { kind: "message", id: row.id });
   deps.runtime.messageChanged(updated);
   const message = await hydrateOne(db, updated);
-  deps.hub.toChannel(row.channelId, { type: "message.updated", message });
+  // Held while it goes out: a delete waits for this frame, and one that came first leaves nothing to send.
+  const live = await db.transaction(async (tx) => {
+    const [now] = await tx
+      .select({ deletedAt: messages.deletedAt })
+      .from(messages)
+      .where(eq(messages.id, row.id))
+      .for("share");
+    if (!now || now.deletedAt) return false;
+    deps.hub.toChannel(row.channelId, { type: "message.updated", message });
+    return true;
+  });
+  if (!live) throw conflict("message.deleted", "This message was deleted");
   return message;
 }
 

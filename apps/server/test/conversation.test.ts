@@ -628,6 +628,28 @@ describe("edit and delete", () => {
   );
 
   test(
+    "an edit whose message is deleted before the edit goes out sends no text and answers 409",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const said = await post(ana, w, general, { body: "first words", clientId: "ed1" });
+      await done();
+      // The edit is written; its send waits behind its search entry.
+      const hold = holdTransactionFrom("search-index.ts");
+      const editing = call(ana, "PATCH", `${w}/messages/${said.id}`, { body: "now it says SECRET-E925" });
+      await hold.begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(204);
+      hold.release();
+      expect((await editing).status).toBe(409);
+      await done();
+      expect(JSON.stringify(socket.frames)).not.toContain("SECRET-E925");
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a blank edit by an author who left the public channel joins no one",
     async () => {
       const { workspaceId, w, ana, beto } = await team();
