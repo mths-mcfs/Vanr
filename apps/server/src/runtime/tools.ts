@@ -96,6 +96,8 @@ export interface ToolContext {
   trigger: { id: string; authorId: string; authorName: string } | null;
   /** The person who started the run (the message's author, if a person): the origin of what the run writes. */
   personId?: string | null;
+  /** In a routine test, the person testing: they asked (rule A3), so a connector's questions go to them. */
+  testerId?: string | null;
   /**
    * The runner lent to the agent when the run started (null: none). The run's admission checked who may use
    * that one, so the run keeps it: a runner swapped in mid-run isn't used (`runners/agent-tools.ts`).
@@ -115,6 +117,7 @@ export interface ToolContext {
    * destination) with the same payload runs only once: the retry gets the recorded result.
    */
   effectKey?: string;
+  routineMode?: RoutineMode;
   /** Delegates to another agent (the runtime injects it, because it needs to call the model). */
   delegate(target: AgentRow, question: string): Promise<string>;
   /** Creates the approval with the effect's preview and hash, posts the card and waits for the decision (`paused_for_approval`). */
@@ -1090,6 +1093,34 @@ const gateCallOf = (tool: string, plan: Planned, input: unknown): GateCall => ({
 export const hashOf = (tool: string, plan: Planned, input: unknown) =>
   payloadHash(tool, plan.payload ?? input);
 
+/** What a write would do in a test run, with the decision the gate would take. */
+export interface WouldDo {
+  tool: string;
+  title: string;
+  effect: EffectClass;
+  decision: GateDecision["kind"];
+}
+
+/**
+ * A routine's run in a special mode. `simulate`: a write doesn't run, it becomes "would do" (the gate decides the
+ * same way, so the test shows what would ask a person or be refused). `review`: every write asks a person, without
+ * a remembered rule or the model reviewer.
+ */
+export interface RoutineMode {
+  simulate?: (entry: WouldDo) => void;
+  review?: boolean;
+}
+
+/** Writes, or leaves the workspace: what a test run doesn't do and review mode takes to a person. */
+export const writesOrLeaves = (plan: { effect: EffectClass; destination: Destination }) =>
+  plan.effect !== "K0" || plan.destination.kind === "external";
+
+function simulated(decision: GateDecision["kind"], title: string): string {
+  const would =
+    decision === "deny" ? "be refused" : decision === "ask" ? "wait for a person to approve, then do" : "do";
+  return `Test run: nothing was done. In a real run this would ${would}: ${title}. Continue as if it went through.`;
+}
+
 /**
  * Validates, goes through the gate and runs. An input or tool error comes back as a result with isError (the
  * model corrects it); a denial returns the reason, so the model doesn't insist on the same path.
@@ -1115,14 +1146,33 @@ export async function runTool(
     throw err;
   }
   let call = gateCallOf(tool.name, plan, input);
+  const mode = ctx.routineMode;
+  const writes = writesOrLeaves(plan);
+  // Review mode: a write the table would let through asks too (as a workspace's rule would).
+  const reviewed = !!mode?.review && writes;
+  if (reviewed) call = { ...call, policy: "ask" };
   const decision = gate(ctx.risk, call);
+  if (mode?.simulate && writes) {
+    // Without a preview of its own, the title is just the name: the input goes with it, so the person sees what.
+    const title =
+      plan.preview && plan.preview.title !== tool.name
+        ? plan.preview.title
+        : `${tool.name} ${JSON.stringify(input).slice(0, 300)}`;
+    mode.simulate({ tool: tool.name, title, effect: plan.effect, decision: decision.kind });
+    // The flags move as if it had run: the next calls go through the gate the real way.
+    ctx.risk.record(call);
+    for (const r of plan.reads) ctx.risk.raise(r);
+    return { content: simulated(decision.kind, title), isError: false };
+  }
   if (decision.kind === "deny") {
     await ctx.recordDecision({ tool: tool.name, decision, approvalId: null, credential: plan.credential });
     return { content: denied(decision.reason, ctx.risk.reasons, plan.destination), isError: true };
   }
   let approvalId: string | null = null;
-  // Shortcuts of the request, always after the gate: a rule the person remembered, then the reviewer.
-  const shortcut = decision.kind === "ask" ? await shortcutOf(ctx, tool.name, plan, decision) : null;
+  // Shortcuts of the request, always after the gate: a rule the person remembered, then the reviewer (review mode
+  // takes neither).
+  const shortcut =
+    decision.kind === "ask" && !reviewed ? await shortcutOf(ctx, tool.name, plan, decision) : null;
   if (shortcut?.kind === "allow") {
     await ctx.recordDecision({
       tool: tool.name,
@@ -1149,7 +1199,7 @@ export async function runTool(
       card: plan.card,
       editable: plan.editable,
       credential: plan.credential ?? null,
-      rule: rememberable(decision) ? (plan.rule ?? null) : null,
+      rule: rememberable(decision) && !reviewed ? (plan.rule ?? null) : null,
       reviewed: shortcut?.kind === "ask",
       revise: (edits) => revise(ctx, tool, input, plan.editable, edits, granted),
     });

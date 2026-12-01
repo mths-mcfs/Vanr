@@ -938,6 +938,110 @@
     margin-block-end: var(--vr-space-3);
   }
 
+  .work-limits > .vr-field,
+  .work-limits > .vr-choice {
+    margin-block-start: var(--vr-space-4);
+  }
+
+  /* ---------- a routine's triggers ---------- */
+
+  .work-triggers {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .work-triggers > .vr-button {
+    align-self: flex-start;
+  }
+
+  .work-triggers > legend {
+    padding: 0;
+  }
+
+  .work-triggers__hint {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-triggers__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-trigger {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-trigger__head {
+    display: flex;
+    align-items: flex-end;
+    gap: var(--vr-space-3);
+  }
+
+  .work-trigger__head > :first-child {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* ---------- what a test would do; the versions ---------- */
+
+  .work-run__would {
+    flex-basis: 100%;
+    padding-inline-start: var(--vr-space-3);
+    border-inline-start: var(--vr-border) solid var(--vr-line);
+  }
+
+  .work-run__would-head {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-run__would ul {
+    margin: 0;
+    padding-inline-start: var(--vr-space-4);
+  }
+
+  .work-versions {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-version {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1) var(--vr-space-3);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-version__n {
+    font-weight: var(--vr-weight-medium);
+  }
+
   /* ---------- assignments ---------- */
 
   .work-assignments,

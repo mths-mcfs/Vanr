@@ -494,6 +494,33 @@ describe("an issue from a conversation", () => {
     ]);
   });
 
+  test("from a routine test's thread with no reply yet, the draft reads that thread, not the channel", async () => {
+    const server = newServer();
+    server.state.messages.push(
+      said({ id: "msg_before", body: "Earlier ordinary request" }),
+      said({
+        id: "msg_test",
+        body: "Draft-only instruction",
+        meta: { routine: { routineId: "rtn_1", name: "Digest", test: true }, spawnsThread: true },
+      }),
+    );
+    server.chat.thread("msg_test", "usr_ana", { title: "Digest test" });
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/threads/msg_test",
+      signedInAs: "usr_ana",
+      server,
+    });
+    const item = (await screen.findByText("Draft-only instruction")).closest("article");
+    if (item === null) throw new Error("no message");
+    await app.user.click(within(item).getByRole("button", { name: "Draft an issue with AI" }));
+    const ask = await screen.findByRole("dialog", { name: "Draft an issue with AI" });
+    await app.user.click(within(ask).getByRole("button", { name: "Write the draft" }));
+    const review = await screen.findByRole("dialog", { name: "New issue" });
+    expect((within(review).getByRole("textbox", { name: /Title/ }) as HTMLInputElement).value).toBe(
+      "Draft-only instruction",
+    );
+  });
+
   test("an issue drafted from a private channel is born in it, and stays out of sight of who isn't in it", async () => {
     const server = newServer();
     server.state.channels.push({

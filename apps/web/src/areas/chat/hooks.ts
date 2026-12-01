@@ -98,7 +98,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     const { message } = event.payload;
     const here =
       threadId === undefined
-        ? message.threadId === null
+        ? message.threadId === null && message.meta.routine?.test !== true
         : message.threadId === threadId || message.id === threadId;
     if (message.channelId === channelId && here) upsert([message]);
   });

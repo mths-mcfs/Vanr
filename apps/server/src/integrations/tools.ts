@@ -266,7 +266,8 @@ export function connectionTools(
             let res = await client.callTool(tool.name, input, { inputSchema: tool.inputSchema });
             // MRTR (2026-07-28): the server asks the person for data; the answer goes back with the `requestState`.
             // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
-            const to = ctx.personId ? { to: ctx.personId } : { toOwner: true as const };
+            const asked = ctx.personId ?? ctx.testerId;
+            const to = asked ? { to: asked } : { toOwner: true as const };
             for (let round = 1; res.kind === "input_required"; round++) {
               const forms = formsOf(res.inputRequests);
               if (forms.unsupported.length > 0)

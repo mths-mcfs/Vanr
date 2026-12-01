@@ -1052,8 +1052,16 @@ describe("what the screen sees", () => {
       // While it runs, an execution has no run yet: the channel it runs for is what hides it.
       const routine = await newRoutine({ target: { kind: "file" }, runningSince: new Date() });
       await execution(routine.id, { status: "running", channelId: privateCh });
-      const [asBob] = await toRoutines(server.deps, { workspaceId, userId: bob.user.id }, [routine]);
-      const [asAna] = await toRoutines(server.deps, { workspaceId, userId: ana.user.id }, [routine]);
+      const [asBob] = await toRoutines(
+        server.deps,
+        { workspaceId, userId: bob.user.id, role: "member", handle: "bob" },
+        [routine],
+      );
+      const [asAna] = await toRoutines(
+        server.deps,
+        { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+        [routine],
+      );
       expect([asBob?.running, asAna?.running]).toEqual([false, true]);
     },
     SERVER_TEST_MS,
@@ -1070,8 +1078,16 @@ describe("what the screen sees", () => {
       const at = new Date();
       const routine = await newRoutine({ target: { kind: "file" }, runningSince: at });
       await execution(routine.id, { status: "running", runId: await agentRun(0, privateCh) });
-      const [asBob] = await toRoutines(server.deps, { workspaceId, userId: bob.user.id }, [routine]);
-      const [asAna] = await toRoutines(server.deps, { workspaceId, userId: ana.user.id }, [routine]);
+      const [asBob] = await toRoutines(
+        server.deps,
+        { workspaceId, userId: bob.user.id, role: "member", handle: "bob" },
+        [routine],
+      );
+      const [asAna] = await toRoutines(
+        server.deps,
+        { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+        [routine],
+      );
       expect([asBob?.running, asAna?.running]).toEqual([false, true]);
     },
     SERVER_TEST_MS,
@@ -1084,7 +1100,11 @@ describe("what the screen sees", () => {
       const url = webhookUrl(server.deps, routine);
       expect(url).toBe(`${server.deps.config.publicUrl}/api/v1/hooks/routines/hook_public`);
       expect(url).not.toContain("secret");
-      const [view] = await toRoutines(server.deps, { workspaceId, userId: ana.user.id }, [routine]);
+      const [view] = await toRoutines(
+        server.deps,
+        { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+        [routine],
+      );
       expect(view).toMatchObject({ webhookUrl: url, webhookHasSecret: true });
       expect(JSON.stringify(view)).not.toContain("sealed-secret-value");
       expect(
@@ -1101,13 +1121,13 @@ describe("what the screen sees", () => {
     "a saved trigger or target that doesn't pass its schema is rejected, not trusted",
     async () => {
       const bad = await newRoutine({ trigger: { kind: "schedule", rule: { freq: "secondly" } } });
-      await expect(toRoutines(server.deps, { workspaceId, userId: ana.user.id }, [bad])).rejects.toThrow(
-        "invalid trigger",
-      );
+      await expect(
+        toRoutines(server.deps, { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" }, [bad]),
+      ).rejects.toThrow("invalid trigger");
       const target = await newRoutine({ target: { kind: "spreadsheet" } });
-      await expect(toRoutines(server.deps, { workspaceId, userId: ana.user.id }, [target])).rejects.toThrow(
-        "invalid target",
-      );
+      await expect(
+        toRoutines(server.deps, { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" }, [target]),
+      ).rejects.toThrow("invalid target");
     },
     SERVER_TEST_MS,
   );

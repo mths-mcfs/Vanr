@@ -255,7 +255,10 @@ export const routines = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
     target: jsonb("target").$type<Record<string, unknown>>().notNull(),
+    /** The first trigger (the one the list shows). The others are in `extraTriggers`. */
     trigger: jsonb("trigger").$type<Record<string, unknown>>().notNull(),
+    /** The other triggers: at most one schedule, one email and one webhook in all; events, any number. */
+    extraTriggers: jsonb("extra_triggers").$type<Record<string, unknown>[]>().notNull().default([]),
     active: boolean("active").notNull().default(true),
     nextFireAt: ts("next_fire_at"),
     /** While running, when it started (prevents two executions at once). */
@@ -288,6 +291,10 @@ export const routines = pgTable(
     scheduleFrom: ts("schedule_from"),
     /** Why the routine turned itself off (`failures`: N failures in a row). Turning it on again clears it. */
     pausedReason: text("paused_reason"),
+    /** The published version (`routine_versions.n`): the one that runs. */
+    version: integer("version").notNull().default(1),
+    /** An edit not published yet: a test run can run it; publishing makes it a new version. */
+    draft: jsonb("draft").$type<Record<string, unknown>>(),
     createdBy: text("created_by").notNull(),
     createdAt: createdAt(),
   },
@@ -342,6 +349,12 @@ export const routineExecutions = pgTable(
     threadId: text("thread_id"),
     messageId: text("message_id"),
     runId: text("run_id"),
+    /** The routine's version the execution started with (an edit in the middle doesn't change it). */
+    version: integer("version"),
+    /** Replay: the execution the payload came from. */
+    replayOf: text("replay_of"),
+    /** A test run: the writes the execution would do, each with the gate's decision. */
+    wouldDo: jsonb("would_do").$type<{ tool: string; title: string; effect: string; decision: string }[]>(),
   },
   (t) => [
     index("routine_executions_routine_idx").on(t.routineId, t.at),
@@ -357,6 +370,26 @@ export const routineExecutions = pgTable(
       .where(sql`status = 'queued' and trigger is distinct from 'retry'`),
     index("routine_executions_queue_idx").on(t.notBefore).where(sql`status = 'queued'`),
   ],
+);
+
+/**
+ * The published versions of a routine: the whole content of each publication (name, request, agent, target,
+ * triggers and rules) and who published it. Restoring publishes a new version with the old one's content.
+ */
+export const routineVersions = pgTable(
+  "routine_versions",
+  {
+    id: text("id").primaryKey(),
+    routineId: text("routine_id")
+      .notNull()
+      .references(() => routines.id, { onDelete: "cascade" }),
+    n: integer("n").notNull(),
+    content: jsonb("content").$type<Record<string, unknown>>().notNull(),
+    author: jsonb("author").$type<Actor>().notNull(),
+    restoredFrom: integer("restored_from"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("routine_versions_n_uq").on(t.routineId, t.n)],
 );
 
 /**

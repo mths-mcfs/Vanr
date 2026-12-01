@@ -265,8 +265,12 @@ export const COVERAGE: readonly Journey[] = [
         file: "calendar-routines.e2e.ts",
         test: "a routine written here runs by hand and shows its finished run",
       },
+      {
+        file: "calendar-routines.e2e.ts",
+        test: "an edit is tested on its draft, published as the next version, and a failure alerts the owner",
+      },
     ],
-    missing: "A routine delivered in a direct conversation, and confirming an agent's calendar proposal.",
+    missing: "Confirming an agent's calendar proposal.",
     rest: "P32",
   },
   {
