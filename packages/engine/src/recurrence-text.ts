@@ -249,6 +249,11 @@ export function parseRulePhrase(phrase: string, timezone: string): ParsedRule {
         : days;
     return withTimes({ freq: "monthly", weekdays: realDays, bySetPos: [pos], timezone });
   }
+  // "Every other Monday", "every second Monday": every two weeks on that day.
+  if (days.length && /\bevery (?:other|second|2nd)\b/.test(text))
+    return withTimes({ freq: "weekly", interval: 2, weekdays: days, timezone });
+  // Without "of the month" a position means nothing here: saying so beats dropping it.
+  if (pos !== null && days.length) return { ok: false, code: "rule.not_understood" };
 
   m =
     /\b(?:todo mes|mensalmente|every month|monthly)(?: no| on)?(?: dia| day| the)? (\d{1,2})\b/.exec(text) ??

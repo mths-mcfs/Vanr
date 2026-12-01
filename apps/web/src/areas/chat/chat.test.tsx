@@ -192,6 +192,52 @@ describe("a channel", () => {
     expect(fresh.queryByRole("button", { name: /^Pick |Add to calendar/ }) === null).toBe(true);
   });
 
+  test("an admin who reads the conversation decides a proposal as the server lets them; one in a conversation they don't read stays hidden", async () => {
+    const server = newServer();
+    const [sync] = server.work.proposals;
+    if (sync !== undefined)
+      server.work.proposals.push(
+        { ...sync, id: "prp_open", title: "Open booking", channelId: "ch_general" },
+        { ...sync, id: "prp_hidden", title: "Hidden booking", channelId: "ch_ana_only" },
+      );
+    server.state.channels.push({
+      id: "ch_ana_only",
+      workspaceId: WS,
+      name: "ana-notes",
+      topic: "",
+      isGeneral: false,
+      visibility: "private",
+      budgetPerMonthUsd: null,
+      createdAt: at(-60),
+      memberIds: ["usr_ana"],
+    });
+    const app = await open("/channel/ch_general", "usr_jonas", server);
+    const log = await screen.findByRole("log", { name: "Messages" });
+    await act(async () => {
+      for (const id of ["prp_open", "prp_hidden"])
+        server.emit(
+          WS,
+          {
+            type: "message.posted",
+            message: message({
+              id: `msg_${id}`,
+              body: "",
+              author: { type: "agent", id: "agt_scout" },
+              meta: { calendarProposal: { proposalId: id } },
+            }),
+          },
+          "ch_general",
+        );
+    });
+    const card = within(await within(log).findByRole("article", { name: "Open booking" }));
+    await app.user.click(await card.findByRole("button", { name: /^Pick |Add to calendar/ }));
+    expect(await card.findByText(/^On the calendar: /)).toBeDefined();
+    expect(server.work.proposals.find((p) => p.id === "prp_open")?.decidedBy).toBe("usr_jonas");
+    // The other proposal's card is in a conversation Jonas doesn't read: being an admin doesn't open it.
+    expect(await within(log).findByText("The proposal could not be loaded")).toBeDefined();
+    expect(within(log).queryByRole("article", { name: "Hidden booking" }) === null).toBe(true);
+  });
+
   test("text that is only spaces is not sent", async () => {
     const app = await open("/channel/ch_general");
     const field = await screen.findByRole("textbox", { name: "Write in #general" });

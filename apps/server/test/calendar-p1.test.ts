@@ -185,6 +185,21 @@ describe("a proposal with up to three times, picked in the conversation", () => 
         );
       expect((await proposal(t, t.carla, id)).status).toBe(404);
       expect((await confirm(t, t.carla, id, 0)).status).toBe(404);
+      // In the channel she reads it; once she leaves, she no longer does.
+      await server.deps.db
+        .insert(schema.channelMemberships)
+        .values({ channelId: secret, memberType: "person", memberId: t.carla.user.id });
+      expect(ok(await proposal(t, t.carla, id))).toMatchObject({ title: "Board only" });
+      await server.deps.db
+        .delete(schema.channelMemberships)
+        .where(
+          and(
+            eq(schema.channelMemberships.channelId, secret),
+            eq(schema.channelMemberships.memberId, t.carla.user.id),
+          ),
+        );
+      expect((await proposal(t, t.carla, id)).status).toBe(404);
+      expect((await confirm(t, t.carla, id, 0)).status).toBe(404);
       expect(ok(await proposal(t, t.ana, id))).toMatchObject({ title: "Board only" });
     },
     SERVER_TEST_MS,

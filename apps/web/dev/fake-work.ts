@@ -6,6 +6,8 @@
 // event's creator, its participants or an admin delete it, as only a routine's creator or an admin changes
 // it. Never part of the production build.
 import type * as T from "@vanr/contract";
+import { nextRuns } from "@vanr/engine/recurrence";
+import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
@@ -606,10 +608,19 @@ export class FakeWork {
       (event.createdBy.type === "person" && event.createdBy.id === scope.user.id) ||
       event.participants.some((each) => each.type === "person" && each.id === scope.user.id) ||
       configures(scope);
-    /** Whoever a proposal is for, or an admin; anyone else gets a missing one. */
-    const answers = (scope: Scope, proposal: FakeProposal) =>
-      configures(scope) ||
-      proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id);
+    /**
+     * As the server: who a proposal is for, or whoever reads the conversation its card is in (an admin, for one
+     * without a card) reads it; anyone else gets a missing one. Who it is for, or such an admin, decides.
+     */
+    const readsProposal = (scope: Scope, proposal: FakeProposal) =>
+      proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id) ||
+      (proposal.channelId !== undefined
+        ? this.host.readsChannel(scope.user.id, proposal.channelId, scope.workspaceId)
+        : configures(scope));
+    const decides = (scope: Scope, proposal: FakeProposal) =>
+      readsProposal(scope, proposal) &&
+      (configures(scope) ||
+        proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id));
     const withRoutine = (
       handler: (scope: Scope, routine: FakeRoutine, params: Record<string, unknown>) => FilesReply,
       edit = false,
@@ -754,8 +765,9 @@ export class FakeWork {
         const proposal = this.proposals.find(
           (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
         );
-        if (proposal === undefined || !answers(scope, proposal))
+        if (proposal === undefined || !readsProposal(scope, proposal))
           return fail(404, "not_found", "Proposal not found");
+        if (!decides(scope, proposal)) return fail(403, "forbidden", "Only a participant decides");
         if (proposal.status !== "pending")
           return fail(409, "calendar.proposal_closed", "This proposal was already answered");
         const option = typeof params.option === "number" ? params.option : 0;
@@ -781,8 +793,9 @@ export class FakeWork {
         const proposal = this.proposals.find(
           (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
         );
-        if (proposal === undefined || !answers(scope, proposal))
+        if (proposal === undefined || !readsProposal(scope, proposal))
           return fail(404, "not_found", "Proposal not found");
+        if (!decides(scope, proposal)) return fail(403, "forbidden", "Only a participant decides");
         if (proposal.status !== "pending")
           return fail(409, "calendar.proposal_closed", "This proposal was already answered");
         proposal.status = "dismissed";
@@ -794,12 +807,8 @@ export class FakeWork {
           (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
         );
         // Who it is for, or whoever reads the conversation its card is in: the others don't learn of it.
-        const reads =
-          proposal !== undefined &&
-          (answers(scope, proposal) ||
-            (proposal.channelId !== undefined &&
-              this.host.readsChannel(scope.user.id, proposal.channelId, scope.workspaceId)));
-        if (proposal === undefined || !reads) return fail(404, "not_found", "Proposal not found");
+        if (proposal === undefined || !readsProposal(scope, proposal))
+          return fail(404, "not_found", "Proposal not found");
         const { workspaceId: _w, channelId: _c, ...rest } = proposal;
         return reply(200, rest);
       }),
@@ -823,6 +832,16 @@ export class FakeWork {
         event.start = new Date(start).toISOString();
         event.end = new Date(end).toISOString();
         if (text(params.title) !== undefined) event.title = text(params.title) ?? event.title;
+        if (params.location !== undefined) event.location = text(params.location) ?? null;
+        if (params.description !== undefined) event.description = text(params.description) ?? null;
+        if (typeof params.timezone === "string") event.timezone = params.timezone;
+        if (typeof params.allDay === "boolean") event.allDay = params.allDay;
+        event.startDate = event.allDay ? localDate(new Date(event.start), event.timezone) : null;
+        event.endDate = event.allDay ? localDate(new Date(Date.parse(event.end) - 1), event.timezone) : null;
+        if (params.rule !== undefined) {
+          event.rule = (params.rule as T.RecurrenceRule | null) ?? null;
+          event.recurrence = event.rule?.freq ?? null;
+        }
         this.changes.unshift({
           id: this.host.id("ech"),
           workspaceId: scope.workspaceId,
@@ -1156,6 +1175,19 @@ export class FakeWork {
         routine.webhookHasSecret = true;
         return reply(200, { secret: `whsec_${this.host.id("s")}`, url: routine.webhookUrl ?? "" });
       }, true),
+      parseRoutineRule: within((_scope, params) => {
+        const parsed = parseRulePhrase(text(params.phrase) ?? "", text(params.timezone) ?? "UTC");
+        return reply(200, {
+          ok: parsed.ok,
+          rule: parsed.ok ? parsed.rule : null,
+          code: parsed.ok ? null : parsed.code,
+          error: parsed.ok ? null : parsed.code,
+          description: parsed.ok ? describeRulePhrase(parsed.rule, "en") : null,
+          upcomingFireTimes: parsed.ok
+            ? nextRuns(parsed.rule, this.host.now(), 4).map((at) => at.toISOString())
+            : [],
+        });
+      }),
       parseRoutineSchedule: within((_scope, params) => {
         const phrase = (text(params.phrase) ?? "").toLowerCase();
         const match = /^every day at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/.exec(phrase.trim());

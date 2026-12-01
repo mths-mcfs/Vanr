@@ -7,7 +7,7 @@ import type { CalendarProposal } from "@vanr/contract";
 import { Button } from "@vanr/ui";
 import { useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
-import { type Actors, useActors, useMyId, useOutcome } from "../issues/shared.tsx";
+import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 
 export function ProposalCard({
@@ -60,6 +60,9 @@ export function ProposalCard({
   const options =
     proposal.options.length > 0 ? proposal.options : [{ start: proposal.start, end: proposal.end }];
   const invited = proposal.participants.some((each) => each.type === "person" && each.id === me);
+  // As the server decides: who it is for, or an admin who reads it (the card is only shown to its readers).
+  const configures = useConfigures(workspaceId);
+  const decides = invited || configures;
   // One confirmed before options existed has no `chosen`: its own time is the one booked.
   const chosen = (proposal.chosen === null ? undefined : options[proposal.chosen]) ?? options[0];
 
@@ -71,7 +74,7 @@ export function ProposalCard({
       <p className="work-proposal__title">{proposal.title}</p>
       {proposal.note !== null && proposal.note !== "" && <p>{proposal.note}</p>}
       {proposal.status === "pending" ? (
-        invited ? (
+        decides ? (
           <>
             {options.length === 1 && options[0] !== undefined && <p>{span(options[0])}</p>}
             <div className="work-proposal__actions">

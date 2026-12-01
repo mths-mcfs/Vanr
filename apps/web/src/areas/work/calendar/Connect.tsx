@@ -274,9 +274,10 @@ function Google({ workspaceId }: { workspaceId: string }) {
       <h3 id="cal-google" className="work-subhead">
         {t("google.title")}
       </h3>
+      {/* Before connecting and while connected: what goes to Google, and that disconnecting takes it off. */}
+      <p className="page__muted">{t("google.body")}</p>
       {g.email === null ? (
         <>
-          <p className="page__muted">{t("google.body")}</p>
           <div className="work-connect__actions">
             <Button
               size="sm"

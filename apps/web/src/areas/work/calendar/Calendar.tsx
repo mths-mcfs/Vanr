@@ -1,8 +1,10 @@
-// The calendar shared by people and their agents: a week of day columns, a month, or a two-week agenda. Each
+// The calendar shared by people and their agents: a day by the hour, a week of day columns, a month, or a
+// two-week agenda. Each
 // day shows people's things first (events, busy time from their other calendars, due issues) and then, under an
 // "Agents" rule in each agent's own color, what the agents will do: routine runs with their cost and "skip this
 // run", open sessions, the issues an agent carries. The agents' proposals wait above. An event moves to another
-// day by dragging it (with an Undo); its dialog keeps its history. The calendar is read on opening, on every
+// day, or in the day view to another hour, by dragging it (with an Undo); its dialog sets the exact time and keeps
+// its history. The calendar is read on opening, on every
 // change pushed to the page, and every minute.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
@@ -25,6 +27,7 @@ import {
   dayParts,
   draggable,
   type Entry,
+  hoursOf,
   movedTo,
   rangeOf,
   stepOf,
@@ -33,7 +36,7 @@ import {
   WHO,
   type Who,
 } from "./layout.ts";
-import { NewEventDialog } from "./NewEvent.tsx";
+import { EventFormDialog } from "./NewEvent.tsx";
 import { ProposalCard } from "./Proposal.tsx";
 import { RunDialog } from "./RunDialog.tsx";
 
@@ -85,7 +88,9 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   const title =
     view === "month"
       ? new Intl.DateTimeFormat(locale, { month: "long", year: "numeric" }).format(anchor)
-      : t("week.range", { from: short.format(from), to: shortWithYear.format(addDays(to, -1)) });
+      : view === "day"
+        ? new Intl.DateTimeFormat(locale, { dateStyle: "full" }).format(from)
+        : t("week.range", { from: short.format(from), to: shortWithYear.format(addDays(to, -1)) });
 
   const header = (
     <header className="work__head work-cal__head">
@@ -166,7 +171,9 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
         />
         {who !== "people" && <OnEvent range={range.data} tones={tones} />}
         {nothing && <p className="work-cal__empty">{t("cal.empty")}</p>}
-        {view === "week" ? (
+        {view === "day" ? (
+          <DayView {...props} />
+        ) : view === "week" ? (
           <Week {...props} />
         ) : view === "month" ? (
           <Month
@@ -174,7 +181,7 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
             month={anchor.getMonth()}
             onDay={(day) => {
               setAnchor(day);
-              setView("agenda");
+              setView("day");
             }}
           />
         ) : (
@@ -190,7 +197,7 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
       {toolbar}
       {body}
       {creatingOn !== null && (
-        <NewEventDialog
+        <EventFormDialog
           workspaceId={workspaceId}
           day={creatingOn}
           onClose={() => setCreatingOn(null)}
@@ -261,7 +268,7 @@ function useGoogleReturn(workspaceId: string) {
   }, [google, go, t, toast, workspaceId]);
 }
 
-/** Moving an occurrence to another day, with an Undo that puts it back. */
+/** Moving an occurrence to another day or hour, with an Undo that puts it back. */
 function useMove(workspaceId: string) {
   const t = useMessages("work");
   const { locale } = useLocale();
@@ -271,8 +278,8 @@ function useMove(workspaceId: string) {
     invalidates: () => [{ method: "getCalendar", args: { workspaceId } }],
     onError: (error) => outcome.failed(error),
   });
-  return (event: CalendarEvent, day: Date) => {
-    const to = movedTo(event, day);
+  return (event: CalendarEvent, day: Date, hour?: number) => {
+    const to = movedTo(event, day, hour);
     if (to.start === event.start) return;
     const back = { start: event.start, end: event.end };
     update.mutate(
@@ -284,9 +291,12 @@ function useMove(workspaceId: string) {
             tone: "success",
             title: t("cal.moved", {
               title: event.title,
-              day: new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" }).format(
-                day,
-              ),
+              day: new Intl.DateTimeFormat(locale, {
+                weekday: "long",
+                day: "numeric",
+                month: "long",
+                ...(hour !== undefined && { hour: "2-digit", minute: "2-digit" }),
+              }).format(new Date(to.start)),
             }),
             action: {
               label: t("cal.undo"),
@@ -313,7 +323,7 @@ interface ViewProps {
   onOpen: (event: CalendarEvent) => void;
   onRun: (run: CalendarRoutineRun) => void;
   onCreate: (day: Date) => void;
-  onMove: (event: CalendarEvent, day: Date) => void;
+  onMove: (event: CalendarEvent, day: Date, hour?: number) => void;
 }
 
 /** Whether the person may move this event: who added it, who takes part, or whoever sets the workspace up. */
@@ -412,6 +422,93 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
         );
       })}
     </div>
+  );
+}
+
+const HOURS = Array.from({ length: 24 }, (_, hour) => hour);
+
+/** One day by the hour: an event dropped on an hour starts on it, keeping its length. */
+function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate, onMove }: ViewProps) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const mayEdit = useMayEdit(workspaceId);
+  const dragged = useRef<CalendarEvent | null>(null);
+  const [over, setOver] = useState<number | null>(null);
+  const day = days[0] ?? new Date();
+  const key = dayKey(day);
+  const label = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" }).format(
+    day,
+  );
+  const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
+  const { whole, hours } = hoursOf(parts.get(key) ?? { people: [], agents: [] });
+  const drag = {
+    can: (event: CalendarEvent) => draggable(event) && mayEdit(event),
+    start: (event: CalendarEvent) => {
+      dragged.current = event;
+    },
+    end: () => {
+      dragged.current = null;
+      setOver(null);
+    },
+  };
+  return (
+    <section
+      className="work-dayview"
+      aria-label={label}
+      data-today={key === today || undefined}
+      aria-current={key === today ? "date" : undefined}
+    >
+      <header className="work-day__head">
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={<Plus size={14} />}
+          aria-label={t("week.addOn", { day: label })}
+          onClick={() => onCreate(day)}
+        />
+      </header>
+      <Entries workspaceId={workspaceId} entries={whole} tones={tones} onOpen={onOpen} onRun={onRun} />
+      <div className="work-dayview__hours">
+        {HOURS.map((hour) => {
+          const at = time.format(new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour));
+          return (
+            // biome-ignore lint/a11y/useSemanticElements: an hour is a drop target, not a form's fieldset.
+            <div
+              key={hour}
+              role="group"
+              aria-label={at}
+              className="work-dayview__hour"
+              data-drop={over === hour || undefined}
+              onDragOver={(event) => {
+                if (dragged.current === null) return;
+                event.preventDefault();
+                setOver(hour);
+              }}
+              onDragLeave={() => setOver((now) => (now === hour ? null : now))}
+              onDrop={(event) => {
+                event.preventDefault();
+                setOver(null);
+                const moving = dragged.current;
+                dragged.current = null;
+                if (moving !== null) onMove(moving, day, hour);
+              }}
+            >
+              <span className="work-dayview__time" aria-hidden="true">
+                {at}
+              </span>
+              <Entries
+                workspaceId={workspaceId}
+                entries={hours.get(hour) ?? []}
+                tones={tones}
+                onOpen={onOpen}
+                onRun={onRun}
+                drag={drag}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

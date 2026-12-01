@@ -877,12 +877,7 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
                 if (k === "where")
                   return (...a: Parameters<typeof del.where>) => {
                     const q = d.where(...a);
-                    return {
-                      then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
-                        land()
-                          .then(() => q)
-                          .then(res, rej),
-                    };
+                    return land().then(() => q);
                   };
                 const v = Reflect.get(d, k, d);
                 return typeof v === "function" ? v.bind(d) : v;

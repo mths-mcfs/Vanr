@@ -1,7 +1,7 @@
 // One occurrence of an event: when, how it repeats, where, the notes, who it is for and who added it, and its
-// history (who changed what). Whoever added it, its participants and whoever sets the workspace up may delete it;
-// in a series they pick this occurrence, it and the ones after it, or every one. An agent's change is undone
-// from the history.
+// history (who changed what). Whoever added it, its participants and whoever sets the workspace up may change or
+// delete it; in a series they pick this occurrence, it and the ones after it, or every one. An agent's change is
+// undone from the history.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarEventChange } from "@vanr/contract";
 import { Button, Dialog, DialogContent, Radio, RadioGroup } from "@vanr/ui";
@@ -11,6 +11,7 @@ import { type Actors, useConfigures, useMyId, useOutcome } from "../issues/share
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText } from "../RichText.tsx";
 import { describeRule, type RuleWords } from "../time.ts";
+import { EventFormDialog } from "./NewEvent.tsx";
 
 const SCOPES = ["this", "following", "all"] as const;
 type Scope = (typeof SCOPES)[number];
@@ -50,6 +51,7 @@ export function EventDialog({
   const outcome = useOutcome();
   const words = useRuleWords();
   const [scope, setScope] = useState<Scope>("this");
+  const [editing, setEditing] = useState(false);
   const remove = useApiMutation("deleteCalendarEvent", {
     invalidates: () => [{ method: "getCalendar", args: { workspaceId } }],
     onError: (error) => outcome.failed(error),
@@ -86,6 +88,8 @@ export function EventDialog({
       },
     );
 
+  if (editing) return <EventFormDialog workspaceId={workspaceId} event={event} onClose={onClose} />;
+
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -93,9 +97,14 @@ export function EventDialog({
         closeLabel={common("action.close")}
         footer={
           mayDelete ? (
-            <Button variant="danger" loading={remove.isPending} onClick={confirm}>
-              {t("cal.delete")}
-            </Button>
+            <>
+              <Button variant="secondary" onClick={() => setEditing(true)}>
+                {t("cal.edit")}
+              </Button>
+              <Button variant="danger" loading={remove.isPending} onClick={confirm}>
+                {t("cal.delete")}
+              </Button>
+            </>
           ) : undefined
         }
       >

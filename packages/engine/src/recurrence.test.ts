@@ -275,6 +275,9 @@ describe("phrases", () => {
     expect(rule("every monday at 10:30")).toEqual({ freq: "weekly", weekdays: ["MO"], times: ["10:30"] });
     expect(rule("every 30 minutes")).toEqual({ freq: "minutely", interval: 30 });
     expect(rule("last friday of the month")).toEqual({ freq: "monthly", weekdays: ["FR"], bySetPos: [-1] });
+    for (const phrase of ["every second Monday", "every other Monday"])
+      expect(rule(phrase)).toEqual({ freq: "weekly", interval: 2, weekdays: ["MO"] });
+    expect(parseRulePhrase("every first Friday", "UTC")).toEqual({ ok: false, code: "rule.not_understood" });
   });
 
   test("what it does not understand becomes a code", () => {

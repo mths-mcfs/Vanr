@@ -3,12 +3,13 @@ import { describe, expect, test } from "bun:test";
 // Local days are read in UTC here, wherever the tests run.
 process.env.TZ = "UTC";
 
-import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
-import { dayKey, weekDays } from "../time.ts";
+import type { CalendarEvent, CalendarRange, CalendarRoutineRun, RecurrenceRule } from "@vanr/contract";
+import { browserTimezone, dayKey, weekDays } from "../time.ts";
 import {
   dayParts,
   draggable,
   type Entry,
+  hoursOf,
   monthCells,
   movedTo,
   nextStarts,
@@ -190,10 +191,63 @@ describe("views and moves", () => {
     expect(draggable(event({ title: "Series", rule: { freq: "daily", timezone: "UTC" } }))).toBe(false);
   });
 
+  test("a day by the hour: one day long, steps a day, and drops start on the hour", () => {
+    const friday = new Date(2026, 10, 13, 15, 40);
+    const { from, to, days } = rangeOf("day", friday);
+    expect([dayKey(from), dayKey(to), days.length]).toEqual(["2026-11-13", "2026-11-14", 1]);
+    expect(dayKey(stepOf("day", friday, 1))).toBe("2026-11-14");
+    expect(dayKey(stepOf("day", friday, -1))).toBe("2026-11-12");
+    const span = {
+      start: new Date(2026, 10, 13, 14, 30).toISOString(),
+      end: new Date(2026, 10, 13, 16).toISOString(),
+    };
+    expect(movedTo(span, friday, 9)).toEqual({
+      start: new Date(2026, 10, 13, 9).toISOString(),
+      end: new Date(2026, 10, 13, 10, 30).toISOString(),
+    });
+    const day = range({
+      events: [
+        event({ title: "Late", start: span.start, end: span.end }),
+        event({
+          title: "Off",
+          allDay: true,
+          startDate: "2026-11-13",
+          start: from.toISOString(),
+          end: to.toISOString(),
+        }),
+        event({
+          title: "Overnight",
+          start: new Date(2026, 10, 12, 22).toISOString(),
+          end: new Date(2026, 10, 13, 2).toISOString(),
+        }),
+      ],
+    });
+    const { whole, hours } = hoursOf(dayParts(day, days).get("2026-11-13") ?? { people: [], agents: [] });
+    const titles = (entries: Entry[] | undefined) =>
+      (entries ?? []).map((entry) => (entry.kind === "event" ? entry.event.title : entry.kind));
+    expect(titles(whole)).toEqual(["Off"]);
+    expect(titles(hours.get(14))).toEqual(["Late"]);
+    // An event from the night before sits at midnight.
+    expect(titles(hours.get(0))).toEqual(["Overnight"]);
+  });
+
   test("the next dates of a repeating event, before it is saved", () => {
     const friday = new Date(2026, 10, 13, 10);
-    expect(nextStarts("daily", friday).map(dayKey)).toEqual(["2026-11-13", "2026-11-14", "2026-11-15"]);
-    expect(nextStarts("weekdays", friday).map(dayKey)).toEqual(["2026-11-13", "2026-11-16", "2026-11-17"]);
-    expect(nextStarts("weekly", friday).map(dayKey)).toEqual(["2026-11-13", "2026-11-20", "2026-11-27"]);
+    const timezone = browserTimezone();
+    const next = (rule: Omit<RecurrenceRule, "timezone">) =>
+      nextStarts({ ...rule, timezone }, friday).map(dayKey);
+    expect(next({ freq: "daily" })).toEqual(["2026-11-13", "2026-11-14", "2026-11-15"]);
+    expect(next({ freq: "weekly", weekdays: ["MO", "TU", "WE", "TH", "FR"] })).toEqual([
+      "2026-11-13",
+      "2026-11-16",
+      "2026-11-17",
+    ]);
+    expect(next({ freq: "weekly", weekdays: ["FR"] })).toEqual(["2026-11-13", "2026-11-20", "2026-11-27"]);
+    // "Every other Monday" counts weeks from the start's week, as the saved series will: not the 16th.
+    expect(next({ freq: "weekly", interval: 2, weekdays: ["MO"] })).toEqual([
+      "2026-11-23",
+      "2026-12-07",
+      "2026-12-21",
+    ]);
   });
 });
