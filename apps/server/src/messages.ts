@@ -14,12 +14,14 @@ import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { parseMentions } from "@vanr/engine/text";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { ChannelRow } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { badRequest, conflict, forbidden } from "./http";
+import { publishNotifications } from "./notifications";
 import { notifyForMessage } from "./notify-sources";
+import { publishedDraftRuns } from "./run-access";
 import { reindex, unindex } from "./search-index";
 import { publishThread } from "./threads";
 
@@ -239,6 +241,25 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     .from(messageDispatches)
     .where(inArray(messageDispatches.messageId, messageIds))
     .orderBy(asc(messageDispatches.at));
+  // A draft run's outcome is the requester's until its drafts are posted, and stays theirs after a discard: its
+  // id and "answered" would tell everyone a hidden run exists and what it did.
+  const runIds = [...new Set(rows.flatMap((r) => (r.state === "handled" && r.runId ? [r.runId] : [])))];
+  const hidden = new Set(
+    runIds.length === 0
+      ? []
+      : (
+          await db
+            .select({ id: schema.runs.id })
+            .from(schema.runs)
+            .where(
+              and(
+                inArray(schema.runs.id, runIds),
+                isNotNull(schema.runs.draftForUserId),
+                notInArray(schema.runs.id, publishedDraftRuns(db)),
+              ),
+            )
+        ).map((r) => r.id),
+  );
   for (const r of rows) {
     const rec = out.get(r.messageId) ?? noReceipts();
     out.set(r.messageId, rec);
@@ -249,7 +270,7 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     rec.viewedBy.push(r.agentId);
     if (r.state === "queued") rec.queuedBy = [...(rec.queuedBy ?? []), r.agentId];
     if (r.state === "claimed" || r.state === "handled") rec.claimedBy.push(r.agentId);
-    if (r.state === "handled" && r.runId && r.status) {
+    if (r.state === "handled" && r.runId && r.status && !hidden.has(r.runId)) {
       rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
     }
   }
@@ -269,15 +290,64 @@ async function goneFiles(db: Db, rows: MessageRow[]): Promise<Set<string>> {
   return ids;
 }
 
-/** Of the messages these rows quote, the ones retracted since: their excerpt no longer shows. */
+/** Of the messages these rows quote, the ones retracted or deleted since: their excerpt no longer shows. */
 async function retractedQuotes(db: Db, rows: MessageRow[]): Promise<Set<string>> {
   const quoted = [...new Set(rows.flatMap((r) => metaOf(r).replyTo?.messageId ?? []))];
   if (quoted.length === 0) return new Set();
   const found = await db
     .select({ id: messages.id })
     .from(messages)
-    .where(and(inArray(messages.id, quoted), sql`${messages.meta} -> 'retracted' is not null`));
+    .where(
+      and(
+        inArray(messages.id, quoted),
+        or(sql`${messages.meta} -> 'retracted' is not null`, isNotNull(messages.deletedAt)),
+      ),
+    );
   return new Set(found.map((r) => r.id));
+}
+
+/**
+ * Where a retracted or deleted post's text was copied, it goes in that change's commit: the excerpt of its notices
+ * and the summary of the routine run it answered. Bringing the post back doesn't bring them back. Returns the
+ * notices to send again.
+ */
+export async function forgetMessageText(q: Db | Tx, msg: { id: string; workspaceId: string }) {
+  await q
+    .update(schema.routineExecutions)
+    .set({ summary: null })
+    .where(eq(schema.routineExecutions.messageId, msg.id));
+  return q
+    .update(schema.notifications)
+    .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
+    .where(
+      and(
+        eq(schema.notifications.workspaceId, msg.workspaceId),
+        sql`${schema.notifications.source} ->> 'messageId' = ${msg.id}`,
+      ),
+    )
+    .returning();
+}
+
+/**
+ * The message again, as it is now, and the messages of its channel that quote it: a retracted or deleted post's
+ * excerpt goes from their quote too, and a redone one comes back. A thread root also tells its thread changed: a
+ * top-level root goes out with no `threadId`, and the thread lists that show its opening text read it again.
+ */
+export async function republishMessage(deps: AppDeps, messageId: string) {
+  const [row] = await deps.db.select().from(messages).where(eq(messages.id, messageId));
+  if (!row) return;
+  const quoting = await deps.db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.channelId, row.channelId),
+        sql`${messages.meta} -> 'replyTo' ->> 'messageId' = ${messageId}`,
+      ),
+    );
+  for (const message of await hydrate(deps.db, [row, ...quoting]))
+    deps.hub.toChannel(row.channelId, { type: "message.posted", message });
+  await publishThread(deps, row.id);
 }
 
 /** Messages in the API format, with reactions, memories and receipts; their tokens only for `seesSpend`. */
@@ -374,6 +444,8 @@ export interface PostMessageInput {
    * discarded meanwhile). A resend of a message already written doesn't run it.
    */
   guard?: (tx: Tx) => Promise<void>;
+  /** Written in the insert's transaction, after the row: what points at the message exists with it or not at all. */
+  linked?: (tx: Tx, row: MessageRow) => Promise<void>;
   /** Outside text (a connector's result): an `@name` in it is neither a mention nor a notice. */
   mentions?: boolean;
 }
@@ -440,13 +512,14 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
       return inserted;
     };
     const thread = root;
-    const { guard } = input;
+    const { guard, linked } = input;
     // A reply's count on the root goes in with the reply: the one effect that isn't safe to run twice.
     row =
-      thread || guard
+      thread || guard || linked
         ? await db.transaction(async (tx) => {
             await guard?.(tx);
             const inserted = await insert(tx);
+            await linked?.(tx, inserted);
             if (thread) await countReply(tx, thread, deps.now());
             return inserted;
           })
@@ -767,10 +840,13 @@ export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: Mes
     await tx.delete(emojiReactions).where(eq(emojiReactions.messageId, row.id));
     await tx.delete(pins).where(eq(pins.messageId, row.id));
     await unindex(tx, deps, { kind: "message", id: row.id });
-    return updated;
+    return { updated, notices: await forgetMessageText(tx, updated) };
   });
   if (!gone) return;
-  deps.runtime.messageChanged(gone);
+  deps.runtime.messageChanged(gone.updated);
+  // The replies that quote it and the thread lists read it again; its notices lose the text.
+  await republishMessage(deps, row.id);
+  await publishNotifications(deps, gone.notices);
   deps.hub.toChannel(row.channelId, {
     type: "message.deleted",
     messageId: row.id,

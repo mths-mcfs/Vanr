@@ -51,7 +51,7 @@ import { missingTargets } from "../wiki-links";
 import { BASE_TOOLS, defineStored } from "./base-tools";
 import { MEMORY_TOOLS } from "./memory-tool";
 import { lineDiff, linksIn } from "./preview";
-import { BUILTIN_TOOLS, type ToolContext, type ToolDef, ToolInputError } from "./tools";
+import { BUILTIN_TOOLS, refuseInDraft, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
 const { files, issues, issueTimeline, routines, calendarProposals, members, agents, debatePosts } = schema;
 const short = (s: string, n = 300) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -1059,6 +1059,7 @@ const openDebateTool = defineStored({
       });
       return "Posted the suggestion; the person can open it.";
     }
+    refuseInDraft(ctx);
     const debate = await domain(
       openDebate(ctx.deps, {
         workspaceId: ctx.workspaceId,

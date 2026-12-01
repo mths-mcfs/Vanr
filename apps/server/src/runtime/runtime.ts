@@ -116,6 +116,7 @@ import {
   type CardOptions,
   cut,
   type DecisionBy,
+  DRAFT_REFUSAL,
   type ReviewRequest,
   runTool,
   type ToolContext,
@@ -1045,14 +1046,15 @@ export class AgentRuntime implements RuntimePort {
     }
     // No mention, in the no-@ mode: the triage decides whether each agent has something to say, all at once. An
     // agent already at work in this conversation gets the message without a triage.
-    const replies = await Promise.all(
+    const verdicts = await Promise.all(
       candidates.map((c) =>
-        routed.reason === "auto" && !c.live ? this.triage(c.agent, row, channel) : Promise.resolve(true),
+        routed.reason === "auto" && !c.live ? this.triage(c.agent, row, channel) : Promise.resolve("reply"),
       ),
     );
+    // A message deleted during the triage reaches nobody, and leaves no receipt either.
     candidates.forEach((c, i) => {
-      if (replies[i]) plan.push(c);
-      else blocked.push({ agent: talker(c.agent), reason: "triage" });
+      if (verdicts[i] === "reply") plan.push(c);
+      else if (verdicts[i] === "skip") blocked.push({ agent: talker(c.agent), reason: "triage" });
     });
     if (plan.length === 0 && blocked.length === 0) return;
     for (const b of blocked) await this.block(row, channel, b.agent, b.reason);
@@ -1075,8 +1077,8 @@ export class AgentRuntime implements RuntimePort {
     for (const p of plan)
       await this.admit(p.key, async () => {
         // The message as it is now: the triage waited on a model, and its author may have edited or deleted it.
-        const [current] = await db.select().from(messages).where(eq(messages.id, row.id));
-        if (!current || current.deletedAt) return;
+        const [current] = await this.current([row]);
+        if (!current) return;
         // Look again: there was an await between the plan and here, and the run may have ended.
         const live = this.liveOf(p.key);
         // It already put the message off to its next run (its dispatch still `routed`): a resend doesn't add it twice.
@@ -1300,10 +1302,19 @@ export class AgentRuntime implements RuntimePort {
     agent: AgentRow,
     channel: ChannelRow,
     trigger: MessageRow,
+    threadId: string | null,
   ): Promise<string | null> {
     if (channel.kind !== "channel" || channel.visibility !== "public") return null;
     const requester = requesterOf(trigger);
     if (!requester) return null;
+    // An assignment's conversation is its team's work in the open: its tools write and post cards as they go.
+    if (threadId) {
+      const [work] = await this.deps.db
+        .select({ id: assignments.id })
+        .from(assignments)
+        .where(eq(assignments.threadId, threadId));
+      if (work) return null;
+    }
     const [member] = await this.deps.db
       .select({ on: channelMemberships.draftFirst })
       .from(channelMemberships)
@@ -1342,7 +1353,25 @@ export class AgentRuntime implements RuntimePort {
    * whether the agent answers. It opens no run; its cost goes into the ledger as `triage`, on the agent's and the
    * channel's budget. It answers (true) when in doubt, on a failure, without room in the budget or without a provider.
    */
-  private async triage(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<boolean> {
+  private async triage(
+    agent: AgentRow,
+    row: MessageRow,
+    channel: ChannelRow,
+  ): Promise<"reply" | "skip" | "drop"> {
+    // The message as it is when the triage starts: a deleted one goes to no model.
+    const [seen] = await this.current([row]);
+    if (!seen) return "drop";
+    const reply = await this.classify(agent, seen, channel);
+    // The verdict holds only for the words the model read: deleted meanwhile, it is dropped; edited meanwhile, it
+    // is undecided, and the agent answers (as in any doubt).
+    const [after] = await this.current([seen]);
+    if (!after) return "drop";
+    if (after.body !== seen.body) return "reply";
+    return reply ? "reply" : "skip";
+  }
+
+  /** The triage's call: whether the agent has something to say to this message. */
+  private async classify(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<boolean> {
     const { db } = this.deps;
     const where = row.threadId
       ? and(
@@ -1359,7 +1388,15 @@ export class AgentRuntime implements RuntimePort {
           body: messages.body,
         })
         .from(messages)
-        .where(and(where, isNull(messages.deletedAt), lte(messages.createdAt, row.createdAt)))
+        // A deleted or retracted post's text goes to no model.
+        .where(
+          and(
+            where,
+            isNull(messages.deletedAt),
+            sql`${messages.meta} -> 'retracted' is null`,
+            lte(messages.createdAt, row.createdAt),
+          ),
+        )
         .orderBy(desc(messages.createdAt), desc(messages.id))
         .limit(TRIAGE_CONTEXT + 1)
     )
@@ -1447,6 +1484,25 @@ export class AgentRuntime implements RuntimePort {
     }
   }
 
+  /** These messages as they are now, in the same order; a deleted one (or one gone) is left out. */
+  private async current(rows: readonly MessageRow[]): Promise<MessageRow[]> {
+    if (rows.length === 0) return [];
+    const found = await this.deps.db
+      .select()
+      .from(messages)
+      .where(
+        and(
+          inArray(
+            messages.id,
+            rows.map((r) => r.id),
+          ),
+          isNull(messages.deletedAt),
+        ),
+      );
+    const byId = new Map(found.map((r) => [r.id, r]));
+    return rows.flatMap((r) => byId.get(r.id) ?? []);
+  }
+
   /** Waits for the run's end: it becomes the conversation's next request. */
   private async enqueue(live: Live, row: MessageRow) {
     live.after.push(row);
@@ -1457,11 +1513,12 @@ export class AgentRuntime implements RuntimePort {
         target: [messageDispatches.messageId, messageDispatches.agentId],
         set: { state: "queued", runId: live.runId },
       });
+    // A draft run is the requester's alone: the channel learns the message waits, not which run holds it.
     this.deps.hub.toChannel(live.channel.id, {
       type: "message.queued",
       messageId: row.id,
       agentId: live.agent.id,
-      runId: live.runId,
+      ...(live.draftFor ? {} : { runId: live.runId }),
     });
   }
 
@@ -1653,7 +1710,7 @@ export class AgentRuntime implements RuntimePort {
       : [];
     // A public channel with draft-first: what the run would post becomes the requester's draft. Decided before
     // the run exists, so no other person's message joins it first.
-    const draftFor = await this.draftTarget(agent, channel, trigger);
+    const draftFor = await this.draftTarget(agent, channel, trigger, input.threadId);
     await db.insert(runs).values({
       id: runId,
       draftForUserId: draftFor,
@@ -1674,7 +1731,12 @@ export class AgentRuntime implements RuntimePort {
         target: [messageDispatches.messageId, messageDispatches.agentId],
         set: { state: "claimed", runId },
       });
-    hub.toChannel(channel.id, { type: "message.claimed", messageId: trigger.id, agentId: agent.id, runId });
+    hub.toChannel(channel.id, {
+      type: "message.claimed",
+      messageId: trigger.id,
+      agentId: agent.id,
+      ...(draftFor ? {} : { runId }),
+    });
     if (personOf(trigger) !== null) await this.ack(channel.id, agent.id, trigger.id, true);
     const live: Live = {
       runId,
@@ -1742,7 +1804,11 @@ export class AgentRuntime implements RuntimePort {
           log.error("runtime.run_end_listener_failed", { runId, err });
         }
       }
-      const [next, ...rest] = live.after;
+      // The queue as it is now: a message deleted while it waited doesn't go, and an edited one goes as edited.
+      const queued = await this.current(live.after);
+      const dropped = live.after.filter((m) => !queued.some((q) => q.id === m.id)).map((m) => m.id);
+      if (dropped.length > 0) await this.markHandled(live, dropped, "canceled");
+      const [next, ...rest] = queued;
       if (!next) return;
       let taken = 0;
       try {
@@ -1751,13 +1817,16 @@ export class AgentRuntime implements RuntimePort {
         const nextLive = this.liveOf(live.key);
         if (!nextLive) return;
         for (const row of rest) {
-          await this.steer(nextLive, row);
+          // Read again: the run's start awaited, and the message may have changed meanwhile.
+          const [now] = await this.current([row]);
+          if (now) await this.steer(nextLive, now);
+          else await this.markHandled(live, [row.id], "canceled");
           taken++;
         }
       } catch (err) {
         if (!(err instanceof RuntimeStopping)) log.error("runtime.followup_failed", { runId, err });
         // What no next run took is left as a fall leaves it: handled with this run as failed, its work blocked.
-        const left = live.after.slice(taken).map((m) => m.id);
+        const left = queued.slice(taken).map((m) => m.id);
         await this.markHandled(live, left, "failed");
         await syncSessions(this.deps, {
           workspaceId: live.workspaceId,
@@ -1879,10 +1948,7 @@ export class AgentRuntime implements RuntimePort {
     let currentCall: { toolUseId: string; tool: string; turn: number } | null = null;
     const postCard = async (body: string, meta: MessageMeta, opts?: CardOptions) => {
       // A card goes to the channel, in everyone's sight: a draft run shows nothing there.
-      if (draftFor)
-        throw new ToolInputError(
-          "This reply is a private draft: actions that post a card in the channel only run when you are called without draft mode.",
-        );
+      if (draftFor) throw new ToolInputError(DRAFT_REFUSAL);
       const { message } = await postMessage(this.deps, {
         workspaceId: live.workspaceId,
         channel: live.channel,
@@ -1960,6 +2026,7 @@ export class AgentRuntime implements RuntimePort {
       const history = await this.history(live);
       const toolCtx: ToolContext = {
         deps: this.deps,
+        draftFor,
         workspaceId: live.workspaceId,
         agent: live.agent,
         channel: live.channel,

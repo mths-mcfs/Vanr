@@ -167,6 +167,11 @@ export interface ToolContext {
   ): Promise<void>;
   /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
   postCard(body: string, meta: MessageMeta, opts?: CardOptions): Promise<Message>;
+  /**
+   * Set in a draft-first run: the answer is this person's private draft, so nothing may be written where the
+   * channel sees it (a card, a proposal, a debate, a request). Tools that would check `refuseInDraft` first.
+   */
+  draftFor?: string | null;
   /** Partial output of the running tool (the text so far); it becomes `run.tool_result`. */
   toolOutput(text: string): void;
 }
@@ -330,6 +335,14 @@ export class ToolInputError extends Error {
    * went out): the effect may have happened, so its idempotency key stays and a retry doesn't repeat it blindly.
    */
   reached = false;
+}
+
+export const DRAFT_REFUSAL =
+  "This reply is a private draft: actions that post a card in the channel only run when you are called without draft mode.";
+
+/** In a draft run, refused before anything is written: the row and its card would show in the channel. */
+export function refuseInDraft(ctx: Pick<ToolContext, "draftFor">): void {
+  if (ctx.draftFor) throw new ToolInputError(DRAFT_REFUSAL);
 }
 
 async function memoriesOf(db: Db, ids: string[]): Promise<MessageMemory[]> {
@@ -919,6 +932,7 @@ export async function createProposal(
     evidence: string;
   },
 ) {
+  refuseInDraft(ctx);
   if (input.after === input.before)
     throw new ToolInputError("The proposed text is the same as the current one");
   const id = newId("prp");

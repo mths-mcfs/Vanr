@@ -21,7 +21,7 @@ import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { environmentToolsFor } from "../runners/agent-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
-import { define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
+import { DRAFT_REFUSAL, define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import {
   activeConnections,
   agentConnections,
@@ -326,6 +326,12 @@ async function askScope(
   label: string,
   challenge: string | null,
 ): Promise<{ content: string; isError: true }> {
+  // The request and its card show in the channel: a private draft only tells the model what is missing.
+  if (ctx.draftFor)
+    return {
+      content: `${conn.label} needs more permission for "${label}". Nothing was done. ${DRAFT_REFUSAL}`,
+      isError: true,
+    };
   const [fresh] = await ctx.deps.db.select().from(connections).where(eq(connections.id, conn.id));
   const outcome = await requestScope(ctx.deps, fresh ?? conn, label, challenge);
   if (outcome.kind === "key")

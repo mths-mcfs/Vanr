@@ -1,0 +1,109 @@
+// In a draft-first run the answer is the requester's private draft, so a runner tool that writes a request and
+// posts its card in the channel is refused before it writes anything: a secret request, a person's turn in the
+// browser, and the network requests a blocked command would open.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { schema } from "@vanr/engine/db";
+import { eq } from "drizzle-orm";
+import { environmentToolsFor } from "../src/runners/agent-tools";
+import type { ToolContext } from "../src/runtime/tools";
+import type { RunningServer } from "../src/server";
+import { type Answerer, doing, pairFake } from "./fake-runner";
+import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import type { ProtocolRunner } from "./protocol-runner";
+import { memberOf, seedWorkspace } from "./seed";
+import { seedAgent, toolRun } from "./tool-run";
+
+const { agents, secretPrompts, networkRequests, browserInterventions } = schema;
+
+let server: RunningServer;
+const open: ProtocolRunner[] = [];
+beforeAll(async () => {
+  server = await startTestServer();
+}, SERVER_TEST_MS);
+afterAll(async () => {
+  for (const r of open) await r.close();
+  await server.stop();
+}, SERVER_TEST_MS);
+
+let n = 0;
+const email = (who: string) => `${who}${++n}@draft-tools.test`;
+
+/** The proxy blocks this host on every command. */
+const blocking: Answerer = (req, runner) =>
+  req.op === "exec"
+    ? {
+        ok: true,
+        data: {
+          exitCode: 6,
+          stdout: "",
+          stderr: "blocked",
+          truncated: false,
+          timedOut: false,
+          durationMs: 5,
+          blocked: ["evil.example"],
+        },
+      }
+    : doing(req, runner);
+
+/** Ana pairs a fake runner with the browser on and lends it to Lia; Caio (an admin) asks Lia in #general. */
+async function setup() {
+  const ana = await signedIn(server, "Ana", email("ana"));
+  const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
+  const caio = await memberOf(server, workspaceId, "Caio", email("caio"), "admin");
+  const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+  const fake = await pairFake(server, ana, workspaceId, { answer: blocking, browser: true, open });
+  await server.deps.db.update(agents).set({ environmentId: fake.runnerId }).where(eq(agents.id, lia.id));
+  const ask = async (tool: string, input: unknown, over: Partial<ToolContext> = {}) => {
+    const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, lia.id));
+    if (!agent) throw new Error("agent gone");
+    const tools = await environmentToolsFor({ deps: server.deps, agent });
+    const run = await toolRun(server, { workspaceId, agent, channelId: general, asker: caio, tools });
+    const out = await run.call(tool, input, over);
+    return { result: out.content, isError: out.isError, cards: run.cards };
+  };
+  return { caio, lia, ask };
+}
+
+describe("runner tools in a private draft", () => {
+  test(
+    "a secret request, a person's turn in the browser and a blocked host write nothing and post no card",
+    async () => {
+      const t = await setup();
+      const draft = { draftFor: t.caio.user.id };
+
+      const secret = await t.ask("request_secret", { name: "API_TOKEN", purpose: "The shop's API" }, draft);
+      expect(secret.isError).toBe(true);
+      expect(secret.result).toContain("private draft");
+      expect(
+        await server.deps.db.select().from(secretPrompts).where(eq(secretPrompts.agentId, t.lia.id)),
+      ).toEqual([]);
+
+      const turn = await t.ask(
+        "browser_ask_person",
+        { kind: "login", instructions: "Sign in to the shop" },
+        draft,
+      );
+      expect(turn.isError).toBe(true);
+      expect(turn.result).toContain("private draft");
+      expect(
+        await server.deps.db
+          .select()
+          .from(browserInterventions)
+          .where(eq(browserInterventions.agentId, t.lia.id)),
+      ).toEqual([]);
+
+      const blocked = await t.ask("execute_code", { command: "curl https://evil.example" }, draft);
+      expect(blocked.result).toContain("evil.example");
+      expect(blocked.result).toContain("can't ask for access");
+      expect(
+        await server.deps.db.select().from(networkRequests).where(eq(networkRequests.agentId, t.lia.id)),
+      ).toEqual([]);
+      expect([...secret.cards, ...turn.cards, ...blocked.cards]).toEqual([]);
+
+      // Outside a draft the same blocked command opens a request with its card.
+      const open = await t.ask("execute_code", { command: "curl https://evil.example" });
+      expect(open.cards).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
