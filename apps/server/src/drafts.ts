@@ -160,7 +160,7 @@ export async function postDraft(
     void resumePost(deps, written, channel).catch((again: unknown) =>
       log.error("draft.post_effects_failed_again", { draftId: row.id, err: String(again) }),
     );
-    message = await hydrateOne(deps.db, written);
+    message = await hydrateOne(deps.db, written, me.userId);
   }
   deps.hub.toUser(me.workspaceId, me.userId, {
     type: "draft.updated",

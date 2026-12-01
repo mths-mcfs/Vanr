@@ -170,7 +170,7 @@ async function directoryOf(db: Db, workspaceId: string, channelId: string): Prom
 }
 
 /** The pins with their messages, hydrated in one pass, in the order given. */
-async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[]): Promise<MessagePin[]> {
+async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[], viewerId: string): Promise<MessagePin[]> {
   if (rows.length === 0) return [];
   const found = await db
     .select()
@@ -181,7 +181,7 @@ async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[]): Promise<Messa
         rows.map((r) => r.messageId),
       ),
     );
-  const byId = new Map((await hydrate(db, found)).map((m) => [m.id, m]));
+  const byId = new Map((await hydrate(db, found, false, viewerId)).map((m) => [m.id, m]));
   return rows.flatMap((row) => {
     const message = byId.get(row.messageId);
     if (!message) return [];
@@ -598,7 +598,7 @@ export function registerChat(app: Hono<AppEnv>) {
       if (root && root.channelId === channel.id && root.threadId === null) rows.unshift(root);
     }
     // Private history: no cache keeps it for another session of the same browser.
-    return c.json({ messages: await hydrate(db, rows, seesSpend(me)) }, 200, {
+    return c.json({ messages: await hydrate(db, rows, seesSpend(me), me.userId) }, 200, {
       "cache-control": "private, no-store",
     });
   });
@@ -862,7 +862,7 @@ export function registerChat(app: Hono<AppEnv>) {
       .from(pins)
       .where(eq(pins.channelId, channel.id))
       .orderBy(sql`${pins.pinnedAt} desc`);
-    return c.json({ pins: await pinsOf(db, rows) }, 200, { "cache-control": "private, no-store" });
+    return c.json({ pins: await pinsOf(db, rows, me.userId) }, 200, { "cache-control": "private, no-store" });
   });
 
   app.post(`${WORKSPACE}/channels/:channelId/pinned-messages/:messageId`, async (c) => {
@@ -887,7 +887,7 @@ export function registerChat(app: Hono<AppEnv>) {
       .from(pins)
       .where(and(eq(pins.channelId, channel.id), eq(pins.messageId, row.id)));
     if (!pin) throw notFound("Pin not found");
-    const [shown] = await pinsOf(db, [pin]);
+    const [shown] = await pinsOf(db, [pin], me.userId);
     if (!shown) throw notFound("Message not found");
     return c.json(shown);
   });

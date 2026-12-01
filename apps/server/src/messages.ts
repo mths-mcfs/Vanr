@@ -379,7 +379,16 @@ export async function republishMessage(deps: AppDeps, messageId: string) {
 }
 
 /** Messages in the API format, with reactions, memories and receipts; their tokens only for `seesSpend`. */
-export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Promise<Message[]> {
+/**
+ * `viewerId`: who reads. A posted draft whose run is still closed names the run only to its requester (who can open
+ * it); everyone else, and every shared read, gets no run.
+ */
+export async function hydrate(
+  db: Db,
+  rows: MessageRow[],
+  seesSpend = false,
+  viewerId: string | null = null,
+): Promise<Message[]> {
   const ids = rows.map((r) => r.id);
   const [reactions, mems, receipts, actions, gone, unquoted, closed] = await Promise.all([
     reactionsFor(db, ids),
@@ -401,8 +410,10 @@ export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Pr
       actions: actions.get(r.id),
       seesSpend,
     });
-    // A posted draft whose run is still closed (a sibling draft pending, discarded or edited) names no run.
-    if (message.runId && closed.has(message.runId)) message = { ...message, runId: null };
+    // A posted draft whose run is still closed (a sibling draft pending, discarded or edited) names it only to its
+    // requester.
+    if (message.runId && closed.has(message.runId) && closed.get(message.runId) !== viewerId)
+      message = { ...message, runId: null };
     const quote = message.meta.replyTo;
     if (quote && unquoted.has(quote.messageId))
       message = { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
@@ -415,8 +426,8 @@ export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Pr
   });
 }
 
-export async function hydrateOne(db: Db, row: MessageRow): Promise<Message> {
-  const [message] = await hydrate(db, [row]);
+export async function hydrateOne(db: Db, row: MessageRow, viewerId: string | null = null): Promise<Message> {
+  const [message] = await hydrate(db, [row], false, viewerId);
   if (!message) throw new Error("hydrate returned nothing");
   return message;
 }
@@ -673,9 +684,18 @@ function settlePost(
     }
     const author = { type: row.authorKind, id: row.authorId };
     await reindex(deps, { kind: "message", id: row.id });
-    if (message.runId && metaOf(row).draft && (await closedDraftRuns(deps.db, [message.runId])).size > 0)
-      message = { ...message, runId: null };
-    deps.hub.toChannel(channel.id, { type: "message.posted", message });
+    // A draft whose run is still closed goes to the channel without the run, and to its requester with it.
+    const closed =
+      message.runId && metaOf(row).draft ? await closedDraftRuns(deps.db, [message.runId]) : null;
+    const requester = message.runId ? closed?.get(message.runId) : undefined;
+    if (requester) {
+      deps.hub.toChannel(
+        channel.id,
+        { type: "message.posted", message: { ...message, runId: null } },
+        { exceptUserId: requester },
+      );
+      deps.hub.toUser(row.workspaceId, requester, { type: "message.posted", message });
+    } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
     if (!row.threadId) await announceUnread(deps, channel.id, author);
     if (root) await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });
     await notifyForMessage(deps, { row, channel, author });
