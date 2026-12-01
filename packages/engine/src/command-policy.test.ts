@@ -830,6 +830,9 @@ describe("review attacks", () => {
       "git -C src\\[x] status",
       "git -c 'core.x=a[b]' status",
       "git -c core.x=a* status",
+      "git -C {a\\,clean} status",
+      "git --attr-source=HEAD@{0}..HEAD log -1",
+      "git --attr-source=HEAD@{1}..HEAD@{0} status",
     ]) {
       expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "run" });
       expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "run" });
@@ -841,6 +844,11 @@ describe("review attacks", () => {
       "git -c c[o]re.x=y status",
       "git -C {.,x} status",
       "git -C {a..c} status",
+      // An escaped or quoted `}` or space doesn't end the brace: bash still expands these.
+      "git -C {src\\}/..,clean} -fdx",
+      'git -C {"x y",clean} -fdx',
+      'git -C {"a\\" b",clean} -fdx',
+      "git -C {{a},clean} -fdx",
     ]) {
       expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
       expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "deny" });

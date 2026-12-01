@@ -87,6 +87,36 @@ function closeParen(src: string, from: number): number {
   return src.length;
 }
 
+/**
+ * A `{` expands only with an unquoted `,` or `..` before its own `}` (`HEAD@{0}` stays as it is). An escaped
+ * or quoted `}` or space doesn't end the word: `{a\},clean}` and `{"a b",clean}` expand.
+ */
+function braceExpands(src: string, at: number): boolean {
+  let depth = 0;
+  for (let j = at + 1; j < src.length; j++) {
+    const d = src[j] as string;
+    if (d === "\\") {
+      j++;
+    } else if (d === "'") {
+      const end = src.indexOf("'", j + 1);
+      j = end < 0 ? src.length : end;
+    } else if (d === '"') {
+      for (j++; j < src.length && src[j] !== '"'; j++) if (src[j] === "\\") j++;
+    } else if (d === "{") {
+      depth++;
+    } else if (d === "}") {
+      // Its own `}` came first: `HEAD@{0}..HEAD` doesn't expand.
+      if (depth === 0) return false;
+      depth--;
+    } else if (/[\s;&|<>()]/.test(d)) {
+      return false;
+    } else if (d === "," || (d === "." && src[j + 1] === ".")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function scan(src: string): Scan {
   const tokens: Token[] = [];
   const subs: string[] = [];
@@ -200,10 +230,7 @@ function scan(src: string): Scan {
       continue;
     }
     if (c === "$") dyn = true;
-    // A brace expands only with a `,` or a `..` inside (`HEAD@{0}` stays as it is).
-    const close = c === "{" ? src.indexOf("}", i) : -1;
-    const inner = close < 0 ? "" : src.slice(i + 1, close);
-    if (glob < 0 && ("*?[".includes(c) || inner.includes(",") || inner.includes(".."))) glob = word.length;
+    if (glob < 0 && ("*?[".includes(c) || (c === "{" && braceExpands(src, i)))) glob = word.length;
     word += c;
     inWord = true;
     i++;
