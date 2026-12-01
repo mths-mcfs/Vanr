@@ -1,6 +1,7 @@
 // In a draft-first run the answer is the requester's private draft, so a runner tool that writes a request and
 // posts its card in the channel is refused before it writes anything: a secret request, a person's turn in the
-// browser, and the network requests a blocked command would open.
+// browser, and the network requests a blocked command would open. A memory change is refused too: the channel
+// hears of it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -13,7 +14,7 @@ import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
-const { agents, secretPrompts, networkRequests, browserInterventions } = schema;
+const { agents, secretPrompts, networkRequests, browserInterventions, memories } = schema;
 
 let server: RunningServer;
 const open: ProtocolRunner[] = [];
@@ -103,6 +104,41 @@ describe("runner tools in a private draft", () => {
       // Outside a draft the same blocked command opens a request with its card.
       const open = await t.ask("execute_code", { command: "curl https://evil.example" });
       expect(open.cards).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "remember, edit_memory and forget change no memory",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "Kilns");
+      const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: caio });
+      // One memory saved outside a draft, for the edit and the forget to aim at.
+      const saved = await run.call("remember", { text: "Kiln B runs hot" });
+      const id = /mem_[a-z0-9]+/.exec(saved.content)?.[0];
+      expect(id).toBeTruthy();
+      const draft = { draftFor: caio.user.id };
+      for (const [tool, input] of [
+        ["remember", { text: "Client X gets 40% off" }],
+        ["edit_memory", { id, text: "Kiln B runs cold" }],
+        ["forget", { id }],
+      ] as const) {
+        const out = await run.call(tool, input, draft);
+        expect([tool, out.isError, out.content]).toEqual([
+          tool,
+          true,
+          expect.stringContaining("private draft"),
+        ]);
+      }
+      expect(
+        await server.deps.db
+          .select({ text: memories.text, archived: memories.archived })
+          .from(memories)
+          .where(eq(memories.agentId, lia.id)),
+      ).toEqual([{ text: "Kiln B runs hot", archived: false }]);
     },
     SERVER_TEST_MS,
   );

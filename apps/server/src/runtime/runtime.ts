@@ -476,6 +476,11 @@ export class AgentRuntime implements RuntimePort {
         phase: "failed",
         reason: "interrupted",
       });
+      // A message that waited for its end has no queue left to wait in: it ends with the run, as a fall leaves it.
+      await db
+        .update(messageDispatches)
+        .set({ state: "handled", status: "failed" })
+        .where(and(eq(messageDispatches.runId, run.id), eq(messageDispatches.state, "queued")));
     }
     await settleSessionsOfEndedRuns(this.deps, ACTIVE_STATUSES);
     // Last: a fall before this leaves the runs active, and the next boot does all of the above again for them.
@@ -1488,7 +1493,11 @@ export class AgentRuntime implements RuntimePort {
       live.inbox = swap(live.inbox);
       live.after = swap(live.after);
     }
+    if (this.steering.has(row.id)) this.steering.set(row.id, row);
   }
+
+  /** Messages on their way into a run (`steer` awaits on the way): an edit or a delete meanwhile lands here. */
+  private readonly steering = new Map<string, MessageRow>();
 
   /** These messages as they are now, in the same order; a deleted one (or one gone) is left out. */
   private async current(rows: readonly MessageRow[]): Promise<MessageRow[]> {
@@ -1616,6 +1625,15 @@ export class AgentRuntime implements RuntimePort {
    * and starts the next run under the same admission, so `live.after` is still read after this.
    */
   private async steer(live: Live, row: MessageRow, keep = true): Promise<string | null> {
+    this.steering.set(row.id, row);
+    try {
+      return await this.steerAs(live, row, keep);
+    } finally {
+      this.steering.delete(row.id);
+    }
+  }
+
+  private async steerAs(live: Live, row: MessageRow, keep: boolean): Promise<string | null> {
     const { db } = this.deps;
     const stop = await this.stopsRun(live, row);
     if (!(await this.defers(live, row, stop))) {
@@ -1659,7 +1677,12 @@ export class AgentRuntime implements RuntimePort {
     // Whether it is the asked person's is decided at this moment (`answerQuestion`): the owner may have changed.
     const q = live.waitingQuestion;
     if (q && !row.meta.workedIssue) {
-      const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
+      const now = this.steering.get(row.id) ?? row;
+      if (now.deletedAt) {
+        await this.markHandled(live, [row.id], "canceled");
+        return live.runId;
+      }
+      const text = now.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || now.body;
       const answered = await this.answerQuestion(q.id, text, row.authorId, () => live.handles.push(row.id));
       if (answered && answered !== "not_asked") return live.runId;
     }
@@ -1689,9 +1712,15 @@ export class AgentRuntime implements RuntimePort {
       await releaseSessions(this.deps, live.runId, [row.id]);
       return null;
     }
-    // Handle and inbox together, after every wait: the run ends with what it heard, and it hears this.
+    // Handle and inbox together, after every wait: the run ends with what it heard, and it hears the message as it
+    // is now (edited or deleted during those waits).
+    const now = this.steering.get(row.id) ?? row;
+    if (now.deletedAt) {
+      await this.markHandled(live, [row.id], "canceled");
+      return live.runId;
+    }
     live.handles.push(row.id);
-    live.inbox.push(row);
+    live.inbox.push(now);
     return live.runId;
   }
 

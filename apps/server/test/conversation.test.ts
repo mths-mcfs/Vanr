@@ -462,6 +462,75 @@ describe("the queue and send now", () => {
   );
 
   test(
+    "a message deleted while it joins a live run doesn't reach the model",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      const model = holdModel();
+      const first = await post(ana, w, general, {
+        body: `@${lia.handle} tell me about gearboxes`,
+        clientId: "j1",
+      });
+      await model.begun;
+      // The follow-up joins the run and waits on its way in (the 👀 for it).
+      const joining = gateMethod(server.runtime, "ack", true);
+      const sent = post(ana, w, general, {
+        body: `@${lia.handle} the alarm code is ZEBRA-88`,
+        clientId: "j2",
+      });
+      await joining.begun;
+      const [follow] = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(and(eq(schema.messages.channelId, general), eq(schema.messages.clientId, "j2")));
+      expect((await call(ana, "DELETE", `${w}/messages/${follow?.id}`)).status).toBe(204);
+      joining.release();
+      await sent;
+      model.release();
+      await done();
+      const [run] = await server.deps.db
+        .select()
+        .from(schema.runs)
+        .where(eq(schema.runs.sourceMessageId, first.id));
+      expect(run?.status).toBe("done");
+      const events = await server.deps.db
+        .select({ data: schema.runEvents.data })
+        .from(schema.runEvents)
+        .where(eq(schema.runEvents.runId, String(run?.id)));
+      expect(JSON.stringify(events)).not.toContain("ZEBRA-88");
+      expect((await agentLines(ana, w, general)).map((m) => m.body).join("\n")).not.toContain("ZEBRA-88");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a message queued for a run the restart cut doesn't wait forever",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      const first = await post(ana, w, general, { body: `@${lia.handle} the tyre stock?`, clientId: "rs1" });
+      const waiting = await post(ana, w, general, { body: "and the rims?", clientId: "rs2" });
+      await done();
+      const { db } = server.deps;
+      const [run] = await db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, first.id));
+      // As the server left it when it fell: the run going, the second message queued for its end.
+      await db
+        .update(schema.runs)
+        .set({ status: "running" })
+        .where(eq(schema.runs.id, String(run?.id)));
+      await db
+        .insert(schema.messageDispatches)
+        .values({ messageId: waiting.id, agentId: lia.id, state: "queued", runId: String(run?.id) });
+      expect((await list(ana, w, general)).find((m) => m.id === waiting.id)?.receipts.queuedBy).toEqual([
+        lia.id,
+      ]);
+      await server.runtime.start();
+      const shown = (await list(ana, w, general)).find((m) => m.id === waiting.id)?.receipts;
+      expect(shown?.queuedBy ?? []).toEqual([]);
+      expect(shown?.handled).toEqual([{ agentId: lia.id, runId: String(run?.id), status: "failed" }]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "delivery queue waits for the end; send now joins the run; only the author sends it now",
     async () => {
       const { workspaceId, w, general, ana, beto, lia } = await team();
@@ -1097,6 +1166,32 @@ describe("the agent's private draft", () => {
         await server.deps.db.select().from(schema.debates).where(eq(schema.debates.workspaceId, workspaceId)),
       ).toEqual([]);
       expect(await agentLines(ana, w, general)).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a reaction from a draft run reaches no one else",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      await betoSocket.subscribe(general);
+      const asked = await post(ana, w, general, {
+        body: `@${lia.handle} [[tool:react {"emoji":"👍"}]] noted`,
+        clientId: "mr1",
+      });
+      await done();
+      expect(await drafts(ana, w, general)).toHaveLength(1);
+      const reactions = await server.deps.db
+        .select({ reaction: schema.emojiReactions.reaction })
+        .from(schema.emojiReactions)
+        .where(eq(schema.emojiReactions.messageId, asked.id));
+      expect(reactions.map((r) => r.reaction)).not.toContain("👍");
+      // Beto saw Ana's message, and nothing the run did.
+      const seen = betoSocket.frames.filter((f) => isEvent(f, "message.reactions_updated"));
+      expect(JSON.stringify(seen)).not.toContain("👍");
+      betoSocket.close();
     },
     SERVER_TEST_MS,
   );

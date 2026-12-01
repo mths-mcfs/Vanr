@@ -338,9 +338,9 @@ export class ToolInputError extends Error {
 }
 
 export const DRAFT_REFUSAL =
-  "This reply is a private draft: actions that post a card in the channel only run when you are called without draft mode.";
+  "This reply is a private draft: actions the channel would see (a card, a reaction, a memory) only run when you are called without draft mode.";
 
-/** In a draft run, refused before anything is written: the row and its card would show in the channel. */
+/** In a draft run, refused before anything is written: the row, its card or its announcement would reach the channel. */
 export function refuseInDraft(ctx: Pick<ToolContext, "draftFor">): void {
   if (ctx.draftFor) throw new ToolInputError(DRAFT_REFUSAL);
 }
@@ -433,6 +433,7 @@ const remember = define({
     replaces: z.string().min(1).max(64).optional(),
   }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const { db, hub, now } = ctx.deps;
     const old = input.replaces ? await ownMemory(ctx, input.replaces) : undefined;
     if (memoryWriteNeedsReview(ctx.risk))
@@ -532,6 +533,7 @@ const updateMemory = define({
   // 4000 like a person's feedback, which also becomes a memory and can go stale.
   input: z.object({ id: z.string().min(1).max(64), text: z.string().trim().min(1).max(4000) }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const current = await ownMemory(ctx, input.id);
     if (memoryWriteNeedsReview(ctx.risk))
       return queueForReview(ctx, "edit_memory", "update", { current, text: input.text });
@@ -553,6 +555,7 @@ const forget = define({
   effect: "K1",
   input: z.object({ id: z.string().min(1).max(64) }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     const current = await ownMemory(ctx, input.id);
     if (memoryWriteNeedsReview(ctx.risk))
       return queueForReview(ctx, "forget", "archive", { current, text: current.text });
@@ -642,6 +645,7 @@ const react = define({
   effect: "K1",
   input: z.object({ emoji: z.string().trim().min(1).max(16) }),
   async run(ctx, input) {
+    refuseInDraft(ctx);
     if (!ctx.trigger) throw new ToolInputError("No message to react to");
     const { db, hub } = ctx.deps;
     const added = await db
