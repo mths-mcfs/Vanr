@@ -195,7 +195,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     }));
   });
   useRealtimeEvent("message.routed", (event) => {
-    const { claimedBy, viewedBy, blocked, interruptedBy } = event.payload;
+    const { claimedBy, viewedBy, blocked, interruptedBy, queuedBy } = event.payload;
     patch(event.payload.messageId, (message) => ({
       ...message,
       receipts: {
@@ -204,6 +204,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
         ...(viewedBy !== undefined && { viewedBy }),
         ...(blocked !== undefined && { blocked }),
         ...(interruptedBy !== undefined && { interruptedBy }),
+        ...(queuedBy !== undefined && { queuedBy }),
       },
     }));
   });

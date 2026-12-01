@@ -1952,6 +1952,47 @@ describe("the agent's private draft", () => {
   );
 
   test(
+    "someone's request queued behind another's draft, whose handoff to the next run fails, leaves the queue",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      await betoSocket.subscribe(general);
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} the stock of pads?`, clientId: "wk4" });
+      await model.begun;
+      const waiting = await post(beto, w, general, {
+        body: `@${lia.handle} and the discs?`,
+        clientId: "wk5",
+        delivery: "queue",
+      });
+      // The draft run ends and its queue goes to the next run, whose start fails.
+      const runtime = server.runtime as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const startRun = runtime.startRun;
+      const restore = () => {
+        runtime.startRun = startRun as (...args: unknown[]) => unknown;
+      };
+      holds.push(restore);
+      runtime.startRun = async () => {
+        restore();
+        throw new Error("database down");
+      };
+      model.release();
+      await done();
+      await betoSocket.subscribe(general);
+      const last = betoSocket.frames
+        .filter((f) => isEvent(f, "message.routed") && f.event.messageId === waiting.id)
+        .at(-1);
+      expect(last && isEvent(last, "message.routed") && last.event).toMatchObject({
+        interruptedBy: [lia.id],
+        queuedBy: [],
+      });
+      betoSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "someone's request held behind another's draft and cut at boot reads as unfinished, with no run named",
     async () => {
       const { w, general, ana, beto, lia } = await team();

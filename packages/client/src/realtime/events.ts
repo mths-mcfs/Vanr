@@ -75,6 +75,7 @@ export const BROWSER_EVENTS = {
     viewedBy: opt(s.array(id)),
     blocked: opt(s.array(s.object({ agentId: id, reason: s.string }))),
     interruptedBy: opt(s.array(id)),
+    queuedBy: opt(s.array(id)),
   }),
   "message.claimed": s.object({ messageId: id, agentId: id }),
   "message.handled": s.object({ messageId: id, agentId: id, runId: id, status: C.HandledStatus }),

@@ -2867,6 +2867,8 @@ export class AgentRuntime implements RuntimePort {
         claimedBy: r.claimedBy,
         viewedBy: r.viewedBy,
         interruptedBy: r.interruptedBy ?? [],
+        // The queue as it is now too: one the message left (sent into the run, then cut) clears on the page.
+        queuedBy: r.queuedBy ?? [],
       });
     }
   }

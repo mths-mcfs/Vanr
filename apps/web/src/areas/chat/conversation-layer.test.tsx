@@ -129,6 +129,37 @@ describe("the queue", () => {
     expect(within(held).getByText("Scout couldn't answer")).toBeDefined();
   });
 
+  test("a queued message whose handoff failed drops its queue: no Send now next to couldn't answer", async () => {
+    const server = newServer();
+    server.state.messages.push(
+      message({
+        id: "msg_cut",
+        author: { type: "person", id: "usr_ana" },
+        body: "@scout and the rims?",
+        receipts: { claimedBy: [], handled: [], viewedBy: ["agt_scout"], queuedBy: ["agt_scout"] },
+      }),
+    );
+    await open("/channel/ch_general", "usr_ana", server);
+    const cut = await post(/Ana Beatriz Souza/);
+    expect(within(cut).getByRole("button", { name: "Send now" })).toBeDefined();
+    await act(async () => {
+      server.emit(
+        WS,
+        {
+          type: "message.routed",
+          messageId: "msg_cut",
+          claimedBy: [],
+          viewedBy: ["agt_scout"],
+          interruptedBy: ["agt_scout"],
+          queuedBy: [],
+        },
+        "ch_general",
+      );
+    });
+    await waitFor(() => expect(within(cut).getByText("Scout couldn't answer")).toBeDefined());
+    expect(within(cut).queryByRole("button", { name: "Send now" }) === null).toBe(true);
+  });
+
   test("a message waiting for the agent's run is sent into it now by its author", async () => {
     const server = newServer();
     server.state.messages.push(
