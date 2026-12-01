@@ -340,7 +340,7 @@ export class ToolInputError extends Error {
 }
 
 export const DRAFT_REFUSAL =
-  "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others would see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out) runs once they post your reply and call you again.";
+  "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others could see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out, the browser) needs a request outside draft mode.";
 
 /**
  * What a draft run may do: reads, its own plan, and a helper agent (whose run is private too). Everything else
@@ -388,11 +388,6 @@ export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
  */
 export function allowedInDraft(tool: Pick<ToolDef<unknown>, "name" | "effect" | "draftSafe">): boolean {
   return (DRAFT_ALLOWED.has(tool.name) && tool.effect === "K0") || tool.draftSafe === true;
-}
-
-/** For a path a draft-allowed tool can take that would still reach others (a connector read that asks a card). */
-export function refuseInDraft(ctx: Pick<ToolContext, "draftFor">): void {
-  if (ctx.draftFor) throw new ToolInputError(DRAFT_REFUSAL);
 }
 
 async function memoriesOf(db: Db, ids: string[]): Promise<MessageMemory[]> {

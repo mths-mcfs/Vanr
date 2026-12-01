@@ -31,8 +31,13 @@ type Actor = { type: "person" | "agent"; id: string };
  */
 const MENTION_KINDS: readonly NotificationKind[] = ["mention", "dm"];
 const MAX_ACTORS = 5;
+/** The messages a grouped notice already counted (`once`), kept in its source apart from the latest one. */
+const MAX_COUNTED = 50;
+const countedOf = (source: Record<string, unknown>): string[] =>
+  Array.isArray(source.counted) ? source.counted.filter((id): id is string => typeof id === "string") : [];
 
 export function toNotification(row: Row): AppNotification {
+  const { counted: _counted, ...source } = row.source;
   return {
     id: row.id,
     kind: row.kind as NotificationKind,
@@ -51,7 +56,7 @@ export function toNotification(row: Row): AppNotification {
     remindAt: row.remindAt?.toISOString() ?? null,
     workState: notificationWorkState({ kind: row.kind as NotificationKind, waiting: row.waiting }),
     actors: row.actors,
-    source: row.source as AppNotification["source"],
+    source: source as AppNotification["source"],
     latest: row.latest as AppNotification["latest"],
   };
 }
@@ -229,10 +234,11 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
   // the actors, the latest (with its emojis), the reopening of a done notice and the snooze are all decided on
   // the row as it is now, so notices for one group at the same time add up instead of overwriting each other.
   // A first notice that loses the insert to another one waits for it (the unique index) and adds to it.
+  const once = input.once && input.source.messageId ? input.source.messageId : null;
   const row = await db.transaction(async (tx) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const [old] = await tx.select().from(notifications).where(key).for("update");
-      if (old && input.once && input.source.messageId && old.source.messageId === input.source.messageId)
+      if (old && once && (old.source.messageId === once || countedOf(old.source).includes(once)))
         return old.doneAt ? null : old;
       if (old) {
         const reopened = !!old.doneAt;
@@ -261,7 +267,11 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
             reason: c.reason,
             ruleId: c.ruleId,
             priority: input.priority ?? null,
-            source: { ...old.source, ...input.source },
+            source: {
+              ...old.source,
+              ...input.source,
+              ...(once ? { counted: [...countedOf(old.source), once].slice(-MAX_COUNTED) } : {}),
+            },
             latest: mergeLatest(reopened ? {} : old.latest, input.latest),
             readAt: null,
             doneAt: null,
@@ -290,7 +300,7 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
           ruleId: c.ruleId,
           priority: input.priority ?? null,
           actors: input.actor ? [input.actor] : [],
-          source: input.source,
+          source: once ? { ...input.source, counted: [once] } : input.source,
           latest: input.latest,
           createdAt: at,
           updatedAt: at,
