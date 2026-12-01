@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { RecurrenceRule } from "@vanr/contract";
-import { nextRuns, occurrences, validateRule, zonedTime } from "./recurrence";
+import { nextRuns, occurrences, RecurrenceBudgetError, validateRule, zonedTime } from "./recurrence";
 import { describeRule, parseRulePhrase, parseSchedulePhrase } from "./recurrence-text";
 
 const SP = "America/Sao_Paulo";
@@ -67,6 +67,53 @@ describe("occurrences", () => {
       "2026-10-22T12:00:00.000Z",
       "2026-10-23T12:00:00.000Z",
     ]);
+  });
+
+  test("minutely with count jumps to near from, counting the skipped ones, without walking from the start", () => {
+    const rule: RecurrenceRule = {
+      freq: "minutely",
+      interval: 7,
+      count: 1000,
+      timezone: "UTC",
+      start: "2026-10-20T00:00:00Z",
+    };
+    // Occurrence k sits at start + 7k min; the last one (k = 999) at 6993 min. From 6990 min: only it.
+    const from = new Date(Date.parse("2026-10-20T00:00:00Z") + 6990 * 60_000);
+    expect(iso(occurrences(rule, { from }))).toEqual([
+      new Date(Date.parse("2026-10-20T00:00:00Z") + 6993 * 60_000).toISOString(),
+    ]);
+    // A series that ended before from (999,999 minutes since 1990) spends no step at all.
+    const old: RecurrenceRule = { freq: "minutely", count: 999_999, timezone: "UTC", start: "1990-01-01T00:00:00Z" };
+    const budget = { steps: 5 };
+    expect(occurrences(old, { from: new Date("2026-10-20T00:00:00Z"), budget })).toEqual([]);
+    expect(budget.steps).toBe(5);
+  });
+
+  test("a step budget shared between calls runs out and throws", () => {
+    const rule: RecurrenceRule = { freq: "daily", count: 100_000, timezone: "UTC", start: "1990-01-01T09:00:00Z" };
+    const budget = { steps: 10_000 };
+    const from = new Date("2026-10-20T00:00:00Z");
+    occurrences(rule, { from, to: new Date("2026-10-21T00:00:00Z"), budget });
+    expect(budget.steps).toBeLessThan(10_000);
+    expect(() => {
+      for (let i = 0; i < 10; i++) occurrences(rule, { from, to: new Date("2026-10-21T00:00:00Z"), budget });
+    }).toThrow(RecurrenceBudgetError);
+  });
+
+  test("the count shortcut over past days matches the exact walk, across a daylight saving gap", () => {
+    // New York skips 02:00-03:00 on 2026-03-08: 02:15 and 02:45 fold into one instant that day.
+    const rule: RecurrenceRule = {
+      freq: "daily",
+      count: 40,
+      times: ["02:15", "02:45"],
+      timezone: "America/New_York",
+      start: "2026-03-01T07:15:00Z",
+    };
+    const all = iso(occurrences(rule, { from: new Date("2026-03-01T00:00:00Z") }));
+    const from = new Date("2026-03-15T00:00:00Z");
+    const tail = iso(occurrences(rule, { from }));
+    expect(tail).toEqual(all.filter((x) => x >= from.toISOString()));
+    expect(all.length).toBe(40);
   });
 
   test("weekdays skip the weekend", () => {

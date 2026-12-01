@@ -1,0 +1,391 @@
+// iCalendar (RFC 5545) at both ends of the calendar: each person's outgoing feed (writing) and the outside
+// calendar that comes in as busy time only (reading). All pure: text goes in, text or intervals come out.
+//
+// Reading: VEVENT with DTSTART/DTEND/DURATION (UTC, TZID or date), RRULE in the subset our engine knows
+// (`recurrence.ts`), EXDATE, RECURRENCE-ID (the changed occurrence replaces the series' one), and
+// TRANSP:TRANSPARENT and STATUS:CANCELLED left out. Title, location and description never leave the parser:
+// only the time matters. An RRULE the engine can't repeat (BYHOUR, BYWEEKNO, BYYEARDAY...) counts only its
+// first occurrence.
+import type { RecurrenceRule, Weekday } from "@vanr/contract";
+import { isTimezone, occurrences, zonedTime } from "./recurrence";
+
+export interface Interval {
+  start: Date;
+  end: Date;
+}
+
+interface Prop {
+  name: string;
+  params: Record<string, string>;
+  value: string;
+}
+
+/** Joins folded lines (CRLF + space) and splits name, parameters and value. */
+function props(text: string): Prop[] {
+  const lines = text.replace(/\r\n[ \t]|\n[ \t]/g, "").split(/\r?\n/);
+  const out: Prop[] = [];
+  for (const line of lines) {
+    if (!line) continue;
+    // The value starts at the first ":" outside quotes.
+    let quoted = false;
+    let colon = -1;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') quoted = !quoted;
+      else if (ch === ":" && !quoted) {
+        colon = i;
+        break;
+      }
+    }
+    if (colon < 0) continue;
+    const [name = "", ...rawParams] = line.slice(0, colon).split(";");
+    const params: Record<string, string> = {};
+    for (const p of rawParams) {
+      const eq = p.indexOf("=");
+      if (eq > 0) params[p.slice(0, eq).toUpperCase()] = p.slice(eq + 1).replace(/^"|"$/g, "");
+    }
+    out.push({ name: name.toUpperCase(), params, value: line.slice(colon + 1) });
+  }
+  return out;
+}
+
+interface When {
+  at: Date;
+  allDay: boolean;
+}
+
+/** An iCalendar date or date-time. Without `Z` or a known zone, the fallback zone applies. */
+function parseWhen(p: Prop, fallbackTz: string): When | null {
+  const v = p.value.trim();
+  const date = /^(\d{4})(\d{2})(\d{2})$/.exec(v);
+  if (date || p.params.VALUE === "DATE") {
+    const d = date ?? /^(\d{4})(\d{2})(\d{2})/.exec(v);
+    if (!d) return null;
+    const [, y = "", m = "", day = ""] = d;
+    return { at: zonedTime({ y: +y, m: +m, d: +day }, 0, 0, tzOf(p, fallbackTz)), allDay: true };
+  }
+  const dt = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/.exec(v);
+  if (!dt) return null;
+  const [, y = "", m = "", d = "", hh = "", mm = "", ss = "0", z] = dt;
+  if (z) return { at: new Date(Date.UTC(+y, +m - 1, +d, +hh, +mm, +ss)), allDay: false };
+  const at = zonedTime({ y: +y, m: +m, d: +d }, +hh, +mm, tzOf(p, fallbackTz));
+  return { at: new Date(at.getTime() + +ss * 1000), allDay: false };
+}
+
+const tzOf = (p: Prop, fallback: string) => {
+  const tz = p.params.TZID;
+  return tz && isTimezone(tz) ? tz : fallback;
+};
+
+/** DURATION (P1D, PT1H30M, P1W...) in milliseconds. */
+function parseDuration(v: string): number | null {
+  const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(v.trim());
+  if (!m) return null;
+  const [, sign, w = "0", d = "0", h = "0", mi = "0", s = "0"] = m;
+  const ms = ((+w * 7 + +d) * 24 * 3600 + +h * 3600 + +mi * 60 + +s) * 1000;
+  return sign === "-" ? -ms : ms;
+}
+
+const FREQS: Record<string, RecurrenceRule["freq"]> = {
+  MINUTELY: "minutely",
+  HOURLY: "hourly",
+  DAILY: "daily",
+  WEEKLY: "weekly",
+  MONTHLY: "monthly",
+  YEARLY: "yearly",
+};
+const WEEKDAYS = new Set(["MO", "TU", "WE", "TH", "FR", "SA", "SU"]);
+const SUPPORTED = new Set([
+  "FREQ",
+  "INTERVAL",
+  "COUNT",
+  "UNTIL",
+  "BYDAY",
+  "BYMONTHDAY",
+  "BYMONTH",
+  "BYSETPOS",
+  "WKST",
+]);
+
+/** An RRULE in our engine; `null` when it has a part the engine can't repeat. */
+export function ruleFromRrule(value: string, start: Date, tz: string): RecurrenceRule | null {
+  const parts = new Map<string, string>();
+  for (const kv of value.split(";")) {
+    const eq = kv.indexOf("=");
+    if (eq > 0) parts.set(kv.slice(0, eq).toUpperCase(), kv.slice(eq + 1).toUpperCase());
+  }
+  for (const k of parts.keys()) if (!SUPPORTED.has(k)) return null;
+  const freq = FREQS[parts.get("FREQ") ?? ""];
+  if (!freq) return null;
+  const rule: RecurrenceRule = { freq, timezone: tz, start: start.toISOString() };
+  const interval = Number(parts.get("INTERVAL") ?? 1);
+  if (!Number.isInteger(interval) || interval < 1) return null;
+  if (interval > 1) rule.interval = interval;
+  const count = parts.get("COUNT");
+  if (count !== undefined) {
+    if (!/^\d+$/.test(count)) return null;
+    rule.count = Number(count);
+  }
+  const until = parts.get("UNTIL");
+  if (until) {
+    const u = parseWhen({ name: "UNTIL", params: {}, value: until }, tz);
+    if (!u) return null;
+    // A date UNTIL includes the whole day.
+    rule.until = new Date(u.at.getTime() + (u.allDay ? 86_400_000 - 1 : 0)).toISOString();
+  }
+  const byday = parts.get("BYDAY");
+  if (byday) {
+    const days: Weekday[] = [];
+    const positions = new Set<number>();
+    for (const item of byday.split(",")) {
+      const m = /^([+-]?\d{1,2})?([A-Z]{2})$/.exec(item);
+      if (!m || !WEEKDAYS.has(m[2] ?? "")) return null;
+      const wd = m[2] as Weekday;
+      if (!days.includes(wd)) days.push(wd);
+      if (m[1]) positions.add(Number(m[1]));
+    }
+    // "2MO,4MO" = weekdays MO + bySetPos 2,4. A position with different days ("1MO,2TU") the engine lacks.
+    if (positions.size && days.length > 1) return null;
+    rule.weekdays = days;
+    if (positions.size) rule.bySetPos = [...positions];
+  }
+  const nums = (key: string, min: number, max: number) => {
+    const raw = parts.get(key);
+    if (!raw) return undefined;
+    const list = raw.split(",").map(Number);
+    return list.every((x) => Number.isInteger(x) && x !== 0 && Math.abs(x) >= min && Math.abs(x) <= max)
+      ? list
+      : null;
+  };
+  const byMonthDay = nums("BYMONTHDAY", 1, 31);
+  const byMonth = nums("BYMONTH", 1, 12);
+  const bySetPos = nums("BYSETPOS", 1, 366);
+  if (byMonthDay === null || byMonth === null || bySetPos === null) return null;
+  if (byMonthDay) rule.byMonthDay = byMonthDay;
+  if (byMonth) rule.byMonth = byMonth;
+  if (bySetPos) rule.bySetPos = bySetPos;
+  return rule;
+}
+
+interface VEvent {
+  uid: string;
+  start: When;
+  durationMs: number;
+  rule: RecurrenceRule | null;
+  exdates: Set<number>;
+  recurrenceId: number | null;
+  free: boolean;
+}
+
+function events(text: string, fallbackTz: string): VEvent[] {
+  const out: VEvent[] = [];
+  let cur: Prop[] | null = null;
+  let depth = 0;
+  for (const p of props(text)) {
+    if (p.name === "BEGIN" && p.value.toUpperCase() === "VEVENT") {
+      cur = [];
+      depth = 0;
+      continue;
+    }
+    if (!cur) continue;
+    // VALARM and other blocks inside the event are left out.
+    if (p.name === "BEGIN") depth++;
+    else if (p.name === "END" && p.value.toUpperCase() !== "VEVENT") depth--;
+    else if (p.name === "END") {
+      const ev = toVEvent(cur, fallbackTz);
+      if (ev) out.push(ev);
+      cur = null;
+    } else if (depth === 0) cur.push(p);
+  }
+  return out;
+}
+
+function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
+  const get = (name: string) => list.find((p) => p.name === name);
+  const dtstart = get("DTSTART");
+  const start = dtstart ? parseWhen(dtstart, fallbackTz) : null;
+  if (!start || !dtstart) return null;
+  const dtend = get("DTEND");
+  const end = dtend ? parseWhen(dtend, fallbackTz) : null;
+  const duration = get("DURATION");
+  let durationMs = end
+    ? end.at.getTime() - start.at.getTime()
+    : duration
+      ? (parseDuration(duration.value) ?? 0)
+      : start.allDay
+        ? 86_400_000
+        : 0;
+  if (!Number.isFinite(durationMs) || durationMs < 0) durationMs = 0;
+  const tz = tzOf(dtstart, fallbackTz);
+  const rrule = get("RRULE");
+  const exdates = new Set<number>();
+  for (const p of list.filter((x) => x.name === "EXDATE"))
+    for (const v of p.value.split(",")) {
+      const w = parseWhen({ ...p, value: v }, fallbackTz);
+      if (w) exdates.add(w.at.getTime());
+    }
+  const rid = get("RECURRENCE-ID");
+  const ridWhen = rid ? parseWhen(rid, fallbackTz) : null;
+  const status = get("STATUS")?.value.trim().toUpperCase();
+  const transp = get("TRANSP")?.value.trim().toUpperCase();
+  return {
+    uid: get("UID")?.value.trim() ?? "",
+    start,
+    durationMs,
+    rule: rrule ? ruleFromRrule(rrule.value.trim(), start.at, tz) : null,
+    exdates,
+    recurrenceId: ridWhen ? ridWhen.at.getTime() : null,
+    free: status === "CANCELLED" || transp === "TRANSPARENT",
+  };
+}
+
+/** Expansion steps per file, adding up every series (see `ExpandOptions.budget`). */
+export const ICS_EXPAND_STEPS = 1_000_000;
+
+/**
+ * Busy times of an ICS file in the range [from, to). Up to `limit` intervals (the first ones in order).
+ * An occurrence replaced by RECURRENCE-ID leaves the series; the new one (unless free) takes its place.
+ * Throws `RecurrenceBudgetError` when the file's series, together, go over `steps` steps.
+ */
+export function busyFromIcs(
+  text: string,
+  range: { from: Date; to: Date },
+  opts: {
+    timezone?: string;
+    limit?: number;
+    steps?: number;
+    /** The caller's budget (a test reads what is left); without it, `steps` or the default. */
+    budget?: { steps: number };
+  } = {},
+): Interval[] {
+  const fallback = opts.timezone && isTimezone(opts.timezone) ? opts.timezone : "UTC";
+  const limit = opts.limit ?? 2000;
+  const budget = opts.budget ?? { steps: opts.steps ?? ICS_EXPAND_STEPS };
+  const all = events(text, fallback);
+  const overridden = new Map<string, Set<number>>();
+  for (const e of all)
+    if (e.recurrenceId !== null) {
+      const set = overridden.get(e.uid) ?? new Set<number>();
+      set.add(e.recurrenceId);
+      overridden.set(e.uid, set);
+    }
+  const out: Interval[] = [];
+  const push = (start: number, durationMs: number) => {
+    const end = start + Math.max(durationMs, 0);
+    if (end > range.from.getTime() && start < range.to.getTime())
+      out.push({ start: new Date(start), end: new Date(end) });
+  };
+  for (const e of all) {
+    if (e.free) continue;
+    if (!e.rule || e.recurrenceId !== null) {
+      push(e.start.at.getTime(), e.durationMs);
+      continue;
+    }
+    const skip = overridden.get(e.uid);
+    const from = new Date(range.from.getTime() - e.durationMs);
+    for (const at of occurrences(e.rule, { from, to: range.to, limit, anchor: e.start.at, budget })) {
+      const t = at.getTime();
+      if (e.exdates.has(t) || skip?.has(t)) continue;
+      push(t, e.durationMs);
+    }
+  }
+  return out.sort((a, b) => a.start.getTime() - b.start.getTime()).slice(0, limit);
+}
+
+/** Merges intervals that touch or overlap. */
+export function mergeIntervals(list: readonly Interval[]): Interval[] {
+  const sorted = [...list].sort((a, b) => a.start.getTime() - b.start.getTime());
+  const out: Interval[] = [];
+  for (const x of sorted) {
+    const last = out.at(-1);
+    if (last && x.start.getTime() <= last.end.getTime()) {
+      if (x.end > last.end) last.end = x.end;
+    } else out.push({ start: x.start, end: x.end });
+  }
+  return out;
+}
+
+// ---- writing (outgoing feed) ----
+
+export interface IcsEvent {
+  uid: string;
+  start: Date;
+  end: Date;
+  /** All day: `startDate` and `endDate` (inclusive) as YYYY-MM-DD. */
+  allDay?: { startDate: string; endDate: string };
+  title: string;
+  description?: string | null;
+  location?: string | null;
+  url?: string | null;
+}
+
+/** iCalendar text: backslash, semicolon, comma and line break escaped. */
+export function icsText(s: string): string {
+  return (
+    s
+      .replace(/\\/g, "\\\\")
+      .replace(/;/g, "\\;")
+      .replace(/,/g, "\\,")
+      .replace(/\r?\n/g, "\\n")
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: dropping control bytes is the point
+      .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+  );
+}
+
+const stamp = (d: Date) =>
+  d
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}/, "");
+const dateOnly = (iso: string) => iso.replace(/-/g, "");
+const nextDay = (iso: string) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+};
+
+/** Folds the line at 75 bytes (RFC 5545 §3.1), without splitting a UTF-8 character. */
+function fold(line: string): string {
+  const enc = new TextEncoder();
+  if (enc.encode(line).length <= 75) return line;
+  const parts: string[] = [];
+  let cur = "";
+  let size = 0;
+  for (const ch of line) {
+    const n = enc.encode(ch).length;
+    if (size + n > (parts.length ? 74 : 75)) {
+      parts.push(cur);
+      cur = "";
+      size = 0;
+    }
+    cur += ch;
+    size += n;
+  }
+  parts.push(cur);
+  return parts.join("\r\n ");
+}
+
+export function toIcs(input: { name: string; now: Date; events: readonly IcsEvent[] }): string {
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Vanr//Calendar//EN",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    `X-WR-CALNAME:${icsText(input.name)}`,
+  ];
+  for (const e of input.events) {
+    lines.push("BEGIN:VEVENT", `UID:${icsText(e.uid)}`, `DTSTAMP:${stamp(input.now)}`);
+    if (e.allDay) {
+      lines.push(`DTSTART;VALUE=DATE:${dateOnly(e.allDay.startDate)}`);
+      lines.push(`DTEND;VALUE=DATE:${dateOnly(nextDay(e.allDay.endDate))}`);
+    } else lines.push(`DTSTART:${stamp(e.start)}`, `DTEND:${stamp(e.end)}`);
+    lines.push(`SUMMARY:${icsText(e.title)}`);
+    if (e.description) lines.push(`DESCRIPTION:${icsText(e.description)}`);
+    if (e.location) lines.push(`LOCATION:${icsText(e.location)}`);
+    if (e.url) lines.push(`URL:${icsText(e.url)}`);
+    lines.push("END:VEVENT");
+  }
+  lines.push("END:VCALENDAR");
+  return `${lines.map(fold).join("\r\n")}\r\n`;
+}

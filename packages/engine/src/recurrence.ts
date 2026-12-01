@@ -13,6 +13,8 @@ const DAY_MS = 86_400_000;
 /** Cap on days walked in one search (avoids a long loop with a rule that almost never matches). */
 const MAX_DAYS = 366 * 12;
 const MAX_STEPS = 200_000;
+/** What one time zone conversion costs in the budget (`ExpandOptions.budget`): about 10 simple steps. */
+const ZONE_STEPS = 10;
 
 interface LocalDate {
   y: number;
@@ -224,7 +226,7 @@ function dayMatches(rule: RecurrenceRule, day: number, anchorDay: number): boole
   }
 }
 
-interface ExpandOptions {
+export interface ExpandOptions {
   /** Only occurrences from here on (inclusive). */
   from: Date;
   /** Only occurrences before here (exclusive). */
@@ -232,6 +234,18 @@ interface ExpandOptions {
   limit?: number;
   /** Used as the start when the rule has no `start`. */
   anchor?: Date;
+  /**
+   * Steps (minutes, hours or days walked) the expansion may still spend. Several calls can share one object; when
+   * it runs out, the expansion throws `RecurrenceBudgetError`.
+   */
+  budget?: { steps: number };
+}
+
+/** The expansion went over its step budget (a rule or a file too costly to expand). */
+export class RecurrenceBudgetError extends Error {
+  constructor() {
+    super("recurrence expansion is over its step budget");
+  }
 }
 
 /** Occurrences of the rule between `from` and `to`, in order. */
@@ -244,6 +258,13 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
   const end = opts.to ?? null;
   const tz = rule.timezone;
   let produced = 0;
+  const spend = (n: number) => {
+    if (!opts.budget) return;
+    opts.budget.steps -= n;
+    if (opts.budget.steps < 0) throw new RecurrenceBudgetError();
+  };
+  // A series that ended before `from` has nothing to show.
+  if (until && until < opts.from) return out;
   const push = (at: Date): boolean => {
     if (at < anchor) return true;
     if (until && at > until) return false;
@@ -256,10 +277,19 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
 
   if (rule.freq === "minutely" || rule.freq === "hourly") {
     const step = Math.max(1, rule.interval ?? 1) * (rule.freq === "minutely" ? 60_000 : 3_600_000);
-    // Without `count`, jump straight to near `from`.
+    // Jump straight to near `from`. Every occurrence before it counts for `count`, and the step is fixed: the `k`
+    // skipped steps are exactly `k` occurrences.
     let t = anchor.getTime();
-    if (!rule.count && opts.from.getTime() > t) t += Math.floor((opts.from.getTime() - t) / step) * step;
-    for (let i = 0; i < MAX_STEPS; i++, t += step) if (!push(new Date(t))) break;
+    if (opts.from.getTime() > t) {
+      const k = Math.floor((opts.from.getTime() - t) / step);
+      if (rule.count && k >= rule.count) return out;
+      t += k * step;
+      produced = k;
+    }
+    for (let i = 0; i < MAX_STEPS; i++, t += step) {
+      spend(1);
+      if (!push(new Date(t))) break;
+    }
     return out;
   }
 
@@ -271,11 +301,23 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
   // Times that fall in the daylight saving gap land on the same instant (the transition): one instant of the
   // rule is one occurrence, for `count`, `until` and the next run. Instants only grow (times are sorted).
   let last = Number.NEGATIVE_INFINITY;
-  for (let day = first; day < first + MAX_DAYS; day++) {
+  // A day after the local day of `to` can still hold a time before it (time zone); `push` cuts the rest.
+  const lastDay = Math.min(first + MAX_DAYS, end ? dayNumber(localParts(end, tz)) + 2 : Number.POSITIVE_INFINITY);
+  for (let day = first; day < lastDay; day++) {
+    spend(1);
     if (!dayMatches(rule, day, anchorDay)) continue;
     const date = fromDayNumber(day);
+    // A whole day before `from` (after the first) only counts for `count`, without converting times: all of its
+    // times come after the start and, since `until` isn't before `from`, none passes it. A day whose offset
+    // changes can fold two times into one instant, so with several times it takes the exact path below.
+    if (day > anchorDay && day < fromDay && (times.length === 1 || !offsetChanges(date, tz, spend))) {
+      produced += times.length;
+      if (rule.count && produced >= rule.count) break;
+      continue;
+    }
     let go = true;
     for (const t of times) {
+      spend(ZONE_STEPS);
       const at = zonedTime(date, t.hh, t.mm, tz);
       if (at.getTime() <= last) continue;
       last = at.getTime();
@@ -283,9 +325,16 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
       if (!go) break;
     }
     if (!go) break;
-    if (end && zonedTime(date, 0, 0, tz) >= end) break;
   }
   return out;
+}
+
+/** The zone's offset at the start of `date` differs from the one a day later (a daylight saving change). */
+function offsetChanges(date: LocalDate, tz: string, spend: (n: number) => void): boolean {
+  spend(ZONE_STEPS);
+  const start = zonedTime(date, 0, 0, tz).getTime();
+  spend(ZONE_STEPS);
+  return zonedTime(fromDayNumber(dayNumber(date) + 1), 0, 0, tz).getTime() - start !== DAY_MS;
 }
 
 /** The next `n` runs after `after` (exclusive). */

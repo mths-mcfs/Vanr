@@ -1,0 +1,187 @@
+import { describe, expect, test } from "bun:test";
+import { busyFromIcs, ICS_EXPAND_STEPS, icsText, mergeIntervals, ruleFromRrule, toIcs } from "./ics";
+import { RecurrenceBudgetError } from "./recurrence";
+
+const cal = (...events: string[]) =>
+  [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    ...events.flatMap((e) => ["BEGIN:VEVENT", e, "END:VEVENT"]),
+    "END:VCALENDAR",
+  ].join("\r\n");
+const range = { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-30T00:00:00Z") };
+const iso = (list: { start: Date; end: Date }[]) =>
+  list.map((x) => [x.start.toISOString(), x.end.toISOString()]);
+
+describe("incoming ICS: busy time only", () => {
+  test("UTC, a zone (TZID), all day and DURATION", () => {
+    const text = cal(
+      "UID:a\r\nDTSTART:20261103T130000Z\r\nDTEND:20261103T140000Z\r\nSUMMARY:Secret",
+      "UID:b\r\nDTSTART;TZID=America/Sao_Paulo:20261104T090000\r\nDTEND;TZID=America/Sao_Paulo:20261104T093000",
+      "UID:c\r\nDTSTART;VALUE=DATE:20261105\r\nDTEND;VALUE=DATE:20261106",
+      "UID:d\r\nDTSTART:20261106T100000Z\r\nDURATION:PT1H30M",
+    );
+    expect(iso(busyFromIcs(text, range))).toEqual([
+      ["2026-11-03T13:00:00.000Z", "2026-11-03T14:00:00.000Z"],
+      ["2026-11-04T12:00:00.000Z", "2026-11-04T12:30:00.000Z"],
+      ["2026-11-05T00:00:00.000Z", "2026-11-06T00:00:00.000Z"],
+      ["2026-11-06T10:00:00.000Z", "2026-11-06T11:30:00.000Z"],
+    ]);
+  });
+
+  test("a weekly RRULE with EXDATE and an occurrence replaced by RECURRENCE-ID", () => {
+    const text = cal(
+      [
+        "UID:s",
+        "DTSTART;TZID=America/Sao_Paulo:20261102T100000",
+        "DTEND;TZID=America/Sao_Paulo:20261102T110000",
+        "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4",
+        "EXDATE;TZID=America/Sao_Paulo:20261109T100000",
+      ].join("\r\n"),
+      [
+        "UID:s",
+        "RECURRENCE-ID;TZID=America/Sao_Paulo:20261116T100000",
+        "DTSTART;TZID=America/Sao_Paulo:20261116T150000",
+        "DTEND;TZID=America/Sao_Paulo:20261116T160000",
+      ].join("\r\n"),
+    );
+    expect(iso(busyFromIcs(text, range))).toEqual([
+      ["2026-11-02T13:00:00.000Z", "2026-11-02T14:00:00.000Z"],
+      ["2026-11-16T18:00:00.000Z", "2026-11-16T19:00:00.000Z"],
+      ["2026-11-23T13:00:00.000Z", "2026-11-23T14:00:00.000Z"],
+    ]);
+  });
+
+  test("free and cancelled stay out; folded lines and VALARM don't break it", () => {
+    const text = cal(
+      "UID:t\r\nDTSTART:20261110T100000Z\r\nDTEND:20261110T110000Z\r\nTRANSP:TRANSPARENT",
+      "UID:x\r\nDTSTART:20261111T100000Z\r\nDTEND:20261111T110000Z\r\nSTATUS:CANCELLED",
+      "UID:f\r\nDTSTART:2026111\r\n 2T100000Z\r\nDTEND:20261112T110000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT15M\r\nEND:VALARM",
+    );
+    expect(iso(busyFromIcs(text, range))).toEqual([["2026-11-12T10:00:00.000Z", "2026-11-12T11:00:00.000Z"]]);
+  });
+
+  test("an RRULE the engine can't repeat counts only the first; garbage doesn't break it; interval cap", () => {
+    expect(ruleFromRrule("FREQ=DAILY;BYHOUR=9", new Date(), "UTC")).toBeNull();
+    expect(ruleFromRrule("FREQ=MONTHLY;BYDAY=1MO,2TU", new Date(), "UTC")).toBeNull();
+    expect(ruleFromRrule("FREQ=MONTHLY;BYDAY=-1FR", new Date("2026-11-27T10:00:00Z"), "UTC")).toMatchObject({
+      freq: "monthly",
+      weekdays: ["FR"],
+      bySetPos: [-1],
+    });
+    const odd = cal(
+      "UID:o\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9",
+    );
+    expect(busyFromIcs(odd, range).length).toBe(1);
+    expect(busyFromIcs("this is not ics\r\nBEGIN:VEVENT\r\nDTSTART:quebrado\r\nEND:VEVENT", range)).toEqual(
+      [],
+    );
+    const daily = cal("UID:d\r\nDTSTART:20261101T090000Z\r\nDTEND:20261101T100000Z\r\nRRULE:FREQ=DAILY");
+    expect(busyFromIcs(daily, range, { limit: 5 }).length).toBe(5);
+  });
+
+  test("attack: 2 MB of series with COUNT since 1990 stop at the budget or don't walk at all", () => {
+    const now = new Date("2026-10-22T00:00:00Z");
+    const window = { from: new Date(now.getTime() - 7 * 864e5), to: new Date(now.getTime() + 90 * 864e5) };
+    const fill = (ev: string) => {
+      const n = Math.floor(2_000_000 / ev.length);
+      return { n, text: `BEGIN:VCALENDAR\r\n${ev.repeat(n)}END:VCALENDAR\r\n` };
+    };
+    // Work is measured in budget steps (each occurrence, each skip and each zone conversion pays), not on the
+    // clock: on a loaded machine time misleads, steps don't.
+    const run = (ev: string) => {
+      const { n, text } = fill(ev);
+      const budget = { steps: ICS_EXPAND_STEPS };
+      let threw = false;
+      try {
+        busyFromIcs(text, window, { timezone: "America/Sao_Paulo", budget });
+      } catch (err) {
+        if (!(err instanceof RecurrenceBudgetError)) throw err;
+        threw = true;
+      }
+      return { n, threw, spent: ICS_EXPAND_STEPS - budget.steps };
+    };
+    // The review's series: 999,999 minutes since 1990 end in 1991. Before, each one walked 200,000 steps
+    // (21,000 series would pass 4 billion); now each one leaves in a few steps, without touching the cap.
+    const ended = run(
+      "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T000000Z\r\nRRULE:FREQ=MINUTELY;COUNT=999999\r\nEND:VEVENT\r\n",
+    );
+    expect(ended.threw).toBe(false);
+    expect(ended.n).toBeGreaterThan(20_000);
+    expect(ended.spent).toBeLessThanOrEqual(ended.n * 10);
+    // A large COUNT that reaches today, a daily one with COUNT since 1990 and an endless daily one inside the
+    // window: all three stop at the file's cap. They spend the whole budget and barely a step more.
+    for (const ev of [
+      "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T000000Z\r\nRRULE:FREQ=MINUTELY;COUNT=99999999\r\nEND:VEVENT\r\n",
+      "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=99999\r\nEND:VEVENT\r\n",
+      "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261001T090000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
+    ]) {
+      const r = run(ev);
+      expect(r.threw).toBe(true);
+      expect(r.spent).toBeGreaterThan(ICS_EXPAND_STEPS);
+      expect(r.spent).toBeLessThanOrEqual(ICS_EXPAND_STEPS + 10);
+    }
+  }, 30_000);
+
+  test("a series with COUNT from years ago still shows in the window, with the right count", () => {
+    // Every Monday at 10:00 since 2025-01-06, 98 times: the last one is on 2026-11-16 (6 + 97 weeks).
+    const text = cal(
+      "UID:w\r\nDTSTART:20250106T100000Z\r\nDTEND:20250106T110000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=98",
+    );
+    expect(iso(busyFromIcs(text, range)).map(([s]) => s)).toEqual([
+      "2026-11-02T10:00:00.000Z",
+      "2026-11-09T10:00:00.000Z",
+      "2026-11-16T10:00:00.000Z",
+    ]);
+  });
+
+  test("intervals that touch become one", () => {
+    const d = (h: number) => new Date(Date.UTC(2026, 10, 3, h));
+    expect(
+      iso(
+        mergeIntervals([
+          { start: d(9), end: d(10) },
+          { start: d(10), end: d(11) },
+          { start: d(13), end: d(14) },
+        ]),
+      ),
+    ).toEqual([
+      [d(9).toISOString(), d(11).toISOString()],
+      [d(13).toISOString(), d(14).toISOString()],
+    ]);
+  });
+});
+
+describe("outgoing ICS", () => {
+  test("escapes text, folds a long line and reads back", () => {
+    const out = toIcs({
+      name: "Ana; calendar",
+      now: new Date("2026-10-22T00:00:00Z"),
+      events: [
+        {
+          uid: "evt_1@vanr",
+          start: new Date("2026-11-03T13:00:00Z"),
+          end: new Date("2026-11-03T14:00:00Z"),
+          title: `Meeting, with; slash \\ and break\nline ${"é".repeat(60)}`,
+        },
+        {
+          uid: "issue_1@vanr",
+          start: new Date("2026-11-05T00:00:00Z"),
+          end: new Date("2026-11-06T00:00:00Z"),
+          allDay: { startDate: "2026-11-05", endDate: "2026-11-05" },
+          title: "Due #1",
+        },
+      ],
+    });
+    expect(out).toContain("X-WR-CALNAME:Ana\\; calendar");
+    expect(out).toContain("SUMMARY:Meeting\\, with\\; slash \\\\ and break\\nline");
+    expect(out).toContain("DTSTART;VALUE=DATE:20261105\r\nDTEND;VALUE=DATE:20261106");
+    for (const line of out.split("\r\n"))
+      expect(new TextEncoder().encode(line).length).toBeLessThanOrEqual(75);
+    expect(iso(busyFromIcs(out, range))).toEqual([
+      ["2026-11-03T13:00:00.000Z", "2026-11-03T14:00:00.000Z"],
+      ["2026-11-05T00:00:00.000Z", "2026-11-06T00:00:00.000Z"],
+    ]);
+    expect(icsText("a\u0007b")).toBe("ab");
+  });
+});

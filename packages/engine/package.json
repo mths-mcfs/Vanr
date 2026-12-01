@@ -24,6 +24,7 @@
     "./net-address": "./src/net-address.ts",
     "./notify-rules": "./src/notify-rules.ts",
     "./props": "./src/props.ts",
+    "./ics": "./src/ics.ts",
     "./recurrence": "./src/recurrence.ts",
     "./recurrence-text": "./src/recurrence-text.ts",
     "./reply-rule": "./src/reply-rule.ts",
