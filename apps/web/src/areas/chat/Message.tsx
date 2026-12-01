@@ -372,11 +372,15 @@ function Actions({
       </button>
       {correcting && <Correction message={message} onClose={() => setCorrecting(false)} />}
       {drafting && (
-        // In a thread, the whole thread; outside one, the channel's last messages up to this one.
+        // In a thread (a routine test's opener roots its own), the whole thread; outside one, the channel's last
+        // messages up to this one.
         <SpecFromConversation
           workspaceId={workspaceId}
           channelId={message.channelId}
-          threadId={message.threadId ?? (message.replyCount > 0 ? message.id : null)}
+          threadId={
+            message.threadId ??
+            (message.replyCount > 0 || message.meta.routine?.test === true ? message.id : null)
+          }
           messageId={message.id}
           onClose={() => setDrafting(false)}
         />

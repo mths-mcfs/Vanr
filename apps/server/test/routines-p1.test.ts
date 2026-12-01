@@ -1604,3 +1604,43 @@ describe("review round 3", () => {
     SERVER_TEST_MS,
   );
 });
+
+describe("review round 11", () => {
+  test(
+    "an issue drafted from a DM message after a test leaves the draft out; from the test's thread it reads the test",
+    async () => {
+      const { workspaceId, w, routine, create, ana, lia } = await team();
+      const r = await create({ trigger: { kind: "webhook" }, target: { kind: "dm" } });
+      ok(
+        await call(ana, "PUT", `${routine(r.id)}/draft`, {
+          prompt: "Draft-only instruction\n- Ship only the test plan",
+        }),
+      );
+      ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
+      await settle();
+      const dm = await dmOf(workspaceId, ana.user.id, lia.id);
+      const asked = ok(
+        await call(ana, "POST", `${w}/channels/${dm}/messages`, {
+          body: "Real DM request: count incoming inventory",
+          clientId: "after-test",
+        }),
+        201,
+      );
+      await settle();
+      const spec = (input: Record<string, unknown>) =>
+        call(ana, "POST", `${w}/issues/spec`, { agentId: lia.id, channelId: dm, ...input });
+
+      const before = seen.length;
+      const fromDm = ok(await spec({ messageId: asked.id })).spec;
+      expect(JSON.stringify(fromDm).includes("Draft-only")).toBe(false);
+      expect(JSON.stringify(fromDm).includes("Ship only the test plan")).toBe(false);
+      expect(seen.slice(before).some((req) => JSON.stringify(req).includes("Draft-only"))).toBe(false);
+      expect(JSON.stringify(fromDm).includes("Real DM request")).toBe(true);
+
+      const [run] = await runsOf(r.id);
+      const fromTest = ok(await spec({ threadId: run?.threadId, messageId: run?.threadId })).spec;
+      expect(JSON.stringify(fromTest).includes("Draft-only")).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+});
