@@ -218,7 +218,7 @@ test.describe("chat", () => {
     ).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("not_in_channel")).toHaveCount(0);
   });
-  test("a private draft stays the asker's until posted; an edit doesn't run the agent again; a deleted message leaves search", async ({
+  test("a private draft stays the asker's until posted; an edit doesn't run the agent again; a deleted message leaves search; no-@ mode, then a queued message sent now", async ({
     page,
     t,
     seedUser,
@@ -314,5 +314,46 @@ test.describe("chat", () => {
     await expect(log.getByText(t("chat", "post.deleted"))).toBeVisible();
     await expect(log.getByText(word)).toHaveCount(0);
     expect(await found()).toBe(0);
+
+    // From its profile the owner lets Kiln answer every message in #general, directly.
+    const channelOf = async () => {
+      const read = await api.get(`${base}/agents/${agent.id}`);
+      expect(read.ok()).toBe(true);
+      const { channels } = (await read.json()) as {
+        channels: { id: string; replyMode: string; draftFirst: boolean }[];
+      };
+      return channels.find((each) => each.id === general);
+    };
+    await page.goto(`/workspace/${owner.workspace.id}/agents/${agent.id}`);
+    const where = page.getByRole("list", { name: t("agents", "overview.where") });
+    await where
+      .getByRole("combobox", { name: t("agents", "overview.modeIn", { channel: "general" }) })
+      .click();
+    await page.getByRole("option", { name: t("agents", "overview.mode.auto"), exact: true }).click();
+    await expect.poll(async () => (await channelOf())?.replyMode).toBe("auto");
+    await where.getByRole("checkbox", { name: t("agents", "overview.draftFirst") }).click();
+    await expect.poll(async () => (await channelOf())?.draftFirst).toBe(false);
+
+    // Back in #general a message without @ reaches it.
+    await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
+    await field.fill("[[slow:1500]] tell a long story about kiln shelves and cones");
+    await expect(page.getByText(t("chat", "composer.why.auto"), { exact: false })).toBeVisible();
+    await field.press("Enter");
+    await expect(page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) })).toBeVisible({
+      timeout: 30_000,
+    });
+
+    // It is at work: the next message waits for its end, then goes in now with "Send now".
+    await field.fill("and the glaze recipe?");
+    const when = page.getByRole("group", { name: t("chat", "delivery.label", { agent: "Kiln" }) });
+    await when.getByText(t("chat", "delivery.queue")).click();
+    await page.getByRole("button", { name: t("chat", "delivery.send") }).click();
+    const waiting = log.getByRole("article").filter({ hasText: "and the glaze recipe?" });
+    const sendNow = waiting.getByRole("button", { name: t("chat", "queue.now") });
+    await expect(sendNow).toBeVisible();
+    await sendNow.click();
+    await expect(sendNow).toHaveCount(0);
+    // One run took both: Kiln answers, and the member reads it.
+    await expect.poll(agentPostsSeen, { timeout: 30_000 }).toBeGreaterThan(1);
   });
 });

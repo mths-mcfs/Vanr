@@ -127,7 +127,7 @@ export const COVERAGE: readonly Journey[] = [
       },
       {
         file: "chat.e2e.ts",
-        test: "a private draft stays the asker's until posted; an edit doesn't run the agent again; a deleted message leaves search",
+        test: "a private draft stays the asker's until posted; an edit doesn't run the agent again; a deleted message leaves search; no-@ mode, then a queued message sent now",
       },
     ],
     missing: "Typing, mentions and reactions seen by the other person.",
