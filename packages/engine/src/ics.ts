@@ -2,12 +2,16 @@
 // calendar that comes in as busy time only (reading). All pure: text goes in, text or intervals come out.
 //
 // Reading: VEVENT with DTSTART/DTEND/DURATION (UTC, TZID or date), RRULE in the subset our engine knows
-// (`recurrence.ts`), EXDATE, RECURRENCE-ID (the changed occurrence replaces the series' one), and
+// (`recurrence.ts`), RDATE, EXDATE, RECURRENCE-ID (the changed occurrence replaces the series' one), and
 // TRANSP:TRANSPARENT and STATUS:CANCELLED left out. Title, location and description never leave the parser:
-// only the time matters. An RRULE the engine can't repeat (BYHOUR, BYWEEKNO, BYYEARDAY...) counts only its
-// first occurrence.
+// only the time matters. A whole-day event lasts whole local days in its zone, across clock changes. A repeat the
+// engine can't follow (BYHOUR, BYWEEKNO, BYYEARDAY..., or a series longer than its walk) makes the file
+// incomplete (`IcsIncompleteError`): reading it would show busy times as free.
 import type { RecurrenceRule, Weekday } from "@vanr/contract";
-import { isTimezone, occurrences, zonedTime } from "./recurrence";
+import { isTimezone, localParts, occurrences, RecurrenceTruncatedError, zonedTime } from "./recurrence";
+
+/** The file has a repeat the reader can't follow to the end: its busy times would be partly missing. */
+export class IcsIncompleteError extends Error {}
 
 export interface Interval {
   start: Date;
@@ -176,7 +180,14 @@ interface VEvent {
   uid: string;
   start: When;
   durationMs: number;
+  /** A whole-day event: how many local days it lasts, in `tz`. */
+  days: number | null;
+  tz: string;
   rule: RecurrenceRule | null;
+  /** An RRULE the engine can't follow. */
+  unsupported: boolean;
+  /** RDATE: more starts of the same event. */
+  rdates: number[];
   exdates: Set<number>;
   recurrenceId: number | null;
   free: boolean;
@@ -230,6 +241,19 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
       const w = parseWhen({ ...p, value: v }, fallbackTz);
       if (w) exdates.add(w.at.getTime());
     }
+  // RDATE: dates or date-times; a PERIOD ("start/end" or "start/duration") counts its start.
+  let unsupported = false;
+  const rdates: number[] = [];
+  for (const p of list.filter((x) => x.name === "RDATE"))
+    for (const v of p.value.split(",")) {
+      const w = parseWhen({ ...p, value: v.split("/")[0] ?? "" }, fallbackTz);
+      if (w) rdates.push(w.at.getTime());
+      else unsupported = true;
+    }
+  const rule = rrule ? ruleFromRrule(rrule.value.trim(), start.at, tz) : null;
+  if (rrule && !rule) unsupported = true;
+  // Whole days: DTEND's date minus DTSTART's (or the DURATION's days), whatever the hours of a clock change.
+  const days = start.allDay ? Math.max(0, Math.round(durationMs / 86_400_000)) : null;
   const rid = get("RECURRENCE-ID");
   const ridWhen = rid ? parseWhen(rid, fallbackTz) : null;
   const status = get("STATUS")?.value.trim().toUpperCase();
@@ -238,7 +262,11 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
     uid: get("UID")?.value.trim() ?? "",
     start,
     durationMs,
-    rule: rrule ? ruleFromRrule(rrule.value.trim(), start.at, tz) : null,
+    days,
+    tz,
+    rule,
+    unsupported,
+    rdates,
     exdates,
     recurrenceId: ridWhen ? ridWhen.at.getTime() : null,
     free: status === "CANCELLED" || transp === "TRANSPARENT",
@@ -251,7 +279,8 @@ export const ICS_EXPAND_STEPS = 1_000_000;
 /**
  * Busy times of an ICS file in the range [from, to). Up to `limit` intervals (the first ones in order).
  * An occurrence replaced by RECURRENCE-ID leaves the series; the new one (unless free) takes its place.
- * Throws `RecurrenceBudgetError` when the file's series, together, go over `steps` steps.
+ * Throws `RecurrenceBudgetError` when the file's series, together, go over `steps` steps, and
+ * `IcsIncompleteError` when a series can't be followed (an unsupported rule, or one longer than the walk).
  */
 export function busyFromIcs(
   text: string,
@@ -276,27 +305,46 @@ export function busyFromIcs(
       overridden.set(e.uid, set);
     }
   const out: Interval[] = [];
-  const push = (start: number, durationMs: number) => {
-    const end = start + Math.max(durationMs, 0);
+  const push = (e: VEvent, start: number) => {
+    // A whole day ends at the local midnight `days` later: 23 or 25 hours on a clock change.
+    let end = start + Math.max(e.durationMs, 0);
+    if (e.days !== null) {
+      const p = localParts(new Date(start), e.tz);
+      end = zonedTime({ y: p.y, m: p.m, d: p.d + e.days }, 0, 0, e.tz).getTime();
+    }
     if (end > range.from.getTime() && start < range.to.getTime())
       out.push({ start: new Date(start), end: new Date(end) });
   };
   for (const e of all) {
     if (e.free) continue;
+    if (e.unsupported) throw new IcsIncompleteError(`a repeat of ${e.uid || "an event"} can't be followed`);
+    const skip = overridden.get(e.uid);
+    const taken = (t: number) => e.exdates.has(t) || !!skip?.has(t);
+    if (e.recurrenceId === null) for (const t of e.rdates) if (!taken(t)) push(e, t);
     if (!e.rule || e.recurrenceId !== null) {
-      push(e.start.at.getTime(), e.durationMs);
+      push(e, e.start.at.getTime());
       continue;
     }
-    const skip = overridden.get(e.uid);
-    const from = new Date(range.from.getTime() - e.durationMs);
+    // A whole day can last 25 hours: the occurrence that starts a day before `from` may still reach it.
+    const from = new Date(range.from.getTime() - e.durationMs - (e.days !== null ? 3_600_000 : 0));
     // Occurrences taken out don't use up the limit of the ones that stay, nor does the one that ends exactly at
     // `range.from` (read from `from`, then left out by the overlap test in `push`).
     const room = limit + e.exdates.size + (skip?.size ?? 0) + 1;
-    for (const at of occurrences(e.rule, { from, to: range.to, limit: room, anchor: e.start.at, budget })) {
-      const t = at.getTime();
-      if (e.exdates.has(t) || skip?.has(t)) continue;
-      push(t, e.durationMs);
+    let starts: Date[];
+    try {
+      starts = occurrences(e.rule, {
+        from,
+        to: range.to,
+        limit: room,
+        anchor: e.start.at,
+        budget,
+        strict: true,
+      });
+    } catch (err) {
+      if (err instanceof RecurrenceTruncatedError) throw new IcsIncompleteError(err.message);
+      throw err;
     }
+    for (const at of starts) if (!taken(at.getTime())) push(e, at.getTime());
   }
   return out.sort((a, b) => a.start.getTime() - b.start.getTime()).slice(0, limit);
 }

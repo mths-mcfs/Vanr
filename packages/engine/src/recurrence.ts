@@ -241,9 +241,21 @@ export interface ExpandOptions {
    * it runs out, the expansion throws `RecurrenceBudgetError`.
    */
   budget?: { steps: number };
+  /**
+   * The walk has a cap (days, or steps for a series within a day). With `strict`, reaching it before `to` throws
+   * `RecurrenceTruncatedError` instead of returning fewer occurrences than the series has.
+   */
+  strict?: boolean;
 }
 
 /** The expansion went over its step budget (a rule or a file too costly to expand). */
+/** The walk reached its cap before the end of the span (see `ExpandOptions.strict`). */
+export class RecurrenceTruncatedError extends Error {
+  constructor() {
+    super("recurrence expansion stopped at its walk cap");
+  }
+}
+
 export class RecurrenceBudgetError extends Error {
   constructor() {
     super("recurrence expansion is over its step budget");
@@ -290,8 +302,9 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
     }
     for (let i = 0; i < MAX_STEPS; i++, t += step) {
       spend(1);
-      if (!push(new Date(t))) break;
+      if (!push(new Date(t))) return out;
     }
+    if (opts.strict) throw new RecurrenceTruncatedError();
     return out;
   }
 
@@ -304,10 +317,9 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
   // rule is one occurrence, for `count`, `until` and the next run. Instants only grow (times are sorted).
   let last = Number.NEGATIVE_INFINITY;
   // A day after the local day of `to` can still hold a time before it (time zone); `push` cuts the rest.
-  const lastDay = Math.min(
-    first + MAX_DAYS,
-    end ? dayNumber(localParts(end, tz)) + 2 : Number.POSITIVE_INFINITY,
-  );
+  const spanEnd = end ? dayNumber(localParts(end, tz)) + 2 : Number.POSITIVE_INFINITY;
+  const lastDay = Math.min(first + MAX_DAYS, spanEnd);
+  let stopped = false;
   for (let day = first; day < lastDay; day++) {
     spend(1);
     if (!dayMatches(rule, day, anchorDay)) continue;
@@ -317,7 +329,10 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
     // changes can fold two times into one instant, so with several times it takes the exact path below.
     if (day > anchorDay && day < fromDay && (times.length === 1 || !offsetChanges(date, tz, spend))) {
       produced += times.length;
-      if (rule.count && produced >= rule.count) break;
+      if (rule.count && produced >= rule.count) {
+        stopped = true;
+        break;
+      }
       continue;
     }
     let go = true;
@@ -329,8 +344,19 @@ export function occurrences(rule: RecurrenceRule, opts: ExpandOptions): Date[] {
       go = push(at);
       if (!go) break;
     }
-    if (!go) break;
+    if (!go) {
+      stopped = true;
+      break;
+    }
   }
+  // The cap came before the span's end and the series hadn't ended: what lies past it is unknown.
+  if (
+    opts.strict &&
+    !stopped &&
+    lastDay < spanEnd &&
+    !(until && zonedTime(fromDayNumber(lastDay), 0, 0, tz) > until)
+  )
+    throw new RecurrenceTruncatedError();
   return out;
 }
 

@@ -87,6 +87,7 @@ export const SERVER_ERROR_CODES = [
   "calendar.outside_not_ics",
   "calendar.outside_status",
   "calendar.outside_too_complex",
+  "calendar.outside_incomplete",
   "calendar.outside_too_large",
   "calendar.past",
   "calendar.proposal_closed",

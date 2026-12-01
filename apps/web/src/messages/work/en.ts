@@ -549,6 +549,8 @@ export default {
   "error.calendar.outside_too_large": "The calendar is too large to read.",
   "error.calendar.outside_not_ics": "That address isn't an iCal calendar.",
   "error.calendar.outside_too_complex": "The calendar has too many busy times or repeats too often to read.",
+  "error.calendar.outside_incomplete":
+    "The calendar repeats an event in a way we can't follow, so its last busy times stay.",
   "error.calendar.outside_failed": "The calendar could not be read.",
   "error.blocked_host": "That address is on a private network, which this server doesn't allow.",
   "error.invalid_url": "Use a full https:// address without a user name or password.",

@@ -13,7 +13,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { CalendarFeed, OutsideCalendar } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { busyFromIcs, type IcsEvent, toIcs } from "@vanr/engine/ics";
+import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
 import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
@@ -346,7 +346,9 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
         ? err.code
         : err instanceof RecurrenceBudgetError
           ? "calendar.outside_too_complex"
-          : "calendar.outside_failed";
+          : err instanceof IcsIncompleteError
+            ? "calendar.outside_incomplete"
+            : "calendar.outside_failed";
   }
   await deps.db.transaction(async (tx) => {
     if (!error) {

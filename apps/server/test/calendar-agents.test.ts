@@ -1028,6 +1028,19 @@ describe("calendar with agents", () => {
         .from(schema.outsideCalendars)
         .where(eq(schema.outsideCalendars.id, src.id));
       expect(after?.error).toBe("calendar.outside_too_complex");
+      // A repeat the reader can't follow (BYHOUR) would show its other days as free: the old ones stay too.
+      icsBodies.set(
+        "/secret-path-123/basic.ics",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      );
+      await stale();
+      await refreshDueOutsideCalendars(server.deps, 50);
+      expect((await week(t)).busy).toContainEqual(kept);
+      const [unread] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.id, src.id));
+      expect(unread?.error).toBe("calendar.outside_incomplete");
       await ok(call(ana, workspaceId, "DELETE", `/calendar/outside-calendars/${src.id}`), 204);
     },
     SERVER_TEST_MS,

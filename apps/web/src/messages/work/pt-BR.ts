@@ -547,6 +547,8 @@ export default {
   "error.calendar.outside_too_large": "A agenda é grande demais para ler.",
   "error.calendar.outside_not_ics": "Esse endereço não é de uma agenda iCal.",
   "error.calendar.outside_too_complex": "A agenda tem horários ocupados demais ou se repete demais para ler.",
+  "error.calendar.outside_incomplete":
+    "A agenda repete um evento de um jeito que não conseguimos seguir, então os últimos horários ocupados ficam.",
   "error.calendar.outside_failed": "Não deu para ler a agenda.",
   "error.blocked_host": "Esse endereço é de uma rede privada, e este servidor não permite.",
   "error.invalid_url": "Use um endereço https:// completo, sem usuário nem senha.",

@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { busyFromIcs, ICS_EXPAND_STEPS, icsText, mergeIntervals, ruleFromRrule, toIcs } from "./ics";
+import {
+  busyFromIcs,
+  ICS_EXPAND_STEPS,
+  IcsIncompleteError,
+  icsText,
+  mergeIntervals,
+  ruleFromRrule,
+  toIcs,
+} from "./ics";
 import { RecurrenceBudgetError } from "./recurrence";
 
 const cal = (...events: string[]) =>
@@ -61,7 +69,7 @@ describe("incoming ICS: busy time only", () => {
     expect(iso(busyFromIcs(text, range))).toEqual([["2026-11-12T10:00:00.000Z", "2026-11-12T11:00:00.000Z"]]);
   });
 
-  test("an RRULE the engine can't repeat counts only the first; garbage doesn't break it; interval cap", () => {
+  test("an RRULE the engine can't repeat makes the file incomplete; garbage doesn't break it; interval cap", () => {
     expect(ruleFromRrule("FREQ=DAILY;BYHOUR=9", new Date(), "UTC")).toBeNull();
     expect(ruleFromRrule("FREQ=MONTHLY;BYDAY=1MO,2TU", new Date(), "UTC")).toBeNull();
     expect(ruleFromRrule("FREQ=MONTHLY;BYDAY=-1FR", new Date("2026-11-27T10:00:00Z"), "UTC")).toMatchObject({
@@ -72,7 +80,8 @@ describe("incoming ICS: busy time only", () => {
     const odd = cal(
       "UID:o\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9",
     );
-    expect(busyFromIcs(odd, range).length).toBe(1);
+    // Counting only its first time would show the other days as free.
+    expect(() => busyFromIcs(odd, range)).toThrow(IcsIncompleteError);
     expect(busyFromIcs("this is not ics\r\nBEGIN:VEVENT\r\nDTSTART:quebrado\r\nEND:VEVENT", range)).toEqual(
       [],
     );
@@ -93,13 +102,15 @@ describe("incoming ICS: busy time only", () => {
       const { n, text } = fill(ev);
       const budget = { steps: ICS_EXPAND_STEPS };
       let threw = false;
+      let incomplete = false;
       try {
         busyFromIcs(text, window, { timezone: "America/Sao_Paulo", budget });
       } catch (err) {
-        if (!(err instanceof RecurrenceBudgetError)) throw err;
-        threw = true;
+        if (err instanceof IcsIncompleteError) incomplete = true;
+        else if (!(err instanceof RecurrenceBudgetError)) throw err;
+        else threw = true;
       }
-      return { n, threw, spent: ICS_EXPAND_STEPS - budget.steps };
+      return { n, threw, incomplete, spent: ICS_EXPAND_STEPS - budget.steps };
     };
     // The review's series: 999,999 minutes since 1990 end in 1991. Before, each one walked 200,000 steps
     // (21,000 series would pass 4 billion); now each one leaves in a few steps, without touching the cap.
@@ -109,11 +120,17 @@ describe("incoming ICS: busy time only", () => {
     expect(ended.threw).toBe(false);
     expect(ended.n).toBeGreaterThan(20_000);
     expect(ended.spent).toBeLessThanOrEqual(ended.n * 10);
-    // A large COUNT that reaches today, a daily one with COUNT since 1990 and an endless daily one inside the
-    // window: all three stop at the file's cap. They spend the whole budget and barely a step more.
+    // A daily one with COUNT since 1990 can't be counted to today within the walk: the first one makes the file
+    // incomplete, after one walk.
+    const old = run(
+      "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=99999\r\nEND:VEVENT\r\n",
+    );
+    expect([old.threw, old.incomplete]).toEqual([false, true]);
+    expect(old.spent).toBeLessThan(10_000);
+    // A large COUNT that reaches today and an endless daily one inside the window: both stop at the file's cap.
+    // They spend the whole budget and barely a step more.
     for (const ev of [
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T000000Z\r\nRRULE:FREQ=MINUTELY;COUNT=99999999\r\nEND:VEVENT\r\n",
-      "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=99999\r\nEND:VEVENT\r\n",
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261001T090000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
     ]) {
       const r = run(ev);
@@ -151,9 +168,55 @@ describe("incoming ICS: busy time only", () => {
     ]);
   });
 
-  test("a start with seconds stays one event instead of repeating at the wrong second", () => {
+  test("a series starting at a second the engine can't repeat makes the file incomplete", () => {
     const text = cal("UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY");
-    expect(iso(busyFromIcs(text, range))).toEqual([["2026-11-02T09:00:30.000Z", "2026-11-02T09:00:50.000Z"]]);
+    expect(() => busyFromIcs(text, range)).toThrow(IcsIncompleteError);
+  });
+
+  test("a daily whole-day event lasts its local day across New York's spring clock change", () => {
+    const text = cal(
+      "UID:a\r\nDTSTART;VALUE=DATE:20260306\r\nDTEND;VALUE=DATE:20260307\r\nRRULE:FREQ=DAILY;COUNT=4",
+    );
+    expect(
+      iso(
+        busyFromIcs(
+          text,
+          { from: new Date("2026-03-06T00:00:00Z"), to: new Date("2026-03-12T00:00:00Z") },
+          { timezone: "America/New_York" },
+        ),
+      ),
+    ).toEqual([
+      ["2026-03-06T05:00:00.000Z", "2026-03-07T05:00:00.000Z"],
+      ["2026-03-07T05:00:00.000Z", "2026-03-08T05:00:00.000Z"],
+      // 8 March has 23 hours: it ends at 04:00Z, as the next day starts.
+      ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z"],
+      ["2026-03-09T04:00:00.000Z", "2026-03-10T04:00:00.000Z"],
+    ]);
+  });
+
+  test("a 20-year COUNT series too long to count to today makes the file incomplete instead of free", () => {
+    const text = cal(
+      "UID:c\r\nDTSTART:20100104T090000Z\r\nDTEND:20100104T100000Z\r\nRRULE:FREQ=DAILY;COUNT=7300",
+    );
+    expect(() => busyFromIcs(text, range)).toThrow(IcsIncompleteError);
+    // One that ended within the walk is fine: nothing in the window, and nothing missing.
+    const ended = cal(
+      "UID:e\r\nDTSTART:20100104T090000Z\r\nDTEND:20100104T100000Z\r\nRRULE:FREQ=DAILY;COUNT=30",
+    );
+    expect(busyFromIcs(ended, range)).toEqual([]);
+  });
+
+  test("RDATE repeats an event on the dates listed, also without an RRULE", () => {
+    const text = cal(
+      "UID:r\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nRDATE:20261105T090000Z,20261110T090000Z\r\nEXDATE:20261110T090000Z",
+      "UID:p\r\nDTSTART:20261103T140000Z\r\nDURATION:PT30M\r\nRDATE;VALUE=PERIOD:20261104T140000Z/PT30M",
+    );
+    expect(iso(busyFromIcs(text, range))).toEqual([
+      ["2026-11-02T09:00:00.000Z", "2026-11-02T10:00:00.000Z"],
+      ["2026-11-03T14:00:00.000Z", "2026-11-03T14:30:00.000Z"],
+      ["2026-11-04T14:00:00.000Z", "2026-11-04T14:30:00.000Z"],
+      ["2026-11-05T09:00:00.000Z", "2026-11-05T10:00:00.000Z"],
+    ]);
   });
 
   test("an occurrence taken out doesn't use up the limit of the ones left", () => {
