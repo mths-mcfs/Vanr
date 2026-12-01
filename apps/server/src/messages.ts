@@ -679,7 +679,18 @@ function settlePost(
     const sent = await deps.db.transaction(async (tx) => {
       const [row] = await tx.select().from(messages).where(eq(messages.id, posted.id)).for("share");
       if (!row?.effectsPending || row.deletedAt) return null;
-      const message = toMessage(row);
+      let message = toMessage(row);
+      // The quoted message held too: its delete waits for this frame, and one that came first blanks the quote.
+      const quote = message.meta.replyTo;
+      if (quote) {
+        const [source] = await tx
+          .select({ deletedAt: messages.deletedAt, meta: messages.meta })
+          .from(messages)
+          .where(eq(messages.id, quote.messageId))
+          .for("share");
+        if (!source || source.deletedAt || isRetracted(source))
+          message = { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
+      }
       const requester = message.runId ? closed?.get(message.runId) : undefined;
       if (requester) {
         deps.hub.toChannel(

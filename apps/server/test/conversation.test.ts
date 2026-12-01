@@ -543,6 +543,90 @@ describe("edit and delete", () => {
     SERVER_TEST_MS,
   );
 
+  /** The quote excerpts of `id`'s live posts that reached `socket` after `quoted`'s delete, once a later post did. */
+  const quotesAfterDelete = async (
+    socket: TestSocket,
+    { quoted, id, by, w, channel }: { quoted: string; id: string; by: Person; w: string; channel: string },
+  ) => {
+    const later = await post(by, w, channel, { body: "next topic", clientId: `later-${id}` });
+    await eventFor(socket, "message.posted", (e) => (e.message as Message).id === later.id);
+    return socket.frames
+      .slice(socket.frames.findIndex((f) => isEvent(f, "message.deleted") && f.event.messageId === quoted))
+      .flatMap((f) => {
+        const message = isEvent(f, "message.posted") ? (f.event.message as Message) : null;
+        return message?.id === id ? [message.meta.replyTo?.excerpt] : [];
+      });
+  };
+
+  test(
+    "a reply whose quoted message is deleted while the reply goes out carries no quoted text",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const said = await post(ana, w, general, { body: "the code is SECRET-Q682A", clientId: "qa1" });
+      await done();
+      // The reply has copied the quote and is in the table; its send waits behind its search entry.
+      const hold = holdTransactionFrom("search-index.ts");
+      const replying = post(beto, w, general, { body: "agreed", clientId: "qa2", replyTo: said.id });
+      await hold.begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(204);
+      hold.release();
+      const reply = await replying;
+      await done();
+      const quotes = await quotesAfterDelete(socket, {
+        quoted: said.id,
+        id: reply.id,
+        by: ana,
+        w,
+        channel: general,
+      });
+      expect(quotes.length).toBeGreaterThan(0);
+      expect(quotes.every((q) => q === "")).toBe(true);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a pending reply resent after its quoted message's delete carries no quoted text",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const said = await post(ana, w, general, { body: "the code is SECRET-Q682B", clientId: "qb1" });
+      const reply = await post(beto, w, general, { body: "agreed", clientId: "qb2", replyTo: said.id });
+      await done();
+      // The reply's effects left pending, as after a first request that fell midway: a resume sends it again.
+      await server.deps.db
+        .update(schema.messages)
+        .set({ effectsPending: true })
+        .where(eq(schema.messages.id, reply.id));
+      expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(204);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, reply.id));
+      const [channel] = await server.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, general));
+      if (!row || !channel) throw new Error("missing rows");
+      await resumePost(server.deps, row, channel);
+      const quotes = await quotesAfterDelete(socket, {
+        quoted: said.id,
+        id: reply.id,
+        by: ana,
+        w,
+        channel: general,
+      });
+      expect(quotes.length).toBeGreaterThan(1);
+      expect(quotes.every((q) => q === "")).toBe(true);
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
   test(
     "a blank edit by an author who left the public channel joins no one",
     async () => {
