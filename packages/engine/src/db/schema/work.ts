@@ -598,16 +598,6 @@ export const googleCalendarConnections = pgTable(
  * Google. `origin`: `here` was sent from here; `google` came from there and became an entry here. `hash` is the
  * content from the last time both sides matched: a difference says who changed.
  */
-/** Fields a person changed here, with their values, waiting to go to their own Google event. */
-export interface GooglePending {
-  title?: string;
-  /** Each end of the time on its own: a teammate's move of the other end stays here. */
-  start?: { at: string; allDay: boolean; timezone: string };
-  end?: { at: string; allDay: boolean; timezone: string };
-  location?: string | null;
-  description?: string | null;
-}
-
 export const googleCalendarPairs = pgTable(
   "google_calendar_pairs",
   {
@@ -624,10 +614,9 @@ export const googleCalendarPairs = pgTable(
     /** The full read that last saw the copy on Google (its `fullScanAt`). */
     seenAt: ts("seen_at"),
     /**
-     * On an import: what the person changed here that their Google event doesn't have yet, with the values of their
-     * own change. Only this goes back (A36): someone else's change stays here.
+     * On an import shared in Vanr (A39): Vanr never writes to its Google original again, not even to delete it.
      */
-    pending: jsonb("pending").$type<GooglePending>(),
+    frozen: boolean("frozen").notNull().default(false),
   },
   (t) => [
     uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),

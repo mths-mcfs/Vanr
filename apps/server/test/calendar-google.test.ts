@@ -26,6 +26,7 @@ interface GEvent {
   summary?: string;
   description?: string;
   location?: string;
+  transparency?: string;
   start: When;
   end: When;
   extendedProperties?: { private?: Record<string, string> };
@@ -217,14 +218,10 @@ class FakeGoogle {
       if (e.status === "cancelled" && (method !== "PATCH" || this.deletedPatch === "gone"))
         return json(404, { error: "not found" });
       if (method === "PATCH") {
-        // As Google: both ends of the same form, the start first.
-        const next = { ...e, ...JSON.parse(body) };
-        const at = (w: When) => Date.parse(w.dateTime ?? `${w.date}T00:00:00Z`);
-        if (!next.start.date !== !next.end.date || at(next.start) >= at(next.end))
-          return json(400, { error: "invalid time range" });
         this.patches.push({ id: e.id, body: JSON.parse(body) });
         this.edit(e.id, JSON.parse(body));
-        return json(200, { id: e.id });
+        const { seq: _, ...saved } = this.events.get(e.id) ?? e;
+        return json(200, saved);
       }
       if (method === "DELETE") {
         this.edit(e.id, { status: "cancelled" });
@@ -1494,7 +1491,7 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     }
     await settle();
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
-    // Renamed on Google: the one here rules, and Vanr doesn't write over the person's own event either (A36).
+    // Renamed on Google: the one here rules, and Vanr doesn't write over the person's own event either (A39).
     google.edit(gid, { summary: "Lunch moved" });
     ok(await sync(ana, w));
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
@@ -1893,37 +1890,60 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(await titles(ana, w)).toContain("Pitch");
   }, 60_000);
 
-  test("A36: a teammate's change or deletion of a shared import stays in Vanr; the person's own change reaches their Google event", async () => {
-    const { ana, beto, workspaceId, w } = await team("ana-a36@gmail.test");
+  test("A39: once an import is shared in Vanr, no change or deletion reaches its Google original, the person's own included", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-a39@gmail.test");
     const there = google.put({
       summary: "Client call",
       start: { dateTime: hour(9, 2) },
       end: { dateTime: hour(10, 2) },
     });
+    const memo = google.put({
+      summary: "Memo",
+      start: { dateTime: hour(14, 2) },
+      end: { dateTime: hour(15, 2) },
+    });
     await connect(ana, workspaceId);
+    // Before it is shared, her own event goes both ways: her rename reaches Google.
     const call = await entry(workspaceId, "Client call");
-    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
+    await updateEvent(ana, w, call.id, { title: "Client call (draft)" });
     await settle();
     const before = google.events.get(there);
+    expect(before?.summary).toBe("Client call (draft)");
+    const sent = google.patches.length;
+    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
+    await settle();
     await updateEvent(beto, w, call.id, { title: "Moved by Beto", start: hour(14, 2), end: hour(15, 2) });
     await settle();
-    ok(await sync(ana, w));
-    expect(google.events.get(there)).toMatchObject({ summary: "Client call", start: before?.start });
-    await updateEvent(ana, w, call.id, { title: "Client call (final)" });
+    await updateEvent(ana, w, call.id, {
+      title: "Client call (final)",
+      end: hour(16, 2),
+      timezone: "Asia/Tokyo",
+    });
     await settle();
-    // Ana's rename goes; Beto's earlier move doesn't ride along.
-    expect(google.events.get(there)).toMatchObject({ summary: "Client call (final)", start: before?.start });
-    await removeEvent(beto, w, call.id);
+    // Taking Beto off doesn't hand it back to Google either.
+    await updateEvent(ana, w, call.id, { participants: [{ type: "person", id: ana.user.id }] });
+    await updateEvent(ana, w, call.id, { location: "Room 2" });
     await settle();
     ok(await sync(ana, w));
-    expect(google.events.get(there)?.summary).toBe("Client call (final)");
-    expect(google.events.get(there)?.status).not.toBe("cancelled");
-    // A full read (the read token expired) sees the original again: it doesn't come back as a new event here.
+    expect(google.patches.slice(sent).filter((p) => p.id === there)).toEqual([]);
+    expect(google.events.get(there)).toEqual(before);
+    expect(await entry(workspaceId, "Client call (final)")).toMatchObject({
+      id: call.id,
+      location: "Room 2",
+    });
+    // Deleted by Ana herself: the original stays, and a full read doesn't bring it back as a new event.
+    await removeEvent(ana, w, call.id);
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)).toEqual(before);
     google.gone = true;
     ok(await sync(ana, w));
     await settle();
-    expect(await titles(ana, w)).toEqual([]);
-    expect(google.events.get(there)?.status).not.toBe("cancelled");
+    expect(await titles(ana, w)).toEqual(["Memo"]);
+    // Her own event never shared still leaves Google when she deletes it here.
+    await removeEvent(ana, w, (await entry(workspaceId, "Memo")).id);
+    await settle();
+    expect(google.events.get(memo)?.status).toBe("cancelled");
   }, 60_000);
 
   test("the free-time search doesn't trust a first Google read that still has pages left", async () => {
@@ -1994,84 +2014,56 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(google.byTitle("Acquisition talk")).toHaveLength(1);
   }, 60_000);
 
-  test("A36 by field: taking a teammate off, or a change made while another is on its way, never sends the teammate's change", async () => {
-    const { ana, beto, workspaceId, w } = await team("ana-a36fields@gmail.test");
-    const there = google.put({
-      summary: "Client call",
-      start: { dateTime: hour(9, 2) },
-      end: { dateTime: hour(10, 2) },
+  test("Google busy times follow Google: what Google saved after Vanr's write, an all-day event's own zone, and Free", async () => {
+    const { ana, workspaceId, w } = await team("ana-busyfollow@gmail.test");
+    await server.deps.db
+      .update(schema.members)
+      .set({ timezone: "America/Sao_Paulo" })
+      .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, ana.user.id)));
+    const board = google.put({
+      summary: "Board",
+      start: { dateTime: hour(12, 1) },
+      end: { dateTime: hour(14, 1) },
+    });
+    const trip = google.put({
+      summary: "Trip",
+      start: { date: "2026-11-04", timeZone: "Asia/Tokyo" },
+      end: { date: "2026-11-05", timeZone: "Asia/Tokyo" },
+    });
+    google.put({
+      summary: "Focus",
+      transparency: "transparent",
+      start: { dateTime: hour(9, 1) },
+      end: { dateTime: hour(10, 1) },
+    });
+    const gym = google.put({
+      summary: "Gym",
+      start: { dateTime: hour(18, 1) },
+      end: { dateTime: hour(19, 1) },
     });
     await connect(ana, workspaceId);
-    const call = await entry(workspaceId, "Client call");
-    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
-    await settle();
-    const before = google.events.get(there);
-    await updateEvent(beto, w, call.id, { title: "Moved by Beto", start: hour(16, 2), end: hour(17, 2) });
-    await settle();
-    // Ana only takes Beto off: nothing of Beto's goes to her Google event.
-    await updateEvent(ana, w, call.id, { participants: [{ type: "person", id: ana.user.id }] });
-    await settle();
-    ok(await sync(ana, w));
-    expect(google.events.get(there)).toMatchObject({ summary: "Client call", start: before?.start });
-    // Ana's rename is on its way to Google; meanwhile she sets a place, and Beto (shared again) renames it.
-    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
-    await settle();
-    const held = holdNextPatch();
-    try {
-      await updateEvent(ana, w, call.id, { title: "Ana's title" });
-      await held.atPatch;
-      await updateEvent(ana, w, call.id, { location: "Room 2" });
-      await updateEvent(beto, w, call.id, { title: "Teammate title" });
-    } finally {
-      held.release();
-    }
-    await settle();
-    ok(await sync(ana, w));
-    expect(google.patches.filter((p) => p.id === there).map((p) => p.body.summary)).not.toContain(
-      "Teammate title",
-    );
-    expect(google.events.get(there)).toMatchObject({
-      summary: "Ana's title",
-      location: "Room 2",
-      start: before?.start,
+    const busy = async () =>
+      Object.fromEntries(
+        (
+          await server.deps.db
+            .select()
+            .from(schema.googleCalendarBusyTimes)
+            .where(eq(schema.googleCalendarBusyTimes.workspaceId, workspaceId))
+        ).map((r) => [r.googleId, [r.start.toISOString(), r.end.toISOString()]]),
+      );
+    expect(await busy()).toEqual({
+      [board]: [hour(12, 1), hour(14, 1)],
+      [trip]: ["2026-11-03T15:00:00.000Z", "2026-11-04T15:00:00.000Z"],
+      [gym]: [hour(18, 1), hour(19, 1)],
     });
-    // Beto moves only the start; Ana then moves only the end: the start on Google stays hers.
-    await updateEvent(beto, w, call.id, { start: hour(9, 2).replace(":00:00", ":30:00"), end: hour(10, 2) });
+    // Ana stretches her own event here: once the sync is done, its busy time is the one Google saved.
+    await updateEvent(ana, w, (await entry(workspaceId, "Board")).id, { end: hour(18, 1) });
     await settle();
-    await updateEvent(ana, w, call.id, { end: hour(11, 2) });
-    await settle();
+    expect((await busy())[board]).toEqual([hour(12, 1), hour(18, 1)]);
+    // Marked Free in Google: it stops blocking time.
+    google.edit(gym, { transparency: "transparent" });
     ok(await sync(ana, w));
-    expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
-    // An end alone that doesn't fit the start Google holds stays here, and the sync goes on: Beto moves the start
-    // to 6:00, then Ana moves the end to 8:00, before Google's 9:00 start.
-    await updateEvent(beto, w, call.id, { start: hour(6, 2), end: hour(11, 2) });
-    await settle();
-    await updateEvent(ana, w, call.id, { end: hour(8, 2) });
-    await settle();
-    ok(await sync(ana, w));
-    expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
-    // Beto makes it a whole day, then Ana moves its last day: a date can't sit beside Google's time.
-    await updateEvent(beto, w, call.id, {
-      allDay: true,
-      start: "2026-11-04T00:00:00.000Z",
-      end: "2026-11-05T00:00:00.000Z",
-      timezone: "UTC",
-    });
-    await settle();
-    await updateEvent(ana, w, call.id, {
-      allDay: true,
-      start: "2026-11-04T00:00:00.000Z",
-      end: "2026-11-06T00:00:00.000Z",
-      timezone: "UTC",
-    });
-    await settle();
-    ok(await sync(ana, w));
-    expect(google.events.get(there)).toMatchObject({ start: before?.start, end: { dateTime: hour(11, 2) } });
-    // The sync isn't stuck: Ana's next rename goes.
-    await updateEvent(ana, w, call.id, { title: "Still in sync" });
-    await settle();
-    expect(google.events.get(there)?.summary).toBe("Still in sync");
-    expect((await connection(workspaceId, ana.user.id)).error).toBe(null);
+    expect(Object.keys(await busy()).sort()).toEqual([board, trip].sort());
   }, 60_000);
 
   test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {

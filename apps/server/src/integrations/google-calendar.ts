@@ -46,6 +46,8 @@ const googleEvent = z.object({
   start: when.optional(),
   end: when.optional(),
   recurringEventId: z.string().optional(),
+  /** `transparent`: marked Free, so it doesn't block time. */
+  transparency: z.string().optional(),
   extendedProperties: z.object({ private: z.record(z.string(), z.string()).optional() }).optional(),
 });
 export type GoogleEvent = z.infer<typeof googleEvent>;
@@ -71,11 +73,6 @@ export interface GoogleEventInput {
   entry?: string | null;
 }
 
-/** Some fields of an event, changed alone: the rest stays as the calendar has it. */
-export type GoogleEventFields = Partial<
-  Pick<GoogleEventInput, "summary" | "description" | "location" | "start" | "end">
->;
-
 const tokenResponse = z.object({
   access_token: z.string().min(1),
   refresh_token: z.string().optional(),
@@ -99,9 +96,8 @@ export interface GoogleCalendarApi {
    * calendar, even of a deleted event, gives `GoogleError` 409.
    */
   insert(token: string, e: GoogleEventInput, id?: string): Promise<{ id: string }>;
-  patch(token: string, id: string, e: GoogleEventInput): Promise<void>;
-  /** Changes only the fields given. */
-  update(token: string, id: string, fields: GoogleEventFields): Promise<void>;
+  /** The event as Google saved it. */
+  patch(token: string, id: string, e: GoogleEventInput): Promise<GoogleEvent>;
   /** The event with this id (a deleted one comes as `cancelled`); null when the calendar has none. */
   get(token: string, id: string): Promise<GoogleEvent | null>;
   /** Deleted there (404, 410) counts as deleted. */
@@ -234,14 +230,7 @@ export function createGoogleCalendarApi(
         body: JSON.stringify(body(e)),
       });
       if (!res.ok) await fail(res, "events.patch");
-    },
-    async update(token, id, fields) {
-      const res = await call(`${EVENTS}/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        token,
-        body: JSON.stringify(fields),
-      });
-      if (!res.ok) await fail(res, "events.patch");
+      return googleEvent.parse(await res.json());
     },
     async get(token, id) {
       const res = await call(`${EVENTS}/${encodeURIComponent(id)}`, { token });

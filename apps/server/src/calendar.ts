@@ -12,7 +12,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { localParts, occurrences, zonedTime } from "@vanr/engine/recurrence";
 import { and, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
-import { nudgeGoogle, queueOwnChange } from "./calendar-google";
+import { nudgeGoogle } from "./calendar-google";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { notFound } from "./http";
 
@@ -271,11 +271,8 @@ export async function recordChange(
     before?: EventRow | null;
     after?: EventRow | null;
     actionId?: string | null;
-    /** Google's own change, read from there: nothing to send back. */
-    fromGoogle?: boolean;
   },
 ) {
-  if (!input.fromGoogle) await queueOwnChange(deps.db, input);
   await deps.db.insert(calendarEntryChanges).values({
     id: newId("ech"),
     workspaceId: input.workspaceId,

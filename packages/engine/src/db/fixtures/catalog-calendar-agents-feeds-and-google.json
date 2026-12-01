@@ -645,10 +645,10 @@
     },
     {
       "table": "google_calendar_pairs",
-      "name": "pending",
-      "type": "jsonb",
-      "notNull": false,
-      "default": null,
+      "name": "frozen",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
       "collation": null
     }
   ],
@@ -826,6 +826,12 @@
       "name": "google_calendar_pairs_connection_id_not_null",
       "type": "n",
       "definition": "NOT NULL connection_id"
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "google_calendar_pairs_frozen_not_null",
+      "type": "n",
+      "definition": "NOT NULL frozen"
     },
     {
       "table": "google_calendar_pairs",

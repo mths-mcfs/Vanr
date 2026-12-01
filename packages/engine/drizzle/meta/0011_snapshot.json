@@ -1,5 +1,5 @@
 {
-  "id": "d48f3db7-019a-49cc-8c57-bc1b03f3b11c",
+  "id": "f106d8c5-a897-4d5a-9305-f0c830b8c2bf",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -14517,11 +14517,12 @@
           "primaryKey": false,
           "notNull": false
         },
-        "pending": {
-          "name": "pending",
-          "type": "jsonb",
+        "frozen": {
+          "name": "frozen",
+          "type": "boolean",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {
