@@ -951,6 +951,9 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
       const key = (eq < 0 ? conf : conf.slice(0, eq)).toLowerCase();
       // `--config-env`'s value is the name of a variable: what it holds isn't on the command line.
       const value = env ? null : eq < 0 ? "" : conf.slice(eq + 1);
+      // A key from a variable (`-c "$CFG"`) may name an alias or a program: what runs isn't known.
+      if (dyn[w.includes("=") ? k : k + 1] && !/^[\w.-]+$/.test(key))
+        unread(ctx, "git config from a variable");
       // An alias with `!` runs in the shell; the other keys say which program git calls.
       if (key.startsWith("alias.") && value?.trimStart().startsWith("!"))
         script(value.trimStart().slice(1), dyn[k + 1] ?? true, ctx);

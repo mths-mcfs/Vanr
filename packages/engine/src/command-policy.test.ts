@@ -703,6 +703,27 @@ describe("review attacks", () => {
       expect({ cmd, kind: judgeCommand(cmd, denyPushClean).kind }).toEqual({ cmd, kind: "run" });
   });
 
+  test("round 10: a git config key from a variable is unread: it asks, and a deny rule refuses", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    for (const cmd of [
+      'CFG=alias.n=clean; git -c "$CFG" n -fdx',
+      'git --config-env "$CFG" n -fdx',
+      "git --config-env=$CFG n -fdx",
+      'git -c "$(echo alias.n=clean)" n -fdx',
+    ]) {
+      const v = judgeCommand(cmd, auto);
+      expect({ cmd, kind: v.kind, unread: v.kind === "ask" && v.opaque.length > 0 }).toEqual({
+        cmd,
+        kind: "ask",
+        unread: true,
+      });
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
+    }
+    // A literal key with a value from a variable reads as before.
+    for (const cmd of ['git -c "color.ui=$C" log', "git -c color.ui=never log"])
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "run" });
+  });
+
   test("round 10: --shallow-file takes the next word, so it doesn't hide git clean", () => {
     const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
     for (const cmd of ["git --shallow-file x clean -fdx", "git -C . --shallow-file x clean -fdx"]) {
