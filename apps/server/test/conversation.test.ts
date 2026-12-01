@@ -2258,6 +2258,17 @@ describe("the agent's private draft", () => {
         eventFor(s, "message.posted", (e) => (e.message as Message).id === sibling.id);
       expect(((await posted(betoSocket)).message as Message).runId).toBeNull();
       expect(((await posted(anaSocket)).message as Message).runId).toBe(String(run?.id));
+      // A resend of that post answers Ana with the run too.
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, sibling.id));
+      const [channel] = await server.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, general));
+      if (!row || !channel) throw new Error("missing rows");
+      expect((await resumePost(server.deps, row, channel)).runId).toBe(String(run?.id));
       // Ana's history keeps the run and its steps; she opens it.
       const mine = (await list(ana, w, general)).find((m) => m.id === sibling.id);
       expect(mine?.runId).toBe(String(run?.id));

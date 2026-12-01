@@ -648,7 +648,8 @@ export async function resumePost(
     const root = row.threadId ? await messageInWorkspace(deps.db, row.workspaceId, row.threadId) : null;
     await settlePost(deps, row, channel, root, then, row.createdAt);
   }
-  return hydrateOne(deps.db, row);
+  // A draft's post answers its requester, who still has its closed run.
+  return hydrateOne(deps.db, row, metaOf(row).draft?.by ?? null);
 }
 
 /**
