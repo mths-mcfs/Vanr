@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ALL_ASSIGNMENT_TOOLS } from "../src/assignments/tools";
 import { INBOX_TOOLS } from "../src/integrations/agent-mail-inbox";
 import { DATABASE_TOOLS } from "../src/integrations/databases";
@@ -87,7 +87,23 @@ async function setup() {
     const out = await run.call(tool, input, over);
     return { result: out.content, isError: out.isError, cards: run.cards };
   };
-  return { ana, caio, lia, ask, workspaceId, general };
+  return { ana, caio, lia, ask, workspaceId, general, fake };
+}
+
+/** A digest of every table's rows (inserts, updates and deletes all change it), by table. */
+async function tableDigests(): Promise<Record<string, string>> {
+  const db = server.deps.db;
+  const tables = (await db.execute(
+    sql`select table_name as name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1`,
+  )) as unknown as { rows: { name: string }[] };
+  const out: Record<string, string> = {};
+  for (const { name } of tables.rows) {
+    const digest = (await db.execute(
+      sql`select md5(coalesce(string_agg(t::text, ',' order by t::text), '')) as d from ${sql.identifier(name)} t`,
+    )) as unknown as { rows: { d: string }[] };
+    out[name] = digest.rows[0]?.d ?? "";
+  }
+  return out;
 }
 
 describe("runner tools in a private draft", () => {
@@ -276,6 +292,37 @@ describe("runner tools in a private draft", () => {
   );
 
   test(
+    "every browser tool is refused in a draft: the agent's shared browser, watched live, never opens a draft's page",
+    async () => {
+      const t = await setup();
+      const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
+      if (!agent) throw new Error("agent gone");
+      const runner = (await environmentToolsFor({ deps: server.deps, agent })).filter((tool) =>
+        tool.name.startsWith("browser_"),
+      );
+      expect(runner.map((tool) => tool.name)).toContain("browser_close");
+      const draft = { draftFor: t.caio.user.id };
+      const inputs: Record<string, unknown> = {
+        browser_navigate: { url: "https://hr.example/carla-exit" },
+        browser_scroll: { direction: "down" },
+        browser_wait: { ms: 10 },
+      };
+      const allowed: string[] = [];
+      for (const tool of runner) {
+        const out = await t.ask(tool.name, inputs[tool.name] ?? {}, draft);
+        if (out.result !== DRAFT_REFUSAL) allowed.push(tool.name);
+      }
+      expect(allowed).toEqual([]);
+      // Nothing reached the runner's browser: no page for the live view to show, and no tab left for the next run.
+      const sent = t.fake.runner.frames.filter(
+        (f) => f.type === "request" && String((f as { op?: string }).op).startsWith("browser."),
+      );
+      expect(sent).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "every tool is on the draft allowlist, and only reads, or refused in a draft",
     async () => {
       const t = await setup();
@@ -303,12 +350,28 @@ describe("runner tools in a private draft", () => {
         channelId: t.general,
         asker: t.caio,
       });
+      // A page to read, made outside the draft.
+      const page = await run.call("add_wiki_page", { title: "Layoff procedure", body: "Carla's exit" });
+      const slug = /layoff-procedure[a-z0-9-]*/.exec(page.content)?.[0];
+      expect(slug).toBeTruthy();
       const ctx = run.ctx({ draftFor: t.caio.user.id });
       const writesAllowed: string[] = [];
       const notRefused: string[] = [];
+      const inputs: Record<string, unknown> = {
+        open_wiki_page: { slug },
+        search: { query: "Carla" },
+      };
+      // The allowed tools, run in the draft, change no row anywhere. A first pass outside the draft does the
+      // workspace's one-time setup (a read can make the default board), so only the draft's writes would count.
+      const outside = run.ctx({});
+      for (const tool of all.filter((tool) => allowedInDraft(tool)))
+        await runTool(outside, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
+      const before = await tableDigests();
       for (const tool of all) {
         if (allowedInDraft(tool)) {
           if (tool.effect !== "K0") writesAllowed.push(tool.name);
+          // The fake runner's answers don't fit every read: a read that fails still must not write.
+          await runTool(ctx, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
           continue;
         }
         const out = await runTool(ctx, [tool], tool.name, {});
@@ -316,6 +379,7 @@ describe("runner tools in a private draft", () => {
       }
       expect(writesAllowed).toEqual([]);
       expect(notRefused).toEqual([]);
+      expect(await tableDigests()).toEqual(before);
       expect(all.length - DRAFT_ALLOWED.size).toBeGreaterThan(40);
     },
     SERVER_TEST_MS,

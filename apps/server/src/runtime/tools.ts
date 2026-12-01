@@ -376,17 +376,10 @@ export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   "mail_folders",
   "inbox_list",
   "inbox_read",
-  // the runner, read
+  // the runner, read (not the browser: it is the agent's one shared session, which its owner watches live)
   "environment_status",
   "read_file",
   "list_files",
-  "browser_navigate",
-  "browser_back",
-  "browser_read",
-  "browser_scroll",
-  "browser_wait",
-  "browser_list_tabs",
-  "browser_close",
 ]);
 
 /**
