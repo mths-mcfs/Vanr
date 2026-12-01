@@ -226,12 +226,13 @@ function failNextDeleteAnnouncement() {
   holds.push(restore);
 }
 
-/** The next insert into `table` throws (the database fails for that one write). */
-async function failNextInsert<T>(table: object, body: () => Promise<T>): Promise<T> {
+/** The next insert into `table` throws (the database fails for that one write); `skip` lets that many through first. */
+async function failNextInsert<T>(table: object, body: () => Promise<T>, skip = 0): Promise<T> {
   const { db } = server.deps;
   const insert = db.insert;
+  let left = skip;
   db.insert = ((target: Parameters<typeof insert>[0]) => {
-    if (target !== table) return insert.call(db, target);
+    if (target !== table || left-- > 0) return insert.call(db, target);
     db.insert = insert;
     throw new Error("database down");
   }) as typeof insert;
@@ -539,6 +540,30 @@ describe("the queue and send now", () => {
         .where(eq(schema.runEvents.runId, String(run?.id)));
       expect(JSON.stringify(events)).not.toContain("ZEBRA-88");
       expect((await agentLines(ana, w, general)).map((m) => m.body).join("\n")).not.toContain("ZEBRA-88");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a queued message whose receipt failed to write is queued again by its resend",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} the oil filter?`, clientId: "qf1" });
+      await model.begun;
+      const body = { body: `@${lia.handle} and the air filter?`, clientId: "qf2", delivery: "queue" };
+      // The message's routing is written first; the queue's receipt is the next write, and it fails.
+      await failNextInsert(
+        schema.messageDispatches,
+        () => call(ana, "POST", `${w}/channels/${general}/messages`, body),
+        1,
+      );
+      const queued = await post(ana, w, general, body);
+      expect((await list(ana, w, general)).find((m) => m.id === queued.id)?.receipts.queuedBy).toEqual([
+        lia.id,
+      ]);
+      model.release();
+      await done();
     },
     SERVER_TEST_MS,
   );

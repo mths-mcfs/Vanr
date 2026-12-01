@@ -1541,13 +1541,19 @@ export class AgentRuntime implements RuntimePort {
   /** Waits for the run's end: it becomes the conversation's next request. */
   private async enqueue(live: Live, row: MessageRow) {
     live.after.push(row);
-    await this.deps.db
-      .insert(messageDispatches)
-      .values({ messageId: row.id, agentId: live.agent.id, state: "queued", runId: live.runId })
-      .onConflictDoUpdate({
-        target: [messageDispatches.messageId, messageDispatches.agentId],
-        set: { state: "queued", runId: live.runId },
-      });
+    try {
+      await this.deps.db
+        .insert(messageDispatches)
+        .values({ messageId: row.id, agentId: live.agent.id, state: "queued", runId: live.runId })
+        .onConflictDoUpdate({
+          target: [messageDispatches.messageId, messageDispatches.agentId],
+          set: { state: "queued", runId: live.runId },
+        });
+    } catch (err) {
+      // Not written, not queued: a resend of the post finds it out of the queue and queues it again.
+      live.after = live.after.filter((m) => m !== row);
+      throw err;
+    }
     // A draft run is the requester's alone: the channel learns the message waits, not which run holds it.
     this.deps.hub.toChannel(live.channel.id, {
       type: "message.queued",
