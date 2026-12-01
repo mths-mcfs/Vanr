@@ -661,6 +661,8 @@ describe("connecting calendars", () => {
     expect(within(day(/^Monday/)).getByRole("button", { name: /Desk check/ }).textContent).not.toContain(
       "moved",
     );
+    // And Tuesday holds only the one that left the series.
+    expect(within(day(/^Tuesday/)).getAllByRole("button", { name: /Desk check/ })).toHaveLength(1);
 
     await app.user.click(await within(day(/^Wednesday/)).findByRole("button", { name: /Desk check/ }));
     await app.user.click(
@@ -677,5 +679,74 @@ describe("connecting calendars", () => {
     expect(saved?.rule?.weekdays).toEqual(["MO", "TU", "WE", "TH", "FR"]);
     // The time wasn't touched: the series stays where it started.
     expect(saved?.start).toBe("2026-11-09T10:00:00.000Z");
+  });
+});
+
+describe("the test server, as the server", () => {
+  const api = () => {
+    const server = newServer();
+    const fetch = server.fetch({ session: server.sessionFor("usr_ana") });
+    const base = "/api/v1/workspaces/workspace_birchwood/calendar";
+    const send = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers: { "content-type": "application/json" },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+      return { status: res.status, json: res.status === 204 ? null : await res.json() };
+    };
+    return { server, send };
+  };
+
+  test("only one occurrence leaves its series, once, and only when the change is valid", async () => {
+    const { server, send } = api();
+    const made = await send("POST", "/events", {
+      title: "Daily",
+      start: "2026-11-09T09:00:00.000Z",
+      end: "2026-11-09T10:00:00.000Z",
+      timezone: "UTC",
+      rule: { freq: "daily", timezone: "UTC" },
+    });
+    expect(made.status).toBe(201);
+    const id = made.json.id as string;
+    const tuesday = "2026-11-10T09:00:00.000Z";
+    const count = () => server.work.events.filter((event) => event.title === "Daily").length;
+    const bad = await send("PATCH", `/events/${id}`, {
+      scope: "this",
+      instanceStart: tuesday,
+      end: "2026-11-10T08:00:00.000Z",
+    });
+    expect(bad.status).toBe(400);
+    expect([count(), server.work.events.find((event) => event.id === id)?.exdates]).toEqual([1, []]);
+    const good = { scope: "this", instanceStart: tuesday, title: "Tuesday only" };
+    expect((await send("PATCH", `/events/${id}`, good)).status).toBe(200);
+    expect(count()).toBe(1);
+    expect((await send("PATCH", `/events/${id}`, good)).status).toBe(404);
+    expect(server.work.events.filter((event) => event.title === "Tuesday only")).toHaveLength(1);
+  });
+
+  test("each day of a whole-day series is its local day across a clock change", async () => {
+    const { send } = api();
+    const made = await send("POST", "/events", {
+      title: "Spring",
+      start: "2026-03-07T05:00:00.000Z",
+      end: "2026-03-08T05:00:00.000Z",
+      allDay: true,
+      timezone: "America/New_York",
+      rule: { freq: "daily", timezone: "America/New_York" },
+    });
+    expect(made.status).toBe(201);
+    const range = await send(
+      "GET",
+      `?from=${encodeURIComponent("2026-03-07T00:00:00.000Z")}&to=${encodeURIComponent("2026-03-12T00:00:00.000Z")}`,
+    );
+    const days = (range.json.events as { title: string; startDate: string; endDate: string }[])
+      .filter((event) => event.title === "Spring")
+      .map((event) => [event.startDate, event.endDate]);
+    expect(days.slice(0, 3)).toEqual([
+      ["2026-03-07", "2026-03-07"],
+      ["2026-03-08", "2026-03-08"],
+      ["2026-03-09", "2026-03-09"],
+    ]);
   });
 });

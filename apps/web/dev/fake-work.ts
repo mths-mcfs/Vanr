@@ -348,17 +348,15 @@ export class FakeWork {
         ...rest,
         start: start.toISOString(),
         end: new Date(start.getTime() + length).toISOString(),
-        // Each occurrence of a whole-day series carries its own days, shifted with it.
+        // Each occurrence of a whole-day series carries its own days: its local day where the rule lives, and as many
+        // days as the first one spans (local days, whatever a clock change does to the hours).
         ...(event.allDay &&
           event.startDate !== null && {
-            startDate: new Date(
-              Date.parse(`${event.startDate}T00:00:00Z`) + (start.getTime() - Date.parse(event.start)),
-            )
-              .toISOString()
-              .slice(0, 10),
+            startDate: localDate(start, event.rule?.timezone || event.timezone),
             endDate: new Date(
-              Date.parse(`${event.endDate ?? event.startDate}T00:00:00Z`) +
-                (start.getTime() - Date.parse(event.start)),
+              Date.parse(`${localDate(start, event.rule?.timezone || event.timezone)}T00:00:00Z`) +
+                (Date.parse(`${event.endDate ?? event.startDate}T00:00:00Z`) -
+                  Date.parse(`${event.startDate}T00:00:00Z`)),
             )
               .toISOString()
               .slice(0, 10),
@@ -810,11 +808,18 @@ export class FakeWork {
         if (!editsEvent(scope, found))
           return fail(403, "forbidden", "Only who created the event can change it");
         // "Only this one" of a series: the occurrence leaves it and becomes a single event, which the change reaches.
+        // It must still be one of the series (a resend after it left is a 404), and it leaves only once the change
+        // is valid.
         const instance = text(params.instanceStart);
         let event = found;
+        let detached = false;
         if (found.rule !== null && params.scope === "this" && instance !== undefined) {
           const at = new Date(instance);
-          found.exdates.push(at.toISOString());
+          const still = this.occurrences(found, at, new Date(at.getTime() + 1)).some(
+            (each) => Date.parse(each.start) === at.getTime(),
+          );
+          if (!still) return fail(404, "not_found", "Occurrence not found");
+          detached = true;
           const { workspaceId: _w, exdates: _x, until: _u, ...fields } = found;
           event = this.event(scope.workspaceId, {
             ...fields,
@@ -824,7 +829,6 @@ export class FakeWork {
             rule: null,
             recurrence: null,
           });
-          this.events.push(event);
         }
         const ifStart = text(params.ifStart);
         const ifEnd = text(params.ifEnd);
@@ -837,6 +841,10 @@ export class FakeWork {
         const end = text(params.end) ?? event.end;
         if (Date.parse(end) <= Date.parse(start))
           return fail(400, "calendar.end_before_start", "The event must end after it starts");
+        if (detached) {
+          found.exdates.push(new Date(event.start).toISOString());
+          this.events.push(event);
+        }
         const before = { title: event.title, start: event.start, end: event.end };
         event.start = new Date(start).toISOString();
         event.end = new Date(end).toISOString();

@@ -733,6 +733,10 @@ export function runsAt(row: RoutineRow, at: Date): boolean {
  */
 export async function skipRun(deps: AppDeps, row: RoutineRow, at: Date, by: string) {
   const trigger = timedTrigger(triggersOf(row));
+  // A run that won't happen doesn't open a conversation: only one that exists keeps it.
+  const channelId = await fireChannel(deps.db, row, undefined, { open: false });
+  // Checked right before the write: the time may have come while the request waited (a lock, the line above).
+  if (at <= deps.now()) throw new HttpError(400, "routine.skip_past", "That time has already passed");
   await deps.db
     .insert(routineExecutions)
     .values({
@@ -747,8 +751,7 @@ export async function skipRun(deps: AppDeps, row: RoutineRow, at: Date, by: stri
       summaryKey: "routines.run.userSkipped",
       summaryVars: { name: by },
       finishedAt: at,
-      // A run that won't happen doesn't open a conversation: only one that exists keeps it.
-      channelId: await fireChannel(deps.db, row, undefined, { open: false }),
+      channelId,
     })
     .onConflictDoNothing();
   const [slot] = await deps.db

@@ -90,6 +90,23 @@ function parseDuration(v: string): number | null {
   return sign === "-" ? -ms : ms;
 }
 
+/**
+ * Where a DURATION from `start` ends: its weeks and days are local days in `tz` (23 or 25 hours across a clock
+ * change), its hours, minutes and seconds exact time. Null for one that can't be read or goes backwards.
+ */
+function durationEnd(start: number, v: string, tz: string): number | null {
+  const m = /^(\+)?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(v.trim());
+  if (!m) return null;
+  const [, , w = "0", d = "0", h = "0", mi = "0", sec = "0"] = m;
+  const days = +w * 7 + +d;
+  let at = start;
+  if (days > 0) {
+    const p = localParts(new Date(start), tz);
+    at = zonedTime({ y: p.y, m: p.m, d: p.d + days }, p.hh, p.mm, tz).getTime() + (start % 60_000);
+  }
+  return at + (+h * 3600 + +mi * 60 + +sec) * 1000;
+}
+
 const FREQS: Record<string, RecurrenceRule["freq"]> = {
   MINUTELY: "minutely",
   HOURLY: "hourly",
@@ -250,8 +267,10 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
       const w = parseWhen({ ...p, value: from }, fallbackTz);
       let ms: number | null = null;
       if (w && until !== undefined) {
+        const zone = /Z$/i.test(from.trim()) ? "UTC" : tzOf(p, fallbackTz);
         const to = /^[+-]?P/i.test(until) ? null : parseWhen({ ...p, value: until }, fallbackTz);
-        ms = to ? to.at.getTime() - w.at.getTime() : parseDuration(until);
+        const end = to ? to.at.getTime() : durationEnd(w.at.getTime(), until, zone);
+        ms = end === null ? null : end - w.at.getTime();
       }
       if (w && (until === undefined || (ms !== null && Number.isFinite(ms) && ms >= 0)))
         rdates.push({ at: w.at.getTime(), ms });

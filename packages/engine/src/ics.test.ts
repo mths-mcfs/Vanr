@@ -242,6 +242,18 @@ describe("incoming ICS: busy time only", () => {
     ).toThrow(IcsIncompleteError);
   });
 
+  test("an RDATE period of whole days ends at the same local time across a clock change", () => {
+    const text = cal(
+      "UID:n\r\nDTSTART;TZID=America/New_York:20261020T120000\r\nDURATION:PT1H\r\nRDATE;TZID=America/New_York;VALUE=PERIOD:20261031T120000/P1D,20261102T120000/PT24H",
+    );
+    expect(iso(busyFromIcs(text, range)).slice(-2)).toEqual([
+      // Noon to noon local: 25 hours, as New York leaves daylight saving time on November 1.
+      ["2026-10-31T16:00:00.000Z", "2026-11-01T17:00:00.000Z"],
+      // Exact hours stay exact.
+      ["2026-11-02T17:00:00.000Z", "2026-11-03T17:00:00.000Z"],
+    ]);
+  });
+
   test("an occurrence taken out doesn't use up the limit of the ones left", () => {
     const text = cal(
       "UID:x\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEXDATE:20261102T090000Z",

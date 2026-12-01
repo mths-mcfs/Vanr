@@ -219,6 +219,8 @@ const MAX_BYTES = 2_000_000;
 const FETCH_TIMEOUT_MS = 15_000;
 /** Busy times kept per outside calendar, over its window. */
 const OUTSIDE_BUSY_MAX = 2000;
+/** Every busy time one person's outside calendars can hold: a read this long misses none of them. */
+export const OUTSIDE_BUSY_PER_PERSON = MAX_CALENDARS * OUTSIDE_BUSY_MAX;
 /** Each calendar is read again after this (the tick takes the oldest ones). */
 export const OUTSIDE_REFRESH_MS = 30 * 60_000;
 const sealers = new Map<string, Sealer>();

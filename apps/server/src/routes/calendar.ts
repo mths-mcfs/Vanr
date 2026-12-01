@@ -60,6 +60,7 @@ import {
   FEED_PATH,
   feedIcs,
   feedOf,
+  OUTSIDE_BUSY_PER_PERSON,
   outsideCalendarOf,
   outsideCalendarsOf,
   refreshOutsideCalendar,
@@ -609,10 +610,12 @@ export function registerCalendar(app: Hono<AppEnv>) {
       eventRoutines,
       dueItems: await dueSlots(deps, me, q.from.slice(0, 10), q.to.slice(0, 10)),
       sessions: await sessionSlots(deps, me, from, to),
-      busy: (await busyOf(deps.db, me.workspaceId, [me.userId], from, to)).map((b) => ({
-        start: b.start.toISOString(),
-        end: b.end.toISOString(),
-      })),
+      busy: (await busyOf(deps.db, me.workspaceId, [me.userId], from, to, OUTSIDE_BUSY_PER_PERSON)).map(
+        (b) => ({
+          start: b.start.toISOString(),
+          end: b.end.toISOString(),
+        }),
+      ),
       proposals: proposals.filter((p) => isPersonIn(p.participants, me.userId)).map(toProposal),
     };
     return c.json(body, 200, { "cache-control": "private, no-store" });

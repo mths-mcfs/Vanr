@@ -987,6 +987,8 @@ describe("calendar with agents", () => {
       );
       const answer = await tool("find_available_time", { durationMinutes: 30, days: 1 });
       expect(answer.content).toContain("Too many busy times");
+      // The person's own calendar view reads every one of them.
+      expect((await week(t)).busy).toHaveLength(2001);
     },
     SERVER_TEST_MS,
   );

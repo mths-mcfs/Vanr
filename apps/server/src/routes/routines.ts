@@ -689,9 +689,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
       requireEditor(me, locked);
       if (!runsAt(locked, at))
         throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
-      // The time may have come while the request waited for the lock: a run that began isn't skipped.
-      if (input.skip && at <= deps.now())
-        throw new HttpError(400, "routine.skip_past", "That time has already passed");
       if (input.skip) await skipRun(scoped, locked, at, c.get("user")?.name ?? me.handle);
       else if ((await unskipRuns(scoped, locked.id, at)) === 0 && at <= deps.now())
         // The time came while the request ran: the skip is history now.
