@@ -553,6 +553,7 @@ describe("connecting calendars", () => {
     const server = newServer();
     server.work.googleConfigured = false;
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
     await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
     await app.user.click(dialog.getByRole("button", { name: "Create address" }));
@@ -593,6 +594,7 @@ describe("connecting calendars", () => {
       email: "ana@birchwood.example",
     });
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
     await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
     expect(await dialog.findByText("Connected as ana@birchwood.example")).toBeDefined();
@@ -707,6 +709,52 @@ describe("connecting calendars", () => {
     await app.user.click(form.getByRole("button", { name: "Save changes" }));
     expect(await screen.findByText("“Print run review (final)” saved")).toBeDefined();
     expect(app.server.work.events.find((event) => event.id === "evt_review")?.location).toBe("Bindery");
+  });
+
+  test("a rename leaves a note it never touched, even one that ends in a line break, as someone else changed it", async () => {
+    const server = newServer();
+    const review = server.work.events.find((event) => event.id === "evt_review");
+    if (review !== undefined) review.description = "Bring the proofs\n";
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ }));
+    await app.user.click(
+      within(await screen.findByRole("dialog", { name: "Print run review" })).getByRole("button", {
+        name: "Edit event",
+      }),
+    );
+    const form = within(await screen.findByRole("dialog", { name: "Edit event" }));
+    if (review !== undefined) review.description = "Bring the proofs and the samples";
+    await app.user.type(form.getByRole("textbox", { name: "Title" }), " (final)");
+    await app.user.click(form.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("“Print run review (final)” saved")).toBeDefined();
+    expect(app.server.work.events.find((event) => event.id === "evt_review")?.description).toBe(
+      "Bring the proofs and the samples",
+    );
+  });
+
+  test("words whose time the first day skips (the clocks jump) say so, and the series can't be sent", async () => {
+    process.env.TZ = "America/New_York";
+    try {
+      const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+      await app.user.click(await screen.findByRole("button", { name: /^Add an event on Monday/ }));
+      const dialog = within(await screen.findByRole("dialog", { name: "New event" }));
+      await app.user.type(dialog.getByRole("textbox", { name: "Title" }), "Night shift");
+      // Sunday 2027-03-14 jumps from 02:00 to 03:00 in New York.
+      fireEvent.change(dialog.getByLabelText("Starts"), { target: { value: "2027-03-14T10:00" } });
+      fireEvent.change(dialog.getByLabelText("Ends"), { target: { value: "2027-03-14T11:00" } });
+      await chooseOption(app, dialog.getByRole("combobox", { name: "Repeats" }), "In my own words");
+      await app.user.type(dialog.getByRole("textbox", { name: "How it repeats" }), "every Sunday at 02:30");
+      expect(
+        await dialog.findByText(
+          "02:30 doesn't exist on this first day (the clocks change). Start the series on another day.",
+        ),
+      ).toBeDefined();
+      expect(dialog.getByRole("button", { name: "Create event" }).hasAttribute("disabled")).toBe(true);
+      expect((dialog.getByLabelText("Starts") as HTMLInputElement).value).toBe("2027-03-14T10:00");
+    } finally {
+      process.env.TZ = "UTC";
+    }
   });
 
   test("a time in the person's words is the series' time: the form moves there, the next dates show it, and it is saved", async () => {

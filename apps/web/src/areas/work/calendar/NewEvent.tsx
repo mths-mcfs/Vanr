@@ -99,7 +99,13 @@ export function EventFormDialog({
   const ten = at ?? new Date(opened.getFullYear(), opened.getMonth(), opened.getDate(), 10);
   const days = event === undefined ? undefined : wholeDays(event);
   const series = event !== undefined && event.rule !== null && event.instanceStart !== null;
-  const [title, setTitle] = useState(event?.title ?? "");
+  // What each text field started as: a change is a field whose input differs from it.
+  const initial = {
+    title: event?.title ?? "",
+    location: event?.location ?? "",
+    notes: event?.description ?? "",
+  };
+  const [title, setTitle] = useState(initial.title);
   const [allDay, setAllDay] = useState(event?.allDay ?? false);
   const [start, setStart] = useState(toLocalInput(event === undefined ? ten : new Date(event.start)));
   const [end, setEnd] = useState(
@@ -110,8 +116,8 @@ export function EventFormDialog({
   const initialRepeats: Repeats = event?.rule ? "same" : "none";
   const [repeats, setRepeats] = useState<Repeats>(initialRepeats);
   const [phrase, setPhrase] = useState("");
-  const [location, setLocation] = useState(event?.location ?? "");
-  const [notes, setNotes] = useState(event?.description ?? "");
+  const [location, setLocation] = useState(initial.location);
+  const [notes, setNotes] = useState(initial.notes);
   const [scope, setScope] = useState<Scope>("this");
   const timezone = browserTimezone();
   const settled = useSettled(phrase.trim(), PHRASE_PAUSE_MS);
@@ -164,8 +170,12 @@ export function EventFormDialog({
   const phraseTime = repeatable && repeats === "phrase" && !allDay ? understood?.times?.[0] : undefined;
   // An event repeats at its own start time only: "at 9:00 and 15:00" would save one of them, so it isn't sent.
   const manyTimes = repeatable && repeats === "phrase" && !allDay && (understood?.times?.length ?? 0) > 1;
+  // That time doesn't exist on the first day (the clocks jump past it): the series would keep the hour after instead.
+  const phraseAt =
+    phraseTime === undefined ? undefined : fromLocalInput(`${start.slice(0, 10)}T${phraseTime}`);
+  const skipped = phraseAt !== undefined && toLocalInput(phraseAt).slice(11) !== phraseTime;
   useEffect(() => {
-    if (phraseTime === undefined || start.slice(11) === phraseTime) return;
+    if (phraseTime === undefined || start.slice(11) === phraseTime || skipped) return;
     const was = fromLocalInput(start);
     const moved = fromLocalInput(`${start.slice(0, 10)}T${phraseTime}`);
     if (was === undefined || moved === undefined) return;
@@ -173,7 +183,7 @@ export function EventFormDialog({
     const length = ends !== undefined && ends > was ? ends.getTime() - was.getTime() : 3_600_000;
     setStart(toLocalInput(moved));
     setEnd(toLocalInput(new Date(moved.getTime() + length)));
-  }, [phraseTime, start, end]);
+  }, [phraseTime, start, end, skipped]);
   const ready =
     title.trim() !== "" &&
     from !== undefined &&
@@ -181,6 +191,7 @@ export function EventFormDialog({
     !backwards &&
     !waiting &&
     !manyTimes &&
+    !skipped &&
     !saving;
   const phraseWrong =
     repeats === "phrase" &&
@@ -221,9 +232,9 @@ export function EventFormDialog({
     }
     // Only what the person touched is sent: an untouched field leaves the event (or the series) as it is now.
     const touched = {
-      ...(text.title !== event.title && { title: text.title }),
-      ...(text.location !== event.location && { location: text.location }),
-      ...(text.description !== event.description && { description: text.description }),
+      ...(title !== initial.title && { title: text.title }),
+      ...(location !== initial.location && { location: text.location }),
+      ...(notes !== initial.notes && { description: text.description }),
     };
     const retimed =
       allDay !== event.allDay ||
@@ -392,6 +403,7 @@ export function EventFormDialog({
               hint={next ?? t("cal.phrase.hint")}
               {...(phraseWrong && { error: t("cal.phrase.wrong") })}
               {...(manyTimes && { error: t("cal.phrase.oneTime") })}
+              {...(skipped && { error: t("cal.phrase.noSuchTime", { time: phraseTime ?? "" }) })}
             >
               <Input
                 value={phrase}

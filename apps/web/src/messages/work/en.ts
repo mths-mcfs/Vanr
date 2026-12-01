@@ -423,6 +423,8 @@ export default {
   "cal.phrase.wrong": "That wasn't understood. Try “every other Monday”.",
   "cal.phrase.failed": "The words couldn't be checked.",
   "cal.phrase.oneTime": "An event repeats at one time of day. Make one event for each time.",
+  "cal.phrase.noSuchTime":
+    "{time} doesn't exist on this first day (the clocks change). Start the series on another day.",
   "cal.endBeforeStart": "It has to end after it starts.",
   "cal.create": "Create event",
   "cal.created": "“{title}” added",
@@ -540,7 +542,7 @@ export default {
   "outside.failed": "The calendars could not be loaded",
   "google.title": "Google Calendar",
   "google.body":
-    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. When a teammate asks an agent to find a time with you, it avoids those times without showing them. Disconnecting asks Google to remove those copies; one Vanr can't reach then goes when you connect that account again.",
+    "Every event you see here, including workspace events other people made, goes to your Google Calendar, and Google's come here, for you only. When a teammate asks an agent to find a time with you, it avoids those times without showing them. Disconnecting asks Google to remove those copies; one Vanr can't reach then goes when you connect that account again. Once you share one of your Google events here, only your own changes go back to it; teammates' changes stay in Vanr.",
   "google.connect": "Connect Google Calendar",
   "google.connectedAs": "Connected as {email}",
   "google.counts": "{imported} from Google, {sent} sent to Google",
