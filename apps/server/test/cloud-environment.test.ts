@@ -19,7 +19,7 @@ import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
-import { channelRow, seedAgent, toolRun } from "./tool-run";
+import { channelRow, racing, seedAgent, toolRun } from "./tool-run";
 
 const { agentEnvironments, assignmentCommands, cloudUsage, effectKeys, messages, runEvents, runs } = schema;
 const MIN = 60_000;
@@ -713,6 +713,39 @@ describe("the cloud environment, review attacks", () => {
         .from(effectKeys)
         .where(eq(effectKeys.workspaceId, t.workspaceId));
       expect(keys.map((k) => k.status)).toEqual(["failed"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "round 10: a person's stop at the moment the agent starts again holds",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const tools = await cloudToolsFor({ deps: server.deps, agent: t.lia });
+      // A run no person asked for (a routine's), after the agent's own stop.
+      const run = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent: t.lia,
+        channelId: t.general,
+        tools,
+      });
+      expect((await run.call("environment_stop", {})).content).toBe("Your environment is stopped.");
+      // The person's stop lands right before the start's transaction, after anything the start read outside it.
+      const deps = racing(server, async () =>
+        expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200),
+      );
+      const start = await run.call("environment_start", {}, { deps });
+      expect(start).toMatchObject({ isError: true, content: expect.stringContaining("A person stopped") });
+      const [state] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect({ status: state?.status, stopped: state?.stoppedBy === t.ana.user.id }).toEqual({
+        status: "stopped",
+        stopped: true,
+      });
     },
     SERVER_TEST_MS,
   );

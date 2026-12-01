@@ -84,15 +84,8 @@ async function personAsked(ctx: ToolContext): Promise<boolean> {
  * it (the run's own requester). A routine, an assignment's turn or a run without a person's message doesn't lift
  * the stop.
  */
-async function requireMayStart(ctx: ToolContext): Promise<void> {
-  const [state] = await ctx.deps.db
-    .select({ stoppedBy: agentEnvironments.stoppedBy })
-    .from(agentEnvironments)
-    .where(eq(agentEnvironments.agentId, ctx.agent.id));
-  if (state?.stoppedBy && !((await personAsked(ctx)) && (await mayUseCloud(ctx, ctx.personId as string))))
-    throw new ToolInputError(
-      "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
-    );
+async function mayLiftStop(ctx: ToolContext): Promise<boolean> {
+  return (await personAsked(ctx)) && (await mayUseCloud(ctx, ctx.personId as string));
 }
 
 /** On the cloud the isolation is the machine itself: for the approval, a sandbox that is on. */
@@ -359,9 +352,22 @@ const setEnvironment = (status: "running" | "stopped") =>
       input: z.object({}),
       allowStopped: true,
       async run(ctx) {
-        if (status === "running") await requireMayStart(ctx);
+        const mayLift = status === "running" && (await mayLiftStop(ctx));
         await ctx.deps.db.transaction(async (tx) => {
-          if (status === "running") await lockActiveAgent(tx, ctx.agent.id);
+          if (status === "running") {
+            await lockActiveAgent(tx, ctx.agent.id);
+            // Read on the locked row, in the transaction that writes the start: a person's stop at the same moment
+            // either lands first and is seen here, or waits for this start and stops it after.
+            const [state] = await tx
+              .select({ stoppedBy: agentEnvironments.stoppedBy })
+              .from(agentEnvironments)
+              .where(eq(agentEnvironments.agentId, ctx.agent.id))
+              .for("update");
+            if (state?.stoppedBy && !mayLift)
+              throw new ToolInputError(
+                "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
+              );
+          }
           // The agent's own stop holds nobody back; starting lifts a person's stop.
           await tx
             .insert(agentEnvironments)
