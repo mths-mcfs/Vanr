@@ -1424,8 +1424,6 @@ export class AgentRuntime implements RuntimePort {
    * retracted. null once the message itself was deleted or edited.
    */
   private async triageInput(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<string | null> {
-    const [now] = await this.current([row]);
-    if (!now || now.body !== row.body) return null;
     const { db } = this.deps;
     const where = row.threadId
       ? and(
@@ -1469,13 +1467,32 @@ export class AgentRuntime implements RuntimePort {
         (u) => [u.id, u.name],
       ),
     );
+    // The messages are read last, after the names: one deleted, retracted or edited meanwhile goes in as it is now.
+    const live = new Map(
+      (
+        await db
+          .select({ id: messages.id, body: messages.body })
+          .from(messages)
+          .where(
+            and(
+              inArray(messages.id, [row.id, ...recent.map((m) => m.id)]),
+              isNull(messages.deletedAt),
+              sql`${messages.meta} -> 'retracted' is null`,
+            ),
+          )
+      ).map((m) => [m.id, m.body]),
+    );
+    if (live.get(row.id) !== row.body) return null;
     const who = (m: { authorKind: string; authorId: string }) =>
       m.authorKind === "agent"
         ? `@${handles.get(m.authorId)?.handle ?? "agent"}`
         : (names.get(m.authorId) ?? "person");
     return triagePrompt(
       { name: agent.name, handle: agent.handle, role: agent.role, instructions: agent.instructions },
-      recent.map((m) => ({ who: who(m), body: m.body })),
+      recent.flatMap((m) => {
+        const body = live.get(m.id);
+        return body === undefined ? [] : [{ who: who(m), body }];
+      }),
       { who: who({ authorKind: "person", authorId: row.authorId }), body: row.body },
     );
   }

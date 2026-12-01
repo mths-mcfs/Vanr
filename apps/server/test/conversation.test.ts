@@ -1021,6 +1021,75 @@ describe("when the agent speaks", () => {
   );
 
   test(
+    "an earlier message deleted while the triage looks up names is not in what the model reads",
+    async () => {
+      const { w, general, ana, lia } = await team();
+      const pin = await post(ana, w, general, { body: "my card pin is 4545", clientId: "tn1" });
+      await setChannels(ana, w, lia.id, [{ channelId: general, replyMode: "auto" }]);
+      const opts = server.runtime["opts"];
+      const providerFor = opts.providerFor;
+      const prompts: string[] = [];
+      opts.providerFor = async (agent) => {
+        const provider = await providerFor(agent);
+        if ("error" in provider) return provider;
+        return {
+          kind: provider.kind,
+          stream: (req) => {
+            prompts.push(JSON.stringify(req.messages));
+            return provider.stream(req);
+          },
+        };
+      };
+      // The triage's last read of the people's names waits (its second one, after the reservation).
+      const { db } = server.deps;
+      const select = db.select;
+      let lookups = 0;
+      let open = () => {};
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      let started = () => {};
+      const begun = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      db.select = ((fields: Parameters<typeof select>[0]) => {
+        const builder = select.call(db, fields);
+        if (!fields || !("name" in fields) || Object.keys(fields).length !== 2) return builder;
+        return new Proxy(builder, {
+          get(b, p) {
+            const v = Reflect.get(b, p, b);
+            if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+            return (t: unknown) => {
+              const q = v.call(b, t);
+              if (t !== schema.users || ++lookups !== 2) return q;
+              return {
+                where: (...args: unknown[]) => {
+                  started();
+                  return gate.then(() => q.where(...args));
+                },
+              };
+            };
+          },
+        });
+      }) as typeof select;
+      holds.push(() => {
+        db.select = select;
+        opts.providerFor = providerFor;
+        open();
+      });
+      const posting = post(ana, w, general, { body: "who knows the printer queue?", clientId: "tn2" });
+      await begun;
+      expect((await call(ana, "DELETE", `${w}/messages/${pin.id}`)).status).toBe(204);
+      open();
+      await posting;
+      await done();
+      expect(prompts.some((p) => p.includes("printer queue"))).toBe(true);
+      expect(prompts.filter((p) => p.includes("4545"))).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a message deleted while the triage looks up its model reaches no model",
     async () => {
       const { workspaceId, w, general, ana, lia } = await team();
@@ -1673,11 +1742,11 @@ describe("the agent's private draft", () => {
               f.event.messageId === asked.id,
           )
           .at(-1);
-      await waitFor(async () => {
-        const last = lastWord();
-        return !!last && isEvent(last, "message.routed") && (last.event.claimedBy as string[]).length === 0;
-      });
-      expect(JSON.stringify(lastWord())).not.toContain("run_");
+      // A round trip on the same socket: every frame sent before it has arrived.
+      await betoSocket.subscribe(general);
+      const last = lastWord();
+      expect(last && isEvent(last, "message.routed") && last.event.claimedBy).toEqual([]);
+      expect(JSON.stringify(last)).not.toContain("run_");
       const [draft] = await drafts(ana, w, general);
       expect((await call(ana, "POST", `${w}/drafts/${draft?.id}/discard`)).status).toBe(204);
       for (const who of [ana, beto]) {
