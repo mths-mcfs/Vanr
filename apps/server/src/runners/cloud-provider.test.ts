@@ -103,6 +103,21 @@ function fakeSdk() {
         handles.push(h);
         return h;
       }
+      // `dropped`: the kill fails, then the connection breaks before the command says it ended.
+      if (cmd === "dropped") {
+        let drop = () => {};
+        const broken = new Promise<never>((_, reject) => {
+          drop = () => reject(new Error("event stream broke"));
+        });
+        return {
+          ...handle,
+          kill: async () => {
+            setTimeout(drop, 5);
+            throw new Error("kill failed");
+          },
+          wait: () => broken,
+        };
+      }
       // `stuck`: the kill fails and the command never says it ended.
       if (cmd === "stuck")
         return {
@@ -560,16 +575,20 @@ test("round 10: the SDK's own copy of a command's output stays one chunk long", 
 
 test("round 10: a stop the machine doesn't confirm isn't reported as cancelled", async () => {
   const { sdk } = fakeSdk();
-  const p = new E2BProvider(sdk, { apiKey: "k", template: "base", stopWaitMs: 50 });
-  const ac = new AbortController();
-  setTimeout(() => ac.abort(), 20);
-  const err = await p.call("sbx_1", "exec", { command: "stuck" }, { signal: ac.signal }).catch((e) => e);
-  expect(err).toBeInstanceOf(ToolInputError);
-  expect({ message: err.message, reached: err.reached }).toEqual({
-    message:
-      "The run was stopped, but the cloud computer did not confirm that the command ended: it may still be running.",
-    reached: true,
-  });
+  // Round 11: a connection that drops after a failed stop doesn't confirm the end either.
+  for (const command of ["stuck", "dropped"]) {
+    const p = new E2BProvider(sdk, { apiKey: "k", template: "base", stopWaitMs: 200 });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const err = await p.call("sbx_1", "exec", { command }, { signal: ac.signal }).catch((e) => e);
+    expect(err).toBeInstanceOf(ToolInputError);
+    expect({ command, message: err.message, reached: err.reached }).toEqual({
+      command,
+      message:
+        "The run was stopped, but the cloud computer did not confirm that the command ended: it may still be running.",
+      reached: true,
+    });
+  }
 });
 
 test("round 10: two appends at once through a link and its target keep both", async () => {

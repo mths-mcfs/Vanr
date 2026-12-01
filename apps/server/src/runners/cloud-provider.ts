@@ -629,11 +629,12 @@ export class E2BProvider implements ComputerProvider {
         opts.signal?.removeEventListener("abort", onAbort);
       }
       if (canceled) {
-        // 130 only once the machine says the command ended: until then it may still be changing files.
+        // 130 only once the machine says the command ended (a result or an exit code): a dropped connection says
+        // nothing, and until then it may still be changing files.
         const ended = await Promise.race([
           done.then(
             () => true,
-            () => true,
+            (e) => exitOf(e) !== null,
           ),
           Bun.sleep(this.opts.stopWaitMs ?? 10_000).then(() => false),
         ]);
