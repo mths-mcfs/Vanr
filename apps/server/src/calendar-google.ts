@@ -616,6 +616,8 @@ export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
     )
     .orderBy(
       sql`${overdue} desc`,
+      // Among the overdue, the longest waiting; among the rest, a pending notice first.
+      sql`case when ${overdue} then coalesce(${googleCalendarConnections.attemptedAt}, 'epoch'::timestamptz) end asc nulls last`,
       desc(googleCalendarConnections.dirty),
       sql`${googleCalendarConnections.attemptedAt} asc nulls first`,
       asc(googleCalendarConnections.id),
@@ -901,6 +903,20 @@ export async function ruleHereIfShared(db: Db, row: EventRow) {
     );
 }
 
+/**
+ * The event, then its pair, both locked and read now: the order a change here takes them in (no deadlock), and the
+ * pair's `ruledHere` as that change left it. The pair is null when it went meanwhile.
+ */
+async function lockedPairOf(
+  tx: Db,
+  conn: Conn,
+  seen: Pair,
+): Promise<{ row: EventRow | null; link: Pair | null }> {
+  const row = await lockedRow(tx, conn, seen.entryId);
+  const [link] = await tx.select().from(googleCalendarPairs).where(pairWhere(seen)).for("update");
+  return { row, link: link ?? null };
+}
+
 /** What a write under the lease announces once its transaction commits. */
 type Announce = ((deps: AppDeps) => void) | undefined;
 
@@ -908,8 +924,13 @@ type Announce = ((deps: AppDeps) => void) | undefined;
  * Gone from Google (cancelled, or missing from a full read): the person's own event leaves here. Any other stays: only
  * its link goes, and the reconciliation sends the copy again.
  */
-async function goneThere(deps: AppDeps, tx: Db, conn: Conn, link: Pair): Promise<Announce> {
-  const row = await lockedRow(tx, conn, link.entryId);
+async function goneThere(
+  deps: AppDeps,
+  tx: Db,
+  conn: Conn,
+  link: Pair,
+  row: EventRow | null,
+): Promise<Announce> {
   await tx.delete(googleCalendarPairs).where(pairWhere(link));
   if (!row || !followsGoogle(row, link, conn.userId)) return;
   await tx.delete(calendarEntries).where(eq(calendarEntries.id, row.id));
@@ -974,16 +995,18 @@ async function applyLocked(
   scan: Date | null,
 ): Promise<Announce> {
   const ours = item.extendedProperties?.private?.origin === markerOf(conn);
-  const link = await pairByGoogleId({ ...deps, db: tx }, conn.id, item.id);
+  const seen = await pairByGoogleId({ ...deps, db: tx }, conn.id, item.id);
+  const { row, link } = seen ? await lockedPairOf(tx, conn, seen) : { row: null, link: null };
+  // Its pair went while the event's lock was awaited: the next read sees the item again.
+  if (seen && !link) return;
   if (ours && !link) return adopt(tx, conn, item, scan);
-  if (item.status === "cancelled") return link ? goneThere(deps, tx, conn, link) : undefined;
+  if (item.status === "cancelled") return link ? goneThere(deps, tx, conn, link, row) : undefined;
   if (link && scan) await tx.update(googleCalendarPairs).set({ seenAt: scan }).where(pairWhere(link));
   const content = contentOfGoogle(item);
   if (!content) return;
   const hash = hashOf(content);
   if (link) {
     if (link.hash === hash) return;
-    const row = await lockedRow(tx, conn, link.entryId);
     const follows = !!row && followsGoogle(row, link, conn.userId);
     // Deleted here: the reconciliation deletes it there. The one here rules: the pair keeps the content from there,
     // and the reconciliation sees the difference and redoes it.
@@ -1062,11 +1085,9 @@ async function dropUnseen(deps: AppDeps, round: Round, scan: Date) {
   for (const l of links) {
     const announce = await deps.db.transaction(async (tx) => {
       await round.fence(tx);
-      const [still] = await tx
-        .select()
-        .from(googleCalendarPairs)
-        .where(and(pairWhere(l), unseen(l.connectionId)));
-      return still ? goneThere(deps, tx, round.conn, still) : undefined;
+      const { row, link } = await lockedPairOf(tx, round.conn, l);
+      if (!link || (link.seenAt && link.seenAt >= scan)) return undefined;
+      return goneThere(deps, tx, round.conn, link, row);
     });
     announce?.(deps);
   }

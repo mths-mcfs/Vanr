@@ -319,10 +319,14 @@ export async function addOutsideCalendar(
 /** How far ahead a read keeps busy times. */
 const OUTSIDE_AHEAD_MS = 90 * DAY;
 
+/** A read that reached the calendar but found events it couldn't keep: the busy times kept miss them. */
+const missed = (error: string) =>
+  error === "calendar.outside_incomplete" || error === "calendar.outside_too_complex";
+
 /**
- * Whose outside calendars can't vouch for their time until `to`: one never read to its end (the first read failed or
- * stopped), one whose latest read found events it couldn't keep (the busy times kept miss them), or one whose last
- * full read doesn't reach that far. Their free time there isn't known.
+ * Whose outside calendars can't vouch for their time until `to`: one with no complete read since it was added or
+ * since a read found events it couldn't keep, or whose last complete read doesn't reach that far. Their free time
+ * there isn't known.
  */
 export async function unreadOutside(
   deps: AppDeps,
@@ -340,7 +344,6 @@ export async function unreadOutside(
         inArray(outsideCalendars.userId, [...userIds]),
         or(
           isNull(outsideCalendars.readAt),
-          inArray(outsideCalendars.error, ["calendar.outside_incomplete", "calendar.outside_too_complex"]),
           lt(outsideCalendars.readAt, new Date(to.getTime() - OUTSIDE_AHEAD_MS)),
         ),
       ),
@@ -400,7 +403,9 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
     }
     await tx
       .update(outsideCalendars)
-      .set({ fetchedAt: at, error, ...(error ? {} : { readAt: at }) })
+      // A complete read vouches for the busy times kept; one that found events it couldn't keep takes that back
+      // until the next complete read, whatever happens in between. Another failure leaves it as it was.
+      .set({ fetchedAt: at, error, ...(error ? (missed(error) ? { readAt: null } : {}) : { readAt: at }) })
       .where(eq(outsideCalendars.id, row.id));
   });
   const [fresh] = await deps.db.select().from(outsideCalendars).where(eq(outsideCalendars.id, row.id));

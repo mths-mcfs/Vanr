@@ -518,7 +518,10 @@ export const outsideCalendars = pgTable(
     /** The address's host, so the screen shows it without revealing the secret path. */
     host: text("host").notNull(),
     fetchedAt: ts("fetched_at"),
-    /** The last read that reached its end: the busy times kept are from then. */
+    /**
+     * The last read that reached its end: the busy times kept are from then. Cleared by a read that found events it
+     * couldn't keep, until the next complete one.
+     */
     readAt: ts("read_at"),
     error: text("error"),
     createdAt: createdAt(),

@@ -1584,7 +1584,10 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
       // Past the lease, the rename wakes another round, which takes the copy and writes the new title.
       skew += 3 * 60_000;
       await updateEvent(beto, w, event.id, { title: "Review moved" });
+      // The rename's own round or this one writes it; the stale round still waits on its GET, so no settle here.
       await syncGoogle(server.deps, conn.id);
+      for (let i = 0; i < 100 && google.events.get(id)?.summary !== "Review moved"; i++)
+        await new Promise((r) => setTimeout(r, 50));
       expect(google.events.get(id)?.summary).toBe("Review moved");
       get.release();
       await settle();
@@ -1640,37 +1643,46 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     }
   }, 60_000);
 
-  test("the sweep: a pending notice doesn't put a calendar tried a moment ago ahead of one already overdue", async () => {
+  test("the sweep: overdue calendars first, the longest waiting first, then a pending notice", async () => {
     const { workspaceId } = await team("ana-order@gmail.test");
     const at = now().getTime();
-    const ids = [`gcon_dirty_${n}`, `gcon_overdue_${n}`];
-    for (const [i, id] of ids.entries()) {
+    // A notice on one tried a minute ago, a notice on one overdue by a minute, and one overdue by 45 minutes.
+    const rows = [
+      { id: `gcon_recent_${n}`, dirty: true, ago: 60_000 },
+      { id: `gcon_dirtylate_${n}`, dirty: true, ago: 16 * 60_000 },
+      { id: `gcon_late_${n}`, dirty: false, ago: 60 * 60_000 },
+    ];
+    for (const [i, r] of rows.entries()) {
       const p = await memberOf(server, workspaceId, `Order ${i}`, `order${i}-${n}@gcal.test`);
-      // Overdue by only half a minute: still ahead of a notice on a calendar tried a minute ago.
-      const tried = new Date(at - (i === 0 ? 60_000 : 15 * 60_000 + 30_000));
+      const tried = new Date(at - r.ago);
       await server.deps.db.insert(schema.googleCalendarConnections).values({
-        id,
+        id: r.id,
         workspaceId,
         userId: p.user.id,
         email: `order${i}@gmail.test`,
         accessToken: "not sealed",
         refreshToken: "not sealed",
         tokenExpiresAt: new Date(at + DAY),
-        dirty: i === 0,
+        dirty: r.dirty,
         attemptedAt: tried,
         createdAt: tried,
       });
     }
-    try {
-      expect(await googleSweep(server.deps, 1)).toBe(1);
-      await settle();
-      const rows = await server.deps.db
+    const ids = rows.map((r) => r.id);
+    const tried = async () => {
+      const found = await server.deps.db
         .select()
         .from(schema.googleCalendarConnections)
         .where(inArray(schema.googleCalendarConnections.id, ids));
-      const tried = (id: string) => rows.find((r) => r.id === id)?.attemptedAt?.getTime() ?? 0;
-      expect(tried(ids[1] ?? "")).toBeGreaterThan(at - 60_000);
-      expect(tried(ids[0] ?? "")).toBe(at - 60_000);
+      return rows.filter((r) => (found.find((f) => f.id === r.id)?.attemptedAt?.getTime() ?? 0) > at - r.ago);
+    };
+    try {
+      expect(await googleSweep(server.deps, 1)).toBe(1);
+      await settle();
+      expect((await tried()).map((r) => r.id)).toEqual([`gcon_late_${n}`]);
+      expect(await googleSweep(server.deps, 1)).toBe(1);
+      await settle();
+      expect((await tried()).map((r) => r.id)).toEqual([`gcon_dirtylate_${n}`, `gcon_late_${n}`]);
     } finally {
       await server.deps.db
         .delete(schema.googleCalendarConnections)

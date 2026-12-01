@@ -1051,6 +1051,20 @@ describe("calendar with agents", () => {
       await refreshDueOutsideCalendars(server.deps, 50);
       const again = await tool("find_available_time", { durationMinutes: 30, days: 1 });
       expect(again.content).toContain("hasn't been read in full");
+      // A read that then fails outright doesn't vouch for those busy times again.
+      icsBodies.set("/first.ics", "not a calendar");
+      await server.deps.db
+        .update(schema.outsideCalendars)
+        .set({ fetchedAt: new Date(BASE - DAY) })
+        .where(eq(schema.outsideCalendars.id, cal?.id ?? ""));
+      await refreshDueOutsideCalendars(server.deps, 50);
+      const [failed] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.id, cal?.id ?? ""));
+      expect(failed?.error).toBe("calendar.outside_not_ics");
+      const still = await tool("find_available_time", { durationMinutes: 30, days: 1 });
+      expect(still.content).toContain("hasn't been read in full");
     },
     SERVER_TEST_MS,
   );
