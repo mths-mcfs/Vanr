@@ -78,7 +78,7 @@ import {
   untakenRequests,
 } from "../issue-sessions";
 import { log } from "../logger";
-import { type MessageRow, postMessage, shownBody } from "../messages";
+import { inMainFeed, type MessageRow, postMessage, shownBody } from "../messages";
 import { closeNotifications, notificationTick } from "../notifications";
 import { deliverDue } from "../outbox";
 import { drainQueues, dueRoutines } from "../routines";
@@ -115,6 +115,7 @@ import {
   cut,
   type DecisionBy,
   type ReviewRequest,
+  type RoutineMode,
   runTool,
   type ToolContext,
   toolSpecs,
@@ -263,6 +264,7 @@ export interface RunLimits {
    * with the same key and the same payload doesn't run again on the retry.
    */
   effectKey?: string;
+  mode?: RoutineMode;
 }
 
 interface Live {
@@ -1701,6 +1703,7 @@ export class AgentRuntime implements RuntimePort {
           authorName: await this.personName(live),
         },
         personId: requesterOf(live.trigger),
+        testerId: (live.trigger.meta as MessageMeta).routine?.test ? personOf(live.trigger) : null,
         runRunnerId: live.runner?.id ?? null,
         personStore: () => {
           if (live.person.id) live.person.pinned = true;
@@ -1709,6 +1712,7 @@ export class AgentRuntime implements RuntimePort {
         signal: live.controller.signal,
         risk: live.risk,
         ...(live.limits?.effectKey ? { effectKey: live.limits.effectKey } : {}),
+        ...(live.limits?.mode ? { routineMode: live.limits.mode } : {}),
         delegate: async (target, question) => {
           delegatedTo = target.id;
           return this.delegate(live, target, question);
@@ -1820,7 +1824,8 @@ export class AgentRuntime implements RuntimePort {
             agent: live.agent,
             channelId: live.channel.id,
             threadId: live.threadId,
-            requesterId: live.trigger.authorKind === "person" ? live.trigger.authorId : null,
+            // A routine isn't a person asking now: the reviewer doesn't decide for it (the person does).
+            requesterId: requesterOf(live.trigger),
             requestAt: live.trigger.createdAt,
             req,
             // The run's caps pay for its reviewer too.
@@ -2376,7 +2381,7 @@ export class AgentRuntime implements RuntimePort {
           eq(messages.channelId, live.channel.id),
           or(eq(messages.threadId, live.threadId), eq(messages.id, live.threadId)),
         )
-      : and(eq(messages.channelId, live.channel.id), isNull(messages.threadId));
+      : and(eq(messages.channelId, live.channel.id), inMainFeed);
     const rows = (
       await db
         .select()

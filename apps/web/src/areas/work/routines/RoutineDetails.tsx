@@ -1,13 +1,15 @@
 // What opens under a routine: what it costs, its last ten runs (read every 3 seconds while one is going)
-// with a way into the conversation each happened in, and, for a webhook, its address and its secret,
-// shown once when it is made.
+// with a way into the conversation each happened in, what a test would have done and a replay of a real one,
+// its versions with a way back to an older one, and, for a webhook, its address and its secret, shown once
+// when it is made.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Routine, RoutineRun } from "@vanr/contract";
-import { Button, Chip, Dialog, DialogContent } from "@vanr/ui";
-import { type ReactNode, useState } from "react";
+import type { Routine, RoutineRun, RoutineVersion } from "@vanr/contract";
+import { Button, Chip, ConfirmDialog, Dialog, DialogContent } from "@vanr/ui";
+import { type ReactNode, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
-import { useOutcome, useSeesUsage } from "../issues/shared.tsx";
+import { useRelativeTime } from "../../../i18n/relative-time.tsx";
+import { type Actors, useOutcome, useSeesUsage } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 
 const RUNS_SHOWN = 10;
@@ -19,10 +21,12 @@ export function RoutineDetails({
   workspaceId,
   routine,
   mayEdit,
+  actors,
 }: {
   workspaceId: string;
   routine: Routine;
   mayEdit: boolean;
+  actors: Actors;
 }) {
   const t = useMessages("work");
   // What a routine costs is usage: shown only to whoever may see the workspace's usage.
@@ -34,8 +38,9 @@ export function RoutineDetails({
         <p className="work-routine__full">{routine.prompt}</p>
       </section>
       {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
-      <Runs workspaceId={workspaceId} routine={routine} />
-      {routine.trigger.kind === "webhook" && (
+      <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+      <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
+      {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
         <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
       )}
     </div>
@@ -81,7 +86,15 @@ function Cost({ workspaceId, routineId }: { workspaceId: string; routineId: stri
   );
 }
 
-function Runs({ workspaceId, routine }: { workspaceId: string; routine: Routine }) {
+function Runs({
+  workspaceId,
+  routine,
+  mayEdit,
+}: {
+  workspaceId: string;
+  routine: Routine;
+  mayEdit: boolean;
+}) {
   const t = useMessages("work");
   const { locale } = useLocale();
   const runs = useApiQuery(
@@ -121,6 +134,9 @@ function Runs({ workspaceId, routine }: { workspaceId: string; routine: Routine 
               <Chip>{t(`recur.status.${run.status}`)}</Chip>
               <time dateTime={run.at}>{when.format(new Date(run.at))}</time>
               {run.trigger !== null && <span className="page__muted">{t(`recur.via.${run.trigger}`)}</span>}
+              {run.version !== null && (
+                <span className="page__muted">{t("recur.run.version", { n: run.version })}</span>
+              )}
               {run.attempt > 1 && (
                 <span className="page__muted">{t("recur.run.attempt", { count: run.attempt })}</span>
               )}
@@ -131,6 +147,21 @@ function Runs({ workspaceId, routine }: { workspaceId: string; routine: Routine 
                 </span>
               )}
               {summaryOf(run) !== "" && <p className="work-run__summary">{summaryOf(run)}</p>}
+              {run.wouldDo !== null && run.wouldDo.length > 0 && (
+                <div className="work-run__would">
+                  <h4 className="work-run__would-head">{t("recur.run.wouldDo")}</h4>
+                  <ul>
+                    {run.wouldDo.map((each, index) => (
+                      // The same tool may be recorded twice in a run: its place keeps the two apart.
+                      // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed once the run ends
+                      <li key={index}>
+                        {each.title}{" "}
+                        <span className="page__muted">{t(`recur.run.decision.${each.decision}`)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {run.channelId !== null &&
                 (run.threadId !== null ? (
                   <AppLink
@@ -149,6 +180,9 @@ function Runs({ workspaceId, routine }: { workspaceId: string; routine: Routine 
                     {t("recur.run.session")}
                   </AppLink>
                 ))}
+              {mayEdit && run.trigger !== "test" && !unfinished(run) && (
+                <Replay workspaceId={workspaceId} routine={routine} run={run} />
+              )}
             </li>
           );
         })}
@@ -160,6 +194,165 @@ function Runs({ workspaceId, routine }: { workspaceId: string; routine: Routine 
       <h3 className="work-subhead">{t("recur.runs")}</h3>
       {body}
     </section>
+  );
+}
+
+function Replay({ workspaceId, routine, run }: { workspaceId: string; routine: Routine; run: RoutineRun }) {
+  const t = useMessages("work");
+  const outcome = useOutcome();
+  // One key per intent: a repeated click replays once; only a replay that started ends the intent.
+  const intent = useRef<string | null>(null);
+  const replay = useApiMutation("replayRoutineRun", {
+    invalidates: () => [
+      { method: "listRoutines" as const, args: { workspaceId } },
+      { method: "listRoutineRuns" as const, args: { workspaceId, routineId: routine.id } },
+    ],
+    onError: (error) => outcome.failed(error),
+  });
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      loading={replay.isPending}
+      onClick={() => {
+        intent.current ??= crypto.randomUUID();
+        replay.mutate(
+          { workspaceId, routineId: routine.id, runId: run.id, body: { key: intent.current } },
+          {
+            onSuccess: () => {
+              intent.current = null;
+              outcome.done(t("recur.run.replayed", { name: routine.name }));
+            },
+          },
+        );
+      }}
+    >
+      {t("recur.run.replay")}
+    </Button>
+  );
+}
+
+function Versions({
+  workspaceId,
+  routine,
+  mayEdit,
+  actors,
+}: {
+  workspaceId: string;
+  routine: Routine;
+  mayEdit: boolean;
+  actors: Actors;
+}) {
+  const t = useMessages("work");
+  const versions = useApiQuery("listRoutineVersions", { workspaceId, routineId: routine.id });
+  let body: ReactNode;
+  if (versions.isPending) body = <PartLoading />;
+  else if (versions.isError && versions.data === undefined)
+    body = (
+      <PartError
+        title={t("recur.versions.failed")}
+        error={versions.error}
+        onRetry={() => void versions.refetch()}
+      />
+    );
+  else
+    body = (
+      <ol className="work-versions" aria-label={t("recur.versions")}>
+        {[...versions.data]
+          .sort((a, b) => b.n - a.n)
+          .map((version) => (
+            <VersionRow
+              key={version.n}
+              workspaceId={workspaceId}
+              routine={routine}
+              version={version}
+              mayEdit={mayEdit}
+              actors={actors}
+            />
+          ))}
+      </ol>
+    );
+  return (
+    <section className="work-section" aria-label={t("recur.versions")}>
+      <h3 className="work-subhead">{t("recur.versions")}</h3>
+      {body}
+    </section>
+  );
+}
+
+function VersionRow({
+  workspaceId,
+  routine,
+  version,
+  mayEdit,
+  actors,
+}: {
+  workspaceId: string;
+  routine: Routine;
+  version: RoutineVersion;
+  mayEdit: boolean;
+  actors: Actors;
+}) {
+  const t = useMessages("work");
+  const common = useMessages("common");
+  const ago = useRelativeTime();
+  const outcome = useOutcome();
+  // The current version the confirmation opened over is the one the restore goes over.
+  const [confirming, setConfirming] = useState<number | null>(null);
+  const restore = useApiMutation("restoreRoutineVersion", {
+    invalidates: () => [
+      { method: "listRoutines" as const, args: { workspaceId } },
+      { method: "listRoutineVersions" as const, args: { workspaceId, routineId: routine.id } },
+    ],
+  });
+  const current = version.n === routine.version;
+  return (
+    <li className={current ? "work-version is-current" : "work-version"}>
+      <span className="work-version__n">{t("recur.versionN", { n: version.n })}</span>
+      {current && <Chip>{t("recur.versions.current")}</Chip>}
+      <span className="page__muted">
+        {t("recur.versions.by", { who: actors.name(version.author), when: ago(version.createdAt) })}
+      </span>
+      {version.restoredFrom !== null && (
+        <span className="page__muted">{t("recur.versions.restoredFrom", { n: version.restoredFrom })}</span>
+      )}
+      {mayEdit && !current && (
+        <ConfirmDialog
+          open={confirming !== null}
+          onOpenChange={(open) => setConfirming(open ? routine.version : null)}
+          trigger={
+            <Button size="sm" variant="ghost">
+              {t("recur.versions.restore", { n: version.n })}
+            </Button>
+          }
+          title={t("recur.versions.restoreTitle", { n: version.n })}
+          description={t("recur.versions.restoreBody")}
+          confirmLabel={t("recur.versions.restore", { n: version.n })}
+          cancelLabel={common("action.cancel")}
+          confirming={restore.isPending}
+          onConfirm={() =>
+            restore.mutate(
+              {
+                workspaceId,
+                routineId: routine.id,
+                n: String(version.n),
+                query: { version: confirming ?? routine.version },
+              },
+              {
+                onSuccess: (saved) => {
+                  setConfirming(null);
+                  outcome.done(t("recur.versions.restored", { name: saved.name, n: saved.version }));
+                },
+                onError: (error) => {
+                  setConfirming(null);
+                  outcome.failed(error);
+                },
+              },
+            )
+          }
+        />
+      )}
+    </li>
   );
 }
 

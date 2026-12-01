@@ -86,6 +86,9 @@ export default {
   "template.run.channelBudgetExhausted": "Parei porque este canal gastou o orçamento do mês.",
   "template.run.sessionBudgetExhausted": "Parei porque o teto de gasto por sessão desta tarefa acabou.",
   "template.run.budgetExhausted": "Parei porque gastei meu orçamento do mês.",
+  "template.routine.failed": "A rotina “{name}” falhou. {summary}",
+  "template.routine.failedStreak": "A rotina “{name}” falhou {count} vezes seguidas. {summary}",
+  "template.routine.paused": "A rotina “{name}” falhou {count} vezes seguidas e se pausou. {summary}",
   "template.run.failed": "Não consegui terminar isto ({code}).",
 
   "dm.agentFacts": "Sobre este agente",

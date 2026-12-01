@@ -14,6 +14,7 @@ import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
+import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
@@ -34,6 +35,7 @@ const additions: Partial<Catalog>[] = [
   secureBrowserP1,
   issueDelegates,
   connectorsP1,
+  routineVersions,
 ];
 
 const sections = [

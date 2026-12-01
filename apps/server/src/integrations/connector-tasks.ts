@@ -191,7 +191,7 @@ export async function followTask(
   const inlineMs = deps.config.connectorTaskInlineMs;
   const now = deps.now();
   const title = `${conn.label}: ${tool.label}`;
-  const requestedBy = ctx.personId ?? null;
+  const requestedBy = ctx.personId ?? ctx.testerId ?? null;
   // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
   const to = requestedBy ? { to: requestedBy } : { toOwner: true as const };
   const [created] = await deps.db

@@ -1,9 +1,10 @@
 // The routines the person can see: what each one does, with which agent, when and where it answers,
-// when it runs next and how its last run went. Whoever created one, and whoever sets the workspace up,
-// turns it on or off, runs it now, duplicates it and deletes it. No event tells this screen about a run,
-// so it reads the list every 3 seconds while one is running and every minute otherwise.
+// when it runs next, how its last run went, its version and whether a draft waits. Whoever created one, and
+// whoever sets the workspace up, turns it on or off, runs it now, edits it, tests it, duplicates it and
+// deletes it. No event tells this screen about a run, so it reads the list every 3 seconds while one is
+// running and every minute otherwise.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Routine } from "@vanr/contract";
+import type { Channel, Routine } from "@vanr/contract";
 import { Button, Chip, ConfirmDialog, EmptyState, Switch } from "@vanr/ui";
 import { ChevronDown, Plus } from "lucide-react";
 import { useRef, useState } from "react";
@@ -12,9 +13,10 @@ import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/scree
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
-import { NewRoutineDialog } from "./NewRoutine.tsx";
 import { RoutineDetails } from "./RoutineDetails.tsx";
-import { useTargetText, useTriggerText } from "./words.ts";
+import { RoutineEditor } from "./RoutineEditor.tsx";
+import { RoutineTest } from "./RoutineTest.tsx";
+import { useTargetText, useTriggersText } from "./words.ts";
 
 export const RUNNING_REFRESH_MS = 3_000;
 const IDLE_REFRESH_MS = 60_000;
@@ -91,13 +93,14 @@ function RoutinesView({ workspaceId }: { workspaceId: string }) {
                 actors={actors}
                 channelName={channelName}
                 writable={writable}
+                channels={channels.data ?? []}
               />
             </li>
           ))}
         </ul>
       )}
       {creating && (
-        <NewRoutineDialog
+        <RoutineEditor
           workspaceId={workspaceId}
           actors={actors}
           channels={channels.data ?? []}
@@ -114,12 +117,14 @@ function RoutineCard({
   actors,
   channelName,
   writable,
+  channels,
 }: {
   workspaceId: string;
   routine: Routine;
   actors: Actors;
   channelName: (id: string) => string | undefined;
   writable: (id: string) => boolean;
+  channels: Channel[];
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -128,10 +133,12 @@ function RoutineCard({
   const me = useMyId();
   const configures = useConfigures(workspaceId);
   const outcome = useOutcome();
-  const triggerText = useTriggerText();
+  const triggersText = useTriggersText();
   const targetText = useTargetText();
   const [open, setOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [testing, setTesting] = useState(false);
   const mayEdit = routine.createdBy === me || configures;
   // A copy runs as the person who makes it: with an agent they may set to work, answering where they can write.
   const mayDuplicate =
@@ -160,6 +167,7 @@ function RoutineCard({
     <article className={routine.active ? "work-routine" : "work-routine is-paused"} aria-label={routine.name}>
       <header className="work-routine__head">
         <h2 className="work-routine__name">{routine.name}</h2>
+        {routine.draft !== null && <Chip>{t("recur.draft")}</Chip>}
         {routine.running && <Chip>{t("recur.running")}</Chip>}
         {routine.pausedReason === "failures" ? (
           <Chip>{t("recur.pausedFailures", { count: routine.policy.pauseAfterFailures })}</Chip>
@@ -188,9 +196,11 @@ function RoutineCard({
         <dt>{t("recur.agent")}</dt>
         <dd>{agentName}</dd>
         <dt>{t("recur.trigger")}</dt>
-        <dd>{triggerText(routine.trigger)}</dd>
+        <dd>{triggersText(routine.triggers)}</dd>
         <dt>{t("recur.target")}</dt>
         <dd>{targetText(routine.target, channelName)}</dd>
+        <dt>{t("recur.version")}</dt>
+        <dd>{routine.version}</dd>
       </dl>
       <p className="work-routine__prompt">{routine.prompt}</p>
       <p className="work-routine__times">
@@ -228,6 +238,16 @@ function RoutineCard({
             }}
           >
             {t("recur.runNow")}
+          </Button>
+        )}
+        {mayEdit && (
+          <Button size="sm" onClick={() => setEditing(true)}>
+            {t("recur.edit")}
+          </Button>
+        )}
+        {mayEdit && (
+          <Button size="sm" onClick={() => setTesting(true)}>
+            {t("recur.test")}
           </Button>
         )}
         {mayDuplicate && (
@@ -284,7 +304,26 @@ function RoutineCard({
           {t("recur.details", { name: routine.name })}
         </Button>
       </div>
-      {open && <RoutineDetails workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />}
+      {open && (
+        <RoutineDetails workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
+      )}
+      {editing && (
+        <RoutineEditor
+          workspaceId={workspaceId}
+          actors={actors}
+          channels={channels}
+          routine={routine}
+          onClose={() => setEditing(false)}
+        />
+      )}
+      {testing && (
+        <RoutineTest
+          workspaceId={workspaceId}
+          routine={routine}
+          onClose={() => setTesting(false)}
+          onStarted={() => setOpen(true)}
+        />
+      )}
     </article>
   );
 }

@@ -86,6 +86,10 @@ export default {
   "template.run.channelBudgetExhausted": "I stopped because this channel spent its budget for the month.",
   "template.run.sessionBudgetExhausted": "I stopped because this issue's spending cap per session ran out.",
   "template.run.budgetExhausted": "I stopped because I spent my budget for the month.",
+  "template.routine.failed": "The routine “{name}” failed. {summary}",
+  "template.routine.failedStreak": "The routine “{name}” failed {count} times in a row. {summary}",
+  "template.routine.paused":
+    "The routine “{name}” failed {count} times in a row and paused itself. {summary}",
   "template.run.failed": "I couldn't finish this ({code}).",
 
   "dm.agentFacts": "About this agent",

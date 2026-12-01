@@ -89,6 +89,29 @@ const routineRow = async (id: string) =>
 
 describe("routine by email", () => {
   test(
+    "changing only the agent checks the kept inbox again: an agent without access to it is refused",
+    async () => {
+      const { workspaceId, ana, lia, general, connect, debateTarget } = await team();
+      const max = await seedAgent(server, workspaceId, ana, "max", [general]);
+      const account = await connect();
+      await setAgentMailbox(server.deps, workspaceId, lia.id, account, { level: "read" });
+      const base = `${ws(workspaceId)}/routines`;
+      const routine = (
+        await call(ana, "POST", base, {
+          agentId: lia.id,
+          prompt: "Summarize the order",
+          target: debateTarget,
+          trigger: { kind: "email" as const, accountId: account.id, folder: "INBOX" },
+        })
+      ).body;
+      const changed = await call(ana, "PATCH", `${base}/${routine.id}`, { agentId: max.id });
+      expect([changed.status, changed.body.error?.code]).toEqual([400, "routine.email_no_access"]);
+      expect((await routineRow(routine.id))?.agentId).toBe(lia.id);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an agent archived after the check listed its routine doesn't get its mailbox opened",
     async () => {
       const { workspaceId, ana, lia, connect, debateTarget } = await team();

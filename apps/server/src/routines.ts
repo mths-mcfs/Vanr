@@ -1,19 +1,28 @@
-// Routines: an agent gets the same request on a schedule (a recurrence rule), once, on a workspace event or on a
-// webhook. The result goes to a channel, to the DM or a new conversation with whoever created it, to a document in
-// the Drive or to a debate.
+// Routines: an agent gets the same request on a schedule (a recurrence rule), once, on a workspace event, on an
+// email or on a webhook (up to 8 triggers per routine). The result goes to a channel, to the DM or a new
+// conversation with whoever created it, to a document in the Drive or to a debate. Each publication is a version;
+// an edit can wait as a draft, and a test run runs it with every write turned into "would do".
 //
 // Executing reaches the runtime by the target: a document asks for a text (`complete`), a conversation runs the
 // agent (`runFor`); a debate only opens one (its turns are the debate's own).
-import type {
-  RecurrenceRule,
-  Routine,
-  RoutinePolicy,
-  RoutineRun,
-  RoutineRunTrigger,
-  RoutineTarget,
-  RoutineTrigger,
+import {
+  type ActorRef,
+  can,
+  type RecurrenceRule,
+  type Routine,
+  type RoutineContent,
+  type RoutineDraft,
+  type RoutineEventFilter,
+  type RoutinePolicy,
+  type RoutineRun,
+  type RoutineRunTrigger,
+  type RoutineTarget,
+  type RoutineTrigger,
+  type RoutineVersion,
+  type RoutineWouldDo,
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { canonicalJson } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { occurrences, validateRule } from "@vanr/engine/recurrence";
 import { PRODUCT } from "@vanr/product";
@@ -27,13 +36,13 @@ import { createFile } from "./drive";
 import { HttpError, notFound } from "./http";
 import { addressOrDomain } from "./integrations/mail-rules";
 import { log } from "./logger";
-import { postMessage } from "./messages";
+import { ensureThread, postMessage } from "./messages";
 import { notify } from "./notifications";
 import { readableRuns } from "./run-access";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "./runners/plans";
 import type { RunLimits } from "./runtime/runtime";
 
-const { routines, routineExecutions, agents, messages, runs, mailConnections } = schema;
+const { routines, routineExecutions, routineVersions, agents, messages, runs, mailConnections } = schema;
 export type RoutineRow = typeof routines.$inferSelect;
 type ExecutionRow = typeof routineExecutions.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -61,6 +70,8 @@ export const DEFAULT_POLICY: RoutinePolicy = {
   maxMinutes: 30,
   retries: 2,
   pauseAfterFailures: 3,
+  alert: "dm",
+  review: false,
 };
 
 export const policySchema = z
@@ -77,6 +88,8 @@ export const policySchema = z
     maxMinutes: z.number().int().min(1).max(240),
     retries: z.number().int().min(0).max(5),
     pauseAfterFailures: z.number().int().min(0).max(20),
+    alert: z.enum(["dm", "channel", "off"]),
+    review: z.boolean(),
   })
   .strict()
   .partial();
@@ -120,7 +133,23 @@ export const triggerSchema = z.discriminatedUnion("kind", [
     at: z.iso.datetime({ offset: true }),
     timezone: z.string().min(1).max(64),
   }),
-  z.object({ kind: z.literal("event"), event: z.enum(ROUTINE_EVENTS) }),
+  z
+    .object({
+      kind: z.literal("event"),
+      event: z.enum(ROUTINE_EVENTS),
+      filter: z
+        .object({
+          authors: z
+            .array(z.string().regex(/^(person|agent):[\w-]{1,80}$/))
+            .max(50)
+            .optional(),
+          labels: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+          match: z.string().max(200).optional(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict(),
   z.object({
     kind: z.literal("email"),
     accountId: z.string().min(1),
@@ -149,12 +178,58 @@ export const targetSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("conversation") }),
 ]) satisfies z.ZodType<RoutineTarget>;
 
-/** The saved trigger, read through its schema (the row is outside data for this code). */
+/** Only one per routine (`nextFireAt` is its). */
+export const isTimed = (t: RoutineTrigger): t is Extract<RoutineTrigger, { kind: "schedule" | "once" }> =>
+  t.kind === "schedule" || t.kind === "once";
+
+/**
+ * A routine's triggers: at most one timed (schedule or "once"), one email (the mailbox's cursor) and one webhook
+ * (the secret); events, any number (with different filters).
+ */
+export const triggersSchema = z
+  .array(triggerSchema)
+  .min(1)
+  .max(8)
+  .superRefine((list, ctx) => {
+    const many = (pred: (t: RoutineTrigger) => boolean) => list.filter(pred).length > 1;
+    if (many(isTimed)) ctx.addIssue({ code: "custom", message: "Only one schedule per routine" });
+    if (many((t) => t.kind === "email"))
+      ctx.addIssue({ code: "custom", message: "Only one inbox per routine" });
+    if (many((t) => t.kind === "webhook"))
+      ctx.addIssue({ code: "custom", message: "Only one webhook per routine" });
+  });
+
+/** The first saved trigger, read through its schema (the row is outside data for this code). */
 export function triggerOf(row: Pick<RoutineRow, "id" | "trigger">): RoutineTrigger {
   const parsed = triggerSchema.safeParse(row.trigger);
   if (!parsed.success) throw new Error(`routine ${row.id} has an invalid trigger`);
   return parsed.data;
 }
+
+export function triggersOf(row: Pick<RoutineRow, "id" | "trigger" | "extraTriggers">): RoutineTrigger[] {
+  const parsed = z.array(triggerSchema).safeParse(row.extraTriggers ?? []);
+  if (!parsed.success) throw new Error(`routine ${row.id} has an invalid trigger`);
+  return [triggerOf(row), ...parsed.data];
+}
+
+export function splitTriggers(list: RoutineTrigger[]): {
+  trigger: Record<string, unknown>;
+  extraTriggers: Record<string, unknown>[];
+} {
+  const [first, ...rest] = list;
+  if (!first) throw new HttpError(400, "routine.no_trigger", "Give the routine a trigger");
+  return { trigger: json(first), extraTriggers: rest.map(json) };
+}
+
+/** For a jsonb column (the column's type is generic). */
+function json(value: object): Record<string, unknown> {
+  return value as unknown as Record<string, unknown>;
+}
+
+export const timedTrigger = (list: RoutineTrigger[]) => list.find(isTimed) ?? null;
+export const emailTrigger = (list: RoutineTrigger[]) =>
+  list.find((t): t is Extract<RoutineTrigger, { kind: "email" }> => t.kind === "email") ?? null;
+export const hasWebhook = (list: RoutineTrigger[]) => list.some((t) => t.kind === "webhook");
 
 /** The saved target, read through its schema. */
 export function targetOf(row: Pick<RoutineRow, "id" | "target">): RoutineTarget {
@@ -201,12 +276,17 @@ export function seriesRule(rule: RecurrenceRule, anchor: Date): RecurrenceRule {
 export const anchorOf = (row: Pick<RoutineRow, "createdAt" | "scheduleFrom">) =>
   row.scheduleFrom ?? row.createdAt;
 
+export const nextRunOf = (list: RoutineTrigger[], after: Date, anchor: Date) => {
+  const t = timedTrigger(list);
+  return t ? nextRunFor(t, after, anchor) : null;
+};
+
 /**
  * The webhook's address. It carries only the public hook id, never the secret: the request proves itself with the
  * signature (webhook-signature.ts), which the hook's route checks.
  */
 export function webhookUrl(deps: AppDeps, row: RoutineRow): string | null {
-  return triggerOf(row).kind === "webhook" && row.hookId
+  return hasWebhook(triggersOf(row)) && row.hookId
     ? `${deps.config.publicUrl}/api/v1/hooks/routines/${row.hookId}`
     : null;
 }
@@ -245,6 +325,7 @@ async function recentFires(
       and(
         inArray(routineExecutions.routineId, ids),
         sql`${routineExecutions.id} in (select id from routine_executions r2 where r2.routine_id = ${routineExecutions.routineId}
+          and (r2.trigger is distinct from 'test' or r2.channel_id is not null)
           and ${visibleRunsSql(db, viewer, { channelId: sql.raw("r2.channel_id"), runId: sql.raw("r2.run_id") })} order by r2.at desc limit ${RECENT})`,
       ),
     )
@@ -267,17 +348,17 @@ async function visiblyRunning(
       and(
         inArray(routineExecutions.routineId, ids),
         eq(routineExecutions.status, "running"),
+        sql`(${routineExecutions.trigger} is distinct from 'test' or ${routineExecutions.channelId} is not null)`,
         visibleRunsSql(db, viewer),
       ),
     );
   return new Set(rows.map((r) => r.routineId));
 }
 
-/** The trigger as the screen sees it: the email one says whether the mailbox is still connected. */
-async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, RoutineTrigger>> {
+async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, RoutineTrigger[]>> {
   const ids = rows.flatMap((r) => {
-    const t = triggerOf(r);
-    return t.kind === "email" ? [t.accountId] : [];
+    const t = emailTrigger(triggersOf(r));
+    return t ? [t.accountId] : [];
   });
   const accounts = ids.length
     ? await db
@@ -285,26 +366,63 @@ async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, R
         .from(mailConnections)
         .where(inArray(mailConnections.id, ids))
     : [];
-  const out = new Map<string, RoutineTrigger>();
-  for (const row of rows) {
-    const t = triggerOf(row);
-    if (t.kind !== "email") {
-      out.set(row.id, t);
-      continue;
-    }
-    const status = accounts.find((a) => a.id === t.accountId)?.status;
-    out.set(row.id, {
-      ...t,
-      status: status === "active" ? "active" : status ? "reauth_required" : "disconnected",
-    });
-  }
+  const out = new Map<string, RoutineTrigger[]>();
+  for (const row of rows)
+    out.set(
+      row.id,
+      triggersOf(row).map((t) => {
+        if (t.kind !== "email") return t;
+        const status = accounts.find((a) => a.id === t.accountId)?.status;
+        return { ...t, status: status === "active" ? "active" : status ? "reauth_required" : "disconnected" };
+      }),
+    );
   return out;
 }
 
-/** The routines as the person sees them: their recent runs only as far as `visibleRunsSql` lets. */
+export const contentOf = (row: RoutineRow): RoutineContent => ({
+  name: row.name,
+  prompt: row.prompt,
+  agentId: row.agentId,
+  target: targetOf(row),
+  triggers: triggersOf(row),
+  policy: policyOf(row),
+});
+
+/** The saved draft; one that fails its schemas reads as none. */
+export function draftOf(row: Pick<RoutineRow, "draft">): RoutineDraft | null {
+  const d = row.draft as Partial<RoutineDraft> | null;
+  if (!d) return null;
+  const triggers = triggersSchema.safeParse(d.triggers);
+  const target = targetSchema.safeParse(d.target);
+  if (!triggers.success || !target.success || typeof d.prompt !== "string") return null;
+  return {
+    name: String(d.name ?? ""),
+    prompt: d.prompt,
+    agentId: String(d.agentId ?? ""),
+    target: target.data,
+    triggers: triggers.data,
+    policy: policyOf({ policy: (d.policy ?? {}) as Record<string, unknown> }),
+    baseVersion: Number(d.baseVersion ?? 0),
+    revision: String(d.revision ?? ""),
+    updatedBy: String(d.updatedBy ?? ""),
+    updatedAt: String(d.updatedAt ?? ""),
+  };
+}
+
+/**
+ * Who changes the routine (and sees its draft and its test runs): among those who see it, whoever created it or
+ * an admin.
+ */
+export const canEditRoutine = (me: WorkspaceMember, row: Pick<RoutineRow, "createdBy">) =>
+  row.createdBy === me.userId || can(me.role, "configure");
+
+/**
+ * The routines as the person sees them: their recent runs only as far as `visibleRunsSql` lets, and the draft only
+ * for whoever may change the routine.
+ */
 export async function toRoutines(
   deps: AppDeps,
-  viewer: { workspaceId: string; userId: string },
+  viewer: WorkspaceMember,
   rows: RoutineRow[],
 ): Promise<Routine[]> {
   const byRoutine = await recentFires(
@@ -313,21 +431,30 @@ export async function toRoutines(
     rows.map((r) => r.id),
   );
   const triggers = await withMailStatus(deps.db, rows);
+  const drafts = new Map<string, RoutineDraft>();
+  for (const row of rows) {
+    const d = draftOf(row);
+    if (d && (await readsContent(deps, viewer, row, d.target))) drafts.set(row.id, d);
+  }
   const running = await visiblyRunning(
     deps.db,
     viewer,
-    rows.filter((r) => r.runningSince).map((r) => r.id),
+    rows.map((r) => r.id),
   );
   return rows.map((row) => {
     const recent = (byRoutine.get(row.id) ?? []).map((r) => ({ at: r.at.toISOString(), status: r.status }));
+    const list = triggers.get(row.id) ?? triggersOf(row);
     return {
       id: row.id,
       name: row.name,
       prompt: row.prompt,
       agentId: row.agentId,
       target: targetOf(row),
-      trigger: triggers.get(row.id) ?? triggerOf(row),
+      trigger: list[0] ?? triggerOf(row),
+      triggers: list,
       policy: policyOf(row),
+      version: row.version,
+      draft: drafts.get(row.id) ?? null,
       active: row.active,
       pausedReason: row.pausedReason === "failures" ? "failures" : null,
       running: running.has(row.id),
@@ -342,18 +469,24 @@ export async function toRoutines(
   });
 }
 
-export async function toRoutine(
-  deps: AppDeps,
-  viewer: { workspaceId: string; userId: string },
-  row: RoutineRow,
-): Promise<Routine> {
+export async function toRoutine(deps: AppDeps, viewer: WorkspaceMember, row: RoutineRow): Promise<Routine> {
   const [r] = await toRoutines(deps, viewer, [row]);
   if (!r) throw new Error("toRoutines returned nothing");
   return r;
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
-const runTrigger = z.enum(["email", "event", "manual", "once", "retry", "schedule", "webhook"]);
+const runTrigger = z.enum([
+  "email",
+  "event",
+  "manual",
+  "once",
+  "replay",
+  "retry",
+  "schedule",
+  "test",
+  "webhook",
+]) satisfies z.ZodType<RoutineRunTrigger>;
 
 export function toRun(r: ExecutionRow): RoutineRun {
   const trigger = runTrigger.safeParse(r.trigger);
@@ -370,11 +503,14 @@ export function toRun(r: ExecutionRow): RoutineRun {
     finishedAt: iso(r.finishedAt),
     summary: r.summary,
     summaryKey: r.summaryKey,
-    summaryVars: r.summaryVars ?? null,
+    summaryVars: r.summaryVars ? publicVars(r.summaryVars) : null,
     channelId: r.channelId,
     threadId: r.threadId,
     messageId: r.messageId,
     runId: r.runId,
+    version: r.version,
+    replayOf: r.replayOf,
+    wouldDo: (r.wouldDo as RoutineWouldDo[] | null) ?? null,
   };
 }
 
@@ -398,6 +534,8 @@ interface Outcome {
   threadId?: string | null;
   messageId?: string | null;
   runId?: string | null;
+  /** A test run: the writes the execution would do. */
+  wouldDo?: RoutineWouldDo[];
 }
 
 const fail = (
@@ -455,9 +593,9 @@ const CONTEXT_SEPARATOR = "\n\n---\n";
 export const carriesContext = (trigger: RoutineTrigger) =>
   trigger.kind === "webhook" || trigger.kind === "email" || trigger.kind === "event";
 
-/** How many characters the request can gain from the outside content, at most. */
-export const contextChars = (trigger: RoutineTrigger) =>
-  carriesContext(trigger) ? ROUTINE_CONTEXT_CHARS + CONTEXT_SEPARATOR.length : 0;
+/** How many characters the request can gain from the outside content, at most (the largest of its triggers). */
+export const contextChars = (triggers: RoutineTrigger[]) =>
+  triggers.some(carriesContext) ? ROUTINE_CONTEXT_CHARS + CONTEXT_SEPARATOR.length : 0;
 
 /** A fire: what fired it, the dedupe key and the scheduled time (schedule and "once"). */
 export interface Fire {
@@ -467,6 +605,7 @@ export interface Fire {
   scheduledFor?: Date | null;
   context?: RoutineContext;
   params?: Record<string, string | number>;
+  replayOf?: string;
 }
 
 /**
@@ -481,7 +620,7 @@ export async function registerFire(
 ): Promise<{ run: ExecutionRow; duplicate: false } | { run: ExecutionRow | null; duplicate: true }> {
   const { db } = deps;
   const [routine] = await db.select().from(routines).where(eq(routines.id, routineId));
-  const channelId = routine ? await fireChannel(db, routine) : null;
+  const channelId = routine ? await fireChannel(db, routine, fire) : null;
   const run = await insertFire(db, deps.now(), routineId, fire, channelId);
   if (run) return { run, duplicate: false };
   const [existing] = await db
@@ -501,15 +640,23 @@ export async function registerFire(
 /**
  * The channel a fire answers in, as the routine's target says now: the run keeps it from the start, so a run that
  * ends early, or a skipped one, stays with that channel's readers after the target moves (`visibleRunsSql`). A DM
- * routine's run is in its creator's DM with the agent; a file or a debate has none.
+ * routine's run is in its creator's DM with the agent; a file or a debate has none. A test run answers in the
+ * tester's DM with the agent of the content it tests (the target channel sees nothing of it).
  */
-async function fireChannel(db: Db, row: RoutineRow): Promise<string | null> {
+async function fireChannel(
+  db: Db,
+  published: RoutineRow,
+  fire?: Pick<Fire, "trigger" | "params">,
+): Promise<string | null> {
+  const test = fire?.trigger === "test";
+  const tested = test ? fire?.params?.content : undefined;
+  const row = typeof tested === "string" ? withContent(published, tested) : published;
   const target = targetOf(row);
-  if (target.kind === "channel") return target.channelId;
-  if (target.kind === "dm" || target.kind === "conversation") {
+  if (target.kind === "channel" && !test) return target.channelId;
+  if (test || target.kind === "dm" || target.kind === "conversation" || target.kind === "channel") {
     const dm = {
       workspaceId: row.workspaceId,
-      userId: row.createdBy,
+      userId: test ? testerOf(row, fire?.params) : row.createdBy,
       other: { type: "agent" as const, id: row.agentId },
     };
     // An archived agent's fire fails (`agent_gone`): it keeps a DM that exists and doesn't open a new one.
@@ -545,6 +692,7 @@ async function insertFire(
       dedupeKey: fire.key ?? null,
       payload,
       summaryVars: fire.params ?? null,
+      replayOf: fire.replayOf ?? null,
       channelId,
     })
     .onConflictDoNothing()
@@ -606,9 +754,12 @@ async function claim(
   deps: AppDeps,
   row: RoutineRow,
   policy: RoutinePolicy,
+  test: boolean,
 ): Promise<{ at: Date; until: Date } | null> {
   const at = deps.now();
   const until = new Date(at.getTime() + policy.maxMinutes * 60_000);
+  // A test doesn't hold the routine: "skip if already running" counts real runs only, so none is lost to a test.
+  if (test) return { at, until };
   const expired = new Date(at.getTime() - STALE_GRACE_MS);
   const [claimed] = await deps.db
     .update(routines)
@@ -659,7 +810,12 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
       .where(eq(routines.id, mine.routineId))
       .for("no key update");
     if (!fresh) return { kind: "gone" as const };
-    const policy = policyOf(fresh);
+    // A test runs the content (draft or published) and version chosen when it was asked; everything else, the
+    // published version.
+    const vars = mine.trigger === "test" ? mine.summaryVars : null;
+    const definition = typeof vars?.content === "string" ? withContent(fresh, vars.content) : fresh;
+    const version = typeof vars?.version === "number" ? vars.version : fresh.version;
+    const policy = policyOf(definition);
     // A fire from before a person's pause doesn't run any more, and the key goes (the sender delivers again once
     // it is turned on). A routine whose series ended isn't paused: the fire recorded before the end (in the same
     // transaction that turned it off) runs, even as an orphan after a fall. "Run now" and "once" (and their
@@ -680,16 +836,16 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
       );
       return { kind: "skipped" as const, row: skipped ?? mine };
     }
-    const lock = await claim(scoped, fresh, policy);
+    const lock = await claim(scoped, fresh, policy, mine.trigger === "test");
     if (!lock) return { kind: "busy" as const, policy };
     const running = await updateRun(
       scoped,
       mine.id,
-      { status: "running", startedAt: lock.at, deadlineAt: lock.until },
+      { status: "running", startedAt: lock.at, deadlineAt: lock.until, version },
       ["pending", "queued"],
     );
-    if (!running) await release(scoped, fresh.id, lock.at);
-    return { kind: "claimed" as const, routine: fresh, policy, running };
+    if (!running && mine.trigger !== "test") await release(scoped, fresh.id, lock.at);
+    return { kind: "claimed" as const, routine: definition, policy, running };
   });
   if (decided.kind === "gone") return run;
   if (decided.kind === "skipped") return decided.row;
@@ -746,7 +902,22 @@ async function askedExplicitly(deps: AppDeps, run: ExecutionRow): Promise<boolea
       .where(eq(routineExecutions.id, run.retryOf));
     trigger = root?.trigger ?? null;
   }
-  return trigger === "manual" || trigger === "once";
+  return trigger === "manual" || trigger === "once" || trigger === "test" || trigger === "replay";
+}
+
+/** The routine with the content the test was asked for, as it was then (`snapshot`, saved with the fire). */
+function withContent(row: RoutineRow, snapshot: string): RoutineRow {
+  const d = draftOf({ draft: JSON.parse(snapshot) });
+  if (!d) return row;
+  return {
+    ...row,
+    name: d.name,
+    prompt: d.prompt,
+    agentId: d.agentId,
+    target: json(d.target),
+    ...splitTriggers(d.triggers),
+    policy: json(d.policy),
+  };
 }
 
 async function release(deps: AppDeps, routineId: string, claimedAt: Date) {
@@ -780,6 +951,7 @@ async function finishRun(
       threadId: outcome.threadId ?? null,
       messageId: outcome.messageId ?? null,
       runId: outcome.runId ?? null,
+      wouldDo: outcome.wouldDo ?? null,
       finishedAt: deps.now(),
       ...(outcome.dedupeKey === null ? { dedupeKey: null } : {}),
     })
@@ -788,7 +960,7 @@ async function finishRun(
   return row ?? null;
 }
 
-/** The result, release and retry/pause commit together; notifications run only after the commit. */
+/** The result, release and retry/pause commit together; notifications and the alert run only after the commit. */
 async function completeRun(
   deps: AppDeps,
   routine: RoutineRow,
@@ -800,22 +972,26 @@ async function completeRun(
     const scoped = { ...deps, db: tx };
     const done = await finishRun(scoped, run, outcome);
     if (!done) return null;
-    if (run.startedAt) await release(scoped, routine.id, run.startedAt);
-    return { done, notice: await afterRun(scoped, routine, policy, done) };
+    if (run.startedAt && run.trigger !== "test") await release(scoped, routine.id, run.startedAt);
+    return { done, after: await afterRun(scoped, routine, policy, done) };
   });
-  if (result?.notice) await notify(deps, result.notice);
+  if (result?.after?.notice) await notify(deps, result.after.notice);
+  if (result?.after?.failed)
+    await alertFailure(deps, routine, policy, result.done, result.after.failed.paused);
   return result?.done ?? null;
 }
 
-/** After the end: the retry, the notice and the pause after N failures in a row. */
+/** After the end: the retry, the notice and the pause after N failures in a row; `failed` asks for the alert. */
 async function afterRun(
   deps: AppDeps,
   routine: RoutineRow,
   policy: RoutinePolicy,
   run: ExecutionRow,
-): Promise<Parameters<typeof notify>[1] | null> {
+): Promise<{ notice: Parameters<typeof notify>[1] | null; failed?: { paused: boolean } } | null> {
   const { db } = deps;
   const target = targetOf(routine);
+  // A test run shows its result in the history: no retry, no notice, and it doesn't count toward the pause.
+  if (run.trigger === "test") return null;
   if (run.status === "failed" && RETRYABLE.has(run.reason ?? "") && run.attempt <= policy.retries) {
     const root = run.retryOf ?? run.id;
     const attempt = run.attempt + 1;
@@ -840,7 +1016,7 @@ async function afterRun(
   }
   if (run.status === "failed") {
     const paused = await pauseAfterFailures(deps, routine, policy);
-    return {
+    const notice: Parameters<typeof notify>[1] = {
       workspaceId: routine.workspaceId,
       userId: routine.createdBy,
       kind: "routine_alert",
@@ -855,18 +1031,107 @@ async function afterRun(
         ).slice(0, 160),
       },
     };
+    return { notice, failed: { paused } };
   }
   if (run.status === "ok" && (target.kind === "file" || target.kind === "debate"))
     return {
-      workspaceId: routine.workspaceId,
-      userId: routine.createdBy,
-      kind: "routine_report",
-      groupKey: `routine:${routine.id}`,
-      actor: { type: "agent", id: routine.agentId },
-      source: { routineId: routine.id, label: routine.name },
-      latest: { title: routine.name, ...(run.summary ? { text: run.summary.slice(0, 160) } : {}) },
+      notice: {
+        workspaceId: routine.workspaceId,
+        userId: routine.createdBy,
+        kind: "routine_report",
+        groupKey: `routine:${routine.id}`,
+        actor: { type: "agent", id: routine.agentId },
+        source: { routineId: routine.id, label: routine.name },
+        latest: { title: routine.name, ...(run.summary ? { text: run.summary.slice(0, 160) } : {}) },
+      },
     };
   return null;
+}
+
+/** Failed executions in a row up to this one (a retry chain counts once; a test run doesn't count). */
+async function failureStreak(deps: AppDeps, routineId: string): Promise<number> {
+  const ended = sql`coalesce(${routineExecutions.finishedAt}, ${routineExecutions.at})`;
+  const counted = and(
+    eq(routineExecutions.routineId, routineId),
+    eq(routineExecutions.retried, false),
+    sql`coalesce(${routineExecutions.trigger}, '') <> 'test'`,
+  );
+  const [good] = await deps.db
+    .select({ at: sql<string | null>`max(${ended})` })
+    .from(routineExecutions)
+    .where(and(counted, inArray(routineExecutions.status, ["ok", "silent"])));
+  const [streak] = await deps.db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(routineExecutions)
+    .where(
+      and(
+        counted,
+        eq(routineExecutions.status, "failed"),
+        ...(good?.at ? [sql`${ended} > ${good.at}::timestamptz`] : []),
+      ),
+    );
+  return streak?.n ?? 0;
+}
+
+/**
+ * The failure alert: the routine's agent writes in its creator's DM or in the routine's channel (`policy.alert`).
+ * It alerts on the first failure, every 3 in a row and when the routine pauses itself, so a routine that fails every
+ * 15 minutes without pausing doesn't flood the conversation. The text goes out in the reader's language
+ * (`bodyTemplate`). Posting it in the creator's DM keeps the failure summary (which can quote the event's text)
+ * where only the creator reads it; the routine's channel already reads what the routine posts.
+ */
+async function alertFailure(
+  deps: AppDeps,
+  routine: RoutineRow,
+  policy: RoutinePolicy,
+  run: ExecutionRow,
+  paused: boolean,
+) {
+  if (policy.alert === "off") return;
+  const streak = await failureStreak(deps, routine.id);
+  if (!paused && streak !== 1 && streak % 3 !== 0) return;
+  const { db } = deps;
+  const [agent] = await db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, routine.agentId), isNull(agents.archivedAt)));
+  if (!agent) return;
+  const target = targetOf(routine);
+  const channelId =
+    policy.alert === "channel" && target.kind === "channel"
+      ? target.channelId
+      : await openDm(db, {
+          workspaceId: routine.workspaceId,
+          userId: routine.createdBy,
+          other: { type: "agent", id: agent.id },
+        });
+  const channel = await channelInWorkspace(db, routine.workspaceId, channelId);
+  if (!channel || channel.archivedAt) return;
+  const summary = (run.summary ?? "").slice(0, 300);
+  const template = paused ? "routine.paused" : streak > 1 ? "routine.failedStreak" : "routine.failed";
+  const body = paused
+    ? `The routine "${routine.name}" failed ${streak} times in a row and paused itself. ${summary}`
+    : streak > 1
+      ? `The routine "${routine.name}" failed ${streak} times in a row. ${summary}`
+      : `The routine "${routine.name}" failed. ${summary}`;
+  try {
+    await postMessage(deps, {
+      workspaceId: routine.workspaceId,
+      channel,
+      author: { type: "agent", id: agent.id },
+      body: body.trim(),
+      // One alert per execution, even if the end runs again.
+      clientId: `routine-alert:${run.id}`,
+      meta: {
+        bodyTemplate: template,
+        templateVars: { name: routine.name, count: streak, summary },
+        routineAlert: { routineId: routine.id, runId: run.id, streak, paused },
+      },
+    });
+  } catch (err) {
+    // The agent left the channel (someone changed it): the notification still tells.
+    log.warn("routine.alert_failed", { routineId: routine.id, err });
+  }
 }
 
 /**
@@ -884,6 +1149,7 @@ async function pauseAfterFailures(deps: AppDeps, routine: RoutineRow, policy: Ro
         eq(routineExecutions.routineId, routine.id),
         inArray(routineExecutions.status, ["ok", "silent", "failed"]),
         eq(routineExecutions.retried, false),
+        sql`coalesce(${routineExecutions.trigger}, '') <> 'test'`,
       ),
     )
     // An old row (without `finished_at`) goes in the order by the fire's time, not at the top (NULL comes first in
@@ -1031,13 +1297,27 @@ async function execute(
         : policy.maxMinutes * 60_000,
     effectKey: `rrun:${root}`,
   };
+  // A test run: a write becomes "would do"; review mode: every write asks a person.
+  const test = run.trigger === "test";
+  const wouldDo: RoutineWouldDo[] = [];
+  if (test) limits.mode = { simulate: (e) => wouldDo.push(e) };
+  else if (policy.review) limits.mode = { review: true };
 
   if (target.kind === "file") {
+    // A test with no DM to be read in doesn't run: its model run would show to the whole workspace.
+    if (test && !run.channelId)
+      return fail(
+        "routines.run.channel_gone",
+        "The tester has no conversation with the agent",
+        "channel_gone",
+      );
     const result = await deps.runtime.complete({
       agent,
       initiatedBy: row.createdBy,
       source: "routine",
       what: `Routine: ${row.name}`,
+      // A test run is read where it ran (the tester's DM), never by every member.
+      ...(test && run.channelId ? { sourceChannelId: run.channelId } : {}),
       system: fileRoutineSystem(agent),
       prompt,
       scopes: limits.scopes,
@@ -1058,6 +1338,19 @@ async function execute(
             : fail("routines.run.model", result.error, "model");
     if (!result.text)
       return { status: "silent", summary: null, summaryKey: "routines.run.silent", runId: result.runId };
+    if (test) {
+      const title = `${row.name} · ${stamp}`;
+      return {
+        status: "ok",
+        summary: result.text.slice(0, 200),
+        summaryKey: "routines.run.wouldFile",
+        summaryVars: { title },
+        runId: result.runId,
+        wouldDo: [
+          { tool: "create_file", title: `Create the file "${title}"`, effect: "K1", decision: "allow" },
+        ],
+      };
+    }
     // An archive that landed while the model wrote: the file doesn't go in the archived agent's name.
     const [still] = await db
       .select({ archivedAt: agents.archivedAt })
@@ -1083,6 +1376,16 @@ async function execute(
     };
   }
 
+  if (target.kind === "debate" && test)
+    return {
+      status: "ok",
+      summary: row.name,
+      summaryKey: "routines.run.wouldDebate",
+      summaryVars: { title: row.name },
+      wouldDo: [
+        { tool: "open_debate", title: `Open the debate "${row.name}"`, effect: "K1", decision: "allow" },
+      ],
+    };
   if (target.kind === "debate") {
     const debate = await openDebate(deps, {
       id: `deb_${root}`,
@@ -1109,21 +1412,25 @@ async function execute(
     };
   }
 
-  // A conversation: the routine posts the request in its creator's name, and the agent answers there.
-  let channelId: string;
-  if (target.kind === "channel") channelId = target.channelId;
-  else
-    channelId = await openDm(db, {
+  // A conversation: the routine posts the request in its creator's name, and the agent answers there. A test run
+  // runs in the tester's DM with the agent, in the tester's name (the target channel sees nothing), in a thread of
+  // its own: it never shares the agent's turn with a real run in that DM.
+  const tester = test ? testerOf(row, run.summaryVars) : row.createdBy;
+  const dm = (userId: string) =>
+    openDm(db, {
       workspaceId: row.workspaceId,
-      userId: row.createdBy,
+      userId,
       other: { type: "agent", id: agent.id },
     });
+  const channelId = target.kind === "channel" ? target.channelId : await dm(row.createdBy);
   const channel = await channelInWorkspace(db, row.workspaceId, channelId);
   if (!channel || channel.archivedAt)
     return fail("routines.run.channel_gone", "The channel no longer exists", "channel_gone");
+  const room = test ? await channelInWorkspace(db, row.workspaceId, await dm(tester)) : channel;
+  if (!room) return fail("routines.run.channel_gone", "The channel no longer exists", "channel_gone");
   // The run is where it posts, from now on: its target may have moved since the fire, and whoever sees the run in
   // progress (`running`, the history) is whoever reads this channel.
-  await db.update(routineExecutions).set({ channelId: channel.id }).where(eq(routineExecutions.id, run.id));
+  await db.update(routineExecutions).set({ channelId: room.id }).where(eq(routineExecutions.id, run.id));
   const [inChannel] = await db
     .select({ id: schema.channelMemberships.memberId })
     .from(schema.channelMemberships)
@@ -1141,29 +1448,32 @@ async function execute(
       "agent_not_in_channel",
     );
   const routineRef = { routineId: row.id, name: row.name };
+  const ownThread = test || target.kind === "conversation";
   const { message } = await postMessage(deps, {
     workspaceId: row.workspaceId,
-    channel,
-    author: { type: "person", id: row.createdBy },
+    channel: room,
+    author: { type: "person", id: tester },
     body: prompt,
     // One message per attempt: resending the same attempt doesn't post twice.
     clientId: `routine:${run.id}`,
     meta: {
-      routine: routineRef,
-      ...(target.kind === "conversation" ? { spawnsThread: true } : {}),
+      routine: { ...routineRef, ...(test ? { test: true } : {}) },
+      ...(ownThread ? { spawnsThread: true } : {}),
       ...(context?.untrusted ? { untrusted: context.untrusted } : {}),
     },
   });
   const session = {
-    channelId: channel.id,
-    threadId: message.threadId ?? (target.kind === "conversation" ? message.id : null),
+    channelId: room.id,
+    threadId: message.threadId ?? (ownThread ? message.id : null),
     messageId: message.id,
   };
   const [trigger] = await db.select().from(messages).where(eq(messages.id, message.id));
   if (!trigger) return { ...fail("routines.run.error", "Message not saved", "error"), ...session };
+  // A test's thread exists from its opener on: the run history links to it even when the agent stays silent.
+  if (test) await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
   const started = await deps.runtime.runFor({
     agent,
-    channel,
+    channel: room,
     trigger,
     replyMeta: { fromRoutine: routineRef },
     limits,
@@ -1205,13 +1515,19 @@ async function execute(
       ...withRun,
     };
   }
-  if (!reply) return { status: "silent", summary: null, summaryKey: "routines.run.silent", ...withRun };
+  const simulated = test ? { wouldDo } : {};
+  if (!reply)
+    return { status: "silent", summary: null, summaryKey: "routines.run.silent", ...withRun, ...simulated };
+  // In a test run the reply stayed in the DM; in a channel it would go out there.
+  if (test && room.id !== channel.id)
+    wouldDo.push({ tool: "reply", title: `Reply in #${channel.name}`, effect: "K1", decision: "allow" });
   return {
     status: "ok",
     summary: reply.body.slice(0, 200),
     summaryKey: null,
     ...withRun,
     messageId: reply.id,
+    ...simulated,
   };
 }
 
@@ -1284,8 +1600,8 @@ export async function dueRoutines(deps: AppDeps): Promise<number> {
   let started = 0;
   for (const row of due) {
     const first = row.nextFireAt;
-    if (!first) continue;
-    const trigger = triggerOf(row);
+    const trigger = timedTrigger(triggersOf(row));
+    if (!first || !trigger) continue;
     const policy = policyOf(row);
     const anchor = anchorOf(row);
     const rule = trigger.kind === "schedule" ? seriesRule(trigger.rule, anchor) : null;
@@ -1302,7 +1618,12 @@ export async function dueRoutines(deps: AppDeps): Promise<number> {
       const [claimed] = await tx
         .update(routines)
         // Without a next time ("once", a series that ended), the routine turns itself off: nothing more to run.
-        .set({ nextFireAt: next, ...(next ? {} : { active: false, pausedReason: SERIES_ENDED }) })
+        .set({
+          nextFireAt: next,
+          ...(next || triggersOf(row).some((t) => !isTimed(t))
+            ? {}
+            : { active: false, pausedReason: SERIES_ENDED }),
+        })
         .where(
           and(eq(routines.id, row.id), sql`${routines.nextFireAt} = ${first.toISOString()}::timestamptz`),
         )
@@ -1369,7 +1690,85 @@ export async function dueRoutines(deps: AppDeps): Promise<number> {
   return started;
 }
 
-/** A workspace event that fires routines (only what people do). The event's id is the dedupe key. */
+/** What an event's filter looks at: who did it, the labels and the text (title and body). */
+export interface EventFacts {
+  author: ActorRef | null;
+  labels: string[];
+  text: string;
+}
+
+/** The most text a filter's expression runs over. */
+export const EVENT_MATCH_CHARS = 4000;
+
+/** The ceiling of one filter check in Postgres; past it, the event doesn't match. */
+export const EVENT_MATCH_TIMEOUT_MS = 500;
+
+/** Checks cut by the `statement_timeout` (the test proves the cut by this count, not by the clock). */
+export const eventMatchStats = { timeouts: 0 };
+
+const isQueryCanceled = (err: unknown) => {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === "57014" || e?.cause?.code === "57014";
+};
+
+/**
+ * The filter's expression runs in Postgres (`~*`), not in JavaScript: without a group reference or a lookaround,
+ * Postgres matches by automaton, without the exponential backtracking of `(a+)+$`. A group reference (`\1`) and a
+ * lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`) are refused before (`patternProblem`): a nested lookaround costs n⁴. The
+ * `statement_timeout` is the second lock, on real Postgres (PGlite doesn't apply it).
+ */
+async function textMatches(db: Db, pattern: string, text: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql.raw(`set local statement_timeout = ${EVENT_MATCH_TIMEOUT_MS}`));
+    const rows = (await tx.execute(
+      sql`select ${text.slice(0, EVENT_MATCH_CHARS)} ~* ${pattern} as m`,
+    )) as unknown as { rows?: { m: boolean }[] } | { m: boolean }[];
+    const list = Array.isArray(rows) ? rows : (rows.rows ?? []);
+    return list[0]?.m === true;
+  });
+}
+
+/** Whether the filter's expression can be used: null if so, otherwise the error's code. */
+export async function patternProblem(db: Db, pattern: string): Promise<string | null> {
+  if (/\\[1-9]|\\k</.test(pattern)) return "routine.pattern_backref";
+  if (/\(\?<?[=!]/.test(pattern)) return "routine.pattern_lookaround";
+  try {
+    await textMatches(db, pattern, "");
+    return null;
+  } catch {
+    return "routine.pattern_invalid";
+  }
+}
+
+/** Whether the event passes the trigger's filter: every condition present must match. */
+export async function eventMatches(db: Db, filter: RoutineEventFilter | undefined, facts: EventFacts) {
+  if (!filter) return true;
+  if (filter.authors?.length) {
+    const who = facts.author ? `${facts.author.type}:${facts.author.id}` : "";
+    if (!filter.authors.includes(who)) return false;
+  }
+  if (filter.labels?.length) {
+    const have = new Set(facts.labels.map((l) => l.toLowerCase()));
+    if (!filter.labels.some((l) => have.has(l.toLowerCase()))) return false;
+  }
+  if (filter.match) {
+    try {
+      if (!(await textMatches(db, filter.match, facts.text))) return false;
+    } catch (err) {
+      if (isQueryCanceled(err)) eventMatchStats.timeouts++;
+      log.warn("routine.match_failed", { err });
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * A workspace event that fires routines (only what people do). The event's id is the dedupe key. Each trigger's
+ * filter (author, label, expression) decides before anything is recorded, so an event that doesn't pass doesn't
+ * even wake the agent; and the channel the event comes from decides first which routines it may reach at all
+ * (`keptInChannel`), whatever their filters say.
+ */
 export async function fireRoutineEvent(
   deps: AppDeps,
   input: {
@@ -1379,8 +1778,11 @@ export async function fireRoutineEvent(
     context: string;
     /** The channel the context comes from: a private one or a DM keeps it among the people who read it. */
     channelId?: string | null;
+    /** What the filters look at; without it, no author, no labels and the context as the text. */
+    facts?: EventFacts;
   },
 ) {
+  const probe = JSON.stringify([{ kind: "event", event: input.event }]);
   const candidates = await deps.db
     .select()
     .from(routines)
@@ -1388,11 +1790,21 @@ export async function fireRoutineEvent(
       and(
         eq(routines.workspaceId, input.workspaceId),
         eq(routines.active, true),
-        sql`${routines.trigger}->>'kind' = 'event' and ${routines.trigger}->>'event' = ${input.event}`,
+        sql`((${routines.trigger}->>'kind' = 'event' and ${routines.trigger}->>'event' = ${input.event}) or ${routines.extraTriggers} @> ${probe}::jsonb)`,
       ),
     );
   const rows = await keptInChannel(deps.db, candidates, input.channelId ?? null);
+  const facts = input.facts ?? { author: null, labels: [], text: input.context };
   for (const row of rows) {
+    const mine = triggersOf(row).filter(
+      (t): t is Extract<RoutineTrigger, { kind: "event" }> => t.kind === "event" && t.event === input.event,
+    );
+    let pass = false;
+    for (const t of mine) {
+      pass = await eventMatches(deps.db, t.filter, facts);
+      if (pass) break;
+    }
+    if (!pass) continue;
     const reg = await registerFire(deps, row.id, {
       trigger: "event",
       key: `event:${input.event}:${input.eventId}`,
@@ -1439,4 +1851,287 @@ export async function canSeeRoutine(deps: AppDeps, me: WorkspaceMember, row: Rou
       channelId: target.channelId,
     });
   return target.kind === "file" || target.kind === "debate";
+}
+
+/**
+ * Turning on needs a next time: a "once" that already passed and a series that ended (`until`, `count`) would stay
+ * on without ever running. A routine without a timed trigger (event, email, webhook) has none.
+ */
+export function nextRunToActivate(list: RoutineTrigger[], now: Date, anchor: Date): Date | null {
+  const t = timedTrigger(list);
+  if (!t) return null;
+  const next = nextRunFor(t, now, anchor);
+  // E12: another trigger (event, email, webhook) still runs it, so it turns on without a next time.
+  if (!next && list.some((each) => !isTimed(each))) return null;
+  if (!next)
+    throw t.kind === "once"
+      ? new HttpError(400, "rule.past", "That time has passed", { code: "rule.past" })
+      : new HttpError(400, "rule.ended", "This schedule has no more runs", { code: "rule.ended" });
+  return next;
+}
+
+/** Creates the routine with its version 1 (`author` published it). */
+export async function insertRoutine(
+  deps: AppDeps,
+  values: {
+    workspaceId: string;
+    content: RoutineContent;
+    active: boolean;
+    createdBy: string;
+    author: ActorRef;
+  },
+): Promise<RoutineRow> {
+  const now = deps.now();
+  const { content } = values;
+  return deps.db.transaction(async (tx) => {
+    const [created] = await tx
+      .insert(routines)
+      .values({
+        id: newId("rtn"),
+        workspaceId: values.workspaceId,
+        name: content.name,
+        prompt: content.prompt,
+        agentId: content.agentId,
+        target: json(content.target),
+        ...splitTriggers(content.triggers),
+        policy: json(content.policy),
+        active: values.active,
+        nextFireAt: values.active ? nextRunToActivate(content.triggers, now, now) : null,
+        hookId: hasWebhook(content.triggers) ? newId("hook") : null,
+        version: 1,
+        createdBy: values.createdBy,
+        createdAt: now,
+      })
+      .returning();
+    if (!created) throw new Error("routine insert failed");
+    await tx.insert(routineVersions).values({
+      id: newId("rver"),
+      routineId: created.id,
+      n: 1,
+      content: json(content),
+      author: values.author,
+      createdAt: now,
+    });
+    return created;
+  });
+}
+
+export interface RoutineEdit {
+  content: RoutineContent;
+  active: boolean;
+  /** A person's explicit pause: no reason is left over (a fire recorded at the series' end doesn't run). */
+  paused?: boolean;
+  /** Different triggers were sent: the series starts again now (and so does the `count`). */
+  restart: boolean;
+  restoredFrom?: number | null;
+  clearDraft?: boolean;
+}
+
+/** Equal regardless of key order (Postgres' jsonb reorders what the screen sent). */
+const sameJson = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
+/** The same triggers as published: sending them again doesn't restart the series. */
+export const sameTriggers = (a: RoutineTrigger[], b: RoutineTrigger[]) => sameJson(a, b);
+
+/**
+ * E13: a draft kept over a newer version carries only the fields (each policy setting on its own) it changed from
+ * its base; the rest stay current.
+ */
+export function rebased(
+  base: RoutineContent,
+  draft: RoutineContent,
+  current: RoutineContent,
+): RoutineContent {
+  const fields = ["name", "prompt", "agentId", "target", "triggers"] as const;
+  const untouched = fields.filter((field) => sameJson(draft[field], base[field]));
+  const policy = { ...draft.policy };
+  for (const key of Object.keys(policy) as (keyof RoutinePolicy)[])
+    if (sameJson(draft.policy[key], base.policy[key])) Object.assign(policy, { [key]: current.policy[key] });
+  return { ...draft, ...Object.fromEntries(untouched.map((field) => [field, current[field]])), policy };
+}
+
+/**
+ * Saves an edit. Content that differs from the published one becomes a new version (`version` + 1, a row in
+ * `routine_versions`); the swap is conditioned on the version read, so two edits at once don't write the same
+ * version (the second gets 409 `routine.changed`). Turning on, off and the next time follow the usual rules.
+ */
+export async function saveRoutine(
+  deps: AppDeps,
+  row: RoutineRow,
+  edit: RoutineEdit,
+  author: ActorRef,
+): Promise<RoutineRow> {
+  const now = deps.now();
+  const before = contentOf(row);
+  const { content } = edit;
+  const changed = !sameJson(before, content);
+  const turnedOn = edit.active && !row.active;
+  const scheduleChanged = edit.restart || turnedOn;
+  const anchor = edit.restart ? now : anchorOf(row);
+  // Turning on again (or changing the time of one that is on) without a next time is an error, not a routine left
+  // on and stopped.
+  const nextFireAt = scheduleChanged && edit.active ? nextRunToActivate(content.triggers, now, anchor) : null;
+  const webhook = hasWebhook(content.triggers);
+  const version = changed ? row.version + 1 : row.version;
+  return deps.db.transaction(async (tx) => {
+    const [updated] = await tx
+      .update(routines)
+      .set({
+        name: content.name,
+        prompt: content.prompt,
+        agentId: content.agentId,
+        target: json(content.target),
+        ...splitTriggers(content.triggers),
+        policy: json(content.policy),
+        active: edit.active,
+        version,
+        ...(scheduleChanged ? { nextFireAt } : {}),
+        ...(edit.restart ? { scheduleFrom: anchor } : {}),
+        ...(edit.active ? {} : { nextFireAt: null }),
+        ...(turnedOn || edit.paused ? { pausedReason: null } : {}),
+        ...(webhook && !row.hookId ? { hookId: newId("hook") } : {}),
+        ...(webhook ? {} : { hookId: null, webhookSecret: null }),
+        // Another inbox or folder: the cursor starts again (the first check only marks the position).
+        ...(sameJson(emailTrigger(before.triggers), emailTrigger(content.triggers)) ? {} : { cursor: null }),
+        ...(edit.clearDraft ? { draft: null } : {}),
+      })
+      .where(and(eq(routines.id, row.id), eq(routines.version, row.version)))
+      .returning();
+    if (!updated)
+      throw new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
+    if (changed) {
+      // A routine from before versions: the version in effect goes into the history before the new one.
+      await tx
+        .insert(routineVersions)
+        .values({
+          id: newId("rver"),
+          routineId: row.id,
+          n: row.version,
+          content: json(before),
+          author: { type: "person", id: row.createdBy },
+          createdAt: row.createdAt,
+        })
+        .onConflictDoNothing();
+      await tx.insert(routineVersions).values({
+        id: newId("rver"),
+        routineId: row.id,
+        n: version,
+        content: json(content),
+        author,
+        restoredFrom: edit.restoredFrom ?? null,
+        createdAt: now,
+      });
+    }
+    return updated;
+  });
+}
+
+function versionContent(raw: Record<string, unknown>, routineId: string): RoutineContent {
+  const d = draftOf({ draft: { ...raw, updatedBy: "", updatedAt: "" } });
+  if (!d) throw new Error(`routine ${routineId} has an invalid version`);
+  const { updatedBy: _by, updatedAt: _at, baseVersion: _base, revision: _rev, ...content } = d;
+  return content;
+}
+
+/**
+ * A5 (pending card): an older version's or a draft's content is shown only to an editor who reads where it answers;
+ * other viewers see the version's number, author and date.
+ */
+export async function readsContent(
+  deps: AppDeps,
+  viewer: WorkspaceMember,
+  row: RoutineRow,
+  target: RoutineTarget,
+) {
+  return canEditRoutine(viewer, row) && canSeeRoutine(deps, viewer, { ...row, target: json(target) });
+}
+
+/** The versions, newest first (a routine from before versions shows the one in effect). */
+export async function versionsOf(db: Db, row: RoutineRow): Promise<RoutineVersion[]> {
+  const rows = await db
+    .select()
+    .from(routineVersions)
+    .where(eq(routineVersions.routineId, row.id))
+    .orderBy(desc(routineVersions.n))
+    .limit(100);
+  const list: RoutineVersion[] = rows.map((v) => ({
+    n: v.n,
+    content: versionContent(v.content, row.id),
+    author: v.author,
+    restoredFrom: v.restoredFrom,
+    createdAt: v.createdAt.toISOString(),
+  }));
+  if (!list.some((v) => v.n === row.version))
+    list.unshift({
+      n: row.version,
+      content: contentOf(row),
+      author: { type: "person", id: row.createdBy },
+      restoredFrom: null,
+      createdAt: row.createdAt.toISOString(),
+    });
+  return list;
+}
+
+/** One version at any age, as the list shows it: the editor names a stale draft's conflicts against its base (E13). */
+export async function listedVersionOf(db: Db, row: RoutineRow, n: number): Promise<RoutineVersion> {
+  const [v] = await db
+    .select()
+    .from(routineVersions)
+    .where(and(eq(routineVersions.routineId, row.id), eq(routineVersions.n, n)));
+  if (v)
+    return {
+      n: v.n,
+      author: v.author,
+      restoredFrom: v.restoredFrom,
+      content: versionContent(v.content, row.id),
+      createdAt: v.createdAt.toISOString(),
+    };
+  // A current version saved before versions were stored is the one the list makes up first.
+  const [current] = n === row.version ? await versionsOf(db, row) : [];
+  if (current) return current;
+  throw notFound("Version not found");
+}
+
+export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<RoutineContent> {
+  if (n === row.version) return contentOf(row);
+  const [v] = await db
+    .select()
+    .from(routineVersions)
+    .where(and(eq(routineVersions.routineId, row.id), eq(routineVersions.n, n)));
+  if (!v) throw notFound("Version not found");
+  return versionContent(v.content, row.id);
+}
+
+/** Saves the draft over `baseVersion` when the screen sent the version it is on, else over the draft's base. */
+export async function saveDraft(
+  deps: AppDeps,
+  row: RoutineRow,
+  content: RoutineContent,
+  userId: string,
+  baseVersion?: number,
+) {
+  const draft: RoutineDraft = {
+    ...content,
+    baseVersion: baseVersion ?? draftOf(row)?.baseVersion ?? row.version,
+    revision: newId("rdr"),
+    updatedBy: userId,
+    updatedAt: deps.now().toISOString(),
+  };
+  const [updated] = await deps.db
+    .update(routines)
+    .set({ draft: json(draft) })
+    .where(eq(routines.id, row.id))
+    .returning();
+  if (!updated) throw notFound("Routine not found");
+  return updated;
+}
+
+/** Who asked for a test run (`by`, saved with the fire); its sample goes to their DM with the agent (A6). */
+function testerOf(row: RoutineRow, vars: Record<string, string | number> | null | undefined): string {
+  return typeof vars?.by === "string" ? vars.by : row.createdBy;
+}
+
+/** A run's summary variables without what the fire kept for itself (the tested content and version, who tested). */
+function publicVars(vars: Record<string, string | number>): Record<string, string | number> {
+  const { content: _content, version: _version, by: _by, ...rest } = vars;
+  return rest;
 }

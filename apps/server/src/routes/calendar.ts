@@ -47,7 +47,8 @@ import {
   ruleSchema,
   seriesRule,
   targetOf,
-  triggerOf,
+  timedTrigger,
+  triggersOf,
 } from "../routines";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -196,16 +197,17 @@ async function lockedEvent(tx: Tx, row: EventRow): Promise<EventRow> {
  * target can't be read is left out of the calendar (and logged) instead of failing the whole range.
  */
 function routineTimes(r: RoutineRow, from: Date, to: Date): { times: Date[]; target: RoutineTarget } | null {
-  let trigger: ReturnType<typeof triggerOf>;
+  let trigger: ReturnType<typeof timedTrigger>;
   let target: RoutineTarget;
   try {
-    trigger = triggerOf(r);
+    // A routine with many triggers has at most one timed one, wherever it is in the list.
+    trigger = timedTrigger(triggersOf(r));
     target = targetOf(r);
   } catch {
     log.warn("calendar.routine_unreadable", { routineId: r.id });
     return null;
   }
-  if (trigger.kind === "schedule") {
+  if (trigger?.kind === "schedule") {
     const anchor = anchorOf(r);
     const times = occurrences(seriesRule(trigger.rule, anchor), {
       from,
@@ -215,7 +217,7 @@ function routineTimes(r: RoutineRow, from: Date, to: Date): { times: Date[]; tar
     });
     return { times, target };
   }
-  if (trigger.kind === "once") {
+  if (trigger?.kind === "once") {
     const at = new Date(trigger.at);
     return { times: at >= from && at < to ? [at] : [], target };
   }
