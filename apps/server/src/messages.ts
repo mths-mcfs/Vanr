@@ -233,6 +233,26 @@ export async function actionsFor(db: Db, messageIds: string[]): Promise<Map<stri
   return out;
 }
 
+/**
+ * Of these runs, the draft runs still closed to everyone but their requester (`publishedDraftRuns`): run → requester.
+ * No message, step or receipt names one.
+ */
+async function closedDraftRuns(db: Db, ids: string[]): Promise<Map<string, string | null>> {
+  const runIds = [...new Set(ids)];
+  if (runIds.length === 0) return new Map();
+  const rows = await db
+    .select({ id: schema.runs.id, requester: schema.runs.draftForUserId })
+    .from(schema.runs)
+    .where(
+      and(
+        inArray(schema.runs.id, runIds),
+        isNotNull(schema.runs.draftForUserId),
+        notInArray(schema.runs.id, publishedDraftRuns(db)),
+      ),
+    );
+  return new Map(rows.map((r) => [r.id, r.requester]));
+}
+
 /** Receipts: agents that saw it (routed), claimed it, handled it or could not answer. */
 export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<string, MessageReceipts>> {
   const out = new Map<string, MessageReceipts>();
@@ -243,23 +263,10 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     .where(inArray(messageDispatches.messageId, messageIds))
     .orderBy(asc(messageDispatches.at));
   // A draft run's outcome is the requester's until its drafts are posted, and stays theirs after a discard: its
-  // id and "answered" would tell everyone a hidden run exists and what it did. Hidden run → its requester.
-  const runIds = [...new Set(rows.flatMap((r) => (r.state === "handled" && r.runId ? [r.runId] : [])))];
-  const hidden = new Map(
-    runIds.length === 0
-      ? []
-      : (
-          await db
-            .select({ id: schema.runs.id, requester: schema.runs.draftForUserId })
-            .from(schema.runs)
-            .where(
-              and(
-                inArray(schema.runs.id, runIds),
-                isNotNull(schema.runs.draftForUserId),
-                notInArray(schema.runs.id, publishedDraftRuns(db)),
-              ),
-            )
-        ).map((r) => [r.id, r.requester]),
+  // id and "answered" would tell everyone a hidden run exists and what it did.
+  const hidden = await closedDraftRuns(
+    db,
+    rows.flatMap((r) => (r.state === "handled" && r.runId ? [r.runId] : [])),
   );
   const authors = new Map(
     hidden.size === 0
@@ -374,13 +381,17 @@ export async function republishMessage(deps: AppDeps, messageId: string) {
 /** Messages in the API format, with reactions, memories and receipts; their tokens only for `seesSpend`. */
 export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Promise<Message[]> {
   const ids = rows.map((r) => r.id);
-  const [reactions, mems, receipts, actions, gone, unquoted] = await Promise.all([
+  const [reactions, mems, receipts, actions, gone, unquoted, closed] = await Promise.all([
     reactionsFor(db, ids),
     memoriesFor(db, ids),
     receiptsFor(db, ids),
     actionsFor(db, ids),
     goneFiles(db, rows),
     retractedQuotes(db, rows),
+    closedDraftRuns(
+      db,
+      rows.flatMap((r) => (r.runId ? [r.runId] : [])),
+    ),
   ]);
   return rows.map((r) => {
     let message = toMessage(r, {
@@ -390,6 +401,8 @@ export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Pr
       actions: actions.get(r.id),
       seesSpend,
     });
+    // A posted draft whose run is still closed (a sibling draft pending, discarded or edited) names no run.
+    if (message.runId && closed.has(message.runId)) message = { ...message, runId: null };
     const quote = message.meta.replyTo;
     if (quote && unquoted.has(quote.messageId))
       message = { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
@@ -660,6 +673,8 @@ function settlePost(
     }
     const author = { type: row.authorKind, id: row.authorId };
     await reindex(deps, { kind: "message", id: row.id });
+    if (message.runId && metaOf(row).draft && (await closedDraftRuns(deps.db, [message.runId])).size > 0)
+      message = { ...message, runId: null };
     deps.hub.toChannel(channel.id, { type: "message.posted", message });
     if (!row.threadId) await announceUnread(deps, channel.id, author);
     if (root) await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });

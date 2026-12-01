@@ -2101,6 +2101,37 @@ describe("the agent's private draft", () => {
   );
 
   test(
+    "a run with two drafts, one edited before its post, is named by neither posted message",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      await betoSocket.subscribe(general);
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} tell a long story about kilns`, clientId: "ed1" });
+      await model.begun;
+      const [run] = await runsOf(ana, w, lia.id);
+      await post(ana, w, general, { body: `@${lia.handle} and the cooling time?`, clientId: "ed2" });
+      model.release();
+      await done();
+      const [one, two] = await drafts(ana, w, general);
+      // One edited: the run stays Ana's. The unedited sibling, posted after it, names no run either.
+      await ok(call(ana, "POST", `${w}/drafts/${one?.id}/post`, { body: "A short story." }));
+      const sibling = await ok<Message>(call(ana, "POST", `${w}/drafts/${two?.id}/post`, {}));
+      const frame = await eventFor(
+        betoSocket,
+        "message.posted",
+        (e) => (e.message as Message).id === sibling.id,
+      );
+      expect((frame.message as Message).runId).toBeNull();
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
+      expect(JSON.stringify(await list(beto, w, general))).not.toContain(String(run?.id));
+      betoSocket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "the draft doesn't leak through a card or the runs list",
     async () => {
       const { workspaceId, w, general, ana, beto, lia } = await team();
