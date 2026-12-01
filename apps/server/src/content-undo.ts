@@ -5,11 +5,11 @@
 // Every undoer runs inside the undo's transaction (`deps.db` is that transaction, see `applyUndo` in control.ts)
 // and locks the content's row before it compares: a person's edit that lands meanwhile waits for the undo to
 // commit (and then wins), or committed first and the undo sees it and declines. Nothing a person wrote is lost.
-import type { ActorRef } from "@vanr/contract";
+import { type ActorRef, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { canSeeEvent, eventSnapshot, publishEvent, recordChange } from "./calendar";
+import { canSeeEvent, eventSnapshot, isPersonIn, publishEvent, recordChange } from "./calendar";
 import type { AppDeps } from "./context";
 import type { ActionRow, Undoer } from "./control";
 import { isUniqueViolation } from "./db-errors";
@@ -41,6 +41,7 @@ const {
   routines,
   calendarEntries,
   calendarEntryChanges,
+  members,
 } = schema;
 
 const changed = (message: string) => new HttpError(409, "action.changed_since", message);
@@ -259,12 +260,13 @@ const savedComment = z.object({
   createdAt: z.string(),
 });
 
-const EVENT_FIELDS = ["title", "start", "end", "location"] as const;
+const EVENT_FIELDS = ["title", "start", "end", "location", "allDay"] as const;
 const eventSide = z.object({
   title: z.string(),
   start: z.string(),
   end: z.string(),
   location: z.string().nullable().optional(),
+  allDay: z.boolean().optional(),
 });
 
 /**
@@ -284,6 +286,17 @@ async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, dir
     .for("no key update");
   if (!event) throw gone("The event no longer exists");
   if (!canSeeEvent(event, { userId: actorUserId })) throw notFound("Event not found");
+  // Putting the event back is a change to it: only who may change it now (it created it, takes part, or sets the
+  // workspace up) does it.
+  const [member] = await deps.db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, event.workspaceId), eq(members.userId, actorUserId)));
+  const editor =
+    (event.createdBy.type === "person" && event.createdBy.id === actorUserId) ||
+    isPersonIn(event.participants, actorUserId) ||
+    (member !== undefined && can(member.role, "configure"));
+  if (!editor) throw forbidden("Only who created the event, its participants or an admin can change it");
   const before = eventSide.parse(change.before);
   const after = eventSide.parse(change.after);
   const [from, to] = direction === "undo" ? [after, before] : [before, after];

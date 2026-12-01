@@ -20,7 +20,11 @@ const EnvSchema = z.object({
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),
   /** The https address Google calls for the calendar's push; without it, PUBLIC_URL when it is https. */
-  GOOGLE_PUSH_URL: z.string().url().optional(),
+  GOOGLE_PUSH_URL: z
+    .string()
+    .url()
+    .refine((v) => v.startsWith("https://"), "GOOGLE_PUSH_URL must be https")
+    .optional(),
   /** Required in production (`file` writes to DATA_DIR/mail: a deliberate choice). Outside it, defaults to `file`. */
   MAIL_PROVIDER: z.enum(["file", "resend"]).optional(),
   RESEND_API_KEY: z.string().optional(),

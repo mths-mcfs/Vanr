@@ -651,6 +651,7 @@ async function fireChannel(
   db: Db,
   published: RoutineRow,
   fire?: Pick<Fire, "trigger" | "params">,
+  { open = true }: { open?: boolean } = {},
 ): Promise<string | null> {
   const test = fire?.trigger === "test";
   const tested = test ? fire?.params?.content : undefined;
@@ -668,7 +669,7 @@ async function fireChannel(
       .select({ archivedAt: agents.archivedAt })
       .from(agents)
       .where(eq(agents.id, row.agentId));
-    return !agent || agent.archivedAt ? existingDm(db, dm) : openDm(db, dm);
+    return !open || !agent || agent.archivedAt ? existingDm(db, dm) : openDm(db, dm);
   }
   return null;
 }
@@ -746,7 +747,8 @@ export async function skipRun(deps: AppDeps, row: RoutineRow, at: Date, by: stri
       summaryKey: "routines.run.userSkipped",
       summaryVars: { name: by },
       finishedAt: at,
-      channelId: await fireChannel(deps.db, row),
+      // A run that won't happen doesn't open a conversation: only one that exists keeps it.
+      channelId: await fireChannel(deps.db, row, undefined, { open: false }),
     })
     .onConflictDoNothing();
   const [slot] = await deps.db

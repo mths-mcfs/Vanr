@@ -151,6 +151,47 @@ describe("a channel", () => {
     expect(within(log).queryByText("Draft-only instruction") === null).toBe(true);
   });
 
+  test("an agent's proposal confirmed before it had options still shows its booked time; a reader who isn't in it can't pick", async () => {
+    const server = newServer();
+    const [sync] = server.work.proposals;
+    if (sync !== undefined)
+      server.work.proposals.push(
+        {
+          ...sync,
+          id: "prp_old",
+          title: "Old booking",
+          options: [],
+          status: "confirmed",
+          chosen: null,
+          channelId: "ch_general",
+        },
+        { ...sync, id: "prp_new", title: "New booking", channelId: "ch_general" },
+      );
+    await open("/channel/ch_general", "usr_iris", server);
+    const log = await screen.findByRole("log", { name: "Messages" });
+    await act(async () => {
+      for (const id of ["prp_old", "prp_new"])
+        server.emit(
+          WS,
+          {
+            type: "message.posted",
+            message: message({
+              id: `msg_${id}`,
+              body: "",
+              author: { type: "agent", id: "agt_scout" },
+              meta: { calendarProposal: { proposalId: id } },
+            }),
+          },
+          "ch_general",
+        );
+    });
+    const old = within(await within(log).findByRole("article", { name: "Old booking" }));
+    expect(old.getByText(/^On the calendar: /)).toBeDefined();
+    const fresh = within(await within(log).findByRole("article", { name: "New booking" }));
+    expect(fresh.getByText("Only the people invited pick a time.")).toBeDefined();
+    expect(fresh.queryByRole("button", { name: /^Pick |Add to calendar/ }) === null).toBe(true);
+  });
+
   test("text that is only spaces is not sent", async () => {
     const app = await open("/channel/ch_general");
     const field = await screen.findByRole("textbox", { name: "Write in #general" });

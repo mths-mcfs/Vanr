@@ -765,6 +765,21 @@ describe("time zones and limits", () => {
       });
       const moved = await update(ana, workspaceId, single.id, { start: "2026-11-01T04:00:00Z" });
       expect(moved.end).toBe("2026-11-02T05:00:00.000Z");
+      // A whole-day series moved from an occurrence across that day: it moves by local days, at midnight.
+      const daily = await create(ana, workspaceId, {
+        title: "Shifted",
+        allDay: true,
+        timezone: tz,
+        start: "2026-10-28T04:00:00Z",
+        end: "2026-10-29T04:00:00Z",
+        rule: { freq: "daily", count: 3, timezone: tz },
+      });
+      const shifted = await update(ana, workspaceId, daily.id, {
+        scope: "all",
+        instanceStart: "2026-10-29T04:00:00Z",
+        start: "2026-11-02T05:00:00Z",
+      });
+      expect([shifted.start, shifted.end]).toEqual(["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"]);
 
       // A daily 09:00 in New York moved to UTC without a rule: it is 13:00Z every day, also after 1 November.
       const ny = await create(ana, workspaceId, {

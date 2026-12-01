@@ -500,7 +500,8 @@ export const calendarIcsFeeds = pgTable(
   },
   (t) => [
     uniqueIndex("calendar_ics_feeds_token_uq").on(t.tokenHash),
-    index("calendar_ics_feeds_user_idx").on(t.workspaceId, t.userId),
+    // One live address per person: a second creation at the same time fails instead of leaving two.
+    uniqueIndex("calendar_ics_feeds_live_uq").on(t.workspaceId, t.userId).where(sql`revoked_at is null`),
   ],
 );
 

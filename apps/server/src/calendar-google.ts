@@ -16,7 +16,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, zonedTime } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, eq, inArray, isNull, lt, ne, or } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   type EventRow,
@@ -40,6 +40,9 @@ import {
 import { log } from "./logger";
 
 const { googleCalendarConnections, googleCalendarPairs, calendarEntries, members } = schema;
+
+/** The connection's person is still in its workspace: one who left stops syncing, in or out. */
+const stillMember = sql`exists (select 1 from ${members} where ${members.workspaceId} = ${googleCalendarConnections.workspaceId} and ${members.userId} = ${googleCalendarConnections.userId})`;
 type Conn = typeof googleCalendarConnections.$inferSelect;
 type Pair = typeof googleCalendarPairs.$inferSelect;
 
@@ -354,6 +357,7 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
         eq(googleCalendarConnections.id, id),
         or(isNull(googleCalendarConnections.syncingUntil), lt(googleCalendarConnections.syncingUntil, now)),
         or(isNull(googleCalendarConnections.error), ne(googleCalendarConnections.error, RECONNECT)),
+        stillMember,
       ),
     )
     .returning();
@@ -418,6 +422,7 @@ export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
       and(
         or(isNull(googleCalendarConnections.error), ne(googleCalendarConnections.error, RECONNECT)),
         or(isNull(googleCalendarConnections.syncingUntil), lt(googleCalendarConnections.syncingUntil, now)),
+        stillMember,
         or(
           eq(googleCalendarConnections.dirty, true),
           isNull(googleCalendarConnections.syncedAt),
@@ -535,11 +540,17 @@ function rowFields(c: Content, timezone: string) {
 }
 
 /** An event of the person alone: they created it, nobody else takes part and it isn't a series. Deleting or editing the copy on Google counts here. */
-const ownedBy = (row: EventRow, userId: string) =>
-  row.createdBy.type === "person" &&
-  row.createdBy.id === userId &&
-  !row.rule &&
-  row.participants.every((p) => p.type !== "person" || p.id === userId);
+/** The person's own event: theirs, single, and with them as its only person (one with nobody is the workspace's). */
+const ownedBy = (row: EventRow, userId: string) => {
+  const people = row.participants.filter((p) => p.type === "person");
+  return (
+    row.createdBy.type === "person" &&
+    row.createdBy.id === userId &&
+    !row.rule &&
+    people.length > 0 &&
+    people.every((p) => p.id === userId)
+  );
+};
 
 // ---- from Google to here ----
 

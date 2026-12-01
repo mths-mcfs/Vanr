@@ -6,7 +6,7 @@
 import type { CalendarRange, RoutineTarget } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { occurrences } from "@vanr/engine/recurrence";
-import { and, eq, gte, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
 import { seesSpend } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { estimateRoutine, recentRoutineCosts } from "./estimates";
@@ -229,8 +229,11 @@ export async function sessionSlots(
         eq(issueSessions.workspaceId, me.workspaceId),
         visibleIssuesSql(me),
         inArray(issueSessions.state, [...OPEN_SESSIONS]),
+        // The latest news is never before the row's own change: a session changed after `to` is out of range.
+        lt(issueSessions.updatedAt, to),
       ),
     )
+    .orderBy(desc(issueSessions.updatedAt))
     .limit(200);
   const list = await toSessions(
     deps,

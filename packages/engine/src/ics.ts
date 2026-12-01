@@ -117,6 +117,8 @@ export function ruleFromRrule(value: string, start: Date, tz: string): Recurrenc
   for (const k of parts.keys()) if (!SUPPORTED.has(k)) return null;
   const freq = FREQS[parts.get("FREQ") ?? ""];
   if (!freq) return null;
+  // The engine repeats whole minutes: a start with seconds stays a single event.
+  if (start.getTime() % 60_000 !== 0) return null;
   const rule: RecurrenceRule = { freq, timezone: tz, start: start.toISOString() };
   const interval = Number(parts.get("INTERVAL") ?? 1);
   if (!Number.isInteger(interval) || interval < 1) return null;
@@ -148,6 +150,9 @@ export function ruleFromRrule(value: string, start: Date, tz: string): Recurrenc
     if (positions.size && days.length > 1) return null;
     rule.weekdays = days;
     if (positions.size) rule.bySetPos = [...positions];
+    // The engine's weeks start on Monday; another WKST changes which days fall in an every-other week.
+    const wkst = parts.get("WKST");
+    if (wkst && wkst !== "MO" && freq === "weekly" && interval > 1 && days.length > 1) return null;
   }
   const nums = (key: string, min: number, max: number) => {
     const raw = parts.get(key);
@@ -216,7 +221,8 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
         ? 86_400_000
         : 0;
   if (!Number.isFinite(durationMs) || durationMs < 0) durationMs = 0;
-  const tz = tzOf(dtstart, fallbackTz);
+  // A UTC start ("...Z") repeats in UTC; a TZID one in its zone; a floating one in the reader's.
+  const tz = /Z$/i.test(dtstart.value.trim()) ? "UTC" : tzOf(dtstart, fallbackTz);
   const rrule = get("RRULE");
   const exdates = new Set<number>();
   for (const p of list.filter((x) => x.name === "EXDATE"))
@@ -283,7 +289,9 @@ export function busyFromIcs(
     }
     const skip = overridden.get(e.uid);
     const from = new Date(range.from.getTime() - e.durationMs);
-    for (const at of occurrences(e.rule, { from, to: range.to, limit, anchor: e.start.at, budget })) {
+    // Occurrences taken out don't use up the limit of the ones that stay.
+    const room = limit + e.exdates.size + (skip?.size ?? 0);
+    for (const at of occurrences(e.rule, { from, to: range.to, limit: room, anchor: e.start.at, budget })) {
       const t = at.getTime();
       if (e.exdates.has(t) || skip?.has(t)) continue;
       push(t, e.durationMs);

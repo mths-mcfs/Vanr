@@ -683,7 +683,9 @@ export function registerRoutines(app: Hono<AppEnv>) {
     if (!runsAt(row, at))
       throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
     if (input.skip) await skipRun(deps, row, at, c.get("user")?.name ?? me.handle);
-    else await unskipRuns(deps, row.id, at);
+    else if ((await unskipRuns(deps, row.id, at)) === 0 && at <= deps.now())
+      // The time came while the request ran: the skip is history now.
+      throw new HttpError(400, "routine.skip_past", "That time has already passed");
     return c.json({ at: at.toISOString(), skipped: input.skip });
   });
 

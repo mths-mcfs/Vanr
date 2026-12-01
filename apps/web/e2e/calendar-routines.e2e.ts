@@ -127,7 +127,15 @@ test.describe("the calendar", () => {
     expect((await api.post(`${base}/routines/${routineId}/run`, { data: {} })).ok()).toBe(true);
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agentId}`);
-    await expect(page.getByText(/bluebird note/).first()).toBeVisible({ timeout: 60_000 });
+    // The agent's own answer, not the routine's prompt: only a message the agent wrote counts.
+    await expect(
+      page
+        .locator('article[data-author="agent"]')
+        .getByText(/bluebird note/)
+        .first(),
+    ).toBeVisible({
+      timeout: 60_000,
+    });
 
     // Its next run is on the calendar: skipped from there, it shows struck through.
     await page.goto(`/workspace/${owner.workspace.id}/calendar`);

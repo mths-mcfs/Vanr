@@ -12,6 +12,7 @@ import { z } from "zod";
 import { agentInWorkspace } from "../agents";
 import {
   busyOf,
+  eventEnd,
   eventFor,
   eventsInRange,
   expand,
@@ -830,7 +831,8 @@ const findFreeTime = defineStored({
     for (const b of await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to))
       busy.push([b.start.getTime(), b.end.getTime()]);
     const slots: string[] = [];
-    const step = 30 * 60_000;
+    // Every zone's offset is a multiple of 15 minutes: a 15-minute grid in UTC holds each local :00 and :30.
+    const step = 15 * 60_000;
     const len = input.durationMinutes * 60_000;
     let t = Math.ceil(from.getTime() / step) * step;
     while (t + len <= to.getTime() && slots.length < 8) {
@@ -844,6 +846,7 @@ const findFreeTime = defineStored({
       const inHours =
         day >= 1 &&
         day <= 5 &&
+        p.mm % 30 === 0 &&
         minutes >= WORK_START &&
         q.d === p.d &&
         endMinutes <= WORK_END &&
@@ -950,19 +953,22 @@ const updateEvent = defineStored({
   async run(ctx, input) {
     const me = await asRequester(ctx);
     const { db } = ctx.deps;
-    const row = await domain(eventFor(db, me, input.eventId));
-    await domain(Promise.resolve().then(() => requireEditor(row, me)));
-    if (ruleOf(row)) throw new ToolInputError("This event repeats: ask the person to change the series");
-    const start = input.start ? new Date(input.start) : row.start;
-    const end = input.end
-      ? new Date(input.end)
-      : input.start
-        ? new Date(start.getTime() + (row.end.getTime() - row.start.getTime()))
-        : row.end;
-    if (end <= start) throw new ToolInputError("The event must end after it starts");
-    if ((input.start || input.end) && start < ctx.deps.now())
-      throw new ToolInputError("That time is in the past: pick a future time");
+    const seen = await domain(eventFor(db, me, input.eventId));
     const updated = await db.transaction(async (tx) => {
+      // The event is read again under its lock: the change and its history start from what it is now.
+      const [row] = await tx
+        .select()
+        .from(calendarEntries)
+        .where(eq(calendarEntries.id, seen.id))
+        .for("update");
+      if (!row) throw new ToolInputError("Event not found");
+      await domain(Promise.resolve().then(() => requireEditor(row, me)));
+      if (ruleOf(row)) throw new ToolInputError("This event repeats: ask the person to change the series");
+      const start = input.start ? new Date(input.start) : row.start;
+      const end = input.end ? new Date(input.end) : input.start ? eventEnd(row, start) : row.end;
+      if (end <= start) throw new ToolInputError("The event must end after it starts");
+      if ((input.start || input.end) && start < ctx.deps.now())
+        throw new ToolInputError("That time is in the past: pick a future time");
       const [saved] = await tx
         .update(calendarEntries)
         .set({
@@ -1008,11 +1014,13 @@ const updateEvent = defineStored({
         workspaceId: ctx.workspaceId,
         userId,
         kind: "calendar_change",
-        groupKey: `calendar_change:${row.id}`,
+        groupKey: `calendar_change:${updated.id}`,
         actor: self(ctx),
-        source: { calendarEventId: row.id, label: updated.title },
+        source: { calendarEventId: updated.id, label: updated.title },
         latest: { title: updated.title, start: updated.start.toISOString() },
-      });
+      }).catch((err: unknown) =>
+        log.warn("calendar.change_notify_failed", { eventId: updated.id, userId, err }),
+      );
     const tz = await timezoneOf(db, ctx.workspaceId, me.userId);
     return `Updated "${updated.title}": ${localLabel(updated.start, tz)} → ${localLabel(updated.end, tz)} ${tz}. The person can undo it.`;
   },

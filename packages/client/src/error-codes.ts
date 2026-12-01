@@ -77,6 +77,7 @@ export const SERVER_ERROR_CODES = [
   "browser.intervention_not_taken",
   "browser.no_environment",
   "browser_not_running",
+  "calendar.changed_since",
   "calendar.end_before_start",
   "calendar.google_state",
   "calendar.google_unconfigured",

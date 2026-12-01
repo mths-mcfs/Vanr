@@ -292,7 +292,8 @@ function useMove(workspaceId: string) {
               altText: t("cal.undoMove"),
               onAction: () =>
                 update.mutate(
-                  { workspaceId, eventId: event.id, body: back },
+                  // Only while it is still where this move put it: a later move by someone else stays.
+                  { workspaceId, eventId: event.id, body: { ...back, ifStart: to.start } },
                   { onSuccess: () => outcome.done(t("cal.movedBack", { title: event.title })) },
                 ),
             },
@@ -332,7 +333,17 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
   const [over, setOver] = useState<string | null>(null);
   const dayName = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
   const weekday = new Intl.DateTimeFormat(locale, { weekday: "short" });
-  const canDrag = (event: CalendarEvent) => draggable(event) && mayEdit(event);
+  // The same moves in both parts: an event an agent made moves too, for whoever may change it.
+  const drag = {
+    can: (event: CalendarEvent) => draggable(event) && mayEdit(event),
+    start: (event: CalendarEvent) => {
+      dragged.current = event;
+    },
+    end: () => {
+      dragged.current = null;
+      setOver(null);
+    },
+  };
   return (
     <div className="work-week">
       {days.map((day) => {
@@ -381,16 +392,7 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
               tones={tones}
               onOpen={onOpen}
               onRun={onRun}
-              drag={{
-                can: canDrag,
-                start: (event) => {
-                  dragged.current = event;
-                },
-                end: () => {
-                  dragged.current = null;
-                  setOver(null);
-                },
-              }}
+              drag={drag}
             />
             {agents.length > 0 && (
               <div className="work-day__agents">
@@ -401,6 +403,7 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
                   tones={tones}
                   onOpen={onOpen}
                   onRun={onRun}
+                  drag={drag}
                 />
               </div>
             )}

@@ -1,5 +1,5 @@
 {
-  "id": "7871ad14-c8cc-4ee3-af30-a6aaa90125a2",
+  "id": "1925319c-5b9c-4fe6-bec1-25058bf22c9e",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -13786,8 +13786,8 @@
           "method": "btree",
           "with": {}
         },
-        "calendar_ics_feeds_user_idx": {
-          "name": "calendar_ics_feeds_user_idx",
+        "calendar_ics_feeds_live_uq": {
+          "name": "calendar_ics_feeds_live_uq",
           "columns": [
             {
               "expression": "workspace_id",
@@ -13802,7 +13802,8 @@
               "nulls": "last"
             }
           ],
-          "isUnique": false,
+          "isUnique": true,
+          "where": "revoked_at is null",
           "concurrently": false,
           "method": "btree",
           "with": {}

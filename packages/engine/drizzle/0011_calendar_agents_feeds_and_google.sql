@@ -83,7 +83,7 @@ ALTER TABLE "outside_busy_times" ADD CONSTRAINT "outside_busy_times_workspace_id
 ALTER TABLE "outside_calendars" ADD CONSTRAINT "outside_calendars_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "calendar_entry_changes_entry_idx" ON "calendar_entry_changes" USING btree ("entry_id","at");--> statement-breakpoint
 CREATE UNIQUE INDEX "calendar_ics_feeds_token_uq" ON "calendar_ics_feeds" USING btree ("token_hash");--> statement-breakpoint
-CREATE INDEX "calendar_ics_feeds_user_idx" ON "calendar_ics_feeds" USING btree ("workspace_id","user_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "calendar_ics_feeds_live_uq" ON "calendar_ics_feeds" USING btree ("workspace_id","user_id") WHERE revoked_at is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "google_calendar_connections_user_uq" ON "google_calendar_connections" USING btree ("workspace_id","user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "google_calendar_connections_channel_uq" ON "google_calendar_connections" USING btree ("channel_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "google_calendar_pairs_entry_uq" ON "google_calendar_pairs" USING btree ("connection_id","entry_id","occurrence");--> statement-breakpoint

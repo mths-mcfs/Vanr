@@ -307,6 +307,14 @@ describe("the estimated cost of each future run and “skip this one”", () => 
       jumpTo("2026-11-03T13:00:30Z");
       await tick();
       expect((await executionsOf(r.id)).map((x) => x.status)).toEqual(["skipped", "ok"]);
+
+      // A run that would open Ana's direct conversation with the agent doesn't open it just to be skipped.
+      const note = await routine(t, "Note", { kind: "dm" });
+      const dms = async () =>
+        (await server.deps.db.select().from(schema.channels).where(eq(schema.channels.kind, "dm"))).length;
+      const before = await dms();
+      ok(await skip(t, t.ana, note.id, "2026-11-04T13:00:00.000Z", true));
+      expect(await dms()).toBe(before);
     },
     SERVER_TEST_MS,
   );

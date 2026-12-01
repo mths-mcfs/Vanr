@@ -4,7 +4,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarEvent, CalendarRange, GoogleCalendarStatus } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { googleSweep, syncGoogle } from "../src/calendar-google";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -43,6 +43,8 @@ class FakeGoogle {
   email = "ana@gmail.test";
   access = "";
   refreshFails = false;
+  /** What the person allowed on the consent screen. */
+  granted = "openid email https://www.googleapis.com/auth/calendar.events";
   /** The next list with a `syncToken` answers 410. */
   gone = false;
   watches: { id: string; token: string; address: string }[] = [];
@@ -58,6 +60,7 @@ class FakeGoogle {
     this.events.clear();
     this.email = email;
     this.refreshFails = false;
+    this.granted = "openid email https://www.googleapis.com/auth/calendar.events";
     this.gone = false;
     this.watches = [];
     this.stops = [];
@@ -98,6 +101,7 @@ class FakeGoogle {
             refresh_token: `rt-${this.n}`,
             expires_in: 3600,
             id_token: idToken(this.email),
+            scope: this.granted,
           });
         }
         this.refreshes++;
@@ -314,6 +318,15 @@ describe("Google Calendar both ways", () => {
       `${raw.slice(0, mid)}${raw[mid] === "A" ? "B" : "A"}${raw.slice(mid + 1)}`,
     );
 
+    // Signed in but the calendar left unticked: no connection.
+    google.granted = "openid email";
+    const partial = await callback(ana, `code=good-code&state=${state}`);
+    expect(partial.headers.get("location")).toBe(
+      `${server.deps.config.publicUrl}/workspace/${workspaceId}/calendar?google=failed`,
+    );
+    expect(await status(ana, w)).toMatchObject({ email: null });
+    google.granted = "openid email https://www.googleapis.com/auth/calendar.events";
+
     // Attack: Ana's consent link sent to Beto doesn't link Beto's calendar to Ana's account.
     const stolen = await callback(beto, `code=good-code&state=${state}`);
     expect(stolen.status).toBe(400);
@@ -422,6 +435,16 @@ describe("Google Calendar both ways", () => {
     await settle();
     expect(google.live()).toEqual([]);
     expect(await status(ana, w)).toMatchObject({ sent: 0 });
+
+    // An event Ana made with nobody in it is the workspace's: her edits and deletes there don't change it here.
+    const townHall = await createEvent(ana, w, { title: "Town hall", start: hour(13), end: hour(14) });
+    await settle();
+    const hallCopy = google.byTitle("Town hall")[0]?.id ?? "";
+    google.edit(hallCopy, { summary: "Ana's own now" });
+    expect(await notify()).toBe(204);
+    google.edit(hallCopy, { status: "cancelled" });
+    expect(await notify()).toBe(204);
+    expect((await seen(beto, w)).find((e) => e.id === townHall.id)?.title).toBe("Town hall");
   }, 60_000);
 
   test("disconnecting and connecting again doesn't duplicate: the copy left there is adopted", async () => {
@@ -471,37 +494,43 @@ describe("Google Calendar both ways", () => {
     const conn = await connection(workspaceId, ana.user.id);
     const first = holdNextInsert();
     const second = holdNextInsert();
-    // The change wakes the first round, which stops at the insert (a slow Google).
-    await createEvent(beto, w, {
-      title: "Review",
-      start: hour(14, 2),
-      end: hour(15, 2),
-      participants: [
-        { type: "person", id: ana.user.id },
-        { type: "person", id: beto.user.id },
-      ],
-    });
-    await first.atInsert;
-    // Past the lease (2 min): another round takes the calendar and also reaches the insert.
-    skew += 3 * 60_000;
-    const late = syncGoogle(server.deps, conn.id);
-    await second.atInsert;
-    const lease = (await connection(workspaceId, ana.user.id)).syncingUntil;
-    expect(lease?.getTime()).toBeGreaterThan(now().getTime());
-    // The first one ends: it writes the copy but doesn't release the lease, which is the second's.
-    first.release();
-    await new Promise((r) => setTimeout(r, 300));
-    expect((await connection(workspaceId, ana.user.id)).syncingUntil?.getTime()).toBe(lease?.getTime());
-    expect(google.byTitle("Review")).toHaveLength(1);
-    // The second finds the copy by its id (409) and adopts it; the lease goes at the end.
-    second.release();
-    await late;
-    await settle();
-    expect(google.byTitle("Review")).toHaveLength(1);
-    expect(google.inserts).toBe(2);
-    expect(await status(ana, w)).toMatchObject({ sent: 1, imported: 0 });
-    expect(await connection(workspaceId, ana.user.id)).toMatchObject({ syncingUntil: null, error: null });
-    skew -= 3 * 60_000;
+    // Both held inserts go and the clock comes back even when a check fails: the cleanup never waits on them.
+    try {
+      // The change wakes the first round, which stops at the insert (a slow Google).
+      await createEvent(beto, w, {
+        title: "Review",
+        start: hour(14, 2),
+        end: hour(15, 2),
+        participants: [
+          { type: "person", id: ana.user.id },
+          { type: "person", id: beto.user.id },
+        ],
+      });
+      await first.atInsert;
+      // Past the lease (2 min): another round takes the calendar and also reaches the insert.
+      skew += 3 * 60_000;
+      const late = syncGoogle(server.deps, conn.id);
+      await second.atInsert;
+      const lease = (await connection(workspaceId, ana.user.id)).syncingUntil;
+      expect(lease?.getTime()).toBeGreaterThan(now().getTime());
+      // The first one ends: it writes the copy but doesn't release the lease, which is the second's.
+      first.release();
+      await new Promise((r) => setTimeout(r, 300));
+      expect((await connection(workspaceId, ana.user.id)).syncingUntil?.getTime()).toBe(lease?.getTime());
+      expect(google.byTitle("Review")).toHaveLength(1);
+      // The second finds the copy by its id (409) and adopts it; the lease goes at the end.
+      second.release();
+      await late;
+      await settle();
+      expect(google.byTitle("Review")).toHaveLength(1);
+      expect(google.inserts).toBe(2);
+      expect(await status(ana, w)).toMatchObject({ sent: 1, imported: 0 });
+      expect(await connection(workspaceId, ana.user.id)).toMatchObject({ syncingUntil: null, error: null });
+    } finally {
+      first.release();
+      second.release();
+      skew = 0;
+    }
   }, 60_000);
 
   test("attack: a notice at the push address without the channel's token doesn't wake the read", async () => {
@@ -574,6 +603,22 @@ describe("Google Calendar both ways", () => {
     skew = 0;
   }, 60_000);
 });
+
+test("someone who left the workspace: the sweep no longer reads their Google calendar", async () => {
+  const { beto, workspaceId } = await team("beto@gmail.test");
+  await connect(beto, workspaceId);
+  skew += 30 * 60_000;
+  await server.deps.db
+    .delete(schema.members)
+    .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+  expect(await googleSweep(server.deps)).toBe(0);
+  skew = 0;
+  // Beto can't disconnect any more: the connection goes with the test.
+  connected.pop();
+  await server.deps.db
+    .delete(schema.googleCalendarConnections)
+    .where(eq(schema.googleCalendarConnections.workspaceId, workspaceId));
+}, 60_000);
 
 test(
   "without Google configured on the server, the screen doesn't offer to connect",

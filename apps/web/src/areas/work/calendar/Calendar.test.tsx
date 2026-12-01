@@ -293,6 +293,54 @@ describe("views, who, and moving things", () => {
     expect(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ })).toBeDefined();
   });
 
+  test("Undo doesn't put back an event someone else moved after", async () => {
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    const review = await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ });
+    const dataTransfer = { setData: () => undefined, effectAllowed: "" };
+    fireEvent.dragStart(review, { dataTransfer });
+    fireEvent.dragOver(day(/^Saturday/), { dataTransfer });
+    fireEvent.drop(day(/^Saturday/), { dataTransfer });
+    expect(await screen.findByText("“Print run review” moved to Saturday, November 14")).toBeDefined();
+    const moved = app.server.work.events.find((event) => event.id === "evt_review");
+    if (moved !== undefined) moved.start = "2026-11-15T14:00:00.000Z";
+    await app.user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(
+      await screen.findByText("Someone moved the event after you, so it stays where they put it."),
+    ).toBeDefined();
+    expect(moved?.start).toBe("2026-11-15T14:00:00.000Z");
+  });
+
+  test("an event an agent made moves by dragging for someone in it", async () => {
+    const server = newServer();
+    server.work.events.push(
+      server.work.event("workspace_birchwood", {
+        id: "evt_agent",
+        title: "Supplier sync",
+        start: "2026-11-12T16:00:00.000Z",
+        end: "2026-11-12T17:00:00.000Z",
+        createdBy: { type: "agent", id: "agt_scout" },
+        participants: [{ type: "person", id: "usr_ana" }],
+      }),
+    );
+    await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    const sync = await within(day(/^Thursday/)).findByRole("button", { name: /Supplier sync/ });
+    expect(sync.getAttribute("draggable")).toBe("true");
+    const dataTransfer = { setData: () => undefined, effectAllowed: "" };
+    fireEvent.dragStart(sync, { dataTransfer });
+    fireEvent.dragOver(day(/^Friday/), { dataTransfer });
+    fireEvent.drop(day(/^Friday/), { dataTransfer });
+    expect(await screen.findByText("“Supplier sync” moved to Friday, November 13")).toBeDefined();
+  });
+
+  test("a proposal with one time shows that time beside its button", async () => {
+    await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+    const card = within(await screen.findByRole("article", { name: "Paper supplier call" }));
+    expect(card.getByText(/Fri, Nov 13/)).toBeDefined();
+    expect(card.getByRole("button", { name: "Add to calendar" })).toBeDefined();
+  });
+
   test("someone who isn't in an event can't drag it", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_iris" });
     await screen.findByRole("region", { name: /^Thursday/ });
@@ -364,7 +412,7 @@ describe("views, who, and moving things", () => {
 describe("connecting calendars", () => {
   test("the address shows once when made; another calendar is added; Google hides when the server lacks it", async () => {
     const server = newServer();
-    server.work.google = { ...server.work.google, configured: false };
+    server.work.googleConfigured = false;
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
@@ -395,7 +443,10 @@ describe("connecting calendars", () => {
 
   test("Google, connected, syncs and says it checks every 15 minutes without a public address", async () => {
     const server = newServer();
-    server.work.google = { ...server.work.google, email: "ana@birchwood.example", push: false };
+    server.work.googleBy.set("workspace_birchwood|usr_ana", {
+      ...server.work.googleOf({ workspaceId: "workspace_birchwood", user: { id: "usr_ana" } }),
+      email: "ana@birchwood.example",
+    });
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));

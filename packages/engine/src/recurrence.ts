@@ -166,7 +166,9 @@ function anchorOf(rule: RecurrenceRule, fallback: Date): Date {
 
 function timesOf(rule: RecurrenceRule, anchor: Date): { hh: number; mm: number }[] {
   const parsed = (rule.times ?? []).map(parseTime).filter((t): t is { hh: number; mm: number } => !!t);
-  if (parsed.length) return [...parsed].sort((a, b) => a.hh * 60 + a.mm - (b.hh * 60 + b.mm));
+  // "9:00" and "09:00" are one time: each counts once.
+  const minutes = [...new Set(parsed.map((t) => t.hh * 60 + t.mm))].sort((a, b) => a - b);
+  if (minutes.length) return minutes.map((m) => ({ hh: Math.floor(m / 60), mm: m % 60 }));
   if (rule.start) {
     const p = localParts(anchor, rule.timezone);
     return [{ hh: p.hh, mm: p.mm }];

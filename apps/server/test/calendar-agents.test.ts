@@ -249,6 +249,7 @@ describe("calendar with agents", () => {
         title: "Coffee",
         start: iso(start),
         end: iso(start + HOUR),
+        description: "Bring the budget",
         participants: [
           { type: "person", id: ana.user.id },
           { type: "person", id: beto.user.id },
@@ -271,6 +272,8 @@ describe("calendar with agents", () => {
         undone: false,
       });
       expect(changes.at(-1)).toMatchObject({ kind: "created", actor: { type: "person", id: ana.user.id } });
+      // The history tells when and what it was called, not the notes, place or people of each version.
+      expect(JSON.stringify(changes)).not.toContain("Bring the budget");
       // Beto takes part: he gets the notice of the agent's change.
       expect((await notices(t, beto)).find((x) => x.kind === "calendar_change")).toMatchObject({
         source: { calendarEventId: event.id },
@@ -291,6 +294,49 @@ describe("calendar with agents", () => {
         status: 409,
         code: "action.changed_since",
       });
+      // A change to whole day after the agent's is a change too: undo doesn't put hours on a whole-day event.
+      await tool("update_calendar_event", { eventId: event.id, start: iso(moved + HOUR) });
+      const third = (await changesOf(t, event.id))[0];
+      await server.deps.db
+        .update(schema.calendarEntries)
+        .set({ allDay: true })
+        .where(eq(schema.calendarEntries.id, event.id));
+      expect(await undo(ana, workspaceId, third?.actionId ?? "")).toEqual({
+        status: 409,
+        code: "action.changed_since",
+      });
+      await server.deps.db
+        .update(schema.calendarEntries)
+        .set({ allDay: false })
+        .where(eq(schema.calendarEntries.id, event.id));
+
+      // Caio asked the agent while taking part; Beto then opened the event to everyone without him: Caio still
+      // sees it, but putting it back is a change he can no longer make.
+      const caioRun = await toolRun(server, {
+        workspaceId,
+        agent: t.lia,
+        channelId: t.general,
+        asker: t.caio,
+      });
+      const lunch = await createEvent(t, beto, {
+        title: "Lunch",
+        start: iso(start),
+        end: iso(start + HOUR),
+        participants: [
+          { type: "person", id: beto.user.id },
+          { type: "person", id: t.caio.user.id },
+        ],
+      });
+      expect(
+        (await caioRun.call("update_calendar_event", { eventId: lunch.id, start: iso(moved) })).isError,
+      ).toBe(false);
+      const caioChange = (
+        await ok<{ changes: CalendarEventChange[] }>(
+          call(beto, workspaceId, "GET", `/calendar/events/${lunch.id}/changes`),
+        )
+      ).changes[0];
+      await ok(call(beto, workspaceId, "PATCH", `/calendar/events/${lunch.id}`, { participants: [] }));
+      expect((await undo(t.caio, workspaceId, caioChange?.actionId ?? "")).status).toBe(403);
 
       // A series and a past time stay with the person.
       const series = await createEvent(t, ana, {
@@ -302,6 +348,17 @@ describe("calendar with agents", () => {
       expect((await tool("update_calendar_event", { eventId: series.id, title: "X" })).content).toContain(
         "repeats",
       );
+      // Taking one occurrence out keeps the series: its history says "updated", not "deleted".
+      await ok(
+        call(
+          ana,
+          workspaceId,
+          "DELETE",
+          `/calendar/events/${series.id}?scope=this&instanceStart=${encodeURIComponent(series.start)}`,
+        ),
+        204,
+      );
+      expect((await changesOf(t, series.id))[0]).toMatchObject({ kind: "updated" });
       expect(
         (await tool("update_calendar_event", { eventId: event.id, start: iso(BASE - DAY) })).content,
       ).toContain("past");
@@ -341,6 +398,17 @@ describe("calendar with agents", () => {
       const busy = await tool("find_available_time", { durationMinutes: 30, days: 1 });
       expect(busy.content.split("\n")[0]).toContain("2026-11-02 10:00");
       expect(busy.content).not.toContain("Doctor");
+      // In a zone 5:45 from UTC the suggestions still start on the local hour or half hour.
+      await server.deps.db
+        .update(schema.members)
+        .set({ timezone: "Asia/Kathmandu" })
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, ana.user.id)));
+      const nepal = await tool("find_available_time", { durationMinutes: 480, days: 2 });
+      expect(nepal.content.split("\n")[0]).toContain("09:00 → 2026-11-03 17:00 Asia/Kathmandu");
+      await server.deps.db
+        .update(schema.members)
+        .set({ timezone: "America/Sao_Paulo" })
+        .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, ana.user.id)));
 
       const ws = await TestSocket.open(beto.browser, workspaceId);
       const past = await tool("propose_calendar_event", {
@@ -455,6 +523,8 @@ describe("calendar with agents", () => {
       const get = (p: string) => fetch(`${server.url}${p}`);
       const res = await get(path);
       expect(res.headers.get("content-type")).toContain("text/calendar");
+      // A revoked address isn't answered from a calendar app's cache.
+      expect(res.headers.get("cache-control")).toBe("no-store");
       const ics = await res.text();
       expect(ics).toContain("SUMMARY:Ana's meeting");
       expect(ics).toContain("SUMMARY:Summary · Lia");
@@ -481,6 +551,27 @@ describe("calendar with agents", () => {
       expect((await get("/api/v1/calendar-feeds/anything")).status).toBe(404);
       await ok(call(ana, workspaceId, "DELETE", "/calendar/feed"), 204);
       expect((await get(path2)).status).toBe(404);
+
+      // Two creations at once leave one address working, never two.
+      const both = await Promise.all([1, 2, 3].map(() => call(ana, workspaceId, "POST", "/calendar/feed")));
+      expect(both.map((r) => r.status)).toEqual([201, 201, 201]);
+      const live = await Promise.all(
+        both.map(async (r) => (await get(new URL((r.json as { url: string }).url).pathname)).status),
+      );
+      expect(live.filter((st) => st === 200)).toHaveLength(1);
+      // The database holds that line too: a second live address for Ana can't be written.
+      const twin = server.deps.db.insert(schema.calendarIcsFeeds).values({
+        id: newId("icsf"),
+        workspaceId,
+        userId: ana.user.id,
+        tokenHash: "x".repeat(64),
+      });
+      expect(
+        await twin.then(
+          () => "written",
+          () => "refused",
+        ),
+      ).toBe("refused");
 
       // An issue in a channel Beto never had stays out of his feed, even assigned to him.
       const betoFeed = await ok<{ url: string }>(call(beto, workspaceId, "POST", "/calendar/feed"), 201);
@@ -604,6 +695,35 @@ describe("calendar with agents", () => {
         start: "2026-11-03T17:00:00.000Z",
         end: "2026-11-03T18:00:00.000Z",
       });
+
+      // A file cut short, or one with more busy times than are kept, leaves the ones already read.
+      const stale = () =>
+        server.deps.db
+          .update(schema.outsideCalendars)
+          .set({ fetchedAt: new Date(BASE - DAY) })
+          .where(eq(schema.outsideCalendars.id, src.id));
+      const kept = { start: "2026-11-04T12:00:00.000Z", end: "2026-11-04T12:30:00.000Z" };
+      icsBodies.set(
+        "/secret-path-123/basic.ics",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:3\r\nDTSTART:20261105T120000Z\r\n",
+      );
+      await stale();
+      await refreshDueOutsideCalendars(server.deps, 50);
+      expect((await week(t)).busy).toContainEqual(kept);
+      const hours = Array.from({ length: 2001 }, (_, i) => {
+        const at = (h: number) =>
+          new Date(BASE + (i + h) * 3_600_000).toISOString().replace(/[-:]|\.\d{3}/g, "");
+        return `BEGIN:VEVENT\r\nUID:h${i}\r\nDTSTART:${at(0)}\r\nDTEND:${at(0.5)}\r\nEND:VEVENT\r\n`;
+      });
+      icsBodies.set("/secret-path-123/basic.ics", `BEGIN:VCALENDAR\r\n${hours.join("")}END:VCALENDAR\r\n`);
+      await stale();
+      await refreshDueOutsideCalendars(server.deps, 50);
+      expect((await week(t)).busy).toContainEqual(kept);
+      const [after] = await server.deps.db
+        .select()
+        .from(schema.outsideCalendars)
+        .where(eq(schema.outsideCalendars.id, src.id));
+      expect(after?.error).toBe("calendar.outside_too_complex");
       await ok(call(ana, workspaceId, "DELETE", `/calendar/outside-calendars/${src.id}`), 204);
     },
     SERVER_TEST_MS,

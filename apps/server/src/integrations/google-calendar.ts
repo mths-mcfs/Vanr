@@ -8,7 +8,8 @@ const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const API = "https://www.googleapis.com/calendar/v3";
 const EVENTS = `${API}/calendars/primary/events`;
-export const GOOGLE_SCOPES = "openid email https://www.googleapis.com/auth/calendar.events";
+const EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+export const GOOGLE_SCOPES = `openid email ${EVENTS_SCOPE}`;
 const TIMEOUT_MS = 20_000;
 
 /** The `syncToken` is no longer valid (410): the read starts over. */
@@ -73,6 +74,7 @@ const tokenResponse = z.object({
   refresh_token: z.string().optional(),
   expires_in: z.number(),
   id_token: z.string().optional(),
+  scope: z.string().optional(),
 });
 
 export interface GoogleCalendarApi {
@@ -152,6 +154,9 @@ export function createGoogleCalendarApi(
     async exchange({ code, redirectUri }) {
       const t = await tokens({ grant_type: "authorization_code", code, redirect_uri: redirectUri });
       if (!t.refresh_token) throw new GoogleError(400, "token: no refresh_token");
+      // The person may untick the calendar on the consent screen: a sign-in alone is not a connection.
+      if (!t.scope?.split(" ").includes(EVENTS_SCOPE))
+        throw new GoogleError(403, "token: calendar access not granted");
       const claims = JSON.parse(Buffer.from(t.id_token?.split(".")[1] ?? "", "base64url").toString() || "{}");
       const email = z.object({ email: z.string().min(1) }).safeParse(claims);
       if (!email.success) throw new GoogleError(400, "token: no email in id_token");

@@ -166,5 +166,5 @@ export interface SeriesScope {
   scope?: "all" | "following" | "this";
 }
 
-/** Body of `updateCalendarEvent`. */
-export type CalendarEventPatch = Partial<CalendarEventInput> & SeriesScope;
+/** Body of `updateCalendarEvent`. `ifStart`: only while the event still starts then (an Undo of one's own move). */
+export type CalendarEventPatch = Partial<CalendarEventInput> & SeriesScope & { ifStart?: string };

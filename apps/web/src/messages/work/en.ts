@@ -548,7 +548,7 @@ export default {
   "error.calendar.outside_status": "The calendar didn't answer at that address.",
   "error.calendar.outside_too_large": "The calendar is too large to read.",
   "error.calendar.outside_not_ics": "That address isn't an iCal calendar.",
-  "error.calendar.outside_too_complex": "The calendar repeats too often to read.",
+  "error.calendar.outside_too_complex": "The calendar has too many busy times or repeats too often to read.",
   "error.calendar.outside_failed": "The calendar could not be read.",
   "error.blocked_host": "That address is on a private network, which this server doesn't allow.",
   "error.invalid_url": "Use a full https:// address without a user name or password.",
@@ -558,6 +558,7 @@ export default {
   "error.calendar.end_before_start": "The event has to end after it starts.",
   "error.calendar.all_day_span": "An all-day event ends on a later day than it starts.",
   "error.calendar.proposal_closed": "Someone already answered this proposal.",
+  "error.calendar.changed_since": "Someone moved the event after you, so it stays where they put it.",
 
   "recur.failed": "The routines could not be loaded",
   "recur.lead": "Work an agent does on its own, on a schedule or when something happens.",

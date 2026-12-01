@@ -17,10 +17,11 @@ import { busyFromIcs, type IcsEvent, toIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
 import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, eq, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { agentNames } from "./agents";
 import { eventsInRange, expand, timezoneOf } from "./calendar";
 import type { AppDeps, WorkspaceMember } from "./context";
+import { isUniqueViolation } from "./db-errors";
 import { conflict, HttpError, notFound } from "./http";
 import { parseServerUrl, resolveHost } from "./integrations/net";
 import { columnsOf, visibleIssuesSql } from "./issues";
@@ -52,7 +53,7 @@ export async function feedOf(deps: AppDeps, me: WorkspaceMember): Promise<Calend
   return { active: !!row, createdAt: row?.createdAt.toISOString() ?? null };
 }
 
-export async function revokeFeed(deps: AppDeps, me: WorkspaceMember) {
+export async function revokeFeed(deps: Pick<AppDeps, "db" | "now">, me: WorkspaceMember) {
   await deps.db
     .update(calendarIcsFeeds)
     .set({ revokedAt: deps.now() })
@@ -65,18 +66,28 @@ export async function revokeFeed(deps: AppDeps, me: WorkspaceMember) {
     );
 }
 
-/** Makes the feed (revoking the previous one). The address with the token exists only in this answer. */
-export async function createFeed(deps: AppDeps, me: WorkspaceMember): Promise<CalendarFeed> {
-  await revokeFeed(deps, me);
+/**
+ * Makes the feed, revoking the previous one in the same transaction: a failed insert keeps the old address. Two
+ * creations at once meet on the one-live-address index; the one that lost runs again and replaces the winner.
+ */
+export async function createFeed(deps: AppDeps, me: WorkspaceMember, retried = false): Promise<CalendarFeed> {
   const token = `ics_${randomBytes(32).toString("base64url")}`;
   const at = deps.now();
-  await deps.db.insert(calendarIcsFeeds).values({
-    id: newId("icsf"),
-    workspaceId: me.workspaceId,
-    userId: me.userId,
-    tokenHash: hash(token),
-    createdAt: at,
-  });
+  try {
+    await deps.db.transaction(async (tx) => {
+      await revokeFeed({ db: tx, now: deps.now }, me);
+      await tx.insert(calendarIcsFeeds).values({
+        id: newId("icsf"),
+        workspaceId: me.workspaceId,
+        userId: me.userId,
+        tokenHash: hash(token),
+        createdAt: at,
+      });
+    });
+  } catch (err) {
+    if (retried || !isUniqueViolation(err)) throw err;
+    return createFeed(deps, me, true);
+  }
   return {
     active: true,
     createdAt: at.toISOString(),
@@ -168,11 +179,13 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
         visibleIssuesSql(me),
         sql`${issues.dueDate} is not null`,
         or(sql`${issues.assignee} @> ${person}::jsonb`, sql`${issues.createdBy} @> ${person}::jsonb`),
+        closed.size ? notInArray(issues.columnId, [...closed]) : undefined,
       ),
     )
+    .orderBy(desc(issues.dueDate))
     .limit(500);
   for (const i of due) {
-    if (closed.has(i.columnId) || !i.dueDate) continue;
+    if (!i.dueDate) continue;
     out.push({
       uid: `issue-${i.id}@vanr`,
       start: new Date(`${i.dueDate}T00:00:00Z`),
@@ -194,6 +207,8 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
 const MAX_CALENDARS = 5;
 const MAX_BYTES = 2_000_000;
 const FETCH_TIMEOUT_MS = 15_000;
+/** Busy times kept per outside calendar, over its window. */
+const OUTSIDE_BUSY_MAX = 2000;
 /** Each calendar is read again after this (the tick takes the oldest ones). */
 export const OUTSIDE_REFRESH_MS = 30 * 60_000;
 const sealers = new Map<string, Sealer>();
@@ -303,14 +318,18 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
     if (!res.ok) throw new HttpError(502, "calendar.outside_status", `The calendar answered ${res.status}`);
     const text = await readCapped(res.body, MAX_BYTES);
     if (text === null) throw new HttpError(413, "calendar.outside_too_large", "The calendar is too large");
-    if (!/BEGIN:VCALENDAR/i.test(text))
+    // A file cut short would read as "no busy times" and clear the ones kept: it has to end.
+    if (!/BEGIN:VCALENDAR/i.test(text) || !/END:VCALENDAR\s*$/i.test(text))
       throw new HttpError(422, "calendar.outside_not_ics", "Not an iCalendar file");
     const tz = await timezoneOf(deps.db, row.workspaceId, row.userId);
     busy = busyFromIcs(
       text,
       { from: new Date(at.getTime() - 7 * DAY), to: new Date(at.getTime() + 90 * DAY) },
-      { timezone: tz },
+      { timezone: tz, limit: OUTSIDE_BUSY_MAX + 1 },
     );
+    // More than are kept would show the rest as free: the old ones stay and the screen says why.
+    if (busy.length > OUTSIDE_BUSY_MAX)
+      throw new HttpError(422, "calendar.outside_too_complex", "The calendar has too many busy times");
   } catch (err) {
     error =
       err instanceof HttpError
@@ -348,7 +367,13 @@ export async function refreshDueOutsideCalendars(deps: AppDeps, limit = 5): Prom
   const due = await deps.db
     .select()
     .from(outsideCalendars)
-    .where(or(isNull(outsideCalendars.fetchedAt), lt(outsideCalendars.fetchedAt, cutoff)))
+    .where(
+      and(
+        or(isNull(outsideCalendars.fetchedAt), lt(outsideCalendars.fetchedAt, cutoff)),
+        // Whoever left the workspace: their address is no longer read.
+        sql`exists (select 1 from ${members} where ${members.workspaceId} = ${outsideCalendars.workspaceId} and ${members.userId} = ${outsideCalendars.userId})`,
+      ),
+    )
     .orderBy(sql`${outsideCalendars.fetchedAt} asc nulls first`)
     .limit(limit);
   let done = 0;

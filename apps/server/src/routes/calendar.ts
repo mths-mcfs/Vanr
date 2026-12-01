@@ -36,6 +36,7 @@ import {
   publishEvent,
   recordChange,
   ruleOf,
+  shiftDays,
   timesFit,
   timezoneOf,
   toEvent,
@@ -100,7 +101,7 @@ const scopeFields = {
 };
 export const createEventBody = z.object(eventFields).strict() satisfies z.ZodType<CalendarEventInput>;
 export const updateEventBody = z
-  .object({ ...eventFields, ...scopeFields })
+  .object({ ...eventFields, ...scopeFields, ifStart: z.iso.datetime({ offset: true }) })
   .partial()
   .strict() satisfies z.ZodType<CalendarEventPatch>;
 
@@ -208,7 +209,7 @@ async function lockedEvent(tx: Tx, row: EventRow): Promise<EventRow> {
   return locked;
 }
 
-/** One row a write changed, for the event's history (recorded after the transaction commits). */
+/** One row a write changed, for the event's history (recorded in the same transaction). */
 interface Change {
   kind: CalendarEventChange["kind"];
   before: EventRow | null;
@@ -232,6 +233,19 @@ async function recordChanges(deps: AppDeps, actor: ActorRef, changes: Change[]) 
   }
 }
 
+/** A write and the history of what it changed, in one transaction: a stop in between leaves neither. */
+function historied<T extends { changes: Change[] }>(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  body: (tx: Tx) => Promise<T>,
+) {
+  return deps.db.transaction(async (tx) => {
+    const out = await body(tx);
+    await recordChanges({ ...deps, db: tx }, personRef(me), out.changes);
+    return out;
+  });
+}
+
 /**
  * Changes an event or the part of its series `scope` names, in one transaction that takes the family's lock
  * first. `visible` is the event as the person sees it, already checked as theirs to edit.
@@ -242,14 +256,16 @@ export async function editEvent(
   visible: EventRow,
   input: z.infer<typeof updateEventBody>,
 ): Promise<{ saved: EventRow[]; reply: EventRow; changes: Change[] }> {
-  const { scope = "all", instanceStart, ...patch } = input;
+  const { scope = "all", instanceStart, ifStart, ...patch } = input;
   if (patch.timezone !== undefined && !isTimezone(patch.timezone))
     throw new HttpError(400, "rule.timezone", "Unknown time zone");
   if (patch.participants) await checkParticipants(deps, me.workspaceId, patch.participants);
   const at = deps.now();
-  return deps.db.transaction(async (tx) => {
+  return historied(deps, me, async (tx) => {
     await lockFamily(tx, visible);
     const row = await lockedEvent(tx, visible);
+    if (ifStart && row.start.getTime() !== Date.parse(ifStart))
+      throw new HttpError(409, "calendar.changed_since", "Someone moved the event after you");
     // The right is checked again on the locked row: a participant removed meanwhile no longer edits.
     requireEditor(row, me);
     const timezone = patch.timezone ?? row.timezone;
@@ -339,12 +355,22 @@ export async function editEvent(
       if (instanceStart && patch.start) {
         const occ = checkOccurrence(row, instanceStart);
         const moved = new Date(patch.start);
-        const length = patch.end
-          ? new Date(patch.end).getTime() - moved.getTime()
-          : row.end.getTime() - row.start.getTime();
-        const start = new Date(row.start.getTime() + (moved.getTime() - occ.getTime()));
-        patch.start = start.toISOString();
-        patch.end = new Date(start.getTime() + length).toISOString();
+        if (patch.allDay ?? row.allDay) {
+          // Whole days move by local days: a day across a daylight saving change is 23 or 25 hours.
+          const tz = patch.timezone ?? row.timezone;
+          const days = (Date.parse(localDate(moved, tz)) - Date.parse(localDate(occ, tz))) / 86_400_000;
+          const start = shiftDays(row.start, days, tz);
+          const span = patch.end ? { start: moved, end: new Date(patch.end) } : row;
+          patch.start = start.toISOString();
+          patch.end = endAfterMove(span, start, true, tz).toISOString();
+        } else {
+          const length = patch.end
+            ? new Date(patch.end).getTime() - moved.getTime()
+            : row.end.getTime() - row.start.getTime();
+          const start = new Date(row.start.getTime() + (moved.getTime() - occ.getTime()));
+          patch.start = start.toISOString();
+          patch.end = new Date(start.getTime() + length).toISOString();
+        }
       }
       // "All" is the whole family: the parts "this and the following" made and the occurrences edited on their
       // own point to the root.
@@ -460,9 +486,11 @@ export async function deleteEvent(
   me: WorkspaceMember,
   visible: EventRow,
   { scope = "all", instanceStart }: { scope?: "this" | "following" | "all"; instanceStart?: string },
-): Promise<{ row: EventRow; scope: string; occurrence: string | null; gone: EventRow[] }> {
+): Promise<{ row: EventRow; scope: string; occurrence: string | null; gone: EventRow[]; changes: Change[] }> {
   const at = deps.now();
-  return deps.db.transaction(async (tx) => {
+  const deleted = (rows: EventRow[]): Change[] =>
+    rows.map((before) => ({ kind: "deleted", before, after: null }));
+  return historied(deps, me, async (tx) => {
     await lockFamily(tx, visible);
     const row = await lockedEvent(tx, visible);
     // The right is checked again on the locked row: a participant removed meanwhile no longer edits.
@@ -474,7 +502,7 @@ export async function deleteEvent(
     // Without a rule it is a single event or an occurrence edited on its own: only it goes.
     if (!series) {
       await tx.delete(calendarEntries).where(eq(calendarEntries.id, row.id));
-      return { row, scope: "all", occurrence: null, gone: [] };
+      return { row, scope: "all", occurrence: null, gone: [], changes: deleted([row]) };
     }
     if (scope === "all") {
       const family = and(
@@ -483,7 +511,7 @@ export async function deleteEvent(
       );
       await requireEditorOfParts(tx, family, me);
       const gone = await tx.delete(calendarEntries).where(family).returning();
-      return { row, scope: "all", occurrence: null, gone };
+      return { row, scope: "all", occurrence: null, gone, changes: deleted(gone) };
     }
     const occ = checkOccurrence(row, instanceStart);
     // The rest of the family from the occurrence on, by time: the root too, when a part moved before it.
@@ -494,23 +522,31 @@ export async function deleteEvent(
       ne(calendarEntries.id, row.id),
     );
     if (scope === "following") await requireEditorOfParts(tx, later, me);
-    let gone: EventRow[] = [];
-    if (scope === "this") {
-      await tx
+    // What stays of the series is "updated" in its history; only the rows that go are "deleted".
+    const kept = async (set: Partial<EventRow>): Promise<Change> => {
+      const [after] = await tx
         .update(calendarEntries)
-        .set({ exdates: [...row.exdates, occ.toISOString()], updatedAt: at })
-        .where(eq(calendarEntries.id, row.id));
+        .set(set)
+        .where(eq(calendarEntries.id, row.id))
+        .returning();
+      return { kind: "updated", before: row, after: after ?? null };
+    };
+    let gone: EventRow[] = [];
+    const changes: Change[] = [];
+    if (scope === "this") {
+      changes.push(await kept({ exdates: [...row.exdates, occ.toISOString()], updatedAt: at }));
     } else if (occ.getTime() === row.start.getTime()) {
       await tx.delete(calendarEntries).where(eq(calendarEntries.id, row.id));
       gone = await tx.delete(calendarEntries).where(later).returning();
+      changes.push(...deleted([row]));
     } else {
-      await tx
-        .update(calendarEntries)
-        .set({ rule: { ...series, until: new Date(occ.getTime() - 1).toISOString() }, updatedAt: at })
-        .where(eq(calendarEntries.id, row.id));
+      changes.push(
+        await kept({ rule: { ...series, until: new Date(occ.getTime() - 1).toISOString() }, updatedAt: at }),
+      );
       gone = await tx.delete(calendarEntries).where(later).returning();
     }
-    return { row, scope, occurrence: occ.toISOString(), gone };
+    changes.push(...deleted(gone));
+    return { row, scope, occurrence: occ.toISOString(), gone, changes };
   });
 }
 
@@ -578,27 +614,32 @@ export function registerCalendar(app: Hono<AppEnv>) {
     checkSeriesRule(input.rule, timezone);
     await checkParticipants(deps, me.workspaceId, input.participants ?? []);
     const at = deps.now();
-    const [row] = await deps.db
-      .insert(calendarEntries)
-      .values({
-        id: newId("evt"),
-        workspaceId: me.workspaceId,
-        title: input.title,
-        start,
-        end,
-        allDay: input.allDay ?? false,
-        timezone,
-        rule: input.rule ? { ...input.rule, timezone: input.rule.timezone || timezone } : null,
-        participants: input.participants ?? [],
-        createdBy: { type: "person", id: me.userId },
-        location: input.location ?? null,
-        description: input.description ?? null,
-        createdAt: at,
-        updatedAt: at,
-      })
-      .returning();
-    if (!row) throw new Error("event insert returned nothing");
-    await recordChanges(deps, personRef(me), [{ kind: "created", before: null, after: row }]);
+    const row = await deps.db.transaction(async (tx) => {
+      const [made] = await tx
+        .insert(calendarEntries)
+        .values({
+          id: newId("evt"),
+          workspaceId: me.workspaceId,
+          title: input.title,
+          start,
+          end,
+          allDay: input.allDay ?? false,
+          timezone,
+          rule: input.rule ? { ...input.rule, timezone: input.rule.timezone || timezone } : null,
+          participants: input.participants ?? [],
+          createdBy: { type: "person", id: me.userId },
+          location: input.location ?? null,
+          description: input.description ?? null,
+          createdAt: at,
+          updatedAt: at,
+        })
+        .returning();
+      if (!made) throw new Error("event insert returned nothing");
+      await recordChanges({ ...deps, db: tx }, personRef(me), [
+        { kind: "created", before: null, after: made },
+      ]);
+      return made;
+    });
     publishEvent(deps, row);
     return c.json(toEvent(row), 201);
   });
@@ -608,8 +649,7 @@ export function registerCalendar(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const visible = await eventFor(deps.db, me, param(c, "eventId"));
     requireEditor(visible, me);
-    const { saved, reply, changes } = await editEvent(deps, me, visible, await readJson(c, updateEventBody));
-    await recordChanges(deps, personRef(me), changes);
+    const { saved, reply } = await editEvent(deps, me, visible, await readJson(c, updateEventBody));
     for (const row of saved) publishEvent(deps, row);
     return c.json(toEvent(reply));
   });
@@ -620,12 +660,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     const visible = await eventFor(deps.db, me, param(c, "eventId"));
     requireEditor(visible, me);
     const removed = await deleteEvent(deps, me, visible, readQuery(c, z.object(scopeFields)));
-    const parts = [removed.row, ...removed.gone.filter((g) => g.id !== removed.row.id)];
-    await recordChanges(
-      deps,
-      personRef(me),
-      parts.map((before) => ({ kind: "deleted", before, after: null })),
-    );
     publishDeleted(deps, removed.row, removed.scope, removed.occurrence, removed.gone);
     return c.body(null, 204);
   });
@@ -679,12 +713,12 @@ export function registerCalendar(app: Hono<AppEnv>) {
         })
         .returning();
       if (!row) throw new Error("event insert returned nothing");
+      // Who changed it: the agent proposed, the person confirmed.
+      await recordChanges({ ...deps, db: tx }, { type: "agent", id: claimed.agentId }, [
+        { kind: "created", before: null, after: row },
+      ]);
       return { event: row, claimed };
     });
-    // Who changed it: the agent proposed, the person confirmed.
-    await recordChanges(deps, { type: "agent", id: claimed.agentId }, [
-      { kind: "created", before: null, after: event },
-    ]);
     publishEvent(deps, event);
     publishProposal(deps, claimed);
     return c.json(toEvent(event), 201);
@@ -730,7 +764,7 @@ export function registerCalendar(app: Hono<AppEnv>) {
     const ics = await feedIcs(c.get("deps"), token);
     if (ics === null) throw notFound("Feed not found");
     c.header("content-type", "text/calendar; charset=utf-8");
-    c.header("cache-control", "private, max-age=300");
+    c.header("cache-control", "no-store");
     c.header("x-robots-tag", "noindex");
     return c.body(ics);
   });

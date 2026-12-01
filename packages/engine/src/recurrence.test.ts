@@ -316,3 +316,19 @@ describe("phrases", () => {
     expect(describeRule({ freq: "hourly", interval: 2, timezone: "UTC" }, "pt-BR")).toBe("A cada 2 horas");
   });
 });
+
+test("the same time written two ways counts once toward count", () => {
+  const rule: RecurrenceRule = {
+    freq: "daily",
+    times: ["09:00", "9:00"],
+    timezone: "UTC",
+    count: 4,
+    start: "2026-11-01T09:00:00.000Z",
+  };
+  const got = occurrences(rule, {
+    from: new Date("2026-11-04T00:00:00Z"),
+    to: new Date("2026-11-06T00:00:00Z"),
+    limit: 10,
+  });
+  expect(got.map((d) => d.toISOString())).toEqual(["2026-11-04T09:00:00.000Z"]);
+});

@@ -795,6 +795,11 @@
     },
     {
       "table": "calendar_ics_feeds",
+      "name": "calendar_ics_feeds_live_uq",
+      "definition": "CREATE UNIQUE INDEX calendar_ics_feeds_live_uq ON public.calendar_ics_feeds USING btree (workspace_id, user_id) WHERE (revoked_at IS NULL)"
+    },
+    {
+      "table": "calendar_ics_feeds",
       "name": "calendar_ics_feeds_pkey",
       "definition": "CREATE UNIQUE INDEX calendar_ics_feeds_pkey ON public.calendar_ics_feeds USING btree (id)"
     },
@@ -802,11 +807,6 @@
       "table": "calendar_ics_feeds",
       "name": "calendar_ics_feeds_token_uq",
       "definition": "CREATE UNIQUE INDEX calendar_ics_feeds_token_uq ON public.calendar_ics_feeds USING btree (token_hash)"
-    },
-    {
-      "table": "calendar_ics_feeds",
-      "name": "calendar_ics_feeds_user_idx",
-      "definition": "CREATE INDEX calendar_ics_feeds_user_idx ON public.calendar_ics_feeds USING btree (workspace_id, user_id)"
     },
     {
       "table": "google_calendar_connections",

@@ -135,6 +135,45 @@ describe("incoming ICS: busy time only", () => {
     ]);
   });
 
+  test("a UTC series stays at its UTC time across the reader's DST change", () => {
+    const text = cal(
+      "UID:u\r\nDTSTART:20260307T140000Z\r\nDTEND:20260307T150000Z\r\nRRULE:FREQ=DAILY;COUNT=3",
+    );
+    const got = busyFromIcs(
+      text,
+      { from: new Date("2026-03-07T00:00:00Z"), to: new Date("2026-03-10T00:00:00Z") },
+      { timezone: "America/New_York" },
+    );
+    expect(got.map((x) => x.start.toISOString())).toEqual([
+      "2026-03-07T14:00:00.000Z",
+      "2026-03-08T14:00:00.000Z",
+      "2026-03-09T14:00:00.000Z",
+    ]);
+  });
+
+  test("a start with seconds stays one event instead of repeating at the wrong second", () => {
+    const text = cal("UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY");
+    expect(iso(busyFromIcs(text, range))).toEqual([["2026-11-02T09:00:30.000Z", "2026-11-02T09:00:50.000Z"]]);
+  });
+
+  test("an occurrence taken out doesn't use up the limit of the ones left", () => {
+    const text = cal(
+      "UID:x\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEXDATE:20261102T090000Z",
+    );
+    expect(iso(busyFromIcs(text, range, { limit: 1 }))).toEqual([
+      ["2026-11-03T09:00:00.000Z", "2026-11-03T10:00:00.000Z"],
+    ]);
+  });
+
+  test("an every-other-week series whose weeks start on Sunday stays one event", () => {
+    expect(
+      ruleFromRrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;WKST=SU", new Date("2026-11-01T09:00:00Z"), "UTC"),
+    ).toBe(null);
+    expect(
+      ruleFromRrule("FREQ=WEEKLY;BYDAY=SU,MO;WKST=SU", new Date("2026-11-01T09:00:00Z"), "UTC"),
+    ).not.toBe(null);
+  });
+
   test("intervals that touch become one", () => {
     const d = (h: number) => new Date(Date.UTC(2026, 10, 3, h));
     expect(

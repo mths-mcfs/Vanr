@@ -546,7 +546,7 @@ export default {
   "error.calendar.outside_status": "A agenda não respondeu nesse endereço.",
   "error.calendar.outside_too_large": "A agenda é grande demais para ler.",
   "error.calendar.outside_not_ics": "Esse endereço não é de uma agenda iCal.",
-  "error.calendar.outside_too_complex": "A agenda se repete demais para ler.",
+  "error.calendar.outside_too_complex": "A agenda tem horários ocupados demais ou se repete demais para ler.",
   "error.calendar.outside_failed": "Não deu para ler a agenda.",
   "error.blocked_host": "Esse endereço é de uma rede privada, e este servidor não permite.",
   "error.invalid_url": "Use um endereço https:// completo, sem usuário nem senha.",
@@ -556,6 +556,8 @@ export default {
   "error.calendar.end_before_start": "O evento precisa terminar depois de começar.",
   "error.calendar.all_day_span": "Um evento de dia inteiro termina num dia depois do primeiro.",
   "error.calendar.proposal_closed": "Alguém já respondeu a esta sugestão.",
+  "error.calendar.changed_since":
+    "Alguém mudou o evento depois de você, então ele fica onde a pessoa deixou.",
 
   "recur.failed": "Não deu para carregar as rotinas",
   "recur.lead": "Trabalho que um agente faz sozinho, num horário ou quando algo acontece.",

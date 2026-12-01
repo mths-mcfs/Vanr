@@ -97,7 +97,7 @@ export function endAfterMove(
     (Date.parse(localDate(base.end, spanTz)) - Date.parse(localDate(base.start, spanTz))) / 86_400_000;
   return shiftDays(start, days, tz);
 }
-const shiftDays = (at: Date, days: number, tz: string) => {
+export const shiftDays = (at: Date, days: number, tz: string) => {
   const p = localParts(at, tz);
   return zonedTime({ y: p.y, m: p.m, d: p.d + days }, 0, 0, tz);
 };
@@ -282,6 +282,16 @@ export async function recordChange(
   });
 }
 
+/**
+ * What the history shows of each side: when and what it was called. Notes, place and people stay out, since the
+ * reader may not have been among those who saw that version.
+ */
+function shown(side: unknown): Partial<CalendarEvent> | null {
+  if (!side) return null;
+  const { title, start, end, allDay } = side as Partial<CalendarEvent>;
+  return { title, start, end, allDay };
+}
+
 /** The event's history, newest first; `undone` comes from the agent's action. */
 export async function changesOf(db: Db, entryId: string): Promise<CalendarEventChange[]> {
   const rows = await db
@@ -296,8 +306,8 @@ export async function changesOf(db: Db, entryId: string): Promise<CalendarEventC
     eventId: c.entryId,
     actor: c.actor,
     kind: c.kind,
-    before: c.before as Partial<CalendarEvent> | null,
-    after: c.after as Partial<CalendarEvent> | null,
+    before: shown(c.before),
+    after: shown(c.after),
     actionId: c.actionId,
     undone: !!undoneAt,
     at: c.at.toISOString(),

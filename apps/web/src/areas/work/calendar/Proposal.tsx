@@ -60,7 +60,8 @@ export function ProposalCard({
   const options =
     proposal.options.length > 0 ? proposal.options : [{ start: proposal.start, end: proposal.end }];
   const invited = proposal.participants.some((each) => each.type === "person" && each.id === me);
-  const chosen = proposal.chosen === null ? undefined : options[proposal.chosen];
+  // One confirmed before options existed has no `chosen`: its own time is the one booked.
+  const chosen = (proposal.chosen === null ? undefined : options[proposal.chosen]) ?? options[0];
 
   return (
     <article className="work-proposal" aria-label={proposal.title}>
@@ -71,33 +72,36 @@ export function ProposalCard({
       {proposal.note !== null && proposal.note !== "" && <p>{proposal.note}</p>}
       {proposal.status === "pending" ? (
         invited ? (
-          <div className="work-proposal__actions">
-            {options.map((option, index) => (
+          <>
+            {options.length === 1 && options[0] !== undefined && <p>{span(options[0])}</p>}
+            <div className="work-proposal__actions">
+              {options.map((option, index) => (
+                <Button
+                  key={option.start}
+                  variant={index === 0 ? "primary" : "secondary"}
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    confirm.mutate({ workspaceId, proposalId: proposal.id, body: { option: index } });
+                  }}
+                >
+                  {options.length === 1 ? t("week.confirm") : t("prop.pick", { time: span(option) })}
+                </Button>
+              ))}
               <Button
-                key={option.start}
-                variant={index === 0 ? "primary" : "secondary"}
+                variant="ghost"
                 size="sm"
                 disabled={busy}
                 onClick={() => {
                   setBusy(true);
-                  confirm.mutate({ workspaceId, proposalId: proposal.id, body: { option: index } });
+                  dismiss.mutate({ workspaceId, proposalId: proposal.id });
                 }}
               >
-                {options.length === 1 ? t("week.confirm") : t("prop.pick", { time: span(option) })}
+                {t("week.dismiss")}
               </Button>
-            ))}
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                dismiss.mutate({ workspaceId, proposalId: proposal.id });
-              }}
-            >
-              {t("week.dismiss")}
-            </Button>
-          </div>
+            </div>
+          </>
         ) : (
           <>
             <ul className="work-proposal__times">

@@ -407,6 +407,8 @@ export class AgentRuntime implements RuntimePort {
   /** Timers of the send queue's deliveries (one per due time), besides the tick's sweep. */
   private readonly wakes = new Set<ReturnType<typeof setTimeout>>();
   private ticking = false;
+  /** An outside-calendar and Google batch is under way (beside the tick). */
+  private calendarsBusy = false;
   private stopped = false;
   private readonly approvalWaiters = new Map<string, (o: ApprovalOutcome) => void>();
   /** A person's edit of a waiting approval: the run revalidates and plans again. */
@@ -2979,12 +2981,23 @@ export class AgentRuntime implements RuntimePort {
       await expireRunnerRequests(this.deps);
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
-      // Outside calendars (ICS, busy only): the oldest ones are read again.
-      await refreshDueOutsideCalendars(this.deps).catch((err) =>
-        log.error("calendar.outside_failed", { err }),
-      );
-      // Google Calendar: a pending notice, the 15-minute sweep and a push channel to renew.
-      await googleSweep(this.deps).catch((err) => log.error("google_calendar.sweep_failed", { err }));
+      // Outside calendars (ICS, busy only) and Google Calendar (a pending notice, the 15-minute sweep, a push
+      // channel to renew) wait on other servers: they run beside the tick, one batch at a time, so a slow
+      // calendar doesn't hold reminders and routines.
+      if (!this.calendarsBusy) {
+        this.calendarsBusy = true;
+        this.track(
+          Promise.allSettled([
+            refreshDueOutsideCalendars(this.deps).catch((err) =>
+              log.error("calendar.outside_failed", { err }),
+            ),
+            googleSweep(this.deps).catch((err) => log.error("google_calendar.sweep_failed", { err })),
+          ]).finally(() => {
+            this.calendarsBusy = false;
+          }),
+          "calendars",
+        );
+      }
       const due = await db
         .select()
         .from(reminders)
