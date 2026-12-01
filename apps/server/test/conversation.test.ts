@@ -544,6 +544,32 @@ describe("edit and delete", () => {
   );
 
   test(
+    "a blank edit by an author who left the public channel joins no one",
+    async () => {
+      const { workspaceId, w, ana, beto } = await team();
+      const town = await seedChannel(server, workspaceId, { name: `town${n}`, members: [ana, beto] });
+      const said = await post(ana, w, town, { body: "the market opens at nine", clientId: "jb1" });
+      expect(
+        (await call(ana, "DELETE", `${w}/channels/${town}/members/people/${ana.user.id}`)).status,
+      ).toBeLessThan(300);
+      const member = () =>
+        server.deps.db
+          .select()
+          .from(schema.channelMemberships)
+          .where(
+            and(
+              eq(schema.channelMemberships.channelId, town),
+              eq(schema.channelMemberships.memberId, ana.user.id),
+            ),
+          );
+      expect(await member()).toHaveLength(0);
+      expect((await call(ana, "PATCH", `${w}/messages/${said.id}`, { body: "   " })).status).toBe(400);
+      expect(await member()).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a mention delivered again (its effects retried) counts once",
     async () => {
       const { workspaceId, w, general, ana, beto } = await team();

@@ -907,10 +907,10 @@ export async function editMessage(
   if (row.authorKind !== "person" || row.authorId !== me.userId)
     throw forbidden("Only who wrote the message can edit it");
   if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
-  // Only once the edit is the author's: a refused one joins no one to the channel.
-  await writableChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId: row.channelId });
   const text = body.trim();
   if (!text && !metaOf(row).files?.length) throw badRequest("Message is empty", { field: "body" });
+  // Only once the edit is the author's and valid: a refused one joins no one to the channel.
+  await writableChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId: row.channelId });
   if (text === row.body) return hydrateOne(db, row);
   const mentions = await mentionsOf(db, row.workspaceId, text, { type: "person", id: me.userId });
   const [updated] = await db
