@@ -355,6 +355,53 @@ describe("who uses the agent's cloud computer (card A15)", () => {
   );
 
   test(
+    "round 12: a run keeps the cloud it started with: switching the cloud off and on mid-run doesn't let a member's message into the owner's run",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const board = await seedChannel(server, t.workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [t.ana],
+      });
+      const placed = await call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/channels`, {
+        channels: [t.general, board].map((channelId) => ({ channelId, autoAnswer: false })),
+      });
+      expect(placed.status).toBe(200);
+      const runOf = async (messageId: string) =>
+        (await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, messageId)))[0];
+      // The owner's run starts with the cloud chosen, so it loads the cloud tools.
+      const long = await t.say(`@${t.lia.handle} [[slow:400]] tell me a long story about bread`, false);
+      await waitFor(async () => server.deps.runtime.isBusy(t.lia.id));
+      expect((await call(t.ana, "PUT", `${t.env}/target`, { runnerId: null })).status).toBe(200);
+      const own = await t.say(
+        `@${t.lia.handle} [[tool:read_file {"path":"owner-notes.txt"}]] [[tool:execute_code {"command":"echo member-was-here > member.txt"}]]`,
+        false,
+        t.beto,
+      );
+      expect((await t.toCloud()).status).toBe(200);
+      const wrote = await t.ask(
+        "write_file",
+        { path: "owner-notes.txt", content: "owner-only-content" },
+        t.ana,
+        board,
+      );
+      expect(wrote.isError).toBe(false);
+      await settle(server);
+      const results = async (messageId: string) =>
+        (await t.eventsOf(messageId))
+          .filter((e) => e.kind === "tool_result")
+          .map((e) => ({ content: String(e.data.content), isError: e.data.isError === true }));
+      expect(await results(long)).toEqual([]);
+      expect((await runOf(own))?.id).not.toBe((await runOf(long))?.id);
+      const refused = { content: expect.stringContaining("may not use your cloud computer"), isError: true };
+      expect(await results(own)).toEqual([refused, refused]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a stop by the owner holds: her own routine or assignment turn, posting as her, can't start the computer again, and she can",
     async () => {
       const t = await setup();

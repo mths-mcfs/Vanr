@@ -459,7 +459,8 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
 export async function toolsFor(
   deps: AppDeps,
   agent: AgentRow,
-  where: { channel: ChannelRow; threadId: string | null },
+  /** `cloud`: the run chose the cloud when it started; without it, the cloud tools aren't offered. */
+  where: { channel: ChannelRow; threadId: string | null; cloud?: boolean },
 ): Promise<ToolDef<unknown>[]> {
   const { workspaceId } = agent;
   const grants = await grantsOf(deps.db, agent.id);
@@ -478,7 +479,7 @@ export async function toolsFor(
   for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
-  for (const t of [...(await environmentToolsFor(run)), ...(await cloudToolsFor(run))])
+  for (const t of [...(await environmentToolsFor(run)), ...(where.cloud ? await cloudToolsFor(run) : [])])
     if (!allow.denied(t.name)) tools.push(t);
   for (const t of await assignmentToolsFor(deps, agent, where.threadId))
     if (!allow.denied(t.name)) tools.push(t);

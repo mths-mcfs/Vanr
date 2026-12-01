@@ -311,6 +311,11 @@ interface Live {
    * for that person.
    */
   runner: RunnerRow | null;
+  /**
+   * The cloud was chosen for the agent when the run started (and no runner was lent). The run keeps that for its
+   * whole life, like `runner`: its tools and who may join it don't follow a switch made mid-run.
+   */
+  cloud: boolean;
   /** The agent used the browser in this run and didn't close it: whoever reopens the conversation sees the card (`activeRuns`). */
   browser: boolean;
   /** The agent's assignment thread: the calls also reserve on its cap and go into the ledger as `assignment`. */
@@ -1277,7 +1282,7 @@ export class AgentRuntime implements RuntimePort {
     const stops = stop ?? (await this.stopsRun(live, row));
     let barred = false;
     if (who !== null && who !== requesterOf(live.trigger) && !stops) {
-      const machine = await this.machineOf(live);
+      const machine = this.machineOf(live);
       barred = machine !== null && !(await this.mayUseRunner(live.workspaceId, who, machine));
     }
     if (ending(live)) return true;
@@ -1308,17 +1313,9 @@ export class AgentRuntime implements RuntimePort {
     return personMayUseRunner(this.deps.db, { workspaceId, userId }, runner);
   }
 
-  /**
-   * The machine the run's tools act on: the runner lent when it started, or else the agent's cloud computer while
-   * the cloud is chosen for it (read now: the cloud can be chosen mid-run). Null = none.
-   */
-  private async machineOf(live: Live): Promise<{ pairedByUserId: string | null } | null> {
-    if (live.runner) return live.runner;
-    const [env] = await this.deps.db
-      .select({ cloud: agentEnvironments.cloud })
-      .from(agentEnvironments)
-      .where(eq(agentEnvironments.agentId, live.agent.id));
-    return env?.cloud ? cloudComputer(live.agent) : null;
+  /** The machine the run's tools act on: the runner lent or the cloud computer chosen when it started. Null = none. */
+  private machineOf(live: Live): { pairedByUserId: string | null } | null {
+    return live.runner ?? (live.cloud ? cloudComputer(live.agent) : null);
   }
 
   /**
@@ -1431,6 +1428,12 @@ export class AgentRuntime implements RuntimePort {
     const [runner] = agent.environmentId
       ? await db.select().from(runners).where(eq(runners.id, agent.environmentId))
       : [];
+    const [env] = runner
+      ? []
+      : await db
+          .select({ cloud: agentEnvironments.cloud })
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, agent.id));
     await db.insert(runs).values({
       id: runId,
       workspaceId: channel.workspaceId,
@@ -1475,6 +1478,7 @@ export class AgentRuntime implements RuntimePort {
       replyMeta: input.replyMeta,
       plan: null,
       runner: runner ?? null,
+      cloud: !!env?.cloud,
       browser: false,
       assignment: null,
       errorCode: null,
@@ -1711,6 +1715,7 @@ export class AgentRuntime implements RuntimePort {
       const offered = await toolsFor(this.deps, live.agent, {
         channel: live.channel,
         threadId: live.threadId,
+        cloud: live.cloud,
       });
       // The harness on the runner talks through the MCP bridge, which carries only text: without the shot, the
       // screen is of no use there.
