@@ -46,7 +46,6 @@ import { defineStored } from "../runtime/base-tools";
 import { domain, self, visibleFile } from "../runtime/content-tools";
 import {
   define,
-  refuseInDraft,
   type ToolContext,
   type ToolDef,
   ToolInputError,
@@ -400,9 +399,6 @@ async function sameRunner(ctx: ToolContext, before: RunnerRow): Promise<RunnerRo
 
 /** Hosts the proxy blocked become domain requests, each with a card in the conversation. */
 async function askForDomains(ctx: ToolContext, hosts: string[], command: string): Promise<string> {
-  // The requests and their cards show in the channel: a private draft only learns what was blocked.
-  if (ctx.draftFor)
-    return `The network blocked ${hosts.join(", ")}. A private draft can't ask for access; the person can ask you again without draft mode.`;
   const outcome = await recordBlocked(ctx.deps, {
     workspaceId: ctx.workspaceId,
     agentId: ctx.agent.id,
@@ -684,7 +680,6 @@ const requestSecret = defineStored(
       return { raises: [{ flag: "B", source: `request_secret ${input.name}` }] };
     },
     async run(ctx, input, runner) {
-      refuseInDraft(ctx);
       const requestId = newId("sr");
       const { data } = await onRunner<"secret.prepare", { publicKey: string }>(
         ctx,
@@ -1445,7 +1440,6 @@ const browserAskPerson = defineStored(
       return input.kind === "login" ? { raises: [{ flag: "B", source: "browser_ask_person login" }] } : {};
     },
     async run(ctx, input, checked) {
-      refuseInDraft(ctx);
       const runner = browserOf(checked);
       const page = await browserCall(ctx, runner, "browser_list_tabs", {}, "browser.act", {
         action: "tabs",

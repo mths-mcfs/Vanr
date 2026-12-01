@@ -195,6 +195,8 @@ export function connectionTools(
         name,
         description: `[${conn.label}] ${tool.description || label}`.slice(0, 1024),
         effect,
+        // A read its owner allowed without asking reaches no one: it may run in a private draft.
+        draftSafe: effect === "K0" && !asks,
         input: argsValidator(tool.inputSchema),
         jsonSchema: tool.inputSchema,
         async plan(_ctx, input) {

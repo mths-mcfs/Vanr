@@ -572,6 +572,9 @@ export async function deliverAgentMail(
     .catch((err) => log.warn("agent_mail_inbox.sent_copy_failed", { inboxId: box.id, err }));
 }
 
+/** Every inbox tool, whatever the box's level (the draft allowlist walks them). */
+export const INBOX_TOOLS: readonly ToolDef<unknown>[] = [inboxList, inboxRead, inboxSend];
+
 export async function inboxToolsFor(run: InboxRun): Promise<ToolDef<unknown>[]> {
   if (!inboxProvider(run.deps)) return [];
   const found = await boxIn(run);

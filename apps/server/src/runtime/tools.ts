@@ -168,8 +168,8 @@ export interface ToolContext {
   /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
   postCard(body: string, meta: MessageMeta, opts?: CardOptions): Promise<Message>;
   /**
-   * Set in a draft-first run: the answer is this person's private draft, so nothing may be written where the
-   * channel sees it (a card, a proposal, a debate, a request). Tools that would check `refuseInDraft` first.
+   * Set in a draft-first run: the answer is this person's private draft, so the run reaches no one else.
+   * `runTool` refuses every tool off the draft allowlist (`allowedInDraft`).
    */
   draftFor?: string | null;
   /** Partial output of the running tool (the text so far); it becomes `run.tool_result`. */
@@ -310,6 +310,8 @@ export interface ToolDef<I = unknown> {
   builtin?: ToolSpec["builtin"];
   /** Default effect class. `plan` can raise the class for one call. */
   effect: EffectClass;
+  /** A dynamic tool that only reads (a connector's read): it may run in a draft (`allowedInDraft`). */
+  draftSafe?: boolean;
   /** Destination, flags, preview and payload of this call. Without it, the class's default. */
   plan?(ctx: ToolContext, input: I): Promise<ToolPlan>;
   /**
@@ -338,9 +340,64 @@ export class ToolInputError extends Error {
 }
 
 export const DRAFT_REFUSAL =
-  "This reply is a private draft: actions the channel would see (a card, a reaction, a memory, a reminder or routine that posts later) only run when you are called without draft mode.";
+  "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others would see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out) runs once they post your reply and call you again.";
 
-/** In a draft run, refused before anything is written: the row, its card or its announcement would reach the channel. */
+/**
+ * What a draft run may do: reads, its own plan, and a helper agent (whose run is private too). Everything else
+ * reaches someone besides the requester, so it is refused, and a new tool is refused until it is listed here.
+ * Assignment tools never run in a draft (an assignment's thread doesn't run draft-first).
+ */
+export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
+  // the agent's own
+  "search",
+  "use_skill",
+  "open_skill_file",
+  "update_plan",
+  "delegate_to_agent",
+  "list_reminders",
+  // the workspace, read
+  "list_issues",
+  "list_drive_files",
+  "read_drive_file",
+  "open_wiki_page",
+  "list_events",
+  "find_available_time",
+  "list_routines",
+  "read_debate",
+  "list_bases",
+  "read_base_schema",
+  "query_base",
+  "db_list_tables",
+  "db_describe_table",
+  "db_query",
+  // mail, read
+  "mail_read",
+  "mail_search",
+  "mail_folders",
+  "inbox_list",
+  "inbox_read",
+  // the runner, read
+  "environment_status",
+  "read_file",
+  "list_files",
+  "browser_navigate",
+  "browser_back",
+  "browser_read",
+  "browser_scroll",
+  "browser_wait",
+  "browser_list_tabs",
+  "browser_close",
+]);
+
+/**
+ * May this tool run in a draft run: listed and a read (K0, so a writing tool of the same name, like an
+ * assignment's `update_plan`, stays out), or a connector's tool its owner classed as a read.
+ */
+export function allowedInDraft(tool: Pick<ToolDef<unknown>, "name" | "effect" | "draftSafe">): boolean {
+  return (DRAFT_ALLOWED.has(tool.name) && tool.effect === "K0") || tool.draftSafe === true;
+}
+
+/** For a path a draft-allowed tool can take that would still reach others (a connector read that asks a card). */
 export function refuseInDraft(ctx: Pick<ToolContext, "draftFor">): void {
   if (ctx.draftFor) throw new ToolInputError(DRAFT_REFUSAL);
 }
@@ -433,7 +490,6 @@ const remember = define({
     replaces: z.string().min(1).max(64).optional(),
   }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const { db, hub, now } = ctx.deps;
     const old = input.replaces ? await ownMemory(ctx, input.replaces) : undefined;
     if (memoryWriteNeedsReview(ctx.risk))
@@ -533,7 +589,6 @@ const updateMemory = define({
   // 4000 like a person's feedback, which also becomes a memory and can go stale.
   input: z.object({ id: z.string().min(1).max(64), text: z.string().trim().min(1).max(4000) }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const current = await ownMemory(ctx, input.id);
     if (memoryWriteNeedsReview(ctx.risk))
       return queueForReview(ctx, "edit_memory", "update", { current, text: input.text });
@@ -555,7 +610,6 @@ const forget = define({
   effect: "K1",
   input: z.object({ id: z.string().min(1).max(64) }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const current = await ownMemory(ctx, input.id);
     if (memoryWriteNeedsReview(ctx.risk))
       return queueForReview(ctx, "forget", "archive", { current, text: current.text });
@@ -645,7 +699,6 @@ const react = define({
   effect: "K1",
   input: z.object({ emoji: z.string().trim().min(1).max(16) }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     if (!ctx.trigger) throw new ToolInputError("No message to react to");
     const { db, hub } = ctx.deps;
     const added = await db
@@ -681,7 +734,6 @@ const scheduleReminder = define({
   effect: "K1",
   input: z.object({ text: z.string().trim().min(1).max(500), at: z.string().datetime({ offset: true }) }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const at = new Date(input.at);
     if (at.getTime() <= ctx.deps.now().getTime()) throw new ToolInputError("The time is in the past");
     const id = newId("rem");
@@ -879,7 +931,6 @@ const postMessageTool = define({
     };
   },
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const channel = await channelByName(ctx, input.channel);
     if (channel.id === ctx.channel.id) throw new ToolInputError("To post here, reply normally");
     const delay = ctx.deps.config.undoSendMs;
@@ -938,7 +989,6 @@ export async function createProposal(
     evidence: string;
   },
 ) {
-  refuseInDraft(ctx);
   if (input.after === input.before)
     throw new ToolInputError("The proposed text is the same as the current one");
   const id = newId("prp");
@@ -1138,6 +1188,8 @@ export async function runTool(
 ): Promise<RanTool> {
   const tool = tools.find((t) => t.name === name);
   if (!tool) return { content: `Unknown tool ${name}`, isError: true };
+  // A draft run reaches no one but the requester: off the allowlist, nothing is planned or written.
+  if (ctx.draftFor && !allowedInDraft(tool)) return { content: DRAFT_REFUSAL, isError: true };
   const parsed = tool.input.safeParse(rawInput);
   if (!parsed.success) {
     return { content: `Invalid input: ${z.prettifyError(parsed.error)}`, isError: true };

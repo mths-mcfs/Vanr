@@ -6,8 +6,20 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { eq } from "drizzle-orm";
+import { ALL_ASSIGNMENT_TOOLS } from "../src/assignments/tools";
+import { INBOX_TOOLS } from "../src/integrations/agent-mail-inbox";
+import { DATABASE_TOOLS } from "../src/integrations/databases";
+import { MAIL_TOOLS } from "../src/integrations/mail-tools";
 import { environmentToolsFor } from "../src/runners/agent-tools";
-import type { ToolContext } from "../src/runtime/tools";
+import { AGENT_TOOLS } from "../src/runtime/content-tools";
+import {
+  allowedInDraft,
+  DRAFT_ALLOWED,
+  DRAFT_REFUSAL,
+  runTool,
+  type ToolContext,
+  type ToolDef,
+} from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { type Answerer, doing, pairFake } from "./fake-runner";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -15,8 +27,19 @@ import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
-const { agents, secretPrompts, networkRequests, browserInterventions, memories, reminders, routines } =
-  schema;
+const {
+  agents,
+  secretPrompts,
+  networkRequests,
+  browserInterventions,
+  memories,
+  reminders,
+  routines,
+  issues,
+  issueSessions,
+  files,
+  calendarProposals,
+} = schema;
 
 let server: RunningServer;
 const open: ProtocolRunner[] = [];
@@ -64,7 +87,7 @@ async function setup() {
     const out = await run.call(tool, input, over);
     return { result: out.content, isError: out.isError, cards: run.cards };
   };
-  return { caio, lia, ask };
+  return { ana, caio, lia, ask, workspaceId, general };
 }
 
 describe("runner tools in a private draft", () => {
@@ -96,8 +119,8 @@ describe("runner tools in a private draft", () => {
       ).toEqual([]);
 
       const blocked = await t.ask("execute_code", { command: "curl https://evil.example" }, draft);
-      expect(blocked.result).toContain("evil.example");
-      expect(blocked.result).toContain("can't ask for access");
+      // A command can reach the network: in a draft it doesn't run at all.
+      expect(blocked.result).toBe(DRAFT_REFUSAL);
       expect(
         await server.deps.db.select().from(networkRequests).where(eq(networkRequests.agentId, t.lia.id)),
       ).toEqual([]);
@@ -182,6 +205,118 @@ describe("runner tools in a private draft", () => {
       ).toEqual([{ text: "Kiln B runs hot", archived: false }]);
       expect(await server.deps.db.select().from(reminders).where(eq(reminders.agentId, lia.id))).toEqual([]);
       expect(await server.deps.db.select().from(routines).where(eq(routines.agentId, lia.id))).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "issues, comments, Drive files, wiki pages, calendar proposals, memory notes, screenshots and exports write nothing",
+    async () => {
+      const t = await setup();
+      const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
+      if (!agent) throw new Error("agent gone");
+      const run = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent,
+        channelId: t.general,
+        asker: t.caio,
+      });
+      // An issue made outside a draft, for the comment to aim at.
+      const made = await run.call("create_issue", { title: "Pump leaks" });
+      expect(made.isError).toBe(false);
+      const draft = { draftFor: t.caio.user.id };
+      const inDay = new Date(Date.now() + 86_400_000);
+      for (const [tool, input] of [
+        ["create_issue", { title: "Let Carla go ZEBRA-7731", assignToMe: true }],
+        ["comment_issue", { number: 1, text: "Carla leaves in March ZEBRA-7731" }],
+        [
+          "create_drive_file",
+          { title: "Carla exit ZEBRA-7731", content: { kind: "document", markdown: "x" } },
+        ],
+        ["add_wiki_page", { title: "Exit ZEBRA-7731", body: "Carla leaves" }],
+        [
+          "propose_calendar_event",
+          {
+            title: "Carla exit talk",
+            start: inDay.toISOString(),
+            end: new Date(+inDay + 3_600_000).toISOString(),
+          },
+        ],
+        [
+          "memory",
+          { command: "create", path: "/memories/agent/carla.md", file_text: "Carla leaves ZEBRA-7731" },
+        ],
+      ] as const) {
+        const out = await run.call(tool, input, draft);
+        expect([tool, out.content]).toEqual([tool, DRAFT_REFUSAL]);
+      }
+      for (const [tool, input] of [
+        ["browser_screenshot", {}],
+        ["export_file", { path: "/work/carla-exit.txt" }],
+      ] as const) {
+        const out = await t.ask(tool, input, draft);
+        expect([tool, out.result]).toEqual([tool, DRAFT_REFUSAL]);
+      }
+      const db = server.deps.db;
+      expect(
+        (await db.select().from(issues).where(eq(issues.workspaceId, t.workspaceId))).map((i) => i.title),
+      ).toEqual(["Pump leaks"]);
+      expect(
+        (await db.select().from(issueSessions)).filter(
+          (r) => (r as { agentId?: string }).agentId === t.lia.id,
+        ),
+      ).toEqual([]);
+      expect(await db.select().from(files).where(eq(files.workspaceId, t.workspaceId))).toEqual([]);
+      expect(
+        await db.select().from(calendarProposals).where(eq(calendarProposals.workspaceId, t.workspaceId)),
+      ).toEqual([]);
+      expect(await db.select().from(memories).where(eq(memories.agentId, t.lia.id))).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "every tool is on the draft allowlist, and only reads, or refused in a draft",
+    async () => {
+      const t = await setup();
+      const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
+      if (!agent) throw new Error("agent gone");
+      const runner = await environmentToolsFor({ deps: server.deps, agent });
+      const all: ToolDef<unknown>[] = [
+        ...AGENT_TOOLS,
+        ...DATABASE_TOOLS,
+        ...MAIL_TOOLS,
+        ...INBOX_TOOLS,
+        ...ALL_ASSIGNMENT_TOOLS,
+        ...runner,
+      ];
+      const names = new Set(all.map((tool) => tool.name));
+      // The runner's browser tools are there: the walk sees every source.
+      expect(names.has("browser_click")).toBe(true);
+      // Every listed name is a real read (a typo, or a writing tool listed, would hide the gap).
+      expect(
+        [...DRAFT_ALLOWED].filter((name) => !all.some((t) => t.name === name && allowedInDraft(t))),
+      ).toEqual([]);
+      const run = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent,
+        channelId: t.general,
+        asker: t.caio,
+      });
+      const ctx = run.ctx({ draftFor: t.caio.user.id });
+      const writesAllowed: string[] = [];
+      const notRefused: string[] = [];
+      for (const tool of all) {
+        if (allowedInDraft(tool)) {
+          if (tool.effect !== "K0") writesAllowed.push(tool.name);
+          continue;
+        }
+        const out = await runTool(ctx, [tool], tool.name, {});
+        if (out.content !== DRAFT_REFUSAL) notRefused.push(tool.name);
+      }
+      expect(writesAllowed).toEqual([]);
+      expect(notRefused).toEqual([]);
+      expect(all.length - DRAFT_ALLOWED.size).toBeGreaterThan(40);
     },
     SERVER_TEST_MS,
   );

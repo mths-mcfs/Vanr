@@ -51,7 +51,7 @@ import { missingTargets } from "../wiki-links";
 import { BASE_TOOLS, defineStored } from "./base-tools";
 import { MEMORY_TOOLS } from "./memory-tool";
 import { lineDiff, linksIn } from "./preview";
-import { BUILTIN_TOOLS, refuseInDraft, type ToolContext, type ToolDef, ToolInputError } from "./tools";
+import { BUILTIN_TOOLS, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
 const { files, issues, issueTimeline, routines, calendarProposals, members, agents, debatePosts } = schema;
 const short = (s: string, n = 300) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -843,7 +843,6 @@ const createRoutineTool = defineStored({
     timezone: z.string().max(64).default("UTC"),
   }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const me = await asRequester(ctx);
     const parsed = parseSchedulePhrase(input.schedule, input.timezone, ctx.deps.now());
     if (!parsed.ok) throw new ToolInputError(`Couldn't understand the schedule (${parsed.code})`);
@@ -952,7 +951,6 @@ const updateRoutineTool = defineStored({
     active: z.boolean().optional(),
   }),
   async run(ctx, input) {
-    refuseInDraft(ctx);
     const { db } = ctx.deps;
     const [found] = await db
       .select()
@@ -1061,7 +1059,6 @@ const openDebateTool = defineStored({
       });
       return "Posted the suggestion; the person can open it.";
     }
-    refuseInDraft(ctx);
     const debate = await domain(
       openDebate(ctx.deps, {
         workspaceId: ctx.workspaceId,
