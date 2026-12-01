@@ -962,6 +962,14 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
       else if (key === "help.autocorrect") unread(ctx, "git autocorrect");
       else if (GIT_EXEC_KEYS.test(key)) ctx.facts.opaque.push(`git -c ${key}`);
     }
+    // An option from a variable or a pattern (`git -[C] . clean`, `git -C $X`) can change which word is the
+    // subcommand.
+    for (let k = 1; k < at; k++) {
+      const w = argv[k] as string;
+      const conf = argv[k - 1] === "-c" || argv[k - 1] === "--config-env";
+      if (conf ? GLOB.test(w.split("=")[0] as string) : dyn[k] || GLOB.test(w))
+        unread(ctx, "git option from a variable or a pattern");
+    }
     // The subcommand from a variable or a pattern (`git [c]lean`), or an alias of that name set on the command
     // line, isn't the word that runs.
     if (dyn[at] || /[$`]/.test(sub) || GLOB.test(sub))
