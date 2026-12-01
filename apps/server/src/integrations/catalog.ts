@@ -78,7 +78,10 @@ export const BUILTIN_AREAS = {
     write: ["create_drive_file", "update_drive_file", "share_drive_file"],
   },
   issues: { read: ["list_issues"], write: ["create_issue", "update_issue", "comment_issue"] },
-  calendar: { read: ["list_events", "find_available_time"], write: ["propose_calendar_event"] },
+  calendar: {
+    read: ["list_events", "find_available_time"],
+    write: ["propose_calendar_event", "update_calendar_event"],
+  },
   wiki: {
     read: ["open_wiki_page"],
     write: ["add_wiki_page", "update_wiki_page", "link_to_wiki", "propose_wiki_edit"],

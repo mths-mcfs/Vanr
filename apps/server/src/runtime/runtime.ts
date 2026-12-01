@@ -51,6 +51,8 @@ import {
 import { assignmentOfRun } from "../assignments/budget";
 import { publishAssignment } from "../assignments/core";
 import { assignmentPrompt, assignmentRouting } from "../assignments/tools";
+import { googleSweep } from "../calendar-google";
+import { refreshDueOutsideCalendars } from "../calendar-ics";
 import { type ChannelRow, canReadChannel, channelBudgetScope, channelSpendScope } from "../channels";
 import type { AppDeps, CompleteInput, CompleteResult, RuntimePort } from "../context";
 import {
@@ -1902,7 +1904,7 @@ export class AgentRuntime implements RuntimePort {
           // Inside the caller's transaction when it gives one (the outbox's): the queued send and its receipt
           // exist together, and on a single connection a write outside it would wait on that transaction.
           await (tx ?? db).insert(reversibleActions).values({
-            id: newId("act"),
+            id: action.id ?? newId("act"),
             workspaceId: live.workspaceId,
             agentId: live.agent.id,
             runId: live.runId,
@@ -2977,6 +2979,12 @@ export class AgentRuntime implements RuntimePort {
       await expireRunnerRequests(this.deps);
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
+      // Outside calendars (ICS, busy only): the oldest ones are read again.
+      await refreshDueOutsideCalendars(this.deps).catch((err) =>
+        log.error("calendar.outside_failed", { err }),
+      );
+      // Google Calendar: a pending notice, the 15-minute sweep and a push channel to renew.
+      await googleSweep(this.deps).catch((err) => log.error("google_calendar.sweep_failed", { err }));
       const due = await db
         .select()
         .from(reminders)

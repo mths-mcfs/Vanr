@@ -4,12 +4,22 @@
 import type { ActorRef, IssueStage, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { localParts } from "@vanr/engine/recurrence";
 import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
 import { and, asc, desc, eq, ilike, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace } from "../agents";
-import { eventsInRange, expand } from "../calendar";
+import {
+  busyOf,
+  eventFor,
+  eventsInRange,
+  expand,
+  publishEvent,
+  recordChange,
+  ruleOf,
+  timezoneOf,
+} from "../calendar";
 import { channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
 import {
@@ -42,6 +52,8 @@ import {
   visibleIssuesSql,
 } from "../issues";
 import { log } from "../logger";
+import { notify } from "../notifications";
+import { publishProposals, requireEditor } from "../routes/calendar";
 import {
   canSeeRoutine,
   DEFAULT_POLICY,
@@ -63,7 +75,17 @@ import { MEMORY_TOOLS } from "./memory-tool";
 import { lineDiff, linksIn } from "./preview";
 import { BUILTIN_TOOLS, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
-const { files, issues, issueTimeline, routines, calendarProposals, members, agents, debatePosts } = schema;
+const {
+  files,
+  issues,
+  issueTimeline,
+  routines,
+  calendarEntries,
+  calendarProposals,
+  members,
+  agents,
+  debatePosts,
+} = schema;
 const short = (s: string, n = 300) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 export const self = (ctx: ToolContext): ActorRef => ({ type: "agent", id: ctx.agent.id });
@@ -728,9 +750,17 @@ async function asRequester(ctx: ToolContext): Promise<WorkspaceMember> {
   return { workspaceId: ctx.workspaceId, userId: m.userId, role: m.role, handle: m.handle };
 }
 
+/** "2026-11-03 09:00": the time as the person reads it in their zone. */
+function localLabel(at: Date, tz: string): string {
+  const p = localParts(at, tz);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${p.y}-${two(p.m)}-${two(p.d)} ${two(p.hh)}:${two(p.mm)}`;
+}
+
 const listEvents = defineStored({
   name: "list_events",
-  description: "List calendar events of the person asking between two dates (default: the next 7 days).",
+  description:
+    "List calendar events of the person asking between two dates (default: the next 7 days), with ids and local times.",
   effect: "K0",
   input: z.object({
     from: z.iso.datetime({ offset: true }).optional(),
@@ -738,16 +768,22 @@ const listEvents = defineStored({
   }),
   async run(ctx, input) {
     const me = await asRequester(ctx);
+    const tz = await timezoneOf(ctx.deps.db, ctx.workspaceId, me.userId);
     const from = input.from ? new Date(input.from) : ctx.deps.now();
     const to = input.to ? new Date(input.to) : new Date(from.getTime() + 7 * 86_400_000);
     if (to < from) throw new ToolInputError("The range ends before it starts: `to` must be after `from`");
     const events = (await eventsInRange(ctx.deps.db, me, from, to)).flatMap((r) => expand(r, from, to));
-    if (events.length === 0) return "No events.";
-    return events
-      .sort((a, b) => a.start.localeCompare(b.start))
-      .slice(0, 50)
-      .map((e) => `${e.start} → ${e.end} · ${e.title}${e.location ? ` · ${e.location}` : ""}`)
-      .join("\n");
+    if (events.length === 0) return `No events. (Times are in ${tz}.)`;
+    return [
+      `Times in ${tz}.`,
+      ...events
+        .sort((a, b) => a.start.localeCompare(b.start))
+        .slice(0, 50)
+        .map(
+          (e) =>
+            `[${e.id}${e.recurrence ? " · repeats" : ""}] ${localLabel(new Date(e.start), tz)} → ${localLabel(new Date(e.end), tz)} (${e.start}) · ${e.title}${e.location ? ` · ${e.location}` : ""}`,
+        ),
+    ].join("\n");
   },
 });
 
@@ -765,10 +801,14 @@ async function personIds(ctx: ToolContext, handles: string[]): Promise<string[]>
   return out;
 }
 
+const WORK_START = 9 * 60;
+const WORK_END = 18 * 60;
+
+/** Weekdays 9:00 to 18:00 in the asking person's zone; busy comes from the calendar and the outside calendars. */
 const findFreeTime = defineStored({
   name: "find_available_time",
   description:
-    "Find times when the person asking and the given people (by @handle) are all free, on weekdays between 9:00 and 18:00 UTC, in the next days.",
+    "Find times when the person asking and the given people (by @handle) are all free, on weekdays between 9:00 and 18:00 in the asking person's time zone, in the next days. Counts busy time from their outside calendars too.",
   effect: "K0",
   input: z.object({
     handles: z.array(z.string()).max(10).default([]),
@@ -777,7 +817,8 @@ const findFreeTime = defineStored({
   }),
   async run(ctx, input) {
     const me = await asRequester(ctx);
-    const people = [me.userId, ...(await personIds(ctx, input.handles))];
+    const tz = await timezoneOf(ctx.deps.db, ctx.workspaceId, me.userId);
+    const people = [...new Set([me.userId, ...(await personIds(ctx, input.handles))])];
     const from = ctx.deps.now();
     const to = new Date(from.getTime() + input.days * 86_400_000);
     const busy: [number, number][] = [];
@@ -786,17 +827,29 @@ const findFreeTime = defineStored({
       for (const r of await eventsInRange(ctx.deps.db, view, from, to))
         for (const e of expand(r, from, to)) busy.push([Date.parse(e.start), Date.parse(e.end)]);
     }
+    for (const b of await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to))
+      busy.push([b.start.getTime(), b.end.getTime()]);
     const slots: string[] = [];
     const step = 30 * 60_000;
     const len = input.durationMinutes * 60_000;
     let t = Math.ceil(from.getTime() / step) * step;
     while (t + len <= to.getTime() && slots.length < 8) {
-      const d = new Date(t);
-      const day = d.getUTCDay();
-      const minutes = d.getUTCHours() * 60 + d.getUTCMinutes();
-      const inHours = day >= 1 && day <= 5 && minutes >= 9 * 60 && minutes + input.durationMinutes <= 18 * 60;
+      const start = new Date(t);
+      const end = new Date(t + len);
+      const p = localParts(start, tz);
+      const q = localParts(end, tz);
+      const day = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+      const minutes = p.hh * 60 + p.mm;
+      const endMinutes = q.hh * 60 + q.mm;
+      const inHours =
+        day >= 1 &&
+        day <= 5 &&
+        minutes >= WORK_START &&
+        q.d === p.d &&
+        endMinutes <= WORK_END &&
+        endMinutes > minutes;
       if (inHours && !busy.some(([s, e]) => s < t + len && e > t)) {
-        slots.push(`${d.toISOString()} → ${new Date(t + len).toISOString()}`);
+        slots.push(`${localLabel(start, tz)} → ${localLabel(end, tz)} ${tz} (${start.toISOString()})`);
         t += 2 * 60 * 60_000; // spreads the suggestions
       } else t += step;
     }
@@ -804,23 +857,43 @@ const findFreeTime = defineStored({
   },
 });
 
+const slotSchema = z.object({
+  start: z.iso.datetime({ offset: true }),
+  end: z.iso.datetime({ offset: true }),
+});
+
+/**
+ * Up to three times: the card goes to this conversation, a participant picks one there (or on the calendar) and
+ * that one becomes the event. The other participants get a notice.
+ */
 const proposeEvent = defineStored({
   name: "propose_calendar_event",
   description:
-    "Suggest a calendar event. The person who asked confirms it in the calendar before it's created.",
+    "Suggest a calendar event with up to 3 times: start/end plus up to 2 alternatives. A card goes to this conversation and a participant picks one time there; that time becomes the event. The other people are notified.",
   effect: "K1",
   input: z.object({
     title: z.string().trim().min(1).max(200),
     start: z.iso.datetime({ offset: true }),
     end: z.iso.datetime({ offset: true }),
+    alternatives: z.array(slotSchema).max(2).default([]),
     handles: z.array(z.string()).max(20).default([]),
     note: z.string().max(1000).optional(),
   }),
   async run(ctx, input) {
     const me = await asRequester(ctx);
-    if (new Date(input.end) <= new Date(input.start))
-      throw new ToolInputError("The event must end after it starts");
+    const now = ctx.deps.now();
+    const slots = [{ start: input.start, end: input.end }, ...input.alternatives].map((s) => ({
+      start: new Date(s.start),
+      end: new Date(s.end),
+    }));
+    for (const s of slots) {
+      if (s.end <= s.start) throw new ToolInputError("Each time must end after it starts");
+      if (s.start < now) throw new ToolInputError("That time is in the past: propose a future time");
+    }
+    if (new Set(slots.map((s) => `${s.start.getTime()}/${s.end.getTime()}`)).size !== slots.length)
+      throw new ToolInputError("The same time appears twice: offer different times");
     const people = [...new Set([me.userId, ...(await personIds(ctx, input.handles))])];
+    const participants = people.map((id) => ({ type: "person" as const, id }));
     const [row] = await ctx.deps.db
       .insert(calendarProposals)
       .values({
@@ -828,14 +901,120 @@ const proposeEvent = defineStored({
         workspaceId: ctx.workspaceId,
         agentId: ctx.agent.id,
         title: input.title,
-        start: new Date(input.start),
-        end: new Date(input.end),
-        participants: people.map((id) => ({ type: "person" as const, id })),
+        start: new Date(Math.min(...slots.map((s) => s.start.getTime()))),
+        end: new Date(Math.max(...slots.map((s) => s.end.getTime()))),
+        options: slots.map((s) => ({ start: s.start.toISOString(), end: s.end.toISOString() })),
+        participants,
         note: input.note ?? null,
-        createdAt: ctx.deps.now(),
+        channelId: ctx.channel.id,
+        createdAt: now,
       })
       .returning();
-    return `Proposed "${input.title}" (${row?.id}). ${ctx.trigger?.authorName ?? "The person"} confirms it in the calendar.`;
+    if (!row) throw new Error("proposal insert failed");
+    const card = await ctx.postCard(input.title, { calendarProposal: { proposalId: row.id } });
+    await ctx.deps.db
+      .update(calendarProposals)
+      .set({ messageId: card.id })
+      .where(eq(calendarProposals.id, row.id));
+    for (const userId of people.filter((id) => id !== me.userId))
+      await notify(ctx.deps, {
+        workspaceId: ctx.workspaceId,
+        userId,
+        kind: "calendar_proposal",
+        groupKey: `calendar_proposal:${row.id}`,
+        actor: self(ctx),
+        source: { channelId: ctx.channel.id, messageId: card.id, label: input.title },
+        latest: { title: input.title, start: slots[0]?.start.toISOString() ?? "" },
+      });
+    publishProposals(ctx.deps, ctx.workspaceId, participants);
+    return `Proposed "${input.title}" with ${slots.length} time(s) (${row.id}). A participant picks one in this conversation; nothing is booked until then.`;
+  },
+});
+
+/**
+ * Moves or renames an event the person asking may edit. It becomes an undoable action and a line in the event's
+ * history; the other people get a notice. A whole series and past times stay with the person.
+ */
+const updateEvent = defineStored({
+  name: "update_calendar_event",
+  description:
+    "Move or rename a calendar event the person asking can edit (use the id from list_events). Not for repeating events or past times. The person can undo it.",
+  effect: "K1",
+  input: z.object({
+    eventId: z.string().min(1).max(64),
+    title: z.string().trim().min(1).max(200).optional(),
+    start: z.iso.datetime({ offset: true }).optional(),
+    end: z.iso.datetime({ offset: true }).optional(),
+    location: z.string().trim().max(300).nullable().optional(),
+  }),
+  async run(ctx, input) {
+    const me = await asRequester(ctx);
+    const { db } = ctx.deps;
+    const row = await domain(eventFor(db, me, input.eventId));
+    await domain(Promise.resolve().then(() => requireEditor(row, me)));
+    if (ruleOf(row)) throw new ToolInputError("This event repeats: ask the person to change the series");
+    const start = input.start ? new Date(input.start) : row.start;
+    const end = input.end
+      ? new Date(input.end)
+      : input.start
+        ? new Date(start.getTime() + (row.end.getTime() - row.start.getTime()))
+        : row.end;
+    if (end <= start) throw new ToolInputError("The event must end after it starts");
+    if ((input.start || input.end) && start < ctx.deps.now())
+      throw new ToolInputError("That time is in the past: pick a future time");
+    const updated = await db.transaction(async (tx) => {
+      const [saved] = await tx
+        .update(calendarEntries)
+        .set({
+          title: input.title ?? row.title,
+          start,
+          end,
+          location: input.location !== undefined ? input.location : row.location,
+          updatedAt: ctx.deps.now(),
+        })
+        .where(eq(calendarEntries.id, row.id))
+        .returning();
+      if (!saved) throw new ToolInputError("Event not found");
+      const actionId = newId("act");
+      await ctx.recordAction(
+        {
+          id: actionId,
+          kind: "calendar_event_updated",
+          target: { type: "event", id: row.id, title: saved.title },
+          params: { eventId: row.id },
+        },
+        tx,
+      );
+      await recordChange(
+        { ...ctx.deps, db: tx },
+        {
+          workspaceId: ctx.workspaceId,
+          entryId: row.id,
+          actor: self(ctx),
+          kind: "updated",
+          before: row,
+          after: saved,
+          actionId,
+        },
+      );
+      return saved;
+    });
+    publishEvent(ctx.deps, updated);
+    const people = new Set(updated.participants.filter((p) => p.type === "person").map((p) => p.id));
+    if (updated.createdBy.type === "person") people.add(updated.createdBy.id);
+    people.delete(me.userId);
+    for (const userId of people)
+      await notify(ctx.deps, {
+        workspaceId: ctx.workspaceId,
+        userId,
+        kind: "calendar_change",
+        groupKey: `calendar_change:${row.id}`,
+        actor: self(ctx),
+        source: { calendarEventId: row.id, label: updated.title },
+        latest: { title: updated.title, start: updated.start.toISOString() },
+      });
+    const tz = await timezoneOf(db, ctx.workspaceId, me.userId);
+    return `Updated "${updated.title}": ${localLabel(updated.start, tz)} → ${localLabel(updated.end, tz)} ${tz}. The person can undo it.`;
   },
 });
 
@@ -1174,6 +1353,7 @@ export const CONTENT_TOOLS: readonly ToolDef<unknown>[] = [
   listEvents,
   findFreeTime,
   proposeEvent,
+  updateEvent,
   createRoutineTool,
   listRoutinesTool,
   updateRoutineTool,

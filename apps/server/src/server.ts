@@ -16,6 +16,7 @@ import { purgeTrash } from "./drive";
 import { extractPending } from "./drive-extract";
 import { errorBody } from "./http";
 import { holdInstanceLock } from "./instance-lock";
+import { createGoogleCalendarApi } from "./integrations/google-calendar";
 import { guardedFetch } from "./integrations/net";
 import { type GuardedConnector, postgresGuardedConnector } from "./integrations/sql-identity";
 import { routedBlobs } from "./integrations/storage";
@@ -370,6 +371,10 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     // Push goes only to known push service hosts (push.ts), without redirects: it doesn't go through
     // guardedFetch, which would resolve DNS to check for a private network.
     push: webPushSender(await steps.loadVapid(effective), opts.fetchExternal ?? fetch),
+    // Google Calendar: Google's fixed addresses, without guardedFetch (as push above).
+    google: effective.social.google
+      ? createGoogleCalendarApi(effective.social.google, opts.fetchExternal ?? fetch, now)
+      : null,
     runtime: opts.runtime ? opts.runtime(runtime.port()) : runtime.port(),
     testModelFor: (workspaceId) => testModelCheck(deps, workspaceId, opts.forceFakeModels === true),
     wikiLive: collab.live,

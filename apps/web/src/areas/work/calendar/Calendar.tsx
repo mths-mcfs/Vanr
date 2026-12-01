@@ -312,7 +312,8 @@ function Proposals({
   const answer = (proposal: { id: string; title: string }, how: typeof confirm | typeof dismiss) => {
     titles.current.set(proposal.id, proposal.title);
     mark(proposal.id, true);
-    how.mutate({ workspaceId, proposalId: proposal.id });
+    if (how === confirm) confirm.mutate({ workspaceId, proposalId: proposal.id, body: {} });
+    else dismiss.mutate({ workspaceId, proposalId: proposal.id });
   };
   if (range.proposals.length === 0) return null;
   const when = new Intl.DateTimeFormat(locale, {

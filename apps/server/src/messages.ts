@@ -162,6 +162,7 @@ export async function memoriesFor(db: Db, messageIds: string[]): Promise<Map<str
 const ACTION_KINDS: Record<AgentActionKind, true> = {
   base_rows_upserted: true,
   calendar_event_created: true,
+  calendar_event_updated: true,
   channel_created: true,
   file_created: true,
   file_updated: true,

@@ -178,8 +178,12 @@ export class FakeWork {
         start: "2026-11-13T15:00:00.000Z",
         end: "2026-11-13T15:30:00.000Z",
         note: "They answer before noon on Fridays.",
+        options: [{ start: "2026-11-13T15:00:00.000Z", end: "2026-11-13T15:30:00.000Z" }],
         participants: [ana],
         status: "pending",
+        chosen: null,
+        decidedBy: null,
+        eventId: null,
       },
     ];
     this.routines = [

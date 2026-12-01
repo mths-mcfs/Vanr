@@ -14,10 +14,17 @@ import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
-import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { AgentRow } from "./agents";
 import { MAX_ROUNDS, synthesisPrompt, TRANSCRIPT_CHARS, TURN_EXTRA_CHARS, turnPrompt } from "./debates";
-import { visibleRunsSql } from "./routines";
+import {
+  contextChars,
+  fileRoutineSystem,
+  type RoutineRow,
+  targetOf,
+  triggersOf,
+  visibleRunsSql,
+} from "./routines";
 
 const { agents, routineExecutions, runs } = schema;
 
@@ -81,29 +88,64 @@ export async function speakerAgents(
 }
 
 /**
- * What the routine's latest executions cost (the sum of each run's ledger), from the newest to the oldest. Only the
- * runs the person sees count (`visibleRunsSql`, the history's rule): a run they can't read, or one fired for a channel
- * they don't read, doesn't show through its cost.
+ * What each routine's latest executions cost (the sum of each run's ledger), from the newest to the oldest, in one
+ * query for all of them (the calendar asks for the week's routines at once). Only the runs the person sees count
+ * (`visibleRunsSql`, the history's rule): a run they can't read, or one fired for a channel they don't read, doesn't
+ * show through its cost.
  */
 export async function recentRoutineCosts(
   db: Db,
-  routineId: string,
+  routineIds: readonly string[],
   viewer: { workspaceId: string; userId: string },
-): Promise<number[]> {
+): Promise<Map<string, number[]>> {
+  const out = new Map<string, number[]>();
+  if (routineIds.length === 0) return out;
+  const seen = visibleRunsSql(db, viewer, {
+    channelId: sql.raw("r2.channel_id"),
+    runId: sql.raw("r2.run_id"),
+  });
   const rows = await db
-    .select({ cost: runs.costUsd })
+    .select({ routineId: routineExecutions.routineId, cost: runs.costUsd })
     .from(routineExecutions)
     .innerJoin(runs, eq(runs.id, routineExecutions.runId))
     .where(
       and(
-        eq(routineExecutions.routineId, routineId),
+        inArray(routineExecutions.routineId, [...routineIds]),
         isNotNull(routineExecutions.runId),
-        visibleRunsSql(db, viewer),
+        sql`${routineExecutions.id} in (select r2.id from routine_executions r2 where r2.routine_id = ${routineExecutions.routineId}
+          and r2.run_id is not null and ${seen} order by r2.at desc limit ${RECENT_RUNS})`,
       ),
     )
-    .orderBy(desc(routineExecutions.at))
-    .limit(RECENT_RUNS);
-  return rows.map((r) => Number(r.cost ?? 0));
+    .orderBy(desc(routineExecutions.at));
+  for (const r of rows) out.set(r.routineId, [...(out.get(r.routineId) ?? []), Number(r.cost ?? 0)]);
+  return out;
+}
+
+/**
+ * What one run of the routine costs: the ceiling when there is one (a file, a debate) and what the latest runs
+ * measured. A trigger can add outside content to the request (webhook, email, event): the largest one counts.
+ */
+export async function estimateRoutine(
+  db: Db,
+  workspaceId: string,
+  row: RoutineRow,
+  recent: number[],
+  at: Date,
+): Promise<RoutineEstimate> {
+  const target = targetOf(row);
+  const extra = contextChars(triggersOf(row));
+  let bound: { upToUsd: number; calls: number } | null = null;
+  if (target.kind === "file") {
+    const [agent] = await speakerAgents(db, workspaceId, [row.agentId]);
+    if (agent)
+      bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
+  } else if (target.kind === "debate")
+    bound = debateEstimate(
+      await speakerAgents(db, workspaceId, target.agentIds),
+      { roundLimit: target.roundLimit, titleChars: row.name.length, goalChars: row.prompt.length + extra },
+      at,
+    );
+  return routineEstimate({ upToUsd: bound?.upToUsd ?? null, calls: bound?.calls ?? null, recent });
 }
 
 export function routineEstimate(input: {

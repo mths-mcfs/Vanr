@@ -1035,8 +1035,10 @@ describe("what the screen sees", () => {
       await execution(routine.id, { channelId: privateCh, runId: await agentRun(5) });
       await execution(routine.id, { runId: await agentRun(1) });
       const viewer = (p: Person) => ({ workspaceId, userId: p.user.id });
-      expect(await recentRoutineCosts(server.deps.db, routine.id, viewer(bob))).toEqual([1]);
-      expect((await recentRoutineCosts(server.deps.db, routine.id, viewer(ana))).sort()).toEqual([1, 5]);
+      const costs = async (p: Person) =>
+        (await recentRoutineCosts(server.deps.db, [routine.id], viewer(p))).get(routine.id) ?? [];
+      expect(await costs(bob)).toEqual([1]);
+      expect((await costs(ana)).sort()).toEqual([1, 5]);
     },
     SERVER_TEST_MS,
   );

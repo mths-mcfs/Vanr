@@ -27,6 +27,8 @@ export const NOTIFICATION_KINDS = [
   "runner_connected",
   "browser_intervention",
   "reaction",
+  "calendar_proposal",
+  "calendar_change",
 ] as const satisfies readonly NotificationKind[];
 
 const id = z.string().min(1).max(64);

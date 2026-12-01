@@ -469,7 +469,7 @@ export const calendarProposals = pgTable(
 
 /**
  * Who changed each calendar entry: before and after each change, with its author (person or agent). An agent's
- * change carries the id of its undoable action (`agent_actions`); undoing it brings `before` back.
+ * change carries the id of its undoable action (`reversible_actions`); undoing it brings `before` back.
  */
 export const calendarEntryChanges = pgTable(
   "calendar_entry_changes",

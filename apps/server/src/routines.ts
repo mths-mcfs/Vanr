@@ -26,7 +26,7 @@ import { canonicalJson } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { occurrences, validateRule } from "@vanr/engine/recurrence";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, desc, eq, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AgentRow } from "./agents";
 import { canReadChannel, channelInWorkspace, existingDm, openDm, readableChannelsSql } from "./channels";
@@ -311,10 +311,12 @@ export function visibleRunsSql(
   return sql`((${at.channelId} is null or ${at.channelId} in ${readableChannelsSql(viewer)}) and (${at.runId} is null or ${at.runId} in ${readable}))`;
 }
 
+/** The latest executions up to now (a "skip this one" marked for later hasn't happened yet). */
 async function recentFires(
   db: Db,
   viewer: { workspaceId: string; userId: string },
   ids: string[],
+  now: Date,
 ): Promise<Map<string, ExecutionRow[]>> {
   const out = new Map<string, ExecutionRow[]>();
   if (ids.length === 0) return out;
@@ -326,6 +328,7 @@ async function recentFires(
         inArray(routineExecutions.routineId, ids),
         sql`${routineExecutions.id} in (select id from routine_executions r2 where r2.routine_id = ${routineExecutions.routineId}
           and (r2.trigger is distinct from 'test' or r2.channel_id is not null)
+          and r2.at <= ${now.toISOString()}::timestamptz
           and ${visibleRunsSql(db, viewer, { channelId: sql.raw("r2.channel_id"), runId: sql.raw("r2.run_id") })} order by r2.at desc limit ${RECENT})`,
       ),
     )
@@ -429,6 +432,7 @@ export async function toRoutines(
     deps.db,
     viewer,
     rows.map((r) => r.id),
+    deps.now(),
   );
   const triggers = await withMailStatus(deps.db, rows);
   const drafts = new Map<string, RoutineDraft>();
@@ -698,6 +702,79 @@ async function insertFire(
     .onConflictDoNothing()
     .returning();
   return run ?? null;
+}
+
+/** Reason of an execution a person skipped ahead of time. */
+export const USER_SKIP = "user";
+
+/** Whether the active routine runs at that time (its schedule or its one-off time, wherever the trigger sits). */
+export function runsAt(row: RoutineRow, at: Date): boolean {
+  if (!row.active) return false;
+  const trigger = timedTrigger(triggersOf(row));
+  if (!trigger) return false;
+  if (trigger.kind === "once") return Date.parse(trigger.at) === at.getTime();
+  const anchor = anchorOf(row);
+  const [hit] = occurrences(seriesRule(trigger.rule, anchor), {
+    from: at,
+    to: new Date(at.getTime() + 1),
+    anchor,
+    limit: 1,
+  });
+  return hit?.getTime() === at.getTime();
+}
+
+/**
+ * "Skip this one": records that time's execution as `skipped` before it comes. The scheduler records the planned
+ * time under a key unique per routine, so it finds the row and doesn't run. The row's `at` is the time itself:
+ * until then it shows neither in the history nor as the latest run. It carries the channel the run would answer in,
+ * so the history keeps it with that channel's readers. Skipping again changes nothing; a time that already has an
+ * execution recorded (queue, retry) gives 409.
+ */
+export async function skipRun(deps: AppDeps, row: RoutineRow, at: Date, by: string) {
+  const trigger = timedTrigger(triggersOf(row));
+  await deps.db
+    .insert(routineExecutions)
+    .values({
+      id: newId("rrun"),
+      routineId: row.id,
+      at,
+      status: "skipped",
+      trigger: trigger?.kind === "once" ? "once" : "schedule",
+      scheduledFor: at,
+      reason: USER_SKIP,
+      summary: `Skipped by ${by}`,
+      summaryKey: "routines.run.userSkipped",
+      summaryVars: { name: by },
+      finishedAt: at,
+      channelId: await fireChannel(deps.db, row),
+    })
+    .onConflictDoNothing();
+  const [slot] = await deps.db
+    .select({ status: routineExecutions.status, reason: routineExecutions.reason })
+    .from(routineExecutions)
+    .where(and(eq(routineExecutions.routineId, row.id), eq(routineExecutions.scheduledFor, at)));
+  if (slot?.status !== "skipped" || slot.reason !== USER_SKIP)
+    throw new HttpError(409, "routine.skip_taken", "That run is already registered");
+}
+
+/**
+ * Undoes "skip this one" (or every skip marked, without `at`) while the time hasn't come: after it the scheduler has
+ * passed and the row is history.
+ */
+export async function unskipRuns(deps: AppDeps, routineId: string, at?: Date): Promise<number> {
+  const gone = await deps.db
+    .delete(routineExecutions)
+    .where(
+      and(
+        eq(routineExecutions.routineId, routineId),
+        eq(routineExecutions.status, "skipped"),
+        eq(routineExecutions.reason, USER_SKIP),
+        gt(routineExecutions.scheduledFor, deps.now()),
+        at ? eq(routineExecutions.scheduledFor, at) : undefined,
+      ),
+    )
+    .returning({ id: routineExecutions.id });
+  return gone.length;
 }
 
 /** Records and runs (waits for the end). For whoever needs the result: email, tests. */
@@ -2021,6 +2098,18 @@ export async function saveRoutine(
         createdAt: now,
       });
     }
+    // A new schedule: the skips marked were for the old series.
+    if (edit.restart)
+      await tx
+        .delete(routineExecutions)
+        .where(
+          and(
+            eq(routineExecutions.routineId, row.id),
+            eq(routineExecutions.status, "skipped"),
+            eq(routineExecutions.reason, USER_SKIP),
+            gt(routineExecutions.scheduledFor, now),
+          ),
+        );
     return updated;
   });
 }

@@ -1,14 +1,30 @@
 // The workspace calendar: events (single or in a series), time proposals the agents make and the
 // expansion of the series over the requested range. A split series ("this and the following") becomes two
 // rows; an occurrence changed on its own becomes a separate event and leaves the series through `exdates`.
-import type { ActorRef, CalendarEvent, CalendarProposal, RecurrenceRule } from "@vanr/contract";
+import type {
+  ActorRef,
+  CalendarEvent,
+  CalendarEventChange,
+  CalendarProposal,
+  RecurrenceRule,
+} from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { localParts, occurrences, zonedTime } from "@vanr/engine/recurrence";
-import { and, eq, gte, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
+import { nudgeGoogle } from "./calendar-google";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { notFound } from "./http";
 
-const { calendarEntries, calendarProposals } = schema;
+const {
+  calendarEntries,
+  calendarProposals,
+  calendarEntryChanges,
+  outsideBusyTimes,
+  reversibleActions,
+  members,
+  workspaces,
+} = schema;
 export type EventRow = typeof calendarEntries.$inferSelect;
 export type ProposalRow = typeof calendarProposals.$inferSelect;
 
@@ -127,7 +143,7 @@ export function expand(row: EventRow, from: Date, to: Date): CalendarEvent[] {
 }
 
 /** Who sees it: the creator and the participants; an event without participants belongs to the whole workspace. */
-function canSeeEvent(row: EventRow, me: WorkspaceMember): boolean {
+export function canSeeEvent(row: EventRow, me: Pick<WorkspaceMember, "userId">): boolean {
   if (row.createdBy.type === "person" && row.createdBy.id === me.userId) return true;
   const people = row.participants.filter((p) => p.type === "person");
   return people.length === 0 || people.some((p) => p.id === me.userId);
@@ -166,6 +182,10 @@ export async function eventFor(db: Db, me: WorkspaceMember, id: string): Promise
   return row;
 }
 
+/** The proposal's times; an older one, with a single time, has its own interval. */
+export const optionsOf = (row: ProposalRow) =>
+  row.options.length ? row.options : [{ start: row.start.toISOString(), end: row.end.toISOString() }];
+
 export function toProposal(row: ProposalRow): CalendarProposal {
   return {
     id: row.id,
@@ -173,6 +193,11 @@ export function toProposal(row: ProposalRow): CalendarProposal {
     title: row.title,
     start: row.start.toISOString(),
     end: row.end.toISOString(),
+    options: optionsOf(row),
+    status: row.status,
+    chosen: row.chosen,
+    decidedBy: row.decidedBy,
+    eventId: row.eventId,
     participants: row.participants,
     note: row.note,
   };
@@ -186,11 +211,13 @@ function audience(row: EventRow): string[] | null {
   return [...new Set(people)];
 }
 
+/** Whoever sees the event gets the change live, and the Google Calendar of whoever linked one syncs. */
 export function publishEvent(deps: AppDeps, row: EventRow) {
   const event = { type: "calendar_event.saved", eventId: row.id, event: toEvent(row) };
   const users = audience(row);
   if (!users) deps.hub.toWorkspace(row.workspaceId, event);
   else for (const u of users) deps.hub.toUser(row.workspaceId, u, event);
+  nudgeGoogle(deps, row.workspaceId, row.id, users);
 }
 
 /** The removal goes to everyone who saw `row` or one of the other parts it took with it (`gone`). */
@@ -203,9 +230,111 @@ export function publishDeleted(
 ) {
   const event = { type: "calendar_event.removed", eventId: row.id, scope, instanceStart };
   const lists = [row, ...gone].map(audience);
-  if (lists.some((l) => l === null)) deps.hub.toWorkspace(row.workspaceId, event);
-  else for (const u of new Set(lists.flatMap((l) => l ?? []))) deps.hub.toUser(row.workspaceId, u, event);
+  const everyone = lists.some((l) => l === null);
+  const users = [...new Set(lists.flatMap((l) => l ?? []))];
+  if (everyone) deps.hub.toWorkspace(row.workspaceId, event);
+  else for (const u of users) deps.hub.toUser(row.workspaceId, u, event);
+  for (const part of [row, ...gone]) nudgeGoogle(deps, row.workspaceId, part.id, everyone ? null : users);
 }
 
 export const isPersonIn = (list: ActorRef[], userId: string) =>
   list.some((p) => p.type === "person" && p.id === userId);
+
+// ---- who changed what ----
+
+/** What a change swaps on the event: the fields the person sees. */
+export function eventSnapshot(row: EventRow): Partial<CalendarEvent> {
+  return {
+    title: row.title,
+    start: row.start.toISOString(),
+    end: row.end.toISOString(),
+    allDay: row.allDay,
+    timezone: row.timezone,
+    rule: ruleOf(row),
+    participants: row.participants,
+    location: row.location,
+    description: row.description,
+  };
+}
+
+export async function recordChange(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    entryId: string;
+    actor: ActorRef;
+    kind: CalendarEventChange["kind"];
+    before?: EventRow | null;
+    after?: EventRow | null;
+    actionId?: string | null;
+  },
+) {
+  await deps.db.insert(calendarEntryChanges).values({
+    id: newId("ech"),
+    workspaceId: input.workspaceId,
+    entryId: input.entryId,
+    actor: input.actor,
+    kind: input.kind,
+    before: input.before ? eventSnapshot(input.before) : null,
+    after: input.after ? eventSnapshot(input.after) : null,
+    actionId: input.actionId ?? null,
+    at: deps.now(),
+  });
+}
+
+/** The event's history, newest first; `undone` comes from the agent's action. */
+export async function changesOf(db: Db, entryId: string): Promise<CalendarEventChange[]> {
+  const rows = await db
+    .select({ c: calendarEntryChanges, undoneAt: reversibleActions.revertedAt })
+    .from(calendarEntryChanges)
+    .leftJoin(reversibleActions, eq(reversibleActions.id, calendarEntryChanges.actionId))
+    .where(eq(calendarEntryChanges.entryId, entryId))
+    .orderBy(desc(calendarEntryChanges.at), desc(calendarEntryChanges.id))
+    .limit(100);
+  return rows.map(({ c, undoneAt }) => ({
+    id: c.id,
+    eventId: c.entryId,
+    actor: c.actor,
+    kind: c.kind,
+    before: c.before as Partial<CalendarEvent> | null,
+    after: c.after as Partial<CalendarEvent> | null,
+    actionId: c.actionId,
+    undone: !!undoneAt,
+    at: c.at.toISOString(),
+  }));
+}
+
+// ---- time zone and busy time ----
+
+/** The person's time zone, else the workspace's, else UTC. */
+export async function timezoneOf(db: Db, workspaceId: string, userId: string): Promise<string> {
+  const [m] = await db
+    .select({ tz: members.timezone, workspaceTz: workspaces.timezone })
+    .from(members)
+    .innerJoin(workspaces, eq(workspaces.id, members.workspaceId))
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)));
+  return m?.tz ?? m?.workspaceTz ?? "UTC";
+}
+
+/** The people's busy times from their outside calendars (incoming ICS), in the range. */
+export async function busyOf(
+  db: Db,
+  workspaceId: string,
+  userIds: readonly string[],
+  from: Date,
+  to: Date,
+): Promise<{ userId: string; start: Date; end: Date }[]> {
+  if (userIds.length === 0) return [];
+  return db
+    .select({ userId: outsideBusyTimes.userId, start: outsideBusyTimes.start, end: outsideBusyTimes.end })
+    .from(outsideBusyTimes)
+    .where(
+      and(
+        eq(outsideBusyTimes.workspaceId, workspaceId),
+        inArray(outsideBusyTimes.userId, [...userIds]),
+        lt(outsideBusyTimes.start, to),
+        gt(outsideBusyTimes.end, from),
+      ),
+    )
+    .limit(2000);
+}

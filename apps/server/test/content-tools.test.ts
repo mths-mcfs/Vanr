@@ -643,7 +643,7 @@ describe("content tools", () => {
       const after = new Date(day.getTime() + 2 * 86_400_000).toISOString().replace(/T.*/, "");
       expect(
         (await call("list_events", { from: `${after}T00:00:00.000Z`, to: `${after}T23:00:00.000Z` })).content,
-      ).toBe("No events.");
+      ).toMatch(/^No events\. \(Times are in [\w/]+\.\)$/);
     },
     SERVER_TEST_MS,
   );

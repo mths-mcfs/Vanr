@@ -1,0 +1,371 @@
+// Outside calendars both ways, without a connector: each person's outgoing ICS feed and the incoming ICS
+// calendars, which come in as busy time only.
+//
+// Feed: one token per person and workspace, random, kept only as a SHA-256; the address leaves once, on creation.
+// Replacing it revokes the previous one; revoking turns it off. The feed shows what the person sees now (not what
+// they saw when they made it): visible events, the future runs of the routines they see and the due dates of the
+// issues they see and are the assignee or the creator of. Whoever left the workspace loses the feed.
+//
+// Incoming: the secret address (Google, Apple, Outlook) is sealed with `seal`; the screen sees only the host. The
+// request goes through `fetchExternal` (no internal network unless the installation allows it, each redirect
+// checked), with a cap on size and time. Of the ICS file only the start and end of each busy time stay, never the
+// title, place or attendees.
+import { createHash, randomBytes } from "node:crypto";
+import type { CalendarFeed, OutsideCalendar } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { busyFromIcs, type IcsEvent, toIcs } from "@vanr/engine/ics";
+import { newId } from "@vanr/engine/ids";
+import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
+import { createSealer, type Sealer } from "@vanr/engine/seal";
+import { and, asc, count, eq, isNull, lt, or, sql } from "drizzle-orm";
+import { agentNames } from "./agents";
+import { eventsInRange, expand, timezoneOf } from "./calendar";
+import type { AppDeps, WorkspaceMember } from "./context";
+import { conflict, HttpError, notFound } from "./http";
+import { parseServerUrl, resolveHost } from "./integrations/net";
+import { columnsOf, visibleIssuesSql } from "./issues";
+import { readCapped } from "./routes/routines";
+import { anchorOf, canSeeRoutine, seriesRule, triggersOf } from "./routines";
+
+const { calendarIcsFeeds, outsideCalendars, outsideBusyTimes, members, issues, routines, workspaces } =
+  schema;
+
+const hash = (token: string) => createHash("sha256").update(token).digest("hex");
+const DAY = 86_400_000;
+const TOKEN = /^ics_[A-Za-z0-9_-]{43}$/;
+/** The public path of a feed; the token, with `.ics` after it, follows. */
+export const FEED_PATH = "/api/v1/calendar-feeds";
+
+// ---- outgoing feed ----
+
+export async function feedOf(deps: AppDeps, me: WorkspaceMember): Promise<CalendarFeed> {
+  const [row] = await deps.db
+    .select()
+    .from(calendarIcsFeeds)
+    .where(
+      and(
+        eq(calendarIcsFeeds.workspaceId, me.workspaceId),
+        eq(calendarIcsFeeds.userId, me.userId),
+        isNull(calendarIcsFeeds.revokedAt),
+      ),
+    );
+  return { active: !!row, createdAt: row?.createdAt.toISOString() ?? null };
+}
+
+export async function revokeFeed(deps: AppDeps, me: WorkspaceMember) {
+  await deps.db
+    .update(calendarIcsFeeds)
+    .set({ revokedAt: deps.now() })
+    .where(
+      and(
+        eq(calendarIcsFeeds.workspaceId, me.workspaceId),
+        eq(calendarIcsFeeds.userId, me.userId),
+        isNull(calendarIcsFeeds.revokedAt),
+      ),
+    );
+}
+
+/** Makes the feed (revoking the previous one). The address with the token exists only in this answer. */
+export async function createFeed(deps: AppDeps, me: WorkspaceMember): Promise<CalendarFeed> {
+  await revokeFeed(deps, me);
+  const token = `ics_${randomBytes(32).toString("base64url")}`;
+  const at = deps.now();
+  await deps.db.insert(calendarIcsFeeds).values({
+    id: newId("icsf"),
+    workspaceId: me.workspaceId,
+    userId: me.userId,
+    tokenHash: hash(token),
+    createdAt: at,
+  });
+  return {
+    active: true,
+    createdAt: at.toISOString(),
+    url: `${deps.config.publicUrl}${FEED_PATH}/${token}.ics`,
+  };
+}
+
+/** The token's ICS text, or null (an unknown or revoked token, or a person no longer in the workspace). */
+export async function feedIcs(deps: AppDeps, token: string): Promise<string | null> {
+  const { db } = deps;
+  if (!TOKEN.test(token)) return null;
+  const [feed] = await db
+    .select()
+    .from(calendarIcsFeeds)
+    .where(and(eq(calendarIcsFeeds.tokenHash, hash(token)), isNull(calendarIcsFeeds.revokedAt)));
+  if (!feed) return null;
+  const [m] = await db
+    .select()
+    .from(members)
+    .where(and(eq(members.workspaceId, feed.workspaceId), eq(members.userId, feed.userId)));
+  if (!m) return null;
+  const me: WorkspaceMember = {
+    workspaceId: m.workspaceId,
+    userId: m.userId,
+    role: m.role,
+    handle: m.handle,
+  };
+  const now = deps.now();
+  const from = new Date(now.getTime() - 30 * DAY);
+  const to = new Date(now.getTime() + 180 * DAY);
+  const base = `${deps.config.publicUrl}/workspace/${me.workspaceId}`;
+  const out: IcsEvent[] = [];
+
+  for (const row of await eventsInRange(db, me, from, to))
+    for (const e of expand(row, from, to))
+      out.push({
+        uid: `${e.id}${e.instanceStart ? `-${e.instanceStart}` : ""}@vanr`,
+        start: new Date(e.start),
+        end: new Date(e.end),
+        ...(e.allDay && e.startDate && e.endDate
+          ? { allDay: { startDate: e.startDate, endDate: e.endDate } }
+          : {}),
+        title: e.title,
+        description: e.description,
+        location: e.location,
+      });
+
+  const active = await db
+    .select()
+    .from(routines)
+    .where(and(eq(routines.workspaceId, me.workspaceId), eq(routines.active, true)));
+  const visible = [];
+  for (const r of active) if (await canSeeRoutine(deps, me, r)) visible.push(r);
+  const names = await agentNames(db, [...new Set(visible.map((r) => r.agentId))]);
+  for (const r of visible) {
+    const anchor = anchorOf(r);
+    const agent = names.get(r.agentId)?.name ?? "";
+    // Every timed trigger of the routine counts, wherever it sits in the list.
+    const times = new Set<number>();
+    for (const trigger of triggersOf(r)) {
+      if (trigger.kind === "schedule")
+        for (const at of occurrences(seriesRule(trigger.rule, anchor), { from: now, to, limit: 100, anchor }))
+          times.add(at.getTime());
+      else if (trigger.kind === "once" && new Date(trigger.at) >= now && new Date(trigger.at) < to)
+        times.add(new Date(trigger.at).getTime());
+    }
+    for (const t of [...times].sort((a, b) => a - b)) {
+      const at = new Date(t);
+      out.push({
+        uid: `routine-${r.id}-${at.toISOString()}@vanr`,
+        start: at,
+        end: new Date(t + 15 * 60_000),
+        title: agent ? `${r.name} · ${agent}` : r.name,
+        url: `${base}/routines`,
+      });
+    }
+  }
+
+  const cols = await columnsOf(db, me.workspaceId);
+  const closed = new Set(cols.filter((c) => c.stage === "done" || c.stage === "canceled").map((c) => c.id));
+  const person = JSON.stringify({ type: "person", id: me.userId });
+  // Only the issues the person still sees: one of a channel they left or never read stays out of the feed.
+  const due = await db
+    .select()
+    .from(issues)
+    .where(
+      and(
+        eq(issues.workspaceId, me.workspaceId),
+        visibleIssuesSql(me),
+        sql`${issues.dueDate} is not null`,
+        or(sql`${issues.assignee} @> ${person}::jsonb`, sql`${issues.createdBy} @> ${person}::jsonb`),
+      ),
+    )
+    .limit(500);
+  for (const i of due) {
+    if (closed.has(i.columnId) || !i.dueDate) continue;
+    out.push({
+      uid: `issue-${i.id}@vanr`,
+      start: new Date(`${i.dueDate}T00:00:00Z`),
+      end: new Date(`${i.dueDate}T00:00:00Z`),
+      allDay: { startDate: i.dueDate, endDate: i.dueDate },
+      title: `#${i.number} ${i.title}`,
+      url: `${base}/issues/${i.number}`,
+    });
+  }
+  const [ws] = await db
+    .select({ name: workspaces.name })
+    .from(workspaces)
+    .where(eq(workspaces.id, me.workspaceId));
+  return toIcs({ name: ws?.name ?? "Vanr", now, events: out });
+}
+
+// ---- incoming calendars (busy time only) ----
+
+const MAX_CALENDARS = 5;
+const MAX_BYTES = 2_000_000;
+const FETCH_TIMEOUT_MS = 15_000;
+/** Each calendar is read again after this (the tick takes the oldest ones). */
+export const OUTSIDE_REFRESH_MS = 30 * 60_000;
+const sealers = new Map<string, Sealer>();
+function calendarSealer(deps: AppDeps): Sealer {
+  const key = deps.config.authSecret;
+  let s = sealers.get(key);
+  if (!s) {
+    s = createSealer(key, "outside-calendar");
+    sealers.set(key, s);
+  }
+  return s;
+}
+
+type CalendarRow = typeof outsideCalendars.$inferSelect;
+
+async function toOutside(deps: AppDeps, row: CalendarRow): Promise<OutsideCalendar> {
+  const [c] = await deps.db
+    .select({ n: count() })
+    .from(outsideBusyTimes)
+    .where(eq(outsideBusyTimes.calendarId, row.id));
+  return {
+    id: row.id,
+    name: row.name,
+    host: row.host,
+    fetchedAt: row.fetchedAt?.toISOString() ?? null,
+    error: row.error,
+    busyCount: c?.n ?? 0,
+  };
+}
+
+export async function outsideCalendarsOf(deps: AppDeps, me: WorkspaceMember): Promise<OutsideCalendar[]> {
+  const rows = await deps.db
+    .select()
+    .from(outsideCalendars)
+    .where(and(eq(outsideCalendars.workspaceId, me.workspaceId), eq(outsideCalendars.userId, me.userId)))
+    .orderBy(asc(outsideCalendars.createdAt));
+  return Promise.all(rows.map((r) => toOutside(deps, r)));
+}
+
+/** One of the person's own outside calendars; someone else's is the same 404 as a missing one. */
+export async function outsideCalendarOf(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  id: string,
+): Promise<CalendarRow> {
+  const [row] = await deps.db
+    .select()
+    .from(outsideCalendars)
+    .where(
+      and(
+        eq(outsideCalendars.id, id),
+        eq(outsideCalendars.workspaceId, me.workspaceId),
+        eq(outsideCalendars.userId, me.userId),
+      ),
+    );
+  if (!row) throw notFound("Calendar not found");
+  return row;
+}
+
+/** `webcal://` is the same address over https. Only http(s), without user and password, off the internal network. */
+async function checkUrl(deps: AppDeps, raw: string): Promise<URL> {
+  const allowPrivate = deps.config.integrations.allowPrivateNetworks;
+  const url = parseServerUrl(raw.trim().replace(/^webcals?:\/\//i, "https://"), allowPrivate);
+  await resolveHost(url.hostname, allowPrivate);
+  return url;
+}
+
+export async function addOutsideCalendar(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  input: { name: string; url: string },
+): Promise<OutsideCalendar> {
+  const url = await checkUrl(deps, input.url);
+  const [c] = await deps.db
+    .select({ n: count() })
+    .from(outsideCalendars)
+    .where(and(eq(outsideCalendars.workspaceId, me.workspaceId), eq(outsideCalendars.userId, me.userId)));
+  if ((c?.n ?? 0) >= MAX_CALENDARS)
+    throw conflict("calendar.outside_limit", `Up to ${MAX_CALENDARS} calendars`, { max: MAX_CALENDARS });
+  const [row] = await deps.db
+    .insert(outsideCalendars)
+    .values({
+      id: newId("ocal"),
+      workspaceId: me.workspaceId,
+      userId: me.userId,
+      name: input.name,
+      url: calendarSealer(deps).seal(url.toString()),
+      host: url.host,
+      createdAt: deps.now(),
+    })
+    .returning();
+  if (!row) throw new Error("outside calendar insert failed");
+  return refreshOutsideCalendar(deps, row);
+}
+
+/** Reads the calendar and replaces its busy times. A failure stays in `error` (the screen shows it), without throwing. */
+export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): Promise<OutsideCalendar> {
+  const at = deps.now();
+  let error: string | null = null;
+  let busy: { start: Date; end: Date }[] = [];
+  try {
+    const url = await checkUrl(deps, calendarSealer(deps).open(row.url));
+    const res = await deps.fetchExternal(url.toString(), {
+      headers: { accept: "text/calendar, text/plain;q=0.5" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new HttpError(502, "calendar.outside_status", `The calendar answered ${res.status}`);
+    const text = await readCapped(res.body, MAX_BYTES);
+    if (text === null) throw new HttpError(413, "calendar.outside_too_large", "The calendar is too large");
+    if (!/BEGIN:VCALENDAR/i.test(text))
+      throw new HttpError(422, "calendar.outside_not_ics", "Not an iCalendar file");
+    const tz = await timezoneOf(deps.db, row.workspaceId, row.userId);
+    busy = busyFromIcs(
+      text,
+      { from: new Date(at.getTime() - 7 * DAY), to: new Date(at.getTime() + 90 * DAY) },
+      { timezone: tz },
+    );
+  } catch (err) {
+    error =
+      err instanceof HttpError
+        ? err.code
+        : err instanceof RecurrenceBudgetError
+          ? "calendar.outside_too_complex"
+          : "calendar.outside_failed";
+  }
+  await deps.db.transaction(async (tx) => {
+    if (!error) {
+      await tx.delete(outsideBusyTimes).where(eq(outsideBusyTimes.calendarId, row.id));
+      if (busy.length)
+        await tx.insert(outsideBusyTimes).values(
+          busy.map((b) => ({
+            calendarId: row.id,
+            workspaceId: row.workspaceId,
+            userId: row.userId,
+            start: b.start,
+            end: b.end,
+          })),
+        );
+    }
+    await tx.update(outsideCalendars).set({ fetchedAt: at, error }).where(eq(outsideCalendars.id, row.id));
+  });
+  const [fresh] = await deps.db.select().from(outsideCalendars).where(eq(outsideCalendars.id, row.id));
+  return toOutside(deps, fresh ?? row);
+}
+
+/**
+ * The tick: reads the oldest calendars again. Each one is taken by compare-and-swap on `fetchedAt`: two instances
+ * don't read the same calendar at once.
+ */
+export async function refreshDueOutsideCalendars(deps: AppDeps, limit = 5): Promise<number> {
+  const cutoff = new Date(deps.now().getTime() - OUTSIDE_REFRESH_MS);
+  const due = await deps.db
+    .select()
+    .from(outsideCalendars)
+    .where(or(isNull(outsideCalendars.fetchedAt), lt(outsideCalendars.fetchedAt, cutoff)))
+    .orderBy(sql`${outsideCalendars.fetchedAt} asc nulls first`)
+    .limit(limit);
+  let done = 0;
+  for (const row of due) {
+    const [claimed] = await deps.db
+      .update(outsideCalendars)
+      .set({ fetchedAt: deps.now() })
+      .where(
+        and(
+          eq(outsideCalendars.id, row.id),
+          row.fetchedAt ? eq(outsideCalendars.fetchedAt, row.fetchedAt) : isNull(outsideCalendars.fetchedAt),
+        ),
+      )
+      .returning();
+    if (!claimed) continue;
+    await refreshOutsideCalendar(deps, claimed);
+    done++;
+  }
+  return done;
+}

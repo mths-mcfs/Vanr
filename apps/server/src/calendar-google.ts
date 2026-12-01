@@ -1,0 +1,849 @@
+// Google Calendar both ways. A person links their primary calendar through OAuth (offline access). From Google to
+// here: an incremental read with `syncToken`, as occurrences; a 410 (stale token) makes a full read and removes here
+// what didn't come. An event from there becomes an event here of that person only (they are its participant, so
+// the visibility rule doesn't open it to the workspace). From here to there: a reconciliation of what the person sees
+// on the calendar (the ICS feed's window), inserting, changing and deleting until Google matches; the copy carries
+// `origin` (a mark of the workspace and the person, the same after reconnecting) and the read doesn't bring it back.
+// The copy is born with an id derived from workspace, person and occurrence: sending it again (a repeated round, a
+// crash between the insert and the pair, a reconnection) gives 409 and adopts the one already there instead of
+// duplicating it. Each side's pair lives in `google_calendar_pairs`, with the hash of the content from the last time
+// they matched.
+// Google's push (the `watch` channel) only wakes the read: it expires in days and is renewed a day before; with no
+// delivery guarantee, the sweep reads again every 15 minutes.
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { CalendarEvent, GoogleCalendarStatus } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { isTimezone, zonedTime } from "@vanr/engine/recurrence";
+import { createSealer, type Sealer } from "@vanr/engine/seal";
+import { and, asc, count, eq, inArray, isNull, lt, ne, or } from "drizzle-orm";
+import { z } from "zod";
+import {
+  type EventRow,
+  eventsInRange,
+  expand,
+  publishDeleted,
+  publishEvent,
+  recordChange,
+  timezoneOf,
+} from "./calendar";
+import type { AppDeps, WorkspaceMember } from "./context";
+import { HttpError } from "./http";
+import {
+  type GoogleCalendarApi,
+  GoogleError,
+  type GoogleEvent,
+  type GoogleEventInput,
+  GoogleGone,
+  GoogleReconnect,
+} from "./integrations/google-calendar";
+import { log } from "./logger";
+
+const { googleCalendarConnections, googleCalendarPairs, calendarEntries, members } = schema;
+type Conn = typeof googleCalendarConnections.$inferSelect;
+type Pair = typeof googleCalendarPairs.$inferSelect;
+
+const DAY = 86_400_000;
+/** From here to there, the ICS feed's window. */
+const BACK = 30 * DAY;
+const AHEAD = 180 * DAY;
+/** From there to here, a year ahead (an endless series comes as occurrences). */
+const IMPORT_AHEAD = 365 * DAY;
+/** The sweep: Google's push isn't guaranteed. */
+export const GOOGLE_SWEEP_MS = 15 * 60_000;
+const RENEW_BEFORE_MS = DAY;
+const LEASE_MS = 2 * 60_000;
+/** Writes to Google per round; the rest goes in the next one, without blowing the quota. */
+const MAX_WRITES = 200;
+const MAX_PAGES = 200;
+const STATE_TTL_MS = 10 * 60_000;
+/** Google refused the refresh: only connecting again fixes it. */
+export const RECONNECT = "reconnect";
+export const GOOGLE_HOOK_PATH = "/api/v1/hooks/google-calendar";
+/** A browser navigation: Google's return comes with the session cookie, and the session says who came back. */
+export const GOOGLE_CALLBACK_PATH = "/api/v1/calendar/google/callback";
+
+const sealers = new Map<string, Sealer>();
+function sealer(deps: AppDeps, purpose: string): Sealer {
+  const key = `${deps.config.authSecret}\n${purpose}`;
+  let s = sealers.get(key);
+  if (!s) {
+    s = createSealer(deps.config.authSecret, purpose);
+    sealers.set(key, s);
+  }
+  return s;
+}
+const tokenBox = (deps: AppDeps) => sealer(deps, "google-calendar");
+const stateBox = (deps: AppDeps) => sealer(deps, "google-calendar-state");
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/** Mark of the copies sent from here: of the workspace and the person, not of the link (which changes on reconnect). */
+const markerOf = (conn: Conn) =>
+  sha(`google-calendar-origin|${conn.workspaceId}|${conn.userId}`).slice(0, 32);
+
+const BASE32HEX = "0123456789abcdefghijklmnopqrstuv";
+/** The copy's id on Google (base32hex, 40 characters = 200 bits): the same for the same occurrence. */
+function copyIdOf(conn: Conn, entryId: string, occurrence: string): string {
+  const bytes = createHash("sha256")
+    .update(`${conn.workspaceId}|${conn.userId}|${entryId}|${occurrence}`)
+    .digest();
+  let out = "";
+  let acc = 0;
+  let bits = 0;
+  for (const b of bytes) {
+    acc = (acc << 8) | b;
+    bits += 8;
+    while (bits >= 5 && out.length < 40) {
+      bits -= 5;
+      out += BASE32HEX[(acc >> bits) & 31];
+    }
+    acc &= (1 << bits) - 1;
+  }
+  return out;
+}
+
+/** Another round took the lease (ours ran past its time): this one stops without touching anything. */
+class LeaseLost extends Error {}
+
+function apiOf(deps: AppDeps): GoogleCalendarApi {
+  if (!deps.google)
+    throw new HttpError(404, "calendar.google_unconfigured", "Google Calendar is not set up on this server");
+  return deps.google;
+}
+
+const redirectUri = (deps: AppDeps) => `${deps.config.publicUrl}${GOOGLE_CALLBACK_PATH}`;
+
+/** The push's https base; without one (a server on http), only the sweep. */
+function pushAddress(deps: AppDeps): string | null {
+  const base =
+    deps.config.googlePushUrl ??
+    (deps.config.publicUrl.startsWith("https://") ? deps.config.publicUrl : null);
+  return base ? `${base.replace(/\/$/, "")}${GOOGLE_HOOK_PATH}` : null;
+}
+
+async function connOf(deps: AppDeps, workspaceId: string, userId: string): Promise<Conn | null> {
+  const [row] = await deps.db
+    .select()
+    .from(googleCalendarConnections)
+    .where(
+      and(
+        eq(googleCalendarConnections.workspaceId, workspaceId),
+        eq(googleCalendarConnections.userId, userId),
+      ),
+    );
+  return row ?? null;
+}
+
+export async function googleStatus(deps: AppDeps, me: WorkspaceMember): Promise<GoogleCalendarStatus> {
+  const conn = await connOf(deps, me.workspaceId, me.userId);
+  const counts = conn
+    ? await deps.db
+        .select({ origin: googleCalendarPairs.origin, n: count() })
+        .from(googleCalendarPairs)
+        .where(eq(googleCalendarPairs.connectionId, conn.id))
+        .groupBy(googleCalendarPairs.origin)
+    : [];
+  return {
+    configured: !!deps.google,
+    email: conn?.email ?? null,
+    syncedAt: conn?.syncedAt?.toISOString() ?? null,
+    push: !!conn?.channelExpiresAt && conn.channelExpiresAt > deps.now(),
+    error: conn?.error ?? null,
+    imported: counts.find((c) => c.origin === "google")?.n ?? 0,
+    sent: counts.find((c) => c.origin === "here")?.n ?? 0,
+  };
+}
+
+/** The address of Google's consent screen. The `state` goes sealed and says who asked, in which workspace and until when. */
+export function googleConnectUrl(deps: AppDeps, me: WorkspaceMember): string {
+  const api = apiOf(deps);
+  const state = stateBox(deps).seal(
+    JSON.stringify({
+      w: me.workspaceId,
+      u: me.userId,
+      n: randomBytes(8).toString("hex"),
+      e: deps.now().getTime() + STATE_TTL_MS,
+    }),
+  );
+  return api.authUrl({ state, redirectUri: redirectUri(deps) });
+}
+
+const stateSchema = z.object({ w: z.string(), u: z.string(), e: z.number() });
+
+/**
+ * Back from Google. It only counts for whoever asked (the session is the same person as the `state`), in time and
+ * still in the workspace: a consent link sent to someone else doesn't link their calendar to the sender's account.
+ * Returns the screen path the person goes back to.
+ */
+export async function googleCallback(
+  deps: AppDeps,
+  userId: string | null,
+  q: { code?: string; state?: string; error?: string },
+): Promise<string> {
+  let st: z.infer<typeof stateSchema>;
+  try {
+    st = stateSchema.parse(JSON.parse(stateBox(deps).open(q.state ?? "")));
+  } catch {
+    throw new HttpError(400, "calendar.google_state", "This link is invalid or expired");
+  }
+  if (st.u !== userId) throw new HttpError(400, "calendar.google_state", "This link is invalid or expired");
+  const [m] = await deps.db
+    .select({ userId: members.userId })
+    .from(members)
+    .where(and(eq(members.workspaceId, st.w), eq(members.userId, st.u)));
+  if (!m) throw new HttpError(400, "calendar.google_state", "This link is invalid or expired");
+  const back = `/workspace/${st.w}/calendar`;
+  // Too long on the consent screen, or Google refused the code: the person comes back and tries again.
+  if (st.e < deps.now().getTime()) return `${back}?google=failed`;
+  if (q.error || !q.code) return `${back}?google=denied`;
+  let t: Awaited<ReturnType<GoogleCalendarApi["exchange"]>>;
+  try {
+    t = await apiOf(deps).exchange({ code: q.code, redirectUri: redirectUri(deps) });
+  } catch (err) {
+    log.warn("google_calendar.exchange_failed", { err });
+    return `${back}?google=failed`;
+  }
+  const box = tokenBox(deps);
+  const old = await connOf(deps, st.w, st.u);
+  // Another Google account: what came from the old one leaves here and the read starts over.
+  if (old && old.email !== t.email) await dropConnection(deps, old);
+  const values = {
+    email: t.email,
+    accessToken: box.seal(t.accessToken),
+    refreshToken: box.seal(t.refreshToken),
+    tokenExpiresAt: t.expiresAt,
+    error: null,
+  };
+  const [conn] = await deps.db
+    .insert(googleCalendarConnections)
+    .values({ id: newId("gcon"), workspaceId: st.w, userId: st.u, createdAt: deps.now(), ...values })
+    .onConflictDoUpdate({
+      target: [googleCalendarConnections.workspaceId, googleCalendarConnections.userId],
+      set: values,
+    })
+    .returning({ id: googleCalendarConnections.id });
+  if (conn) deps.runtime.track(syncGoogle(deps, conn.id), "google_calendar.connect");
+  return `${back}?google=connected`;
+}
+
+/** Unlinking: the channel stops and what came from Google leaves here. The copies sent stay on their calendar. */
+export async function googleDisconnect(deps: AppDeps, me: WorkspaceMember) {
+  const conn = await connOf(deps, me.workspaceId, me.userId);
+  if (conn) await dropConnection(deps, conn);
+}
+
+async function dropConnection(deps: AppDeps, conn: Conn) {
+  const { db } = deps;
+  if (conn.channelId && conn.channelResourceId && deps.google) {
+    const channel = { id: conn.channelId, resourceId: conn.channelResourceId };
+    await accessFor(deps, conn)
+      .then((token) => apiOf(deps).stop(token, channel))
+      .catch((err) => log.warn("google_calendar.stop_failed", { err }));
+  }
+  const imported = await db
+    .select({ entryId: googleCalendarPairs.entryId })
+    .from(googleCalendarPairs)
+    .where(and(eq(googleCalendarPairs.connectionId, conn.id), eq(googleCalendarPairs.origin, "google")));
+  await db.delete(googleCalendarConnections).where(eq(googleCalendarConnections.id, conn.id));
+  const ids = imported.map((r) => r.entryId);
+  for (let i = 0; i < ids.length; i += 500) {
+    const gone = await db
+      .delete(calendarEntries)
+      .where(
+        and(
+          eq(calendarEntries.workspaceId, conn.workspaceId),
+          inArray(calendarEntries.id, ids.slice(i, i + 500)),
+        ),
+      )
+      .returning();
+    for (const row of gone) publishDeleted(deps, row, "all", null);
+  }
+}
+
+/** A valid access token; close to expiring, it refreshes and saves. */
+async function accessFor(deps: AppDeps, conn: Conn): Promise<string> {
+  const box = tokenBox(deps);
+  if (conn.tokenExpiresAt.getTime() - 60_000 > deps.now().getTime()) return box.open(conn.accessToken);
+  const t = await apiOf(deps).refresh(box.open(conn.refreshToken));
+  const set = {
+    accessToken: box.seal(t.accessToken),
+    tokenExpiresAt: t.expiresAt,
+    ...(t.refreshToken ? { refreshToken: box.seal(t.refreshToken) } : {}),
+  };
+  await deps.db.update(googleCalendarConnections).set(set).where(eq(googleCalendarConnections.id, conn.id));
+  Object.assign(conn, set);
+  return t.accessToken;
+}
+
+/** The push channel: opens when missing and renews a day before it expires; the old one stops after the new. */
+async function ensureChannel(deps: AppDeps, conn: Conn, token: string) {
+  const address = pushAddress(deps);
+  if (!address) return;
+  if (conn.channelExpiresAt && conn.channelExpiresAt.getTime() - RENEW_BEFORE_MS > deps.now().getTime())
+    return;
+  const id = newId("gch");
+  const secret = randomBytes(24).toString("base64url");
+  let watched: { resourceId: string; expiration: Date };
+  try {
+    watched = await apiOf(deps).watch(token, { id, token: secret, address });
+  } catch (err) {
+    // Without push the sweep covers it; the next round tries again.
+    log.warn("google_calendar.watch_failed", { err });
+    return;
+  }
+  const set = {
+    channelId: id,
+    channelResourceId: watched.resourceId,
+    channelTokenHash: sha(secret),
+    channelExpiresAt: watched.expiration,
+  };
+  const old =
+    conn.channelId && conn.channelResourceId
+      ? { id: conn.channelId, resourceId: conn.channelResourceId }
+      : null;
+  await deps.db.update(googleCalendarConnections).set(set).where(eq(googleCalendarConnections.id, conn.id));
+  Object.assign(conn, set);
+  if (old)
+    await apiOf(deps)
+      .stop(token, old)
+      .catch((err) => log.warn("google_calendar.stop_failed", { err }));
+}
+
+/**
+ * A notice from Google. It counts only with the channel's id and the token only the channel's owner knows; the
+ * read runs in the background. The first notice (`sync`) only confirms the new channel.
+ */
+export async function googleHook(
+  deps: AppDeps,
+  h: { channelId: string | null; token: string | null; state: string | null },
+): Promise<boolean> {
+  if (!h.channelId || !h.token) return false;
+  const [conn] = await deps.db
+    .select({ id: googleCalendarConnections.id, tokenHash: googleCalendarConnections.channelTokenHash })
+    .from(googleCalendarConnections)
+    .where(eq(googleCalendarConnections.channelId, h.channelId));
+  if (!conn?.tokenHash) return false;
+  const a = Buffer.from(conn.tokenHash);
+  const b = Buffer.from(sha(h.token));
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+  if (h.state === "sync") return true;
+  await deps.db
+    .update(googleCalendarConnections)
+    .set({ dirty: true })
+    .where(eq(googleCalendarConnections.id, conn.id));
+  deps.runtime.track(syncGoogle(deps, conn.id), "google_calendar.push");
+  return true;
+}
+
+/**
+ * One round: reads from there and reconciles from here. One at a time per calendar (a lease in `syncingUntil`);
+ * whoever arrives midway marks `dirty` and the running round runs again at its end. An error stays in `error` (the
+ * screen shows it) and the sweep tries again, except `reconnect`, which waits for the person to connect again.
+ */
+export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
+  const { db } = deps;
+  const now = deps.now();
+  // The stored deadline is the lease's identity: only whoever sees the previous one expired takes it, and the new
+  // deadline comes after it. Renewing and releasing only count with a deadline equal to ours.
+  let lease = new Date(now.getTime() + LEASE_MS);
+  const [conn] = await db
+    .update(googleCalendarConnections)
+    .set({ syncingUntil: lease, dirty: false })
+    .where(
+      and(
+        eq(googleCalendarConnections.id, id),
+        or(isNull(googleCalendarConnections.syncingUntil), lt(googleCalendarConnections.syncingUntil, now)),
+        or(isNull(googleCalendarConnections.error), ne(googleCalendarConnections.error, RECONNECT)),
+      ),
+    )
+    .returning();
+  if (!conn) {
+    await db
+      .update(googleCalendarConnections)
+      .set({ dirty: true })
+      .where(eq(googleCalendarConnections.id, id));
+    return;
+  }
+  const mine = () =>
+    and(eq(googleCalendarConnections.id, id), eq(googleCalendarConnections.syncingUntil, lease));
+  /** Before each page and each write: renews at half the term; lost, it stops here. */
+  const keep = async () => {
+    const t = deps.now().getTime();
+    if (lease.getTime() - t > LEASE_MS / 2) return;
+    const next = new Date(t + LEASE_MS);
+    const [ok] = await db
+      .update(googleCalendarConnections)
+      .set({ syncingUntil: next })
+      .where(mine())
+      .returning({ id: googleCalendarConnections.id });
+    if (!ok) throw new LeaseLost();
+    lease = next;
+  };
+  let error: string | null = null;
+  try {
+    const token = await accessFor(deps, conn);
+    await ensureChannel(deps, conn, token);
+    for (let round = 0; round < 3; round++) {
+      await pull(deps, conn, token, keep);
+      await push(deps, conn, token, keep);
+      const [again] = await db
+        .update(googleCalendarConnections)
+        .set({ dirty: false })
+        .where(and(eq(googleCalendarConnections.id, id), eq(googleCalendarConnections.dirty, true)))
+        .returning({ id: googleCalendarConnections.id });
+      if (!again) break;
+    }
+  } catch (err) {
+    if (err instanceof LeaseLost) {
+      log.warn("google_calendar.lease_lost", { id });
+      return;
+    }
+    error = err instanceof GoogleReconnect ? RECONNECT : String((err as Error).message ?? err).slice(0, 300);
+    log.warn("google_calendar.sync_failed", { id, err });
+  }
+  await db
+    .update(googleCalendarConnections)
+    .set({ syncingUntil: null, error, ...(error ? {} : { syncedAt: deps.now() }) })
+    .where(mine());
+}
+
+/** The tick's sweep: a calendar with a pending notice, read over 15 minutes ago, or with a channel to renew. */
+export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
+  if (!deps.google) return 0;
+  const now = deps.now();
+  const due = await deps.db
+    .select({ id: googleCalendarConnections.id })
+    .from(googleCalendarConnections)
+    .where(
+      and(
+        or(isNull(googleCalendarConnections.error), ne(googleCalendarConnections.error, RECONNECT)),
+        or(isNull(googleCalendarConnections.syncingUntil), lt(googleCalendarConnections.syncingUntil, now)),
+        or(
+          eq(googleCalendarConnections.dirty, true),
+          isNull(googleCalendarConnections.syncedAt),
+          lt(googleCalendarConnections.syncedAt, new Date(now.getTime() - GOOGLE_SWEEP_MS)),
+          lt(googleCalendarConnections.channelExpiresAt, new Date(now.getTime() + RENEW_BEFORE_MS)),
+        ),
+      ),
+    )
+    .orderBy(asc(googleCalendarConnections.syncedAt))
+    .limit(limit);
+  for (const r of due) deps.runtime.track(syncGoogle(deps, r.id), "google_calendar.sweep");
+  return due.length;
+}
+
+/**
+ * An event changed here: the calendars of whoever sees it now and those that already hold a copy of it sync (whoever
+ * stopped seeing it loses the copy). The reconciliation finds what changed.
+ */
+export function nudgeGoogle(deps: AppDeps, workspaceId: string, entryId: string, users: string[] | null) {
+  if (!deps.google) return;
+  deps.runtime.track(
+    (async () => {
+      const copies = deps.db
+        .select({ id: googleCalendarPairs.connectionId })
+        .from(googleCalendarPairs)
+        .where(eq(googleCalendarPairs.entryId, entryId));
+      const rows = await deps.db
+        .select({ id: googleCalendarConnections.id })
+        .from(googleCalendarConnections)
+        .where(
+          and(
+            eq(googleCalendarConnections.workspaceId, workspaceId),
+            users
+              ? or(
+                  inArray(googleCalendarConnections.userId, users),
+                  inArray(googleCalendarConnections.id, copies),
+                )
+              : undefined,
+          ),
+        );
+      for (const r of rows) await syncGoogle(deps, r.id);
+    })(),
+    "google_calendar.nudge",
+  );
+}
+
+// ---- content on both sides ----
+
+/** What is compared on both sides. All day: dates, with an exclusive end (as Google has it). */
+interface Content {
+  title: string;
+  allDay: boolean;
+  start: string;
+  end: string;
+  location: string | null;
+  description: string | null;
+}
+
+const hashOf = (c: Content) =>
+  sha(JSON.stringify([c.title, c.allDay, c.start, c.end, c.location, c.description]));
+
+/** The limits of the routes here: what comes from Google fits an event here. */
+const clean = (title: string, location?: string, description?: string) => ({
+  title: title.trim().slice(0, 200) || "—",
+  location: location?.trim().slice(0, 300) || null,
+  description: description?.slice(0, 10_000) || null,
+});
+
+function contentOfGoogle(item: GoogleEvent): Content | null {
+  const base = clean(item.summary ?? "", item.location, item.description);
+  if (item.start?.date && item.end?.date)
+    return { ...base, allDay: true, start: item.start.date, end: item.end.date };
+  if (!item.start?.dateTime || !item.end?.dateTime) return null;
+  const start = new Date(item.start.dateTime);
+  const end = new Date(item.end.dateTime);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) return null;
+  return { ...base, allDay: false, start: start.toISOString(), end: end.toISOString() };
+}
+
+const nextDate = (ymd: string) => new Date(Date.parse(`${ymd}T00:00:00Z`) + DAY).toISOString().slice(0, 10);
+
+function contentHere(e: CalendarEvent): Content {
+  const base = clean(e.title, e.location ?? undefined, e.description ?? undefined);
+  if (e.allDay && e.startDate && e.endDate)
+    return { ...base, allDay: true, start: e.startDate, end: nextDate(e.endDate) };
+  return { ...base, allDay: false, start: e.start, end: e.end };
+}
+
+function toGoogle(c: Content, origin: string | null): GoogleEventInput {
+  return {
+    summary: c.title,
+    description: c.description,
+    location: c.location,
+    start: c.allDay ? { date: c.start } : { dateTime: c.start },
+    end: c.allDay ? { date: c.end } : { dateTime: c.end },
+    origin,
+  };
+}
+
+const localDay = (ymd: string) => {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return { y: y ?? 1970, m: m ?? 1, d: d ?? 1 };
+};
+
+function rowFields(c: Content, timezone: string) {
+  return {
+    title: c.title,
+    allDay: c.allDay,
+    start: c.allDay ? zonedTime(localDay(c.start), 0, 0, timezone) : new Date(c.start),
+    end: c.allDay ? zonedTime(localDay(c.end), 0, 0, timezone) : new Date(c.end),
+    timezone,
+    location: c.location,
+    description: c.description,
+  };
+}
+
+/** An event of the person alone: they created it, nobody else takes part and it isn't a series. Deleting or editing the copy on Google counts here. */
+const ownedBy = (row: EventRow, userId: string) =>
+  row.createdBy.type === "person" &&
+  row.createdBy.id === userId &&
+  !row.rule &&
+  row.participants.every((p) => p.type !== "person" || p.id === userId);
+
+// ---- from Google to here ----
+
+async function pull(deps: AppDeps, conn: Conn, token: string, keep: () => Promise<void>) {
+  const api = apiOf(deps);
+  let full = !conn.syncToken;
+  for (;;) {
+    const seen = new Set<string>();
+    let pageToken: string | undefined;
+    let next: string | undefined;
+    let complete = false;
+    try {
+      for (let page = 0; page < MAX_PAGES; page++) {
+        await keep();
+        const r = await api.list(token, { syncToken: full ? null : conn.syncToken, pageToken });
+        for (const item of r.items) {
+          seen.add(item.id);
+          await applyItem(deps, conn, item);
+        }
+        next = r.nextSyncToken ?? next;
+        pageToken = r.nextPageToken;
+        if (!pageToken) {
+          complete = true;
+          break;
+        }
+      }
+    } catch (err) {
+      if (err instanceof GoogleGone && !full) {
+        full = true;
+        continue;
+      }
+      throw err;
+    }
+    // A full read to the end: what didn't come was deleted there (or left the calendar).
+    if (full && complete) await dropUnseen(deps, conn, seen);
+    if (next) {
+      conn.syncToken = next;
+      await deps.db
+        .update(googleCalendarConnections)
+        .set({ syncToken: next })
+        .where(eq(googleCalendarConnections.id, conn.id));
+    }
+    return;
+  }
+}
+
+async function pairByGoogleId(deps: AppDeps, connId: string, googleId: string): Promise<Pair | null> {
+  const [l] = await deps.db
+    .select()
+    .from(googleCalendarPairs)
+    .where(and(eq(googleCalendarPairs.connectionId, connId), eq(googleCalendarPairs.googleId, googleId)));
+  return l ?? null;
+}
+
+const pairWhere = (l: Pair) =>
+  and(
+    eq(googleCalendarPairs.connectionId, l.connectionId),
+    eq(googleCalendarPairs.entryId, l.entryId),
+    eq(googleCalendarPairs.occurrence, l.occurrence),
+  );
+
+async function eventRow(deps: AppDeps, conn: Conn, id: string): Promise<EventRow | null> {
+  const [row] = await deps.db
+    .select()
+    .from(calendarEntries)
+    .where(and(eq(calendarEntries.id, id), eq(calendarEntries.workspaceId, conn.workspaceId)));
+  return row ?? null;
+}
+
+async function deleteHere(deps: AppDeps, conn: Conn, row: EventRow) {
+  await deps.db.delete(calendarEntries).where(eq(calendarEntries.id, row.id));
+  await recordChange(deps, {
+    workspaceId: conn.workspaceId,
+    entryId: row.id,
+    actor: { type: "person", id: conn.userId },
+    kind: "deleted",
+    before: row,
+  });
+  publishDeleted(deps, row, "all", null);
+}
+
+/**
+ * An event read from Google. One that came from there enters, changes or leaves here. A copy sent from here
+ * (`origin`): editing or deleting it there counts here only for an event of the person alone; for a workspace event
+ * or one with other people, the one here rules and the copy comes back in the reconciliation.
+ */
+async function applyItem(deps: AppDeps, conn: Conn, item: GoogleEvent) {
+  const { db } = deps;
+  const ours = item.extendedProperties?.private?.origin === markerOf(conn);
+  const link = await pairByGoogleId(deps, conn.id, item.id);
+  if (ours && !link) return;
+  if (item.status === "cancelled") {
+    if (!link) return;
+    const row = await eventRow(deps, conn, link.entryId);
+    await db.delete(googleCalendarPairs).where(pairWhere(link));
+    if (row && (link.origin === "google" || (link.occurrence === "" && ownedBy(row, conn.userId))))
+      await deleteHere(deps, conn, row);
+    return;
+  }
+  const content = contentOfGoogle(item);
+  if (!content) return;
+  const hash = hashOf(content);
+  if (link) {
+    if (link.hash === hash) return;
+    const row = await eventRow(deps, conn, link.entryId);
+    // Deleted here: the reconciliation deletes it there.
+    if (!row) return;
+    if (row.rule || (link.origin === "here" && !(link.occurrence === "" && ownedBy(row, conn.userId)))) {
+      // The one here rules: the pair keeps the content from there, and the reconciliation sees the difference and
+      // redoes the copy.
+      await db.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
+      return;
+    }
+    const [updated] = await db
+      .update(calendarEntries)
+      .set({ ...rowFields(content, row.timezone), updatedAt: deps.now() })
+      .where(eq(calendarEntries.id, row.id))
+      .returning();
+    await db.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
+    if (updated) {
+      await recordChange(deps, {
+        workspaceId: conn.workspaceId,
+        entryId: row.id,
+        actor: { type: "person", id: conn.userId },
+        kind: "updated",
+        before: row,
+        after: updated,
+      });
+      publishEvent(deps, updated);
+    }
+    return;
+  }
+  const now = deps.now().getTime();
+  const end = content.allDay ? Date.parse(`${content.end}T00:00:00Z`) : Date.parse(content.end);
+  const start = content.allDay ? Date.parse(`${content.start}T00:00:00Z`) : Date.parse(content.start);
+  if (end < now - BACK || start > now + IMPORT_AHEAD) return;
+  const tz =
+    item.start?.timeZone && isTimezone(item.start.timeZone)
+      ? item.start.timeZone
+      : await timezoneOf(db, conn.workspaceId, conn.userId);
+  const at = deps.now();
+  const me = { type: "person" as const, id: conn.userId };
+  // Event and pair together: with the calendar unlinked midway, no event is left without an owner.
+  const row = await db.transaction(async (tx) => {
+    const [created] = await tx
+      .insert(calendarEntries)
+      .values({
+        id: newId("evt"),
+        workspaceId: conn.workspaceId,
+        ...rowFields(content, tz),
+        participants: [me],
+        createdBy: me,
+        createdAt: at,
+        updatedAt: at,
+      })
+      .returning();
+    if (!created) throw new Error("event insert failed");
+    await tx.insert(googleCalendarPairs).values({
+      connectionId: conn.id,
+      entryId: created.id,
+      occurrence: "",
+      googleId: item.id,
+      origin: "google",
+      hash,
+      start: created.start,
+    });
+    return created;
+  });
+  await recordChange(deps, {
+    workspaceId: conn.workspaceId,
+    entryId: row.id,
+    actor: me,
+    kind: "created",
+    after: row,
+  });
+  publishEvent(deps, row);
+}
+
+/** After the full read (the 410): what came from there and is no longer there leaves here. */
+async function dropUnseen(deps: AppDeps, conn: Conn, seen: Set<string>) {
+  const links = await deps.db
+    .select()
+    .from(googleCalendarPairs)
+    .where(eq(googleCalendarPairs.connectionId, conn.id));
+  for (const l of links) {
+    if (seen.has(l.googleId)) continue;
+    await deps.db.delete(googleCalendarPairs).where(pairWhere(l));
+    if (l.origin !== "google") continue;
+    const row = await eventRow(deps, conn, l.entryId);
+    if (row) await deleteHere(deps, conn, row);
+  }
+}
+
+// ---- from here to there ----
+
+async function memberOf(deps: AppDeps, conn: Conn): Promise<WorkspaceMember | null> {
+  const [m] = await deps.db
+    .select()
+    .from(members)
+    .where(and(eq(members.workspaceId, conn.workspaceId), eq(members.userId, conn.userId)));
+  return m ? { workspaceId: m.workspaceId, userId: m.userId, role: m.role, handle: m.handle } : null;
+}
+
+const notThere = (err: unknown) => err instanceof GoogleError && (err.status === 404 || err.status === 410);
+
+/**
+ * Sends the copy with its id. 409: it is already there (another round, a crash before the pair, a reconnection) and
+ * is adopted with the content from here. If Google won't let it be changed (deleted for good), a new one goes with an
+ * id Google gives.
+ */
+async function sendCopy(api: GoogleCalendarApi, token: string, id: string, e: GoogleEventInput) {
+  try {
+    return (await api.insert(token, e, id)).id;
+  } catch (err) {
+    if (!(err instanceof GoogleError && err.status === 409)) throw err;
+  }
+  try {
+    await api.patch(token, id, e);
+    return id;
+  } catch (err) {
+    if (!notThere(err)) throw err;
+  }
+  return (await api.insert(token, e)).id;
+}
+
+/**
+ * The reconciliation: each occurrence the person sees in the window has its copy on Google with the same content;
+ * what changed here changes there; what left here (deleted, no longer seen, a shortened series) leaves there. What
+ * passed behind the window stays there as it was. An event that came from Google and was edited here goes back
+ * without the copy mark.
+ */
+async function push(deps: AppDeps, conn: Conn, token: string, keep: () => Promise<void>) {
+  const { db } = deps;
+  const api = apiOf(deps);
+  const me = await memberOf(deps, conn);
+  if (!me) return;
+  const now = deps.now().getTime();
+  const from = new Date(now - BACK);
+  const to = new Date(now + AHEAD);
+  const links = await db
+    .select()
+    .from(googleCalendarPairs)
+    .where(eq(googleCalendarPairs.connectionId, conn.id));
+  const byKey = new Map(links.map((l) => [`${l.entryId}|${l.occurrence}`, l]));
+  const wanted = new Set<string>();
+  let writes = 0;
+  for (const row of await eventsInRange(db, me, from, to))
+    for (const e of expand(row, from, to)) {
+      const occurrence = e.instanceStart ?? "";
+      const key = `${row.id}|${occurrence}`;
+      wanted.add(key);
+      const link = byKey.get(key);
+      const content = contentHere(e);
+      const hash = hashOf(content);
+      if (link?.hash === hash) continue;
+      if (writes >= MAX_WRITES) return;
+      writes++;
+      await keep();
+      if (link) {
+        try {
+          await api.patch(
+            token,
+            link.googleId,
+            toGoogle(content, link.origin === "here" ? markerOf(conn) : null),
+          );
+          await db
+            .update(googleCalendarPairs)
+            .set({ hash, start: new Date(e.start) })
+            .where(pairWhere(link));
+        } catch (err) {
+          // Deleted there midway: the pair leaves and the next round sends it again.
+          if (!notThere(err)) throw err;
+          await db.delete(googleCalendarPairs).where(pairWhere(link));
+        }
+        continue;
+      }
+      const id = await sendCopy(
+        api,
+        token,
+        copyIdOf(conn, row.id, occurrence),
+        toGoogle(content, markerOf(conn)),
+      );
+      await db
+        .insert(googleCalendarPairs)
+        .values({
+          connectionId: conn.id,
+          entryId: row.id,
+          occurrence,
+          googleId: id,
+          origin: "here",
+          hash,
+          start: new Date(e.start),
+        })
+        .onConflictDoNothing();
+    }
+  for (const l of links) {
+    if (wanted.has(`${l.entryId}|${l.occurrence}`)) continue;
+    if (l.origin === "here" && l.start < from) continue;
+    // It came from there and still exists here (outside the window): it stays.
+    if (l.origin === "google" && (await eventRow(deps, conn, l.entryId))) continue;
+    if (writes >= MAX_WRITES) return;
+    writes++;
+    await keep();
+    await api.remove(token, l.googleId);
+    await db.delete(googleCalendarPairs).where(pairWhere(l));
+  }
+}

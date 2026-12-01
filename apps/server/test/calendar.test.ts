@@ -7,14 +7,18 @@ import type { CalendarEvent, CalendarRange } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
-import { MAX_RANGE_DAYS, ROUTINE_TIMES_MAX } from "../src/routes/calendar";
+import { ROUTINE_TIMES_MAX } from "../src/calendar-agenda";
+import { MAX_RANGE_DAYS } from "../src/routes/calendar";
 import type { RunningServer } from "../src/server";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
+// The calendar shows only what is still ahead (a routine's runs, a time to confirm): the clock stays before the
+// November 2026 dates the tests use.
+const NOW = new Date("2026-11-01T00:00:00Z");
 beforeAll(async () => {
-  server = await startTestServer();
+  server = await startTestServer({ now: () => NOW });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
@@ -655,7 +659,14 @@ describe("calendar", () => {
         target: { kind: "channel" },
       });
       expect(r.dueItems).toEqual([
-        { issueId: issue.id, title: "Deliver the proposal", date: "2026-11-20", number: issue.number },
+        {
+          issueId: issue.id,
+          title: "Deliver the proposal",
+          date: "2026-11-20",
+          number: issue.number,
+          assignee: null,
+          delegate: null,
+        },
       ]);
       // Beto isn't in the proposal.
       expect((await range(beto, workspaceId, from, to)).proposals).toEqual([]);
@@ -834,7 +845,7 @@ describe("time zones and limits", () => {
     "a range is at most MAX_RANGE_DAYS long, and a routine shows at most ROUTINE_TIMES_MAX times in it",
     async () => {
       const { workspaceId, general, ana } = await team();
-      const from = new Date("2026-01-01T00:00:00Z");
+      const from = NOW;
       const at = (days: number) => new Date(from.getTime() + days * DAY).toISOString();
       expect(
         (await call(ana, workspaceId, "GET", `/calendar?from=${from.toISOString()}&to=${at(MAX_RANGE_DAYS)}`))

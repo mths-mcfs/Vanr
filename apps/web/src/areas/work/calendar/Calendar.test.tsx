@@ -219,9 +219,12 @@ describe("the week", () => {
 
 describe("what a day holds", () => {
   const range = (events: Partial<CalendarEvent>[]): CalendarRange => ({
+    busy: [],
     dueItems: [],
+    eventRoutines: [],
     routines: [],
     proposals: [],
+    sessions: [],
     events: events.map((event, at) => ({
       id: `evt_${at}`,
       allDay: false,

@@ -33,10 +33,12 @@ const KIND_ORDER = {
   issue_ownership: 11,
   issue_discussion: 12,
   issue_progress: 13,
-  routine_alert: 14,
-  routine_report: 15,
-  runner_connected: 16,
-  reaction: 17,
+  calendar_proposal: 14,
+  calendar_change: 15,
+  routine_alert: 16,
+  routine_report: 17,
+  runner_connected: 18,
+  reaction: 19,
 } as const satisfies Record<NotificationKind, number>;
 const KINDS = (Object.keys(KIND_ORDER) as NotificationKind[]).sort((a, b) => KIND_ORDER[a] - KIND_ORDER[b]);
 
