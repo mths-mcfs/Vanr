@@ -12,18 +12,33 @@
 // Google's push (the `watch` channel) only wakes the read: it expires in days and is renewed a day before; with no
 // delivery guarantee, the sweep reads again every 15 minutes.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import type { CalendarEvent, GoogleCalendarStatus } from "@vanr/contract";
+import type { ActorRef, CalendarEvent, GoogleCalendarStatus } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, zonedTime } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, desc, eq, inArray, isNull, lt, notInArray, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import {
   canSeeEvent,
   type EventRow,
   eventsInRange,
   expand,
+  localDate,
   publishDeleted,
   publishEvent,
   recordChange,
@@ -36,15 +51,18 @@ import {
   type GoogleCalendarApi,
   GoogleError,
   type GoogleEvent,
+  type GoogleEventFields,
   type GoogleEventInput,
   GoogleGone,
   GoogleReconnect,
+  vanrMark,
 } from "./integrations/google-calendar";
 import { log } from "./logger";
 
 const {
   googleCalendarConnections,
   googleCalendarPairs,
+  googleCalendarBusyTimes,
   googleCalendarCleanups,
   calendarEntries,
   calendarEntryChanges,
@@ -57,6 +75,7 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const stillMember = sql`exists (select 1 from ${members} where ${members.workspaceId} = ${googleCalendarConnections.workspaceId} and ${members.userId} = ${googleCalendarConnections.userId})`;
 type Conn = typeof googleCalendarConnections.$inferSelect;
 type Pair = typeof googleCalendarPairs.$inferSelect;
+type GooglePending = NonNullable<Pair["pending"]>;
 
 const DAY = 86_400_000;
 /** From here to there, the ICS feed's window. */
@@ -722,6 +741,90 @@ function toGoogle(c: Content, origin: string | null, entry: string | null = null
   };
 }
 
+/** The Google fields of what a person changed here, with the values of their change. */
+function fieldsOf(p: GooglePending): GoogleEventFields {
+  const t = p.time;
+  const start = t && new Date(t.start);
+  const end = t && new Date(t.end);
+  return {
+    ...(p.title !== undefined && { summary: clean(p.title).title }),
+    ...(p.location !== undefined && { location: p.location ?? "" }),
+    ...(p.description !== undefined && { description: p.description ?? "" }),
+    ...(t &&
+      start &&
+      end &&
+      (t.allDay
+        ? {
+            start: { date: localDate(start, t.timezone) },
+            end: { date: nextDate(localDate(new Date(end.getTime() - 1), t.timezone)) },
+          }
+        : { start: { dateTime: start.toISOString() }, end: { dateTime: end.toISOString() } })),
+  };
+}
+
+/**
+ * A36, in the transaction of a change here: the fields the person changed (in person, or through an agent they
+ * asked) wait on the pairs of their imports, with the values of this change, to go to their own Google event.
+ * Someone else's change queues nothing, so it never rides along with a later change of the person's.
+ */
+export async function queueOwnChange(
+  db: Db,
+  c: {
+    entryId: string;
+    actor: ActorRef;
+    actionId?: string | null;
+    before?: EventRow | null;
+    after?: EventRow | null;
+  },
+) {
+  const { before: b, after: a } = c;
+  if (!b || !a) return;
+  const [asked] =
+    c.actor.type === "agent" && c.actionId
+      ? await db
+          .select({ by: reversibleActions.requesterUserId })
+          .from(reversibleActions)
+          .where(eq(reversibleActions.id, c.actionId))
+      : [];
+  const by = c.actor.type === "person" ? c.actor.id : asked?.by;
+  if (!by) return;
+  const retimed =
+    a.start.getTime() !== b.start.getTime() ||
+    a.end.getTime() !== b.end.getTime() ||
+    a.allDay !== b.allDay ||
+    a.timezone !== b.timezone;
+  const pending: GooglePending = {
+    ...(a.title !== b.title && { title: a.title }),
+    ...(retimed && {
+      time: {
+        start: a.start.toISOString(),
+        end: a.end.toISOString(),
+        allDay: a.allDay,
+        timezone: a.timezone,
+      },
+    }),
+    ...(a.location !== b.location && { location: a.location }),
+    ...(a.description !== b.description && { description: a.description }),
+  };
+  if (Object.keys(pending).length === 0) return;
+  const theirs = db
+    .select({ id: googleCalendarConnections.id })
+    .from(googleCalendarConnections)
+    .where(eq(googleCalendarConnections.userId, by));
+  await db
+    .update(googleCalendarPairs)
+    .set({
+      pending: sql`coalesce(${googleCalendarPairs.pending}, '{}'::jsonb) || ${JSON.stringify(pending)}::jsonb`,
+    })
+    .where(
+      and(
+        eq(googleCalendarPairs.entryId, c.entryId),
+        eq(googleCalendarPairs.origin, "google"),
+        inArray(googleCalendarPairs.connectionId, theirs),
+      ),
+    );
+}
+
 const localDay = (ymd: string) => {
   const [y, m, d] = ymd.split("-").map(Number);
   return { y: y ?? 1970, m: m ?? 1, d: d ?? 1 };
@@ -1015,7 +1118,7 @@ async function adopt(
   scan: Date | null,
 ): Promise<Announce> {
   if (item.status === "cancelled") return;
-  const [entryId, occurrence, connId] = (item.extendedProperties?.private?.entry ?? "").split("|");
+  const [entryId, occurrence, connId] = (vanrMark(item).entry ?? "").split("|");
   const row = entryId && connId === conn.id ? await lockedRow(tx, conn, entryId) : null;
   const content = contentOfGoogle(item);
   const [paired] =
@@ -1039,6 +1142,64 @@ async function adopt(
 }
 
 /**
+ * The person's busy time on Google as last read, kept apart from the events here for the time search only (E31): a
+ * copy from another workspace shows no details here, and an import a teammate deleted here stays on Google.
+ */
+async function keepBusy(deps: AppDeps, tx: Db, conn: Conn, item: GoogleEvent, scan: Date | null) {
+  const where = and(
+    eq(googleCalendarBusyTimes.connectionId, conn.id),
+    eq(googleCalendarBusyTimes.googleId, item.id),
+  );
+  const content = item.status === "cancelled" ? null : contentOfGoogle(item);
+  const at = content
+    ? rowFields(content, content.allDay ? await timezoneOf(tx, conn.workspaceId, conn.userId) : "UTC")
+    : null;
+  const now = deps.now().getTime();
+  if (!at || at.end.getTime() < now - BACK || at.start.getTime() > now + IMPORT_AHEAD) {
+    await tx.delete(googleCalendarBusyTimes).where(where);
+    return;
+  }
+  await tx
+    .insert(googleCalendarBusyTimes)
+    .values({
+      connectionId: conn.id,
+      workspaceId: conn.workspaceId,
+      userId: conn.userId,
+      googleId: item.id,
+      start: at.start,
+      end: at.end,
+      seenAt: scan,
+    })
+    .onConflictDoUpdate({
+      target: [googleCalendarBusyTimes.connectionId, googleCalendarBusyTimes.googleId],
+      set: { start: at.start, end: at.end, seenAt: scan },
+    });
+}
+
+/** The busy times read from these people's Google Calendars in [from, to), up to `limit`. */
+export function googleBusyOf(
+  db: Db,
+  workspaceId: string,
+  userIds: readonly string[],
+  from: Date,
+  to: Date,
+  limit: number,
+) {
+  return db
+    .select({ start: googleCalendarBusyTimes.start, end: googleCalendarBusyTimes.end })
+    .from(googleCalendarBusyTimes)
+    .where(
+      and(
+        eq(googleCalendarBusyTimes.workspaceId, workspaceId),
+        inArray(googleCalendarBusyTimes.userId, [...userIds]),
+        lt(googleCalendarBusyTimes.start, to),
+        gt(googleCalendarBusyTimes.end, from),
+      ),
+    )
+    .limit(limit);
+}
+
+/**
  * An event read from Google, applied in one transaction under the round's lease. One that came from there enters,
  * changes or leaves here; editing or deleting an event there counts here only for an event of the person alone (see
  * `followsGoogle`); otherwise the one here rules and comes back in the reconciliation. `scan`: the full read under
@@ -1059,17 +1220,20 @@ async function applyLocked(
   item: GoogleEvent,
   scan: Date | null,
 ): Promise<Announce> {
-  const mark = item.extendedProperties?.private;
-  const ours = mark?.origin === markerOf(conn);
+  const { origin } = vanrMark(item);
+  const ours = origin === markerOf(conn);
   // A copy Vanr placed for another workspace or person (the same Google account linked there) is never an event
-  // here. It carries Vanr's mark: a 32-hex `origin` and an `entry|occurrence|link`. Another app's `origin` is an
-  // ordinary event.
-  if (!ours && /^[0-9a-f]{32}$/.test(mark?.origin ?? "") && mark?.entry?.split("|").length === 3) return;
+  // here: its time only counts as busy in the time search.
+  if (origin !== undefined && !ours) {
+    await keepBusy(deps, tx, conn, item, scan);
+    return;
+  }
   const seen = await pairByGoogleId({ ...deps, db: tx }, conn.id, item.id);
   const { row, link } = seen ? await lockedPairOf(tx, conn, seen) : { row: null, link: null };
   // Its pair went while the event's lock was awaited: the next read sees the item again.
   if (seen && !link) return;
   if (ours && !link) return adopt(deps, tx, conn, item, scan);
+  if (!ours) await keepBusy(deps, tx, conn, item, scan);
   if (item.status === "cancelled") return link ? goneThere(deps, tx, conn, link, row) : undefined;
   if (link && scan) await tx.update(googleCalendarPairs).set({ seenAt: scan }).where(pairWhere(link));
   const content = contentOfGoogle(item);
@@ -1081,7 +1245,8 @@ async function applyLocked(
     // Deleted here: the reconciliation deletes it there. The one here rules: the pair keeps the content from there,
     // and the reconciliation sees the difference and redoes it.
     await tx.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
-    if (!row || !follows) return;
+    // Its own change coming back (what went from here): nothing changes here.
+    if (!row || !follows || hashOf(contentHere(toEvent(row))) === hash) return;
     const [updated] = await tx
       .update(calendarEntries)
       .set({ ...rowFields(content, row.timezone), updatedAt: deps.now() })
@@ -1097,6 +1262,7 @@ async function applyLocked(
         kind: "updated",
         before: row,
         after: updated,
+        fromGoogle: true,
       },
     );
     return (d) => publishEvent(d, updated);
@@ -1148,6 +1314,17 @@ async function dropUnseen(deps: AppDeps, round: Round, scan: Date) {
       eq(googleCalendarPairs.connectionId, connId),
       or(isNull(googleCalendarPairs.seenAt), lt(googleCalendarPairs.seenAt, scan)),
     );
+  await deps.db.transaction(async (tx) => {
+    await round.fence(tx);
+    await tx
+      .delete(googleCalendarBusyTimes)
+      .where(
+        and(
+          eq(googleCalendarBusyTimes.connectionId, round.conn.id),
+          or(isNull(googleCalendarBusyTimes.seenAt), lt(googleCalendarBusyTimes.seenAt, scan)),
+        ),
+      );
+  });
   const links = await deps.db.select().from(googleCalendarPairs).where(unseen(round.conn.id));
   for (const l of links) {
     const announce = await deps.db.transaction(async (tx) => {
@@ -1202,7 +1379,7 @@ async function sendCopy(
   // A round that lost the lease while inserting must not overwrite the copy another round already sent.
   await keep();
   const there = await api.get(token, id);
-  const mark = there?.extendedProperties?.private;
+  const mark = vanrMark(there);
   // Checked again before each write: another round may have taken over while Google answered.
   await keep();
   if (
@@ -1248,14 +1425,50 @@ async function push(deps: AppDeps, round: Round, token: string) {
   const byKey = new Map(links.map((l) => [keyOf(l.entryId, l.occurrence), l]));
   const wanted = new Set<string>();
   let writes = 0;
+  /**
+   * A copy changed while the link was being removed: the patch may have brought it back after the removal deleted
+   * it, so it is kept for removal again and removed now.
+   */
+  const whenUnlinked = async (googleId: string) => {
+    if (await linkAlive(deps, conn)) return;
+    await reserve(db, deps, conn, googleId);
+    await removeReserved(deps, conn, token);
+  };
+  /**
+   * The person's own Google event (an import): only the fields they changed here go, with the values of their
+   * change, read in one statement (A36). A change made meanwhile changes `pending`, so clearing it fails and the next
+   * round sends it.
+   */
+  const sendOwn = async (link: Pair): Promise<boolean> => {
+    const [p] = await db
+      .select({ pending: googleCalendarPairs.pending })
+      .from(googleCalendarPairs)
+      .where(pairWhere(link));
+    if (!p?.pending) return true;
+    if (writes >= GOOGLE_LIMITS.writes) return false;
+    writes++;
+    await keep();
+    try {
+      await api.update(token, link.googleId, fieldsOf(p.pending));
+    } catch (err) {
+      if (!notThere(err)) throw err;
+      await db.delete(googleCalendarPairs).where(pairWhere(link));
+      return true;
+    }
+    await db
+      .update(googleCalendarPairs)
+      .set({ pending: null })
+      .where(and(pairWhere(link), sql`${googleCalendarPairs.pending} = ${JSON.stringify(p.pending)}::jsonb`));
+    return true;
+  };
   /** One occurrence in step: false once the round's writes ran out. */
   const reconcile = async (row: EventRow, e: CalendarEvent): Promise<boolean> => {
     const occurrence = e.instanceStart ?? "";
     const link = byKey.get(keyOf(row.id, occurrence));
     const content = contentHere(e);
     const hash = hashOf(content);
+    if (link?.origin === "google") return sendOwn(link);
     if (link?.hash === hash) return true;
-    if (link?.origin === "google" && !(await lastChangeBy(db, row.id, conn.userId))) return true;
     if (writes >= GOOGLE_LIMITS.writes) return false;
     writes++;
     await keep();
@@ -1266,11 +1479,7 @@ async function push(deps: AppDeps, round: Round, token: string) {
         await api.patch(
           token,
           link.googleId,
-          toGoogle(
-            content,
-            link.origin === "here" ? markerOf(conn) : null,
-            copyMark(conn, row.id, occurrence),
-          ),
+          toGoogle(content, markerOf(conn), copyMark(conn, row.id, occurrence)),
         );
         await db
           .update(googleCalendarPairs)
@@ -1281,6 +1490,7 @@ async function push(deps: AppDeps, round: Round, token: string) {
         if (!notThere(err)) throw err;
         await db.delete(googleCalendarPairs).where(pairWhere(link));
       }
+      await whenUnlinked(link.googleId);
       return true;
     }
     const own = copyIdOf(deps.config.authSecret, conn.id, row.id, occurrence);

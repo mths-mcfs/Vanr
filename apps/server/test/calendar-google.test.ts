@@ -63,6 +63,10 @@ class FakeGoogle {
   deleteFails = false;
   /** Hold the next deletes, one each, until released (a removal still on its way). */
   deleteHolds: { reached: () => void; release: Promise<void> }[] = [];
+  /** Hold the next patches, one each, until released (a change still on its way). */
+  patchHolds: { reached: () => void; release: Promise<void> }[] = [];
+  /** Every patch's body, in order. */
+  patches: { id: string; body: Record<string, unknown> }[] = [];
   /** Hold the next reads of one event, one each, until released (Google slow to answer). */
   getHolds: { reached: () => void; release: Promise<void> }[] = [];
   /** Runs at each code exchange (something that happens while the person is on the consent screen). */
@@ -86,6 +90,8 @@ class FakeGoogle {
     this.deleteFails = false;
     this.deleteHolds = [];
     this.getHolds = [];
+    this.patchHolds = [];
+    this.patches = [];
     this.onExchange = null;
   }
   put(e: Omit<GEvent, "id" | "seq"> & { id?: string }): string {
@@ -190,6 +196,13 @@ class FakeGoogle {
           await hold.release;
         }
       }
+      if (m && method === "PATCH") {
+        const hold = this.patchHolds.shift();
+        if (hold) {
+          hold.reached();
+          await hold.release;
+        }
+      }
       const e = m?.[1] ? this.events.get(decodeURIComponent(m[1])) : undefined;
       if (!e) return json(404, { error: "not found" });
       if (method === "GET") {
@@ -204,6 +217,7 @@ class FakeGoogle {
       if (e.status === "cancelled" && (method !== "PATCH" || this.deletedPatch === "gone"))
         return json(404, { error: "not found" });
       if (method === "PATCH") {
+        this.patches.push({ id: e.id, body: JSON.parse(body) });
         this.edit(e.id, JSON.parse(body));
         return json(200, { id: e.id });
       }
@@ -319,6 +333,21 @@ function holdNextDelete() {
     }),
   });
   return { atDelete, release };
+}
+
+function holdNextPatch() {
+  let reached = () => {};
+  let release = () => {};
+  const atPatch = new Promise<void>((r) => {
+    reached = r;
+  });
+  google.patchHolds.push({
+    reached,
+    release: new Promise<void>((r) => {
+      release = r;
+    }),
+  });
+  return { atPatch, release };
 }
 
 function holdNextGet() {
@@ -482,7 +511,7 @@ describe("Google Calendar both ways", () => {
     ).toEqual(["1:1", "All hands", "Focus"]);
     const copy = google.byTitle("All hands")[0];
     expect(copy?.start).toEqual({ dateTime: hour(10) });
-    expect(copy?.extendedProperties?.private?.origin).toBeTruthy();
+    expect(copy?.extendedProperties?.private?.vanrOrigin).toBeTruthy();
     // The next read recognises the copies: nothing shows twice here.
     expect(await notify()).toBe(204);
     expect(await titles(ana, w)).toEqual(["1:1", "All hands", "Focus"]);
@@ -1010,7 +1039,7 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     // The insert that was already at Google went; the next write didn't, and the copies sent leave Google.
     expect(google.inserts).toBe(inserts + 1);
     expect(google.byTitle("Second")).toEqual([]);
-    expect(google.live().filter((e) => e.extendedProperties?.private?.origin)).toEqual([]);
+    expect(google.live().filter((e) => e.extendedProperties?.private?.vanrOrigin)).toEqual([]);
     expect(
       await server.deps.db
         .select()
@@ -1460,11 +1489,11 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     }
     await settle();
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
-    // Renamed on Google: the one here rules, and Google gets it back.
+    // Renamed on Google: the one here rules, and Vanr doesn't write over the person's own event either (A36).
     google.edit(gid, { summary: "Lunch moved" });
     ok(await sync(ana, w));
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
-    expect(google.events.get(gid)?.summary).toBe("Lunch");
+    expect(google.events.get(gid)?.summary).toBe("Lunch moved");
     // Deleted on Google: it stays here for both.
     google.edit(gid, { status: "cancelled" });
     ok(await sync(ana, w));
@@ -1562,7 +1591,7 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const conn = await connection(workspaceId, ana.user.id);
     await own(ana, w, "Marker");
     await settle();
-    const origin = google.byTitle("Marker")[0]?.extendedProperties?.private?.origin ?? "";
+    const origin = google.byTitle("Marker")[0]?.extendedProperties?.private?.vanrOrigin ?? "";
     const insert = holdNextInsert();
     const get = holdNextGet();
     try {
@@ -1583,7 +1612,7 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
         summary: "Review",
         start: { dateTime: hour(14, 2) },
         end: { dateTime: hour(15, 2) },
-        extendedProperties: { private: { origin, entry: `${event.id}||${conn.id}` } },
+        extendedProperties: { private: { vanrOrigin: origin, vanrEntry: `${event.id}||${conn.id}` } },
       });
       insert.release();
       await get.atGet;
@@ -1808,7 +1837,9 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     await settle();
     const left = google.byTitle("Review");
     expect(left).toHaveLength(1);
-    expect(left[0]?.extendedProperties?.private?.entry).not.toBe(copy.extendedProperties?.private?.entry);
+    expect(left[0]?.extendedProperties?.private?.vanrEntry).not.toBe(
+      copy.extendedProperties?.private?.vanrEntry,
+    );
     expect(await titles(beto, w)).toEqual(["Review"]);
   }, 60_000);
 
@@ -1875,7 +1906,8 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(google.events.get(there)).toMatchObject({ summary: "Client call", start: before?.start });
     await updateEvent(ana, w, call.id, { title: "Client call (final)" });
     await settle();
-    expect(google.events.get(there)?.summary).toBe("Client call (final)");
+    // Ana's rename goes; Beto's earlier move doesn't ride along.
+    expect(google.events.get(there)).toMatchObject({ summary: "Client call (final)", start: before?.start });
     await removeEvent(beto, w, call.id);
     await settle();
     ok(await sync(ana, w));
@@ -1928,12 +1960,18 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const { workspaceId: other } = await seedWorkspace(server, ana, "Elsewhere");
     await connect(ana, workspaceId);
     await connect(ana, other);
-    // Another app's own mark is an ordinary event: it comes in.
+    // Another app's own marks are ordinary events, whatever their shape: they come in.
     google.put({
       summary: "Client follow-up",
       start: { dateTime: hour(10, 3) },
       end: { dateTime: hour(11, 3) },
       extendedProperties: { private: { origin: "crm" } },
+    });
+    google.put({
+      summary: "Booking",
+      start: { dateTime: hour(11, 3) },
+      end: { dateTime: hour(12, 3) },
+      extendedProperties: { private: { origin: "0123456789abcdef0123456789abcdef", entry: "a|b|c" } },
     });
     await createEvent(beto, w, {
       title: "Acquisition talk",
@@ -1947,7 +1985,129 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     ok(await sync(ana, ws(other)));
     ok(await sync(ana, w));
     await settle();
-    expect(await titles(ana, ws(other))).toEqual(["Client follow-up"]);
+    expect(await titles(ana, ws(other))).toEqual(["Booking", "Client follow-up"]);
     expect(google.byTitle("Acquisition talk")).toHaveLength(1);
+  }, 60_000);
+
+  test("A36 by field: taking a teammate off, or a change made while another is on its way, never sends the teammate's change", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-a36fields@gmail.test");
+    const there = google.put({
+      summary: "Client call",
+      start: { dateTime: hour(9, 2) },
+      end: { dateTime: hour(10, 2) },
+    });
+    await connect(ana, workspaceId);
+    const call = await entry(workspaceId, "Client call");
+    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
+    await settle();
+    const before = google.events.get(there);
+    await updateEvent(beto, w, call.id, { title: "Moved by Beto", start: hour(16, 2), end: hour(17, 2) });
+    await settle();
+    // Ana only takes Beto off: nothing of Beto's goes to her Google event.
+    await updateEvent(ana, w, call.id, { participants: [{ type: "person", id: ana.user.id }] });
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)).toMatchObject({ summary: "Client call", start: before?.start });
+    // Ana's rename is on its way to Google; meanwhile she sets a place, and Beto (shared again) renames it.
+    await updateEvent(ana, w, call.id, { participants: both(ana, beto) });
+    await settle();
+    const held = holdNextPatch();
+    try {
+      await updateEvent(ana, w, call.id, { title: "Ana's title" });
+      await held.atPatch;
+      await updateEvent(ana, w, call.id, { location: "Room 2" });
+      await updateEvent(beto, w, call.id, { title: "Teammate title" });
+    } finally {
+      held.release();
+    }
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.patches.filter((p) => p.id === there).map((p) => p.body.summary)).not.toContain(
+      "Teammate title",
+    );
+    expect(google.events.get(there)).toMatchObject({
+      summary: "Ana's title",
+      location: "Room 2",
+      start: before?.start,
+    });
+  }, 60_000);
+
+  test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {
+    const { ana, beto, workspaceId, general, w } = await team("ana-busy@gmail.test");
+    const board = google.put({
+      summary: "Board",
+      start: { dateTime: hour(12, 0) },
+      end: { dateTime: hour(14, 0) },
+    });
+    await connect(ana, workspaceId);
+    const row = await entry(workspaceId, "Board");
+    await updateEvent(ana, w, row.id, { participants: both(ana, beto) });
+    await settle();
+    await removeEvent(beto, w, row.id);
+    await settle();
+    google.gone = true;
+    ok(await sync(ana, w));
+    expect(google.events.get(board)?.status).not.toBe("cancelled");
+    expect(await titles(ana, w)).toEqual([]);
+    const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+    const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+    const here = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+    expect(here.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
+    // The same account linked in another workspace: the meeting's details stay out, its time doesn't.
+    const { workspaceId: other, general: otherGeneral } = await seedWorkspace(server, ana, "Elsewhere");
+    google.edit(board, { status: "cancelled" });
+    await createEvent(beto, w, {
+      title: "Offsite",
+      start: hour(12, 0),
+      end: hour(14, 0),
+      participants: both(ana, beto),
+    });
+    await settle();
+    expect(google.byTitle("Offsite")).toHaveLength(1);
+    await connect(ana, other);
+    expect(await titles(ana, ws(other))).toEqual([]);
+    const lia2 = await seedAgent(server, other, ana, { channels: [otherGeneral] });
+    const run2 = await toolRun(server, {
+      workspaceId: other,
+      agent: lia2,
+      channelId: otherGeneral,
+      asker: ana,
+    });
+    const elsewhere = await run2.call("find_available_time", { durationMinutes: 30, days: 1 });
+    expect(elsewhere.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
+  }, 60_000);
+
+  test("a copy change on its way while the person disconnects doesn't bring the removed copy back for good", async () => {
+    const { ana, beto, workspaceId, w } = await team("ana-patchunlink@gmail.test");
+    await connect(ana, workspaceId);
+    const event = await createEvent(beto, w, {
+      title: "Review",
+      start: hour(14, 2),
+      end: hour(15, 2),
+      participants: both(ana, beto),
+    });
+    await settle();
+    const [copy] = google.byTitle("Review");
+    const held = holdNextPatch();
+    const until = async (done: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 100 && !(await done()); i++) await new Promise((r) => setTimeout(r, 50));
+    };
+    try {
+      await updateEvent(beto, w, event.id, { title: "Review moved" });
+      await held.atPatch;
+      // Ana disconnects while the rename is on its way: the copy is removed and its record goes.
+      await disconnect(ana, w);
+      connected.pop();
+      await until(
+        async () =>
+          google.events.get(copy?.id ?? "")?.status === "cancelled" &&
+          (await cleanups(workspaceId)).length === 0,
+      );
+      expect(google.events.get(copy?.id ?? "")?.status).toBe("cancelled");
+    } finally {
+      held.release();
+    }
+    await settle();
+    expect(google.live().filter((e) => e.extendedProperties?.private?.vanrOrigin)).toEqual([]);
   }, 60_000);
 });

@@ -71,6 +71,11 @@ export interface GoogleEventInput {
   entry?: string | null;
 }
 
+/** Some fields of an event, changed alone: the rest stays as the calendar has it. */
+export type GoogleEventFields = Partial<
+  Pick<GoogleEventInput, "summary" | "description" | "location" | "start" | "end">
+>;
+
 const tokenResponse = z.object({
   access_token: z.string().min(1),
   refresh_token: z.string().optional(),
@@ -95,6 +100,8 @@ export interface GoogleCalendarApi {
    */
   insert(token: string, e: GoogleEventInput, id?: string): Promise<{ id: string }>;
   patch(token: string, id: string, e: GoogleEventInput): Promise<void>;
+  /** Changes only the fields given. */
+  update(token: string, id: string, fields: GoogleEventFields): Promise<void>;
   /** The event with this id (a deleted one comes as `cancelled`); null when the calendar has none. */
   get(token: string, id: string): Promise<GoogleEvent | null>;
   /** Deleted there (404, 410) counts as deleted. */
@@ -106,6 +113,16 @@ export interface GoogleCalendarApi {
   stop(token: string, w: { id: string; resourceId: string }): Promise<void>;
 }
 
+/** The private keys only Vanr writes on its copies: another app's `origin` or `entry` is never taken for one. */
+const VANR_ORIGIN = "vanrOrigin";
+const VANR_ENTRY = "vanrEntry";
+
+/** Vanr's mark on an event read from Google, when it is one of Vanr's copies. */
+export const vanrMark = (e: GoogleEvent | null | undefined) => ({
+  origin: e?.extendedProperties?.private?.[VANR_ORIGIN],
+  entry: e?.extendedProperties?.private?.[VANR_ENTRY],
+});
+
 /** `confirmed` also brings back an event deleted there while the one here still holds (patch). */
 const body = (e: GoogleEventInput) => ({
   status: "confirmed",
@@ -115,7 +132,11 @@ const body = (e: GoogleEventInput) => ({
   start: e.start,
   end: e.end,
   ...(e.origin
-    ? { extendedProperties: { private: { origin: e.origin, ...(e.entry ? { entry: e.entry } : {}) } } }
+    ? {
+        extendedProperties: {
+          private: { [VANR_ORIGIN]: e.origin, ...(e.entry ? { [VANR_ENTRY]: e.entry } : {}) },
+        },
+      }
     : {}),
 });
 
@@ -211,6 +232,14 @@ export function createGoogleCalendarApi(
         method: "PATCH",
         token,
         body: JSON.stringify(body(e)),
+      });
+      if (!res.ok) await fail(res, "events.patch");
+    },
+    async update(token, id, fields) {
+      const res = await call(`${EVENTS}/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        token,
+        body: JSON.stringify(fields),
       });
       if (!res.ok) await fail(res, "events.patch");
     },

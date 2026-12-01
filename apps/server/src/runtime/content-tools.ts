@@ -23,6 +23,7 @@ import {
   ruleOf,
   timezoneOf,
 } from "../calendar";
+import { googleBusyOf } from "../calendar-google";
 import { unreadOutside } from "../calendar-ics";
 import { canReadChannel, channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
@@ -850,8 +851,12 @@ const findFreeTime = defineStored({
       for (const r of await eventsInRange(ctx.deps.db, view, from, to))
         for (const e of expand(r, from, to)) busy.push([Date.parse(e.start), Date.parse(e.end)]);
     }
-    // One more than the read keeps: past it, the times left out would look free.
-    const outside = await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to, BUSY_LIMIT + 1);
+    // One more than the read keeps: past it, the times left out would look free. Google's busy times count even
+    // where no event here shows them (a copy from another workspace, an import a teammate deleted here).
+    const outside = [
+      ...(await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to, BUSY_LIMIT + 1)),
+      ...(await googleBusyOf(ctx.deps.db, ctx.workspaceId, people, from, to, BUSY_LIMIT + 1)),
+    ];
     if (outside.length > BUSY_LIMIT)
       return "Too many busy times in these calendars to check them all: try fewer days or fewer people.";
     for (const b of outside) busy.push([b.start.getTime(), b.end.getTime()]);

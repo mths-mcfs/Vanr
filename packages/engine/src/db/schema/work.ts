@@ -598,6 +598,14 @@ export const googleCalendarConnections = pgTable(
  * Google. `origin`: `here` was sent from here; `google` came from there and became an entry here. `hash` is the
  * content from the last time both sides matched: a difference says who changed.
  */
+/** Fields a person changed here, with their values, waiting to go to their own Google event. */
+export interface GooglePending {
+  title?: string;
+  time?: { start: string; end: string; allDay: boolean; timezone: string };
+  location?: string | null;
+  description?: string | null;
+}
+
 export const googleCalendarPairs = pgTable(
   "google_calendar_pairs",
   {
@@ -613,6 +621,11 @@ export const googleCalendarPairs = pgTable(
     start: ts("start").notNull(),
     /** The full read that last saw the copy on Google (its `fullScanAt`). */
     seenAt: ts("seen_at"),
+    /**
+     * On an import: what the person changed here that their Google event doesn't have yet, with the values of their
+     * own change. Only this goes back (A36): someone else's change stays here.
+     */
+    pending: jsonb("pending").$type<GooglePending>(),
   },
   (t) => [
     uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),
@@ -635,6 +648,30 @@ export const googleCalendarCleanups = pgTable(
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("google_calendar_cleanups_uq").on(t.workspaceId, t.userId, t.email, t.googleId)],
+);
+
+/**
+ * The busy times of a person's Google Calendar as last read, for the time search only: an event there counts as
+ * busy even when no event here shows it (a copy from another workspace, or an import a teammate deleted here).
+ */
+export const googleCalendarBusyTimes = pgTable(
+  "google_calendar_busy_times",
+  {
+    connectionId: text("connection_id")
+      .notNull()
+      .references(() => googleCalendarConnections.id, { onDelete: "cascade" }),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    googleId: text("google_id").notNull(),
+    start: ts("start").notNull(),
+    end: ts("end").notNull(),
+    /** The full read that last saw the event (its `fullScanAt`). */
+    seenAt: ts("seen_at"),
+  },
+  (t) => [
+    uniqueIndex("google_calendar_busy_times_uq").on(t.connectionId, t.googleId),
+    index("google_calendar_busy_times_user_idx").on(t.workspaceId, t.userId, t.start),
+  ],
 );
 
 // ---- Notifications ----

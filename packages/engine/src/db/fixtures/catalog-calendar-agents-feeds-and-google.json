@@ -7,7 +7,8 @@
     "google_calendar_pairs",
     "outside_busy_times",
     "outside_calendars",
-    "google_calendar_cleanups"
+    "google_calendar_cleanups",
+    "google_calendar_busy_times"
   ],
   "columns": [
     {
@@ -585,6 +586,70 @@
       "notNull": true,
       "default": "false",
       "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "connection_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "end",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "seen_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "start",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "google_calendar_pairs",
+      "name": "pending",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
     }
   ],
   "constraints": [
@@ -935,6 +1000,54 @@
       "name": "calendar_entries_ruled_here_not_null",
       "type": "n",
       "definition": "NOT NULL ruled_here"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_connection_id_google_calendar_connec",
+      "type": "f",
+      "definition": "FOREIGN KEY (connection_id) REFERENCES google_calendar_connections(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_connection_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL connection_id"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_end_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"end\""
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_google_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL google_id"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_start_not_null",
+      "type": "n",
+      "definition": "NOT NULL start"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
     }
   ],
   "indexes": [
@@ -1007,6 +1120,16 @@
       "table": "google_calendar_cleanups",
       "name": "google_calendar_cleanups_uq",
       "definition": "CREATE UNIQUE INDEX google_calendar_cleanups_uq ON public.google_calendar_cleanups USING btree (workspace_id, user_id, email, google_id)"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_uq",
+      "definition": "CREATE UNIQUE INDEX google_calendar_busy_times_uq ON public.google_calendar_busy_times USING btree (connection_id, google_id)"
+    },
+    {
+      "table": "google_calendar_busy_times",
+      "name": "google_calendar_busy_times_user_idx",
+      "definition": "CREATE INDEX google_calendar_busy_times_user_idx ON public.google_calendar_busy_times USING btree (workspace_id, user_id, start)"
     }
   ],
   "sequences": [],
