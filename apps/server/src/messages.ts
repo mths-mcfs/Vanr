@@ -14,11 +14,12 @@ import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { parseMentions } from "@vanr/engine/text";
-import { and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { ChannelRow } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { badRequest, conflict, forbidden } from "./http";
+import { log } from "./logger";
 import { publishNotifications } from "./notifications";
 import { notifyForMessage } from "./notify-sources";
 import { publishedDraftRuns } from "./run-access";
@@ -537,6 +538,41 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
   return { message, created: true };
 }
 
+/** How long an agent's post may stay unsettled before a tick runs its effects (one settling now isn't raced). */
+const UNSETTLED_AGENT_POST_MS = 60_000;
+
+/**
+ * Agent posts whose effects a failure left undone (a draft's post whose retry failed too): nobody resends them, so
+ * the tick runs their effects. Only agents' posts: a person's carries its routing, which only its resend runs.
+ */
+export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Promise<void> {
+  const cutoff = new Date(deps.now().getTime() - UNSETTLED_AGENT_POST_MS);
+  const rows = await deps.db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.effectsPending, true),
+        eq(messages.authorKind, "agent"),
+        lte(messages.createdAt, cutoff),
+      ),
+    )
+    .orderBy(asc(messages.createdAt))
+    .limit(limit);
+  for (const row of rows) {
+    const [channel] = await deps.db
+      .select()
+      .from(schema.channels)
+      .where(eq(schema.channels.id, row.channelId));
+    if (!channel) continue;
+    try {
+      await resumePost(deps, row, channel);
+    } catch (err) {
+      log.warn("message.resume_failed", { messageId: row.id, err: String(err) });
+    }
+  }
+}
+
 /** Posts settling in this process now: a resend that comes meanwhile leaves them to the request that posted. */
 const settling = new Map<string, Promise<void>>();
 
@@ -842,15 +878,17 @@ export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: Mes
     await unindex(tx, deps, { kind: "message", id: row.id });
     return { updated, notices: await forgetMessageText(tx, updated) };
   });
-  if (!gone) return;
-  deps.runtime.messageChanged(gone.updated);
-  // The replies that quote it and the thread lists read it again; its notices lose the text.
-  await republishMessage(deps, row.id);
-  await publishNotifications(deps, gone.notices);
+  // Already deleted (a repeat after effects failed, or a delete that came first): the delete stays as it is, and
+  // what comes after it runs again, so a repeat finishes what a failure left undone.
+  if (gone) deps.runtime.messageChanged(gone.updated);
+  const notices = gone?.notices ?? (await forgetMessageText(db, row));
   deps.hub.toChannel(row.channelId, {
     type: "message.deleted",
     messageId: row.id,
     channelId: row.channelId,
     threadId: row.threadId,
   });
+  // The replies that quote it and the thread lists read it again; its notices lose the text.
+  await republishMessage(deps, row.id);
+  await publishNotifications(deps, notices);
 }

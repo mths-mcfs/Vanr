@@ -80,7 +80,13 @@ import {
   untakenRequests,
 } from "../issue-sessions";
 import { log } from "../logger";
-import { type MessageRow, postMessage, reactionsFor, shownBody } from "../messages";
+import {
+  type MessageRow,
+  postMessage,
+  reactionsFor,
+  resumeUnsettledAgentPosts,
+  shownBody,
+} from "../messages";
 import { closeNotifications, notificationTick } from "../notifications";
 import { deliverDue } from "../outbox";
 import { drainQueues, dueRoutines } from "../routines";
@@ -3358,6 +3364,7 @@ export class AgentRuntime implements RuntimePort {
       await expireRunnerRequests(this.deps);
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
+      await resumeUnsettledAgentPosts(this.deps);
       const due = await db
         .select()
         .from(reminders)

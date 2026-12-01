@@ -336,7 +336,8 @@ test.describe("chat", () => {
 
     // Back in #general a message without @ reaches it.
     await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
-    await field.fill("[[slow:1500]] tell a long story about kiln shelves and cones");
+    // A wide window (the fake model has no hold here): each piece of the answer waits 3 s.
+    await field.fill("[[slow:3000]] tell a long story about kiln shelves, cones and the firing schedule");
     await expect(page.getByText(t("chat", "composer.why.auto"), { exact: false })).toBeVisible();
     await field.press("Enter");
     await expect(page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) })).toBeVisible({

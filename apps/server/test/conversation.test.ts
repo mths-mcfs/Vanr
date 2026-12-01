@@ -2,7 +2,7 @@
 // agent speaks (reply modes, the no-@ triage, muting in a thread), the queue and "send now", the 👀 ack, the activity
 // contract for whoever joins mid-run, the recap with sources, and the agent's private draft, whose run stays the
 // requester's until the posted message exists (a slow and a failed post included).
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { ActiveRun, Message, Recap, ReplyDraft, Run, ThreadInfo } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray } from "drizzle-orm";
@@ -15,6 +15,7 @@ import {
   signedIn,
   startTestServer,
   TestSocket,
+  waitFor,
 } from "./harness";
 import { addToChannel, call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
@@ -24,6 +25,81 @@ beforeAll(async () => {
   server = await startTestServer();
 }, SERVER_TEST_MS);
 afterAll(() => server?.stop(), SERVER_TEST_MS);
+
+/** What a test holds (a gate, a patched method) is let go after it, passed or failed: nothing waits forever. */
+const holds: (() => void)[] = [];
+afterEach(() => {
+  for (const release of holds.splice(0)) release();
+});
+
+/**
+ * Patches `target[key]` to wait on a gate before running the original, once (`once`) or until released; `begun`
+ * resolves when a call waits. The original comes back on release, and after the test anyway.
+ */
+function gateMethod(target: object, key: string, once = false) {
+  type Fn = (...args: unknown[]) => unknown;
+  const holder = target as Record<string, Fn>;
+  const original = holder[key] as Fn;
+  let open = () => {};
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  let started = () => {};
+  const begun = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  holder[key] = async (...args: unknown[]) => {
+    if (once) holder[key] = original;
+    started();
+    await gate;
+    return original.apply(target, args);
+  };
+  const release = () => {
+    if (holder[key] !== original && !once) holder[key] = original;
+    open();
+  };
+  holds.push(() => {
+    holder[key] = original;
+    open();
+  });
+  return { begun, release };
+}
+
+/**
+ * Holds every model call until `release`; `begun` resolves once one waits. A run stays open on this gate rather than
+ * on a delay, so what the test sends meanwhile meets a live run.
+ */
+function holdModel() {
+  const opts = server.runtime["opts"];
+  const providerFor = opts.providerFor;
+  let open = () => {};
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  let started = () => {};
+  const begun = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  opts.providerFor = async (agent) => {
+    const provider = await providerFor(agent);
+    if ("error" in provider) return provider;
+    return {
+      kind: provider.kind,
+      stream: (req) =>
+        (async function* () {
+          started();
+          await gate;
+          yield* provider.stream(req);
+        })(),
+    };
+  };
+  const release = () => {
+    opts.providerFor = providerFor;
+    open();
+  };
+  holds.push(release);
+  return { begun, release };
+}
 
 let n = 0;
 const email = (who: string) => `${who}${++n}@conversation.test`;
@@ -74,20 +150,39 @@ const started = (s: TestSocket, messageId: string, agentId?: string) =>
     8000,
   );
 
-/** The next "unread" announcement throws: the post's message is written and its effects fail midway. */
-async function failNextPostEffect<T>(body: () => Promise<T>): Promise<T> {
+/**
+ * The next `times` "unread" announcements to `userId` throw: a post's message is written and its effects fail
+ * midway. `failed()` counts the throws so far.
+ */
+function failUnread(userId: string, times = 1) {
   const { hub } = server.deps;
   const toUser = hub.toUser;
-  hub.toUser = (...args: Parameters<typeof toUser>) => {
-    if (args[2].type !== "channel.unread") return toUser.apply(hub, args);
+  let failures = 0;
+  const restore = () => {
     hub.toUser = toUser;
+  };
+  hub.toUser = (...args: Parameters<typeof toUser>) => {
+    if (args[2].type !== "channel.unread" || args[1] !== userId) return toUser.apply(hub, args);
+    if (++failures >= times) restore();
     throw new Error("effects down");
   };
-  try {
-    return await body();
-  } finally {
-    hub.toUser = toUser;
-  }
+  holds.push(restore);
+  return { failed: () => failures };
+}
+
+/** The next "deleted" announcement to a channel throws: the delete is written and what follows it fails. */
+function failNextDeleteAnnouncement() {
+  const { hub } = server.deps;
+  const toChannel = hub.toChannel;
+  const restore = () => {
+    hub.toChannel = toChannel;
+  };
+  hub.toChannel = (...args: Parameters<typeof toChannel>) => {
+    if (args[1].type !== "message.deleted") return toChannel.apply(hub, args);
+    restore();
+    throw new Error("announce down");
+  };
+  holds.push(restore);
 }
 
 /** The next insert into `table` throws (the database fails for that one write). */
@@ -122,55 +217,13 @@ async function failNextTransaction<T>(body: () => Promise<T>): Promise<T> {
 }
 
 /** Holds the next database transaction until `release`; `begun` resolves when it is waiting. */
-function holdNextTransaction() {
-  const { db } = server.deps;
-  const transaction = db.transaction;
-  let release = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let started = () => {};
-  const begun = new Promise<void>((resolve) => {
-    started = resolve;
-  });
-  db.transaction = (async (...args: Parameters<typeof transaction>) => {
-    db.transaction = transaction;
-    started();
-    await gate;
-    return transaction.apply(db, args);
-  }) as typeof transaction;
-  return { begun, release };
-}
+const holdNextTransaction = () => gateMethod(server.deps.db, "transaction", true);
 
 /**
  * Holds every call of the runtime's `triage` (before it reads the message) or `classify` (the model's call, after
  * that read) until `release`; `begun` resolves when the first one is waiting.
  */
-function holdTriage(step: "triage" | "classify" = "triage") {
-  type Step = (...args: unknown[]) => Promise<unknown>;
-  const runtime = server.runtime as unknown as Record<typeof step, Step>;
-  const original = runtime[step];
-  let release = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let started = () => {};
-  const begun = new Promise<void>((resolve) => {
-    started = resolve;
-  });
-  runtime[step] = async (...args) => {
-    started();
-    await gate;
-    return original.apply(server.runtime, args);
-  };
-  return {
-    begun,
-    release: () => {
-      runtime[step] = original;
-      release();
-    },
-  };
-}
+const holdTriage = (step: "triage" | "classify" = "triage") => gateMethod(server.runtime, step);
 
 describe("edit and delete", () => {
   test(
@@ -238,6 +291,29 @@ describe("edit and delete", () => {
       expect(JSON.stringify(shown)).not.toContain("SECRET-4242");
       expect(JSON.stringify(await notices())).not.toContain("SECRET-4242");
       // The quoting reply goes out again without the excerpt.
+      await eventFor(
+        socket,
+        "message.posted",
+        (e) => (e.message as Message).id === reply.id && (e.message as Message).meta.replyTo?.excerpt === "",
+      );
+      socket.close();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a delete whose announcement fails is finished by the repeat",
+    async () => {
+      const { workspaceId, w, general, ana, beto } = await team();
+      const socket = await TestSocket.open(beto.browser, workspaceId);
+      await socket.subscribe(general);
+      const said = await post(ana, w, general, { body: "the old price list", clientId: "rd1" });
+      const reply = await post(beto, w, general, { body: "seen", clientId: "rd2", replyTo: said.id });
+      await done();
+      failNextDeleteAnnouncement();
+      expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(500);
+      expect((await call(ana, "DELETE", `${w}/messages/${said.id}`)).status).toBe(204);
+      await eventFor(socket, "message.deleted", (e) => e.messageId === said.id);
       await eventFor(
         socket,
         "message.posted",
@@ -341,47 +417,45 @@ describe("the queue and send now", () => {
       const { workspaceId, w, general, ana, lia } = await team();
       const socket = await TestSocket.open(ana.browser, workspaceId);
       await socket.subscribe(general);
-      const first = await post(ana, w, general, {
-        body: `@${lia.handle} [[slow:300]] tell a long story about gearboxes`,
+      // The first run waits in its model call, so the two messages after it queue for its end.
+      const model = holdModel();
+      await post(ana, w, general, {
+        body: `@${lia.handle} tell a long story about gearboxes`,
         clientId: "h1",
       });
-      await started(socket, first.id);
-      await post(ana, w, general, { body: `@${lia.handle} and tyres?`, clientId: "h2", delivery: "queue" });
+      await model.begun;
+      const kept = await post(ana, w, general, {
+        body: `@${lia.handle} and tyres?`,
+        clientId: "h2",
+        delivery: "queue",
+      });
       const gone = await post(ana, w, general, {
         body: `@${lia.handle} the alarm code is ZEBRA-77`,
         clientId: "h3",
         delivery: "queue",
       });
       // The first run ends and the next one starts with the queue already copied: it waits there.
-      const { runtime } = server;
-      const startRun = runtime["startRun"];
-      let release = () => {};
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let begun = () => {};
-      const reached = new Promise<void>((resolve) => {
-        begun = resolve;
-      });
-      runtime["startRun"] = async (...args: Parameters<typeof startRun>) => {
-        runtime["startRun"] = startRun;
-        begun();
-        await gate;
-        return startRun.apply(runtime, args);
-      };
-      await reached;
+      const next = gateMethod(server.runtime, "startRun", true);
+      model.release();
+      await next.begun;
       expect((await call(ana, "DELETE", `${w}/messages/${gone.id}`)).status).toBe(204);
-      release();
+      next.release();
       await done();
-      const said = (await agentLines(ana, w, general)).map((m) => m.body).join("\n");
-      expect(said).not.toContain("ZEBRA-77");
+      // The next run took the message that stayed, and nothing of the deleted one.
+      const [taken] = await server.deps.db
+        .select()
+        .from(schema.runs)
+        .where(eq(schema.runs.sourceMessageId, kept.id));
+      expect(taken?.status).toBe("done");
       const events = await server.deps.db
         .select({ data: schema.runEvents.data })
         .from(schema.runEvents)
-        .innerJoin(schema.runs, eq(schema.runs.id, schema.runEvents.runId))
-        .where(eq(schema.runs.agentId, lia.id));
+        .where(eq(schema.runEvents.runId, String(taken?.id)));
       expect(events.length).toBeGreaterThan(0);
       expect(JSON.stringify(events)).not.toContain("ZEBRA-77");
+      const said = (await agentLines(ana, w, general)).map((m) => m.body).join("\n");
+      expect(said).toContain("tyres");
+      expect(said).not.toContain("ZEBRA-77");
       socket.close();
     },
     SERVER_TEST_MS,
@@ -901,9 +975,7 @@ describe("access to the new routes (E4)", () => {
         );
       expect((await Promise.all(routes(beto, mine.id))).map((r) => r.status)).toEqual(Array(8).fill(404));
       // Caio never had it.
-      expect((await Promise.all(routes(caio, anas.id).slice(0, 3))).map((r) => r.status)).toEqual([
-        404, 404, 404,
-      ]);
+      expect((await Promise.all(routes(caio, anas.id))).map((r) => r.status)).toEqual(Array(8).fill(404));
       // Nothing changed.
       const kept = await list(ana, w, board);
       expect(kept.find((m) => m.id === mine.id)).toMatchObject({ body: "Beto's numbers", deletedAt: null });
@@ -1032,27 +1104,25 @@ describe("the agent's private draft", () => {
   test(
     "a run with two drafts opens only once both are posted: posting one keeps the other's text private",
     async () => {
-      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const { w, general, ana, beto, lia } = await team();
       await draftFirst(ana, w, lia.id, [general]);
-      const anaSocket = await TestSocket.open(ana.browser, workspaceId);
-      await anaSocket.subscribe(general);
-      const first = await post(ana, w, general, {
-        body: `@${lia.handle} [[slow:300]] tell a long story about kilns and glazes`,
-        clientId: "two1",
-      });
-      const run = await started(anaSocket, first.id);
+      // The run waits in its model call, so the follow-up joins it instead of starting another.
+      const model = holdModel();
+      await post(ana, w, general, { body: `@${lia.handle} tell a long story about kilns`, clientId: "two1" });
+      await model.begun;
+      const [run] = await runsOf(ana, w, lia.id);
       await post(ana, w, general, { body: `@${lia.handle} and the cooling time?`, clientId: "two2" });
+      model.release();
       await done();
       const both = await drafts(ana, w, general);
-      expect(both.map((d) => d.runId)).toEqual([String(run.runId), String(run.runId)]);
+      expect(both.map((d) => d.runId)).toEqual([String(run?.id), String(run?.id)]);
       const [one, two] = both;
       await ok(call(ana, "POST", `${w}/drafts/${one?.id}/post`, {}));
       // The second draft still waits: its text is in the run, so the run stays the requester's.
-      expect((await call(beto, "GET", `${w}/runs/${run.runId}`)).status).toBe(404);
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
       expect(await runsOf(beto, w, lia.id)).toEqual([]);
       await ok(call(ana, "POST", `${w}/drafts/${two?.id}/post`, {}));
-      expect((await call(beto, "GET", `${w}/runs/${run.runId}`)).status).toBe(200);
-      anaSocket.close();
+      expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(200);
     },
     SERVER_TEST_MS,
   );
@@ -1233,14 +1303,19 @@ describe("the agent's private draft", () => {
   test(
     "a post whose effects fail is still one post, linked to its draft; the effects run again apart",
     async () => {
-      const { w, general, ana, beto, lia } = await team();
+      const { workspaceId, w, general, ana, beto, lia } = await team();
       await draftFirst(ana, w, lia.id, [general]);
       await post(ana, w, general, { body: `@${lia.handle} Sunday hours?`, clientId: "x2" });
       await done();
       const [draft] = await drafts(ana, w, general);
-      const res = await failNextPostEffect(() => call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      failUnread(beto.user.id);
+      const res = await call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {});
       expect(res.status).toBe(200);
       const posted = res.body as Message;
+      // The unread count that failed reaches Beto from the retry.
+      await eventFor(betoSocket, "channel.unread", (e) => e.channelId === general);
+      betoSocket.close();
       expect(await drafts(ana, w, general)).toEqual([]);
       expect((await agentLines(beto, w, general)).map((m) => m.id)).toEqual([posted.id]);
       expect((await call(beto, "GET", `${w}/runs/${draft?.runId}`)).status).toBe(200);
@@ -1250,6 +1325,41 @@ describe("the agent's private draft", () => {
         .from(schema.messages)
         .where(eq(schema.messages.id, posted.id));
       expect(row?.pending).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a post whose effects fail twice is finished by the tick a minute later",
+    async () => {
+      const { workspaceId, w, general, ana, beto, lia } = await team();
+      await draftFirst(ana, w, lia.id, [general]);
+      await post(ana, w, general, { body: `@${lia.handle} Saturday hours?`, clientId: "x3" });
+      await done();
+      const [draft] = await drafts(ana, w, general);
+      const betoSocket = await TestSocket.open(beto.browser, workspaceId);
+      // The post's effects fail, and so does the retry right after it.
+      const unread = failUnread(beto.user.id, 2);
+      const posted = await ok<Message>(call(ana, "POST", `${w}/drafts/${draft?.id}/post`, {}));
+      await waitFor(async () => unread.failed() === 2);
+      const pending = async () =>
+        (
+          await server.deps.db
+            .select({ pending: schema.messages.effectsPending })
+            .from(schema.messages)
+            .where(eq(schema.messages.id, posted.id))
+        )[0]?.pending;
+      await server.runtime.tick();
+      expect(await pending()).toBe(true);
+      // A minute later the tick takes it up.
+      await server.deps.db
+        .update(schema.messages)
+        .set({ createdAt: new Date(Date.now() - 2 * 60_000) })
+        .where(eq(schema.messages.id, posted.id));
+      await server.runtime.tick();
+      expect(await pending()).toBe(false);
+      await eventFor(betoSocket, "channel.unread", (e) => e.channelId === general);
+      betoSocket.close();
     },
     SERVER_TEST_MS,
   );
