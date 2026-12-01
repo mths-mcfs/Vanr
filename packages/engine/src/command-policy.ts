@@ -957,12 +957,16 @@ function deletes(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
       // An alias with `!` runs in the shell; the other keys say which program git calls.
       if (key.startsWith("alias.") && value?.trimStart().startsWith("!"))
         script(value.trimStart().slice(1), dyn[k + 1] ?? true, ctx);
-      else if (key.startsWith("alias.")) aliases.push(env ? "*" : key.slice(6));
+      else if (key.startsWith("alias.")) aliases.push(key.slice(6));
+      // Git runs the builtin closest to a mistyped subcommand (`cleab` runs `clean`).
+      else if (key === "help.autocorrect") unread(ctx, "git autocorrect");
       else if (GIT_EXEC_KEYS.test(key)) ctx.facts.opaque.push(`git -c ${key}`);
     }
-    // The subcommand from a variable, or an alias set on the command line, isn't the word that runs.
-    if (dyn[at] || /[$`]/.test(sub)) unread(ctx, "git subcommand from a variable");
-    if (aliases.includes("*") || aliases.includes(sub.toLowerCase())) unread(ctx, "git alias");
+    // The subcommand from a variable or a pattern (`git [c]lean`), or an alias of that name set on the command
+    // line, isn't the word that runs.
+    if (dyn[at] || /[$`]/.test(sub) || GLOB.test(sub))
+      unread(ctx, "git subcommand from a variable or a pattern");
+    if (aliases.includes(sub.toLowerCase())) unread(ctx, "git alias");
     const r = (...flags: string[]) => rest.some((a) => flags.includes(a));
     const rShort = (letter: string) => rest.some((a) => /^-[a-zA-Z]+$/.test(a) && a.includes(letter));
     if (sub === "rm" || sub === "clean") out.push(`git ${sub}`);

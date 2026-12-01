@@ -724,6 +724,52 @@ describe("review attacks", () => {
       expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "run" });
   });
 
+  test("round 11: git autocorrect and a subcommand from a pattern are unread: they ask, and a deny rule refuses", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    const allowGit = { ...auto, mode: "manual" as const, rules: [rule("command", "git", "allow")] };
+    for (const cmd of [
+      "git -c help.autocorrect=immediate cleab -fdx",
+      "git -c help.autocorrect=5 cleab -fdx",
+      "H=immediate git --config-env help.autocorrect=H cleab -fdx",
+      "git -c alias.nuke=clean -c help.autocorrect=immediate nkue -fdx",
+      "git -c help.autocorrect=immediate psuh origin main",
+      "touch clean; git [c]lean -fdx",
+      "git cl?an -fdx",
+      "touch push; git pu[s]h origin main",
+      "bash -c 'git {clean,-fdx}'",
+    ]) {
+      const v = judgeCommand(cmd, auto);
+      expect({ cmd, kind: v.kind, unread: v.kind === "ask" && v.opaque.length > 0 }).toEqual({
+        cmd,
+        kind: "ask",
+        unread: true,
+      });
+      expect({ cmd, kind: judgeCommand(cmd, allowGit).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, { ...auto, rules: [denyPush] }).kind }).toEqual({
+        cmd,
+        kind: "deny",
+      });
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
+    }
+    for (const cmd of ["git status", "git add *.ts", "git log -- '*.ts'", "git diff HEAD~1 -- 'src/*'"])
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "run" });
+  });
+
+  test("round 11: an alias hides the subcommand only when its name is the subcommand used", () => {
+    for (const cmd of [
+      "git --config-env=alias.st=VAR status --short",
+      "git --config-env alias.st=VAR status --short",
+      "git -c alias.nuke=clean status",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "run" });
+      expect({ cmd, kind: judgeCommand(cmd, { ...auto, rules: [denyPush] }).kind }).toEqual({
+        cmd,
+        kind: "run",
+      });
+    }
+    expect(judgeCommand("X='clean -fdx' git --config-env alias.n=X n", auto)).toMatchObject({ kind: "ask" });
+  });
+
   test("round 10: --shallow-file takes the next word, so it doesn't hide git clean", () => {
     const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
     for (const cmd of ["git --shallow-file x clean -fdx", "git -C . --shallow-file x clean -fdx"]) {
