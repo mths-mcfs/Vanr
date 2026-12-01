@@ -118,6 +118,26 @@ function fakeSdk() {
           wait: () => broken,
         };
       }
+      // `ended-dropped`: the stop works, the handle reads the end event (137), then the stream breaks before
+      // `wait()` returns it. `ended-open`: the end event arrived, and the stream stays open.
+      if (cmd === "ended-dropped" || cmd === "ended-open") {
+        const h: { exitCode?: number } = {};
+        let broke = () => {};
+        const waited = new Promise<never>((_, reject) => {
+          broke = () => reject(new Error("event stream broke"));
+        });
+        return Object.assign(h, {
+          ...handle,
+          kill: async () => {
+            setTimeout(() => {
+              h.exitCode = 137;
+              if (cmd === "ended-dropped") broke();
+            }, 5);
+            return true;
+          },
+          wait: () => waited,
+        });
+      }
       // `stuck`: the kill fails and the command never says it ended.
       if (cmd === "stuck")
         return {
@@ -588,6 +608,17 @@ test("round 10: a stop the machine doesn't confirm isn't reported as cancelled",
         "The run was stopped, but the cloud computer did not confirm that the command ended: it may still be running.",
       reached: true,
     });
+  }
+});
+
+test("round 12: a stop whose end event arrived counts as the end, even when the stream breaks or stays open", async () => {
+  const { sdk } = fakeSdk();
+  for (const command of ["ended-dropped", "ended-open"]) {
+    const p = new E2BProvider(sdk, { apiKey: "k", template: "base", stopWaitMs: 200 });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const r = await p.call("sbx_1", "exec", { command }, { signal: ac.signal }).catch((e) => e);
+    expect({ command, exitCode: r.exitCode }).toEqual({ command, exitCode: 130 });
   }
 });
 

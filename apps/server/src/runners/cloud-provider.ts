@@ -357,6 +357,8 @@ export interface E2BCommandHandle {
   wait(): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   kill(): Promise<boolean>;
   disconnect(): Promise<void>;
+  /** Set once the machine's end event arrived, even if the stream breaks after it. */
+  readonly exitCode?: number;
 }
 
 export interface E2BSandbox {
@@ -629,14 +631,16 @@ export class E2BProvider implements ComputerProvider {
         opts.signal?.removeEventListener("abort", onAbort);
       }
       if (canceled) {
-        // 130 only once the machine says the command ended (a result or an exit code): a dropped connection says
-        // nothing, and until then it may still be changing files.
+        // 130 only once the machine says the command ended (a result, an exit code, or the end event the handle
+        // already read): a connection that drops before the end says nothing, and the command may still be
+        // changing files.
+        const exited = () => typeof handle.exitCode === "number";
         const ended = await Promise.race([
           done.then(
             () => true,
-            (e) => exitOf(e) !== null,
+            (e) => exitOf(e) !== null || exited(),
           ),
-          Bun.sleep(this.opts.stopWaitMs ?? 10_000).then(() => false),
+          Bun.sleep(this.opts.stopWaitMs ?? 10_000).then(exited),
         ]);
         if (!ended) {
           const e = new ToolInputError(
