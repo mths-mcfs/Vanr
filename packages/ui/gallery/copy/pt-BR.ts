@@ -9,10 +9,19 @@ export const ptBR: Copy = {
     },
     themePicker: {
       label: "Tema",
-      birch: "Bétula",
-      tar: "Alcatrão",
+      sage: "Sálvia",
+      obsidian: "Obsidiana",
       followOs: "Sistema",
     },
+    accentPicker: {
+      label: "Cor de destaque",
+      options: { default: "Tinta", violet: "Violeta", amber: "Âmbar", sage: "Verde" },
+    },
+    depthPicker: {
+      label: "Profundidade",
+      options: { default: "Relevo suave", flat: "Sem relevo", rich: "Relevo forte" },
+    },
+    grainPicker: { label: "Textura", options: { on: "Com textura", off: "Lisa" } },
     languagePicker: "Idioma",
     pageIntro:
       "Todas as peças com que as telas do Vanr são montadas, nos dois temas. Nada aqui conversa com um servidor.",
@@ -20,7 +29,7 @@ export const ptBR: Copy = {
   sectionHeads: {
     type: {
       title: "Tipografia",
-      note: "Sans de interface para o trabalho, mono para ids e logs, a serifada só em títulos.",
+      note: "Uma sans para o trabalho e os títulos, mono para ids e logs.",
     },
     buttons: {
       title: "Botões",
@@ -60,7 +69,7 @@ export const ptBR: Copy = {
     },
     surfaces: {
       title: "Superfícies",
-      note: "Cartões, painéis e linhas de lista, separados por linhas, não por sombras.",
+      note: "Os quatro planos com a textura de cada um, depois cartões, painéis e linhas de lista.",
     },
     loading: {
       title: "Carregando",
@@ -191,6 +200,10 @@ export const ptBR: Copy = {
       body: "O GitHub está conectado. As issues novas aparecem em Tarefas.",
     },
     warning: {
+      title: "O armazenamento está quase cheio",
+      body: "Os arquivos ocupam 9,2 de 10 GB. Novos envios param quando o espaço acabar.",
+    },
+    decision: {
       title: "Precisa de aprovação",
       body: "O Ledger quer apagar 14 arquivos em /relatorios. Confira a lista antes.",
     },
@@ -215,6 +228,7 @@ export const ptBR: Copy = {
     longCustomerTopic: "Integração e migração de clientes corporativos",
   },
   surfaceSamples: {
+    planeNames: { desk: "Mesa", chrome: "Coluna da lista", sheet: "Folha", float: "Painel flutuante" },
     digestName: "Resumo semanal",
     digestCadence: "Roda toda segunda às 9h e publica em #equipe.",
     runLogHeading: "Log da execução",
@@ -246,6 +260,7 @@ export const ptBR: Copy = {
     bannerText: "Conexão perdida. Reconectando.",
     bannerButton: "Reconectar agora",
     drawerTrigger: "Abrir navegação",
+    floatingDrawerTrigger: "Abrir painel flutuante",
     drawerName: "Navegação do espaço de trabalho",
     drawerLinks: ["Início", "Caixa de entrada", "Aprovações", "Conversas"],
     themeTrigger: "Tema",

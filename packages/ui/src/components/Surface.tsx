@@ -5,7 +5,7 @@ export type SurfaceVariant = "card" | "panel" | "row";
 
 export type SurfaceProps = HTMLAttributes<HTMLElement> & {
   ref?: Ref<HTMLElement>;
-  /** card: a bordered block on the page. panel: a sunken region. row: one line of a list. */
+  /** card: a block lifted off the page. panel: a sunken region. row: one line of a list. */
   variant?: SurfaceVariant;
   as?: "div" | "section" | "article" | "li" | "aside";
   /** Row only: highlights on hover; put the actual link or button inside. */

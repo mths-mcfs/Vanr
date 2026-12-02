@@ -1,7 +1,7 @@
 // Example copy for the gallery, grouped by the gallery section that shows it. Keys name what the
 // text illustrates. The pt-BR strings run longer on purpose: they are the stress test for
 // wrapping and truncation.
-import type { Tone, WorkStatus } from "@vanr/ui";
+import type { CalloutTone, Tone, WorkStatus } from "@vanr/ui";
 
 export type Locale = "en" | "pt-BR";
 
@@ -32,7 +32,10 @@ export type Copy = {
   chrome: {
     kitName: string;
     pageNames: { components: string; states: string };
-    themePicker: { label: string; birch: string; tar: string; followOs: string };
+    themePicker: { label: string; sage: string; obsidian: string; followOs: string };
+    accentPicker: { label: string; options: Record<"default" | "violet" | "amber" | "sage", string> };
+    depthPicker: { label: string; options: Record<"default" | "flat" | "rich", string> };
+    grainPicker: { label: string; options: Record<"on" | "off", string> };
     languagePicker: string;
     pageIntro: string;
   };
@@ -105,7 +108,7 @@ export type Copy = {
     undoExplanation: string;
     samples: Record<Tone, Sample>;
   };
-  noticeSamples: Record<Tone, { title: string; body: string }>;
+  noticeSamples: Record<CalloutTone, { title: string; body: string }>;
   /** Work status section. */
   statusLabels: Record<WorkStatus, string>;
   filterTags: {
@@ -116,7 +119,13 @@ export type Copy = {
     longCustomerTopic: string;
   };
   /** Surfaces section. */
-  surfaceSamples: { digestName: string; digestCadence: string; runLogHeading: string; taskTitles: string[] };
+  surfaceSamples: {
+    planeNames: Record<"desk" | "chrome" | "sheet" | "float", string>;
+    digestName: string;
+    digestCadence: string;
+    runLogHeading: string;
+    taskTitles: string[];
+  };
   /** Empty state section. */
   emptyRoutines: { heading: string; explanation: string; createButton: string };
   /** The parts the app frame is built from: lit sigil, failed view, banner, drawer, choice menu. */
@@ -131,6 +140,7 @@ export type Copy = {
     bannerText: string;
     bannerButton: string;
     drawerTrigger: string;
+    floatingDrawerTrigger: string;
     drawerName: string;
     drawerLinks: string[];
     themeTrigger: string;

@@ -11,7 +11,7 @@
 //    the block element a `block__part` class belongs to.
 // 4. Pairs: text on its background, border and box-shadow lines on the background inside and the
 //    surface outside, SVG fills on their background, filled dots on their container, and the
-//    focus ring on every surface.
+//    focus ring on every surface. Elevation shadows and grain are decoration and make no pair.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -19,8 +19,9 @@ export type Pair = { fg: string; bg: string; min: number; use: string };
 
 const ROOT = join(import.meta.dir, "..", "src");
 
-/** Where a component can sit: page, card, dialog or menu, panel, and inside each callout tone. */
+/** Where a component can sit: desk, page, card, dialog or menu, panel, and inside each callout tone. */
 export const SURFACES = [
+  "bg-desk",
   "bg-canvas",
   "bg-raised",
   "bg-overlay",
@@ -29,6 +30,7 @@ export const SURFACES = [
   "success-wash",
   "warning-wash",
   "danger-wash",
+  "decision-wash",
 ];
 
 /** Backgrounds that are a surface, not a colored fill: a border on them has to carry the edge. */
@@ -36,6 +38,9 @@ const NEUTRAL = new Set([...SURFACES, "bg-hover", "bg-active", "accent-wash", "n
 
 const TEXT = 4.5;
 const NON_TEXT = 3;
+
+/** Tokens that paint no color of their own, and the ones that only decorate: elevation and grain. */
+const NOT_A_COLOR = /^(border|ring|radius|space|control|duration|ease|z-|text|weight|font|shadow|grain)/;
 
 /** Graphics with no text of their own: they need 3:1 (WCAG 1.4.11), not 4.5:1. */
 const GRAPHIC =
@@ -359,7 +364,7 @@ function resolve(value: string | undefined, vars: Computed): Resolved {
   if (local !== undefined) return resolve(vars.get(local), vars);
   const token = [...value.matchAll(/var\(--vr-([\w-]+)\)/g)]
     .map((m) => m[1] ?? "")
-    .filter((name) => !/^(border|ring|radius|space|control|duration|ease|z-|text|weight|font)/.test(name))
+    .filter((name) => !NOT_A_COLOR.test(name))
     .pop();
   return token === undefined ? { none: true } : { token };
 }

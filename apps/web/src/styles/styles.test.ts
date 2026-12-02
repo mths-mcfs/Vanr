@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { contrast, parseColorTokens, readStyles } from "../../../../packages/ui/test/tokens.ts";
+import { accentPalettes, contrast, readStyles } from "../../../../packages/ui/test/tokens.ts";
 
 const css = readdirSync(import.meta.dir)
   .filter((file) => file.endsWith(".css"))
@@ -13,7 +13,7 @@ const declarations = [...css.matchAll(/([a-z-]+)\s*:\s*([^;{}]+);/g)].map((match
   property: match[1] ?? "",
   value: (match[2] ?? "").trim(),
 }));
-const tokens = parseColorTokens(readStyles("tokens.css"));
+const palettes = [...accentPalettes(readStyles("tokens.css"))];
 
 describe("the web's own styles", () => {
   test("no color is written by hand", () => {
@@ -75,24 +75,26 @@ describe("the web's own styles", () => {
     ["danger-fg", "danger-wash", "a red option"],
     ["fg", "danger-wash", "the part of a formula an error points at"],
   ];
-  for (const [text, surface, where] of PAIRS) {
+  for (const [accent, tokens] of palettes) {
     for (const theme of ["light", "dark"] as const) {
-      test(`${theme}: ${text} on ${surface} reads (${where})`, () => {
-        const fg = tokens.get(text)?.[theme];
-        const bg = tokens.get(surface)?.[theme];
-        if (fg === undefined || bg === undefined) throw new Error(`unknown token in ${text} on ${surface}`);
-        expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+      const ratio = (a: string, b: string) => {
+        const [first, second] = [tokens.get(a)?.[theme], tokens.get(b)?.[theme]];
+        if (first === undefined || second === undefined) throw new Error(`unknown token in ${a} on ${b}`);
+        return contrast(first, second);
+      };
+
+      for (const [text, surface, where] of PAIRS) {
+        test(`${accent} ${theme}: ${text} on ${surface} reads (${where})`, () => {
+          expect(ratio(text, surface)).toBeGreaterThanOrEqual(4.5);
+        });
+      }
+
+      test(`${accent} ${theme}: the open link's marker and the lit sigil stand out from the sidebar`, () => {
+        expect(ratio("accent", "bg-active")).toBeGreaterThanOrEqual(3);
+        expect(ratio("accent", "bg-sunken")).toBeGreaterThanOrEqual(3);
       });
     }
   }
-
-  test("the open link's marker and the lit sigil stand out from the sidebar", () => {
-    for (const theme of ["light", "dark"] as const) {
-      const accent = tokens.get("accent")?.[theme] ?? "";
-      expect(contrast(accent, tokens.get("bg-active")?.[theme] ?? "")).toBeGreaterThanOrEqual(3);
-      expect(contrast(accent, tokens.get("bg-sunken")?.[theme] ?? "")).toBeGreaterThanOrEqual(3);
-    }
-  });
 });
 
 describe("chat's own styles", () => {

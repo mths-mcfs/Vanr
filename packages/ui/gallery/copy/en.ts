@@ -9,17 +9,23 @@ export const en: Copy = {
     },
     themePicker: {
       label: "Theme",
-      birch: "Birch",
-      tar: "Tar",
+      sage: "Sage",
+      obsidian: "Obsidian",
       followOs: "System",
     },
+    accentPicker: {
+      label: "Accent",
+      options: { default: "Ink", violet: "Violet", amber: "Amber", sage: "Green" },
+    },
+    depthPicker: { label: "Depth", options: { default: "Soft depth", flat: "Flat", rich: "Rich depth" } },
+    grainPicker: { label: "Grain", options: { on: "Grain", off: "Smooth" } },
     languagePicker: "Language",
     pageIntro: "Every primitive Vanr screens are built from, in both themes. Nothing here talks to a server.",
   },
   sectionHeads: {
     type: {
       title: "Type",
-      note: "Interface sans for work, mono for ids and logs, the serif only for titles.",
+      note: "One sans for work and titles, mono for ids and logs.",
     },
     buttons: {
       title: "Buttons",
@@ -59,7 +65,7 @@ export const en: Copy = {
     },
     surfaces: {
       title: "Surfaces",
-      note: "Cards, panels and list rows, separated by lines, not shadows.",
+      note: "The four planes with their grain, then cards, panels and list rows.",
     },
     loading: {
       title: "Loading",
@@ -189,6 +195,10 @@ export const en: Copy = {
       body: "GitHub is connected. New issues show up in Tasks.",
     },
     warning: {
+      title: "Storage is almost full",
+      body: "Files take 9.2 of 10 GB. New uploads stop when the space runs out.",
+    },
+    decision: {
       title: "Approval needed",
       body: "Ledger wants to delete 14 files in /reports. Review the list first.",
     },
@@ -213,6 +223,7 @@ export const en: Copy = {
     longCustomerTopic: "Customer onboarding and migration",
   },
   surfaceSamples: {
+    planeNames: { desk: "Desk", chrome: "List column", sheet: "Sheet", float: "Floating panel" },
     digestName: "Weekly digest",
     digestCadence: "Runs every Monday at 9:00 and posts to #team.",
     runLogHeading: "Run log",
@@ -240,6 +251,7 @@ export const en: Copy = {
     bannerText: "Connection lost. Reconnecting.",
     bannerButton: "Reconnect now",
     drawerTrigger: "Open navigation",
+    floatingDrawerTrigger: "Open floating panel",
     drawerName: "Workspace navigation",
     drawerLinks: ["Home", "Inbox", "Approvals", "Threads"],
     themeTrigger: "Theme",

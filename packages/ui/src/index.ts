@@ -15,7 +15,7 @@ export {
   sameLook,
 } from "./components/agentLook.ts";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./components/Button.tsx";
-export { Callout, type CalloutProps } from "./components/Callout.tsx";
+export { Callout, type CalloutProps, type CalloutTone } from "./components/Callout.tsx";
 export { Chip, type ChipProps } from "./components/Chip.tsx";
 export {
   Checkbox,

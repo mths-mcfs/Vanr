@@ -4,5 +4,5 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["bun", "vite/client"]
   },
-  "include": ["src", "test", "gallery"]
+  "include": ["src", "test", "gallery", "scripts"]
 }

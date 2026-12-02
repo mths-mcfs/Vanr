@@ -6,15 +6,24 @@ export type InputProps = Omit<ComponentPropsWithRef<"input">, "size"> & {
   size?: "sm" | "md" | "lg";
   /** Renders the value in the mono face: ids, tokens, paths. */
   mono?: boolean;
+  /** Fully rounded ends, for a search or a one-line composer. */
+  pill?: boolean;
 };
 
-export function Input({ size = "md", mono = false, className, ...props }: InputProps) {
+export function Input({ size = "md", mono = false, pill = false, className, ...props }: InputProps) {
   const wiring = useFieldControl(props);
   return (
     <input
       {...props}
       {...wiring}
-      className={cx("vr-control", "vr-input", `vr-control--${size}`, mono && "vr-control--mono", className)}
+      className={cx(
+        "vr-control",
+        "vr-input",
+        `vr-control--${size}`,
+        mono && "vr-control--mono",
+        pill && "vr-control--pill",
+        className,
+      )}
     />
   );
 }

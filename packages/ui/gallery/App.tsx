@@ -76,6 +76,14 @@ import { type Copy, copy, type Locale } from "./copy/index.ts";
 type Theme = "light" | "dark" | "system";
 type Page = "components" | "states";
 
+/** The finish attributes of <html>, each with its default first; the default leaves the attribute out. */
+const FINISH = {
+  accent: ["default", "violet", "amber", "sage"],
+  depth: ["default", "flat", "rich"],
+  grain: ["on", "off"],
+} as const;
+type Finish = keyof typeof FINISH;
+
 const TONES: Tone[] = ["info", "success", "warning", "danger"];
 
 const AGENTS = [
@@ -94,6 +102,38 @@ function readPage(): Page {
 
 function readParam(name: string): string | null {
   return new URLSearchParams(window.location.search).get(name);
+}
+
+function FinishPicker<F extends Finish>({
+  finish,
+  copy: { label, options },
+}: {
+  finish: F;
+  copy: { label: string; options: Record<(typeof FINISH)[F][number], string> };
+}) {
+  const choices: readonly (typeof FINISH)[F][number][] = FINISH[finish];
+  const [value, setValue] = useState(() => choices.find((c) => c === readParam(finish)) ?? choices[0]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (value === undefined || value === choices[0]) delete root.dataset[finish];
+    else root.dataset[finish] = value;
+  }, [finish, choices, value]);
+
+  return (
+    <Select
+      size="sm"
+      aria-label={label}
+      {...(value !== undefined && { value })}
+      onValueChange={(next) => setValue(choices.find((c) => c === next))}
+    >
+      {choices.map((choice) => (
+        <SelectItem key={choice} value={choice}>
+          {options[choice]}
+        </SelectItem>
+      ))}
+    </Select>
+  );
 }
 
 export function App() {
@@ -149,10 +189,13 @@ export function App() {
             value={theme}
             onValueChange={(value) => setTheme(value as Theme)}
           >
-            <SelectItem value="light">{t.chrome.themePicker.birch}</SelectItem>
-            <SelectItem value="dark">{t.chrome.themePicker.tar}</SelectItem>
+            <SelectItem value="light">{t.chrome.themePicker.sage}</SelectItem>
+            <SelectItem value="dark">{t.chrome.themePicker.obsidian}</SelectItem>
             <SelectItem value="system">{t.chrome.themePicker.followOs}</SelectItem>
           </Select>
+          <FinishPicker finish="accent" copy={t.chrome.accentPicker} />
+          <FinishPicker finish="depth" copy={t.chrome.depthPicker} />
+          <FinishPicker finish="grain" copy={t.chrome.grainPicker} />
           <Select
             size="sm"
             aria-label={t.chrome.languagePicker}
@@ -301,6 +344,12 @@ function FieldsSection({ t }: { t: Copy }) {
         <Field label={t.agentForm.idLabel} disabled>
           <Input mono defaultValue="agt_01JD7Z3K9M" />
         </Field>
+        <Input
+          pill
+          type="search"
+          aria-label={t.buttonLabels.searchIconName}
+          placeholder={t.buttonLabels.searchIconName}
+        />
         <Field label={t.agentForm.digestChannelLabel} error={t.agentForm.digestChannelGone}>
           <Input defaultValue="#resumo-semanal-antigo" />
         </Field>
@@ -459,6 +508,17 @@ function OverlaysSection({ t }: { t: Copy }) {
             </ul>
           </DrawerContent>
         </Drawer>
+        <Drawer>
+          <DrawerTrigger asChild>
+            <Button>{t.frameParts.floatingDrawerTrigger}</Button>
+          </DrawerTrigger>
+          <DrawerContent title={t.surfaceSamples.digestName} side="right" variant="floating">
+            <div className="g-drawer-links">
+              <strong>{t.surfaceSamples.digestName}</strong>
+              <p className="g-muted">{t.surfaceSamples.digestCadence}</p>
+            </div>
+          </DrawerContent>
+        </Drawer>
         <Tooltip content={t.copyIdTooltip.hint} {...(all && { open: true })} side="bottom">
           <Button variant="ghost" icon={<Icon icon={CopyIcon} />} aria-label={t.copyIdTooltip.buttonName} />
         </Tooltip>
@@ -523,7 +583,7 @@ function FeedbackSection({ t }: { t: Copy }) {
   return (
     <Section id="feedback" t={t}>
       <div className="g-stack">
-        {TONES.map((tone) => (
+        {([...TONES, "decision"] as const).map((tone) => (
           <Callout
             key={tone}
             tone={tone}
@@ -706,6 +766,13 @@ function StatusSection({ t }: { t: Copy }) {
 function SurfacesSection({ t }: { t: Copy }) {
   return (
     <Section id="surfaces" t={t}>
+      <div className="g-planes">
+        {(["desk", "chrome", "sheet", "float"] as const).map((plane) => (
+          <p key={plane} className="g-plane" data-plane={plane}>
+            {t.surfaceSamples.planeNames[plane]}
+          </p>
+        ))}
+      </div>
       <div className="g-grid">
         <Surface variant="card" as="article">
           <div className="g-card-head">

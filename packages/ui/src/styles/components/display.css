@@ -170,6 +170,14 @@
     --_edge: color-mix(in srgb, var(--vr-danger-fg) 30%, transparent);
   }
 
+  /* A decision waits on the reader: the amber rail marks it apart from a warning. */
+  .vr-callout[data-tone="decision"] {
+    --_wash: var(--vr-decision-wash);
+    --_ink: var(--vr-decision);
+    --_edge: color-mix(in srgb, var(--vr-decision) 30%, transparent);
+    border-inline-start: 3px solid var(--vr-decision);
+  }
+
   .vr-callout__icon {
     margin-top: 2px;
     color: var(--_ink);
@@ -380,7 +388,7 @@
     min-height: 1.25rem;
     padding: 0 var(--vr-space-2) 0 0.375rem;
     border: var(--vr-border) solid transparent;
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-pill);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-medium);
@@ -393,8 +401,8 @@
   }
 
   .vr-status[data-status="awaiting-approval"] {
-    background-color: var(--vr-warning-wash);
-    color: var(--vr-warning-fg);
+    background-color: var(--vr-decision-wash);
+    color: var(--vr-decision);
   }
 
   .vr-status[data-status="awaiting-reply"] {
@@ -518,6 +526,7 @@
     border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .vr-surface--panel {
@@ -595,6 +604,7 @@
     font-family: var(--vr-font-title);
     font-size: var(--vr-text-xl);
     line-height: var(--vr-text-xl-lh);
+    font-weight: var(--vr-weight-strong);
     overflow-wrap: break-word;
   }
 
@@ -738,7 +748,8 @@
     font-family: var(--vr-font-title);
     font-size: var(--_size);
     line-height: 1;
-    letter-spacing: -0.01em;
+    font-weight: var(--vr-weight-strong);
+    letter-spacing: -0.02em;
   }
 
   /* Motion exists only for readers who have not asked for less of it. */
