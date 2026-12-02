@@ -849,6 +849,8 @@ describe("review attacks", () => {
       'git -C {"x y",clean} -fdx',
       'git -C {"a\\" b",clean} -fdx',
       "git -C {{a},clean} -fdx",
+      "bash -c 'git --namespace {x\u00a0y,clean} -fdx'",
+      "git -C {x\fy,clean} -fdx",
     ]) {
       expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
       expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "deny" });

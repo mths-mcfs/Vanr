@@ -89,7 +89,8 @@ function closeParen(src: string, from: number): number {
 
 /**
  * A `{` expands only with an unquoted `,` or `..` before its own `}` (`HEAD@{0}` stays as it is). An escaped
- * or quoted `}` or space doesn't end the word: `{a\},clean}` and `{"a b",clean}` expand.
+ * or quoted `}` or space doesn't end the word: `{a\},clean}` and `{"a b",clean}` expand. Only bash's own separators
+ * end it: a no-break space or a form feed stays in the word.
  */
 function braceExpands(src: string, at: number): boolean {
   let depth = 0;
@@ -108,7 +109,7 @@ function braceExpands(src: string, at: number): boolean {
       // Its own `}` came first: `HEAD@{0}..HEAD` doesn't expand.
       if (depth === 0) return false;
       depth--;
-    } else if (/[\s;&|<>()]/.test(d)) {
+    } else if (/[ \t\n;&|<>()]/.test(d)) {
       return false;
     } else if (d === "," || (d === "." && src[j + 1] === ".")) {
       return true;
