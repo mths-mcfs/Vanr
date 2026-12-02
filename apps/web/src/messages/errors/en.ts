@@ -28,4 +28,9 @@ export default {
   "invitation.wrong_email": "This invitation is for another email.",
   "version.stale":
     "Someone else saved a change here first. You now see what they saved; make your change again.",
+  "draft.gone": "This draft was already posted or discarded.",
+  "message.deleted": "This message was deleted.",
+  "recap.failed": "The recap could not be made. Try again.",
+  "recap.limit": "Too many recaps in a short time. Try again in a few minutes.",
+  "recap.no_model": "No AI model is set up for this workspace, so there is no recap.",
 } as const satisfies Catalog;

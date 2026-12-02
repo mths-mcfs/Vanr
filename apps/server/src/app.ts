@@ -13,6 +13,7 @@ import { registerCalendar } from "./routes/calendar";
 import { registerChat } from "./routes/chat";
 import { registerConnectors } from "./routes/connectors";
 import { registerControl } from "./routes/control";
+import { registerConversation } from "./routes/conversation";
 import { registerDebates } from "./routes/debates";
 import { registerDrive } from "./routes/drive";
 import { registerDriveUploads } from "./routes/drive-upload";
@@ -141,6 +142,7 @@ export function createApp(
   registerAccount(app);
   registerWorkspaces(app);
   registerChat(app);
+  registerConversation(app);
   registerThreads(app);
   registerAgents(app);
   registerAgentLab(app);

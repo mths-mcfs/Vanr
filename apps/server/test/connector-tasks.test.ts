@@ -395,6 +395,30 @@ describe("the server's questions (MRTR)", () => {
 
 describe("long tasks (the Tasks extension)", () => {
   test(
+    "in a private draft a long task isn't followed: no task row, no card or result in the channel, and the model is told",
+    async () => {
+      const t = await team(durable, slow);
+      const [agent] = await durable.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
+      const [channel] = await durable.deps.db.select().from(channels).where(eq(channels.id, t.general));
+      if (!agent || !channel) throw new Error("seed missing");
+      const tools = await toolsFor(durable.deps, agent, { channel, threadId: null });
+      const run = toolRun(durable.deps, agent, channel, {
+        draftFor: t.ana.user.id,
+        decide: () => "approved",
+      });
+      const out = await run.run(tools, "mcp_stock__count_stock", {});
+      expect(out.isError).toBe(true);
+      expect(out.content).toContain("private draft");
+      const where = eq(connectorTasks.workspaceId, t.workspaceId);
+      expect(await durable.deps.db.select().from(connectorTasks).where(where)).toEqual([]);
+      await durable.runtime.tick();
+      await durable.runtime.tick();
+      expect((await t.posted()).filter((m) => m.authorKind === "agent")).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a question the call asked through the conversation holds the task; a run that ended hands it back to the tick",
     async () => {
       const t = await team(inline);

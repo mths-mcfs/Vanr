@@ -19,7 +19,7 @@ function withPayroll(server = newServer(), agentId = "agt_scout") {
   });
   const agent = server.agents.find((each) => each.id === agentId);
   if (agent !== undefined)
-    server.agentWork.extra(agent).channels.push({ id: "ch_secret", autoAnswer: false });
+    server.agentWork.extra(agent).channels.push({ id: "ch_secret", replyMode: "mention", draftFirst: false });
   return server;
 }
 

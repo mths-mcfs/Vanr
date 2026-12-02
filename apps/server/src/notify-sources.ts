@@ -51,6 +51,7 @@ export async function notifyForMessage(
         actor: author,
         source: { ...source, dmId: channel.id },
         latest,
+        once: true,
       });
     }
     return;
@@ -70,6 +71,7 @@ export async function notifyForMessage(
       actor: author,
       source,
       latest,
+      once: true,
     });
   }
 
@@ -92,6 +94,7 @@ export async function notifyForMessage(
         actor: author,
         source,
         latest,
+        once: true,
       });
     }
   }

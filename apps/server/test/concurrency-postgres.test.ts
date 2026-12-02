@@ -10,25 +10,80 @@
 // postgres job runs that mode too and expects these tests to fail, which proves they catch a missing lock.
 // These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
+import type { Message } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { sha256Hex } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import postgres from "postgres";
-import { addChannelMember, removeChannelMember } from "../src/channels";
+import { addChannelMember, channelInWorkspace, removeChannelMember } from "../src/channels";
 import type { AppDeps, AppEnv } from "../src/context";
 import { pgCode } from "../src/db-errors";
 import { errorBody, HttpError } from "../src/http";
 import { createWorkspace, joinWorkspace } from "../src/members";
+import { deleteMessage, postMessage, resumePost } from "../src/messages";
 import { notify } from "../src/notifications";
+import { notifyForMessage } from "../src/notify-sources";
 import { registerInvitations } from "../src/routes/invitations";
 import type { RunningServer } from "../src/server";
 import { Browser, body, signedIn, startTestServer } from "./harness";
-import { forcedPair, gate, instrumented, outcome } from "./lock-double";
+import { afterFirstTransaction, forcedPair, gate, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 const N = 20;
+
+/** The hub as a test sees it: each channel event about `messageId`, in order, goes into `seen`. */
+function watchedHub(hub: AppDeps["hub"], messageId: string, seen: string[]): AppDeps["hub"] {
+  return new Proxy(hub, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop !== "toChannel") return typeof value === "function" ? value.bind(target) : value;
+      return (...args: Parameters<AppDeps["hub"]["toChannel"]>) => {
+        const event = args[1];
+        if (event.type === "message.deleted" && event.messageId === messageId) seen.push("deleted");
+        const message = event.type === "message.posted" ? (event.message as Message) : null;
+        if (message?.id === messageId) seen.push(message.body ? "posted:text" : "posted:mark");
+        return target.toChannel(...args);
+      };
+    },
+  });
+}
+
+/** Ana's workspace with Beto in it, its first channel, and Ana's post there. */
+async function posted(server: RunningServer, prefix: string, body: (betoHandle: string) => string) {
+  const ana = await signedIn(server, "Ana", `ana@${prefix}.test`);
+  const beto = await signedIn(server, "Beto", `beto@${prefix}.test`);
+  const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+    name: prefix,
+    context: "",
+    user: ana.user,
+  });
+  await joinWorkspace(server.deps.db, { workspaceId, userId: beto.user.id, name: "Beto", role: "member" });
+  const [member] = await server.deps.db
+    .select({ handle: schema.members.handle })
+    .from(schema.members)
+    .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+  if (!member) throw new Error("no member");
+  const channel = await channelInWorkspace(server.deps.db, workspaceId, defaultChannelId);
+  if (!channel) throw new Error("no channel");
+  await addChannelMember(server.deps.db, {
+    channelId: channel.id,
+    adderId: ana.user.id,
+    member: { type: "person", id: beto.user.id },
+  });
+  const { message } = await postMessage(server.deps, {
+    workspaceId,
+    channel,
+    author: { type: "person", id: ana.user.id },
+    body: body(member.handle),
+    clientId: null,
+  });
+  const [row] = await server.deps.db.select().from(schema.messages).where(eq(schema.messages.id, message.id));
+  if (!row) throw new Error("no message");
+  const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+  return { row, channel, me, beto };
+}
 
 async function withServer(
   prefix: string,
@@ -305,6 +360,94 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           "notice",
           { count: row?.count, actors: row?.actors.map((x) => x.id), latest: row?.latest.text },
           { count: 3, actors: [caio.user.id, ana.user.id, beto.user.id], latest: "from caio" },
+        );
+      });
+    }, 60_000);
+
+    test("forced: a delete waits while a post goes out, so the post's text never follows the delete", async () => {
+      await withServer("pst", async (server, admin) => {
+        const { row, channel, me } = await posted(server, "pst", () => "the code is SECRET-PG");
+        // Its effects left pending, as after a first request that fell midway: a resume sends it.
+        await server.deps.db
+          .update(schema.messages)
+          .set({ effectsPending: true })
+          .where(eq(schema.messages.id, row.id));
+        const seen: string[] = [];
+        const hub = watchedHub(server.deps.hub, row.id, seen);
+        // A, the resume, holds right after reading the post it is about to send (FOR SHARE). With the lock the
+        // delete waits until the post went out; without it the delete and its event come first, and the post
+        // then sends the text it read.
+        await forcedPair(
+          admin,
+          "deleted-post",
+          "select",
+          (side, hooks) =>
+            side === "A"
+              ? resumePost(
+                  {
+                    ...server.deps,
+                    hub,
+                    db: afterFirstTransaction(server.deps.db, instrumented(server.deps.db, hooks)),
+                  },
+                  { ...row, effectsPending: true },
+                  channel,
+                ).then(() => "sent")
+              : deleteMessage(
+                  { ...server.deps, hub, db: instrumented(server.deps.db, { pids: hooks.pids }) },
+                  me,
+                  row,
+                ).then(async () => {
+                  // B counts as passed only once the delete and its event are out.
+                  await hooks.after?.run();
+                  return "deleted";
+                }),
+          { match: '"messages"' },
+        );
+        outcome("deleted-post", seen, ["posted:text", "deleted", "posted:mark"]);
+      });
+    }, 60_000);
+
+    test("forced: a delete waits while a mention notice is written, then takes the text from it", async () => {
+      await withServer("dnt", async (server, admin) => {
+        const { row, channel, me, beto } = await posted(
+          server,
+          "dnt",
+          (handle) => `@${handle} the code is SECRET-PG`,
+        );
+        // The post's own notice is gone: the notice written below is the only one.
+        await server.deps.db
+          .delete(schema.notifications)
+          .where(eq(schema.notifications.userId, beto.user.id));
+        // A, the notice, holds right after reading its message (FOR SHARE). With the lock the delete waits and
+        // then scrubs the written notice; without it the delete finds no notice, and A writes the text after it.
+        await forcedPair(
+          admin,
+          "deleted-notice",
+          "select",
+          (side, hooks) =>
+            side === "A"
+              ? notifyForMessage(
+                  { ...server.deps, db: instrumented(server.deps.db, hooks) },
+                  { row, channel, author: { type: "person", id: me.userId } },
+                ).then(() => "notified")
+              : deleteMessage(
+                  { ...server.deps, db: instrumented(server.deps.db, { pids: hooks.pids }) },
+                  me,
+                  row,
+                ).then(async () => {
+                  await hooks.after?.run();
+                  return "deleted";
+                }),
+          { match: '"messages"' },
+        );
+        const notices = await server.deps.db
+          .select({ latest: schema.notifications.latest })
+          .from(schema.notifications)
+          .where(eq(schema.notifications.userId, beto.user.id));
+        outcome(
+          "deleted-notice",
+          { notices: notices.length, text: JSON.stringify(notices).includes("SECRET-PG") },
+          { notices: 1, text: false },
         );
       });
     }, 60_000);

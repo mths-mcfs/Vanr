@@ -153,14 +153,28 @@ export interface RuntimePort {
   liveRun(runId: string): { workspaceId: string; channelId: string } | null;
   /** What `mayStopRun` reads of a live run: its initiator and the agent's owner. Caller: routes/agents. */
   liveInfo(runId: string): { initiatedBy: string | null; ownerUserId: string } | null;
+  /** The agent's live private draft runs: whose draft and the agent's owner. Caller: routes/agents. */
+  draftRuns(workspaceId: string, agentId: string): { runId: string; draftFor: string; ownerUserId: string }[];
   /** Stops the run; false when it had already ended. Callers: assignments/engine, the assignment engine and routes/agents. */
   cancel(runId: string, actorUserId: string | null, fence?: RunFence): boolean;
   /** Forgets the fences of finished work: the key itself, or every key under `prefix`. Caller: the assignment engine. */
   dropFences(match: { key: string } | { prefix: string }): void;
   /** Tells the end of every run (after its status is saved). Caller: the assignment engine. */
   onRunEnd(listener: (end: RunEnd) => void): void;
-  /** Called after a person posts; doesn't wait for the runs. Caller: assignments/core. */
-  onPersonMessage(input: { workspaceId: string; channel: ChannelRow; message: Message }): Promise<void>;
+  /**
+   * Called after a person posts; doesn't wait for the runs. With a live run in the conversation, `delivery` `now`
+   * (the default) joins it and `queue` waits for its end. Callers: assignments/core and routes/chat.
+   */
+  onPersonMessage(input: {
+    workspaceId: string;
+    channel: ChannelRow;
+    message: Message;
+    delivery?: "now" | "queue";
+  }): Promise<void>;
+  /** A message was edited or deleted: a run that hasn't read it yet reads the new text or drops it. Caller: messages. */
+  messageChanged(row: MessageRow): void;
+  /** A queued message joins its live runs now; false when it no longer waits. Caller: routes/chat. */
+  steerNow(messageId: string): Promise<boolean>;
   /** The workspace's provider (its default credential or the platform's), before the agent exists. Caller: agent-builder. */
   providerForWorkspace(workspaceId: string): Promise<ModelProvider | { error: string }>;
   /** Whether the agent is in a run now. Caller: routes/agents. */

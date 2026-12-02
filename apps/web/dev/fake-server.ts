@@ -391,6 +391,10 @@ export class FakeServer {
       people: (workspaceId) => this.state.members.filter((member) => member.workspaceId === workspaceId),
       agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
       messages: () => this.state.messages,
+      replyMode: (agentId, channelId) => {
+        const agent = this.agents.find((candidate) => candidate.id === agentId);
+        return agent && this.agentWork.extra(agent).channels.find((each) => each.id === channelId)?.replyMode;
+      },
       dms: (workspaceId) => {
         let list = this.dms.get(workspaceId);
         if (list === undefined) {

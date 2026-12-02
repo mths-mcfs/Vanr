@@ -2,7 +2,7 @@
 // transaction (records its pg_backend_pid(), runs a hook before or after its first select or update, so a test
 // can hold one transaction at the point where the lock matters) and, with VANR_TEST_DROP_LOCKS=1, leaves the
 // locks out (no pg_advisory_xact_lock, no FOR UPDATE), so CI can see the tests fail without them.
-import type { Db } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { sql } from "drizzle-orm";
 import type postgres from "postgres";
 
@@ -224,4 +224,54 @@ export function outcome(label: string, got: unknown, want: unknown) {
     throw new Error(
       `LOCK_OUTCOME_MISMATCH(${label}): got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`,
     );
+}
+
+/**
+ * The database, where `after` runs once each transaction that writes a run's row has committed: the point right
+ * after the row exists and before the run is on the air. Holding inside that transaction would hold the whole
+ * in-memory database.
+ */
+export function afterRunRow(db: Db, after: () => Promise<void>): Db {
+  return new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+      return async (fn: (tx: Any) => Promise<unknown>, ...rest: Any[]) => {
+        let wroteRun = false;
+        const watched = (tx: Any) =>
+          new Proxy(tx, {
+            get(t, p) {
+              const v = Reflect.get(t, p, t);
+              if (p !== "insert") return typeof v === "function" ? v.bind(t) : v;
+              return (table: unknown) => {
+                if (table === schema.runs) wroteRun = true;
+                return t.insert(table);
+              };
+            },
+          });
+        const out = await (target as Any).transaction((tx: Any) => fn(watched(tx)), ...rest);
+        if (wroteRun) await after();
+        return out;
+      };
+    },
+  });
+}
+
+/**
+ * The database whose first transaction runs as is and whose later ones run on `then`: a post's search entry,
+ * which reads the same row first, comes before the transaction a test holds.
+ */
+export function afterFirstTransaction(db: Db, then: Db): Db {
+  let first = true;
+  return new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+      return (...args: Any[]) => {
+        const use = first ? target : then;
+        first = false;
+        return (use as Any).transaction(...args);
+      };
+    },
+  });
 }

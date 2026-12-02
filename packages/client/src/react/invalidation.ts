@@ -108,6 +108,22 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "message.handled": { keys: (_p, ctx) => messagesIn(ctx) },
   "message.memories_updated": { keys: (_p, ctx) => messagesIn(ctx) },
   "message.actions_updated": { keys: (_p, ctx) => messagesIn(ctx) },
+  "message.updated": {
+    keys: (p, ctx) => [
+      ws(ctx)("listChannelMessages", { channelId: p.message.channelId }),
+      ...(p.message.threadId ? [ws(ctx)("getThread", { threadId: p.message.threadId })] : []),
+    ],
+  },
+  "message.deleted": {
+    keys: (p, ctx) => [
+      ...messagesIn(ctx),
+      ws(ctx)("listChannelPinnedMessages", { channelId: p.channelId ?? channelOf(ctx) }),
+      ...(p.threadId ? [ws(ctx)("getThread", { threadId: p.threadId }), ws(ctx)("listThreads")] : []),
+    ],
+  },
+  "message.queued": { keys: (_p, ctx) => messagesIn(ctx) },
+  "draft.created": { keys: (p, ctx) => [ws(ctx)("listChannelDrafts", { channelId: p.draft.channelId })] },
+  "draft.updated": { keys: (p, ctx) => [ws(ctx)("listChannelDrafts", { channelId: p.channelId })] },
   "thread.info_changed": {
     keys: (p, ctx) => [
       ws(ctx)("getThread", { threadId: p.threadId }),

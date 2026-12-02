@@ -1,14 +1,28 @@
 // An agent's profile: who it is, then one tab at a time (the open tab is in the address, `?tab=`).
 // Everyone in the workspace reads it; the controls of each tab follow what the server lets the person
 // change (see useAgentRights).
-import { useApiQuery } from "@vanr/client/react";
-import type { AgentDetail } from "@vanr/contract";
-import { AgentSigil, Button, Callout, Chip, Tabs, TabsContent, TabsList, TabsTrigger } from "@vanr/ui";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import type { AgentChannel, AgentDetail, ReplyMode } from "@vanr/contract";
+import {
+  AgentSigil,
+  Button,
+  Callout,
+  Checkbox,
+  Chip,
+  Select,
+  SelectItem,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@vanr/ui";
 import { Send } from "lucide-react";
+import { useRef } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
+import { useOutcome } from "../control/shared.tsx";
 import { Access } from "./Access.tsx";
 import { Activity } from "./Activity.tsx";
 import { AgentSkills } from "./AgentSkills.tsx";
@@ -18,7 +32,7 @@ import { Instructions } from "./Instructions.tsx";
 import { Lab } from "./Lab.tsx";
 import { MemoryPanel } from "./Memory.tsx";
 import { Settings } from "./Settings.tsx";
-import { PartError, PartLoading, Section, useAgentRights } from "./shared.tsx";
+import { type AgentRights, PartError, PartLoading, Section, useAgentRights } from "./shared.tsx";
 
 export const TABS = [
   "overview",
@@ -94,6 +108,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
         )}
       </header>
       {archived && <Callout tone="warning">{t("profile.archived")}</Callout>}
+      {rights.editor && !archived && <PrivateDrafts workspaceId={workspaceId} agentId={a.id} />}
       <Tabs
         value={tab}
         onValueChange={(next) =>
@@ -108,7 +123,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
           ))}
         </TabsList>
         <TabsContent value="overview">
-          <Overview agent={a} workspaceId={workspaceId} />
+          <Overview agent={a} workspaceId={workspaceId} rights={rights} />
         </TabsContent>
         <TabsContent value="instructions">
           <Instructions agent={a} workspaceId={workspaceId} rights={rights} />
@@ -146,6 +161,43 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
 }
 
 /** "Model · Claude Haiku 5.5", "Claude Code · on Studio Mac": what answers for the agent. */
+const PRIVATE_DRAFTS_REFRESH_MS = 30_000;
+
+/**
+ * Someone else's private drafts the agent is writing, for its owner and whoever manages agents: only how many, and a
+ * stop. Whose they are and what they hold stay with the person who asked.
+ */
+function PrivateDrafts({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const args = { workspaceId, agentId };
+  const drafts = useApiQuery("getPrivateDrafts", args, { refetchInterval: PRIVATE_DRAFTS_REFRESH_MS });
+  const stop = useApiMutation("stopPrivateDrafts", {
+    invalidates: () => [{ method: "getPrivateDrafts", args }],
+  });
+  if (!drafts.data) return null;
+  return (
+    <Callout
+      actions={
+        <Button
+          variant="danger"
+          disabled={stop.isPending}
+          onClick={() =>
+            stop.mutate(args, {
+              onSuccess: () => outcome.done(t("profile.privateDraftsStopped")),
+              onError: (error) => outcome.failed(error),
+            })
+          }
+        >
+          {t("profile.stopPrivateDrafts")}
+        </Button>
+      }
+    >
+      {t("profile.privateDrafts", { count: drafts.data })}
+    </Callout>
+  );
+}
+
 function HarnessLabel({ agent }: { agent: AgentDetail }) {
   const t = useMessages("agents");
   const models = useApiQuery("listModels", {});
@@ -158,7 +210,104 @@ function HarnessLabel({ agent }: { agent: AgentDetail }) {
   );
 }
 
-function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: string }) {
+const REPLY_MODES: readonly ReplyMode[] = ["mention", "auto", "silent"];
+
+/**
+ * When the agent speaks in one channel, and whether its answers there wait as the asker's private draft
+ * (public channels only). The server replaces the whole list, so the others go back as they are.
+ */
+type ChannelChange = Partial<Pick<AgentChannel, "replyMode" | "draftFirst">>;
+
+/**
+ * The agent's channel modes, saved as one list. A change builds on the list as last saved (the profile may not
+ * have reloaded yet), and every channel's controls wait while one is saving, so two changes can't undo each other.
+ */
+function useChannelModes(agent: AgentDetail, workspaceId: string) {
+  const outcome = useOutcome();
+  const save = useApiMutation("setAgentChannels", {
+    invalidates: () => [{ method: "getAgent", args: { workspaceId, agentId: agent.id } }],
+  });
+  const saved = useRef<{ from: readonly AgentChannel[]; list: readonly AgentChannel[] } | null>(null);
+  const list = saved.current?.from === agent.channels ? saved.current.list : agent.channels;
+  const change = (channelId: string, next: ChannelChange) => {
+    const from = agent.channels;
+    const updated = list.map((each) => (each.id === channelId ? { ...each, ...next } : each));
+    save.mutate(
+      {
+        workspaceId,
+        agentId: agent.id,
+        body: {
+          channels: updated.map((each) => ({
+            channelId: each.id,
+            replyMode: each.replyMode,
+            draftFirst: each.draftFirst,
+          })),
+        },
+      },
+      {
+        onSuccess: () => {
+          saved.current = { from, list: updated };
+        },
+        onError: (error) => outcome.failed(error),
+      },
+    );
+  };
+  return { list, change, busy: save.isPending };
+}
+
+function ChannelMode({
+  channel,
+  name,
+  isPublic,
+  busy,
+  onChange,
+}: {
+  channel: AgentChannel;
+  name: string;
+  isPublic: boolean;
+  busy: boolean;
+  onChange: (next: ChannelChange) => void;
+}) {
+  const t = useMessages("agents");
+  return (
+    <span className="agent-channel-mode">
+      <Select
+        size="sm"
+        aria-label={t("overview.modeIn", { channel: name })}
+        value={channel.replyMode}
+        disabled={busy}
+        onValueChange={(value) => {
+          const mode = REPLY_MODES.find((each) => each === value);
+          if (mode !== undefined && mode !== channel.replyMode) onChange({ replyMode: mode });
+        }}
+      >
+        {REPLY_MODES.map((mode) => (
+          <SelectItem key={mode} value={mode}>
+            {t(`overview.mode.${mode}`)}
+          </SelectItem>
+        ))}
+      </Select>
+      {isPublic && (
+        <Checkbox
+          label={t("overview.draftFirst")}
+          checked={channel.draftFirst}
+          disabled={busy}
+          onCheckedChange={(checked) => onChange({ draftFirst: checked === true })}
+        />
+      )}
+    </span>
+  );
+}
+
+function Overview({
+  agent,
+  workspaceId,
+  rights,
+}: {
+  agent: AgentDetail;
+  workspaceId: string;
+  rights: AgentRights;
+}) {
   const t = useMessages("agents");
   const { locale } = useLocale();
   const money = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
@@ -166,7 +315,11 @@ function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: str
   const members = useApiQuery("listMembers", { workspaceId });
   const inbox = useApiQuery("getAgentInbox", { workspaceId, agentId: agent.id, query: { limit: 10 } });
   const names = new Map((channels.data ?? []).map((channel) => [channel.id, channel.name]));
+  const publicIds = new Set(
+    (channels.data ?? []).flatMap((channel) => (channel.visibility === "public" ? [channel.id] : [])),
+  );
   const owner = members.data?.find((member) => member.userId === agent.ownerUserId)?.name;
+  const modes = useChannelModes(agent, workspaceId);
   return (
     <div className="agent-grid">
       {/* The month's spend comes only to whoever may view usage: for the others the server sends nulls. */}
@@ -210,7 +363,7 @@ function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: str
           />
         ) : (
           <ul className="agent-plain" aria-label={t("overview.where")}>
-            {agent.channels.map((channel) => {
+            {modes.list.map((channel) => {
               const name = names.get(channel.id);
               return (
                 <li key={channel.id}>
@@ -228,7 +381,25 @@ function Overview({ agent, workspaceId }: { agent: AgentDetail; workspaceId: str
                       {channels.isPending ? "…" : t("overview.privateChannel")}
                     </span>
                   )}
-                  {channel.autoAnswer && <span className="page__muted"> · {t("overview.autoAnswer")}</span>}
+                  {rights.editLook && name !== undefined ? (
+                    <ChannelMode
+                      channel={channel}
+                      name={name}
+                      isPublic={publicIds.has(channel.id)}
+                      busy={modes.busy}
+                      onChange={(next) => modes.change(channel.id, next)}
+                    />
+                  ) : (
+                    <>
+                      {channel.replyMode === "auto" && (
+                        <span className="page__muted"> · {t("overview.autoAnswer")}</span>
+                      )}
+                      {channel.replyMode === "silent" && (
+                        <span className="page__muted"> · {t("overview.silent")}</span>
+                      )}
+                      {channel.draftFirst && <span className="page__muted"> · {t("overview.drafts")}</span>}
+                    </>
+                  )}
                 </li>
               );
             })}

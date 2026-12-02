@@ -151,7 +151,12 @@ export async function toolRun(
   };
   const call = async (name: string, input: unknown, over: Partial<ToolContext> = {}): Promise<RanTool> => {
     const allow = allowance(await grantsOf(server.deps.db, opts.agent.id));
-    const tools = [...AGENT_TOOLS, ...(opts.tools ?? [])].filter((t) => allow.builtin(t.name));
+    // As `toolsFor` does: a tool given here takes the place of a built-in of the same name (an assignment's plan).
+    const given = opts.tools ?? [];
+    const names = new Set(given.map((t) => t.name));
+    const tools = [...AGENT_TOOLS.filter((t) => !names.has(t.name)), ...given].filter((t) =>
+      allow.builtin(t.name),
+    );
     return runTool(ctx(over), tools, name, input);
   };
   /** The id of the latest receipt of `kind`. */

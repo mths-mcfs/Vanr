@@ -262,7 +262,7 @@ describe("an archived agent", () => {
       const writes = [
         call(t.ana, "PUT", `${base}/runtime`, { harness: "model", model: "claude-opus-5-5" }),
         call(t.ana, "PUT", `${base}/skills`, { skills: [{ id: skill.body.id, enabled: true }] }),
-        call(t.ana, "PUT", `${base}/channels`, { channels: [{ channelId: ops, autoAnswer: true }] }),
+        call(t.ana, "PUT", `${base}/channels`, { channels: [{ channelId: ops, replyMode: "auto" }] }),
         call(t.ana, "POST", `${base}/identity/connections`, {}),
         call(t.ana, "PUT", `${base}/identity/channels`, { channels: [] }),
         call(t.ana, "PUT", `${base}/repositories`, { repositories: ["acme/app"] }),
@@ -335,7 +335,7 @@ describe("an archived agent", () => {
       const t = await team();
       const ops = await seedChannel(server, t.workspaceId, { name: "ops", members: [t.ana] });
       const res = await archivedWhileSending(t, "PUT", `${t.w}/agents/${t.lia.id}/channels`, {
-        channels: [{ channelId: ops, autoAnswer: true }],
+        channels: [{ channelId: ops, replyMode: "auto" }],
       });
       expect(res).toEqual([409, "agent.archived"]);
       const links = await server.deps.db

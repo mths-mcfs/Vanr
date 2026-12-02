@@ -69,7 +69,7 @@ export const agents = {
     "PUT",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/channels",
     s.field("channels", s.array(C.AgentChannel)),
-  ).body<{ channels: { channelId: string; autoAnswer: boolean }[] }>(),
+  ).body<{ channels: { channelId: string; replyMode: T.ReplyMode; draftFirst?: boolean }[] }>(),
   getAgentRuntime: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId/runtime", C.AgentHarness),
   setAgentRuntime: e("PUT", "/api/v1/workspaces/:workspaceId/agents/:agentId/runtime", C.AgentHarness).body<{
     harness: T.HarnessKind;
@@ -120,6 +120,17 @@ export const agents = {
     s.object({ run: C.Run, steps: s.array(C.RunStep) }),
   ),
   cancelRun: e("POST", "/api/v1/workspaces/:workspaceId/runs/:runId/cancel", NOTHING),
+  /** Someone else's private drafts the agent is writing: only how many, for whoever may stop them. */
+  getPrivateDrafts: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/private-drafts",
+    s.field("running", s.number),
+  ),
+  stopPrivateDrafts: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/agents/:agentId/private-drafts/stop",
+    s.field("stopped", s.number),
+  ),
   /** null when the channel is gone. */
   listChannelActiveRuns: e(
     "GET",

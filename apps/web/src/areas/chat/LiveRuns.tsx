@@ -4,6 +4,7 @@
 // went quiet offers to check on it.
 import { isApiError } from "@vanr/client";
 import { useApiMutation } from "@vanr/client/react";
+import type { RunPlanStep } from "@vanr/contract";
 import { AgentSigil, Button, ConfirmDialog, StatusBadge, type WorkStatus } from "@vanr/ui";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
@@ -49,6 +50,28 @@ function useStop(onEnded: () => void) {
       },
     );
   return { stop, stopping: cancel.isPending };
+}
+
+/** The agent's short plan: each step with where it stands, the current one marked. */
+function Plan({ steps, agent }: { steps: readonly RunPlanStep[]; agent: string }) {
+  const t = useMessages("chat");
+  if (steps.length === 0) return null;
+  return (
+    <ol className="chat-plan" aria-label={t("run.plan", { agent })}>
+      {steps.map((step, index) => (
+        <li
+          // biome-ignore lint/suspicious/noArrayIndexKey: a plan is replaced whole; its steps have no id.
+          key={index}
+          className="chat-plan__step"
+          data-status={step.status}
+          aria-current={step.status === "in_progress" ? "step" : undefined}
+        >
+          <span className="vr-visually-hidden">{t(`plan.${step.status}`)}</span>
+          {step.text}
+        </li>
+      ))}
+    </ol>
+  );
 }
 
 function elapsed(ms: number) {
@@ -122,6 +145,7 @@ function LiveRunView({
             {t("run.asking", { agent: directory.agentName(run.consulting) })}
           </p>
         )}
+        {run.plan !== null && <Plan steps={run.plan} agent={name} />}
         <StepList steps={run.steps} label={t("run.steps", { agent: name })} />
         {run.text !== "" ? (
           <p className="chat-live__text" data-testid="run-text">

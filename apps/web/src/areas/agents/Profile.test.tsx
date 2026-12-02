@@ -34,6 +34,52 @@ describe("an agent's profile", () => {
     expect(lately.textContent).toContain("Summarized the print queue");
   });
 
+  test("its owner sets when it speaks in each channel and whether it drafts first; others only read it", async () => {
+    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_ana" });
+    const where = await screen.findByRole("list", { name: "Channels it is in" });
+    await chooseOption(
+      app,
+      within(where).getByRole("combobox", { name: "When it speaks in #general" }),
+      "Every message",
+    );
+    await waitFor(() =>
+      expect(
+        app.server.calls.filter((call) => call.method === "setAgentChannels").at(-1)?.params.channels,
+      ).toEqual([{ channelId: "ch_general", replyMode: "auto", draftFirst: false }]),
+    );
+    await app.user.click(within(where).getByRole("checkbox", { name: "Private draft first" }));
+    await waitFor(() =>
+      expect(
+        app.server.calls.filter((call) => call.method === "setAgentChannels").at(-1)?.params.channels,
+      ).toEqual([{ channelId: "ch_general", replyMode: "auto", draftFirst: true }]),
+    );
+  });
+
+  test("its owner learns only that someone's private draft is being written, and can stop it", async () => {
+    const server = newServer();
+    server.agentWork.privateDrafts.set("agt_scout", 1);
+    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_ana", server });
+    const note = await screen.findByText(/A private draft is being written for someone/);
+    await app.user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(screen.queryByText(/A private draft is being written/) === null).toBe(true));
+    expect(note.textContent).not.toContain("run_");
+    expect(app.server.calls.some((call) => call.method === "stopPrivateDrafts")).toBe(true);
+  });
+
+  test("a member who may not stop the agent's runs is told nothing about private drafts", async () => {
+    const server = newServer();
+    server.agentWork.privateDrafts.set("agt_scout", 1);
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
+    await screen.findByRole("list", { name: "Channels it is in" });
+    expect(screen.queryByText(/private draft/i) === null).toBe(true);
+  });
+
+  test("whoever may not change the agent reads its mode in each channel", async () => {
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
+    const where = await screen.findByRole("list", { name: "Channels it is in" });
+    expect(within(where).queryByRole("combobox") === null).toBe(true);
+  });
+
   test("the month's spend shows only to whoever may view usage", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
     await screen.findByRole("list", { name: "Channels it is in" });

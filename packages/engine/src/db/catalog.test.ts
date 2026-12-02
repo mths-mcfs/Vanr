@@ -10,6 +10,7 @@ import expected from "./fixtures/catalog.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
+import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
@@ -36,6 +37,9 @@ const additions: Partial<Catalog>[] = [
   issueDelegates,
   connectorsP1,
   routineVersions,
+  conversation,
+  // The reply-mode backfill only rewrites rows.
+  {},
 ];
 
 const sections = [

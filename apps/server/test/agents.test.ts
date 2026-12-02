@@ -179,7 +179,7 @@ describe("agent registry", () => {
         budgetPerMonthUsd: null,
         inheritedBudgetUsd: null,
         budgetInherited: true,
-        channels: [{ id: general, autoAnswer: false }],
+        channels: [{ id: general, replyMode: "mention", draftFirst: false }],
         monthRuns: null,
         costThisMonthUsd: null,
       });
@@ -188,7 +188,7 @@ describe("agent registry", () => {
         budgetPerMonthUsd: 20,
         inheritedBudgetUsd: 20,
         budgetInherited: true,
-        channels: [{ id: general, autoAnswer: false }],
+        channels: [{ id: general, replyMode: "mention", draftFirst: false }],
         monthRuns: 0,
         costThisMonthUsd: 0,
       });
@@ -242,22 +242,22 @@ describe("agent registry", () => {
   );
 
   test(
-    "the agent's channels and autoAnswer",
+    "the agent's channels and reply modes",
     async () => {
       const { workspaceId, general, ana, lia } = await team();
       const sales = await seedChannel(server, workspaceId, { name: "sales", members: [ana] });
-      const set = await ok<{ channels: { id: string; autoAnswer: boolean }[] }>(
+      const set = await ok<{ channels: { id: string; replyMode: string }[] }>(
         call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
           channels: [
-            { channelId: sales, autoAnswer: true },
-            { channelId: general, autoAnswer: false },
+            { channelId: sales, replyMode: "auto" },
+            { channelId: general, replyMode: "mention" },
           ],
         }),
       );
       expect(set.channels).toEqual(
         expect.arrayContaining([
-          { id: sales, autoAnswer: true },
-          { id: general, autoAnswer: false },
+          { id: sales, replyMode: "auto", draftFirst: false },
+          { id: general, replyMode: "mention", draftFirst: false },
         ]),
       );
       const listed = await ok<{ channels: unknown[] }>(
@@ -267,12 +267,12 @@ describe("agent registry", () => {
       // The list is replaced whole: a channel left out leaves.
       const only = await ok<{ channels: AgentChannel[] }>(
         call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
-          channels: [{ channelId: general, autoAnswer: true }],
+          channels: [{ channelId: general, replyMode: "auto" }],
         }),
       );
-      expect(only.channels).toEqual([{ id: general, autoAnswer: true }]);
+      expect(only.channels).toEqual([{ id: general, replyMode: "auto", draftFirst: false }]);
       const bad = await call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
-        channels: [{ channelId: "ch_nope", autoAnswer: true }],
+        channels: [{ channelId: "ch_nope", replyMode: "auto" }],
       });
       expect(bad.status).toBe(400);
     },
@@ -284,7 +284,7 @@ describe("agent registry", () => {
     async () => {
       const { workspaceId, general, ana, beto, lia } = await team();
       const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
-      const put = (who: Person, channels: { channelId: string; autoAnswer: boolean }[]) =>
+      const put = (who: Person, channels: { channelId: string; replyMode: string }[]) =>
         call(who, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, { channels });
       const ids = async () =>
         (
@@ -307,33 +307,33 @@ describe("agent registry", () => {
       });
       // Beto owns Lia but isn't in #board: 403, and nothing changes.
       const denied = await put(beto, [
-        { channelId: general, autoAnswer: false },
-        { channelId: outside, autoAnswer: true },
+        { channelId: general, replyMode: "mention" },
+        { channelId: outside, replyMode: "auto" },
       ]);
       expect([denied.status, denied.body.error.code]).toEqual([403, "forbidden"]);
       expect(await ids()).toEqual([general]);
       // A private channel he is in: 200.
       await ok(
         put(beto, [
-          { channelId: general, autoAnswer: false },
-          { channelId: inside, autoAnswer: true },
+          { channelId: general, replyMode: "mention" },
+          { channelId: inside, replyMode: "auto" },
         ]),
       );
       expect(await ids()).toEqual([general, inside].sort());
       // Removing one stays open to the owner.
-      await ok(put(beto, [{ channelId: general, autoAnswer: false }]));
+      await ok(put(beto, [{ channelId: general, replyMode: "mention" }]));
       expect(await ids()).toEqual([general]);
       // An admin adds any channel of the workspace, #board included.
       await ok(
         put(carla, [
-          { channelId: general, autoAnswer: false },
-          { channelId: outside, autoAnswer: false },
+          { channelId: general, replyMode: "mention" },
+          { channelId: outside, replyMode: "mention" },
         ]),
       );
       expect(await ids()).toEqual([general, outside].sort());
       // Beto doesn't see #board: touching it is an addition (403), and a save of what he sees keeps it.
-      expect((await put(beto, [{ channelId: outside, autoAnswer: true }])).status).toBe(403);
-      await ok(put(beto, [{ channelId: general, autoAnswer: true }]));
+      expect((await put(beto, [{ channelId: outside, replyMode: "auto" }])).status).toBe(403);
+      await ok(put(beto, [{ channelId: general, replyMode: "auto" }]));
       expect(await ids()).toEqual([general, outside].sort());
     },
     SERVER_TEST_MS,
@@ -352,8 +352,8 @@ describe("agent registry", () => {
       await ok(
         call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
           channels: [
-            { channelId: general, autoAnswer: false },
-            { channelId: support, autoAnswer: false },
+            { channelId: general, replyMode: "mention" },
+            { channelId: support, replyMode: "mention" },
           ],
         }),
       );
@@ -373,8 +373,8 @@ describe("agent registry", () => {
       try {
         const saved = await call(beto, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
           channels: [
-            { channelId: general, autoAnswer: true },
-            { channelId: support, autoAnswer: true },
+            { channelId: general, replyMode: "auto" },
+            { channelId: support, replyMode: "auto" },
           ],
         });
         expect(saved.status).toBe(200);
@@ -390,7 +390,7 @@ describe("agent registry", () => {
             eq(schema.channelMemberships.memberId, lia.id),
           ),
         );
-      expect(links.map((l) => [l.channelId, l.autoAnswer])).toEqual([[general, true]]);
+      expect(links.map((l) => [l.channelId, l.replyMode])).toEqual([[general, "auto"]]);
     },
     SERVER_TEST_MS,
   );
@@ -407,8 +407,8 @@ describe("agent registry", () => {
       await ok(
         call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
           channels: [
-            { channelId: general, autoAnswer: false },
-            { channelId: board, autoAnswer: false },
+            { channelId: general, replyMode: "mention" },
+            { channelId: board, replyMode: "mention" },
           ],
         }),
       );
@@ -431,10 +431,10 @@ describe("agent registry", () => {
       await ok(call(ana, "PATCH", agentPath(workspaceId, lia.id), { ownerUserId: beto.user.id }));
       const saved = await ok<{ channels: AgentChannel[] }>(
         call(beto, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
-          channels: [{ channelId: general, autoAnswer: true }],
+          channels: [{ channelId: general, replyMode: "auto" }],
         }),
       );
-      expect(saved.channels).toEqual([{ id: general, autoAnswer: true }]);
+      expect(saved.channels).toEqual([{ id: general, replyMode: "auto", draftFirst: false }]);
       expect((await seen(ana)).list).toEqual([general, board].sort());
     },
     SERVER_TEST_MS,

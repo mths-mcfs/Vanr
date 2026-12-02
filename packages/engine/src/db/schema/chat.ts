@@ -56,8 +56,21 @@ export const channelMemberships = pgTable(
       .references(() => channels.id, { onDelete: "cascade" }),
     memberType: text("member_type", { enum: ["person", "agent"] }).notNull(),
     memberId: text("member_id").notNull(),
-    /** Agents only: answers in this channel without needing a mention. */
+    /** Legacy: copied into `replyMode` by the conversation migration; neither read nor written. */
     autoAnswer: boolean("auto_answer").notNull().default(false),
+    /**
+     * Agents only: when it speaks in this channel. `mention`: only when @mentioned, in the DM and in a thread it
+     * already spoke in (the default); `auto`: also without a mention; `silent`: it doesn't speak here, not even
+     * when mentioned.
+     */
+    replyMode: text("reply_mode", { enum: ["mention", "auto", "silent"] })
+      .notNull()
+      .default("mention"),
+    /**
+     * Agents only, public channels only: the final answer becomes a draft that only the person who asked sees
+     * (agent_drafts), and they post or discard it.
+     */
+    draftFirst: boolean("draft_first").notNull().default(false),
     lastReadAt: ts("last_read_at"),
     lastReadMessageId: text("last_read_message_id"),
     memberSince: ts("member_since").notNull().defaultNow(),
@@ -92,6 +105,9 @@ export const messages = pgTable(
     replyCount: integer("reply_count").notNull().default(0),
     lastReplyAt: ts("last_reply_at"),
     editedAt: ts("edited_at"),
+    /** Deleted: the "message deleted" mark stays; the text, the files and the mentions go. */
+    deletedAt: ts("deleted_at"),
+    deletedBy: text("deleted_by"),
     /**
      * Written true with the post and cleared once its effects ran (the search, the events, the thread, the
      * notices and, for a person's post, the join and the routing): a resend of its clientId runs what's missing.
@@ -103,6 +119,45 @@ export const messages = pgTable(
     index("messages_channel_idx").on(t.channelId, t.createdAt),
     index("messages_thread_idx").on(t.threadId, t.createdAt),
     uniqueIndex("messages_client_uq").on(t.channelId, t.authorId, t.clientId),
+  ],
+);
+
+/**
+ * An agent's draft that only the person who asked sees: in a public channel with `draftFirst`, the run's answer
+ * waits here until that person posts it (it becomes the agent's message) or discards it. It lives outside the
+ * messages table on purpose: lists, search, unread counts and notifications never see a draft.
+ */
+export const agentDrafts = pgTable(
+  "agent_drafts",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    threadId: text("thread_id"),
+    agentId: text("agent_id").notNull(),
+    runId: text("run_id").notNull(),
+    /** Who asked: the only person who sees, posts or discards it. */
+    forUserId: text("for_user_id").notNull(),
+    body: text("body").notNull(),
+    meta: jsonb("meta").$type<Record<string, unknown>>().notNull().default({}),
+    status: text("status", { enum: ["pending", "posted", "discarded"] })
+      .notNull()
+      .default("pending"),
+    /**
+     * Posted: the message the draft became. Set only once that message is written, and the run opens to the
+     * channel only then (run-access.ts).
+     */
+    messageId: text("message_id"),
+    decidedAt: ts("decided_at"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("agent_drafts_for_idx").on(t.forUserId, t.channelId, t.status),
+    index("agent_drafts_run_idx").on(t.runId),
   ],
 );
 
@@ -160,6 +215,8 @@ export const threads = pgTable(
     createdByType: text("created_by_type", { enum: ["person", "agent"] }).notNull(),
     createdById: text("created_by_id").notNull(),
     resolvedSuggestion: boolean("resolved_suggestion").notNull().default(false),
+    /** Agents muted in this thread: they don't carry on without an @mention. */
+    mutedAgentIds: jsonb("muted_agent_ids").$type<string[]>().notNull().default([]),
     firstReplyAt: ts("first_reply_at"),
     lastTouchedAt: ts("last_touched_at").notNull(),
     createdAt: createdAt(),

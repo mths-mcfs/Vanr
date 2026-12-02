@@ -78,6 +78,20 @@
       "when": 1796091531371,
       "tag": "0010_routine_versions_drafts_and_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796146912762,
+      "tag": "0011_conversation",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796146913815,
+      "tag": "0012_reply_mode_backfill",
+      "breakpoints": true
     }
   ]
 }

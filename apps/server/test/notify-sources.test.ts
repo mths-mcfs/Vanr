@@ -7,6 +7,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import type { ChannelRow } from "../src/channels";
 import { createWorkspace, joinWorkspace } from "../src/members";
+import { toNotification } from "../src/notifications";
 import { notifyForMessage, notifyReaction } from "../src/notify-sources";
 import type { RunningServer } from "../src/server";
 import { startTestServer } from "./harness";
@@ -108,6 +109,19 @@ describe("notices of a new message", () => {
       expect(row?.source.label).toBeUndefined();
     }
     expect(await noticesOf(workspaceId, ana.id)).toEqual([]);
+  });
+
+  test("a grouped DM delivered again for an earlier message counts it once and keeps the latest", async () => {
+    const { workspaceId, ana, beto, channel } = await setup();
+    const dm = await channel("dm", "private", [ana.id, beto.id]);
+    const first = await post(dm, { type: "person", id: ana.id }, "first");
+    await post(dm, { type: "person", id: ana.id }, "second");
+    // The first post's effects run again (a retry): the notice already counted it.
+    await notifyForMessage(server.deps, { row: first, channel: dm, author: { type: "person", id: ana.id } });
+    const [row] = await noticesOf(workspaceId, beto.id);
+    expect(row).toMatchObject({ count: 2, latest: { text: "second" } });
+    // What it counted stays on the server.
+    expect(row && "counted" in toNotification(row).source).toBe(false);
   });
 
   test("a mention tells whoever can read the channel; a mention of yourself or of an outsider to a private channel doesn't", async () => {

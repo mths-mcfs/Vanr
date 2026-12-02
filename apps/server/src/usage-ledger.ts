@@ -279,7 +279,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           .set({ status: "settled" })
           .where(and(eq(usageReservations.id, reservation.id), eq(usageReservations.status, "open")))
           .returning({ id: usageReservations.id });
-        const cost = usageLines(book, call).reduce((sum, l) => sum + l.costUsd, 0);
+        // What the lines hold (each rounded to the micro), so the run's total matches the ledger's.
+        const cost = usageLines(book, call).reduce((sum, l) => sum + toMicros(l.costUsd), 0) / 1_000_000;
         // Already recorded (or released): repeating does not record again.
         if (!claimed) return { costUsd: cost };
         await lockCounters(tx, reservation.workspaceId, reservation.scopes, call.at);

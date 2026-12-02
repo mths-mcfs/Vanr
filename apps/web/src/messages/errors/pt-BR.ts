@@ -25,4 +25,9 @@ export default {
   "invitation.wrong_email": "Este convite é para outro e-mail.",
   "version.stale":
     "Outra pessoa salvou uma mudança aqui antes. Agora você vê o que ela salvou; faça sua mudança de novo.",
+  "draft.gone": "Este rascunho já foi publicado ou descartado.",
+  "message.deleted": "Esta mensagem foi apagada.",
+  "recap.failed": "Não deu para fazer o resumo. Tente de novo.",
+  "recap.limit": "Muitos resumos em pouco tempo. Tente de novo em alguns minutos.",
+  "recap.no_model": "Nenhum modelo de IA está configurado neste workspace, então não há resumo.",
 } satisfies TranslationOf<typeof en>;

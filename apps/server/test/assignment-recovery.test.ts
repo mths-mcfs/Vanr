@@ -25,7 +25,7 @@ import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
 import { passing, seedAgent } from "./assignment-kit";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
-import { DROP_LOCKS, outcome, wrapQuery } from "./lock-double";
+import { afterRunRow, DROP_LOCKS, outcome, wrapQuery } from "./lock-double";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 const {
@@ -614,18 +614,8 @@ describe("two attempts of one item", () => {
       let second: ReturnType<RuntimePort["runFor"]> | null = null;
       const { deps } = server;
       const real = deps.db;
-      deps.db = new Proxy(real, {
-        get(target, prop) {
-          const value = Reflect.get(target, prop, target);
-          if (prop !== "insert") return typeof value === "function" ? value.bind(target) : value;
-          return (table: typeof runs) => {
-            const builder = target.insert(table);
-            if (table !== runs || second) return builder;
-            return wrapQuery(builder, async () => {
-              second ??= deps.runtime.runFor({ agent, channel, trigger: newer, fence: { key, token: 2 } });
-            });
-          };
-        },
+      deps.db = afterRunRow(real, async () => {
+        second ??= deps.runtime.runFor({ agent, channel, trigger: newer, fence: { key, token: 2 } });
       });
       let first: Awaited<ReturnType<RuntimePort["runFor"]>>;
       try {
@@ -653,20 +643,11 @@ describe("two attempts of one item", () => {
       const real = deps.db;
       let fired = false;
       // While the attempt's run row is written: the assignment closes and its loop's last decision drops the fences.
-      deps.db = new Proxy(real, {
-        get(target, prop) {
-          const value = Reflect.get(target, prop, target);
-          if (prop !== "insert") return typeof value === "function" ? value.bind(target) : value;
-          return (table: typeof runs) => {
-            const builder = target.insert(table);
-            if (table !== runs || fired) return builder;
-            return wrapQuery(builder, async () => {
-              fired = true;
-              await real.update(assignments).set({ status: "canceled" }).where(eq(assignments.id, row.id));
-              expect(await stepNext({ ...deps, db: real }, row.id)).toEqual({ type: "end" });
-            });
-          };
-        },
+      deps.db = afterRunRow(real, async () => {
+        if (fired) return;
+        fired = true;
+        await real.update(assignments).set({ status: "canceled" }).where(eq(assignments.id, row.id));
+        expect(await stepNext({ ...deps, db: real }, row.id)).toEqual({ type: "end" });
       });
       try {
         await act(deps, row.id, { type: "work", itemId: "p1", n: 1 });

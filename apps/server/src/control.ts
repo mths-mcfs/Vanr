@@ -35,13 +35,12 @@ import { conflict, HttpError, notFound } from "./http";
 import { seesIssue } from "./issues";
 import { log } from "./logger";
 import { reviewsFor } from "./memory-reviews";
-import { hydrate } from "./messages";
+import { forgetMessageText, republishMessage } from "./messages";
 import { closeNotifications, notify, publishNotifications } from "./notifications";
 import { cancelQueued } from "./outbox";
 import { publishMemory } from "./routes/memories";
 import { canSeeRoutine } from "./routines";
 import { reindex, unindex } from "./search-index";
-import { publishThread } from "./threads";
 import { canReadPage } from "./wiki-access";
 
 const {
@@ -56,8 +55,7 @@ const {
   reminders,
 } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
-const { files, issues, knowledgePages, messages, notifications, outbox, routineExecutions, routines, users } =
-  schema;
+const { files, issues, knowledgePages, messages, outbox, routines, users } = schema;
 
 export type ApprovalRow = typeof approvals.$inferSelect;
 export type ProposalRow = typeof proposals.$inferSelect;
@@ -601,49 +599,6 @@ export type Undoer = {
   redo(deps: AppDeps, row: ActionRow, actorUserId: string): Promise<void | AfterCommit>;
 };
 
-/**
- * The message again, as it is now, and the messages of its channel that quote it: a retracted post's excerpt goes
- * from their quote too, and a redone one comes back. A thread root also tells its thread changed: a top-level root
- * goes out with no `threadId`, and the thread lists that show its opening text read it again on that event.
- */
-async function republishMessage(deps: AppDeps, messageId: string) {
-  const [row] = await deps.db.select().from(messages).where(eq(messages.id, messageId));
-  if (!row) return;
-  const quoting = await deps.db
-    .select()
-    .from(messages)
-    .where(
-      and(
-        eq(messages.channelId, row.channelId),
-        sql`${messages.meta} -> 'replyTo' ->> 'messageId' = ${messageId}`,
-      ),
-    );
-  for (const message of await hydrate(deps.db, [row, ...quoting]))
-    deps.hub.toChannel(row.channelId, { type: "message.posted", message });
-  await publishThread(deps, row.id);
-}
-
-/**
- * Where a retracted post's text was copied, it goes in the retraction's commit: the excerpt of its notices and the
- * summary of the routine run it answered. A redo doesn't bring them back. Returns the notices to send again.
- */
-async function forgetRetractedText(deps: AppDeps, msg: { id: string; workspaceId: string }) {
-  await deps.db
-    .update(routineExecutions)
-    .set({ summary: null })
-    .where(eq(routineExecutions.messageId, msg.id));
-  return deps.db
-    .update(notifications)
-    .set({ latest: sql`${notifications.latest} - 'text' - 'quote'` })
-    .where(
-      and(
-        eq(notifications.workspaceId, msg.workspaceId),
-        sql`${notifications.source} ->> 'messageId' = ${msg.id}`,
-      ),
-    )
-    .returning();
-}
-
 /** The agent's posted message, locked until the undo commits. */
 async function lockedMessage(deps: AppDeps, row: ActionRow) {
   const [msg] = await deps.db
@@ -740,7 +695,7 @@ const UNDOERS: Partial<Record<AgentActionKind, Undoer>> = {
       // Retracting and leaving the search in the same commit: there is no moment with the retracted text findable.
       await deps.db.update(messages).set({ meta }).where(eq(messages.id, msg.id));
       await unindex(deps.db, deps, { kind: "message", id: msg.id });
-      const notices = await forgetRetractedText(deps, msg);
+      const notices = await forgetMessageText(deps.db, msg);
       return async (after) => {
         await republishMessage(after, msg.id);
         await publishNotifications(after, notices);

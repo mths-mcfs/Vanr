@@ -30,6 +30,11 @@ export interface PostMessageBody {
   /** File ids. */
   attachments?: string[];
   spawnsThread?: boolean;
+  /**
+   * With the agent at work in this conversation: `now` (the default) joins the run at its next tool boundary;
+   * `queue` waits for its end and becomes the next request.
+   */
+  delivery?: "now" | "queue";
 }
 
 const Reactions = s.field("reactions", s.array(C.ReactionCount));
@@ -93,6 +98,18 @@ export const chat = {
     "/api/v1/workspaces/:workspaceId/channels/:channelId/messages",
     C.Message,
   ).body<PostMessageBody>(),
+  /** Only the text changes: an edit doesn't call the agent again. */
+  editMessage: e("PATCH", "/api/v1/workspaces/:workspaceId/messages/:messageId", C.Message).body<{
+    body: string;
+  }>(),
+  /** The "message deleted" mark stays; its author or an admin deletes it. */
+  deleteMessage: e("DELETE", "/api/v1/workspaces/:workspaceId/messages/:messageId", NOTHING),
+  /** A message waiting for the run's end joins it now, at the next tool boundary. */
+  steerMessage: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/messages/:messageId/steer",
+    s.object({ steered: s.boolean }),
+  ),
   listMessageReactions: e("GET", "/api/v1/workspaces/:workspaceId/messages/:messageId/reactions", Reactions),
   createMessageReaction: e(
     "POST",
@@ -154,6 +171,17 @@ export const chat = {
   deleteThread: e("DELETE", "/api/v1/workspaces/:workspaceId/threads/:threadId", NOTHING),
   /** `action` is a ThreadAction. */
   runActionOnThread: e("POST", "/api/v1/workspaces/:workspaceId/threads/:threadId/:action", C.ThreadInfo),
+  /** A muted agent doesn't carry on in the thread without an @mention. */
+  muteThreadAgent: e(
+    "PUT",
+    "/api/v1/workspaces/:workspaceId/threads/:threadId/muted-agents/:agentId",
+    C.ThreadInfo,
+  ),
+  unmuteThreadAgent: e(
+    "DELETE",
+    "/api/v1/workspaces/:workspaceId/threads/:threadId/muted-agents/:agentId",
+    C.ThreadInfo,
+  ),
   followThread: e("PUT", "/api/v1/workspaces/:workspaceId/threads/:threadId/follow", ThreadFollow),
   unfollowThread: e("DELETE", "/api/v1/workspaces/:workspaceId/threads/:threadId/follow", ThreadFollow),
 
@@ -171,4 +199,20 @@ export const chat = {
     "/api/v1/workspaces/:workspaceId/active-runs",
     s.field("runs", s.array(C.WorkingRun)),
   ),
+
+  /** A recap of the channel (or a thread) with the messages each point comes from. */
+  recapChannel: e("POST", "/api/v1/workspaces/:workspaceId/channels/:channelId/recap", C.Recap).body<{
+    threadId?: string;
+  }>(),
+  /** The agent's drafts that only I see in this channel. */
+  listChannelDrafts: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/channels/:channelId/drafts",
+    s.field("drafts", s.array(C.ReplyDraft)),
+  ),
+  /** Posts the draft as the agent's message (with my edits, when `body` is given). */
+  postDraft: e("POST", "/api/v1/workspaces/:workspaceId/drafts/:draftId/post", C.Message).body<{
+    body?: string;
+  }>(),
+  discardDraft: e("POST", "/api/v1/workspaces/:workspaceId/drafts/:draftId/discard", NOTHING),
 };

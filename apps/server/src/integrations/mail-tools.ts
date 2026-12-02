@@ -720,6 +720,9 @@ const ALL: readonly [MailAction, ToolDef<unknown>][] = [
 ];
 
 /** Only the tools some mailbox of the agent allows in the run's channel. */
+/** Every mail tool, whatever the mailboxes allow (the draft allowlist walks them). */
+export const MAIL_TOOLS: readonly ToolDef<unknown>[] = ALL.map(([, tool]) => tool);
+
 export async function mailToolsFor(ctx: MailRun): Promise<ToolDef<unknown>[]> {
   const boxes = await boxesOf(ctx);
   if (boxes.length === 0) return [];
