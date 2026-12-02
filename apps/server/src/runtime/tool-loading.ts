@@ -6,6 +6,7 @@
 // list. Anthropic recommends keeping 3 to 5 pinned.
 import type { Db } from "@vanr/engine/db";
 import { schema } from "@vanr/engine/db";
+import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { estimateTokens, wireTool } from "@vanr/engine/models/tool-tokens";
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { and, count, desc, eq, gte } from "drizzle-orm";
@@ -52,5 +53,8 @@ export function withLoading(
   if (definitionTokens(specs) < minTokens) return [...specs];
   const names = new Set(specs.map((s) => s.name));
   const fixed = new Set(pinned.filter((p) => names.has(p)).slice(0, PINNED_MAX));
-  return specs.map((s) => (fixed.has(s.name) ? s : { ...s, deferLoading: true }));
+  // The screen toolset goes whole: the API doesn't defer a toolset through the tool's `defer_loading`.
+  return specs.map((s) =>
+    fixed.has(s.name) || s.builtin === COMPUTER_TOOLSET ? s : { ...s, deferLoading: true },
+  );
 }

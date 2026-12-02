@@ -182,6 +182,9 @@ export interface Activity {
   ok?: boolean;
   /** action: the start of the result (up to 2,000 characters). */
   output?: string;
+  /** action: the command's raw terminal (only its end, past the cap), and whether its start was dropped. */
+  terminal?: string;
+  terminalCut?: boolean;
   /** elicitation: the linked approval or question. */
   approvalId?: string;
   questionId?: string;
@@ -200,8 +203,10 @@ export interface StoredStep {
     /** tool_call: what the agent said before calling (it becomes a thought) and the input. */
     commentary?: string;
     input?: unknown;
-    /** tool_result: what the tool returned. */
+    /** tool_result: what the tool returned, and the command's raw terminal (only its end, past the cap). */
     content?: string;
+    terminal?: string;
+    terminalCut?: boolean;
   };
 }
 
@@ -286,6 +291,10 @@ export function activitiesFromSteps(runId: string, steps: readonly StoredStep[],
       if (a) {
         a.ok = s.data.isError !== true;
         if (s.data.content) a.output = s.data.content.slice(0, OUTPUT_PREVIEW);
+        if (s.data.terminal !== undefined) {
+          a.terminal = s.data.terminal;
+          a.terminalCut = s.data.terminalCut === true;
+        }
       }
     }
   }

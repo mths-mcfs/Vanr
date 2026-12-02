@@ -41,6 +41,10 @@ export interface RunStep {
     input?: unknown;
     isError?: boolean;
     name?: string;
+    /** The command's raw terminal transcript (only its end, when it passed the cap). */
+    terminal?: string;
+    /** The terminal's start was dropped for the cap. */
+    terminalCut?: boolean;
     text?: string;
     toolUseId?: string;
     turn?: number;
@@ -61,6 +65,10 @@ export interface RunActivity {
   questionId?: string;
   runId: string;
   seq: number;
+  /** action: the command's raw terminal transcript (only its end, when it passed the cap). */
+  terminal?: string;
+  /** The terminal's start was dropped for the cap. */
+  terminalCut?: boolean;
   text?: string;
   tool?: string;
   toolUseId?: string;

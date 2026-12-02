@@ -18,6 +18,7 @@ import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { ADVISOR_MAX_TOKENS, advisorPairOk, DEFAULT_MODEL } from "@vanr/engine/models/catalog";
+import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
 import {
   type AdvisorSpec,
@@ -28,6 +29,7 @@ import {
   type ModelProvider,
   type Usage,
 } from "@vanr/engine/models/types";
+import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { parseMentions } from "@vanr/engine/text";
 import {
   type BudgetScope,
@@ -104,7 +106,7 @@ import {
   withPlanOwners,
 } from "../runners/plans";
 import { expireRunnerRequests } from "../runners/requests";
-import { personMayUseRunner, type RunnerRow } from "../runners/runners";
+import { cloudComputer, personMayUseRunner, type RunnerRow } from "../runners/runners";
 import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
@@ -174,6 +176,7 @@ const {
   assignmentCommands,
   gateDecisions,
   runners,
+  agentEnvironments,
 } = schema;
 
 type Answer = { answer: string; actorUserId: string } | null;
@@ -340,6 +343,11 @@ interface Live {
    * for that person.
    */
   runner: RunnerRow | null;
+  /**
+   * The cloud was chosen for the agent when the run started (and no runner was lent). The run keeps that for its
+   * whole life, like `runner`: its tools and who may join it don't follow a switch made mid-run.
+   */
+  cloud: boolean;
   /** The agent used the browser in this run and didn't close it: whoever reopens the conversation sees the card (`activeRuns`). */
   browser: boolean;
   /** Draft-first: the run talks to this person alone (their events; its answer becomes their draft). */
@@ -1690,20 +1698,19 @@ export class AgentRuntime implements RuntimePort {
   /**
    * Whether the live run puts this message off to the next run instead of taking it: the run is ending, it runs
    * on the plan of whoever paired (not even someone else's "stop" touches it), it is pinned to another person,
-   * or the agent has a runner the message's author may not use (the run's tools act with its starter's access).
-   * A "stop" from whoever may stop the run (`stopsRun`) is taken past the last two: it ends the run, it doesn't
-   * talk to it.
+   * or the agent has a runner or a cloud computer the message's author may not use (the run's tools act with its
+   * starter's access). A "stop" from whoever may stop the run (`stopsRun`) is taken past the last two: it ends
+   * the run, it doesn't talk to it.
    */
   private async defers(live: Live, row: MessageRow, stop?: boolean): Promise<boolean> {
     const who = personOf(row);
     // The awaits first, so the checks below read the run as it is now.
     const stops = stop ?? (await this.stopsRun(live, row));
-    const barred =
-      who !== null &&
-      live.runner !== null &&
-      who !== requesterOf(live.trigger) &&
-      !stops &&
-      !(await this.mayUseRunner(live.workspaceId, who, live.runner));
+    let barred = false;
+    if (who !== null && who !== requesterOf(live.trigger) && !stops) {
+      const machine = this.machineOf(live);
+      barred = machine !== null && !(await this.mayUseRunner(live.workspaceId, who, machine));
+    }
     if (ending(live)) return true;
     if (live.plan && !canUsePlan(who, live.plan)) return true;
     // A draft run is its requester's alone: someone else's message becomes the next run, with an answer of its own,
@@ -1727,8 +1734,17 @@ export class AgentRuntime implements RuntimePort {
     return !!member && mayStopRun({ userId: who, role: member.role }, stopInfo(live));
   }
 
-  private mayUseRunner(workspaceId: string, userId: string, runner: RunnerRow): Promise<boolean> {
+  private mayUseRunner(
+    workspaceId: string,
+    userId: string,
+    runner: { pairedByUserId: string | null },
+  ): Promise<boolean> {
     return personMayUseRunner(this.deps.db, { workspaceId, userId }, runner);
+  }
+
+  /** The machine the run's tools act on: the runner lent or the cloud computer chosen when it started. Null = none. */
+  private machineOf(live: Live): { pairedByUserId: string | null } | null {
+    return live.runner ?? (live.cloud ? cloudComputer(live.agent) : null);
   }
 
   /**
@@ -1869,6 +1885,14 @@ export class AgentRuntime implements RuntimePort {
     const [runner] = agent.environmentId
       ? await db.select().from(runners).where(eq(runners.id, agent.environmentId))
       : [];
+    // Without a provider, a row that still says cloud gives the run no cloud computer.
+    const [env] =
+      runner || !this.deps.cloud
+        ? []
+        : await db
+            .select({ cloud: agentEnvironments.cloud })
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, agent.id));
     // A public channel with draft-first: what the run would post becomes the requester's draft. Decided before
     // the run exists, so no other person's message joins it first.
     const draftFor = await this.draftTarget(agent, channel, input.trigger, input.threadId);
@@ -1937,6 +1961,7 @@ export class AgentRuntime implements RuntimePort {
       replyMeta: input.replyMeta,
       plan: null,
       runner: runner ?? null,
+      cloud: !!env?.cloud,
       browser: false,
       draftFor,
       assignment: null,
@@ -2161,7 +2186,14 @@ export class AgentRuntime implements RuntimePort {
       return message;
     };
     let cards = 0;
-    let currentCall: { toolUseId: string; tool: string; turn: number } | null = null;
+    let currentCall: {
+      toolUseId: string;
+      tool: string;
+      turn: number;
+      /** The terminal's transcript (only the end, up to TERMINAL_MAX) and how much already went live. */
+      terminal: string;
+      streamed: number;
+    } | null = null;
     const postCard = async (body: string, meta: MessageMeta, opts?: CardOptions) => {
       // A card goes to the channel, in everyone's sight: a draft run shows nothing there.
       if (draftFor) throw new ToolInputError(DRAFT_REFUSAL);
@@ -2229,10 +2261,17 @@ export class AgentRuntime implements RuntimePort {
       const system = await this.systemPrompt(live);
       // The thread comes from the trigger, a message of this channel (startRun checks it): the assignment
       // tools are picked by thread, so a thread of another channel never reaches toolsFor.
-      // In a draft, a question doesn't become a card in the channel (whoever didn't ask would read it).
-      const tools = (
-        await toolsFor(this.deps, live.agent, { channel: live.channel, threadId: live.threadId })
-      ).filter((t) => !draftFor || t.name !== "ask_user");
+      const offered = await toolsFor(this.deps, live.agent, {
+        channel: live.channel,
+        threadId: live.threadId,
+        cloud: live.cloud,
+      });
+      // The harness on the runner talks through the MCP bridge, which carries only text: without the shot, the
+      // screen is of no use there. In a draft, a question doesn't become a card in the channel (whoever didn't ask
+      // would read it).
+      const tools = offered.filter(
+        (t) => !(remote && t.builtin === COMPUTER_TOOLSET) && !(draftFor && t.name === "ask_user"),
+      );
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
       const specs =
@@ -2269,16 +2308,20 @@ export class AgentRuntime implements RuntimePort {
           return this.delegate(live, target, question);
         },
         postCard,
-        toolOutput: (text) => {
-          if (!currentCall) return;
+        toolTerminal: (chunk) => {
+          const call = currentCall;
+          if (!call || !chunk) return;
+          // `offset` says where the piece goes: whoever opened the conversation midway knows they missed the start.
+          const offset = call.streamed;
+          call.streamed += chunk.length;
+          call.terminal = (call.terminal + chunk).slice(-TERMINAL_MAX);
           this.emit(live, {
-            type: "run.tool_result",
-            toolUseId: currentCall.toolUseId,
-            tool: currentCall.tool,
-            stream: "stdout",
-            text: cut(text),
-            isError: false,
-            turn: currentCall.turn,
+            type: "run.tool_terminal",
+            toolUseId: call.toolUseId,
+            tool: call.tool,
+            offset,
+            chunk,
+            turn: call.turn,
           });
         },
         requestApproval: async (req) => {
@@ -2486,6 +2529,8 @@ export class AgentRuntime implements RuntimePort {
         call: { id: string; name: string; input: unknown },
         turn: number,
         commentary: string | null,
+        /** Doesn't run: the result is this error (a screen action after one that failed in the same turn). */
+        skip?: string,
       ) => {
         usedTools = true;
         await step("tool_call", {
@@ -2504,16 +2549,25 @@ export class AgentRuntime implements RuntimePort {
           turn,
         });
         if (call.name.startsWith("browser_") && call.name !== "browser_close") live.browser = true;
-        currentCall = { toolUseId: call.id, tool: call.name, turn };
-        const out = await runTool(toolCtx, tools, call.name, call.input).finally(() => {
-          currentCall = null;
-        });
+        const running = { toolUseId: call.id, tool: call.name, turn, terminal: "", streamed: 0 };
+        currentCall = running;
+        const out: Awaited<ReturnType<typeof runTool>> =
+          skip !== undefined
+            ? { content: skip, isError: true }
+            : await runTool(toolCtx, tools, call.name, call.input).finally(() => {
+                currentCall = null;
+              });
+        currentCall = null;
         live.controller.signal.throwIfAborted();
         await step("tool_result", {
           toolUseId: call.id,
           content: out.content,
           isError: out.isError,
           turn,
+          // The call's terminal, for the run steps after the run (only the end, past the cap).
+          ...(running.streamed
+            ? { terminal: running.terminal, terminalCut: running.streamed > running.terminal.length }
+            : {}),
         });
         this.emit(live, {
           type: "run.tool_result",
@@ -2666,9 +2720,29 @@ export class AgentRuntime implements RuntimePort {
           history.push({ role: "assistant", content: result.content, raw: result.raw });
           const outputs: ModelMessage["content"] = [];
           let first = true;
+          let screenFailed = false;
           for (const call of calls) {
             if (call.type !== "tool_use") continue;
-            const out = await callTool(call, turn, first && text ? text : null);
+            // An action of the screen toolset becomes the `computer` tool, with the action in the input. The batch
+            // runs in order and stops at the first that fails; the ones after it don't run.
+            const screen = call.toolset === COMPUTER_TOOL;
+            const named = screen
+              ? {
+                  id: call.id,
+                  name: COMPUTER_TOOL,
+                  input: {
+                    ...(call.input && typeof call.input === "object" ? call.input : {}),
+                    action: call.name,
+                  },
+                }
+              : call;
+            const out = await callTool(
+              named,
+              turn,
+              first && text ? text : null,
+              screen && screenFailed ? COMPUTER_HALTED : undefined,
+            );
+            if (screen && out.isError) screenFailed = true;
             first = false;
             outputs.push({
               type: "tool_result",
@@ -2676,6 +2750,9 @@ export class AgentRuntime implements RuntimePort {
               content: out.content,
               isError: out.isError,
               ...(out.searchResults ? { searchResults: out.searchResults } : {}),
+              // The API refuses a toolset action's result that doesn't repeat the family.
+              ...(call.toolset ? { toolset: call.toolset } : {}),
+              ...(out.images?.length ? { images: out.images } : {}),
             });
           }
           history.push({ role: "user", content: outputs });

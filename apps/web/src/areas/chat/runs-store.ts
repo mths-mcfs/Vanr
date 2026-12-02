@@ -15,6 +15,7 @@ const RUN_EVENTS = [
   "run.commentary",
   "run.tool_call",
   "run.tool_result",
+  "run.tool_terminal",
   "run.completed",
   "run.stopped",
   "run.idle",

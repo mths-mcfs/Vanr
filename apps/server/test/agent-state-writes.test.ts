@@ -15,6 +15,7 @@ const TABLES = [
   "memoryVersions",
   "instructionVersions",
   "agentEnvironments",
+  "agentCommandPolicies",
   "agentGrants",
   "approvalRules",
   "connections",
@@ -194,18 +195,36 @@ const WRITES: Record<string, How> = {
   "routes/memories.ts POST /messages/:messageId/feedback: update(memories)": {
     locked: "the lesson it just wrote through createMemory",
   },
+  "routes/runners.ts PUT /agents/:agentId/environment/approval: insert(agentCommandPolicies)": {
+    guarded: "the archived-agent guard",
+  },
+  "routes/runners.ts PUT /agents/:agentId/environment/cloud: insert(agentEnvironments)": {
+    guarded: "the archived-agent guard",
+  },
   "routes/runners.ts DELETE /runners/:runnerId: update(agents)": { ends: "takes a removed runner away" },
   "routes/runners.ts POST /runners/:runnerId/move-agents: update(agents)": {
     guarded: "moves only active agents",
   },
   "routes/runners.ts setAgentRunner: insert(agentEnvironments)": {
-    locked: "agent row lock, lending refused",
+    locked: "agent row lock, lending a runner or choosing the cloud refused",
   },
+  "routes/runners.ts setAgentRunner: update(agentEnvironments)": { ends: "only turns the cloud flag off" },
   "routes/runners.ts setAgentRunner: update(agents)": { locked: "agent row lock, lending refused" },
   "routes/runners.ts setStatus: insert(agentEnvironments)": { locked: "starting reads the agent FOR SHARE" },
   "runners/agent-tools.ts setEnvironment: insert(agentEnvironments)": { locked: "lockActiveAgent to start" },
   "runners/agent-tools.ts touch: update(agentEnvironments)": {
     books: "last use, from a tool runTool let through",
+  },
+  "runners/cloud-tools.ts setEnvironment: insert(agentEnvironments)": { locked: "lockActiveAgent to start" },
+  "runners/cloud.ts closeNow: update(agentEnvironments)": { ends: "pauses or deletes the cloud machine" },
+  "runners/cloud.ts closeSession: update(agentEnvironments)": {
+    books: "closes and charges a session's minutes",
+  },
+  "runners/cloud.ts endOp: update(agentEnvironments)": {
+    books: "the machine's last use, at the end of an op runTool let through",
+  },
+  "runners/cloud.ts withCloud: update(agentEnvironments)": {
+    books: "the machine and its session, from a tool runTool let through",
   },
   "runtime/runtime.ts notifyBudget: update(agents)": { books: "the month's budget notice" },
   "standing-rules.ts matchRule: update(approvalRules)": { books: "a rule's use counter" },

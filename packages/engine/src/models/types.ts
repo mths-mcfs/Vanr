@@ -14,9 +14,15 @@ export interface ToolSpec {
   /**
    * A tool with its own type in the API (the handler is still ours): the real provider sends only the
    * type and the name, which the model knows from training. `memory_20250818` is the memory tool (name
-   * `memory`).
+   * `memory`); `computer_toolset_20260801` is screen control (its actions arrive with `toolset: "computer"`).
    */
-  builtin?: "memory_20250818";
+  builtin?: "memory_20250818" | "computer_toolset_20260801";
+}
+
+/** An image in a tool's result (the screenshot), in base64. */
+export interface ToolImage {
+  mediaType: "image/png" | "image/jpeg";
+  data: string;
 }
 
 /** A search result the model can cite (the API's `search_result` block, with native citations). */
@@ -40,7 +46,14 @@ export interface Citation {
 
 export type ModelContent =
   | { type: "text"; text: string; citations?: Citation[] }
-  | { type: "tool_use"; id: string; name: string; input: unknown }
+  | {
+      type: "tool_use";
+      id: string;
+      name: string;
+      input: unknown;
+      /** An action of an API toolset (`computer`): `name` is the action. */
+      toolset?: string;
+    }
   | {
       type: "tool_result";
       toolUseId: string;
@@ -48,6 +61,10 @@ export type ModelContent =
       isError: boolean;
       /** Search results that go along with the text (the `search` tool). */
       searchResults?: SearchResultBlock[];
+      /** The result of a toolset action repeats the family (the API refuses it without). */
+      toolset?: string;
+      /** Images after the text (the screenshot). */
+      images?: ToolImage[];
     }
   | SearchResultBlock
   /** An image in the person's request (the screenshot behind a criterion's evidence), in base64. */

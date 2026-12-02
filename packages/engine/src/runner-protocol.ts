@@ -17,6 +17,8 @@ export const RUNNER_PROTOCOL = 2;
  * load, secrets bound to a site). A runner without it has no browser: the server does not send `browser.*`.
  */
 export const BROWSER_GUARD_FEATURE = "browser.guard.1";
+/** Runner that turns a job's `deny` into Claude Code's disallowed tools. One without it gets no job with `deny`. */
+export const JOB_DENY_FEATURE = "job.deny.1";
 export const HEARTBEAT_MS = 25_000;
 /** Cap on in-flight requests per runner; the rest waits for a slot on the server. */
 export const MAX_INFLIGHT = 8;
@@ -337,6 +339,10 @@ export const opArgs = {
     timeoutSeconds: z.number().int().min(1).max(3600).optional(),
     /** Without it, no network. */
     network: networkPolicy.optional(),
+    /** Live terminal: runs in a PTY of this size and streams the raw output. */
+    pty: z
+      .object({ cols: z.number().int().min(20).max(400), rows: z.number().int().min(5).max(200) })
+      .optional(),
   }),
   read: z.object({
     path: z.string().min(1).max(1024),
@@ -360,6 +366,8 @@ export const opArgs = {
     timeoutSeconds: z.number().int().min(10).max(86_400).optional(),
     /** Commands allowed without asking (the assignment's rules, e.g. `npm test *`). */
     allow: z.array(z.string().min(1).max(300)).max(100).optional(),
+    /** Command starts the agent's "deny" rules refuse; they win over `allow`. */
+    deny: z.array(z.string().min(1).max(300)).max(100).optional(),
     network: networkPolicy.optional(),
   }),
   /**

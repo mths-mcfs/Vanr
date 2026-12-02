@@ -41,6 +41,12 @@ export default {
   "card.why": "Por que o agente pede",
   "card.whyGate": "Por que precisa de você",
   "gate.destination_not_allowed": "O destino não está na lista dos permitidos.",
+  "commandPolicy.delete":
+    "O comando apaga ({what}). Uma exclusão que o leitor de comandos reconhece pede uma pessoa.",
+  "commandPolicy.opaque": "Não dá para saber o que o comando faz sem rodá-lo ({what}).",
+  "commandPolicy.rule": "Uma regra deste agente diz para perguntar.",
+  "commandPolicy.manual": "Este agente está na aprovação manual.",
+  "commandPolicy.unsandboxed": "O sandbox do runner está desligado: no Auto, todo comando pede uma pessoa.",
   "gate.irreversible": "O efeito não dá para desfazer.",
   "gate.policy": "O espaço de trabalho pede uma pessoa antes deste tipo de ação.",
   "gate.rule_of_two":

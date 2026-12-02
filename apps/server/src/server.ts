@@ -37,6 +37,7 @@ import { isTransfer, TRANSFER_IDLE_SECONDS } from "./routes/drive";
 import { expireUploads } from "./routes/drive-upload";
 import { hasPendingInvite, INVITE_COOKIE } from "./routes/invitations";
 import { dropAllLiveViews } from "./runners/browser-live";
+import { type ComputerProvider, cloudProviderFor } from "./runners/cloud-provider";
 import { RunnerHub, type RunnerSocketData } from "./runners/hub";
 import { revalidateInterventions } from "./runners/requests";
 import { runnerClose, runnerMessage, runnerOpen, runnerSocketData } from "./runners/socket";
@@ -89,6 +90,8 @@ interface StartOptions {
   runtime?: (port: RuntimePort) => RuntimePort;
   /** Tests: every agent uses this provider (scripted or simulated) in place of the lookup's. */
   modelProvider?: ModelProvider;
+  /** Tests: a fake cloud machine (the real one, E2B, is locked off until #180). */
+  cloud?: ComputerProvider;
   /** The runtime's sweep (waits, notifications, routines, the send queue, reminders); 0 turns the timer off. */
   tickEveryMs?: number;
 }
@@ -368,6 +371,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     ),
     sql: opts.sql ?? postgresGuardedConnector,
     runners: runnersHub,
+    cloud: opts.cloud ?? (await cloudProviderFor(effective)),
     // Push goes only to known push service hosts (push.ts), without redirects: it doesn't go through
     // guardedFetch, which would resolve DNS to check for a private network.
     push: webPushSender(await steps.loadVapid(effective), opts.fetchExternal ?? fetch),

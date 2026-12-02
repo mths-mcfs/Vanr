@@ -114,6 +114,32 @@ describe("activities from the steps (the activity contract)", () => {
     expect(running[0]?.ok).toBeUndefined();
   });
 
+  test("a command's terminal goes with its action, whole, with whether its start was dropped", () => {
+    const terminal = `\u001b[32m${"y".repeat(3000)}\u001b[0m\r\n`;
+    const acts = activitiesFromSteps("r1", [
+      { seq: 1, kind: "tool_call", at, data: { name: "execute_code", toolUseId: "t1" } },
+      {
+        seq: 2,
+        kind: "tool_result",
+        at,
+        data: { toolUseId: "t1", content: "ok", terminal, terminalCut: true },
+      },
+      { seq: 3, kind: "tool_call", at, data: { name: "execute_code", toolUseId: "t2" } },
+      {
+        seq: 4,
+        kind: "tool_result",
+        at,
+        data: { toolUseId: "t2", content: "ok", terminal: "", terminalCut: false },
+      },
+      { seq: 5, kind: "tool_call", at, data: { name: "search", toolUseId: "t3" } },
+      { seq: 6, kind: "tool_result", at, data: { toolUseId: "t3", content: "ok" } },
+    ]);
+    expect(acts[0]).toMatchObject({ terminal, terminalCut: true });
+    expect(acts[1]).toMatchObject({ terminal: "", terminalCut: false });
+    expect("terminal" in (acts[2] ?? {})).toBe(false);
+    expect("terminalCut" in (acts[2] ?? {})).toBe(false);
+  });
+
   test("a failed run ends in error", () => {
     const acts = activitiesFromSteps(
       "r1",

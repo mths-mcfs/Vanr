@@ -5,6 +5,7 @@
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
+import type { CommandSandbox } from "@vanr/runner/sandbox";
 import { eq } from "drizzle-orm";
 import type { AgentRow } from "../src/agents";
 import type { ChannelRow } from "../src/channels";
@@ -16,7 +17,25 @@ import { type RanTool, runTool, type ToolContext, type ToolDef } from "../src/ru
 import type { RunningServer } from "../src/server";
 import type { Person } from "./seed";
 
-const { agents, channels, channelMemberships, reversibleActions } = schema;
+const { agents, channels, channelMemberships, reversibleActions, runners } = schema;
+
+/**
+ * A test runner has no sandbox, and in Auto every command would ask a person: its sandbox is recorded as on, so
+ * the agent's commands run alone (deleting still asks, and a workspace that requires approval still asks).
+ */
+export async function recordSandboxOn(server: RunningServer, runnerId: string) {
+  await server.deps.db
+    .update(runners)
+    .set({ sandbox: { state: "on", engine: "bubblewrap", reason: null } })
+    .where(eq(runners.id, runnerId));
+}
+
+/** For a real runner: a sandbox that says "on" and runs the command as it came. */
+export const passThroughSandbox = (): CommandSandbox => ({
+  status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
+  wrap: async (input) => ({ command: input.command, blocked: () => [], release: () => {} }),
+  close: async () => {},
+});
 
 let n = 0;
 
@@ -146,7 +165,7 @@ export async function toolRun(
         });
         return message;
       },
-      toolOutput() {},
+      toolTerminal() {},
       ...over,
     };
   };

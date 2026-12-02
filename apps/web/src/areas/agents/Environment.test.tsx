@@ -32,6 +32,77 @@ describe("the agent's environment", () => {
     );
   });
 
+  test("command approval: a mode and a rule wait until saved, and a recognized delete always asks", async () => {
+    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    await screen.findByRole("radiogroup", { name: "When a person approves" });
+    expect(
+      screen.getByText(
+        "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
+      ),
+    ).toBeDefined();
+    await app.user.click(screen.getByRole("radio", { name: /Manual/ }));
+    await app.user.type(screen.getByRole("textbox", { name: "Starts with" }), "  npm test ");
+    await chooseOption(app, screen.getByRole("combobox", { name: "Then" }), "Allow");
+    await app.user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(screen.getByRole("list", { name: "Rules" }).textContent).toContain("npm test");
+    expect(app.server.runnerWork.commandPolicies.get("agt_scout")).toBeUndefined();
+    await app.user.click(screen.getByRole("button", { name: "Save approval" }));
+    expect(await screen.findByText("Command approval saved")).toBeDefined();
+    expect(app.server.runnerWork.commandPolicies.get("agt_scout")).toMatchObject({
+      mode: "manual",
+      rules: [{ kind: "command", prefix: "npm test", action: "allow" }],
+    });
+  });
+
+  test("on the cloud with screen control on, the approval says screen actions follow only the mode", async () => {
+    const server = newServer();
+    server.runnerWork.cloud.add("agt_scout");
+    server.runnerWork.sandboxSettings = {
+      available: true,
+      cloudIdleMinutes: 10,
+      cloudMonthlyMinutes: 600,
+      cloudScreen: true,
+      commandTimeoutSec: 60,
+      enabled: true,
+      minutesPerDay: 120,
+      network: "allowlist",
+      permittedDomains: [],
+      requireApproval: false,
+      screenAvailable: true,
+      timeoutCeilingSec: 600,
+    };
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    expect(await screen.findByText(/Screen control is on: clicks and typing/)).toBeDefined();
+    expect(
+      screen.queryAllByText(
+        "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
+      ),
+    ).toHaveLength(0);
+    // A folder rule says it is about the files the agent writes, not its commands.
+    expect(screen.getByText(/A folder rule applies only to the files the agent writes/)).toBeDefined();
+  });
+
+  test("the development server refuses a mode the product doesn't have", async () => {
+    const server = newServer();
+    const path = "/api/v1/workspaces/workspace_birchwood/agents/agt_scout/environment/approval";
+    const put = (mode: string) =>
+      server.fetch({ session: server.sessionFor("usr_ana") })(path, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode, rules: [] }),
+      });
+    expect((await put("skip")).status).toBe(400);
+    expect(server.runnerWork.commandPolicies.get("agt_scout")).toBeUndefined();
+    expect((await put("manual")).status).toBe(200);
+    expect(server.runnerWork.commandPolicies.get("agt_scout")?.mode).toBe("manual");
+  });
+
+  test("a member sees the command approval without changing it", async () => {
+    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByRole("radiogroup", { name: "When a person approves" });
+    expect(screen.queryAllByRole("button", { name: "Add rule" })).toHaveLength(0);
+  });
+
   test("secrets show by name; deleting one asks first", async () => {
     const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
     const secrets = await screen.findByRole("list", { name: "Secrets" });

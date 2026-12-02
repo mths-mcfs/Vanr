@@ -120,6 +120,7 @@
     "run.thinking",
     "run.tool_call",
     "run.tool_result",
+    "run.tool_terminal",
     "runner.access",
     "runner.agents_moved",
     "runner.deleted",

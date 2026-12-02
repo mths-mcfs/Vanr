@@ -25,7 +25,7 @@ import { type Answerer, doing, pairFake } from "./fake-runner";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
-import { seedAgent, toolRun } from "./tool-run";
+import { recordSandboxOn, seedAgent, toolRun } from "./tool-run";
 
 const {
   agentEnvironments,
@@ -80,6 +80,7 @@ async function setup() {
   const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
   const fake = await pairFake(server, ana, workspaceId, { answer: blocking, browser: true, open });
   await server.deps.db.update(agents).set({ environmentId: fake.runnerId }).where(eq(agents.id, lia.id));
+  await recordSandboxOn(server, fake.runnerId);
   const ask = async (tool: string, input: unknown, over: Partial<ToolContext> = {}) => {
     const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, lia.id));
     if (!agent) throw new Error("agent gone");

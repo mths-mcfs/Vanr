@@ -3,7 +3,7 @@
 // person taking the browser over). The answers follow the server's rules on who may do what. Never
 // part of the production build.
 import type * as T from "@vanr/contract";
-import { can } from "@vanr/contract";
+import { COMMAND_APPROVAL_MODES, can } from "@vanr/contract";
 import type { FakeAgentRow } from "./fake-agents.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
@@ -32,11 +32,17 @@ export class FakeRunners {
   secrets: (T.AgentSecret & { agentId: string })[] = [];
   domains: T.NetworkRequest[] = [];
   browser = new Map<string, T.AgentBrowserSettings>();
+  /** Each agent's command approval, by agent id: Auto with no rules when absent. */
+  commandPolicies = new Map<string, T.AgentCommandPolicy>();
   interventions: T.BrowserIntervention[] = [];
   /** The agents' browser steps, newest first. */
   browserLog: T.BrowserLogEntry[] = [];
   /** Agents whose browser was closed, in order. */
   readonly stopped: string[] = [];
+  /** Agents on the workspace's cloud computer instead of a runner. */
+  cloud = new Set<string>();
+  /** The workspace's sandbox settings; null answers as an installation without them. */
+  sandboxSettings: T.SandboxSettings | null = null;
 
   constructor(private readonly host: Host) {}
 
@@ -47,8 +53,11 @@ export class FakeRunners {
     this.secrets = [];
     this.domains = [];
     this.browser = new Map();
+    this.commandPolicies = new Map();
     this.interventions = [];
     this.browserLog = [];
+    this.cloud = new Set();
+    this.sandboxSettings = null;
   }
 
   seed(): void {
@@ -157,10 +166,24 @@ export class FakeRunners {
   }
 
   private targetOf(agentId: string): T.EnvironmentTarget | null {
+    if (this.cloud.has(agentId)) return { kind: "cloud", runnerId: null, name: null, online: true };
     const runnerId = this.targets.get(agentId) ?? null;
     const runner = this.runners.find((each) => each.id === runnerId);
     if (runner === undefined) return null;
     return { kind: "runner", runnerId: runner.id, name: runner.name, online: runner.online };
+  }
+
+  private commandPolicyOf(agentId: string): T.AgentCommandPolicy {
+    return (
+      this.commandPolicies.get(agentId) ?? {
+        mode: "auto",
+        rules: [],
+        workspaceRequires: false,
+        sandbox: this.targets.get(agentId) ? "on" : null,
+        updatedAt: null,
+        updatedBy: null,
+      }
+    );
   }
 
   private policyOf(agentId: string): T.AgentBrowserSettings {
@@ -354,6 +377,26 @@ export class FakeRunners {
       denyNetworkRequest: within((scope, params) => this.decide(scope, params, "denied")),
       deleteNetworkRequest: within((scope, params) => this.decide(scope, params, "removed")),
 
+      getAgentCommandPolicy: withAgent((_scope, agent) => reply(200, this.commandPolicyOf(agent.id))),
+      listSandboxSettings: within(() =>
+        this.sandboxSettings
+          ? reply(200, this.sandboxSettings)
+          : fail(404, "not_found", "No sandbox settings"),
+      ),
+      setAgentCommandPolicy: asEditor((scope, agent, params) => {
+        if (agent.archivedAt !== null) return fail(409, "agent.archived", "This agent was archived");
+        const mode = COMMAND_APPROVAL_MODES.find((each) => each === params.mode);
+        if (!mode) return fail(400, "invalid_request", "Unknown approval mode");
+        const next: T.AgentCommandPolicy = {
+          ...this.commandPolicyOf(agent.id),
+          mode,
+          rules: Array.isArray(params.rules) ? (params.rules as T.CommandRule[]) : [],
+          updatedAt: this.host.now().toISOString(),
+          updatedBy: scope.user.id,
+        };
+        this.commandPolicies.set(agent.id, next);
+        return reply(200, next);
+      }),
       getAgentBrowser: withAgent((_scope, agent) => reply(200, this.policyOf(agent.id))),
       setAgentBrowserPolicy: asEditor((_scope, agent, params) => {
         const sites = Array.isArray(params.sites) ? (params.sites as T.SiteRule[]) : [];

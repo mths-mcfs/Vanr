@@ -20,6 +20,7 @@ import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
 import type { PushSender } from "./push";
 import type { Hub } from "./realtime/hub";
+import type { ComputerProvider } from "./runners/cloud-provider";
 import type { RunnerHub } from "./runners/hub";
 import type { RunEnd, RunFence, RunLimits } from "./runtime/runtime";
 import type { ApprovalOutcome, RevisedApproval } from "./runtime/tools";
@@ -58,6 +59,8 @@ export interface AppDeps {
   sql: GuardedConnector;
   /** Paired runners connected now and the RPC with them. */
   runners: RunnerHub;
+  /** The cloud machine (locked off until #180; a fake one in tests); null = only paired runners. */
+  cloud: ComputerProvider | null;
   /** Web Push (VAPID): public key and encrypted sending. */
   push: PushSender;
   /** Agents: routing, runs and reminders, as the modules outside runtime/ see them. */

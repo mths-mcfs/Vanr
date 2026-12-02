@@ -84,7 +84,7 @@ export function toolRun(
     async postCard() {
       throw new Error("no cards in these tests");
     },
-    toolOutput() {},
+    toolTerminal() {},
     ...rest,
   };
   return { ctx, approvals, decisions, run: (tools, name, input) => runTool(ctx, tools, name, input) };
