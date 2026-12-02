@@ -1035,6 +1035,55 @@ describe("who may call", () => {
   );
 
   test(
+    "an admin dropped from an event made private after it was read neither edits nor deletes it",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const onlyBeto = [{ type: "person" as const, id: beto.user.id }];
+      const shared = [...onlyBeto, { type: "person" as const, id: ana.user.id }];
+      const review = await create(beto, workspaceId, {
+        title: "Review",
+        start: "2026-11-03T13:00:00Z",
+        end: "2026-11-03T14:00:00Z",
+        participants: shared,
+      });
+      const db = server.deps.db;
+      const real = db.transaction.bind(db);
+      // Beto drops Ana after her request read the event and before its write takes the lock.
+      const droppedBeforeTheLock = () => {
+        db.transaction = (async (...args: Parameters<typeof real>) => {
+          db.transaction = real;
+          await db
+            .update(schema.calendarEntries)
+            .set({ participants: onlyBeto })
+            .where(eq(schema.calendarEntries.id, review.id));
+          return real(...args);
+        }) as typeof real;
+      };
+      try {
+        droppedBeforeTheLock();
+        const edit = await call(ana, workspaceId, "PATCH", `/calendar/events/${review.id}`, {
+          title: "Admin title",
+        });
+        expect(edit.status).toBe(404);
+        await db
+          .update(schema.calendarEntries)
+          .set({ participants: shared })
+          .where(eq(schema.calendarEntries.id, review.id));
+        droppedBeforeTheLock();
+        expect((await call(ana, workspaceId, "DELETE", `/calendar/events/${review.id}`)).status).toBe(404);
+      } finally {
+        db.transaction = real;
+      }
+      const [row] = await db
+        .select()
+        .from(schema.calendarEntries)
+        .where(eq(schema.calendarEntries.id, review.id));
+      expect(row?.title).toBe("Review");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "deleting a whole series tells the people of every part it removes",
     async () => {
       const { workspaceId, ana, beto, caio } = await team();

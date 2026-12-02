@@ -1367,10 +1367,17 @@ async function push(deps: AppDeps, round: Round, token: string) {
       .where(pairWhere(l));
     return now?.frozen ?? true;
   };
-  /** After Vanr writes to the person's own Google event, its busy time is the one Google confirmed. */
-  const busyFrom = (saved: GoogleEvent) =>
+  /**
+   * After Vanr writes to the person's own Google event, its pair (Free mark included) and its busy time are the ones
+   * Google confirmed, under the round's lease: a round that lost it writes neither, a newer one may have read since.
+   */
+  const savedImport = (link: Pair, set: { hash: string; start: Date; seenAt?: Date }, saved: GoogleEvent) =>
     db.transaction(async (tx) => {
       await round.fence(tx);
+      await tx
+        .update(googleCalendarPairs)
+        .set({ ...set, free: saved.transparency === "transparent" })
+        .where(pairWhere(link));
       await keepBusy(deps, tx, conn, saved, conn.fullScanAt);
     });
   /** One occurrence in step: false once the round's writes ran out. */
@@ -1406,17 +1413,10 @@ async function push(deps: AppDeps, round: Round, token: string) {
             ? toGoogle(content, markerOf(conn), copyMark(conn, row.id, occurrence))
             : toGoogle(content, null),
         );
-        await db
-          .update(googleCalendarPairs)
-          .set({
-            hash,
-            start: new Date(e.start),
-            ...(seenAt ? { seenAt } : {}),
-            // Google may have marked it Free after the read: its Free mark and busy time follow what it saved.
-            ...(copy ? {} : { free: saved.transparency === "transparent" }),
-          })
-          .where(pairWhere(link));
-        if (!copy) await busyFrom(saved);
+        const set = { hash, start: new Date(e.start), ...(seenAt ? { seenAt } : {}) };
+        if (copy) await db.update(googleCalendarPairs).set(set).where(pairWhere(link));
+        // Google may have marked it Free after the read: its Free mark and busy time follow what it saved.
+        else await savedImport(link, set, saved);
       } catch (err) {
         // Deleted there midway: the pair leaves and the next round sends it again.
         if (!notThere(err)) throw err;

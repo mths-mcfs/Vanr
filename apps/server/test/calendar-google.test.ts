@@ -66,6 +66,8 @@ class FakeGoogle {
   deleteHolds: { reached: () => void; release: Promise<void> }[] = [];
   /** Hold the next patches, one each, until released (a change still on its way). */
   patchHolds: { reached: () => void; release: Promise<void> }[] = [];
+  /** Hold the answers of the next patches, already saved, one each, until released (a slow answer). */
+  patchReplyHolds: { reached: () => void; release: Promise<void> }[] = [];
   /** Every patch's body, in order. */
   patches: { id: string; body: Record<string, unknown> }[] = [];
   /** Hold the next reads of one event, one each, until released (Google slow to answer). */
@@ -92,6 +94,7 @@ class FakeGoogle {
     this.deleteHolds = [];
     this.getHolds = [];
     this.patchHolds = [];
+    this.patchReplyHolds = [];
     this.patches = [];
     this.onExchange = null;
   }
@@ -221,6 +224,11 @@ class FakeGoogle {
         this.patches.push({ id: e.id, body: JSON.parse(body) });
         this.edit(e.id, JSON.parse(body));
         const { seq: _, ...saved } = this.events.get(e.id) ?? e;
+        const hold = this.patchReplyHolds.shift();
+        if (hold) {
+          hold.reached();
+          await hold.release;
+        }
         return json(200, saved);
       }
       if (method === "DELETE") {
@@ -350,6 +358,22 @@ function holdNextPatch() {
     }),
   });
   return { atPatch, release };
+}
+
+/** Holds the answer of the next patch at Google, the change already saved: `atReply`, then `release`. */
+function holdNextPatchReply() {
+  let reached = () => {};
+  let release = () => {};
+  const atReply = new Promise<void>((r) => {
+    reached = r;
+  });
+  google.patchReplyHolds.push({
+    reached,
+    release: new Promise<void>((r) => {
+      release = r;
+    }),
+  });
+  return { atReply, release };
 }
 
 function holdNextGet() {
@@ -2303,6 +2327,41 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
     const free = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
     expect(free.content.split("\n")[0]).toContain("(2026-11-02T12:30:00.000Z)");
+  }, 60_000);
+
+  test("a round that lost its lease while Google answered its import patch writes neither the Free mark nor the busy time", async () => {
+    const { ana, workspaceId, w } = await team("ana-freelease@gmail.test");
+    const board = google.put({
+      summary: "Board",
+      start: { dateTime: hour(12, 0) },
+      end: { dateTime: hour(14, 0) },
+    });
+    await connect(ana, workspaceId);
+    const conn = await connection(workspaceId, ana.user.id);
+    const row = await entry(workspaceId, "Board");
+    const busy = () =>
+      server.deps.db
+        .select()
+        .from(schema.googleCalendarBusyTimes)
+        .where(eq(schema.googleCalendarBusyTimes.workspaceId, workspaceId));
+    const slow = holdNextPatchReply();
+    try {
+      // Google saves the rename while the event is busy, and its answer is slow.
+      await updateEvent(ana, w, row.id, { title: "Board (agenda)" });
+      await slow.atReply;
+      // Meanwhile the person marks it Free in Google, and past the lease another round reads that.
+      google.edit(board, { transparency: "transparent" });
+      skew += 3 * 60_000;
+      await syncGoogle(server.deps, conn.id);
+      expect(await marks(row.id)).toMatchObject({ free: true });
+      expect(await busy()).toHaveLength(0);
+    } finally {
+      slow.release();
+      skew = 0;
+    }
+    await settle();
+    expect(await marks(row.id)).toMatchObject({ free: true });
+    expect(await busy()).toHaveLength(0);
   }, 60_000);
 
   test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {

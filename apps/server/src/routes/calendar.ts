@@ -293,7 +293,9 @@ export async function editEvent(
     // A screen that saw a single event doesn't move or rewrite the series it became meanwhile.
     if (ifSingle && row.rule)
       throw new HttpError(409, "calendar.became_series", "The event became a series after you opened it");
-    // The right is checked again on the locked row: a participant removed meanwhile no longer edits.
+    // The right is checked again on the locked row: a participant removed meanwhile no longer edits, and an admin
+    // doesn't reach an event made private to others meanwhile.
+    if (!canSeeEvent(row, me)) throw notFound("Event not found");
     requireEditor(row, me);
     const timezone = patch.timezone ?? row.timezone;
     if (patch.rule) checkSeriesRule(patch.rule, timezone);
@@ -522,7 +524,9 @@ export async function deleteEvent(
   return historied(deps, me, async (tx) => {
     await lockFamily(tx, visible);
     const row = await lockedEvent(tx, visible);
-    // The right is checked again on the locked row: a participant removed meanwhile no longer edits.
+    // The right is checked again on the locked row: a participant removed meanwhile no longer edits, and an admin
+    // doesn't reach an event made private to others meanwhile.
+    if (!canSeeEvent(row, me)) throw notFound("Event not found");
     requireEditor(row, me);
     const series = ruleOf(row);
     // The parts "this and the following" made point to the original in seriesId: the family is the root and
