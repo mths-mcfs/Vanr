@@ -282,7 +282,8 @@ const readWikiPage = defineStored({
   input: z.object({ slug: z.string().min(1).max(120) }),
   async run(ctx, input) {
     const page = await domain(pageBySlug(ctx.deps.db, wikiViewer(ctx), input.slug));
-    await recordRead(ctx.deps, page.id, self(ctx));
+    // A private draft's read leaves no trace others see (the page's readers).
+    if (!ctx.draftFor) await recordRead(ctx.deps, page.id, self(ctx));
     const { comments, proposals } = await annotationsOf(ctx.deps.db, page);
     const open = comments.filter((c) => !c.parentId && c.status === "open");
     const pending = proposals.filter((p) => p.status === "pending").length;

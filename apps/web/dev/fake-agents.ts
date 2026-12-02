@@ -76,6 +76,8 @@ export class FakeAgents {
   delegations: (T.Team["delegations"][number] & { workspaceId: string })[] = [];
   /** The run the next skill draft says it came from a private channel. */
   privateRuns = new Set<string>();
+  /** Someone else's private drafts each agent is writing, by agent id: only how many. */
+  readonly privateDrafts = new Map<string, number>();
 
   constructor(private readonly host: Host) {}
 
@@ -86,6 +88,7 @@ export class FakeAgents {
     this.runs = [];
     this.delegations = [];
     this.privateRuns = new Set();
+    this.privateDrafts.clear();
   }
 
   seed(): void {
@@ -177,7 +180,7 @@ export class FakeAgents {
     let found = this.extras.get(agent.id);
     if (found === undefined) {
       found = {
-        channels: [{ id: "ch_general", autoAnswer: false }],
+        channels: [{ id: "ch_general", replyMode: "mention", draftFirst: false }],
         versions: [this.version(agent.id, 1, agent.instructions, "initial", null, "")],
         fallback: false,
         skills: new Map(),
@@ -427,7 +430,11 @@ export class FakeAgents {
         };
         this.host.agents().push(agent);
         const extra = this.extra(agent);
-        extra.channels = words(params.channelIds).map((id) => ({ id, autoAnswer: false }));
+        extra.channels = words(params.channelIds).map((id) => ({
+          id,
+          replyMode: "mention",
+          draftFirst: false,
+        }));
         for (const skill of this.skills) {
           if (skill.workspaceId === scope.workspaceId && skill.autoGrantNewAgents)
             extra.skills.set(skill.id, true);
@@ -436,6 +443,26 @@ export class FakeAgents {
       }),
 
       getAgent: withAgent((scope, agent) => reply(200, this.detail(agent, scope))),
+      getPrivateDrafts: asEditor((_scope, agent) =>
+        reply(200, { running: this.privateDrafts.get(agent.id) ?? 0 }),
+      ),
+      stopPrivateDrafts: asEditor((_scope, agent) => {
+        const stopped = this.privateDrafts.get(agent.id) ?? 0;
+        this.privateDrafts.delete(agent.id);
+        return reply(200, { stopped });
+      }),
+      // The whole list of channels with each one's reply mode, as the server replaces it.
+      setAgentChannels: asLiveEditor((_scope, agent, params) => {
+        const list = Array.isArray(params.channels) ? params.channels : [];
+        this.extra(agent).channels = list.map(
+          (each: { channelId: string; replyMode: T.ReplyMode; draftFirst?: boolean }) => ({
+            id: each.channelId,
+            replyMode: each.replyMode,
+            draftFirst: each.draftFirst ?? false,
+          }),
+        );
+        return reply(200, { channels: this.extra(agent).channels });
+      }),
 
       updateAgent: asEditor((scope, agent, params) => {
         if (agent.archivedAt !== null) return fail(409, "agent.archived", "This agent was archived");

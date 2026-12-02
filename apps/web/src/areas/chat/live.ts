@@ -1,8 +1,10 @@
 // An agent's runs in one conversation while they happen, built from the run events. Nothing here goes
 // to the server: the answer the run posts (`message.posted`) takes the place of the streamed text, and
-// the list of active runs (`listChannelActiveRuns`) is the truth whenever it is read again.
-import type { ActiveRun } from "@vanr/contract";
+// the list of active runs (`listChannelActiveRuns`) is the truth whenever it is read again. Whoever opens
+// the conversation mid-run starts from what that list says the run already did, and its plan.
+import type { ActiveRun, RunActivity, RunPlanStep } from "@vanr/contract";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
+import { PLAN_TOOL, planOf } from "@vanr/engine/work-state";
 
 /** A step of a live run: a note the agent made between tools, or a tool it called. */
 export type LiveStep =
@@ -46,6 +48,8 @@ export type LiveRun = {
   endedAt: number | null;
   /** The agent this run is asking right now, while a delegation is open. */
   consulting: string | null;
+  /** The agent's short plan (its last `update_plan`); null without one. */
+  plan: RunPlanStep[] | null;
 };
 
 /** The run events this file reads, by name, with the fields it reads. */
@@ -53,7 +57,13 @@ export type RunEvent =
   | { type: "run.status_changed"; status?: string; initiatedBy?: string | null; startedAt?: string }
   | { type: "run.text_delta"; text?: string; seq?: number }
   | { type: "run.commentary"; text?: string }
-  | { type: "run.tool_call"; tool?: string | null; toolUseId?: string; detail?: string | null }
+  | {
+      type: "run.tool_call";
+      tool?: string | null;
+      toolUseId?: string;
+      detail?: string | null;
+      input?: unknown;
+    }
   | { type: "run.tool_result"; toolUseId?: string; text?: string; isError?: boolean; tool?: string }
   | { type: "run.tool_terminal"; toolUseId?: string; offset?: number; chunk?: string }
   | { type: "run.completed"; messageId?: string | null }
@@ -85,7 +95,39 @@ function fresh(base: RunEventBase & { runId: string }, now: number): LiveRun {
     answerId: null,
     endedAt: null,
     consulting: null,
+    plan: null,
   };
+}
+
+/** The steps a run already took, from the activities the server saved: notes and tool calls. */
+export function stepsOf(activities: readonly RunActivity[]): LiveStep[] {
+  return activities.flatMap((activity): LiveStep[] => {
+    if (activity.kind === "thought" && activity.text)
+      return [{ kind: "note", key: `note-${activity.seq}`, text: activity.text }];
+    if ((activity.kind !== "action" && activity.kind !== "elicitation") || !activity.tool) return [];
+    const done = activity.ok !== undefined;
+    return [
+      {
+        kind: "tool",
+        key: activity.toolUseId ?? `seq-${activity.seq}`,
+        tool: activity.tool,
+        detail: activity.detail ?? null,
+        input: null,
+        output: done ? (activity.output ?? "") : null,
+        isError: activity.ok === false,
+        running: !done,
+        terminal:
+          activity.terminal === undefined
+            ? null
+            : {
+                text: activity.terminal,
+                end: activity.terminal.length,
+                from: 0,
+                cut: activity.terminalCut === true,
+              },
+      },
+    ];
+  });
 }
 
 function withRun(
@@ -158,6 +200,9 @@ export function applyRunEvent(
           ),
         }));
       const tool = event.tool;
+      // The plan is not a tool line: it replaces the plan shown above the lines.
+      if (tool === PLAN_TOOL)
+        return withRun(runs, at, now, (run) => ({ ...run, plan: planOf(event.input) ?? run.plan }));
       return withRun(runs, at, now, (run) =>
         run.steps.some((step) => step.key === id)
           ? run
@@ -234,8 +279,21 @@ export function reconcile(
   const listed = new Map(active.filter((run) => !ended.has(run.runId)).map((run) => [run.runId, run]));
   const kept = runs.flatMap((run): LiveRun[] => {
     const row = listed.get(run.runId);
-    if (row !== undefined)
-      return [{ ...run, status: row.status, initiatedBy: row.initiatedBy, threadId: row.threadId }];
+    if (row !== undefined) {
+      // Nothing heard since the list was read: its steps and plan are the latest (an event missed while
+      // offline is in them). Otherwise the events are newer, and the list only fills a line that has none.
+      const listWins = row.activities !== undefined && run.lastEventAt <= readAt;
+      return [
+        {
+          ...run,
+          status: row.status,
+          initiatedBy: row.initiatedBy,
+          threadId: row.threadId,
+          steps: listWins || run.steps.length === 0 ? stepsOf(row.activities ?? []) : run.steps,
+          plan: listWins ? (row.plan ?? null) : (run.plan ?? row.plan ?? null),
+        },
+      ];
+    }
     return run.endedAt !== null || run.lastEventAt > readAt ? [run] : [];
   });
   const known = new Set(runs.map((run) => run.runId));
@@ -250,6 +308,8 @@ export function reconcile(
         status: row.status,
         initiatedBy: row.initiatedBy,
         startedAt: Date.parse(row.startedAt),
+        steps: stepsOf(row.activities ?? []),
+        plan: row.plan ?? null,
       }),
     );
   return [...kept, ...added];

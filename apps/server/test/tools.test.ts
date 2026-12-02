@@ -137,6 +137,7 @@ describe("the tool registry", () => {
       "forget",
       "search",
       "react",
+      "update_plan",
       "schedule_reminder",
       "list_reminders",
       "delete_reminder",
@@ -165,6 +166,7 @@ describe("the tool registry", () => {
     };
     const conversation = [
       "react",
+      "update_plan",
       "delegate_to_agent",
       "post_message",
       "ask_user",
@@ -183,6 +185,7 @@ describe("the tool registry", () => {
       "forget",
       "search",
       "react",
+      "update_plan",
       "use_skill",
       "open_skill_file",
       "delegate_to_agent",

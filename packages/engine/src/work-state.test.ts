@@ -12,9 +12,13 @@ import {
   ISSUE_SESSION_STATES,
   issueSessionWorkState,
   jobWorkState,
+  PLAN_TOOL,
+  planFromSteps,
   planItemWorkState,
+  planOf,
   routineRunWorkState,
   runWorkState,
+  type StoredStep,
   WORK_STATE_VISUAL,
   WORK_STATES,
 } from "./work-state";
@@ -69,32 +73,117 @@ describe("work states", () => {
   });
 });
 
-describe("activities from the steps", () => {
+describe("activities from the steps (the activity contract)", () => {
   const at = "2026-10-22T10:00:00Z";
-  test("speech, tool with result, question and final answer", () => {
+  test("commentary before the tool, tool with result, question and answer, as the runtime stores them", () => {
     const acts = activitiesFromSteps("r1", [
-      { seq: 1, kind: "text", at, data: { text: "vou ver" } },
-      { seq: 2, kind: "tool_call", at, data: { name: "open_wiki_page", toolUseId: "t1" } },
-      { seq: 3, kind: "tool_result", at, data: { toolUseId: "t1", isError: false } },
-      { seq: 4, kind: "tool_call", at, data: { name: "ask_user", toolUseId: "t2" } },
-      { seq: 5, kind: "tool_result", at, data: { toolUseId: "t2" } },
-      { seq: 6, kind: "text", at, data: { text: "pronto" } },
+      {
+        seq: 1,
+        kind: "tool_call",
+        at,
+        data: {
+          name: "open_wiki_page",
+          toolUseId: "t1",
+          commentary: "vou ver",
+          input: { title: " Férias  2026 " },
+        },
+      },
+      {
+        seq: 2,
+        kind: "tool_result",
+        at,
+        data: { toolUseId: "t1", isError: false, content: "x".repeat(3000) },
+      },
+      { seq: 3, kind: "tool_call", at, data: { name: "ask_user", toolUseId: "t2" } },
+      { seq: 4, kind: "tool_result", at, data: { toolUseId: "t2" } },
+      { seq: 5, kind: "text", at, data: { text: "pronto" } },
     ]);
     expect(acts.map((a) => a.kind)).toEqual(["thought", "action", "elicitation", "response"]);
-    expect(acts[1]).toMatchObject({ tool: "open_wiki_page", ok: true });
+    expect(acts[0]).toMatchObject({ text: "vou ver" });
+    expect(acts[1]).toMatchObject({
+      tool: "open_wiki_page",
+      ok: true,
+      detail: "Férias 2026",
+      toolUseId: "t1",
+    });
+    expect(acts[1]?.output).toHaveLength(2000);
+    // A tool with no result yet is still running: no `ok`.
+    const running = activitiesFromSteps("r2", [
+      { seq: 1, kind: "tool_call", at, data: { name: "x", toolUseId: "a" } },
+    ]);
+    expect(running[0]?.ok).toBeUndefined();
   });
 
-  test("a failed run ends in error and the last speech does not become the answer", () => {
+  test("a command's terminal goes with its action, whole, with whether its start was dropped", () => {
+    const terminal = `\u001b[32m${"y".repeat(3000)}\u001b[0m\r\n`;
+    const acts = activitiesFromSteps("r1", [
+      { seq: 1, kind: "tool_call", at, data: { name: "execute_code", toolUseId: "t1" } },
+      {
+        seq: 2,
+        kind: "tool_result",
+        at,
+        data: { toolUseId: "t1", content: "ok", terminal, terminalCut: true },
+      },
+      { seq: 3, kind: "tool_call", at, data: { name: "execute_code", toolUseId: "t2" } },
+      {
+        seq: 4,
+        kind: "tool_result",
+        at,
+        data: { toolUseId: "t2", content: "ok", terminal: "", terminalCut: false },
+      },
+      { seq: 5, kind: "tool_call", at, data: { name: "search", toolUseId: "t3" } },
+      { seq: 6, kind: "tool_result", at, data: { toolUseId: "t3", content: "ok" } },
+    ]);
+    expect(acts[0]).toMatchObject({ terminal, terminalCut: true });
+    expect(acts[1]).toMatchObject({ terminal: "", terminalCut: false });
+    expect("terminal" in (acts[2] ?? {})).toBe(false);
+    expect("terminalCut" in (acts[2] ?? {})).toBe(false);
+  });
+
+  test("a failed run ends in error", () => {
     const acts = activitiesFromSteps(
       "r1",
       [
-        { seq: 1, kind: "text", at, data: { text: "tentando" } },
-        { seq: 2, kind: "tool_call", at, data: { name: "browser_navigate", toolUseId: "t1" } },
-        { seq: 3, kind: "tool_result", at, data: { toolUseId: "t1", isError: true } },
+        {
+          seq: 1,
+          kind: "tool_call",
+          at,
+          data: { name: "browser_navigate", toolUseId: "t1", commentary: "tentando" },
+        },
+        { seq: 2, kind: "tool_result", at, data: { toolUseId: "t1", isError: true } },
       ],
       true,
     );
     expect(acts.map((a) => a.kind)).toEqual(["thought", "action", "error"]);
     expect(acts[1]?.ok).toBe(false);
+  });
+
+  test("plan: the last update_plan holds, out of the activity list; junk in the input doesn't break it", () => {
+    const steps: StoredStep[] = [
+      {
+        seq: 1,
+        kind: "tool_call",
+        at,
+        data: { name: PLAN_TOOL, input: { steps: [{ text: "a", status: "pending" }] } },
+      },
+      {
+        seq: 2,
+        kind: "tool_call",
+        at,
+        data: {
+          name: PLAN_TOOL,
+          input: {
+            steps: [{ text: " ler ", status: "done" }, { text: "escrever", status: "??" }, { text: "" }, 7],
+          },
+        },
+      },
+    ];
+    expect(activitiesFromSteps("r", steps)).toEqual([]);
+    expect(planFromSteps(steps)).toEqual([
+      { text: "ler", status: "done" },
+      { text: "escrever", status: "pending" },
+    ]);
+    expect(planFromSteps([])).toBeNull();
+    expect(planOf({ steps: "não" })).toBeNull();
   });
 });

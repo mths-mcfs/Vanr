@@ -61,6 +61,20 @@ const EXTRAS: Record<string, string> = {
   testRoutine:
     "a test run of a routine, writes recorded as what they would do (P29); the route came after the table",
   replayRoutineRun: "runs a routine again with a run's payload (P29); the route came after the table",
+  editMessage:
+    "edits one's own message without calling the agent again (P34); the route came after the table",
+  deleteMessage: "deletes a message and leaves its mark (P34); the route came after the table",
+  steerMessage: "sends a queued message into the live run now (P34); the route came after the table",
+  muteThreadAgent: "mutes an agent in a thread (P34); the route came after the table",
+  unmuteThreadAgent: "unmutes an agent in a thread (P34); the route came after the table",
+  recapChannel: "a recap of a channel or thread with its sources (P34); the route came after the table",
+  listChannelDrafts: "the agent's drafts only the requester sees (P34); the route came after the table",
+  postDraft: "posts an agent's draft as its message (P34); the route came after the table",
+  discardDraft: "discards an agent's draft (P34); the route came after the table",
+  getPrivateDrafts:
+    "how many private drafts an agent writes for others, for its owner and admins (P34, A27); after the table",
+  stopPrivateDrafts:
+    "stops an agent's private drafts for others without showing them (P34, A27); after the table",
 };
 
 const rows: Row[] = table.methods;

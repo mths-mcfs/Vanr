@@ -1,5 +1,5 @@
 {
-  "id": "040cf2e5-69d4-4577-be4c-cdecec5a91f7",
+  "id": "570be0bd-0cd6-4b61-a66f-737ae6030c2f",
   "prevId": "272cd936-8720-492d-8f6c-d77085dfdc29",
   "version": "7",
   "dialect": "postgresql",
@@ -1021,6 +1021,12 @@
         },
         "debate_id": {
           "name": "debate_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "draft_for_user_id": {
+          "name": "draft_for_user_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -4295,6 +4301,162 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.agent_drafts": {
+      "name": "agent_drafts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "workspace_id": {
+          "name": "workspace_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "channel_id": {
+          "name": "channel_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "thread_id": {
+          "name": "thread_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "for_user_id": {
+          "name": "for_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "body": {
+          "name": "body",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "meta": {
+          "name": "meta",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "message_id": {
+          "name": "message_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "decided_at": {
+          "name": "decided_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "agent_drafts_for_idx": {
+          "name": "agent_drafts_for_idx",
+          "columns": [
+            {
+              "expression": "for_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "channel_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_drafts_run_idx": {
+          "name": "agent_drafts_run_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "agent_drafts_workspace_id_workspaces_id_fk": {
+          "name": "agent_drafts_workspace_id_workspaces_id_fk",
+          "tableFrom": "agent_drafts",
+          "tableTo": "workspaces",
+          "columnsFrom": ["workspace_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "agent_drafts_channel_id_channels_id_fk": {
+          "name": "agent_drafts_channel_id_channels_id_fk",
+          "tableFrom": "agent_drafts",
+          "tableTo": "channels",
+          "columnsFrom": ["channel_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.channel_memberships": {
       "name": "channel_memberships",
       "schema": "",
@@ -4319,6 +4481,20 @@
         },
         "auto_answer": {
           "name": "auto_answer",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "reply_mode": {
+          "name": "reply_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'mention'"
+        },
+        "draft_first": {
+          "name": "draft_first",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
@@ -4710,6 +4886,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "deleted_by": {
+          "name": "deleted_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "effects_pending": {
           "name": "effects_pending",
           "type": "boolean",
@@ -5016,6 +5204,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "muted_agent_ids": {
+          "name": "muted_agent_ids",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
         },
         "first_reply_at": {
           "name": "first_reply_at",
@@ -10759,77 +10954,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.agent_command_policies": {
-      "name": "agent_command_policies",
-      "schema": "",
-      "columns": {
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "mode": {
-          "name": "mode",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'auto'"
-        },
-        "rules": {
-          "name": "rules",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "updated_by": {
-          "name": "updated_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "agent_command_policies_agent_id_agents_id_fk": {
-          "name": "agent_command_policies_agent_id_agents_id_fk",
-          "tableFrom": "agent_command_policies",
-          "tableTo": "agents",
-          "columnsFrom": ["agent_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "agent_command_policies_workspace_id_workspaces_id_fk": {
-          "name": "agent_command_policies_workspace_id_workspaces_id_fk",
-          "tableFrom": "agent_command_policies",
-          "tableTo": "workspaces",
-          "columnsFrom": ["workspace_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.agent_environments": {
       "name": "agent_environments",
       "schema": "",
@@ -10856,43 +10980,6 @@
         "last_used_at": {
           "name": "last_used_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cloud": {
-          "name": "cloud",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "cloud_sandbox_id": {
-          "name": "cloud_sandbox_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cloud_since": {
-          "name": "cloud_since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cloud_seen_at": {
-          "name": "cloud_seen_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "monthly_minutes": {
-          "name": "monthly_minutes",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "stopped_by": {
-          "name": "stopped_by",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -11323,90 +11410,6 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.cloud_usage": {
-      "name": "cloud_usage",
-      "schema": "",
-      "columns": {
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "seconds": {
-          "name": "seconds",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        }
-      },
-      "indexes": {
-        "cloud_usage_workspace_day": {
-          "name": "cloud_usage_workspace_day",
-          "columns": [
-            {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "day",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "cloud_usage_agent_id_agents_id_fk": {
-          "name": "cloud_usage_agent_id_agents_id_fk",
-          "tableFrom": "cloud_usage",
-          "tableTo": "agents",
-          "columnsFrom": ["agent_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "cloud_usage_workspace_id_workspaces_id_fk": {
-          "name": "cloud_usage_workspace_id_workspaces_id_fk",
-          "tableFrom": "cloud_usage",
-          "tableTo": "workspaces",
-          "columnsFrom": ["workspace_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "cloud_usage_agent_id_day_pk": {
-          "name": "cloud_usage_agent_id_day_pk",
-          "columns": ["agent_id", "day"]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -12429,27 +12432,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": 120
-        },
-        "cloud_idle_minutes": {
-          "name": "cloud_idle_minutes",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 10
-        },
-        "cloud_monthly_minutes": {
-          "name": "cloud_monthly_minutes",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 600
-        },
-        "cloud_screen": {
-          "name": "cloud_screen",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "command_timeout_sec": {
           "name": "command_timeout_sec",

@@ -36,6 +36,8 @@ import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, 
 import { log } from "../logger";
 import {
   byClientId,
+  deleteMessage,
+  editMessage,
   ensureThread,
   hydrate,
   listMessages,
@@ -134,7 +136,7 @@ async function directoryOf(db: Db, workspaceId: string, channelId: string): Prom
     .select({
       type: channelMemberships.memberType,
       id: channelMemberships.memberId,
-      autoAnswer: channelMemberships.autoAnswer,
+      replyMode: channelMemberships.replyMode,
       name: users.name,
       handle: members.handle,
     })
@@ -162,13 +164,13 @@ async function directoryOf(db: Db, workspaceId: string, channelId: string): Prom
           id: r.id,
           name: agentInfo.get(r.id)?.name ?? "",
           handle: agentInfo.get(r.id)?.handle ?? null,
-          autoAnswer: r.autoAnswer,
+          replyMode: r.replyMode,
         },
   );
 }
 
 /** The pins with their messages, hydrated in one pass, in the order given. */
-async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[]): Promise<MessagePin[]> {
+async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[], viewerId: string): Promise<MessagePin[]> {
   if (rows.length === 0) return [];
   const found = await db
     .select()
@@ -179,7 +181,7 @@ async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[]): Promise<Messa
         rows.map((r) => r.messageId),
       ),
     );
-  const byId = new Map((await hydrate(db, found)).map((m) => [m.id, m]));
+  const byId = new Map((await hydrate(db, found, false, viewerId)).map((m) => [m.id, m]));
   return rows.flatMap((row) => {
     const message = byId.get(row.messageId);
     if (!message) return [];
@@ -221,7 +223,26 @@ async function reactableMessage(c: Ctx, messageId: string) {
   const row = await readableMessage(c, messageId);
   if (!(await isChannelMember(c.get("deps").db, row.channelId, { type: "person", id: me.userId })))
     throw forbidden("Join the channel to react");
+  if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
   return row;
+}
+
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/**
+ * A write on a message (a reaction, a pin) only while it isn't deleted: the row lock orders it against a delete,
+ * which clears reactions and pins in its own transaction, so neither can land on a deleted message.
+ */
+async function onLiveMessage<T>(db: Db, messageId: string, write: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    const [live] = await tx
+      .select({ id: messages.id })
+      .from(messages)
+      .where(and(eq(messages.id, messageId), isNull(messages.deletedAt)))
+      .for("update");
+    if (!live) throw conflict("message.deleted", "This message was deleted");
+    return write(tx);
+  });
 }
 
 async function reactionsOf(db: Db, messageId: string): Promise<ReactionCount[]> {
@@ -577,7 +598,7 @@ export function registerChat(app: Hono<AppEnv>) {
       if (root && root.channelId === channel.id && root.threadId === null) rows.unshift(root);
     }
     // Private history: no cache keeps it for another session of the same browser.
-    return c.json({ messages: await hydrate(db, rows, seesSpend(me)) }, 200, {
+    return c.json({ messages: await hydrate(db, rows, seesSpend(me), me.userId) }, 200, {
       "cache-control": "private, no-store",
     });
   });
@@ -594,6 +615,8 @@ export function registerChat(app: Hono<AppEnv>) {
         replyTo: z.string().min(1).max(64).optional(),
         attachments: z.array(z.string().min(1).max(64)).max(10).optional(),
         spawnsThread: z.boolean().optional(),
+        /** With the agent at work in this conversation: `now` joins the run, `queue` waits for its end. */
+        delivery: z.enum(["now", "queue"]).optional(),
       }),
     );
     const body = input.body.trim();
@@ -610,7 +633,12 @@ export function registerChat(app: Hono<AppEnv>) {
     const then: PostEffects = async (message) => {
       if (!isMember) await joinChannel(deps.db, channel.id, me.userId);
       try {
-        await deps.runtime.onPersonMessage({ workspaceId: me.workspaceId, channel, message });
+        await deps.runtime.onPersonMessage({
+          workspaceId: me.workspaceId,
+          channel,
+          message,
+          delivery: input.delivery ?? "now",
+        });
         return true;
       } catch (err) {
         log.error("runtime.route_failed", { messageId: message.id, err });
@@ -648,6 +676,30 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.json(message, created ? 201 : 200);
   });
 
+  app.patch(`${WORKSPACE}/messages/:messageId`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await readableMessage(c, param(c, "messageId"));
+    const input = await readJson(c, z.object({ body: z.string().max(MAX_BODY) }).strict());
+    return c.json(await editMessage(deps, me, row, input.body));
+  });
+
+  app.delete(`${WORKSPACE}/messages/:messageId`, async (c) => {
+    const me = requireMember(c);
+    const row = await readableMessage(c, param(c, "messageId"));
+    await deleteMessage(c.get("deps"), me, row);
+    return c.body(null, 204);
+  });
+
+  // A message that waited for the run's end (delivery "queue") joins it now. Only its author.
+  app.post(`${WORKSPACE}/messages/:messageId/steer`, async (c) => {
+    const me = requireMember(c);
+    const row = await readableMessage(c, param(c, "messageId"));
+    if (row.authorKind !== "person" || row.authorId !== me.userId)
+      throw forbidden("Only who wrote the message can send it now");
+    return c.json({ steered: await c.get("deps").runtime.steerNow(row.id) });
+  });
+
   app.get(`${WORKSPACE}/messages/:messageId/reactions`, async (c) => {
     const row = await readableMessage(c, param(c, "messageId"));
     return c.json({ reactions: await reactionsOf(c.get("deps").db, row.id) });
@@ -667,11 +719,13 @@ export function registerChat(app: Hono<AppEnv>) {
     const row = await reactableMessage(c, param(c, "messageId"));
     const input = await readJson(c, z.object({ reaction }));
     const { db } = c.get("deps");
-    const added = await db
-      .insert(emojiReactions)
-      .values({ messageId: row.id, reaction: input.reaction, actorType: "person", actorId: me.userId })
-      .onConflictDoNothing()
-      .returning({ messageId: emojiReactions.messageId });
+    const added = await onLiveMessage(db, row.id, (tx) =>
+      tx
+        .insert(emojiReactions)
+        .values({ messageId: row.id, reaction: input.reaction, actorType: "person", actorId: me.userId })
+        .onConflictDoNothing()
+        .returning({ messageId: emojiReactions.messageId }),
+    );
     const reactions = await reactionsOf(db, row.id);
     publishReactions(c, row, reactions);
     if (added.length) {
@@ -803,7 +857,7 @@ export function registerChat(app: Hono<AppEnv>) {
       .from(pins)
       .where(eq(pins.channelId, channel.id))
       .orderBy(sql`${pins.pinnedAt} desc`);
-    return c.json({ pins: await pinsOf(db, rows) }, 200, { "cache-control": "private, no-store" });
+    return c.json({ pins: await pinsOf(db, rows, me.userId) }, 200, { "cache-control": "private, no-store" });
   });
 
   app.post(`${WORKSPACE}/channels/:channelId/pinned-messages/:messageId`, async (c) => {
@@ -816,16 +870,19 @@ export function registerChat(app: Hono<AppEnv>) {
     });
     const row = await messageInWorkspace(db, me.workspaceId, param(c, "messageId"));
     if (!row || row.channelId !== channel.id) throw notFound("Message not found");
-    await db
-      .insert(pins)
-      .values({ channelId: channel.id, messageId: row.id, pinnedBy: me.userId })
-      .onConflictDoNothing();
+    if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
+    await onLiveMessage(db, row.id, (tx) =>
+      tx
+        .insert(pins)
+        .values({ channelId: channel.id, messageId: row.id, pinnedBy: me.userId })
+        .onConflictDoNothing(),
+    );
     const [pin] = await db
       .select()
       .from(pins)
       .where(and(eq(pins.channelId, channel.id), eq(pins.messageId, row.id)));
     if (!pin) throw notFound("Pin not found");
-    const [shown] = await pinsOf(db, [pin]);
+    const [shown] = await pinsOf(db, [pin], me.userId);
     if (!shown) throw notFound("Message not found");
     return c.json(shown);
   });

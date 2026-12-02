@@ -112,6 +112,7 @@ const CHANNEL_QUERIES = [
   "listChannelActiveRuns",
   "listChannelMembers",
   "listChannelPinnedMessages",
+  "listChannelDrafts",
 ] as const;
 
 /**

@@ -10,21 +10,26 @@ import type {
   ReactionCount,
   ReplyRef,
 } from "@vanr/contract";
+import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { parseMentions } from "@vanr/engine/text";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
-import type { ChannelRow } from "./channels";
-import type { AppDeps } from "./context";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { type ChannelRow, writableChannel } from "./channels";
+import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
-import { badRequest } from "./http";
+import { badRequest, conflict, forbidden } from "./http";
+import { log } from "./logger";
+import { publishNotifications } from "./notifications";
 import { notifyForMessage } from "./notify-sources";
-import { reindex } from "./search-index";
+import { publishedDraftRuns } from "./run-access";
+import { reindex, unindex } from "./search-index";
 import { publishThread } from "./threads";
 
 const {
   messages,
   emojiReactions,
+  pins,
   members,
   users,
   threads,
@@ -115,6 +120,7 @@ export function toMessage(row: MessageRow, extras: MessageExtras = {}): Message 
     author: { type: row.authorKind, id: row.authorId },
     body: shownBody(row),
     createdAt: row.createdAt.toISOString(),
+    deletedAt: row.deletedAt?.toISOString() ?? null,
     editedAt: row.editedAt?.toISOString() ?? null,
     meta: retracted ? retractedMeta(metaOf(row)) : metaOf(row),
     reactions: extras.reactions ?? [],
@@ -227,6 +233,26 @@ export async function actionsFor(db: Db, messageIds: string[]): Promise<Map<stri
   return out;
 }
 
+/**
+ * Of these runs, the draft runs still closed to everyone but their requester (`publishedDraftRuns`): run → requester.
+ * No message, step or receipt names one.
+ */
+async function closedDraftRuns(db: Db, ids: string[]): Promise<Map<string, string | null>> {
+  const runIds = [...new Set(ids)];
+  if (runIds.length === 0) return new Map();
+  const rows = await db
+    .select({ id: schema.runs.id, requester: schema.runs.draftForUserId })
+    .from(schema.runs)
+    .where(
+      and(
+        inArray(schema.runs.id, runIds),
+        isNotNull(schema.runs.draftForUserId),
+        notInArray(schema.runs.id, publishedDraftRuns(db)),
+      ),
+    );
+  return new Map(rows.map((r) => [r.id, r.requester]));
+}
+
 /** Receipts: agents that saw it (routed), claimed it, handled it or could not answer. */
 export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<string, MessageReceipts>> {
   const out = new Map<string, MessageReceipts>();
@@ -236,6 +262,22 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
     .from(messageDispatches)
     .where(inArray(messageDispatches.messageId, messageIds))
     .orderBy(asc(messageDispatches.at));
+  // A draft run's outcome is the requester's until its drafts are posted, and stays theirs after a discard: its
+  // id and "answered" would tell everyone a hidden run exists and what it did.
+  const hidden = await closedDraftRuns(
+    db,
+    rows.flatMap((r) => (r.state === "handled" && r.runId ? [r.runId] : [])),
+  );
+  const authors = new Map(
+    hidden.size === 0
+      ? []
+      : (
+          await db
+            .select({ id: messages.id, authorId: messages.authorId })
+            .from(messages)
+            .where(inArray(messages.id, messageIds))
+        ).map((m) => [m.id, m.authorId]),
+  );
   for (const r of rows) {
     const rec = out.get(r.messageId) ?? noReceipts();
     out.set(r.messageId, rec);
@@ -244,9 +286,18 @@ export async function receiptsFor(db: Db, messageIds: string[]): Promise<Map<str
       continue;
     }
     rec.viewedBy.push(r.agentId);
-    if (r.state === "claimed" || r.state === "handled") rec.claimedBy.push(r.agentId);
-    if (r.state === "handled" && r.runId && r.status) {
-      rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
+    if (r.state === "queued") rec.queuedBy = [...(rec.queuedBy ?? []), r.agentId];
+    if (r.state === "claimed") rec.claimedBy.push(r.agentId);
+    if (r.state !== "handled") continue;
+    const requester = r.runId ? hidden.get(r.runId) : undefined;
+    if (requester === undefined) {
+      rec.claimedBy.push(r.agentId);
+      if (r.runId && r.status) rec.handled.push({ agentId: r.agentId, runId: r.runId, status: r.status });
+    } else if (authors.get(r.messageId) !== requester && r.status === "failed") {
+      // Someone else's message, held behind a private draft, was cut: they learn that, not the run. The requester's
+      // own has its draft card, and a "stop" that stopped the run asked for nothing; nobody reads the agent as
+      // still working.
+      rec.interruptedBy = [...(rec.interruptedBy ?? []), r.agentId];
     }
   }
   return out;
@@ -265,27 +316,91 @@ async function goneFiles(db: Db, rows: MessageRow[]): Promise<Set<string>> {
   return ids;
 }
 
-/** Of the messages these rows quote, the ones retracted since: their excerpt no longer shows. */
+/** Of the messages these rows quote, the ones retracted or deleted since: their excerpt no longer shows. */
 async function retractedQuotes(db: Db, rows: MessageRow[]): Promise<Set<string>> {
   const quoted = [...new Set(rows.flatMap((r) => metaOf(r).replyTo?.messageId ?? []))];
   if (quoted.length === 0) return new Set();
   const found = await db
     .select({ id: messages.id })
     .from(messages)
-    .where(and(inArray(messages.id, quoted), sql`${messages.meta} -> 'retracted' is not null`));
+    .where(
+      and(
+        inArray(messages.id, quoted),
+        or(sql`${messages.meta} -> 'retracted' is not null`, isNotNull(messages.deletedAt)),
+      ),
+    );
   return new Set(found.map((r) => r.id));
 }
 
+/**
+ * Where a retracted or deleted post's text was copied, it goes in that change's commit: the excerpt of its notices
+ * and the summary of the routine run it answered. Bringing the post back doesn't bring them back. Returns the
+ * notices to send again.
+ */
+export async function forgetMessageText(q: Db | Tx, msg: { id: string; workspaceId: string }) {
+  await q
+    .update(schema.routineExecutions)
+    .set({ summary: null })
+    .where(eq(schema.routineExecutions.messageId, msg.id));
+  // A run started from it summed it up in its title.
+  await q.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
+  return q
+    .update(schema.notifications)
+    .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
+    .where(
+      and(
+        eq(schema.notifications.workspaceId, msg.workspaceId),
+        sql`${schema.notifications.source} ->> 'messageId' = ${msg.id}`,
+      ),
+    )
+    .returning();
+}
+
+/**
+ * The message again, as it is now, and the messages of its channel that quote it: a retracted or deleted post's
+ * excerpt goes from their quote too, and a redone one comes back. A thread root also tells its thread changed: a
+ * top-level root goes out with no `threadId`, and the thread lists that show its opening text read it again.
+ */
+export async function republishMessage(deps: AppDeps, messageId: string) {
+  const [row] = await deps.db.select().from(messages).where(eq(messages.id, messageId));
+  if (!row) return;
+  const quoting = await deps.db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.channelId, row.channelId),
+        sql`${messages.meta} -> 'replyTo' ->> 'messageId' = ${messageId}`,
+      ),
+    );
+  for (const message of await hydrate(deps.db, [row, ...quoting]))
+    deps.hub.toChannel(row.channelId, { type: "message.posted", message });
+  await publishThread(deps, row.id);
+}
+
 /** Messages in the API format, with reactions, memories and receipts; their tokens only for `seesSpend`. */
-export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Promise<Message[]> {
+/**
+ * `viewerId`: who reads. A posted draft whose run is still closed names the run only to its requester (who can open
+ * it); everyone else, and every shared read, gets no run.
+ */
+export async function hydrate(
+  db: Db,
+  rows: MessageRow[],
+  seesSpend = false,
+  viewerId: string | null = null,
+): Promise<Message[]> {
   const ids = rows.map((r) => r.id);
-  const [reactions, mems, receipts, actions, gone, unquoted] = await Promise.all([
+  const [reactions, mems, receipts, actions, gone, unquoted, closed] = await Promise.all([
     reactionsFor(db, ids),
     memoriesFor(db, ids),
     receiptsFor(db, ids),
     actionsFor(db, ids),
     goneFiles(db, rows),
     retractedQuotes(db, rows),
+    closedDraftRuns(
+      db,
+      rows.flatMap((r) => (r.runId ? [r.runId] : [])),
+    ),
   ]);
   return rows.map((r) => {
     let message = toMessage(r, {
@@ -295,6 +410,10 @@ export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Pr
       actions: actions.get(r.id),
       seesSpend,
     });
+    // A posted draft whose run is still closed (a sibling draft pending, discarded or edited) names it only to its
+    // requester.
+    if (message.runId && closed.has(message.runId) && closed.get(message.runId) !== viewerId)
+      message = { ...message, runId: null };
     const quote = message.meta.replyTo;
     if (quote && unquoted.has(quote.messageId))
       message = { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
@@ -307,8 +426,8 @@ export async function hydrate(db: Db, rows: MessageRow[], seesSpend = false): Pr
   });
 }
 
-export async function hydrateOne(db: Db, row: MessageRow): Promise<Message> {
-  const [message] = await hydrate(db, [row]);
+export async function hydrateOne(db: Db, row: MessageRow, viewerId: string | null = null): Promise<Message> {
+  const [message] = await hydrate(db, [row], false, viewerId);
   if (!message) throw new Error("hydrate returned nothing");
   return message;
 }
@@ -365,6 +484,13 @@ export interface PostMessageInput {
   usage?: MessageRow["usage"];
   /** The caller's part of the post (a person's join and routing): see `PostEffects`. */
   then?: PostEffects;
+  /**
+   * Checked in the insert's transaction, before the row goes in: it throws to refuse the post (a draft
+   * discarded meanwhile). A resend of a message already written doesn't run it.
+   */
+  guard?: (tx: Tx) => Promise<void>;
+  /** Written in the insert's transaction, after the row: what points at the message exists with it or not at all. */
+  linked?: (tx: Tx, row: MessageRow) => Promise<void>;
   /** Outside text (a connector's result): an `@name` in it is neither a mention nor a notice. */
   mentions?: boolean;
 }
@@ -400,33 +526,10 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
   const meta: MessageMeta = { ...(input.meta ?? {}) };
   if (input.replyTo) meta.replyTo = await replyRef(db, workspaceId, channel.id, input.replyTo);
 
-  const handles = input.mentions === false ? [] : parseMentions(input.body);
-  const agentMentionIds = handles.length
-    ? (
-        await db
-          .select({ id: agents.id })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.workspaceId, workspaceId),
-              inArray(agents.handle, handles),
-              isNull(agents.archivedAt),
-            ),
-          )
-      )
-        .map((r) => r.id)
-        .filter((id) => !(author.type === "agent" && id === author.id))
-    : [];
-  const mentionedUserIds = handles.length
-    ? (
-        await db
-          .select({ userId: members.userId })
-          .from(members)
-          .where(and(eq(members.workspaceId, workspaceId), inArray(members.handle, handles)))
-      )
-        .map((r) => r.userId)
-        .filter((id) => !(author.type === "person" && id === author.id))
-    : [];
+  const { agentMentionIds, mentionedUserIds } =
+    input.mentions === false
+      ? { agentMentionIds: [], mentionedUserIds: [] }
+      : await mentionsOf(db, workspaceId, input.body, author);
 
   let row: MessageRow;
   try {
@@ -454,14 +557,18 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
       return inserted;
     };
     const thread = root;
+    const { guard, linked } = input;
     // A reply's count on the root goes in with the reply: the one effect that isn't safe to run twice.
-    row = thread
-      ? await db.transaction(async (tx) => {
-          const inserted = await insert(tx);
-          await countReply(tx, thread, deps.now());
-          return inserted;
-        })
-      : await insert(db);
+    row =
+      thread || guard || linked
+        ? await db.transaction(async (tx) => {
+            await guard?.(tx);
+            const inserted = await insert(tx);
+            await linked?.(tx, inserted);
+            if (thread) await countReply(tx, thread, deps.now());
+            return inserted;
+          })
+        : await insert(db);
   } catch (err) {
     // Two sends of the same clientId at once: the unique index picks one and the other returns it.
     if (input.clientId && isUniqueViolation(err)) {
@@ -470,13 +577,60 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
     }
     throw err;
   }
-  const message = toMessage(row);
-  await settlePost(deps, row, message, channel, root, input.then);
-  return { message, created: true };
+  // The answer is what went out: a quote whose message was deleted meanwhile is blank in it too.
+  const settled = await settlePost(deps, row, channel, root, input.then);
+  return { message: settled ?? toMessage(row), created: true };
+}
+
+/** How long an agent's post may stay unsettled before a tick runs its effects (one settling now isn't raced). */
+const UNSETTLED_AGENT_POST_MS = 60_000;
+/** A post whose effects failed again waits this long (doubling, up to an hour) before the next try. */
+const RESUME_BACKOFF_MS = 60_000;
+/** Posts whose resume failed, and when each may be tried again: they don't hold back the ones after them. */
+const resumeBackoff = new Map<string, { at: number; wait: number }>();
+
+/**
+ * Agent posts whose effects a failure left undone (a draft's post whose retry failed too): nobody resends them, so
+ * the tick runs their effects. Only agents' posts: a person's carries its routing, which only its resend runs.
+ */
+export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Promise<void> {
+  const now = deps.now().getTime();
+  const cutoff = new Date(now - UNSETTLED_AGENT_POST_MS);
+  const waiting = [...resumeBackoff].filter(([, b]) => b.at > now).map(([id]) => id);
+  const rows = await deps.db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.effectsPending, true),
+        eq(messages.authorKind, "agent"),
+        isNull(messages.deletedAt),
+        lte(messages.createdAt, cutoff),
+        waiting.length > 0 ? notInArray(messages.id, waiting) : undefined,
+      ),
+    )
+    .orderBy(asc(messages.createdAt))
+    .limit(limit);
+  for (const row of rows) {
+    const [channel] = await deps.db
+      .select()
+      .from(schema.channels)
+      .where(eq(schema.channels.id, row.channelId));
+    if (!channel) continue;
+    try {
+      await resumePost(deps, row, channel);
+      resumeBackoff.delete(row.id);
+    } catch (err) {
+      const wait = Math.min((resumeBackoff.get(row.id)?.wait ?? RESUME_BACKOFF_MS / 2) * 2, 3_600_000);
+      resumeBackoff.set(row.id, { at: deps.now().getTime() + wait, wait });
+      log.warn("message.resume_failed", { messageId: row.id, retryInMs: wait, err: String(err) });
+    }
+  }
+  for (const [id, b] of resumeBackoff) if (b.at <= now - 24 * 3_600_000) resumeBackoff.delete(id);
 }
 
 /** Posts settling in this process now: a resend that comes meanwhile leaves them to the request that posted. */
-const settling = new Map<string, Promise<void>>();
+const settling = new Map<string, Promise<Message | null>>();
 
 /**
  * A resend of a post already written: what the first request left undone runs now (it failed, or the server fell
@@ -492,49 +646,80 @@ export async function resumePost(
   await settling.get(row.id)?.catch(() => {});
   if (row.effectsPending) {
     const root = row.threadId ? await messageInWorkspace(deps.db, row.workspaceId, row.threadId) : null;
-    await settlePost(deps, row, toMessage(row), channel, root, then, row.createdAt);
+    await settlePost(deps, row, channel, root, then, row.createdAt);
   }
-  return hydrateOne(deps.db, row);
+  // A draft's post answers its requester, who still has its closed run.
+  return hydrateOne(deps.db, row, metaOf(row).draft?.by ?? null);
 }
 
 /**
  * The post's effects, then the caller's; the post is settled once they all ran. One settle per post at a time: a
- * resend joins the one under way, and a resend's settle reads the mark again first (another may have just
- * finished). Each effect is safe to run again except the notices, whose count a resend after a failure past them
- * can raise once more. `at` is the reply's time for the thread (the post's own, on a resend).
+ * resend joins the one under way, and each settle reads the post again right before it goes out (another may
+ * have just finished it, or a delete come). Each effect is safe to run again except the notices, whose count a
+ * resend after a failure past them can raise once more. `at` is the reply's time for the thread (the post's own, on a resend).
  */
 function settlePost(
   deps: AppDeps,
-  row: MessageRow,
-  message: Message,
+  posted: MessageRow,
   channel: ChannelRow,
   root: MessageRow | null,
   then: PostEffects | undefined,
   resent: Date | null = null,
-): Promise<void> {
-  const running = settling.get(row.id);
+): Promise<Message | null> {
+  const running = settling.get(posted.id);
   if (running) return running;
   const work = (async () => {
-    if (resent) {
-      const [mark] = await deps.db
-        .select({ pending: messages.effectsPending })
-        .from(messages)
-        .where(eq(messages.id, row.id));
-      if (!mark?.pending) return;
-    }
-    const author = { type: row.authorKind, id: row.authorId };
-    await reindex(deps, { kind: "message", id: row.id });
-    deps.hub.toChannel(channel.id, { type: "message.posted", message });
+    const author = { type: posted.authorKind, id: posted.authorId };
+    await reindex(deps, { kind: "message", id: posted.id });
+    // A draft whose run is still closed goes to the channel without the run, and to its requester with it.
+    const closed =
+      posted.runId && metaOf(posted).draft ? await closedDraftRuns(deps.db, [posted.runId]) : null;
+    // The post as it is now, held while it goes out: a delete waits for these frames, and one that came first (or
+    // another settle that finished) leaves nothing to send. An edit since goes out as it is.
+    const sent = await deps.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(messages).where(eq(messages.id, posted.id)).for("share");
+      if (!row?.effectsPending || row.deletedAt) return null;
+      const message = await withLiveQuote(tx, toMessage(row));
+      const requester = message.runId ? closed?.get(message.runId) : undefined;
+      if (requester) {
+        deps.hub.toChannel(
+          channel.id,
+          { type: "message.posted", message: { ...message, runId: null } },
+          { exceptUserId: requester },
+        );
+        deps.hub.toUser(row.workspaceId, requester, { type: "message.posted", message });
+      } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
+      return { row, message };
+    });
+    if (!sent) return null;
+    const { row, message } = sent;
     if (!row.threadId) await announceUnread(deps, channel.id, author);
     if (root) await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });
     await notifyForMessage(deps, { row, channel, author });
-    if ((await then?.(message)) === false) return;
+    if ((await then?.(message)) === false) return message;
     await deps.db.update(messages).set({ effectsPending: false }).where(eq(messages.id, row.id));
+    return message;
   })().finally(() => {
-    if (settling.get(row.id) === work) settling.delete(row.id);
+    if (settling.get(posted.id) === work) settling.delete(posted.id);
   });
-  settling.set(row.id, work);
+  settling.set(posted.id, work);
   return work;
+}
+
+/**
+ * The message with its quote blank when the quoted message is gone, deleted or retracted. The quoted row is held
+ * FOR SHARE until `tx` ends: its delete waits for what goes out in `tx`, then republishes the quote blank.
+ */
+async function withLiveQuote(tx: Tx, message: Message): Promise<Message> {
+  const quote = message.meta.replyTo;
+  if (!quote) return message;
+  const [source] = await tx
+    .select({ deletedAt: messages.deletedAt, meta: messages.meta })
+    .from(messages)
+    .where(eq(messages.id, quote.messageId))
+    .for("share");
+  if (source && !source.deletedAt && !isRetracted(source)) return message;
+  return { ...message, meta: { ...message.meta, replyTo: { ...quote, excerpt: "" } } };
 }
 
 /**
@@ -697,4 +882,128 @@ export async function listMessages(
     .orderBy(sql`${messages.createdAt} desc, ${messages.id} desc`)
     .limit(input.limit);
   return rows.reverse();
+}
+
+/** Agents and people mentioned in the text (the author left out). */
+async function mentionsOf(db: Db, workspaceId: string, body: string, author: ActorRef) {
+  const handles = parseMentions(body);
+  if (!handles.length) return { agentMentionIds: [], mentionedUserIds: [] };
+  const agentMentionIds = (
+    await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(
+        and(eq(agents.workspaceId, workspaceId), inArray(agents.handle, handles), isNull(agents.archivedAt)),
+      )
+  )
+    .map((r) => r.id)
+    .filter((id) => !(author.type === "agent" && id === author.id));
+  const mentionedUserIds = (
+    await db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, workspaceId), inArray(members.handle, handles)))
+  )
+    .map((r) => r.userId)
+    .filter((id) => !(author.type === "person" && id === author.id));
+  return { agentMentionIds, mentionedUserIds };
+}
+
+/**
+ * Edits the text of one's own message. Only the text changes: it doesn't route to an agent, doesn't notify anyone
+ * again and doesn't redo what the message already set off; a new request is a new message. A run that hasn't read
+ * the message yet (it waits in the run's queue) reads the new text.
+ */
+export async function editMessage(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  row: MessageRow,
+  body: string,
+): Promise<Message> {
+  const { db } = deps;
+  if (row.authorKind !== "person" || row.authorId !== me.userId)
+    throw forbidden("Only who wrote the message can edit it");
+  if (row.deletedAt) throw conflict("message.deleted", "This message was deleted");
+  const text = body.trim();
+  if (!text && !metaOf(row).files?.length) throw badRequest("Message is empty", { field: "body" });
+  // Only once the edit is the author's and valid: a refused one joins no one to the channel.
+  await writableChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId: row.channelId });
+  if (text === row.body) return hydrateOne(db, row);
+  const mentions = await mentionsOf(db, row.workspaceId, text, { type: "person", id: me.userId });
+  const [updated] = await db
+    .update(messages)
+    .set({ body: text, editedAt: deps.now(), ...mentions })
+    .where(and(eq(messages.id, row.id), isNull(messages.deletedAt)))
+    .returning();
+  if (!updated) throw conflict("message.deleted", "This message was deleted");
+  await reindex(deps, { kind: "message", id: row.id });
+  deps.runtime.messageChanged(updated);
+  const message = await hydrateOne(db, updated);
+  // Held while it goes out, with its quote: a delete of either waits for this frame, and one that came first
+  // leaves nothing to send (the message) or a blank quote (the quoted one). The answer is what went out.
+  const sent = await db.transaction(async (tx) => {
+    const [now] = await tx
+      .select({ deletedAt: messages.deletedAt })
+      .from(messages)
+      .where(eq(messages.id, row.id))
+      .for("share");
+    if (!now || now.deletedAt) return null;
+    const out = await withLiveQuote(tx, message);
+    deps.hub.toChannel(row.channelId, { type: "message.updated", message: out });
+    return out;
+  });
+  if (!sent) throw conflict("message.deleted", "This message was deleted");
+  return sent;
+}
+
+/**
+ * Deletes the message: its author or an admin. The "message deleted" mark stays in its place (the thread and its
+ * replies stay); the text, files, quote, mentions, reactions and pin go, and search stops finding it. A run that
+ * already read the message carries on; one that hasn't doesn't read it.
+ */
+export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: MessageRow): Promise<void> {
+  const { db } = deps;
+  const own = row.authorKind === "person" && row.authorId === me.userId;
+  if (!own && !can(me.role, "configure"))
+    throw forbidden("Only who wrote the message or an admin can delete it");
+  const { files: _files, replyTo: _quote, ...meta } = metaOf(row);
+  const gone = await db.transaction(async (tx) => {
+    const [updated] = await tx
+      .update(messages)
+      .set({
+        body: "",
+        meta,
+        agentMentionIds: [],
+        mentionedUserIds: [],
+        deletedAt: deps.now(),
+        deletedBy: me.userId,
+        // A deleted message's effects never run (a pending resume would publish it again).
+        effectsPending: false,
+      })
+      .where(and(eq(messages.id, row.id), isNull(messages.deletedAt)))
+      .returning();
+    if (!updated) return null;
+    // Waiting for an agent's run to end, it no longer waits: no run takes it, and its receipt says so.
+    await tx
+      .update(messageDispatches)
+      .set({ state: "handled", status: "canceled" })
+      .where(and(eq(messageDispatches.messageId, row.id), eq(messageDispatches.state, "queued")));
+    await tx.delete(emojiReactions).where(eq(emojiReactions.messageId, row.id));
+    await tx.delete(pins).where(eq(pins.messageId, row.id));
+    await unindex(tx, deps, { kind: "message", id: row.id });
+    return { updated, notices: await forgetMessageText(tx, updated) };
+  });
+  // Already deleted (a repeat after effects failed, or a delete that came first): the delete stays as it is, and
+  // what comes after it runs again, so a repeat finishes what a failure left undone.
+  if (gone) deps.runtime.messageChanged(gone.updated);
+  const notices = gone?.notices ?? (await forgetMessageText(db, row));
+  deps.hub.toChannel(row.channelId, {
+    type: "message.deleted",
+    messageId: row.id,
+    channelId: row.channelId,
+    threadId: row.threadId,
+  });
+  // The replies that quote it and the thread lists read it again; its notices lose the text.
+  await republishMessage(deps, row.id);
+  await publishNotifications(deps, notices);
 }

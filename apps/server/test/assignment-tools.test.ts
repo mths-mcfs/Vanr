@@ -303,9 +303,10 @@ describe("assignment tools", () => {
         asker: t.ana,
         tools: await assignmentToolsFor(server.deps, other, row.threadId),
       });
+      // Without the assignment's tools, `update_plan` is the run's own short plan: the deliverables don't fit it.
       expect(
         (await rui.call("update_plan", { items: [{ title: "x" }] }, { threadId: row.threadId })).content,
-      ).toContain("Unknown tool");
+      ).toContain("Invalid input");
 
       const r = await run(t, row.threadId);
       // The same agent's run in another workspace, aimed at this thread.

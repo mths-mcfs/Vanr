@@ -515,6 +515,7 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
       if (req.advisor) tools.push(advisorTool(req.advisor) as unknown as Anthropic.ToolUnion);
       const options = {
         signal: req.signal,
+        ...(req.retries === undefined ? {} : { maxRetries: req.retries }),
         ...(req.advisor ? { headers: { "anthropic-beta": ADVISOR_BETA } } : {}),
       };
       const params: Anthropic.MessageCreateParamsStreaming = {

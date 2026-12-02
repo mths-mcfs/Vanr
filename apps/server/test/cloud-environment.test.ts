@@ -342,7 +342,7 @@ describe("who uses the agent's cloud computer (card A15)", () => {
         members: [t.ana],
       });
       const placed = await call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/channels`, {
-        channels: [t.general, board].map((channelId) => ({ channelId, autoAnswer: false })),
+        channels: [t.general, board].map((channelId) => ({ channelId, replyMode: "mention" })),
       });
       expect(placed.status).toBe(200);
       const wrote = await t.ask(
@@ -420,7 +420,7 @@ describe("who uses the agent's cloud computer (card A15)", () => {
         members: [t.ana],
       });
       const placed = await call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/channels`, {
-        channels: [t.general, board].map((channelId) => ({ channelId, autoAnswer: false })),
+        channels: [t.general, board].map((channelId) => ({ channelId, replyMode: "mention" })),
       });
       expect(placed.status).toBe(200);
       const runOf = async (messageId: string) =>

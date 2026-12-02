@@ -262,6 +262,8 @@ interface WriteResult {
 }
 
 export async function touch(ctx: ToolContext) {
+  // A private draft's use leaves no trace others see (the environment's "last used").
+  if (ctx.draftFor) return;
   await ctx.deps.db
     .update(agentEnvironments)
     .set({ lastUsedAt: ctx.deps.now() })

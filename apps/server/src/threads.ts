@@ -203,6 +203,7 @@ export async function threadInfos(db: Db, viewer: Viewer, rows: ThreadRow[]): Pr
       resolvedSuggestion: row.resolvedSuggestion,
       following: follows.get(row.id) ?? false,
       manageable: isOwner || can(viewer.role, "configure"),
+      mutedAgentIds: row.mutedAgentIds,
       firstReplyAt: row.firstReplyAt?.toISOString() ?? null,
     };
   });

@@ -206,7 +206,7 @@ export async function openDm(db: Db, input: DmOf): Promise<string> {
       ];
       // In a DM with an agent it answers without a mention; a DM with oneself has a single row.
       if (other.type === "agent")
-        rows.push({ channelId: id, memberType: "agent", memberId: other.id, autoAnswer: true });
+        rows.push({ channelId: id, memberType: "agent", memberId: other.id, replyMode: "auto" });
       else if (other.id !== userId) rows.push({ channelId: id, memberType: "person", memberId: other.id });
       await tx.insert(channelMemberships).values(rows);
     });

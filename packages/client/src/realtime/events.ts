@@ -33,6 +33,8 @@ export const BROWSER_EVENTS = {
     tool: opt(s.nullable(s.string)),
     toolUseId: opt(s.string),
     detail: opt(s.nullable(s.string)),
+    // What the tool was asked; an `update_plan` call's input is the run's new plan.
+    input: opt(s.unknown),
     turn: opt(s.number),
   }),
   "run.tool_result": run({
@@ -80,11 +82,20 @@ export const BROWSER_EVENTS = {
     claimedBy: opt(s.array(id)),
     viewedBy: opt(s.array(id)),
     blocked: opt(s.array(s.object({ agentId: id, reason: s.string }))),
+    interruptedBy: opt(s.array(id)),
+    queuedBy: opt(s.array(id)),
   }),
   "message.claimed": s.object({ messageId: id, agentId: id }),
   "message.handled": s.object({ messageId: id, agentId: id, runId: id, status: C.HandledStatus }),
   "message.memories_updated": s.object({ messageId: id, memories: s.array(C.MessageMemory) }),
   "message.actions_updated": s.object({ messageId: id, actions: s.array(C.AgentAction) }),
+  "message.updated": s.object({ message: C.Message }),
+  "message.deleted": s.object({ messageId: id, channelId: opt(id), threadId: opt(s.nullable(id)) }),
+  // The message waits for the agent's run to end (the queue); "send now" takes it in.
+  "message.queued": s.object({ messageId: id, agentId: id, runId: opt(id) }),
+  // To the requester alone: a draft-first run's answer waits as their draft.
+  "draft.created": s.object({ draft: C.ReplyDraft }),
+  "draft.updated": s.object({ draftId: id, channelId: id, status: s.literal("posted", "discarded") }),
   "thread.info_changed": s.object({ threadId: id, channelId: opt(id), replyCount: opt(s.number) }),
   "channel.unread": s.object({ channelId: opt(id), unreadCount: opt(s.number) }),
   "channel.budget": s.object({

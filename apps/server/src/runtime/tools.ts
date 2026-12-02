@@ -37,6 +37,7 @@ import { contentSha256, memoryWriteNeedsReview, untrustedSources } from "@vanr/e
 import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models/types";
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
+import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -169,6 +170,11 @@ export interface ToolContext {
   ): Promise<void>;
   /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
   postCard(body: string, meta: MessageMeta, opts?: CardOptions): Promise<Message>;
+  /**
+   * Set in a draft-first run: the answer is this person's private draft, so the run reaches no one else.
+   * `runTool` refuses every tool off the draft allowlist (`allowedInDraft`).
+   */
+  draftFor?: string | null;
   /**
    * A piece of the running command's raw output (the live terminal), in order: it becomes `run.tool_terminal`,
    * and the transcript is kept on the result's step.
@@ -314,6 +320,8 @@ export interface ToolDef<I = unknown> {
   builtin?: ToolSpec["builtin"];
   /** Default effect class. `plan` can raise the class for one call. */
   effect: EffectClass;
+  /** A dynamic tool that only reads (a connector's read): it may run in a draft (`allowedInDraft`). */
+  draftSafe?: boolean;
   /** Destination, flags, preview and payload of this call. Without it, the class's default. */
   plan?(ctx: ToolContext, input: I): Promise<ToolPlan>;
   /**
@@ -339,6 +347,57 @@ export class ToolInputError extends Error {
    * went out): the effect may have happened, so its idempotency key stays and a retry doesn't repeat it blindly.
    */
   reached = false;
+}
+
+export const DRAFT_REFUSAL =
+  "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others could see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out, the browser) needs a request outside draft mode.";
+
+/**
+ * What a draft run may do: reads, its own plan, and a helper agent (whose run is private too). Everything else
+ * reaches someone besides the requester, so it is refused, and a new tool is refused until it is listed here.
+ * Assignment tools never run in a draft (an assignment's thread doesn't run draft-first).
+ */
+export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
+  // the agent's own
+  "search",
+  "use_skill",
+  "open_skill_file",
+  "update_plan",
+  "delegate_to_agent",
+  "list_reminders",
+  // the workspace, read
+  "list_issues",
+  "list_drive_files",
+  "read_drive_file",
+  "open_wiki_page",
+  "list_events",
+  "find_available_time",
+  "list_routines",
+  "read_debate",
+  "list_bases",
+  "read_base_schema",
+  "query_base",
+  "db_list_tables",
+  "db_describe_table",
+  "db_query",
+  // mail, read
+  "mail_read",
+  "mail_search",
+  "mail_folders",
+  "inbox_list",
+  "inbox_read",
+  // the runner, read (not the browser: it is the agent's one shared session, which its owner watches live)
+  "environment_status",
+  "read_file",
+  "list_files",
+]);
+
+/**
+ * May this tool run in a draft run: listed and a read (K0, so a writing tool of the same name, like an
+ * assignment's `update_plan`, stays out), or a connector's tool its owner classed as a read.
+ */
+export function allowedInDraft(tool: Pick<ToolDef<unknown>, "name" | "effect" | "draftSafe">): boolean {
+  return (DRAFT_ALLOWED.has(tool.name) && tool.effect === "K0") || tool.draftSafe === true;
 }
 
 async function memoriesOf(db: Db, ids: string[]): Promise<MessageMemory[]> {
@@ -1014,12 +1073,34 @@ const proposeContext = define({
   },
 });
 
+/**
+ * The short plan of the work: the whole list replaces the previous one and shows above the run's steps, for whoever
+ * follows along (and whoever joins mid-run). No effect outside the screen.
+ */
+const updatePlan = define({
+  name: PLAN_TOOL,
+  description:
+    "Show a short plan of the work you are doing (up to 8 steps) above your steps, for the person following along. Send the whole list each time with each step's status. Use it only for work with several steps.",
+  effect: "K0",
+  input: z.object({
+    steps: z
+      .array(z.object({ text: z.string().trim().min(1).max(200), status: z.enum(PLAN_STEP_STATUSES) }))
+      .min(1)
+      .max(8),
+  }),
+  async run(_ctx, input) {
+    const done = input.steps.filter((s) => s.status === "done").length;
+    return `Plan updated (${done}/${input.steps.length} done).`;
+  },
+});
+
 export const BUILTIN_TOOLS: readonly ToolDef<unknown>[] = [
   remember,
   updateMemory,
   forget,
   search,
   react,
+  updatePlan,
   scheduleReminder,
   listReminders,
   cancelReminder,
@@ -1133,6 +1214,8 @@ export async function runTool(
 ): Promise<RanTool> {
   const tool = tools.find((t) => t.name === name);
   if (!tool) return { content: `Unknown tool ${name}`, isError: true };
+  // A draft run reaches no one but the requester: off the allowlist, nothing is planned or written.
+  if (ctx.draftFor && !allowedInDraft(tool)) return { content: DRAFT_REFUSAL, isError: true };
   const parsed = tool.input.safeParse(rawInput);
   if (!parsed.success) {
     return { content: `Invalid input: ${z.prettifyError(parsed.error)}`, isError: true };
@@ -1376,7 +1459,9 @@ async function shortcutOf(
     const rule = await ctx.standingRule(tool, plan.rule.key);
     if (rule) return { kind: "allow", by: { kind: "rule", ruleId: rule.id } };
   }
-  if (reviewable(decision)) {
+  // A draft run asks no reviewer: the reviewer's run would show the action to the channel, and the draft's
+  // approval path refuses it anyway.
+  if (reviewable(decision) && !ctx.draftFor) {
     const verdict = await ctx.review({
       tool,
       effect: decision.effect,
