@@ -102,6 +102,12 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/estimate",
     C.RoutineEstimate,
   ),
+  /** "Skip this one": the run at that future time doesn't happen (`skip: false` undoes it before the time). */
+  skipRoutineRun: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/routines/:routineId/skips",
+    s.object({ at: s.string, skipped: s.boolean }),
+  ).body<T.RoutineSkipInput>(),
   listRoutineRuns: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/runs",
@@ -139,17 +145,65 @@ export const work = {
     "PATCH",
     "/api/v1/workspaces/:workspaceId/calendar/events/:eventId",
     C.CalendarEvent,
-  ).body<Partial<CalendarEventBody> & SeriesScope>(),
+  ).body<Partial<CalendarEventBody> & SeriesScope & { ifStart?: string; ifEnd?: string; ifSingle?: true }>(),
   deleteCalendarEvent: e(
     "DELETE",
     "/api/v1/workspaces/:workspaceId/calendar/events/:eventId",
     NOTHING,
   ).query<SeriesScope>(),
+  /** Picks one of the offered times (`option`, default the first); it becomes the event. */
   confirmCalendarProposal: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/calendar/proposals/:proposalId/confirm",
     C.CalendarEvent,
+  ).body<{ option?: number }>(),
+  getCalendarProposal: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/calendar/proposals/:proposalId",
+    C.CalendarProposal,
   ),
+  listCalendarEventChanges: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/calendar/events/:eventId/changes",
+    s.field("changes", s.array(C.CalendarEventChange)),
+  ),
+  getCalendarFeed: e("GET", "/api/v1/workspaces/:workspaceId/calendar/feed", C.CalendarFeed),
+  /** Makes (or replaces) the person's ICS feed; the address with its token only comes in this answer. */
+  createCalendarFeed: e("POST", "/api/v1/workspaces/:workspaceId/calendar/feed", C.CalendarFeed),
+  revokeCalendarFeed: e("DELETE", "/api/v1/workspaces/:workspaceId/calendar/feed", NOTHING),
+  listOutsideCalendars: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/calendar/outside-calendars",
+    s.field("calendars", s.array(C.OutsideCalendar)),
+  ),
+  addOutsideCalendar: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/calendar/outside-calendars",
+    C.OutsideCalendar,
+  ).body<T.OutsideCalendarInput>(),
+  refreshOutsideCalendar: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/calendar/outside-calendars/:calendarId/refresh",
+    C.OutsideCalendar,
+  ),
+  deleteOutsideCalendar: e(
+    "DELETE",
+    "/api/v1/workspaces/:workspaceId/calendar/outside-calendars/:calendarId",
+    NOTHING,
+  ),
+  getGoogleCalendar: e("GET", "/api/v1/workspaces/:workspaceId/calendar/google", C.GoogleCalendarStatus),
+  /** The address of Google's consent screen; the browser goes there and comes back to the calendar. */
+  connectGoogleCalendar: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/calendar/google/connect",
+    s.object({ url: s.string }),
+  ),
+  syncGoogleCalendar: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/calendar/google/sync",
+    C.GoogleCalendarStatus,
+  ),
+  disconnectGoogleCalendar: e("DELETE", "/api/v1/workspaces/:workspaceId/calendar/google", NOTHING),
   dismissCalendarProposal: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/calendar/proposals/:proposalId/dismiss",

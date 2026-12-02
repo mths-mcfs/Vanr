@@ -34,19 +34,13 @@ import { newId } from "@vanr/engine/ids";
 import { isTimezone, nextRuns, validateRule } from "@vanr/engine/recurrence";
 import { describeRule, parseRulePhrase, parseSchedulePhrase, upcoming } from "@vanr/engine/recurrence-text";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, lte, ne } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AgentRow, agentInWorkspace, seesSpend } from "../agents";
 import { writableChannel } from "../channels";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import {
-  debateEstimate,
-  fileUpToUsd,
-  recentRoutineCosts,
-  routineEstimate,
-  speakerAgents,
-} from "../estimates";
+import { estimateRoutine, recentRoutineCosts } from "../estimates";
 import { errorBody, forbidden, HttpError, notFound, param, readJson } from "../http";
 import { mailAccountById, mailboxesOf } from "../integrations/mail";
 import {
@@ -54,10 +48,8 @@ import {
   canSeeRoutine,
   checkRule,
   contentOf,
-  contextChars,
   DEFAULT_POLICY,
   draftOf,
-  fileRoutineSystem,
   hasWebhook,
   insertRoutine,
   listedVersionOf,
@@ -70,11 +62,12 @@ import {
   registerFire,
   routineById,
   ruleSchema,
+  runsAt,
   sameTriggers,
   saveDraft,
   saveRoutine,
+  skipRun,
   startRoutineRun,
-  targetOf,
   targetSchema,
   toRoutine,
   toRoutines,
@@ -82,6 +75,7 @@ import {
   triggerSchema,
   triggersOf,
   triggersSchema,
+  unskipRuns,
   versionOf,
   versionsOf,
   visibleRunsSql,
@@ -156,7 +150,10 @@ const describeRuleBody = z.object({ rule: ruleSchema }).strict() satisfies z.Zod
  * The body as text, reading at most `max` bytes; past that it cancels the read and returns null. Local to the
  * webhook: the base's `readJson` doesn't cap the body yet (the server base's cap arrives at the next merge).
  */
-async function readCapped(body: ReadableStream<Uint8Array> | null, max: number): Promise<string | null> {
+export async function readCapped(
+  body: ReadableStream<Uint8Array> | null,
+  max: number,
+): Promise<string | null> {
   if (!body) return "";
   const reader = body.getReader();
   const parts: Uint8Array[] = [];
@@ -667,25 +664,37 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await routineOf(c, me);
-    const at = deps.now();
-    const target = targetOf(row);
     // What the latest runs cost is spend: only with view_usage, and only the runs the person sees.
-    const recent = seesSpend(me) ? await recentRoutineCosts(deps.db, row.id, me) : null;
-    const [agent] = await speakerAgents(deps.db, me.workspaceId, [row.agentId]);
-    // A trigger can add outside content to the request (webhook, email, event): the largest ceiling counts.
-    const extra = contextChars(triggersOf(row));
-    let bound: { upToUsd: number; calls: number } | null = null;
-    if (agent && target.kind === "file")
-      bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
-    else if (target.kind === "debate")
-      bound = debateEstimate(
-        await speakerAgents(deps.db, me.workspaceId, target.agentIds),
-        { roundLimit: target.roundLimit, titleChars: row.name.length, goalChars: row.prompt.length + extra },
-        at,
-      );
-    return c.json<RoutineEstimate>(
-      routineEstimate({ upToUsd: bound?.upToUsd ?? null, calls: bound?.calls ?? null, recent: recent ?? [] }),
+    const recent = seesSpend(me) ? ((await recentRoutineCosts(deps.db, [row.id], me)).get(row.id) ?? []) : [];
+    return c.json<RoutineEstimate>(await estimateRoutine(deps.db, me.workspaceId, row, recent, deps.now()));
+  });
+
+  // "Skip this one": only a future time the routine runs at; undoing works only before that time.
+  app.post(`${WORKSPACE}/routines/:routineId/skips`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await routineOf(c, me, { edit: true });
+    const input = await readJson(
+      c,
+      z.object({ at: z.iso.datetime({ offset: true }), skip: z.boolean() }).strict(),
     );
+    const at = new Date(input.at);
+    if (at <= deps.now()) throw new HttpError(400, "routine.skip_past", "That time has already passed");
+    // Checked and written under the lock an edit of the routine takes: a new schedule saved meanwhile either
+    // comes first (and this time is checked against it) or waits for the skip and then clears it.
+    await deps.db.transaction(async (tx) => {
+      const scoped = { ...deps, db: tx };
+      const [locked] = await tx.select().from(routines).where(eq(routines.id, row.id)).for("no key update");
+      if (!locked || !(await canSeeRoutine(scoped, me, locked))) throw notFound("Routine not found");
+      requireEditor(me, locked);
+      if (!runsAt(locked, at))
+        throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
+      if (input.skip) await skipRun(scoped, locked, at, c.get("user")?.name ?? me.handle);
+      else if ((await unskipRuns(scoped, locked.id, at)) === 0 && at <= deps.now())
+        // The time came while the request ran: the skip is history now.
+        throw new HttpError(400, "routine.skip_past", "That time has already passed");
+    });
+    return c.json({ at: at.toISOString(), skipped: input.skip });
   });
 
   app.get(`${WORKSPACE}/routines/:routineId/runs`, async (c) => {
@@ -699,6 +708,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
       .where(
         and(
           eq(routineExecutions.routineId, row.id),
+          // A "skip this one" marked for later joins the history when its time comes.
+          lte(routineExecutions.at, deps.now()),
           visibleRunsSql(deps.db, me),
           canEditRoutine(me, row) ? undefined : ne(routineExecutions.trigger, "test"),
         ),

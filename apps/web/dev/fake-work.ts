@@ -6,6 +6,8 @@
 // event's creator, its participants or an admin delete it, as only a routine's creator or an admin changes
 // it. Never part of the production build.
 import type * as T from "@vanr/contract";
+import { nextRuns, occurrences } from "@vanr/engine/recurrence";
+import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
@@ -39,6 +41,8 @@ export type FakeEvent = Omit<T.CalendarEvent, "instanceStart" | "seriesId"> & {
 export type FakeProposal = T.CalendarProposal & {
   workspaceId: string;
   status: "pending" | "confirmed" | "dismissed";
+  /** The conversation its card was posted to: whoever reads it reads the proposal. */
+  channelId?: string;
 };
 export type FakeRoutine = T.Routine & { workspaceId: string };
 export type FakeRoutineRun = T.RoutineRun & { routineId: string };
@@ -56,6 +60,33 @@ export class FakeWork {
   activity: FakeActivity[] = [];
   events: FakeEvent[] = [];
   proposals: FakeProposal[] = [];
+  /** Busy time from people's other calendars, by person. */
+  busy: { userId: string; start: string; end: string }[] = [];
+  /** Each event's history, newest first. */
+  changes: (T.CalendarEventChange & { workspaceId: string })[] = [];
+  /** Skipped routine runs, as `routineId|at`. */
+  skips = new Set<string>();
+  feeds = new Map<string, string>();
+  outside: (T.OutsideCalendar & { workspaceId: string; userId: string })[] = [];
+  /** Whether the server has Google set up: the one setting every person shares. */
+  googleConfigured = true;
+  /** Each person's connection, by `workspaceId|userId`. */
+  googleBy = new Map<string, T.GoogleCalendarStatus>();
+  googleOf(scope: { workspaceId: string; user: { id: string } }): T.GoogleCalendarStatus {
+    const key = `${scope.workspaceId}|${scope.user.id}`;
+    const status = this.googleBy.get(key) ?? {
+      configured: this.googleConfigured,
+      email: null,
+      error: null,
+      imported: 0,
+      push: false,
+      sent: 0,
+      syncedAt: null,
+    };
+    status.configured = this.googleConfigured;
+    this.googleBy.set(key, status);
+    return status;
+  }
   routines: FakeRoutine[] = [];
   runs: FakeRoutineRun[] = [];
   versions: FakeRoutineVersion[] = [];
@@ -72,6 +103,12 @@ export class FakeWork {
     this.activity = [];
     this.events = [];
     this.proposals = [];
+    this.busy = [];
+    this.changes = [];
+    this.skips = new Set();
+    this.feeds = new Map();
+    this.outside = [];
+    this.googleBy = new Map();
     this.routines = [];
     this.runs = [];
     this.versions = [];
@@ -178,8 +215,12 @@ export class FakeWork {
         start: "2026-11-13T15:00:00.000Z",
         end: "2026-11-13T15:30:00.000Z",
         note: "They answer before noon on Fridays.",
+        options: [{ start: "2026-11-13T15:00:00.000Z", end: "2026-11-13T15:30:00.000Z" }],
         participants: [ana],
         status: "pending",
+        chosen: null,
+        decidedBy: null,
+        eventId: null,
       },
     ];
     this.routines = [
@@ -307,17 +348,15 @@ export class FakeWork {
         ...rest,
         start: start.toISOString(),
         end: new Date(start.getTime() + length).toISOString(),
-        // Each occurrence of a whole-day series carries its own days, shifted with it.
+        // Each occurrence of a whole-day series carries its own days: its local day where the rule lives, and as many
+        // days as the first one spans (local days, whatever a clock change does to the hours).
         ...(event.allDay &&
           event.startDate !== null && {
-            startDate: new Date(
-              Date.parse(`${event.startDate}T00:00:00Z`) + (start.getTime() - Date.parse(event.start)),
-            )
-              .toISOString()
-              .slice(0, 10),
+            startDate: localDate(start, event.rule?.timezone || event.timezone),
             endDate: new Date(
-              Date.parse(`${event.endDate ?? event.startDate}T00:00:00Z`) +
-                (start.getTime() - Date.parse(event.start)),
+              Date.parse(`${localDate(start, event.rule?.timezone || event.timezone)}T00:00:00Z`) +
+                (Date.parse(`${event.endDate ?? event.startDate}T00:00:00Z`) -
+                  Date.parse(`${event.startDate}T00:00:00Z`)),
             )
               .toISOString()
               .slice(0, 10),
@@ -331,28 +370,32 @@ export class FakeWork {
         ? [one(new Date(event.start))]
         : [];
     }
-    const codes = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-    const out: T.CalendarEvent[] = [];
-    for (
-      let at = new Date(event.start);
-      at < to && out.length < 500;
-      at = new Date(at.getTime() + 86_400_000)
-    ) {
-      if (event.until !== null && at.toISOString() >= event.until) break;
-      // The weekday where the rule lives, as the server reads it.
-      const local = new Intl.DateTimeFormat("en-US", {
-        weekday: "short",
-        timeZone: event.rule.timezone || event.timezone,
-      })
-        .format(at)
-        .slice(0, 2)
-        .toUpperCase();
-      const day = (codes.includes(local) ? local : codes[at.getUTCDay()]) as T.Weekday;
-      const fits = event.rule.freq === "daily" || (event.rule.weekdays ?? []).includes(day);
-      if (fits && !event.exdates.includes(at.toISOString()) && at.getTime() + length > from.getTime())
-        out.push(one(at));
-    }
-    return out;
+    // The engine's own expansion, as the server: the interval, the weekdays where the rule lives, the count.
+    const { times: _times, ...rule } = event.rule;
+    const starts = occurrences(
+      {
+        ...rule,
+        timezone: rule.timezone || event.timezone,
+        start: event.start,
+        ...(event.until !== null && { until: new Date(Date.parse(event.until) - 1).toISOString() }),
+      },
+      { from: new Date(from.getTime() - length), to, limit: 500 },
+    );
+    return starts
+      .filter((at) => !event.exdates.includes(at.toISOString()) && at.getTime() + length > from.getTime())
+      .map(one);
+  }
+
+  /**
+   * What a saved event answers: a series its first occurrence, which may come days or weeks after its start (a
+   * weekday series from a Saturday, a monthly one); one with none left, the event as saved.
+   */
+  private firstOf(event: FakeEvent): T.CalendarEvent {
+    const start = new Date(event.start);
+    const [first] = this.occurrences(event, start, new Date(start.getTime() + 2 * 366 * 86_400_000));
+    if (first !== undefined) return first;
+    const { workspaceId: _w, exdates: _x, until: _u, ...rest } = event;
+    return { ...rest, seriesId: null, instanceStart: null };
   }
 
   private seesEvent(scope: Scope, event: FakeEvent): boolean {
@@ -562,10 +605,24 @@ export class FakeWork {
       (routine.target.kind === "channel"
         ? this.host.readsChannel(scope.user.id, routine.target.channelId, scope.workspaceId)
         : routine.target.kind === "file" || routine.target.kind === "debate");
-    /** Whoever a proposal is for, or an admin; anyone else gets a missing one. */
-    const answers = (scope: Scope, proposal: FakeProposal) =>
-      configures(scope) ||
-      proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id);
+    /** Who may change an event: whoever added it, takes part in it, or sets the workspace up. */
+    const editsEvent = (scope: Scope, event: { createdBy: T.ActorRef; participants: T.ActorRef[] }) =>
+      (event.createdBy.type === "person" && event.createdBy.id === scope.user.id) ||
+      event.participants.some((each) => each.type === "person" && each.id === scope.user.id) ||
+      configures(scope);
+    /**
+     * As the server: who a proposal is for, or whoever reads the conversation its card is in (an admin, for one
+     * without a card) reads it; anyone else gets a missing one. Who it is for, or such an admin, decides.
+     */
+    const readsProposal = (scope: Scope, proposal: FakeProposal) =>
+      proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id) ||
+      (proposal.channelId !== undefined
+        ? this.host.readsChannel(scope.user.id, proposal.channelId, scope.workspaceId)
+        : configures(scope));
+    const decides = (scope: Scope, proposal: FakeProposal) =>
+      readsProposal(scope, proposal) &&
+      (configures(scope) ||
+        proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id));
     const withRoutine = (
       handler: (scope: Scope, routine: FakeRoutine, params: Record<string, unknown>) => FilesReply,
       edit = false,
@@ -603,6 +660,8 @@ export class FakeWork {
             number: issue.number,
             title: issue.title,
             date: issue.dueDate ?? "",
+            assignee: issue.assignee?.type === "person" ? issue.assignee : null,
+            delegate: issue.delegate ?? null,
           }));
         const routines = this.routines
           .filter(
@@ -624,14 +683,36 @@ export class FakeWork {
             at: routine.nextFireAt ?? "",
             agentId: routine.agentId,
             target: routine.target,
+            estimate: { calls: null, recent: null, upToUsd: routine.target.kind === "file" ? 0.4 : null },
+            canSkip: routine.createdBy === scope.user.id || configures(scope),
+            ...(this.skips.has(`${routine.id}|${routine.nextFireAt}`) && { skipped: true }),
           }));
+        const eventRoutines = this.routines
+          .filter(
+            (routine) =>
+              routine.workspaceId === scope.workspaceId && routine.active && seesRoutine(scope, routine),
+          )
+          .flatMap((routine) =>
+            routine.triggers
+              .filter((each) => each.kind === "email" || each.kind === "event" || each.kind === "webhook")
+              .map((each) => ({
+                routineId: routine.id,
+                name: routine.name,
+                agentId: routine.agentId,
+                kind: each.kind,
+              })),
+          );
         const proposals = this.proposals
           .filter((proposal) => proposal.workspaceId === scope.workspaceId && proposal.status === "pending")
           .filter((proposal) =>
             proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id),
           )
-          .map(({ workspaceId: _w, status: _s, ...rest }) => rest);
-        return reply(200, { events, dueItems, routines, proposals });
+          .map(({ workspaceId: _w, ...rest }) => rest);
+        const busy = this.busy
+          .filter((each) => each.userId === scope.user.id)
+          .filter((each) => Date.parse(each.start) < to.getTime() && Date.parse(each.end) > from.getTime())
+          .map(({ start, end }) => ({ start, end }));
+        return reply(200, { events, dueItems, routines, eventRoutines, proposals, busy, sessions: [] });
       }),
       createCalendarEvent: within((scope, params) => {
         const title = text(params.title)?.trim() ?? "";
@@ -661,20 +742,12 @@ export class FakeWork {
           createdBy: { type: "person", id: scope.user.id },
         });
         this.events.push(event);
-        // The first occurrence the rule allows, which may be days after the start (a weekday series from a Saturday).
-        const [first] = this.occurrences(
-          event,
-          new Date(event.start),
-          new Date(Date.parse(event.start) + 15 * 86_400_000),
-        );
-        return reply(201, first);
+        return reply(201, this.firstOf(event));
       }),
       deleteCalendarEvent: within((scope, params) => {
         const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
         if (event === undefined) return fail(404, "not_found", "Event not found");
-        const mine = event.createdBy.type === "person" && event.createdBy.id === scope.user.id;
-        const taking = event.participants.some((each) => each.type === "person" && each.id === scope.user.id);
-        if (!mine && !taking && !configures(scope))
+        if (!editsEvent(scope, event))
           return fail(403, "forbidden", "Only who created the event can change it");
         const at = text(params.instanceStart);
         if (event.rule !== null && at !== undefined && params.scope === "this")
@@ -688,32 +761,223 @@ export class FakeWork {
         const proposal = this.proposals.find(
           (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
         );
-        if (proposal === undefined || !answers(scope, proposal))
+        if (proposal === undefined || !readsProposal(scope, proposal))
           return fail(404, "not_found", "Proposal not found");
+        if (!decides(scope, proposal)) return fail(403, "forbidden", "Only a participant decides");
         if (proposal.status !== "pending")
           return fail(409, "calendar.proposal_closed", "This proposal was already answered");
+        const option = typeof params.option === "number" ? params.option : 0;
+        const picked = proposal.options[option] ?? (option === 0 ? proposal : undefined);
+        if (picked === undefined) return fail(400, "calendar.proposal_option", "That time isn't offered");
         proposal.status = "confirmed";
+        proposal.chosen = option;
+        proposal.decidedBy = scope.user.id;
         const event = this.event(scope.workspaceId, {
           id: this.host.id("evt"),
           title: proposal.title,
-          start: proposal.start,
-          end: proposal.end,
+          start: picked.start,
+          end: picked.end,
           participants: proposal.participants,
           description: proposal.note,
           createdBy: { type: "agent", id: proposal.agentId },
         });
         this.events.push(event);
+        proposal.eventId = event.id;
         return reply(201, this.occurrences(event, new Date(event.start), new Date(event.end))[0]);
       }),
       dismissCalendarProposal: within((scope, params) => {
         const proposal = this.proposals.find(
           (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
         );
-        if (proposal === undefined || !answers(scope, proposal))
+        if (proposal === undefined || !readsProposal(scope, proposal))
           return fail(404, "not_found", "Proposal not found");
+        if (!decides(scope, proposal)) return fail(403, "forbidden", "Only a participant decides");
         if (proposal.status !== "pending")
           return fail(409, "calendar.proposal_closed", "This proposal was already answered");
         proposal.status = "dismissed";
+        proposal.decidedBy = scope.user.id;
+        return reply(204, null);
+      }),
+      getCalendarProposal: within((scope, params) => {
+        const proposal = this.proposals.find(
+          (each) => each.id === params.proposalId && each.workspaceId === scope.workspaceId,
+        );
+        // Who it is for, or whoever reads the conversation its card is in: the others don't learn of it.
+        if (proposal === undefined || !readsProposal(scope, proposal))
+          return fail(404, "not_found", "Proposal not found");
+        const { workspaceId: _w, channelId: _c, ...rest } = proposal;
+        return reply(200, rest);
+      }),
+      updateCalendarEvent: within((scope, params) => {
+        const found = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
+        if (found === undefined) return fail(404, "not_found", "Event not found");
+        if (!editsEvent(scope, found))
+          return fail(403, "forbidden", "Only who created the event can change it");
+        // "Only this one" of a series: the occurrence leaves it and becomes a single event, which the change reaches.
+        // It must still be one of the series (a resend after it left is a 404), and it leaves only once the change
+        // is valid.
+        if (params.ifSingle === true && found.rule !== null)
+          return fail(409, "calendar.became_series", "The event became a series after you opened it");
+        const instance = text(params.instanceStart);
+        let event = found;
+        let detached = false;
+        if (found.rule !== null && params.scope === "this" && instance !== undefined) {
+          const at = new Date(instance);
+          const still = this.occurrences(found, at, new Date(at.getTime() + 1)).some(
+            (each) => Date.parse(each.start) === at.getTime(),
+          );
+          if (!still) return fail(404, "not_found", "Occurrence not found");
+          detached = true;
+          const { workspaceId: _w, exdates: _x, until: _u, ...fields } = found;
+          event = this.event(scope.workspaceId, {
+            ...fields,
+            id: this.host.id("evt"),
+            start: at.toISOString(),
+            end: new Date(at.getTime() + Date.parse(found.end) - Date.parse(found.start)).toISOString(),
+            rule: null,
+            recurrence: null,
+          });
+        }
+        const ifStart = text(params.ifStart);
+        const ifEnd = text(params.ifEnd);
+        if (
+          (ifStart !== undefined && Date.parse(ifStart) !== Date.parse(event.start)) ||
+          (ifEnd !== undefined && Date.parse(ifEnd) !== Date.parse(event.end))
+        )
+          return fail(409, "calendar.changed_since", "Someone moved the event after you");
+        const start = text(params.start) ?? event.start;
+        const end = text(params.end) ?? event.end;
+        if (Date.parse(end) <= Date.parse(start))
+          return fail(400, "calendar.end_before_start", "The event must end after it starts");
+        if (detached) {
+          found.exdates.push(new Date(event.start).toISOString());
+          this.events.push(event);
+        }
+        const before = { title: event.title, start: event.start, end: event.end };
+        event.start = new Date(start).toISOString();
+        event.end = new Date(end).toISOString();
+        if (text(params.title) !== undefined) event.title = text(params.title) ?? event.title;
+        if (params.location !== undefined) event.location = text(params.location) ?? null;
+        if (params.description !== undefined) event.description = text(params.description) ?? null;
+        if (typeof params.timezone === "string") event.timezone = params.timezone;
+        if (typeof params.allDay === "boolean") event.allDay = params.allDay;
+        event.startDate = event.allDay ? localDate(new Date(event.start), event.timezone) : null;
+        event.endDate = event.allDay ? localDate(new Date(Date.parse(event.end) - 1), event.timezone) : null;
+        if (params.rule !== undefined) {
+          event.rule = (params.rule as T.RecurrenceRule | null) ?? null;
+          event.recurrence = event.rule?.freq ?? null;
+        }
+        this.changes.unshift({
+          id: this.host.id("ech"),
+          workspaceId: scope.workspaceId,
+          eventId: event.id,
+          actionId: null,
+          actor: { type: "person", id: scope.user.id },
+          kind: "updated",
+          before,
+          after: { title: event.title, start: event.start, end: event.end },
+          at: this.host.now().toISOString(),
+          undone: false,
+        });
+        return reply(200, this.firstOf(event));
+      }),
+      listCalendarEventChanges: within((scope, params) => {
+        const event = this.events.find((each) => each.id === params.eventId && this.seesEvent(scope, each));
+        if (event === undefined) return fail(404, "not_found", "Event not found");
+        return reply(200, {
+          changes: this.changes
+            .filter((each) => each.eventId === event.id)
+            .map(({ workspaceId: _w, ...rest }) => rest),
+        });
+      }),
+      getCalendarFeed: within((scope) => {
+        const made = this.feeds.get(`${scope.workspaceId}|${scope.user.id}`);
+        return reply(200, { active: made !== undefined, createdAt: made ?? null });
+      }),
+      createCalendarFeed: within((scope) => {
+        const at = this.host.now().toISOString();
+        this.feeds.set(`${scope.workspaceId}|${scope.user.id}`, at);
+        return reply(201, {
+          active: true,
+          createdAt: at,
+          url: `https://vanr.test/api/v1/calendar-feeds/ics_${this.host.id("tok")}.ics`,
+        });
+      }),
+      revokeCalendarFeed: within((scope) => {
+        this.feeds.delete(`${scope.workspaceId}|${scope.user.id}`);
+        return reply(204, null);
+      }),
+      listOutsideCalendars: within((scope) =>
+        reply(200, {
+          calendars: this.outside
+            .filter((each) => each.workspaceId === scope.workspaceId && each.userId === scope.user.id)
+            .map(({ workspaceId: _w, userId: _u, ...rest }) => rest),
+        }),
+      ),
+      addOutsideCalendar: within((scope, params) => {
+        let url: URL;
+        try {
+          url = new URL((text(params.url) ?? "").replace(/^webcals?:/, "https:"));
+        } catch {
+          return fail(400, "invalid_url", "That is not a valid address");
+        }
+        if (url.protocol !== "https:") return fail(400, "invalid_url", "Use an https:// address");
+        if (url.hostname === "localhost" || url.hostname.startsWith("10."))
+          return fail(400, "blocked_host", "That address is on a private network");
+        const calendar = {
+          id: this.host.id("ocal"),
+          workspaceId: scope.workspaceId,
+          userId: scope.user.id,
+          name: text(params.name) ?? "",
+          host: url.host,
+          busyCount: 0,
+          error: null,
+          fetchedAt: this.host.now().toISOString(),
+        };
+        this.outside.push(calendar);
+        const { workspaceId: _w, userId: _u, ...rest } = calendar;
+        return reply(201, rest);
+      }),
+      refreshOutsideCalendar: within((scope, params) => {
+        const calendar = this.outside.find(
+          (each) =>
+            each.id === params.calendarId &&
+            each.workspaceId === scope.workspaceId &&
+            each.userId === scope.user.id,
+        );
+        if (calendar === undefined) return fail(404, "not_found", "Calendar not found");
+        calendar.fetchedAt = this.host.now().toISOString();
+        const { workspaceId: _w, userId: _u, ...rest } = calendar;
+        return reply(200, rest);
+      }),
+      deleteOutsideCalendar: within((scope, params) => {
+        const before = this.outside.length;
+        this.outside = this.outside.filter(
+          (each) =>
+            !(
+              each.id === params.calendarId &&
+              each.workspaceId === scope.workspaceId &&
+              each.userId === scope.user.id
+            ),
+        );
+        return this.outside.length === before
+          ? fail(404, "not_found", "Calendar not found")
+          : reply(204, null);
+      }),
+      getGoogleCalendar: within((scope) => reply(200, this.googleOf(scope))),
+      connectGoogleCalendar: within(() =>
+        this.googleConfigured
+          ? reply(200, { url: "https://accounts.google.com/o/oauth2/v2/auth?state=fake" })
+          : fail(404, "calendar.google_unconfigured", "Google Calendar is not set up on this server"),
+      ),
+      syncGoogleCalendar: within((scope) => {
+        const mine = this.googleOf(scope);
+        if (mine.email === null) return fail(404, "not_found", "Google Calendar is not connected");
+        mine.syncedAt = this.host.now().toISOString();
+        return reply(200, mine);
+      }),
+      disconnectGoogleCalendar: within((scope) => {
+        this.googleBy.delete(`${scope.workspaceId}|${scope.user.id}`);
         return reply(204, null);
       }),
     };
@@ -904,6 +1168,18 @@ export class FakeWork {
         this.addRun(routine, { trigger: "manual", summary: "Done by hand." });
         return reply(200, this.viewRoutine(routine));
       }, true),
+      skipRoutineRun: withRoutine((_scope, routine, params) => {
+        const when = Date.parse(String(params.at));
+        if (Number.isNaN(when)) return fail(400, "invalid_request", "A date and time");
+        const at = new Date(when).toISOString();
+        if (Date.parse(at) <= this.host.now().getTime())
+          return fail(400, "routine.skip_past", "That time has already passed");
+        if (routine.nextFireAt !== at)
+          return fail(400, "routine.skip_not_run", "The routine does not run then");
+        if (params.skip === true) this.skips.add(`${routine.id}|${at}`);
+        else this.skips.delete(`${routine.id}|${at}`);
+        return reply(200, { at, skipped: params.skip === true });
+      }, true),
       estimateRoutine: withRoutine(() =>
         reply(200, { calls: null, upToUsd: 2, recent: { runs: 3, avgUsd: 0.12, maxUsd: 0.3 } }),
       ),
@@ -918,6 +1194,19 @@ export class FakeWork {
         routine.webhookHasSecret = true;
         return reply(200, { secret: `whsec_${this.host.id("s")}`, url: routine.webhookUrl ?? "" });
       }, true),
+      parseRoutineRule: within((_scope, params) => {
+        const parsed = parseRulePhrase(text(params.phrase) ?? "", text(params.timezone) ?? "UTC");
+        return reply(200, {
+          ok: parsed.ok,
+          rule: parsed.ok ? parsed.rule : null,
+          code: parsed.ok ? null : parsed.code,
+          error: parsed.ok ? null : parsed.code,
+          description: parsed.ok ? describeRulePhrase(parsed.rule, "en") : null,
+          upcomingFireTimes: parsed.ok
+            ? nextRuns(parsed.rule, this.host.now(), 4).map((at) => at.toISOString())
+            : [],
+        });
+      }),
       parseRoutineSchedule: within((_scope, params) => {
         const phrase = (text(params.phrase) ?? "").toLowerCase();
         const match = /^every day at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/.exec(phrase.trim());

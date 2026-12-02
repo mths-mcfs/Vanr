@@ -8,6 +8,8 @@ export type NotificationKind =
   | "assignment_finished"
   | "assignment_stopped"
   | "browser_intervention"
+  | "calendar_change"
+  | "calendar_proposal"
   | "debate_synthesis"
   | "debate_turn"
   | "dm"
@@ -44,6 +46,8 @@ export type NotificationReason =
   | "browser_intervention"
   | "commented"
   | "dm"
+  | "event_changed"
+  | "event_proposed"
   | "join_requested"
   | "mentioned"
   | "question_raised"
@@ -115,6 +119,8 @@ export interface AppNotification {
     quote?: string;
     round?: number;
     rounds?: number;
+    /** A calendar notice's time (the event's start, or the proposal's first time). */
+    start?: string;
     steps?: number;
     suggestions?: string[];
     text?: string;
@@ -132,6 +138,10 @@ export interface AppNotification {
   source: {
     approvalId?: string;
     assignmentId?: string;
+    /** The calendar event a calendar notice is about. */
+    calendarEventId?: string;
+    /** An agent's calendar proposal, for an invitee who can't read the conversation its card is in. */
+    calendarProposalId?: string;
     channelId?: string;
     debateId?: string;
     dmId?: string;

@@ -17,6 +17,7 @@ import {
   workspaceBudgetScope,
   workspaceCallsSince,
 } from "../agents";
+import { googleForget } from "../calendar-google";
 import { type AppEnv, type Ctx, requireUser } from "../context";
 import { approvalsWaitingFor } from "../control";
 import { isUniqueViolation } from "../db-errors";
@@ -196,9 +197,12 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     try {
       await wikiLive.recheckUser(me.workspaceId, target);
     } finally {
-      // The debates whose round waited on them go on without them, also when the recheck failed: a retried
-      // removal is a 404 that never gets here.
-      await releaseSeats(c.get("deps"), { workspaceId: me.workspaceId, userId: target });
+      // Their Google Calendar unlinks: what came from it leaves here, and the copies sent there leave it. First, so
+      // nothing below can skip it: a retried removal is a 404 that never gets here.
+      const deps = c.get("deps");
+      deps.runtime.track(googleForget(deps, me.workspaceId, target), "google_calendar.member_removed");
+      // The debates whose round waited on them go on without them, also when the recheck failed.
+      await releaseSeats(deps, { workspaceId: me.workspaceId, userId: target });
     }
     return c.body(null, 204);
   });

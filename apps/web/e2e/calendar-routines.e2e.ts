@@ -1,8 +1,11 @@
 // The calendar and the routines end to end, against the real server and its runtime with the fake model.
 // A weekly series is made from the header, shows on the same weekday a week later, and is cut from that
-// occurrence on. A routine written in the page runs by hand, and its history shows the finished run with
-// a way into the conversation the agent answered in. An edit saved as a draft is tested without changing
-// anything, published as the next version, and a failing run tells the owner in their direct conversation.
+// occurrence on. With an agent: its routine answers in the owner's direct conversation, a future run is
+// skipped from the calendar, an event is dragged to another day and put back, and the agent's proposal is
+// picked in the conversation and lands on the calendar. A routine written in the page runs by hand, and its
+// history shows the finished run with a way into the conversation the agent answered in. An edit saved as a
+// draft is tested without changing anything, published as the next version, and a failing run tells the owner
+// in their direct conversation.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
 import { dayRegion } from "./helpers.ts";
@@ -51,7 +54,7 @@ test.describe("the calendar", () => {
     ).toBeVisible();
 
     // A week later, the same weekday has it too.
-    await page.getByRole("button", { name: t("work", "week.next") }).click();
+    await page.getByRole("button", { name: t("work", "cal.next.week") }).click();
     const later = dayRegion(page, locale, nextWeek).getByRole("button", { name: new RegExp(title) });
     await expect(later).toBeVisible();
 
@@ -65,7 +68,7 @@ test.describe("the calendar", () => {
     await expect(
       dayRegion(page, locale, nextWeek).getByRole("button", { name: new RegExp(title) }),
     ).toHaveCount(0);
-    await page.getByRole("button", { name: t("work", "week.today") }).click();
+    await page.getByRole("button", { name: t("work", "cal.today") }).click();
     await expect(
       dayRegion(page, locale, today).getByRole("button", { name: new RegExp(title) }),
     ).toBeVisible();
@@ -84,6 +87,135 @@ test.describe("the calendar", () => {
         new Date(nextWeek.getTime() + 21 * 86_400_000),
       ),
     ).toBe(0);
+  });
+  test("an agent's routine answers in the direct conversation, a run is skipped, an event is dragged back and forth, and a proposal is picked", async ({
+    page,
+    locale,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    test.setTimeout(90_000);
+    const owner = await seedUser({ workspace: "Calendar Agents Journey" });
+    const api = await apiAs(owner);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
+      channels: { id: string; isGeneral: boolean }[];
+    };
+    const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
+    const handle = `tally${Date.now().toString(36)}`;
+    const agent = await api.post(`${base}/agents`, {
+      data: { name: "Tally", handle, role: "assistant", channelIds: [general] },
+    });
+    expect(agent.ok()).toBe(true);
+    const agentId = ((await agent.json()) as { id: string }).id;
+
+    // A routine that answers in the direct conversation, every day late in the evening.
+    const made = await api.post(`${base}/routines`, {
+      data: {
+        name: "Evening note",
+        agentId,
+        prompt: "Write the bluebird note.",
+        triggers: [{ kind: "schedule", rule: { freq: "daily", times: ["23:30"], timezone: "UTC" } }],
+        target: { kind: "dm" },
+        active: true,
+      },
+    });
+    expect(made.ok()).toBe(true);
+    const routineId = ((await made.json()) as { id: string }).id;
+    expect((await api.post(`${base}/routines/${routineId}/run`, { data: {} })).ok()).toBe(true);
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agentId}`);
+    // The agent's own answer, not the routine's prompt: only a message the agent wrote counts.
+    await expect(
+      page
+        .locator('article[data-author="agent"]')
+        .getByText(/bluebird note/)
+        .first(),
+    ).toBeVisible({
+      timeout: 60_000,
+    });
+
+    // Its next run is on the calendar: skipped from there, it shows struck through.
+    await page.goto(`/workspace/${owner.workspace.id}/calendar`);
+    await page
+      .getByRole("group", { name: t("work", "cal.view") })
+      .getByRole("button", { name: t("work", "cal.view.agenda") })
+      .click();
+    const run = page
+      .getByRole("button", { name: t("work", "week.routineAt", { name: "Evening note" }) })
+      .first();
+    await run.click();
+    const runDialog = page.getByRole("dialog", { name: "Evening note" });
+    await runDialog.getByRole("button", { name: t("work", "run.skip") }).click();
+    await expect(page.getByText(t("work", "run.skipDone"), { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: t("work", "cal.runSkipped", { name: "Evening note" }) }).first(),
+    ).toBeVisible();
+
+    // An event dragged from Monday to Tuesday of this week, then put back with Undo.
+    const now = new Date();
+    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
+    const tuesday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 1);
+    const at = (day: Date, hour: number) =>
+      new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).toISOString();
+    const event = await api.post(`${base}/calendar/events`, {
+      data: { title: "Proof review", start: at(monday, 10), end: at(monday, 11) },
+    });
+    expect(event.ok()).toBe(true);
+    await page
+      .getByRole("group", { name: t("work", "cal.view") })
+      .getByRole("button", { name: t("work", "cal.view.week") })
+      .click();
+    const proof = (day: Date) => dayRegion(page, locale, day).getByRole("button", { name: /Proof review/ });
+    await proof(monday).dragTo(dayRegion(page, locale, tuesday));
+    await expect(proof(tuesday)).toBeVisible();
+    await expect(proof(monday)).toHaveCount(0);
+    await page.getByRole("button", { name: t("work", "cal.undo") }).click();
+    await expect(
+      page.getByText(t("work", "cal.movedBack", { title: "Proof review" }), { exact: true }),
+    ).toBeVisible();
+    await expect(proof(monday)).toBeVisible();
+
+    // The agent proposes two times in #general; the owner picks the second there and it lands on the calendar.
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const later = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2);
+    const offer = {
+      title: "Supplier sync",
+      start: at(tomorrow, 15),
+      end: at(tomorrow, 16),
+      alternatives: [{ start: at(later, 9), end: at(later, 10) }],
+      handles: [],
+    };
+    const asked = await api.post(`${base}/channels/${general}/messages`, {
+      data: {
+        body: `@${handle} [[tool:propose_calendar_event ${JSON.stringify(offer)}]]`,
+        clientId: `prop-${Date.now()}`,
+      },
+    });
+    expect(asked.ok()).toBe(true);
+    await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
+    const card = page.getByRole("article", { name: "Supplier sync" });
+    const picks = card.getByRole("button", {
+      name: new RegExp(`^${t("work", "prop.pick", { time: "" }).trim()}`),
+    });
+    await expect(picks).toHaveCount(2, { timeout: 60_000 });
+    await picks.nth(1).click();
+    await expect(
+      page.getByText(t("work", "prop.picked", { title: "Supplier sync" }), { exact: true }),
+    ).toBeVisible();
+    await expect(
+      card.getByText(new RegExp(t("work", "prop.state.confirmed", { time: "" }).trim())),
+    ).toBeVisible();
+    const { events } = (await (
+      await api.get(
+        `${base}/calendar?from=${encodeURIComponent(at(tomorrow, 0))}&to=${encodeURIComponent(at(later, 23))}`,
+      )
+    ).json()) as { events: { title: string; start: string }[] };
+    expect(events.filter((each) => each.title === "Supplier sync").map((each) => each.start)).toEqual([
+      at(later, 9),
+    ]);
   });
 });
 

@@ -148,10 +148,17 @@ export type {
 } from "./browser.ts";
 export type {
   CalendarEvent,
+  CalendarEventChange,
   CalendarEventInput,
   CalendarEventPatch,
+  CalendarFeed,
   CalendarProposal,
   CalendarRange,
+  CalendarRoutineRun,
+  GoogleCalendarStatus,
+  OutsideCalendar,
+  OutsideCalendarInput,
+  RoutineSkipInput,
   SeriesScope,
 } from "./calendar.ts";
 export type {

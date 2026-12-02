@@ -19,6 +19,12 @@ const EnvSchema = z.object({
   GITHUB_CLIENT_SECRET: z.string().optional(),
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),
+  /** The https address Google calls for the calendar's push; without it, PUBLIC_URL when it is https. */
+  GOOGLE_PUSH_URL: z
+    .string()
+    .url()
+    .refine((v) => v.startsWith("https://"), "GOOGLE_PUSH_URL must be https")
+    .optional(),
   /** Required in production (`file` writes to DATA_DIR/mail: a deliberate choice). Outside it, defaults to `file`. */
   MAIL_PROVIDER: z.enum(["file", "resend"]).optional(),
   RESEND_API_KEY: z.string().optional(),
@@ -116,6 +122,8 @@ export interface Config {
     github: { clientId: string; clientSecret: string } | null;
     google: { clientId: string; clientSecret: string } | null;
   };
+  /** Base of the Google Calendar push address; null uses `publicUrl` when it is https (otherwise only the sweep). */
+  googlePushUrl: string | null;
   mail:
     | { provider: "file"; dir: string; from: string }
     | { provider: "resend"; apiKey: string; from: string };
@@ -270,6 +278,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
       github: pair(e.GITHUB_CLIENT_ID, e.GITHUB_CLIENT_SECRET),
       google: pair(e.GOOGLE_CLIENT_ID, e.GOOGLE_CLIENT_SECRET),
     },
+    googlePushUrl: e.GOOGLE_PUSH_URL ?? null,
     mail,
     model,
     toolSearch: e.TOOL_SEARCH,

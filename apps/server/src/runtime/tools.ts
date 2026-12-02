@@ -160,6 +160,8 @@ export interface ToolContext {
    */
   recordAction(
     action: {
+      /** The action's id, when the tool links something to it (the calendar's history); a new one otherwise. */
+      id?: string;
       kind: AgentActionKind;
       target: AgentAction["target"];
       params?: Record<string, unknown>;

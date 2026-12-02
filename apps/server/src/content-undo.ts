@@ -1,14 +1,15 @@
-// Undo and redo of what the agent did in the content (Drive, wiki, issues, routines).
+// Undo and redo of what the agent did in the content (Drive, wiki, issues, routines, the calendar).
 // Each side checks that nothing changed since the action; if something did, it answers `action.changed_since`.
 // File and wiki versions don't go back in time: undoing writes a new version with the old content.
 //
 // Every undoer runs inside the undo's transaction (`deps.db` is that transaction, see `applyUndo` in control.ts)
 // and locks the content's row before it compares: a person's edit that lands meanwhile waits for the undo to
 // commit (and then wins), or committed first and the undo sees it and declines. Nothing a person wrote is lost.
-import type { ActorRef } from "@vanr/contract";
+import { type ActorRef, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
+import { canSeeEvent, eventSnapshot, isPersonIn, publishEvent, recordChange } from "./calendar";
 import type { AppDeps } from "./context";
 import type { ActionRow, Undoer } from "./control";
 import { isUniqueViolation } from "./db-errors";
@@ -38,6 +39,9 @@ const {
   issues,
   issueTimeline,
   routines,
+  calendarEntries,
+  calendarEntryChanges,
+  members,
 } = schema;
 
 const changed = (message: string) => new HttpError(409, "action.changed_since", message);
@@ -256,6 +260,88 @@ const savedComment = z.object({
   createdAt: z.string(),
 });
 
+const EVENT_FIELDS = ["title", "start", "end", "location", "allDay"] as const;
+const eventSide = z.object({
+  title: z.string(),
+  start: z.string(),
+  end: z.string(),
+  location: z.string().nullable().optional(),
+  allDay: z.boolean().optional(),
+  timezone: z.string().optional(),
+  rule: z.unknown().optional(),
+});
+
+/** Same JSON whatever the key order (a rule read back from jsonb). */
+const canonical = (v: unknown): string =>
+  JSON.stringify(v ?? null, (_k, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b)))
+      : x,
+  );
+
+/**
+ * Swaps the event between the before and the after of the agent's change, if nobody changed it since, and records
+ * who undid it. The event is locked and must still be one the person sees.
+ */
+async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, direction: "undo" | "redo") {
+  const [change] = await deps.db
+    .select()
+    .from(calendarEntryChanges)
+    .where(and(eq(calendarEntryChanges.actionId, row.id), eq(calendarEntryChanges.kind, "updated")));
+  if (!change) throw gone("The change is no longer recorded");
+  const [event] = await deps.db
+    .select()
+    .from(calendarEntries)
+    .where(and(eq(calendarEntries.id, change.entryId), eq(calendarEntries.workspaceId, row.workspaceId)))
+    .for("no key update");
+  if (!event) throw gone("The event no longer exists");
+  if (!canSeeEvent(event, { userId: actorUserId })) throw notFound("Event not found");
+  // Putting the event back is a change to it: only who may change it now (it created it, takes part, or sets the
+  // workspace up) does it.
+  const [member] = await deps.db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, event.workspaceId), eq(members.userId, actorUserId)));
+  const editor =
+    (event.createdBy.type === "person" && event.createdBy.id === actorUserId) ||
+    isPersonIn(event.participants, actorUserId) ||
+    (member !== undefined && can(member.role, "configure"));
+  if (!editor) throw forbidden("Only who created the event, its participants or an admin can change it");
+  const before = eventSide.parse(change.before);
+  const after = eventSide.parse(change.after);
+  const [from, to] = direction === "undo" ? [after, before] : [before, after];
+  const now = eventSnapshot(event);
+  for (const k of EVENT_FIELDS)
+    if ((now[k] ?? null) !== (from[k] ?? null)) throw changed("Someone changed the event after the agent");
+  // Made a series or moved to another zone since: putting the old times back would move the whole series.
+  if (
+    (from.timezone !== undefined && now.timezone !== from.timezone) ||
+    ("rule" in from && canonical(now.rule) !== canonical(from.rule))
+  )
+    throw changed("Someone changed the event after the agent");
+  const [restored] = await deps.db
+    .update(calendarEntries)
+    .set({
+      title: to.title,
+      start: new Date(to.start),
+      end: new Date(to.end),
+      location: to.location ?? null,
+      updatedAt: deps.now(),
+    })
+    .where(eq(calendarEntries.id, event.id))
+    .returning();
+  if (!restored) throw gone("The event no longer exists");
+  await recordChange(deps, {
+    workspaceId: event.workspaceId,
+    entryId: event.id,
+    actor: person(actorUserId),
+    kind: direction === "undo" ? "undone" : "updated",
+    before: event,
+    after: restored,
+  });
+  return async (committed: AppDeps) => publishEvent(committed, restored);
+}
+
 export const CONTENT_UNDOERS: Record<
   | "file_created"
   | "file_updated"
@@ -264,9 +350,15 @@ export const CONTENT_UNDOERS: Record<
   | "issue_opened"
   | "issue_edited"
   | "issue_commented"
-  | "routine_scheduled",
+  | "routine_scheduled"
+  | "calendar_event_updated",
   Undoer
 > = {
+  // An agent's reschedule: the time and title before it come back, if nobody changed the event since.
+  calendar_event_updated: {
+    undo: (deps, row, actorUserId) => swapEvent(deps, row, actorUserId, "undo"),
+    redo: (deps, row, actorUserId) => swapEvent(deps, row, actorUserId, "redo"),
+  },
   file_created: {
     async undo(deps, row, actorUserId) {
       const file = await seenFile(deps, row, actorUserId);

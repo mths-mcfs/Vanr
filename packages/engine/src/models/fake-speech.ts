@@ -42,6 +42,7 @@ const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, det
   list_events: ["check the calendar", "Checked the calendar", "="],
   find_available_time: ["look for an available time", "Looked for an available time", "="],
   propose_calendar_event: ["propose the calendar event", "Proposed the calendar event", "title"],
+  update_calendar_event: ["update the calendar event", "Updated the calendar event", "title"],
   schedule_routine: ["schedule the routine", "Scheduled the routine", "schedule"],
   list_routines: ["look at the routines", "Looked at the routines"],
   update_routine: ["update the routine", "Updated the routine"],

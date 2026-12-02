@@ -47,6 +47,7 @@ import {
   QuestionCard,
 } from "../control/cards.ts";
 import { useOutcome } from "../control/shared.tsx";
+import { ChatCalendarProposal } from "../work/calendar/Proposal.tsx";
 import { SpecFromConversation } from "../work/issues/Ai.tsx";
 import { MessageBody } from "./body.tsx";
 import { useConversation } from "./context.tsx";
@@ -361,6 +362,9 @@ function Cards({ message }: { message: Message }) {
           me={me}
           directory={directory}
         />
+      )}
+      {meta.calendarProposal !== undefined && (
+        <ChatCalendarProposal workspaceId={workspaceId} proposalId={meta.calendarProposal.proposalId} />
       )}
       {meta.proposalId !== undefined && (
         <p className="chat-note">

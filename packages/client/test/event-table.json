@@ -25,6 +25,8 @@
     "calendar.end_before_start",
     "calendar_event.removed",
     "calendar_event.saved",
+    "calendar_proposal.list_updated",
+    "calendar_proposal.updated",
     "channel.budget",
     "channel.general",
     "channel.name_taken",

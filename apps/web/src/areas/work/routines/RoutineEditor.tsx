@@ -150,7 +150,8 @@ const listOf = (text: string) =>
     .map((each) => each.trim())
     .filter((each) => each !== "");
 
-function useSettled(value: string, ms: number): string {
+/** The value once it stopped changing for `ms`: a phrase is read when the person pauses. */
+export function useSettled(value: string, ms: number): string {
   const [settled, setSettled] = useState(value);
   useEffect(() => {
     const timer = setTimeout(() => setSettled(value), ms);

@@ -54,6 +54,8 @@ import {
 import { assignmentOfRun } from "../assignments/budget";
 import { publishAssignment } from "../assignments/core";
 import { assignmentPrompt, assignmentRouting } from "../assignments/tools";
+import { googleSweep } from "../calendar-google";
+import { refreshDueOutsideCalendars } from "../calendar-ics";
 import { type ChannelRow, canReadChannel, channelBudgetScope, channelSpendScope } from "../channels";
 import type { AppDeps, CompleteInput, CompleteResult, RuntimePort } from "../context";
 import {
@@ -445,6 +447,8 @@ export class AgentRuntime implements RuntimePort {
   /** Timers of the send queue's deliveries (one per due time), besides the tick's sweep. */
   private readonly wakes = new Set<ReturnType<typeof setTimeout>>();
   private ticking = false;
+  /** An outside-calendar and Google batch is under way (beside the tick). */
+  private calendarsBusy = false;
   private stopped = false;
   /** What ended runs left waiting and couldn't fail (the database fell again): each sweep tries it again. */
   private readonly unfailed: { live: Live; messageIds: string[] }[] = [];
@@ -2503,7 +2507,7 @@ export class AgentRuntime implements RuntimePort {
           // Inside the caller's transaction when it gives one (the outbox's): the queued send and its receipt
           // exist together, and on a single connection a write outside it would wait on that transaction.
           await (tx ?? db).insert(reversibleActions).values({
-            id: newId("act"),
+            id: action.id ?? newId("act"),
             workspaceId: live.workspaceId,
             agentId: live.agent.id,
             runId: live.runId,
@@ -3672,6 +3676,23 @@ export class AgentRuntime implements RuntimePort {
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
       await resumeUnsettledAgentPosts(this.deps);
+      // Outside calendars (ICS, busy only) and Google Calendar (a pending notice, the 15-minute sweep, a push
+      // channel to renew) wait on other servers: they run beside the tick, one batch at a time, so a slow
+      // calendar doesn't hold reminders and routines.
+      if (!this.calendarsBusy) {
+        this.calendarsBusy = true;
+        this.track(
+          Promise.allSettled([
+            refreshDueOutsideCalendars(this.deps).catch((err) =>
+              log.error("calendar.outside_failed", { err }),
+            ),
+            googleSweep(this.deps).catch((err) => log.error("google_calendar.sweep_failed", { err })),
+          ]).finally(() => {
+            this.calendarsBusy = false;
+          }),
+          "calendars",
+        );
+      }
       const due = await db
         .select()
         .from(reminders)

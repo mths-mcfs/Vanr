@@ -3,11 +3,21 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { handleFrom, uniqueHandle } from "@vanr/engine/text";
 import { and, count, eq, inArray, isNull, ne } from "drizzle-orm";
+import { RECONNECT } from "./calendar-google";
 import { archiveOrphans, lockPrivateChannels } from "./channels";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, forbidden, HttpError, notFound } from "./http";
 
-const { members, users, workspaces, channels, channelMemberships, mcpTokens } = schema;
+const {
+  members,
+  users,
+  workspaces,
+  channels,
+  channelMemberships,
+  mcpTokens,
+  calendarIcsFeeds,
+  googleCalendarConnections,
+} = schema;
 
 /** Handles already taken in the workspace. People and agents share the same @ namespace. */
 export async function takenHandles(db: Db, workspaceId: string): Promise<Set<string>> {
@@ -236,6 +246,28 @@ export async function removeMember(
           eq(mcpTokens.workspaceId, workspaceId),
           eq(mcpTokens.userId, target),
           isNull(mcpTokens.revokedAt),
+        ),
+      );
+    // So do their calendar feed address and their Google Calendar link: rejoining needs a new address and a new
+    // consent (the link waits for it as if Google had refused the token, until it is unlinked).
+    await tx
+      .update(calendarIcsFeeds)
+      .set({ revokedAt: at })
+      .where(
+        and(
+          eq(calendarIcsFeeds.workspaceId, workspaceId),
+          eq(calendarIcsFeeds.userId, target),
+          isNull(calendarIcsFeeds.revokedAt),
+        ),
+      );
+    await tx
+      .update(googleCalendarConnections)
+      // The running round loses its lease too: its ending can't clear the mark.
+      .set({ error: RECONNECT, syncingUntil: null })
+      .where(
+        and(
+          eq(googleCalendarConnections.workspaceId, workspaceId),
+          eq(googleCalendarConnections.userId, target),
         ),
       );
     const workspaceChannels = tx

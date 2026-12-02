@@ -157,6 +157,8 @@ export interface MessageMeta {
   replyTo?: ReplyRef;
   files?: FileRef[];
   approvalId?: string;
+  /** Card of a calendar proposal with up to 3 times; its state comes from the server. */
+  calendarProposal?: { proposalId: string };
   proposalId?: string;
   /** The whole question; the server rewrites the meta when it is answered. */
   question?: AgentQuestion;

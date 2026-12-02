@@ -79,6 +79,8 @@ export interface OutboxRun {
    */
   recordAction(
     action: {
+      /** Given when something else (the event's history) must point at this action. */
+      id?: string;
       kind: AgentActionKind;
       target: AgentAction["target"];
       params?: Record<string, unknown>;

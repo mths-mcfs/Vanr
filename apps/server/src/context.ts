@@ -14,6 +14,7 @@ import type { ChannelRow } from "./channels";
 import type { Config } from "./config";
 import type { QuestionRow } from "./control";
 import { unauthorized } from "./http";
+import type { GoogleCalendarApi } from "./integrations/google-calendar";
 import type { GuardedConnector } from "./integrations/sql-identity";
 import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
@@ -52,6 +53,8 @@ export interface AppDeps {
   sealer: Sealer;
   /** Outgoing requests (GitHub). Tests replace it with a fake one. */
   fetchExternal: typeof fetch;
+  /** Google Calendar, with the OAuth client of the Google sign-in; null without one (the sync stays off). */
+  google: GoogleCalendarApi | null;
   /** Connection to the databases workspaces connect (a real Postgres; PGlite in the tests), in guarded sessions. */
   sql: GuardedConnector;
   /** Paired runners connected now and the RPC with them. */

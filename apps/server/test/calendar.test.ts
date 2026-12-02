@@ -7,14 +7,18 @@ import type { CalendarEvent, CalendarRange } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
-import { MAX_RANGE_DAYS, ROUTINE_TIMES_MAX } from "../src/routes/calendar";
+import { ROUTINE_TIMES_MAX } from "../src/calendar-agenda";
+import { MAX_RANGE_DAYS } from "../src/routes/calendar";
 import type { RunningServer } from "../src/server";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
+// The calendar shows only what is still ahead (a routine's runs, a time to confirm): the clock stays before the
+// November 2026 dates the tests use.
+const NOW = new Date("2026-11-01T00:00:00Z");
 beforeAll(async () => {
-  server = await startTestServer();
+  server = await startTestServer({ now: () => NOW });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
@@ -249,6 +253,35 @@ describe("calendar", () => {
       await remove(ana, workspaceId, daily.id, { scope: "all" });
       week = await range(ana, workspaceId, "2026-11-02T00:00:00Z", "2026-11-20T00:00:00Z");
       expect(week.events).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    '"all" with the time moved on one occurrence: the whole series moves by the same difference',
+    async () => {
+      const { workspaceId, ana } = await team();
+      const weekly = await create(ana, workspaceId, {
+        title: "Meeting",
+        start: "2026-11-02T13:00:00Z",
+        end: "2026-11-02T14:00:00Z",
+        timezone: "America/Sao_Paulo",
+        rule: { freq: "weekly", weekdays: ["MO"], timezone: "America/Sao_Paulo" },
+      });
+      // On the third Monday, an hour later and half an hour longer, for every occurrence.
+      await update(ana, workspaceId, weekly.id, {
+        start: "2026-11-16T14:00:00Z",
+        end: "2026-11-16T15:30:00Z",
+        scope: "all",
+        instanceStart: "2026-11-16T13:00:00Z",
+      });
+      const month = await range(ana, workspaceId, "2026-11-01T00:00:00Z", "2026-11-24T00:00:00Z");
+      expect(month.events.map((x) => [x.start, x.end])).toEqual([
+        ["2026-11-02T14:00:00.000Z", "2026-11-02T15:30:00.000Z"],
+        ["2026-11-09T14:00:00.000Z", "2026-11-09T15:30:00.000Z"],
+        ["2026-11-16T14:00:00.000Z", "2026-11-16T15:30:00.000Z"],
+        ["2026-11-23T14:00:00.000Z", "2026-11-23T15:30:00.000Z"],
+      ]);
     },
     SERVER_TEST_MS,
   );
@@ -655,7 +688,14 @@ describe("calendar", () => {
         target: { kind: "channel" },
       });
       expect(r.dueItems).toEqual([
-        { issueId: issue.id, title: "Deliver the proposal", date: "2026-11-20", number: issue.number },
+        {
+          issueId: issue.id,
+          title: "Deliver the proposal",
+          date: "2026-11-20",
+          number: issue.number,
+          assignee: null,
+          delegate: null,
+        },
       ]);
       // Beto isn't in the proposal.
       expect((await range(beto, workspaceId, from, to)).proposals).toEqual([]);
@@ -725,6 +765,37 @@ describe("time zones and limits", () => {
       });
       const moved = await update(ana, workspaceId, single.id, { start: "2026-11-01T04:00:00Z" });
       expect(moved.end).toBe("2026-11-02T05:00:00.000Z");
+      // A whole-day series moved from an occurrence across that day: it moves by local days, at midnight.
+      const daily = await create(ana, workspaceId, {
+        title: "Shifted",
+        allDay: true,
+        timezone: tz,
+        start: "2026-10-28T04:00:00Z",
+        end: "2026-10-29T04:00:00Z",
+        rule: { freq: "daily", count: 3, timezone: tz },
+      });
+      const shifted = await update(ana, workspaceId, daily.id, {
+        scope: "all",
+        instanceStart: "2026-10-29T04:00:00Z",
+        start: "2026-11-02T05:00:00Z",
+      });
+      expect([shifted.start, shifted.end]).toEqual(["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"]);
+      // The same move into another zone: the 23-hour spring-forward day in New York is still one day in Bogota.
+      const spring = await create(ana, workspaceId, {
+        title: "Spring",
+        allDay: true,
+        timezone: tz,
+        start: "2026-03-08T05:00:00Z",
+        end: "2026-03-09T04:00:00Z",
+        rule: { freq: "daily", count: 2, timezone: tz },
+      });
+      const bogota = await update(ana, workspaceId, spring.id, {
+        scope: "all",
+        instanceStart: "2026-03-08T05:00:00Z",
+        start: "2026-03-09T05:00:00Z",
+        timezone: "America/Bogota",
+      });
+      expect([bogota.start, bogota.end]).toEqual(["2026-03-09T05:00:00.000Z", "2026-03-10T05:00:00.000Z"]);
 
       // A daily 09:00 in New York moved to UTC without a rule: it is 13:00Z every day, also after 1 November.
       const ny = await create(ana, workspaceId, {
@@ -834,7 +905,7 @@ describe("time zones and limits", () => {
     "a range is at most MAX_RANGE_DAYS long, and a routine shows at most ROUTINE_TIMES_MAX times in it",
     async () => {
       const { workspaceId, general, ana } = await team();
-      const from = new Date("2026-01-01T00:00:00Z");
+      const from = NOW;
       const at = (days: number) => new Date(from.getTime() + days * DAY).toISOString();
       expect(
         (await call(ana, workspaceId, "GET", `/calendar?from=${from.toISOString()}&to=${at(MAX_RANGE_DAYS)}`))
@@ -920,6 +991,94 @@ describe("who may call", () => {
         ).title,
       ).toBe("Ok");
       await ok(call(ana, workspaceId, "POST", `/calendar/proposals/${prop}/dismiss`), 204);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    'an admin given only the later part of a split series reaches no earlier part private to someone else through "all"',
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const beto1 = [{ type: "person", id: beto.user.id }];
+      const standup = await create(beto, workspaceId, {
+        title: "Standup",
+        start: "2026-11-02T12:00:00Z",
+        end: "2026-11-02T13:00:00Z",
+        participants: beto1,
+        rule: { freq: "daily", count: 6, timezone: "UTC" },
+      });
+      const later = await update(beto, workspaceId, standup.id, {
+        participants: [...beto1, { type: "person", id: ana.user.id }],
+        scope: "following",
+        instanceStart: "2026-11-05T12:00:00Z",
+      });
+      // Ana, the owner (an admin), sees only the later part.
+      const edit = await call(ana, workspaceId, "PATCH", `/calendar/events/${later.id}`, {
+        title: "Admin title",
+        scope: "all",
+      });
+      expect([edit.status, edit.json.error.code]).toEqual([403, "forbidden"]);
+      const gone = await call(ana, workspaceId, "DELETE", `/calendar/events/${later.id}?scope=all`);
+      expect(gone.status).toBe(403);
+      const [earlier] = await server.deps.db
+        .select()
+        .from(schema.calendarEntries)
+        .where(eq(schema.calendarEntries.id, standup.id));
+      expect(earlier?.title).toBe("Standup");
+      expect(
+        (await range(beto, workspaceId, "2026-11-01T00:00:00Z", "2026-11-09T00:00:00Z")).events.map(
+          (x) => x.title,
+        ),
+      ).toEqual(Array(6).fill("Standup"));
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an admin dropped from an event made private after it was read neither edits nor deletes it",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const onlyBeto = [{ type: "person" as const, id: beto.user.id }];
+      const shared = [...onlyBeto, { type: "person" as const, id: ana.user.id }];
+      const review = await create(beto, workspaceId, {
+        title: "Review",
+        start: "2026-11-03T13:00:00Z",
+        end: "2026-11-03T14:00:00Z",
+        participants: shared,
+      });
+      const db = server.deps.db;
+      const real = db.transaction.bind(db);
+      // Beto drops Ana after her request read the event and before its write takes the lock.
+      const droppedBeforeTheLock = () => {
+        db.transaction = (async (...args: Parameters<typeof real>) => {
+          db.transaction = real;
+          await db
+            .update(schema.calendarEntries)
+            .set({ participants: onlyBeto })
+            .where(eq(schema.calendarEntries.id, review.id));
+          return real(...args);
+        }) as typeof real;
+      };
+      try {
+        droppedBeforeTheLock();
+        const edit = await call(ana, workspaceId, "PATCH", `/calendar/events/${review.id}`, {
+          title: "Admin title",
+        });
+        expect(edit.status).toBe(404);
+        await db
+          .update(schema.calendarEntries)
+          .set({ participants: shared })
+          .where(eq(schema.calendarEntries.id, review.id));
+        droppedBeforeTheLock();
+        expect((await call(ana, workspaceId, "DELETE", `/calendar/events/${review.id}`)).status).toBe(404);
+      } finally {
+        db.transaction = real;
+      }
+      const [row] = await db
+        .select()
+        .from(schema.calendarEntries)
+        .where(eq(schema.calendarEntries.id, review.id));
+      expect(row?.title).toBe("Review");
     },
     SERVER_TEST_MS,
   );
@@ -1013,6 +1172,73 @@ describe("who may call", () => {
 });
 
 describe("at the same time", () => {
+  test("an Undo with ifStart and ifEnd goes back only while the event is where the move put it", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const event = await create(ana, workspaceId, {
+      title: "Review",
+      start: "2026-11-12T14:00:00Z",
+      end: "2026-11-12T15:00:00Z",
+      participants: [{ type: "person", id: beto.user.id }],
+    });
+    await update(ana, workspaceId, event.id, { start: "2026-11-14T14:00:00Z", end: "2026-11-14T15:00:00Z" });
+    // Someone else stretches it: the start is the same, the end isn't.
+    await update(beto, workspaceId, event.id, { end: "2026-11-14T16:00:00Z" });
+    const back = { start: "2026-11-12T14:00:00Z", end: "2026-11-12T15:00:00Z" };
+    const stale = await call(ana, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      ...back,
+      ifStart: "2026-11-14T14:00:00Z",
+      ifEnd: "2026-11-14T15:00:00Z",
+    });
+    expect([stale.status, stale.json.error.code]).toEqual([409, "calendar.changed_since"]);
+    const moved = await call(ana, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      ...back,
+      ifStart: "2026-11-13T14:00:00Z",
+    });
+    expect([moved.status, moved.json.error.code]).toEqual([409, "calendar.changed_since"]);
+    const kept = await update(ana, workspaceId, event.id, {
+      ...back,
+      ifStart: "2026-11-14T14:00:00Z",
+      ifEnd: "2026-11-14T16:00:00Z",
+    });
+    expect([kept.start, kept.end]).toEqual(["2026-11-12T14:00:00.000Z", "2026-11-12T15:00:00.000Z"]);
+  });
+
+  test("a change for a single event stops once someone made it a series: the series keeps its rule and its time", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const event = await create(ana, workspaceId, {
+      title: "Review",
+      start: "2026-11-10T14:00:00Z",
+      end: "2026-11-10T15:00:00Z",
+      participants: [{ type: "person", id: beto.user.id }],
+    });
+    // Beto opened it as a single event; Ana makes it repeat every Tuesday, with the same times.
+    await update(ana, workspaceId, event.id, { rule: { freq: "weekly", weekdays: ["TU"], timezone: "UTC" } });
+    const drag = await call(beto, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      start: "2026-11-10T16:00:00Z",
+      end: "2026-11-10T17:00:00Z",
+      ifStart: "2026-11-10T14:00:00Z",
+      ifEnd: "2026-11-10T15:00:00Z",
+      ifSingle: true,
+    });
+    expect([drag.status, drag.json.error.code]).toEqual([409, "calendar.became_series"]);
+    const rename = await call(beto, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
+      title: "Review (final)",
+      ifStart: "2026-11-10T14:00:00Z",
+      ifEnd: "2026-11-10T15:00:00Z",
+      ifSingle: true,
+    });
+    expect([rename.status, rename.json.error.code]).toEqual([409, "calendar.became_series"]);
+    const [row] = await server.deps.db
+      .select()
+      .from(schema.calendarEntries)
+      .where(eq(schema.calendarEntries.id, event.id));
+    expect([row?.title, row?.start.toISOString(), row?.rule?.freq]).toEqual([
+      "Review",
+      "2026-11-10T14:00:00.000Z",
+      "weekly",
+    ]);
+  });
+
   test(
     "two confirmations of one proposal make one event; the other gets proposal_closed",
     async () => {
@@ -1041,7 +1267,9 @@ describe("at the same time", () => {
         .select()
         .from(schema.calendarEntries)
         .where(eq(schema.calendarEntries.workspaceId, workspaceId));
-      expect(events.map((e) => e.title)).toEqual(["Sync"]);
+      expect(events.map((e) => [e.title, e.start.toISOString()])).toEqual([
+        ["Sync", "2026-11-04T13:00:00.000Z"],
+      ]);
     },
     SERVER_TEST_MS,
   );

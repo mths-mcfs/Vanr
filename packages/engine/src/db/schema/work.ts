@@ -428,6 +428,11 @@ export const calendarEntries = pgTable(
     createdBy: jsonb("created_by").$type<Actor>().notNull(),
     location: text("location"),
     description: text("description"),
+    /**
+     * An event from someone's Google Calendar that was shared here: the one here rules for good, even unshared later
+     * or once its Google original is gone.
+     */
+    ruledHere: boolean("ruled_here").notNull().default(false),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -451,9 +456,215 @@ export const calendarProposals = pgTable(
       .notNull()
       .default("pending"),
     eventId: text("event_id"),
+    /**
+     * The times offered, 1 to 3, in the agent's order. `start` and `end` hold the interval that covers them all (for
+     * the range query); the chosen one becomes the event.
+     */
+    options: jsonb("options").$type<{ start: string; end: string }[]>().notNull().default([]),
+    /** Index of the chosen time, and who chose it or dismissed the proposal. */
+    chosen: integer("chosen"),
+    decidedBy: text("decided_by"),
+    /** Conversation where the card was posted: whoever reads it sees the proposal; a participant picks there. */
+    channelId: text("channel_id"),
+    messageId: text("message_id"),
     createdAt: createdAt(),
   },
   (t) => [index("calendar_proposals_workspace_idx").on(t.workspaceId, t.start)],
+);
+
+/**
+ * Who changed each calendar entry: before and after each change, with its author (person or agent). An agent's
+ * change carries the id of its undoable action (`reversible_actions`); undoing it brings `before` back.
+ */
+export const calendarEntryChanges = pgTable(
+  "calendar_entry_changes",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    entryId: text("entry_id").notNull(),
+    actor: jsonb("actor").$type<Actor>().notNull(),
+    kind: text("kind", { enum: ["created", "updated", "deleted", "undone"] }).notNull(),
+    before: jsonb("before").$type<Record<string, unknown>>(),
+    after: jsonb("after").$type<Record<string, unknown>>(),
+    actionId: text("action_id"),
+    at: ts("at").notNull(),
+  },
+  (t) => [index("calendar_entry_changes_entry_idx").on(t.entryId, t.at)],
+);
+
+/** A person's outgoing ICS feed: the token leaves only once, at creation; only its hash is kept. Revoking ends it. */
+export const calendarIcsFeeds = pgTable(
+  "calendar_ics_feeds",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    createdAt: createdAt(),
+    revokedAt: ts("revoked_at"),
+  },
+  (t) => [
+    uniqueIndex("calendar_ics_feeds_token_uq").on(t.tokenHash),
+    // One live address per person: a second creation at the same time fails instead of leaving two.
+    uniqueIndex("calendar_ics_feeds_live_uq").on(t.workspaceId, t.userId).where(sql`revoked_at is null`),
+  ],
+);
+
+/** An outside calendar (a secret ICS address, sealed): only its busy times come in, without title or place. */
+export const outsideCalendars = pgTable(
+  "outside_calendars",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull(),
+    /** Address sealed with `seal`: the secret link of a Google or Apple calendar gives the whole calendar. */
+    url: text("url").notNull(),
+    /** The address's host, so the screen shows it without revealing the secret path. */
+    host: text("host").notNull(),
+    fetchedAt: ts("fetched_at"),
+    /**
+     * The last read that reached its end: the busy times kept are from then. Cleared by a read that found events it
+     * couldn't keep, until the next complete one.
+     */
+    readAt: ts("read_at"),
+    error: text("error"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("outside_calendars_user_idx").on(t.workspaceId, t.userId)],
+);
+
+export const outsideBusyTimes = pgTable(
+  "outside_busy_times",
+  {
+    calendarId: text("calendar_id")
+      .notNull()
+      .references(() => outsideCalendars.id, { onDelete: "cascade" }),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    start: ts("start").notNull(),
+    end: ts("end").notNull(),
+  },
+  (t) => [index("outside_busy_times_user_idx").on(t.workspaceId, t.userId, t.start)],
+);
+
+/**
+ * A person's Google Calendar, synced both ways. Tokens are sealed (`seal`). `syncToken` marks the last incremental
+ * read; the push channel (`channel*`) expires and is renewed before it does; `syncingUntil` is the lease of whoever
+ * syncs now, and `dirty` says a notice (or a change here) arrived during the sync, which then runs again at its end.
+ */
+export const googleCalendarConnections = pgTable(
+  "google_calendar_connections",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    email: text("email").notNull(),
+    accessToken: text("access_token").notNull(),
+    refreshToken: text("refresh_token").notNull(),
+    tokenExpiresAt: ts("token_expires_at").notNull(),
+    syncToken: text("sync_token"),
+    channelId: text("channel_id"),
+    channelResourceId: text("channel_resource_id"),
+    /** Hash of the channel's token: Google's notice carries the token, and only the channel's owner knows it. */
+    channelTokenHash: text("channel_token_hash"),
+    channelExpiresAt: ts("channel_expires_at"),
+    syncedAt: ts("synced_at"),
+    /** When a round last started, failing or not: the sweep takes the longest waiting first. */
+    attemptedAt: ts("attempted_at"),
+    /** Where a read stopped at the page cap: the next round goes on from there. */
+    pageToken: text("page_token"),
+    /** A full read under way since then: what it sees gets this mark, and what didn't get it leaves at its end. */
+    fullScanAt: ts("full_scan_at"),
+    /** Events from Google up to this time came in; the window moving past it reads the days it adds. */
+    importedUntil: ts("imported_until"),
+    /** The days the window gained, read up to here; with `backfillToken`, where that read stopped at the cap. */
+    backfillTo: ts("backfill_to"),
+    backfillToken: text("backfill_token"),
+    syncingUntil: ts("syncing_until"),
+    dirty: boolean("dirty").notNull().default(false),
+    /** Last error (`reconnect` when Google refused the refresh token). */
+    error: text("error"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("google_calendar_connections_user_uq").on(t.workspaceId, t.userId),
+    uniqueIndex("google_calendar_connections_channel_uq").on(t.channelId),
+  ],
+);
+
+/**
+ * A pair between an entry here (or one occurrence of a series, `occurrence` holding its start) and the event on
+ * Google. `origin`: `here` was sent from here; `google` came from there and became an entry here. `hash` is the
+ * content from the last time both sides matched: a difference says who changed.
+ */
+export const googleCalendarPairs = pgTable(
+  "google_calendar_pairs",
+  {
+    connectionId: text("connection_id")
+      .notNull()
+      .references(() => googleCalendarConnections.id, { onDelete: "cascade" }),
+    entryId: text("entry_id").notNull(),
+    occurrence: text("occurrence").notNull().default(""),
+    googleId: text("google_id").notNull(),
+    origin: text("origin", { enum: ["here", "google"] }).notNull(),
+    hash: text("hash").notNull(),
+    /** The occurrence's start: what leaves the window behind stays on Google as it was. */
+    start: ts("start").notNull(),
+    /** The full read that last saw the copy on Google (its `fullScanAt`). */
+    seenAt: ts("seen_at"),
+    /**
+     * On an import shared in Vanr (A39): Vanr never writes to its Google original again, not even to delete it.
+     */
+    frozen: boolean("frozen").notNull().default(false),
+    /** On an import: marked Free in Google, so the time search doesn't count it as busy (E32). */
+    free: boolean("free").notNull().default(false),
+  },
+  (t) => [
+    uniqueIndex("google_calendar_pairs_entry_uq").on(t.connectionId, t.entryId, t.occurrence),
+    uniqueIndex("google_calendar_pairs_google_uq").on(t.connectionId, t.googleId),
+  ],
+);
+
+/**
+ * Copies sent from here that leave the person's Google Calendar (an unlink, or another account replacing the link):
+ * kept until Google confirms the removal. One Google refused then goes when the person links that account again.
+ */
+export const googleCalendarCleanups = pgTable(
+  "google_calendar_cleanups",
+  {
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    /** The Google account that holds the copy: only a link to that account can remove it. */
+    email: text("email").notNull(),
+    googleId: text("google_id").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("google_calendar_cleanups_uq").on(t.workspaceId, t.userId, t.email, t.googleId)],
+);
+
+/**
+ * The busy times of a person's Google Calendar as last read, for the time search only: an event there counts as
+ * busy even when no event here shows it (a copy from another workspace, or an import a teammate deleted here).
+ */
+export const googleCalendarBusyTimes = pgTable(
+  "google_calendar_busy_times",
+  {
+    connectionId: text("connection_id")
+      .notNull()
+      .references(() => googleCalendarConnections.id, { onDelete: "cascade" }),
+    workspaceId: workspace(),
+    userId: text("user_id").notNull(),
+    googleId: text("google_id").notNull(),
+    start: ts("start").notNull(),
+    end: ts("end").notNull(),
+    /** The full read that last saw the event (its `fullScanAt`). */
+    seenAt: ts("seen_at"),
+  },
+  (t) => [
+    uniqueIndex("google_calendar_busy_times_uq").on(t.connectionId, t.googleId),
+    index("google_calendar_busy_times_user_idx").on(t.workspaceId, t.userId, t.start),
+  ],
 );
 
 // ---- Notifications ----

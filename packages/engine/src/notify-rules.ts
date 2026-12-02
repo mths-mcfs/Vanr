@@ -37,6 +37,8 @@ export const REASON_OF_KIND: Record<NotificationKind, NotificationReason> = {
   runner_connected: "runner_connected",
   browser_intervention: "browser_intervention",
   reaction: "reacted",
+  calendar_proposal: "event_proposed",
+  calendar_change: "event_changed",
 };
 
 /** Reasons that break through the quiet while the request is open. */

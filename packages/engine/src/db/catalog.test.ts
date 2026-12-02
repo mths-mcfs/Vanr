@@ -8,6 +8,7 @@ import postgres from "postgres";
 import { type Catalog, type CatalogQuery, readCatalog } from "./catalog";
 import expected from "./fixtures/catalog.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
+import calendarAgents from "./fixtures/catalog-calendar-agents-feeds-and-google.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
@@ -42,6 +43,7 @@ const additions: Partial<Catalog>[] = [
   // The reply-mode backfill only rewrites rows.
   {},
   secureRunnerP1,
+  calendarAgents,
 ];
 
 const sections = [
