@@ -3,11 +3,17 @@
 // time in the asking person's zone, a past proposal refused, the per-person ICS feed and outside calendars that
 // come in as busy time only. Every issue-derived entry follows the issue's visibility.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { AppNotification, CalendarEvent, CalendarEventChange, CalendarRange } from "@vanr/contract";
+import type {
+  AppNotification,
+  CalendarEvent,
+  CalendarEventChange,
+  CalendarRange,
+  Message,
+} from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { busyFromIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { refreshDueOutsideCalendars, refreshOutsideCalendar } from "../src/calendar-ics";
 import { openDm } from "../src/channels";
 import { postMessage } from "../src/messages";
@@ -89,6 +95,19 @@ async function team() {
   return { workspaceId, general, ana, beto, caio, lia, ...run };
 }
 type Team = Awaited<ReturnType<typeof team>>;
+
+/** Lia's run in her direct conversation with `who`, asked by them. */
+const dmRun = async (t: Team, who: Person) =>
+  toolRun(server, {
+    workspaceId: t.workspaceId,
+    agent: t.lia,
+    channelId: await openDm(server.deps.db, {
+      workspaceId: t.workspaceId,
+      userId: who.user.id,
+      other: { type: "agent", id: t.lia.id },
+    }),
+    asker: who,
+  });
 
 const week = (t: Team, who: Person = t.ana) =>
   ok<CalendarRange>(
@@ -328,7 +347,9 @@ describe("calendar with agents", () => {
     "an agent moves an event: the history says who, the person undoes it; after a later edit, undo is refused",
     async () => {
       const t = await team();
-      const { workspaceId, ana, beto, call: tool } = t;
+      const { workspaceId, ana, beto } = t;
+      // The events with people on them change only from the asking person's own conversation with the agent.
+      const { call: tool } = await dmRun(t, ana);
       const start = BASE + DAY + 4 * HOUR;
       const event = await createEvent(t, ana, {
         title: "Coffee",
@@ -424,12 +445,7 @@ describe("calendar with agents", () => {
 
       // Caio asked the agent while taking part; Beto then opened the event to everyone without him: Caio still
       // sees it, but putting it back is a change he can no longer make.
-      const caioRun = await toolRun(server, {
-        workspaceId,
-        agent: t.lia,
-        channelId: t.general,
-        asker: t.caio,
-      });
+      const caioRun = await dmRun(t, t.caio);
       const lunch = await createEvent(t, beto, {
         title: "Lunch",
         start: iso(start),
@@ -483,6 +499,63 @@ describe("calendar with agents", () => {
       });
       expect((await tool("update_calendar_event", { eventId: own.id, title: "Taken" })).isError).toBe(true);
       expect((await week(t, beto)).events.find((e) => e.id === own.id)?.title).toBe("Beto's only");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "from a channel an agent changes only an event everyone sees; one private to some people changes only from the asker's own DM",
+    async () => {
+      const t = await team();
+      const { workspaceId, general, ana, beto, caio } = t;
+      const start = BASE + DAY + 4 * HOUR;
+      const times = { start: iso(start), end: iso(start + HOUR) };
+      const secret = await createEvent(t, ana, {
+        title: "Layoffs plan",
+        ...times,
+        participants: [
+          { type: "person", id: ana.user.id },
+          { type: "person", id: beto.user.id },
+        ],
+      });
+      const open = await createEvent(t, ana, { title: "All hands", ...times, participants: [] });
+      const move = { start: iso(start + 2 * HOUR) };
+      const startOf = async (id: string) => (await week(t)).events.find((e) => e.id === id)?.start;
+      // The run's reply in #general carries the receipts of its actions, as the runtime links them; Caio reads it.
+      const cardsCaioReads = async () => {
+        const { message } = await postMessage(server.deps, {
+          workspaceId,
+          channel: await channelRow(server, general),
+          author: { type: "agent", id: t.lia.id },
+          body: "Done",
+          clientId: null,
+        });
+        if (t.actions.length > 0)
+          await server.deps.db
+            .update(schema.reversibleActions)
+            .set({ messageId: message.id })
+            .where(inArray(schema.reversibleActions.id, t.actions));
+        const read = await ok<{ messages: Message[] }>(
+          call(caio, workspaceId, "GET", `/channels/${general}/messages`),
+        );
+        return read.messages.flatMap((m) => m.actions.map((a) => [a.kind, a.target.title]));
+      };
+
+      const refused = await t.call("update_calendar_event", { eventId: secret.id, ...move });
+      expect(refused.isError).toBe(true);
+      expect(refused.content).toContain("your own direct conversation");
+      expect(refused.content).not.toContain("Layoffs");
+      expect(await startOf(secret.id)).toBe(times.start);
+      expect((await changesOf(t, secret.id)).map((c) => c.kind)).toEqual(["created"]);
+      expect(await cardsCaioReads()).toEqual([]);
+
+      expect((await t.call("update_calendar_event", { eventId: open.id, ...move })).isError).toBe(false);
+      expect(await startOf(open.id)).toBe(move.start);
+      expect(await cardsCaioReads()).toEqual([["calendar_event_updated", "All hands"]]);
+
+      const own = await dmRun(t, ana);
+      expect((await own.call("update_calendar_event", { eventId: secret.id, ...move })).isError).toBe(false);
+      expect(await startOf(secret.id)).toBe(move.start);
     },
     SERVER_TEST_MS,
   );

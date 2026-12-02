@@ -1041,6 +1041,11 @@ const updateEvent = defineStored({
       // Seen again too: an event made private meanwhile isn't changed by whom it no longer shows to.
       if (!row || !canSeeEvent(row, me)) throw new ToolInputError("Event not found");
       await domain(Promise.resolve().then(() => requireEditor(row, me)));
+      // As in list_events: the receipt and the reply stay in this conversation, so outside the person's own DM an
+      // event that only some people see isn't changed (E29).
+      const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
+      if (!ownDm && row.participants.some((p) => p.type === "person"))
+        throw new ToolInputError("This event is private to some people: ask in your own direct conversation");
       if (ruleOf(row)) throw new ToolInputError("This event repeats: ask the person to change the series");
       const start = input.start ? new Date(input.start) : row.start;
       const end = input.end ? new Date(input.end) : input.start ? eventEnd(row, start) : row.end;
