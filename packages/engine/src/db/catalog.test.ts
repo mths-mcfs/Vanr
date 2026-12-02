@@ -17,6 +17,7 @@ import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.j
 import messageEffects from "./fixtures/catalog-message-effects.json";
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
+import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
@@ -40,6 +41,7 @@ const additions: Partial<Catalog>[] = [
   conversation,
   // The reply-mode backfill only rewrites rows.
   {},
+  secureRunnerP1,
 ];
 
 const sections = [

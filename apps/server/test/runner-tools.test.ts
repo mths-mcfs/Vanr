@@ -1,4 +1,4 @@
-// The agent using the runner lent to it, end to end with the real runner (sandbox off): commands and files,
+// The agent using the runner lent to it, end to end with the real runner (a sandbox that only reports on): commands and files,
 // the workspace's command timeout, and a secret request delivered sealed from the card. The agent's runtime
 // (the model loop) comes with a later module, so each tool call goes through `runTool` with the tools the runtime
 // would pick for the agent (`environmentToolsFor`), as the person who asked; the people's side goes over HTTP.
@@ -10,14 +10,13 @@ import { sealSecret } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { RunnerClient } from "@vanr/runner/client";
 import { type DeviceStart, pair } from "@vanr/runner/pair";
-import { sandboxOff } from "@vanr/runner/sandbox";
 import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
-import { seedAgent, toolRun } from "./tool-run";
+import { passThroughSandbox, seedAgent, toolRun } from "./tool-run";
 
 let server: RunningServer;
 const clients: RunnerClient[] = [];
@@ -64,7 +63,7 @@ async function setup() {
     },
   });
   const runner = new RunnerClient({
-    sandbox: sandboxOff(),
+    sandbox: passThroughSandbox(),
     home,
     executors: [],
     browser: null,
@@ -112,7 +111,7 @@ describe("the agent's runner", () => {
       const ran = await t.ask(
         "execute_code",
         { command: "echo hello-from-runner && pwd" },
-        { toolOutput: (text) => live.push(text) },
+        { toolTerminal: (chunk) => live.push(chunk) },
       );
       expect(ran.isError).toBe(false);
       expect(ran.result).toContain("exit code: 0");
@@ -142,6 +141,11 @@ describe("the agent's runner", () => {
       expect((await t.ask("environment_stop", {})).result).toBe("Your runner is stopped.");
       expect((await t.ask("execute_code", { command: "echo x" })).result).toContain("environment_start");
       expect((await t.ask("environment_start", {})).result).toBe("Your runner is ready.");
+      // A paired runner keeps its rule after a person's stop: a run without a person starts it again.
+      expect((await api(t.ana, "POST", `${t.ws}/agents/${t.lia.id}/environment/stop`)).status).toBe(200);
+      expect((await t.ask("environment_start", {}, { personId: null, trigger: null })).result).toBe(
+        "Your runner is ready.",
+      );
 
       // A workspace that requires approval for commands: the call waits for the person's decision.
       const asked: ApprovalRequest[] = [];
@@ -153,7 +157,7 @@ describe("the agent's runner", () => {
         { command: "echo approved" },
         { requestApproval: approve(asked) },
       );
-      expect(asked[0]?.preview.title).toBe("Run a command on the runner");
+      expect(asked[0]?.preview.title).toBe("Run a command in your environment");
       expect(approved.result).toContain("approved");
 
       // Without a runner, the tools leave the agent. The notice goes out in the shape of every `environment.updated`.

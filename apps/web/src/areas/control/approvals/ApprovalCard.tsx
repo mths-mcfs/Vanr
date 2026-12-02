@@ -111,14 +111,35 @@ function EffectPreview({ approval }: { approval: Approval }) {
   );
 }
 
+/** Why the agent's command approval asked, when it did: `params.commandPolicy`. */
+type CommandPolicyAsk = { why: string[]; deletes: string[]; opaque: string[] };
+const commandPolicyOf = (params: Record<string, unknown>): CommandPolicyAsk | null => {
+  const p = params.commandPolicy as Partial<CommandPolicyAsk> | undefined;
+  return p !== undefined && Array.isArray(p.why)
+    ? { why: p.why, deletes: p.deletes ?? [], opaque: p.opaque ?? [] }
+    : null;
+};
+
 function WhyGate({ approval }: { approval: Approval }) {
   const t = useMessages("control");
   const lookup = useLookup("control");
-  const reason = approval.gateReason === null ? undefined : lookup(`gate.${approval.gateReason}`);
-  if (reason === undefined && approval.flags.length === 0) return null;
+  const policy = commandPolicyOf(approval.params);
+  const reasons = policy
+    ? policy.why.flatMap((why) => {
+        const text = lookup(`commandPolicy.${why}`, {
+          what: (why === "delete" ? policy.deletes : policy.opaque).join(", "),
+        });
+        return text === undefined ? [] : [text];
+      })
+    : [approval.gateReason === null ? undefined : lookup(`gate.${approval.gateReason}`)].filter(
+        (text) => text !== undefined,
+      );
+  if (reasons.length === 0 && approval.flags.length === 0) return null;
   return (
     <Block label={t("card.whyGate")}>
-      {reason !== undefined && <p>{reason}</p>}
+      {reasons.map((reason) => (
+        <p key={reason}>{reason}</p>
+      ))}
       {approval.flags.length > 0 && (
         <ul className="control-flags">
           {approval.flags.map((flag) => (

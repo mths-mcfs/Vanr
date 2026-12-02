@@ -28,9 +28,10 @@ export const canManageRunner = (viewer: Viewer, row: RunnerRow) =>
  * Using the runner: lending it to an agent, or making it act for a person (a run on their behalf, driving or
  * watching its browser, starting or stopping the agent's environment, ending an intervention on it). Whoever
  * administers agents, or whoever paired it. Every such entry asks here: a route through `requireRunnerUse`, a
- * socket, a sweep or a run through `personMayUseRunner`.
+ * socket, a sweep or a run through `personMayUseRunner`. The agent's cloud computer takes the same rule, as a
+ * runner its owner paired (`cloudComputer`).
  */
-export const canUseRunner = (viewer: Viewer, row: RunnerRow) =>
+export const canUseRunner = (viewer: Viewer, row: { pairedByUserId: string | null }) =>
   row.pairedByUserId === viewer.userId || can(viewer.role, "manage_agents");
 
 export function requireRunnerUse(viewer: Viewer, row: RunnerRow) {
@@ -42,7 +43,7 @@ export function requireRunnerUse(viewer: Viewer, row: RunnerRow) {
 export async function personMayUseRunner(
   db: Db,
   person: { workspaceId: string; userId: string },
-  row: RunnerRow,
+  row: { pairedByUserId: string | null },
 ): Promise<boolean> {
   const [member] = await db
     .select({ role: schema.members.role })
@@ -50,6 +51,11 @@ export async function personMayUseRunner(
     .where(and(eq(schema.members.workspaceId, person.workspaceId), eq(schema.members.userId, person.userId)));
   return !!member && canUseRunner({ userId: person.userId, role: member.role }, row);
 }
+
+/** The agent's cloud computer, for `canUseRunner`: it is its owner's, as if they had paired it. */
+export const cloudComputer = (agent: { ownerUserId: string | null }) => ({
+  pairedByUserId: agent.ownerUserId,
+});
 
 export async function runnerInWorkspace(db: Db, workspaceId: string, id: string): Promise<RunnerRow> {
   const [row] = await db
@@ -155,7 +161,9 @@ export async function environmentOf(deps: AppDeps, agentId: string): Promise<Age
         .from(sandboxPolicies)
         .where(eq(sandboxPolicies.workspaceId, agent.workspaceId))
     : [];
-  const target = await targetOf(deps, agent?.environmentId ?? null);
+  const target: EnvironmentTarget | null =
+    (await targetOf(deps, agent?.environmentId ?? null)) ??
+    (state?.cloud ? { kind: "cloud", runnerId: null, name: null, online: deps.cloud !== null } : null);
   return {
     status: target ? (state?.status ?? "stopped") : "none",
     target,

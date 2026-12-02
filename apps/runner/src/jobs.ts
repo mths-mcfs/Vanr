@@ -108,7 +108,7 @@ export function which(bin: string, env: Record<string, string | undefined> = pro
 
 export function executorCommand(
   executor: "claude_code" | "codex" | "shell",
-  input: { prompt: string; cwd: string; model?: string; session?: string; allow?: string[] },
+  input: { prompt: string; cwd: string; model?: string; session?: string; allow?: string[]; deny?: string[] },
   bins: { claude: string; codex: string },
   cliKind: AgentCli["kind"] | null,
 ): { cmd: string; args: string[]; stdin: string | null } {
@@ -127,6 +127,10 @@ export function executorCommand(
     // The assignment rule `npm test *` becomes `Bash(npm test:*)` for Claude Code.
     if (input.allow?.length)
       args.push("--allowedTools", input.allow.map((r) => `Bash(${r.replace(/ \*$/, ":*")})`).join(","));
+    // The agent's "deny" rule: Claude Code refuses the exact command and everything that starts with it, above
+    // what `allow` lets through. Codex has no per-command list: it stays with its sandbox.
+    if (input.deny?.length)
+      args.push("--disallowedTools", input.deny.flatMap((p) => [`Bash(${p})`, `Bash(${p}:*)`]).join(","));
     if (input.model) args.push("--model", input.model);
     if (input.session) args.push("--resume", input.session);
     return { cmd: bins.claude, args, stdin: input.prompt };
@@ -669,6 +673,7 @@ interface JobStartArgs {
   session?: string;
   timeoutSeconds?: number;
   allow?: string[];
+  deny?: string[];
   network?: NetworkPolicyFrame;
 }
 

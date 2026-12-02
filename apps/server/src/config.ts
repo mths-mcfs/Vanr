@@ -70,6 +70,10 @@ const EnvSchema = z.object({
   /** Search embeddings: `voyage` (with VOYAGE_API_KEY), `fake` (tests and dev) or `off`. Default: voyage with a key, else off. */
   SEARCH_EMBEDDER: z.enum(["voyage", "fake", "off"]).optional(),
   VOYAGE_API_KEY: z.string().optional(),
+  /** The cloud machine's E2B key. The cloud computer stays locked off until #180, even with it (`cloudProviderFor`). */
+  E2B_API_KEY: z.string().min(1).optional(),
+  /** The machine's template: `desktop` has a screen, for screen control. */
+  E2B_TEMPLATE: z.string().min(1).default("desktop"),
   /** Gotenberg (LibreOffice) for the PDF preview of docx, xlsx and pptx. Without it, the preview is the extracted text. */
   GOTENBERG_URL: z.string().url().optional(),
   COMPOSIO_API_KEY: z.string().optional(),
@@ -141,6 +145,8 @@ export interface Config {
   durable: { version: string; poolSize: number };
   search: { embedder: { kind: "voyage"; apiKey: string } | { kind: "fake" } | { kind: "off" } };
   drive: { gotenbergUrl: string | null };
+  /** The cloud machine's provider; null = only paired runners. */
+  cloud: { provider: "e2b"; apiKey: string; template: string } | null;
   /** Signs the runner update manifest (the seed and the public key it derives). */
   runnerSigning: { seed: string; publicKey: string } | null;
   integrations: {
@@ -284,6 +290,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     durable: { version: e.DURABLE_VERSION, poolSize: e.DURABLE_POOL },
     search: { embedder },
     drive: { gotenbergUrl: e.GOTENBERG_URL?.replace(/\/$/, "") ?? null },
+    cloud: e.E2B_API_KEY ? { provider: "e2b", apiKey: e.E2B_API_KEY, template: e.E2B_TEMPLATE } : null,
     runnerSigning: e.RUNNER_SIGNING_KEY
       ? { seed: e.RUNNER_SIGNING_KEY.trim(), publicKey: publicKeyFor(e.RUNNER_SIGNING_KEY) }
       : null,

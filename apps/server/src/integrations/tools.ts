@@ -20,6 +20,7 @@ import { assignmentToolsFor } from "../assignments/tools";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { environmentToolsFor } from "../runners/agent-tools";
+import { cloudToolsFor } from "../runners/cloud-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
 import { DRAFT_REFUSAL, define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import {
@@ -466,7 +467,8 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
 export async function toolsFor(
   deps: AppDeps,
   agent: AgentRow,
-  where: { channel: ChannelRow; threadId: string | null },
+  /** `cloud`: the run chose the cloud when it started; without it, the cloud tools aren't offered. */
+  where: { channel: ChannelRow; threadId: string | null; cloud?: boolean },
 ): Promise<ToolDef<unknown>[]> {
   const { workspaceId } = agent;
   const grants = await grantsOf(deps.db, agent.id);
@@ -485,7 +487,8 @@ export async function toolsFor(
   for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
-  for (const t of await environmentToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
+  for (const t of [...(await environmentToolsFor(run)), ...(where.cloud ? await cloudToolsFor(run) : [])])
+    if (!allow.denied(t.name)) tools.push(t);
   // In an assignment's conversation, the plan is the assignment's (`update_plan` with deliverables): it takes the
   // place of the run's short plan, which has the same name.
   const assignment = (await assignmentToolsFor(deps, agent, where.threadId)).filter(

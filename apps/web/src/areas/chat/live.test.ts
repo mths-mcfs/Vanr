@@ -1,6 +1,7 @@
 // The live runs of a conversation from their events, and against the server's list of active runs.
 import { describe, expect, test } from "bun:test";
 import type { ActiveRun } from "@vanr/contract";
+import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import {
   applyRunEvent,
   isQuiet,
@@ -10,6 +11,7 @@ import {
   reconcile,
   showing,
 } from "./live.ts";
+import { stepsOf } from "./Steps.tsx";
 
 const base = { runId: "run_1", agentId: "agt_scout", threadId: null };
 const play = (events: Parameters<typeof applyRunEvent>[2][], start: readonly LiveRun[] = [], now = 1000) =>
@@ -61,8 +63,92 @@ describe("a live run", () => {
         output: "boom",
         isError: true,
         running: false,
+        terminal: null,
       },
     ]);
+  });
+
+  test("the terminal: pieces in order, a repeat doesn't go in, and a tab that joins midway knows it lost the start", () => {
+    const call = {
+      type: "run.tool_call",
+      toolUseId: "tu_1",
+      tool: "execute_code",
+      detail: "npm test",
+    } as const;
+    const piece = (offset: number, chunk: string) =>
+      ({ type: "run.tool_terminal", toolUseId: "tu_1", offset, chunk }) as const;
+    const [run] = play([
+      call,
+      piece(0, "\x1b[32mone\x1b[0m\r\n"),
+      piece(14, "two\r\n"),
+      piece(14, "two\r\n"),
+    ]);
+    const step = run?.steps[0];
+    expect(step?.kind === "tool" && step.terminal).toEqual({
+      text: "\x1b[32mone\x1b[0m\r\ntwo\r\n",
+      end: 19,
+      from: 0,
+      cut: false,
+    });
+    const [late] = play([call, piece(500, "end\r\n")]);
+    const joined = late?.steps[0];
+    expect(joined?.kind === "tool" && joined.terminal).toEqual({
+      text: "end\r\n",
+      end: 505,
+      from: 500,
+      cut: false,
+    });
+  });
+
+  test("a gap in the terminal starts the screen over, and passing the cap says the start was cut", () => {
+    const call = { type: "run.tool_call", toolUseId: "tu_1", tool: "execute_code", detail: "x" } as const;
+    const piece = (offset: number, chunk: string) =>
+      ({ type: "run.tool_terminal", toolUseId: "tu_1", offset, chunk }) as const;
+    const [gap] = play([call, piece(0, "one\r\n"), piece(50, "later\r\n")]);
+    const step = gap?.steps[0];
+    expect(step?.kind === "tool" && step.terminal).toEqual({
+      text: "later\r\n",
+      end: 57,
+      from: 50,
+      cut: false,
+    });
+    const big = "x".repeat(TERMINAL_MAX);
+    const [long] = play([call, piece(0, big), piece(TERMINAL_MAX, "y")]);
+    const kept = long?.steps[0];
+    expect(
+      kept?.kind === "tool" && kept.terminal && { from: kept.terminal.from, cut: kept.terminal.cut },
+    ).toEqual({
+      from: 0,
+      cut: true,
+    });
+  });
+
+  test("the saved terminal comes back with the result, with the note that its start was cut", () => {
+    const steps = stepsOf([
+      {
+        seq: 1,
+        kind: "tool_call",
+        createdAt: "2026-11-14T12:00:00.000Z",
+        data: { toolUseId: "tu_1", name: "execute_code", input: { command: "npm test" } },
+      },
+      {
+        seq: 2,
+        kind: "tool_result",
+        createdAt: "2026-11-14T12:00:05.000Z",
+        data: {
+          toolUseId: "tu_1",
+          content: "exit code: 0",
+          terminal: "\x1b[32mok\x1b[0m\r\n",
+          terminalCut: true,
+        },
+      },
+    ]);
+    expect(steps[0]?.kind === "tool" && steps[0].terminal).toEqual({
+      text: "\x1b[32mok\x1b[0m\r\n",
+      end: 13,
+      from: 0,
+      cut: true,
+    });
   });
 
   test("a stop removes it; an answer keeps it until the answer shows or a while passes", () => {
@@ -136,6 +222,8 @@ describe("whoever opens the conversation mid-run", () => {
       detail: "kiln B",
       ok: true,
       output: "3 readings",
+      terminal: "\u001b[32m3 readings\u001b[0m\r\n",
+      terminalCut: true,
     },
     {
       kind: "action",
@@ -166,6 +254,7 @@ describe("whoever opens the conversation mid-run", () => {
         output: "3 readings",
         isError: false,
         running: false,
+        terminal: { text: "\u001b[32m3 readings\u001b[0m\r\n", end: 21, from: 0, cut: true },
       },
       {
         kind: "tool",
@@ -176,6 +265,7 @@ describe("whoever opens the conversation mid-run", () => {
         output: null,
         isError: false,
         running: true,
+        terminal: null,
       },
     ]);
   });

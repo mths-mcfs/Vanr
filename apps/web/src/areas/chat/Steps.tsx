@@ -3,13 +3,15 @@
 // answer is posted, the saved steps are read from the run when someone opens them.
 import { useApiQuery } from "@vanr/client/react";
 import type { RunStep } from "@vanr/contract";
-import { Icon, Skeleton } from "@vanr/ui";
+import { Icon, Skeleton, Spinner } from "@vanr/ui";
 import { ChevronRight, CircleAlert, LoaderCircle, Wrench } from "lucide-react";
-import { useId, useState } from "react";
+import { lazy, Suspense, useId, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { BrowserHistory } from "../agents/BrowserHistory.tsx";
 import { useConversation } from "./context.tsx";
-import type { LiveStep } from "./live.ts";
+import type { LiveStep, StepTerminal } from "./live.ts";
+
+const TerminalView = lazy(() => import("./TerminalView.tsx"));
 
 const PREVIEW = 4000;
 
@@ -44,16 +46,35 @@ function ToolStep({ step }: { step: Extract<LiveStep, { kind: "tool" }> }) {
               <pre>{preview(step.input)}</pre>
             </section>
           )}
-          {step.output === null ? (
-            <p className="chat-note">{step.running ? t("step.waiting") : t("step.noOutput")}</p>
-          ) : (
+          {step.terminal !== null && <CallTerminal terminal={step.terminal} />}
+          {step.output !== null ? (
+            // With a terminal too: the result carries what the terminal doesn't (the exit code, an error).
             <section aria-label={step.isError ? t("step.error") : t("step.output")}>
               <pre>{preview(step.output)}</pre>
             </section>
+          ) : (
+            step.terminal === null && (
+              <p className="chat-note">{step.running ? t("step.waiting") : t("step.noOutput")}</p>
+            )
           )}
         </div>
       )}
     </li>
+  );
+}
+
+/** The command's terminal, with a note when the start of the output isn't on screen. */
+function CallTerminal({ terminal }: { terminal: StepTerminal }) {
+  const t = useMessages("chat");
+  return (
+    <div className="chat-terminal-box">
+      {(terminal.from > 0 || terminal.cut) && (
+        <p className="chat-note">{terminal.cut ? t("step.terminalCut") : t("step.terminalLate")}</p>
+      )}
+      <Suspense fallback={<Spinner label={t("step.terminalLoading")} />}>
+        <TerminalView terminal={terminal} label={t("step.terminal")} />
+      </Suspense>
+    </div>
   );
 }
 
@@ -91,12 +112,21 @@ export function stepsOf(saved: readonly RunStep[]): LiveStep[] {
         output: null,
         isError: false,
         running: false,
+        terminal: null,
       });
     } else if (step.kind === "tool_result") {
       const index = out.findIndex((entry) => entry.kind === "tool" && entry.key === data.toolUseId);
       const call = out[index];
       if (call?.kind === "tool")
-        out[index] = { ...call, output: data.content ?? "", isError: data.isError === true };
+        out[index] = {
+          ...call,
+          output: data.content ?? "",
+          isError: data.isError === true,
+          terminal:
+            data.terminal === undefined
+              ? null
+              : { text: data.terminal, end: data.terminal.length, from: 0, cut: data.terminalCut === true },
+        };
     }
   }
   return out;

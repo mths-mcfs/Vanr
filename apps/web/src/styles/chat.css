@@ -598,6 +598,21 @@
     white-space: pre-wrap;
   }
 
+  /* The command's terminal (xterm.js, 120 columns): it scrolls sideways on a narrow screen. */
+  .chat-terminal-box {
+    display: grid;
+    gap: var(--vr-space-1);
+    min-width: 0;
+  }
+
+  .chat-terminal {
+    max-width: 100%;
+    overflow-x: auto;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
   .chat-saved-steps__toggle {
     padding-inline-start: 0;
   }

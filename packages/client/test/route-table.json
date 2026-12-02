@@ -537,6 +537,16 @@
       "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/browser/log/:entryId/shot"
     },
     {
+      "name": "getAgentCloudUsage",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/cloud"
+    },
+    {
+      "name": "getAgentCommandPolicy",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/approval"
+    },
+    {
       "name": "getAgentEnvironment",
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/environment"
@@ -1288,6 +1298,16 @@
       "name": "setAgentChannels",
       "verb": "PUT",
       "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/channels"
+    },
+    {
+      "name": "setAgentCloudBudget",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/cloud"
+    },
+    {
+      "name": "setAgentCommandPolicy",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/approval"
     },
     {
       "name": "setAgentEnvironmentTarget",

@@ -28,7 +28,7 @@ import { type Answer, type Answerer, doing, exec, pairFake, requests } from "./f
 import { body, SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
-import { racing, seedAgent, toolRun } from "./tool-run";
+import { racing, recordSandboxOn, seedAgent, toolRun } from "./tool-run";
 
 const {
   agents,
@@ -61,6 +61,7 @@ async function team(answer?: Answerer, browser = false) {
   const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
   const fake = await pairFake(server, ana, workspaceId, { answer, browser, open });
   await server.deps.db.update(agents).set({ environmentId: fake.runnerId }).where(eq(agents.id, lia.id));
+  await recordSandboxOn(server, fake.runnerId);
   return { ana, beto, workspaceId, general, lia, fake, ws: `/api/v1/workspaces/${workspaceId}` };
 }
 type Team = Awaited<ReturnType<typeof team>>;
@@ -797,7 +798,9 @@ describe("commands on the agent's runner", () => {
       // An assignment that asks for every command: a denial runs nothing; an approval runs it once.
       const row = await assignmentOf(t, { commandPolicy: "always" });
       const a = await run(t, row.threadId);
-      const denied = a.call("execute_code", { command: "git push --force" });
+      // A force push deletes history: the agent's policy sends it to a person first (K3), so the assignment's
+      // own gate is shown with a plain push.
+      const denied = a.call("execute_code", { command: "git push origin main" });
       await decide(await pendingCommand(row.id), "denied");
       expect((await denied).content).toContain("A person denied this command");
       expect(requests(t.fake.runner, "exec")).toEqual([]);
@@ -848,6 +851,8 @@ describe("commands on the agent's runner", () => {
       ).toEqual([]);
       vanish = false;
       await t.fake.connect();
+      // The new hello reports the test runner's sandbox as off again.
+      await recordSandboxOn(server, t.fake.runnerId);
       expect((await r.call("execute_code", { command: "bun test" })).content).toContain("ran: bun test");
       expect((await r.call("start_job", { title: "Fix", prompt: "Fix the clock test" })).content).toContain(
         "Started job",

@@ -21,6 +21,7 @@ import type {
   NetworkPolicyFrame,
   ReadResult,
 } from "@vanr/engine/runner-protocol";
+import { plainTerminal } from "@vanr/engine/terminal";
 import { type Access, protectedPath, RunnerError, WALK_MAX } from "./access";
 import { cliEnv, noPlanEnv } from "./cli";
 import {
@@ -170,9 +171,19 @@ export function agentEnv(
   return env;
 }
 
+/** Bun's PTY (POSIX only): the command believes it is in a terminal and sends color and progress. */
+const ptyAvailable = () => process.platform !== "win32" && typeof Bun !== "undefined" && "Terminal" in Bun;
+
 export async function execOp(
   ctx: OpContext,
-  args: { command: string; cwd?: string; timeoutSeconds?: number; network?: NetworkPolicyFrame },
+  args: {
+    command: string;
+    cwd?: string;
+    timeoutSeconds?: number;
+    network?: NetworkPolicyFrame;
+    /** Live terminal: runs in a PTY of this size; without a PTY on the system, through pipes. */
+    pty?: { cols: number; rows: number };
+  },
 ): Promise<ExecResult> {
   ctx.access.requireTool("commands");
   const root = ctx.access.agentRoot(ctx.agent);
@@ -209,16 +220,10 @@ export async function execOp(
   const timeoutMs = (args.timeoutSeconds ?? 60) * 1000;
   try {
     return await new Promise<ExecResult>((resolve) => {
-      const child = spawn(
-        win ? "cmd" : "/bin/sh",
-        win ? ["/d", "/s", "/c", args.command] : ["-c", wrapped?.command ?? args.command],
-        {
-          cwd,
-          env: agentEnv(root, { secrets: secrets.env, internal: noPlanEnv(root) }),
-          detached: !win,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+      const env = agentEnv(root, { secrets: secrets.env, internal: noPlanEnv(root) });
+      // With secrets, no PTY: colors in a terminal can split a secret with escape sequences, which the live masking
+      // reads as plain text and wouldn't recognize. Piped, programs print it whole and the masking holds.
+      const pty = args.pty && ptyAvailable() && secrets.masks.length === 0 ? args.pty : null;
       const out = new Capture(secrets.masks);
       const err = new Capture(secrets.masks);
       let streamed = 0;
@@ -239,10 +244,12 @@ export async function execOp(
         pending = [];
       };
       const flusher = setInterval(flush, STREAM_EVERY_MS);
+      let pid: number | undefined;
+      let killOne: (signal: NodeJS.Signals) => void = () => {};
       const kill = (signal: NodeJS.Signals) => {
         try {
-          if (child.pid && !win) process.kill(-child.pid, signal);
-          else child.kill(signal);
+          if (pid && !win) process.kill(-pid, signal);
+          else killOne(signal);
         } catch {
           // already exited
         }
@@ -260,17 +267,11 @@ export async function execOp(
         stop();
       };
       ctx.signal.addEventListener("abort", onAbort, { once: true });
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (s: string) => {
-        out.push(s);
-        if (ctx.onOutput) pending.push({ stream: "stdout", chunk: s });
-      });
-      child.stderr.on("data", (s: string) => {
-        err.push(s);
-        if (ctx.onOutput) pending.push({ stream: "stderr", chunk: s });
-      });
-      child.on("close", (code) => {
+      const data = (stream: "stdout" | "stderr", s: string) => {
+        (stream === "stdout" ? out : err).push(s);
+        if (ctx.onOutput) pending.push({ stream, chunk: s });
+      };
+      const close = (code: number | null) => {
         clearTimeout(timer);
         clearInterval(flusher);
         ctx.signal.removeEventListener("abort", onAbort);
@@ -278,16 +279,69 @@ export async function execOp(
         // What the masks still held goes out at the end, masked.
         emit("stdout", live.stdout.end());
         emit("stderr", live.stderr.end());
+        const stdout = out.text();
         resolve({
           exitCode: timedOut ? 124 : canceled ? 130 : code,
-          stdout: out.text(),
+          // In a PTY the output comes with color and `\r`: the model reads the clean version, masked again
+          // (a secret split by an escape sequence only shows once the sequence is gone); the person saw the raw.
+          stdout: pty ? maskSecrets(plainTerminal(stdout), secrets.masks) : stdout,
           stderr: uncheckedNote(wrapped?.unchecked) + err.text(),
           truncated: out.cut || err.cut,
           timedOut,
           durationMs: Date.now() - started,
           blocked: network.mode === "allowlist" ? (wrapped?.blocked() ?? []).slice(0, 50) : [],
         });
-      });
+      };
+      if (pty) {
+        // Input closed (`</dev/null`), as with pipes: what asks a question gets end of file instead of waiting
+        // for the time to run out. Output and errors go together to the terminal.
+        const decoder = new TextDecoder();
+        let drained = () => {};
+        const ended = new Promise<void>((r) => {
+          drained = r;
+        });
+        let proc: Bun.Subprocess;
+        try {
+          proc = Bun.spawn(["/bin/sh", "-c", `exec </dev/null; ${wrapped?.command ?? args.command}`], {
+            cwd,
+            env: { ...env, TERM: "xterm-256color", COLUMNS: String(pty.cols), LINES: String(pty.rows) },
+            terminal: {
+              cols: pty.cols,
+              rows: pty.rows,
+              data: (_t, bytes) => data("stdout", decoder.decode(bytes, { stream: true })),
+              exit: () => drained(),
+            },
+          });
+        } catch (e) {
+          err.push(String(e));
+          close(null);
+          return;
+        }
+        pid = proc.pid;
+        killOne = (signal) => proc.kill(signal);
+        void proc.exited.then(async (code) => {
+          // What the terminal still had buffered arrives before the end; a background process that holds the
+          // terminal doesn't hold the result.
+          await Promise.race([ended, Bun.sleep(200)]);
+          const rest = decoder.decode();
+          if (rest) data("stdout", rest);
+          proc.terminal?.close();
+          close(proc.signalCode ? null : code);
+        });
+        return;
+      }
+      const child = spawn(
+        win ? "cmd" : "/bin/sh",
+        win ? ["/d", "/s", "/c", args.command] : ["-c", wrapped?.command ?? args.command],
+        { cwd, env, detached: !win, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      pid = child.pid;
+      killOne = (signal) => child.kill(signal);
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (s: string) => data("stdout", s));
+      child.stderr.on("data", (s: string) => data("stderr", s));
+      child.on("close", close);
       child.on("error", (e) => {
         err.push(String(e));
       });

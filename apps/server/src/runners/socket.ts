@@ -175,7 +175,7 @@ async function hello(deps: AppDeps, ws: RunnerSocket, frame: HelloFrame) {
     ws.data.runnerId = row.id;
     ws.data.workspaceId = row.workspaceId;
     resetLiveViewsOf(row.id);
-    const previous = deps.runners.register(row.id, ws);
+    const previous = deps.runners.register(row.id, ws, frame.features);
     if (previous) reject(previous, "replaced", "This runner connected again from another process");
     // A revocation between the session and the registration: it already closed the connections that existed.
     const [now] = await deps.db

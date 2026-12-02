@@ -41,6 +41,12 @@ export default {
   "card.why": "Why the agent asks",
   "card.whyGate": "Why it needs you",
   "gate.destination_not_allowed": "The destination is not on the allowed list.",
+  "commandPolicy.delete":
+    "The command deletes ({what}). A delete the command reader recognizes asks a person.",
+  "commandPolicy.opaque": "There's no way to tell what the command does without running it ({what}).",
+  "commandPolicy.rule": "A rule of this agent says to ask.",
+  "commandPolicy.manual": "This agent is on manual approval.",
+  "commandPolicy.unsandboxed": "The runner's sandbox is off: in Auto, every command asks a person.",
   "gate.irreversible": "The effect cannot be undone.",
   "gate.policy": "The workspace asks a person before this kind of action.",
   "gate.rule_of_two": "The run read outside content and holds a secret, so a person checks before it acts.",

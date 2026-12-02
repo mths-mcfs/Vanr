@@ -200,6 +200,10 @@ export default {
   "step.input": "O que a ferramenta recebeu",
   "step.output": "O que a ferramenta devolveu",
   "step.error": "O que deu errado",
+  "step.terminal": "O terminal do comando",
+  "step.terminalLoading": "Abrindo o terminal",
+  "step.terminalLate": "O comando já estava rodando quando você abriu isto; o começo não aparece.",
+  "step.terminalCut": "A saída foi longa; só o fim ficou guardado.",
   "steps.show": {
     one: "Ver o passo por trás desta resposta",
     other: "Ver os {count} passos por trás desta resposta",

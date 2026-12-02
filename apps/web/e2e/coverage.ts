@@ -145,7 +145,7 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 13,
     name: "Pair a runner and run a command on it",
-    status: "partial",
+    status: "covered",
     by: [
       {
         file: "runners.e2e.ts",
@@ -155,9 +155,11 @@ export const COVERAGE: readonly Journey[] = [
         file: "integrated.e2e.ts",
         test: "from sign-up to a paired runner: an owner and a member work across the areas with an agent",
       },
+      {
+        file: "runners.e2e.ts",
+        test: "running a command on the paired runner: a live terminal, and a wrapped delete that waits for a person",
+      },
     ],
-    missing: "Running a command on the paired runner.",
-    rest: "P33",
   },
   {
     journey: 14,

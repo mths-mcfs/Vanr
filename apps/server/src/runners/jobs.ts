@@ -3,10 +3,12 @@
 
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { AgentRef, JobSnapshot } from "@vanr/engine/runner-protocol";
+import { type AgentRef, JOB_DENY_FEATURE, type JobSnapshot } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
+import { ToolInputError } from "../runtime/tools";
+import { storedPolicy } from "./approval";
 import { networkPolicyFor, recordBlocked } from "./network";
 import { type JobRow, toJob } from "./runners";
 
@@ -86,6 +88,21 @@ export async function startJob(
   emitJob(deps, row);
   try {
     const network = await networkPolicyFor(deps, input.workspaceId, input.agent.id);
+    // The agent's "deny" rule holds in the job's Claude Code too.
+    const deny = (await storedPolicy(deps, input.agent.id)).rules
+      .filter((rule) => rule.kind === "command" && rule.action === "deny")
+      .map((rule) => rule.prefix);
+    // Only Claude Code takes the deny list (`--disallowedTools`): a shell job runs its command as is and Codex has
+    // no per-command list, so an agent with a deny rule gets neither.
+    if (deny.length && input.executor !== "claude_code")
+      throw new ToolInputError(
+        `Not run: a deny rule on your environment holds, and a ${input.executor === "codex" ? "Codex" : "shell"} job can't keep it. Use Claude Code, or ask a person to remove the rule.`,
+      );
+    // A runner from before the rules would drop `deny` and run the job without it: it gets no such job.
+    if (deny.length && !deps.runners.has(input.runnerId, JOB_DENY_FEATURE))
+      throw new ToolInputError(
+        "This runner is too old to keep the agent's deny rules in a job. Ask whoever paired it to update it.",
+      );
     const started = await deps.runners.call<"job.start", { startedAt: string }>(
       input.runnerId,
       "job.start",
@@ -98,6 +115,7 @@ export async function startJob(
         ...(input.model ? { model: input.model } : {}),
         ...(input.session ? { session: input.session } : {}),
         ...(input.allow?.length ? { allow: input.allow } : {}),
+        ...(deny.length ? { deny } : {}),
         network,
       },
       { agent: input.agent, timeoutMs: 30_000 },

@@ -57,6 +57,16 @@ test("a secret split between two pieces of the stream does not go out in either"
   expect(r.stdout).toBe("[secret:S]");
 });
 
+test("an agent that holds a secret runs piped even when a terminal is asked, and the secret comes out masked", async () => {
+  const streamed: string[] = [];
+  const r = await execOp(ctx(streamed), {
+    command: `if [ -t 1 ]; then echo tty; else echo pipe; fi; printf '%s' '${SECRET}'`,
+    pty: { cols: 80, rows: 24 },
+  });
+  expect(r.stdout).toBe("pipe\n[secret:S]");
+  expect(streamed.join("")).not.toContain(SECRET);
+});
+
 test("a secret across the cap of the captured output is masked before the cut, not half shown", async () => {
   const r = await execOp(ctx([]), { command: `'${process.execPath}' '${emit}' cut` });
   expect(r.truncated).toBe(true);

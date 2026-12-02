@@ -390,7 +390,13 @@ export type {
   Weekday,
 } from "./routines.ts";
 export type {
+  AgentCommandPolicy,
   AgentEnvironment,
+  CloudEnvironmentUsage,
+  CommandApprovalMode,
+  CommandRule,
+  CommandRuleAction,
+  CommandRuleKind,
   EnvironmentTarget,
   Job,
   JobOutput,
@@ -403,6 +409,12 @@ export type {
   RunnerPairing,
   RunnerSandbox,
   SandboxSettings,
+} from "./runners.ts";
+export {
+  COMMAND_APPROVAL_MODES,
+  COMMAND_RULE_ACTIONS,
+  COMMAND_RULE_KINDS,
+  COMMAND_RULES_MAX,
 } from "./runners.ts";
 export type { ActiveRun, Run, RunActivity, RunPlanStep, RunStatus, RunStep, RunStepKind } from "./runs.ts";
 export type { AskAnswer, AskSource, PaletteResult, SearchHit, SearchKind } from "./search.ts";

@@ -20,6 +20,7 @@ import {
   SECRET_FIELDS,
   secretBrowserBinding,
 } from "@vanr/engine/browser-policy";
+import { judgeCommand, judgePath } from "@vanr/engine/command-policy";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { injectionSignals, injectionWarning } from "@vanr/engine/injection";
@@ -35,6 +36,7 @@ import {
   type RunnerOp,
   reservedSecretName,
 } from "@vanr/engine/runner-protocol";
+import { TERMINAL_SIZE } from "@vanr/engine/terminal";
 import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";
@@ -52,6 +54,7 @@ import {
   type ToolPlan,
   type ToolResult,
 } from "../runtime/tools";
+import { approvalPolicyFor, deniedText, planFields } from "./approval";
 import { driverOf, openIntervention, policyFor, recordStep } from "./browser-guard";
 import { RunnerCallError } from "./hub";
 import { blockedText, networkPolicyFor, publishNetwork, recordBlocked, toNetworkRequest } from "./network";
@@ -64,11 +67,10 @@ import {
   toSecretRequest,
   waitIntervention,
 } from "./requests";
-import { canUseRunner, emitEnvironment, type RunnerRow } from "./runners";
+import { emitEnvironment, personMayUseRunner, type RunnerRow } from "./runners";
 
 const {
   agents,
-  members,
   runners,
   agentEnvironments,
   secretPrompts,
@@ -81,10 +83,7 @@ const {
 const ref = (agent: Pick<AgentRow, "id" | "handle">): AgentRef => ({ id: agent.id, handle: agent.handle });
 
 /** Bytes a file may have to go to or come from the runner through the Drive. */
-const FILE_MAX = 5_000_000;
-/** What the command's live output keeps (the last characters) and how often it goes to the screen. */
-const LIVE_TAIL = 8000;
-const LIVE_EVERY_MS = 250;
+export const FILE_MAX = 5_000_000;
 /**
  * Stdout and stderr the model gets from a command. Together they stay under TOOL_OUTPUT_MAX, so a long stdout
  * never pushes the stderr (where the error usually is) past the result's own cut.
@@ -122,11 +121,7 @@ async function runnerOf(
     throw new ToolInputError("Your runner was removed. Ask a person to lend you another one.");
   const personId = ctx.personId ?? ctx.trigger?.authorId ?? null;
   if (personId) {
-    const [member] = await db
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.workspaceId, ctx.workspaceId), eq(members.userId, personId)));
-    if (!member || !canUseRunner({ userId: personId, role: member.role }, m))
+    if (!(await personMayUseRunner(db, { workspaceId: ctx.workspaceId, userId: personId }, m)))
       throw new ToolInputError(
         "The person who asked may not use your runner, so you can't use it for them. Someone who may use it has to ask.",
       );
@@ -232,24 +227,13 @@ async function onRunner<O extends RunnerOp, T>(
   opts: { timeoutMs?: number; stream?: boolean; runner: RunnerRow },
 ): Promise<{ runner: RunnerRow; data: T }> {
   const { runner } = opts;
-  let out = "";
-  let last = 0;
   try {
     const data = await ctx.deps.runners.call<O, T>(runner.id, op, args, {
       agent: ref(ctx.agent),
       signal: ctx.signal,
       timeoutMs: opts.timeoutMs,
-      ...(opts.stream
-        ? {
-            onOutput: (_s, chunk) => {
-              out = (out + chunk).slice(-LIVE_TAIL);
-              const now = ctx.deps.now().getTime();
-              if (now - last < LIVE_EVERY_MS) return;
-              last = now;
-              ctx.toolOutput(out);
-            },
-          }
-        : {}),
+      // Live terminal: each piece goes raw to the screen (the runner already batches every 100 ms).
+      ...(opts.stream ? { onOutput: (_s, chunk) => ctx.toolTerminal(chunk) } : {}),
     });
     await touch(ctx);
     return { runner, data };
@@ -277,7 +261,7 @@ interface WriteResult {
   bytes: number;
 }
 
-async function touch(ctx: ToolContext) {
+export async function touch(ctx: ToolContext) {
   // A private draft's use leaves no trace others see (the environment's "last used").
   if (ctx.draftFor) return;
   await ctx.deps.db
@@ -289,7 +273,7 @@ async function touch(ctx: ToolContext) {
 const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max)}\n[… cut ${text.length - max} chars]` : text;
 
-function execText(r: ExecResult): string {
+export function execText(r: ExecResult): string {
   const parts = [`exit code: ${r.timedOut ? "timeout" : r.exitCode}`];
   if (r.stdout) parts.push(`stdout:\n${clip(r.stdout, STDOUT_MAX)}`);
   if (r.stderr) parts.push(`stderr:\n${clip(r.stderr, STDERR_MAX)}`);
@@ -307,7 +291,7 @@ async function hasSecrets(ctx: ToolContext): Promise<boolean> {
   return !!row;
 }
 
-async function sandboxOf(ctx: ToolContext) {
+export async function sandboxOf(ctx: ToolContext) {
   const [s] = await ctx.deps.db
     .select()
     .from(sandboxPolicies)
@@ -316,13 +300,80 @@ async function sandboxOf(ctx: ToolContext) {
 }
 
 /** An assignment's gate said no or failed: an error for the model, never an unhandled throw. */
-async function gated(ctx: ToolContext, tool: string, command: string) {
+export async function gated(ctx: ToolContext, tool: string, command: string) {
   try {
     await assignmentGate(ctx, tool, command);
   } catch (err) {
     if (err instanceof HttpError) throw new ToolInputError(err.message);
     throw err;
   }
+}
+
+/**
+ * The agent's policy decides whether a person looks before the command runs: a delete the reader recognizes goes
+ * up to K3 (a person decides), a "deny" rule refuses without running. The workspace that requires approval puts the agent in manual.
+ */
+export async function commandPlan(
+  ctx: ToolContext,
+  input: { command: string; cwd?: string | undefined },
+  sandboxed: boolean,
+): Promise<ToolPlan> {
+  const verdict = judgeCommand(
+    input.command,
+    await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed),
+  );
+  if (verdict.kind === "deny") throw new ToolInputError(deniedText(verdict));
+  const { ask, ...fields } = planFields(verdict);
+  return {
+    ...fields,
+    // The command reaches the network: it counts as acting outside (C). With a delivered secret, it raises B.
+    destination: { kind: "external", allowed: true, target: "environment" },
+    raises: (await hasSecrets(ctx)) ? [{ flag: "B", source: "execute_code with the agent's secrets" }] : [],
+    // The command's output can carry content from the network (curl, git clone): it raises A for the next calls.
+    reads: [{ flag: "A", source: "execute_code output" }],
+    // "Always allow" covers this exact command, in this folder (what deletes is K3: never remembered).
+    rule: {
+      key: `execute_code:${input.cwd ?? ""}:${input.command}`,
+      label: input.command.length > 200 ? `${input.command.slice(0, 200)}…` : input.command,
+    },
+    preview: { title: "Run a command in your environment", body: input.command },
+    card: {
+      scope: "environment:execute_code",
+      title: "Run a command in your environment",
+      params: { command: input.command, cwd: input.cwd ?? null, ...(ask ? { commandPolicy: ask } : {}) },
+    },
+  };
+}
+
+/** `write_file` and `import_file` under the same policy as the commands, through the path rules. */
+export async function pathPlan(
+  ctx: ToolContext,
+  tool: string,
+  path: string,
+  body: string,
+  sandboxed: boolean,
+  home?: string,
+): Promise<ToolPlan> {
+  const policy = await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed);
+  // Where relative paths start is known (the cloud machine's folder): the path and the rules are compared from
+  // there, so a "deny" on /home/user/private also refuses private/notes.txt.
+  const abs = (p: string) => (home === undefined || p.startsWith("/") ? p : `${home}/${p}`);
+  const verdict = judgePath(abs(path), {
+    ...policy,
+    rules: policy.rules.map((r) => (r.kind === "path" ? { ...r, prefix: abs(r.prefix) } : r)),
+  });
+  if (verdict.kind === "deny") throw new ToolInputError(deniedText(verdict));
+  const { ask, ...fields } = planFields(verdict);
+  return {
+    ...fields,
+    rule: { key: `${tool}:${path}`, label: path },
+    preview: { title: "Write a file in your environment", body },
+    card: {
+      scope: `environment:${tool}`,
+      title: "Write a file in your environment",
+      params: { path, ...(ask ? { commandPolicy: ask } : {}) },
+    },
+  };
 }
 
 const executeCode = defineStored(
@@ -340,28 +391,7 @@ const executeCode = defineStored(
       const runner = await ready(ctx, checked);
       // Commands the owner turned off stop here, before anyone is asked to approve one.
       if (!runner.access.tools.commands) throw new ToolInputError(EXPLAIN.exec_disabled as string);
-      const s = await sandboxOf(ctx);
-      return {
-        // The command reaches the network: it counts as acting outside (C). With a delivered secret, it raises B.
-        destination: { kind: "external", allowed: true, target: "environment" },
-        raises: (await hasSecrets(ctx))
-          ? [{ flag: "B", source: "execute_code with the agent's secrets" }]
-          : [],
-        // The command's output can carry content from the network (curl, git clone): it raises A for the next calls.
-        reads: [{ flag: "A", source: "execute_code output" }],
-        ...(s?.requireApproval ? { policy: "ask" as const } : {}),
-        // "Always allow" covers this exact command, in this folder.
-        rule: {
-          key: `execute_code:${input.cwd ?? ""}:${input.command}`,
-          label: input.command.length > 200 ? `${input.command.slice(0, 200)}…` : input.command,
-        },
-        preview: { title: "Run a command on the runner", body: input.command },
-        card: {
-          scope: "environment:execute_code",
-          title: "Run a command on the runner",
-          params: { command: input.command, cwd: input.cwd ?? null },
-        },
-      };
+      return commandPlan(ctx, input, runner.sandbox?.state === "on");
     },
     // The runner is checked before the assignment asks anyone: a command for a runner it can't reach never waits.
     async run(ctx, input, runner) {
@@ -379,7 +409,7 @@ const executeCode = defineStored(
       const { data } = await onRunner<"exec", ExecResult>(
         ctx,
         "exec",
-        { command: input.command, cwd: input.cwd, timeoutSeconds, network },
+        { command: input.command, cwd: input.cwd, timeoutSeconds, network, pty: TERMINAL_SIZE },
         { timeoutMs: (timeoutSeconds + 15) * 1000, stream: true, runner: current },
       );
       const blocked = data.blocked?.length ? await askForDomains(ctx, data.blocked, input.command) : "";
@@ -456,6 +486,8 @@ const writeFile = define(
       content: z.string().max(2_000_000),
       append: z.boolean().optional(),
     }),
+    plan: (ctx, input, runner) =>
+      pathPlan(ctx, "write_file", input.path, writeBody(input), runner.sandbox?.state === "on"),
     async run(ctx, input, runner) {
       const { data } = await onRunner<"write", WriteResult>(
         ctx,
@@ -506,35 +538,67 @@ const exportFile = defineStored(
         { path: input.path, maxBytes: FILE_MAX },
         { runner },
       );
-      if (data.truncated) throw new ToolInputError("The file is larger than 5 MB.");
-      const bytes =
-        data.encoding === "base64"
-          ? Buffer.from(data.content, "base64")
-          : new TextEncoder().encode(data.content);
-      const fileName = data.path.split("/").pop() || "file";
-      const { row } = await domain(
-        createFile(ctx.deps, {
-          workspaceId: ctx.workspaceId,
-          title: input.title || fileName,
-          author: self(ctx),
-          file: {
-            bytes: new Uint8Array(bytes),
-            fileName,
-            contentType:
-              data.encoding === "base64" ? "application/octet-stream" : "text/plain; charset=utf-8",
-          },
-          channelId: ctx.channel.id,
-          threadId: ctx.threadId,
-        }),
-      );
-      await ctx.recordAction({
-        kind: "file_created",
-        target: { type: "file", id: row.id, title: row.title },
-      });
-      return `Saved ${data.path} to the Drive as "${row.title}" (${row.id}).`;
+      return saveToDrive(ctx, data, input.title);
     },
   }),
 );
+
+/** What the approval card shows of a file write. */
+const WRITE_PREVIEW = 4000;
+export const writeBody = (input: { path: string; content: string; append?: boolean | undefined }) =>
+  `${input.append ? "append to" : "write"} ${input.path}\n\n${input.content.slice(0, WRITE_PREVIEW)}${
+    // The person approves the whole file: a preview that shows only its start says so.
+    input.content.length > WRITE_PREVIEW
+      ? `\n\n[… ${input.content.length - WRITE_PREVIEW} more characters, ${input.content.length} in all]`
+      : ""
+  }`;
+
+/** A file read from the environment becomes a Drive file attached to this conversation. */
+export async function saveToDrive(
+  ctx: ToolContext,
+  data: ReadResult,
+  title: string | undefined,
+): Promise<string> {
+  if (data.truncated) throw new ToolInputError("The file is larger than 5 MB.");
+  const bytes =
+    data.encoding === "base64" ? Buffer.from(data.content, "base64") : new TextEncoder().encode(data.content);
+  const fileName = data.path.split("/").pop() || "file";
+  const { row } = await domain(
+    createFile(ctx.deps, {
+      workspaceId: ctx.workspaceId,
+      title: title || fileName,
+      author: self(ctx),
+      file: {
+        bytes: new Uint8Array(bytes),
+        fileName,
+        contentType: data.encoding === "base64" ? "application/octet-stream" : "text/plain; charset=utf-8",
+      },
+      channelId: ctx.channel.id,
+      threadId: ctx.threadId,
+    }),
+  );
+  await ctx.recordAction({
+    kind: "file_created",
+    target: { type: "file", id: row.id, title: row.title },
+  });
+  return `Saved ${data.path} to the Drive as "${row.title}" (${row.id}).`;
+}
+
+/** A Drive file's bytes, for copying to the environment: the agent and whoever asked both see the file. */
+export async function driveFileBytes(ctx: ToolContext, fileId: string) {
+  const row = await visibleFile(ctx, fileId);
+  const v = await domain(versionOf(ctx.deps.db, row));
+  if ((v.size ?? 0) > FILE_MAX) throw new ToolInputError("The file is larger than 5 MB.");
+  const blob = await fileBytes(ctx.deps, v);
+  const structured = contentOf(v);
+  const text =
+    "text" in structured && typeof structured.text === "string"
+      ? structured.text
+      : JSON.stringify(structured, null, 2);
+  const bytes = blob ? blob.bytes : new TextEncoder().encode(text);
+  if (bytes.length > FILE_MAX) throw new ToolInputError("The file is larger than 5 MB.");
+  return { row, bytes };
+}
 
 const importFile = define(
   lent({
@@ -542,19 +606,16 @@ const importFile = define(
     description: "Copy a Drive file (by file id) to your runner.",
     effect: "K1",
     input: z.object({ fileId: z.string().min(1).max(64), path: z.string().trim().min(1).max(1024) }),
+    plan: (ctx, input, runner) =>
+      pathPlan(
+        ctx,
+        "import_file",
+        input.path,
+        `${input.fileId} → ${input.path}`,
+        runner.sandbox?.state === "on",
+      ),
     async run(ctx, input, runner) {
-      // The agent and whoever asked both see the file: nobody copies to the runner a file they can't open.
-      const row = await visibleFile(ctx, input.fileId);
-      const v = await domain(versionOf(ctx.deps.db, row));
-      if ((v.size ?? 0) > FILE_MAX) throw new ToolInputError("The file is larger than 5 MB.");
-      const blob = await fileBytes(ctx.deps, v);
-      const structured = contentOf(v);
-      const text =
-        "text" in structured && typeof structured.text === "string"
-          ? structured.text
-          : JSON.stringify(structured, null, 2);
-      const bytes = blob ? blob.bytes : new TextEncoder().encode(text);
-      if (bytes.length > FILE_MAX) throw new ToolInputError("The file is larger than 5 MB.");
+      const { row, bytes } = await driveFileBytes(ctx, input.fileId);
       const { data } = await onRunner<"write", WriteResult>(
         ctx,
         "write",

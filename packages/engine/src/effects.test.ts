@@ -77,6 +77,21 @@ describe("gate: class × flags × destination table", () => {
     if (d.kind === "ask") expect(d.reason).toBe("rule_of_two");
   });
 
+  test("attack: a policy request (Manual, a workspace rule) with A, B and C stays with the person, not the model reviewer", () => {
+    const C: RiskReason = { flag: "C", source: "send_email" };
+    for (const flags of [
+      [A, B, C],
+      [A, B],
+    ]) {
+      // Without the policy, the same call belongs to the rule of two (the model reviewer may decide).
+      expect(reviewable(gate(run(...flags), call("K2", ALLOWED)))).toBe(true);
+      const d = gate(run(...flags), { ...call("K2", ALLOWED), policy: "ask" });
+      expect(d).toMatchObject({ kind: "ask", reason: "policy" });
+      expect(reviewable(d)).toBe(false);
+      expect(rememberable(d)).toBe(false);
+    }
+  });
+
   test("ask carries the preview and the hash of the exact payload", () => {
     const c = call("K3", ALLOWED);
     const d = gate(run(), c);

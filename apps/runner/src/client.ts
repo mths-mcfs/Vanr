@@ -15,6 +15,7 @@ import {
   type CliStates,
   connectUrl,
   HEARTBEAT_MS,
+  JOB_DENY_FEATURE,
   MAX_INFLIGHT,
   opArgs,
   type RejectReason,
@@ -320,7 +321,10 @@ export class RunnerClient {
         const hello = assemble(frame, []);
         if (hello?.type !== "hello") return false;
         this.helloNeutral = true;
-        return this.write(serialize(neutralHello(hello, [BROWSER_GUARD_FEATURE]), []), frame);
+        return this.write(
+          serialize(neutralHello(hello, [BROWSER_GUARD_FEATURE, JOB_DENY_FEATURE]), []),
+          frame,
+        );
       }
       if (frame.type !== "pong") {
         this.hold(frame, masks);
@@ -452,7 +456,7 @@ export class RunnerClient {
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
         sandbox: this.sandbox.status(),
-        features: this.browser ? [BROWSER_GUARD_FEATURE] : [],
+        features: this.browser ? [BROWSER_GUARD_FEATURE, JOB_DENY_FEATURE] : [JOB_DENY_FEATURE],
       });
     };
     // Until the welcome of THIS connection the server has not proven who it is: only the welcome, a ping and a

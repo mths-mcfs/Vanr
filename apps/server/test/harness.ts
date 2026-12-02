@@ -4,6 +4,7 @@ import type { Verifier } from "../src/assignments/verify";
 import { loadConfig } from "../src/config";
 import type { RuntimePort } from "../src/context";
 import type { GuardedConnector } from "../src/integrations/sql-identity";
+import type { ComputerProvider } from "../src/runners/cloud-provider";
 import { type BootSteps, type RunningServer, startServer } from "../src/server";
 import type { SignupQueueLimits } from "../src/signup-queue";
 
@@ -32,6 +33,8 @@ export interface TestServerOptions {
   runtime?: (port: RuntimePort) => RuntimePort;
   /** Every agent uses this provider (scripted or simulated) in place of the fake one. */
   modelProvider?: ModelProvider;
+  /** The cloud environment's provider (a fake one); without it the installation has none, as without a key. */
+  cloud?: ComputerProvider;
 }
 
 /**
@@ -72,6 +75,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Run
     assignmentVerifier: opts.assignmentVerifier,
     runtime: opts.runtime,
     modelProvider: opts.modelProvider,
+    cloud: opts.cloud,
     // The runtime's sweep runs only where a test calls `tick()`.
     tickEveryMs: 0,
     // The file services' cycle runs only where a test asks for it: the production period (60 s of real time)
