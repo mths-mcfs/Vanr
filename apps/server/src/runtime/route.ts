@@ -1,11 +1,15 @@
 // Who answers a person's message. Pure rule, tested without a database.
 //
-// 1. Mentions of agents rule: each mentioned agent answers (if it is in the channel or the DM).
-// 2. No mention: in a DM with an agent, it answers; in a thread, the agents that already spoke
-//    in it answer (the conversation goes on); otherwise, the channel's agents with `autoAnswer`.
+// Who speaks is the rule of packages/engine/src/reply-rule.ts (the same as the composer's "who answers" hint):
+// 1. Mentions of agents rule: each mentioned agent answers (if it is in the channel or the DM and isn't silent in
+//    the channel).
+// 2. No mention: in a DM with an agent, it answers; in a thread, the agents that already spoke in it and weren't
+//    muted there answer (the conversation goes on); otherwise, the channel's agents in the auto mode.
 // 3. Visibility filters at the end: whoever is outside it gets the `run.agent_unavailable` notice, for them alone.
 //    An agent whose harness runs on a personal plan (Claude Code/Codex on a paired runner) only talks to
 //    whoever paired the runner, whatever the visibility: the subscription is for personal use.
+
+import { type AnswerMode, type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
 
 export interface RouteAgent {
   id: string;
@@ -20,18 +24,23 @@ export interface RouteInput {
   authorUserId: string;
   /** Agents mentioned by @handle, archived ones already removed. */
   mentioned: RouteAgent[];
-  /** Agent members of the channel (or of the DM), with `autoAnswer`. */
-  inChannel: { agent: RouteAgent; autoAnswer: boolean }[];
+  /** Agent members of the channel (or of the DM), with each one's mode in the channel. */
+  inChannel: { agent: RouteAgent; mode: AnswerMode }[];
   isDm: boolean;
   /** Agents that already wrote in this message's thread (empty outside a thread). */
   threadAgentIds: string[];
+  /** Agents muted in this message's thread. */
+  mutedAgentIds?: string[];
 }
 
-export type BlockReason = TalkBlock | "not_in_channel";
+/** `triage`: in the no-@ mode, the triage decided the agent has nothing to say. */
+export type BlockReason = TalkBlock | "not_in_channel" | "silent" | "triage";
 
 export interface RouteResult {
   targets: RouteAgent[];
   blocked: { agent: RouteAgent; reason: BlockReason }[];
+  /** Why the targets answer (the triage only applies to `auto`). */
+  reason: AnswerPick["reason"];
 }
 
 export type TalkBlock = "personal_plan" | "audience";
@@ -60,35 +69,32 @@ export function talkBlock(agent: RouteAgent, userId: string): TalkBlock | null {
 export const canTalkTo = (agent: RouteAgent, userId: string): boolean => talkBlock(agent, userId) === null;
 
 export function route(input: RouteInput): RouteResult {
-  const members = new Map(input.inChannel.map((m) => [m.agent.id, m]));
+  const byId = new Map<string, RouteAgent>([
+    ...input.inChannel.map((m) => [m.agent.id, m.agent] as const),
+    ...input.mentioned.map((a) => [a.id, a] as const),
+  ]);
+  const pick = whoAnswers({
+    agentMentionIds: input.mentioned.map((a) => a.id),
+    members: input.inChannel.map((m) => ({ id: m.agent.id, mode: m.mode })),
+    isDm: input.isDm,
+    threadAgentIds: input.threadAgentIds,
+    mutedAgentIds: input.mutedAgentIds ?? [],
+  });
   const blocked: RouteResult["blocked"] = [];
-  let candidates: RouteAgent[];
-  if (input.mentioned.length > 0) {
-    candidates = [];
-    for (const agent of input.mentioned) {
-      if (members.has(agent.id)) candidates.push(agent);
-      else blocked.push({ agent, reason: "not_in_channel" });
-    }
-  } else if (input.isDm) {
-    candidates = input.inChannel.map((m) => m.agent);
-  } else if (input.threadAgentIds.length > 0) {
-    candidates = input.threadAgentIds.flatMap((id) => {
-      const m = members.get(id);
-      return m ? [m.agent] : [];
-    });
-  } else {
-    candidates = input.inChannel.filter((m) => m.autoAnswer).map((m) => m.agent);
-  }
   const targets: RouteAgent[] = [];
-  const seen = new Set<string>();
-  for (const agent of candidates) {
-    if (seen.has(agent.id)) continue;
-    seen.add(agent.id);
-    const block = talkBlock(agent, input.authorUserId);
-    if (block) blocked.push({ agent, reason: block });
-    else targets.push(agent);
-  }
-  return { targets, blocked };
+  const add = (id: string, then: (agent: RouteAgent) => void) => {
+    const agent = byId.get(id);
+    if (agent) then(agent);
+  };
+  for (const id of pick.notInChannel) add(id, (agent) => blocked.push({ agent, reason: "not_in_channel" }));
+  for (const id of pick.silenced) add(id, (agent) => blocked.push({ agent, reason: "silent" }));
+  for (const id of pick.ids)
+    add(id, (agent) => {
+      const block = talkBlock(agent, input.authorUserId);
+      if (block) blocked.push({ agent, reason: block });
+      else targets.push(agent);
+    });
+  return { targets, blocked, reason: pick.reason };
 }
 
 /** "pare", "stop", "cancela"... alone in the message (mentions aside) stop the run instead of joining it (Portuguese and English words). */

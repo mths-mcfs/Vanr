@@ -21,7 +21,7 @@ import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { environmentToolsFor } from "../runners/agent-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
-import { define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
+import { DRAFT_REFUSAL, define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import {
   activeConnections,
   agentConnections,
@@ -195,6 +195,8 @@ export function connectionTools(
         name,
         description: `[${conn.label}] ${tool.description || label}`.slice(0, 1024),
         effect,
+        // A read its owner allowed without asking reaches no one: it may run in a private draft.
+        draftSafe: effect === "K0" && !asks,
         input: argsValidator(tool.inputSchema),
         jsonSchema: tool.inputSchema,
         async plan(_ctx, input) {
@@ -327,6 +329,12 @@ async function askScope(
   label: string,
   challenge: string | null,
 ): Promise<{ content: string; isError: true }> {
+  // The request and its card show in the channel: a private draft only tells the model what is missing.
+  if (ctx.draftFor)
+    return {
+      content: `${conn.label} needs more permission for "${label}". Nothing was done. ${DRAFT_REFUSAL}`,
+      isError: true,
+    };
   const [fresh] = await ctx.deps.db.select().from(connections).where(eq(connections.id, conn.id));
   const outcome = await requestScope(ctx.deps, fresh ?? conn, label, challenge);
   if (outcome.kind === "key")
@@ -478,8 +486,19 @@ export async function toolsFor(
   for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
   // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
   for (const t of await environmentToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
-  for (const t of await assignmentToolsFor(deps, agent, where.threadId))
-    if (!allow.denied(t.name)) tools.push(t);
-  if (await hasDatabases(run)) tools.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
-  return tools;
+  // In an assignment's conversation, the plan is the assignment's (`update_plan` with deliverables): it takes the
+  // place of the run's short plan, which has the same name.
+  const assignment = (await assignmentToolsFor(deps, agent, where.threadId)).filter(
+    (t) => !allow.denied(t.name),
+  );
+  const assignmentNames = new Set(assignment.map((t) => t.name));
+  const out = [...tools.filter((t) => !assignmentNames.has(t.name)), ...assignment];
+  if (await hasDatabases(run)) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
+  // Two tools with one name: the model's API refuses the whole request, and the run would fail on every call.
+  const seen = new Set<string>();
+  for (const t of out) {
+    if (seen.has(t.name)) throw new Error(`duplicate tool name: ${t.name}`);
+    seen.add(t.name);
+  }
+  return out;
 }

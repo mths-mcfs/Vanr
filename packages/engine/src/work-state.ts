@@ -174,51 +174,121 @@ export interface Activity {
   seq: number;
   at: string;
   text?: string;
-  /** action: the tool's name and result. */
+  /** action: the tool's name, a summary of its input and its result (no result: still running). */
   tool?: string;
+  /** action: the call's id, the same as the live `run.tool_call` events'. */
+  toolUseId?: string;
+  detail?: string;
   ok?: boolean;
+  /** action: the start of the result (up to 2,000 characters). */
+  output?: string;
   /** elicitation: the linked approval or question. */
   approvalId?: string;
   questionId?: string;
 }
 
-/** A stored step (run events). The last text of the run becomes the response. */
+/** A stored step (run events). */
 export interface StoredStep {
   seq: number;
   kind: "text" | "tool_call" | "tool_result";
   at: string;
-  data: { text?: string; name?: string; isError?: boolean; toolUseId?: string };
+  data: {
+    text?: string;
+    name?: string;
+    isError?: boolean;
+    toolUseId?: string;
+    /** tool_call: what the agent said before calling (it becomes a thought) and the input. */
+    commentary?: string;
+    input?: unknown;
+    /** tool_result: what the tool returned. */
+    content?: string;
+  };
 }
 
+/** The tool the agent shows the short plan of its work with. */
+export const PLAN_TOOL = "update_plan";
+export const PLAN_STEP_STATUSES = ["pending", "in_progress", "done", "canceled"] as const;
+export type PlanStepStatus = (typeof PLAN_STEP_STATUSES)[number];
+export interface PlanStep {
+  text: string;
+  status: PlanStepStatus;
+}
+
+/** The plan in an `update_plan` input (the whole input replaces the plan); null when it isn't one. */
+export function planOf(input: unknown): PlanStep[] | null {
+  const steps = (input as { steps?: unknown } | null)?.steps;
+  if (!Array.isArray(steps)) return null;
+  const out: PlanStep[] = [];
+  for (const s of steps) {
+    const text = typeof s?.text === "string" ? s.text.trim().slice(0, 200) : "";
+    const status = (PLAN_STEP_STATUSES as readonly string[]).includes(s?.status) ? s.status : "pending";
+    if (text) out.push({ text, status });
+  }
+  return out;
+}
+
+/** The run's latest plan (its last `update_plan`), or null when the agent made none. */
+export function planFromSteps(steps: readonly StoredStep[]): PlanStep[] | null {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const s = steps[i];
+    if (s?.kind === "tool_call" && s.data.name === PLAN_TOOL) return planOf(s.data.input);
+  }
+  return null;
+}
+
+/** A short summary of the input for the tool's line: the first text it has. */
+export function toolDetail(input: unknown): string | null {
+  if (typeof input !== "object" || input === null) return null;
+  for (const value of Object.values(input)) {
+    if (typeof value === "string" && value.trim()) {
+      const v = value.trim().replace(/\s+/g, " ");
+      return v.length > 80 ? `${v.slice(0, 79)}…` : v;
+    }
+  }
+  return null;
+}
+
+const OUTPUT_PREVIEW = 2000;
+
 /**
- * Activities of a run from the stored steps. Each tool's result joins its action; `ask_user` and
- * `request_approval` become elicitation.
+ * Activities of a run from its stored steps (the runtime stores them so: what the agent said before a tool goes in
+ * that tool_call, and every text step was posted as a message). The commentary becomes a thought; a text, a
+ * response; each tool's result joins its action; `ask_user` and `request_approval` become elicitation. The
+ * `update_plan` stays out (it is the plan, `planFromSteps`).
  */
 export function activitiesFromSteps(runId: string, steps: readonly StoredStep[], failed = false): Activity[] {
   const out: Activity[] = [];
   const byUse = new Map<string, Activity>();
-  const lastText = steps.reduce((last, s, i) => (s.kind === "text" ? i : last), -1);
-  steps.forEach((s, i) => {
+  for (const s of steps) {
     if (s.kind === "text") {
-      out.push({
-        kind: i === lastText && !failed ? "response" : "thought",
+      out.push({ kind: "response", runId, seq: s.seq, at: s.at, text: s.data.text });
+    } else if (s.kind === "tool_call") {
+      const name = s.data.name ?? "";
+      if (s.data.commentary)
+        out.push({ kind: "thought", runId, seq: s.seq, at: s.at, text: s.data.commentary });
+      if (name === PLAN_TOOL) continue;
+      const kind: ActivityKind =
+        name === "ask_user" || name === "request_approval" ? "elicitation" : "action";
+      const detail = toolDetail(s.data.input);
+      const a: Activity = {
+        kind,
         runId,
         seq: s.seq,
         at: s.at,
-        text: s.data.text,
-      });
-    } else if (s.kind === "tool_call") {
-      const name = s.data.name ?? "";
-      const kind: ActivityKind =
-        name === "ask_user" || name === "request_approval" ? "elicitation" : "action";
-      const a: Activity = { kind, runId, seq: s.seq, at: s.at, tool: name };
+        tool: name,
+        ...(s.data.toolUseId ? { toolUseId: s.data.toolUseId } : {}),
+        ...(detail ? { detail } : {}),
+      };
       if (s.data.toolUseId) byUse.set(s.data.toolUseId, a);
       out.push(a);
     } else {
       const a = s.data.toolUseId ? byUse.get(s.data.toolUseId) : undefined;
-      if (a) a.ok = s.data.isError !== true;
+      if (a) {
+        a.ok = s.data.isError !== true;
+        if (s.data.content) a.output = s.data.content.slice(0, OUTPUT_PREVIEW);
+      }
     }
-  });
+  }
   if (failed)
     out.push({ kind: "error", runId, seq: (steps.at(-1)?.seq ?? 0) + 1, at: steps.at(-1)?.at ?? "" });
   return out;

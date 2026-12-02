@@ -488,6 +488,9 @@ const ASSIGNMENT_TOOLS: readonly ToolDef<unknown>[] = [
 ];
 
 /** In one of the agent's assignment threads: its tools. Outside: only proposing one. */
+/** Every assignment tool, in its thread or not (the draft allowlist walks them). */
+export const ALL_ASSIGNMENT_TOOLS: readonly ToolDef<unknown>[] = [...ASSIGNMENT_TOOLS, proposeAssignment];
+
 export async function assignmentToolsFor(
   deps: AppDeps,
   agent: AgentRow,

@@ -22,6 +22,9 @@ export type UsageSource =
   | "wiki"
   /** The model reviewer of approvals. */
   | "review"
+  /** The no-@ mode's triage and the conversation recap. */
+  | "triage"
+  | "recap"
   /** Search embeddings, paid by the platform: outside the workspace's month budget. */
   | "embedding"
   | "other";

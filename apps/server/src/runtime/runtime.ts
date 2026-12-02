@@ -36,8 +36,9 @@ import {
   type UsageSource,
   utf8Bytes,
 } from "@vanr/engine/usage";
+import { toolDetail } from "@vanr/engine/work-state";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { failInterruptedAgentJobs } from "../agent-lab";
 import { memoryPrompt } from "../agent-memory";
 import {
@@ -67,6 +68,7 @@ import {
   UNDO_WINDOW_MS,
 } from "../control";
 import { debateDeadlines, resumeDebates } from "../debates";
+import { toDraft } from "../drafts";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
@@ -80,7 +82,15 @@ import {
   untakenRequests,
 } from "../issue-sessions";
 import { log } from "../logger";
-import { inMainFeed, type MessageRow, postMessage, shownBody } from "../messages";
+import {
+  inMainFeed,
+  type MessageRow,
+  postMessage,
+  reactionsFor,
+  receiptsFor,
+  resumeUnsettledAgentPosts,
+  shownBody,
+} from "../messages";
 import { closeNotifications, notificationTick } from "../notifications";
 import { deliverDue } from "../outbox";
 import { drainQueues, dueRoutines } from "../routines";
@@ -116,12 +126,24 @@ import {
   type CardOptions,
   cut,
   type DecisionBy,
+  DRAFT_REFUSAL,
   type ReviewRequest,
   type RoutineMode,
   runTool,
   type ToolContext,
+  ToolInputError,
   toolSpecs,
 } from "./tools";
+import {
+  TRIAGE_ATTEMPTS,
+  TRIAGE_CONTEXT,
+  TRIAGE_MAX_TOKENS,
+  TRIAGE_MODEL,
+  TRIAGE_SYSTEM,
+  TRIAGE_TIMEOUT_MS,
+  triagePrompt,
+  triageVerdict,
+} from "./triage";
 
 const {
   agents,
@@ -133,7 +155,12 @@ const {
   messageDispatches,
   skills,
   skillGrants,
+  emojiReactions,
+  threads,
+  agentDrafts,
 } = schema;
+/** The "got it" reaction an agent leaves on a person's message when it picks it up. */
+export const ACK_REACTION = "👀";
 const {
   members,
   workspaces,
@@ -226,6 +253,9 @@ class StepLimit extends Error {
   }
 }
 
+/** The run's trigger was deleted before the run could start from it: no run starts. */
+class TriggerGone extends Error {}
+
 /** The server is stopping: no run starts. */
 class RuntimeStopping extends Error {
   constructor() {
@@ -312,6 +342,8 @@ interface Live {
   runner: RunnerRow | null;
   /** The agent used the browser in this run and didn't close it: whoever reopens the conversation sees the card (`activeRuns`). */
   browser: boolean;
+  /** Draft-first: the run talks to this person alone (their events; its answer becomes their draft). */
+  draftFor: string | null;
   /** The agent's assignment thread: the calls also reserve on its cap and go into the ledger as `assignment`. */
   assignment: { assignmentId: string; scope: BudgetScope | null } | null;
   /** The end's code (a failure), for the end-of-run notice. */
@@ -410,6 +442,8 @@ export class AgentRuntime implements RuntimePort {
   /** An outside-calendar and Google batch is under way (beside the tick). */
   private calendarsBusy = false;
   private stopped = false;
+  /** What ended runs left waiting and couldn't fail (the database fell again): each sweep tries it again. */
+  private readonly unfailed: { live: Live; messageIds: string[] }[] = [];
   private readonly approvalWaiters = new Map<string, (o: ApprovalOutcome) => void>();
   /** A person's edit of a waiting approval: the run revalidates and plans again. */
   private readonly approvalRevisers = new Map<string, ApprovalRequest["revise"]>();
@@ -457,6 +491,22 @@ export class AgentRuntime implements RuntimePort {
         reason: "interrupted",
       });
     }
+    // No run is going now: an agent's 👀 on a message it held (taken or waiting) says work that will never end.
+    await db
+      .delete(emojiReactions)
+      .where(
+        and(
+          eq(emojiReactions.reaction, ACK_REACTION),
+          eq(emojiReactions.actorType, "agent"),
+          sql`exists (select 1 from ${messageDispatches} where ${messageDispatches.messageId} = ${emojiReactions.messageId} and ${messageDispatches.agentId} = ${emojiReactions.actorId} and ${messageDispatches.state} in ('claimed', 'queued'))`,
+        ),
+      );
+    // The queues lived in memory: a message still waiting for a run's end (cut mid-run, or after its end was written
+    // and before the queue moved on) has nothing left to take it. It ends as failed, as a fall leaves it.
+    await db
+      .update(messageDispatches)
+      .set({ state: "handled", status: "failed" })
+      .where(eq(messageDispatches.state, "queued"));
     await settleSessionsOfEndedRuns(this.deps, ACTIVE_STATUSES);
     // Last: a fall before this leaves the runs active, and the next boot does all of the above again for them.
     if (dead.length)
@@ -550,10 +600,13 @@ export class AgentRuntime implements RuntimePort {
       activeRuns: bind("activeRuns"),
       liveRun: bind("liveRun"),
       liveInfo: bind("liveInfo"),
+      draftRuns: bind("draftRuns"),
       cancel: bind("cancel"),
       dropFences: bind("dropFences"),
       onRunEnd: bind("onRunEnd"),
       onPersonMessage: bind("onPersonMessage"),
+      messageChanged: bind("messageChanged"),
+      steerNow: bind("steerNow"),
       providerForWorkspace: bind("providerForWorkspace"),
       isBusy: bind("isBusy"),
       busyAgents: bind("busyAgents"),
@@ -742,6 +795,17 @@ export class AgentRuntime implements RuntimePort {
   liveInfo(runId: string): { initiatedBy: string | null; ownerUserId: string } | null {
     const l = this.live.get(runId);
     return l ? stopInfo(l) : null;
+  }
+
+  draftRuns(
+    workspaceId: string,
+    agentId: string,
+  ): { runId: string; draftFor: string; ownerUserId: string }[] {
+    return [...this.live.values()].flatMap((l) =>
+      l.workspaceId === workspaceId && l.agent.id === agentId && l.draftFor
+        ? [{ runId: l.runId, draftFor: l.draftFor, ownerUserId: stopInfo(l).ownerUserId }]
+        : [],
+    );
   }
 
   // ---- control ----
@@ -981,6 +1045,8 @@ export class AgentRuntime implements RuntimePort {
     workspaceId: string;
     channel: ChannelRow;
     message: Message;
+    /** With a live run in the conversation: `now` joins it; `queue` waits for its end. */
+    delivery?: "now" | "queue";
   }): Promise<void> {
     const { db, hub } = this.deps;
     const { workspaceId, channel, message } = input;
@@ -1013,6 +1079,7 @@ export class AgentRuntime implements RuntimePort {
     const threadId = row.threadId ?? (row.meta.spawnsThread ? row.id : null);
     const blocked: { agent: RouteAgent; reason: BlockReason | "budget" }[] = [...routed.blocked];
     const plan: { agent: AgentRow; key: string; live: Live | undefined }[] = [];
+    const candidates: typeof plan = [];
     for (const target of routed.targets) {
       const agent = byId.get(target.id);
       if (!agent || reached.has(agent.id)) continue;
@@ -1023,8 +1090,26 @@ export class AgentRuntime implements RuntimePort {
         blocked.push({ agent: talker(agent), reason: "budget" });
         continue;
       }
-      plan.push({ agent, key, live });
+      candidates.push({ agent, key, live });
     }
+    // No mention, in the no-@ mode: the triage decides whether each agent has something to say, all at once. An
+    // agent already at work in this conversation gets the message without a triage.
+    const verdicts = await Promise.all(
+      candidates.map((c) =>
+        routed.reason === "auto" && !c.live
+          ? // A triage that fails (the database, the provider, the budget) leaves the agent to answer.
+            this.triage(c.agent, row, channel).catch((err: unknown) => {
+              log.warn("runtime.triage_failed", { agentId: c.agent.id, messageId: row.id, err: String(err) });
+              return "reply" as const;
+            })
+          : Promise.resolve("reply" as const),
+      ),
+    );
+    // A message deleted during the triage reaches nobody, and leaves no receipt either.
+    candidates.forEach((c, i) => {
+      if (verdicts[i] === "reply") plan.push(c);
+      else if (verdicts[i] === "skip") blocked.push({ agent: talker(c.agent), reason: "triage" });
+    });
     if (plan.length === 0 && blocked.length === 0) return;
     for (const b of blocked) await this.block(row, channel, b.agent, b.reason);
     if (plan.length) {
@@ -1045,19 +1130,27 @@ export class AgentRuntime implements RuntimePort {
     const volunteered = mentioned.length === 0 && channel.kind !== "dm" && threadAgentIds.length === 0;
     for (const p of plan)
       await this.admit(p.key, async () => {
+        // The message as it is now: the triage waited on a model, and its author may have edited or deleted it.
+        const [current] = await this.current([row]);
+        if (!current) return;
         // Look again: there was an await between the plan and here, and the run may have ended.
         const live = this.liveOf(p.key);
         // It already put the message off to its next run (its dispatch still `routed`): a resend doesn't add it twice.
-        if (live?.after.some((m) => m.id === row.id)) return;
-        if (live) await this.steer(live, row);
+        if (live?.after.some((m) => m.id === current.id)) return;
+        if (live && input.delivery === "queue" && !isStopRequest(current.body))
+          await this.enqueue(live, current);
+        else if (live) await this.steer(live, current);
         else
           await this.startRun({
             agent: p.agent,
             channel,
             threadId,
             key: p.key,
-            trigger: row,
+            trigger: current,
             replyMeta: volunteered ? { joined: true } : undefined,
+          }).catch((err: unknown) => {
+            // Deleted while its run was being written: nothing to answer.
+            if (!(err instanceof TriggerGone)) throw err;
           });
       });
   }
@@ -1233,6 +1326,8 @@ export class AgentRuntime implements RuntimePort {
         target: [messageDispatches.messageId, messageDispatches.agentId],
         set: { state: "blocked", status: "blocked", reason },
       });
+    // The triage isn't a refusal: the agent saw it and had nothing to say; nobody needs a notice.
+    if (reason === "triage") return;
     const names = await agentNames(db, [agent.id]);
     const name = names.get(agent.id)?.name ?? "";
     const text =
@@ -1242,7 +1337,9 @@ export class AgentRuntime implements RuntimePort {
           ? `${name} thinks with the personal plan of whoever paired its runner and only answers that person.`
           : reason === "budget"
             ? `${name} is out of budget this month.`
-            : `${name} isn't in this conversation.`;
+            : reason === "silent"
+              ? `${name} is set to stay silent in this channel.`
+              : `${name} isn't in this conversation.`;
     hub.toUser(channel.workspaceId, row.authorId, {
       type: "run.agent_unavailable",
       agentId: agent.id,
@@ -1252,6 +1349,331 @@ export class AgentRuntime implements RuntimePort {
       reason,
       text,
     });
+  }
+
+  /**
+   * Whom the run's draft goes to: the person who asked, when the agent has `draftFirst` in this channel and the
+   * channel is public. A DM, a private channel, a routine and an agent's request post directly.
+   */
+  private async draftTarget(
+    agent: AgentRow,
+    channel: ChannelRow,
+    trigger: MessageRow,
+    threadId: string | null,
+  ): Promise<string | null> {
+    if (channel.kind !== "channel" || channel.visibility !== "public") return null;
+    const requester = requesterOf(trigger);
+    if (!requester) return null;
+    // An assignment's conversation is its team's work in the open: its tools write and post cards as they go.
+    if (threadId) {
+      const [work] = await this.deps.db
+        .select({ id: assignments.id })
+        .from(assignments)
+        .where(eq(assignments.threadId, threadId));
+      if (work) return null;
+    }
+    const [member] = await this.deps.db
+      .select({ on: channelMemberships.draftFirst })
+      .from(channelMemberships)
+      .where(
+        and(
+          eq(channelMemberships.channelId, channel.id),
+          eq(channelMemberships.memberType, "agent"),
+          eq(channelMemberships.memberId, agent.id),
+        ),
+      );
+    return member?.on ? requester : null;
+  }
+
+  private async saveDraft(live: Live, forUserId: string, body: string, meta: MessageMeta) {
+    const [row] = await this.deps.db
+      .insert(agentDrafts)
+      .values({
+        id: newId("drf"),
+        workspaceId: live.workspaceId,
+        channelId: live.channel.id,
+        threadId: live.threadId,
+        agentId: live.agent.id,
+        runId: live.runId,
+        forUserId,
+        body,
+        meta,
+        createdAt: this.deps.now(),
+      })
+      .returning();
+    if (row)
+      this.deps.hub.toUser(live.workspaceId, forUserId, { type: "draft.created", draft: toDraft(row) });
+  }
+
+  /**
+   * The no-@ mode's triage (triage.ts): a Haiku reads the message and the latest ones of the conversation and says
+   * whether the agent answers. It opens no run; its cost goes into the ledger as `triage`, on the agent's and the
+   * channel's budget. It answers (true) when in doubt, on a failure, without room in the budget or without a provider.
+   */
+  private async triage(
+    agent: AgentRow,
+    row: MessageRow,
+    channel: ChannelRow,
+  ): Promise<"reply" | "skip" | "drop"> {
+    // The message as it is when the triage starts: a deleted one goes to no model.
+    const [seen] = await this.current([row]);
+    if (!seen) return "drop";
+    const reply = await this.classify(agent, seen, channel);
+    // The verdict holds only for the words the model read: deleted meanwhile, it is dropped; edited meanwhile, it
+    // is undecided, and the agent answers (as in any doubt).
+    const [after] = await this.current([seen]);
+    if (!after) return "drop";
+    if (after.body !== seen.body) return "reply";
+    return reply ? "reply" : "skip";
+  }
+
+  /** The triage's call: whether the agent has something to say to this message. */
+  /**
+   * The triage's input as the conversation is now: the message and the ones before it, minus any deleted or
+   * retracted. null once the message itself was deleted or edited.
+   */
+  private async triageInput(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<string | null> {
+    const { db } = this.deps;
+    const where = row.threadId
+      ? and(
+          eq(messages.channelId, channel.id),
+          or(eq(messages.threadId, row.threadId), eq(messages.id, row.threadId)),
+        )
+      : and(eq(messages.channelId, channel.id), isNull(messages.threadId));
+    const recent = (
+      await db
+        .select({
+          id: messages.id,
+          authorKind: messages.authorKind,
+          authorId: messages.authorId,
+          body: messages.body,
+        })
+        .from(messages)
+        // A deleted or retracted post's text goes to no model.
+        .where(
+          and(
+            where,
+            isNull(messages.deletedAt),
+            sql`${messages.meta} -> 'retracted' is null`,
+            lte(messages.createdAt, row.createdAt),
+          ),
+        )
+        .orderBy(desc(messages.createdAt), desc(messages.id))
+        .limit(TRIAGE_CONTEXT + 1)
+    )
+      .filter((m) => m.id !== row.id)
+      .slice(0, TRIAGE_CONTEXT)
+      .reverse();
+    const handles = await agentNames(
+      db,
+      recent.filter((m) => m.authorKind === "agent").map((m) => m.authorId),
+    );
+    const people = [
+      ...new Set([...recent.filter((m) => m.authorKind === "person").map((m) => m.authorId), row.authorId]),
+    ];
+    const names = new Map(
+      (await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, people))).map(
+        (u) => [u.id, u.name],
+      ),
+    );
+    // The messages are read last, after the names: one deleted, retracted or edited meanwhile goes in as it is now.
+    const live = new Map(
+      (
+        await db
+          .select({ id: messages.id, body: messages.body })
+          .from(messages)
+          .where(
+            and(
+              inArray(messages.id, [row.id, ...recent.map((m) => m.id)]),
+              isNull(messages.deletedAt),
+              sql`${messages.meta} -> 'retracted' is null`,
+            ),
+          )
+      ).map((m) => [m.id, m.body]),
+    );
+    if (live.get(row.id) !== row.body) return null;
+    const who = (m: { authorKind: string; authorId: string }) =>
+      m.authorKind === "agent"
+        ? `@${handles.get(m.authorId)?.handle ?? "agent"}`
+        : (names.get(m.authorId) ?? "person");
+    return triagePrompt(
+      { name: agent.name, handle: agent.handle, role: agent.role, instructions: agent.instructions },
+      recent.flatMap((m) => {
+        const body = live.get(m.id);
+        return body === undefined ? [] : [{ who: who(m), body }];
+      }),
+      { who: who({ authorKind: "person", authorId: row.authorId }), body: row.body },
+    );
+  }
+
+  private async classify(agent: AgentRow, row: MessageRow, channel: ChannelRow): Promise<boolean> {
+    for (let attempt = 1; ; attempt++) {
+      const prompt = await this.triageInput(agent, row, channel);
+      if (prompt === null) return true;
+      const provider = await this.opts.providerFor(agent);
+      if ("error" in provider) return true;
+      const held = await this.reserveCall({
+        agent,
+        model: TRIAGE_MODEL,
+        channelId: channel.id,
+        promptBytes: utf8Bytes(TRIAGE_SYSTEM) + utf8Bytes(prompt),
+        maxTokens: TRIAGE_MAX_TOKENS,
+      });
+      if (!held.ok) return true;
+      // Last look before the model reads it: the lookup and the reservation awaited. The message deleted or edited
+      // meanwhile reaches no model (the triage drops it, or leaves an edited one to the agent); one before it that
+      // changed is read again.
+      const again = await this.releasing(held.reservation, () => this.triageInput(agent, row, channel));
+      if (again !== prompt) {
+        await this.deps.ledger.release(held.reservation);
+        if (again === null || attempt >= TRIAGE_ATTEMPTS) return true;
+        continue;
+      }
+      const verdict = await this.triageCall(agent, row, channel, provider, held.reservation, prompt);
+      // A send that failed in transit goes again only from a fresh read, never as the same request body.
+      if (verdict !== "retry") return verdict;
+      if (attempt >= TRIAGE_ATTEMPTS) return true;
+    }
+  }
+
+  private async triageCall(
+    agent: AgentRow,
+    row: MessageRow,
+    channel: ChannelRow,
+    provider: ModelProvider,
+    reservation: Reservation,
+    prompt: string,
+  ): Promise<boolean | "retry"> {
+    let usage = emptyUsage();
+    let text = "";
+    try {
+      for await (const ev of provider.stream({
+        model: TRIAGE_MODEL,
+        system: TRIAGE_SYSTEM,
+        messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+        tools: [],
+        maxTokens: TRIAGE_MAX_TOKENS,
+        signal: AbortSignal.timeout(TRIAGE_TIMEOUT_MS),
+        // The SDK would resend the same body after this read; `classify` retries from a fresh one instead.
+        retries: 0,
+      })) {
+        if (ev.type === "turn") {
+          usage = ev.usage;
+          text = ev.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
+        }
+      }
+    } catch (err) {
+      await this.deps.ledger.release(reservation);
+      log.warn("triage.failed", { agentId: agent.id, err: String(err) });
+      const transient = err instanceof ModelError && (err.code === "network" || err.code === "overloaded");
+      return transient ? "retry" : true;
+    }
+    const at = this.deps.now();
+    await this.deps.ledger.settle(reservation, {
+      workspaceId: agent.workspaceId,
+      agentId: agent.id,
+      userId: row.authorId,
+      runId: null,
+      channelId: channel.id,
+      source: "triage",
+      model: this.billed(TRIAGE_MODEL, at),
+      usage,
+      keySource: agent.credentialId ? "workspace" : "platform",
+      at,
+    });
+    return triageVerdict(text) === "reply";
+  }
+
+  /**
+   * A message edited or deleted that a run hasn't read yet: the run reads the new text, and a deleted one leaves its
+   * queue. What the run already read stays as it was (an edit doesn't redo the work).
+   */
+  messageChanged(row: MessageRow): void {
+    const swap = (list: MessageRow[]) =>
+      row.deletedAt ? list.filter((m) => m.id !== row.id) : list.map((m) => (m.id === row.id ? row : m));
+    for (const live of this.live.values()) {
+      live.inbox = swap(live.inbox);
+      live.after = swap(live.after);
+    }
+    for (const attempt of this.steering.get(row.id) ?? []) attempt.row = row;
+  }
+
+  /**
+   * Messages on their way into a run (`steer` awaits on the way), one entry per attempt (a message can go to two
+   * agents at once): an edit or a delete meanwhile lands in each.
+   */
+  private readonly steering = new Map<string, Set<{ row: MessageRow }>>();
+
+  /** These messages as they are now, in the same order; a deleted one (or one gone) is left out. */
+  private async current(rows: readonly MessageRow[]): Promise<MessageRow[]> {
+    if (rows.length === 0) return [];
+    const found = await this.deps.db
+      .select()
+      .from(messages)
+      .where(
+        and(
+          inArray(
+            messages.id,
+            rows.map((r) => r.id),
+          ),
+          isNull(messages.deletedAt),
+        ),
+      );
+    const byId = new Map(found.map((r) => [r.id, r]));
+    return rows.flatMap((r) => byId.get(r.id) ?? []);
+  }
+
+  /** Waits for the run's end: it becomes the conversation's next request. */
+  private async enqueue(live: Live, row: MessageRow) {
+    live.after.push(row);
+    try {
+      await this.deps.db
+        .insert(messageDispatches)
+        .values({ messageId: row.id, agentId: live.agent.id, state: "queued", runId: live.runId })
+        .onConflictDoUpdate({
+          target: [messageDispatches.messageId, messageDispatches.agentId],
+          set: { state: "queued", runId: live.runId },
+        });
+    } catch (err) {
+      // Not written, not queued: a resend of the post finds it out of the queue and queues it again.
+      live.after = live.after.filter((m) => m.id !== row.id);
+      throw err;
+    }
+    // A draft run is the requester's alone: the channel learns the message waits, not which run holds it.
+    this.deps.hub.toChannel(live.channel.id, {
+      type: "message.queued",
+      messageId: row.id,
+      agentId: live.agent.id,
+      ...(live.draftFor ? {} : { runId: live.runId }),
+    });
+  }
+
+  /**
+   * The message that waited for the end joins the run now, at its next tool boundary. False when it no longer waits
+   * (the run ended and it became the next request, or it already went in).
+   */
+  async steerNow(messageId: string): Promise<boolean> {
+    // The same message may wait in more than one agent (`@lia @rui`): it joins all of them.
+    let steered = false;
+    for (const live of [...this.live.values()]) {
+      if (ending(live) || !live.after.some((m) => m.id === messageId)) continue;
+      steered =
+        (await this.admit(live.key, async () => {
+          const at = live.after.findIndex((m) => m.id === messageId);
+          const row = live.after[at];
+          if (!row || ending(live) || this.live.get(live.runId) !== live) return false;
+          live.after = live.after.filter((m) => m.id !== messageId);
+          try {
+            return (await this.steer(live, row)) !== null;
+          } catch (err) {
+            // The claim didn't go in: the message waits where it was, as it is now (deleted meanwhile, it doesn't).
+            const [now] = await this.current([row]).catch(() => [row]);
+            if (now && !live.after.some((m) => m.id === messageId)) live.after.splice(at, 0, now);
+            throw err;
+          }
+        })) || steered;
+    }
+    return steered;
   }
 
   /** The caller's `admit` read; one that throws stops the run first (unconfirmed, it doesn't stay on the air). */
@@ -1284,6 +1706,9 @@ export class AgentRuntime implements RuntimePort {
       !(await this.mayUseRunner(live.workspaceId, who, live.runner));
     if (ending(live)) return true;
     if (live.plan && !canUsePlan(who, live.plan)) return true;
+    // A draft run is its requester's alone: someone else's message becomes the next run, with an answer of its own,
+    // and never lands in another person's draft. A "stop" from someone who may stop it stops it.
+    if (live.draftFor && who !== live.draftFor && !stops) return true;
     if (!stops && who !== null && who !== live.person.id && live.person.pinned) return true;
     return barred;
   }
@@ -1312,6 +1737,24 @@ export class AgentRuntime implements RuntimePort {
    * and starts the next run under the same admission, so `live.after` is still read after this.
    */
   private async steer(live: Live, row: MessageRow, keep = true): Promise<string | null> {
+    const attempt = { row };
+    const attempts = this.steering.get(row.id) ?? new Set();
+    attempts.add(attempt);
+    this.steering.set(row.id, attempts);
+    try {
+      return await this.steerAs(live, row, keep, attempt);
+    } finally {
+      attempts.delete(attempt);
+      if (attempts.size === 0 && this.steering.get(row.id) === attempts) this.steering.delete(row.id);
+    }
+  }
+
+  private async steerAs(
+    live: Live,
+    row: MessageRow,
+    keep: boolean,
+    attempt: { row: MessageRow },
+  ): Promise<string | null> {
     const { db } = this.deps;
     const stop = await this.stopsRun(live, row);
     if (!(await this.defers(live, row, stop))) {
@@ -1323,7 +1766,7 @@ export class AgentRuntime implements RuntimePort {
           set: { state: "claimed", runId: live.runId },
         });
       if (!ending(live)) {
-        const took = await this.into(live, row, stop);
+        const took = await this.into(live, row, stop, attempt);
         if (took !== null) return took;
       }
       // Its last turn looked at the inbox during the write, or it was stopped: a "stop" for it is done with.
@@ -1339,17 +1782,16 @@ export class AgentRuntime implements RuntimePort {
    * The message joins the live run (its inbox, its answer to a question, or its stop). Null when the run closed
    * while it went in: no turn will hear it, so it is the next run's.
    */
-  private async into(live: Live, row: MessageRow, stop: boolean): Promise<string | null> {
+  private async into(
+    live: Live,
+    row: MessageRow,
+    stop: boolean,
+    attempt: { row: MessageRow },
+  ): Promise<string | null> {
     const who = personOf(row);
     if (who !== null && who !== live.person.id) live.person.id = null;
-    this.deps.hub.toChannel(live.channel.id, {
-      type: "run.steered",
-      runId: live.runId,
-      agentId: live.agent.id,
-      threadId: live.threadId,
-      messageId: row.id,
-      ...(stop ? { stop: true } : {}),
-    });
+    this.emit(live, { type: "run.steered", messageId: row.id, ...(stop ? { stop: true } : {}) });
+    if (who !== null && !stop) await this.ack(live.channel.id, live.agent.id, row.id, true);
     if (stop) {
       live.handles.push(row.id);
       live.canceledBy = row.authorId;
@@ -1361,7 +1803,12 @@ export class AgentRuntime implements RuntimePort {
     // Whether it is the asked person's is decided at this moment (`answerQuestion`): the owner may have changed.
     const q = live.waitingQuestion;
     if (q && !row.meta.workedIssue) {
-      const text = row.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || row.body;
+      const now = attempt.row;
+      if (now.deletedAt) {
+        await this.markHandled(live, [row.id], "canceled");
+        return live.runId;
+      }
+      const text = now.body.replace(/@[a-z0-9][a-z0-9_-]{1,31}/gi, "").trim() || now.body;
       const answered = await this.answerQuestion(q.id, text, row.authorId, () => live.handles.push(row.id));
       if (answered && answered !== "not_asked") return live.runId;
     }
@@ -1391,9 +1838,15 @@ export class AgentRuntime implements RuntimePort {
       await releaseSessions(this.deps, live.runId, [row.id]);
       return null;
     }
-    // Handle and inbox together, after every wait: the run ends with what it heard, and it hears this.
+    // Handle and inbox together, after every wait: the run ends with what it heard, and it hears the message as it
+    // is now (edited or deleted during those waits).
+    const now = attempt.row;
+    if (now.deletedAt) {
+      await this.markHandled(live, [row.id], "canceled");
+      return live.runId;
+    }
     live.handles.push(row.id);
-    live.inbox.push(row);
+    live.inbox.push(now);
     return live.runId;
   }
 
@@ -1409,25 +1862,43 @@ export class AgentRuntime implements RuntimePort {
     limits?: RunLimits;
   }): Promise<string> {
     const { db, hub } = this.deps;
-    const { agent, channel, trigger } = input;
+    const { agent, channel } = input;
     if (this.stopped) throw new RuntimeStopping();
     const runId = newId("run");
     const at = this.deps.now();
     const [runner] = agent.environmentId
       ? await db.select().from(runners).where(eq(runners.id, agent.environmentId))
       : [];
-    await db.insert(runs).values({
-      id: runId,
-      workspaceId: channel.workspaceId,
-      agentId: agent.id,
-      channelId: channel.id,
-      threadId: input.threadId,
-      sourceMessageId: trigger.id,
-      status: "queued",
-      what: whatOf(trigger.body),
-      model: agent.model,
-      createdAt: at,
+    // A public channel with draft-first: what the run would post becomes the requester's draft. Decided before
+    // the run exists, so no other person's message joins it first.
+    const draftFor = await this.draftTarget(agent, channel, input.trigger, input.threadId);
+    // The trigger as it is now, under its row lock, and the run's row in the same commit: a delete that wrote first
+    // starts nothing, and a later one finds the run and clears its title (`forgetMessageText`). An edited trigger is
+    // summed up as edited.
+    const trigger = await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select()
+        .from(messages)
+        .where(eq(messages.id, input.trigger.id))
+        .for("update");
+      if (locked?.deletedAt) return null;
+      const row = locked ?? input.trigger;
+      await tx.insert(runs).values({
+        id: runId,
+        draftForUserId: draftFor,
+        workspaceId: channel.workspaceId,
+        agentId: agent.id,
+        channelId: channel.id,
+        threadId: input.threadId,
+        sourceMessageId: row.id,
+        status: "queued",
+        what: whatOf(row.body),
+        model: agent.model,
+        createdAt: at,
+      });
+      return row;
     });
+    if (!trigger) throw new TriggerGone();
     await db
       .insert(messageDispatches)
       .values({ messageId: trigger.id, agentId: agent.id, state: "claimed", runId })
@@ -1435,7 +1906,13 @@ export class AgentRuntime implements RuntimePort {
         target: [messageDispatches.messageId, messageDispatches.agentId],
         set: { state: "claimed", runId },
       });
-    hub.toChannel(channel.id, { type: "message.claimed", messageId: trigger.id, agentId: agent.id, runId });
+    hub.toChannel(channel.id, {
+      type: "message.claimed",
+      messageId: trigger.id,
+      agentId: agent.id,
+      ...(draftFor ? {} : { runId }),
+    });
+    if (personOf(trigger) !== null) await this.ack(channel.id, agent.id, trigger.id, true);
     const live: Live = {
       runId,
       workspaceId: channel.workspaceId,
@@ -1461,6 +1938,7 @@ export class AgentRuntime implements RuntimePort {
       plan: null,
       runner: runner ?? null,
       browser: false,
+      draftFor,
       assignment: null,
       errorCode: null,
       limits: input.limits,
@@ -1501,43 +1979,94 @@ export class AgentRuntime implements RuntimePort {
           log.error("runtime.run_end_listener_failed", { runId, err });
         }
       }
-      const [next, ...rest] = live.after;
-      if (!next) return;
+      // Null until the queue's read below came back: a failed read fails every message that waited.
+      let queued: MessageRow[] | null = null;
       let taken = 0;
       try {
-        await this.startRun({ ...live, trigger: next, replyMeta: undefined, limits: undefined });
-        taken = 1;
+        // The queue as it is now: a message deleted while it waited doesn't go, and an edited one goes as edited.
+        queued = await this.current(live.after);
+        const kept = new Set(queued.map((q) => q.id));
+        const dropped = live.after.filter((m) => !kept.has(m.id)).map((m) => m.id);
+        if (dropped.length > 0) await this.markHandled(live, dropped, "canceled");
+        // The first that is still there when its run starts: one deleted meanwhile is passed over.
+        for (;;) {
+          const next = queued[taken];
+          if (!next) return;
+          try {
+            await this.startRun({ ...live, trigger: next, replyMeta: undefined, limits: undefined });
+            taken++;
+            break;
+          } catch (err) {
+            if (!(err instanceof TriggerGone)) throw err;
+            await this.markHandled(live, [next.id], "canceled");
+            taken++;
+          }
+        }
+        const rest = queued.slice(taken);
         const nextLive = this.liveOf(live.key);
         if (!nextLive) return;
         for (const row of rest) {
-          await this.steer(nextLive, row);
+          // Read again: the run's start awaited, and the message may have changed meanwhile.
+          const [now] = await this.current([row]);
+          if (now) await this.steer(nextLive, now);
+          else await this.markHandled(live, [row.id], "canceled");
           taken++;
         }
       } catch (err) {
         if (!(err instanceof RuntimeStopping)) log.error("runtime.followup_failed", { runId, err });
         // What no next run took is left as a fall leaves it: handled with this run as failed, its work blocked.
-        const left = live.after.slice(taken).map((m) => m.id);
-        await this.markHandled(live, left, "failed");
-        await syncSessions(this.deps, {
-          workspaceId: live.workspaceId,
-          runId: live.runId,
-          messageIds: left,
-          wholeRun: false,
-          phase: "failed",
-          reason: "interrupted",
+        const left = (queued ?? live.after).slice(taken).map((m) => m.id);
+        await this.failLeft(live, left).catch((failed) => {
+          log.error("runtime.followup_unfailed", { runId, err: failed });
+          this.unfailed.push({ live, messageIds: left });
         });
       }
     });
   }
 
+  /**
+   * Fails with the ended run what no next run took and isn't handled yet (a delete meanwhile canceled it), and
+   * closes its issue work. Safe to run again: a retry after a fall midway announces no end twice.
+   */
+  private async failLeft(live: Live, messageIds: string[]) {
+    if (messageIds.length === 0) return;
+    const waiting = await this.deps.db
+      .select({ messageId: messageDispatches.messageId })
+      .from(messageDispatches)
+      .where(
+        and(
+          inArray(messageDispatches.messageId, messageIds),
+          eq(messageDispatches.agentId, live.agent.id),
+          ne(messageDispatches.state, "handled"),
+        ),
+      );
+    const still = new Set(waiting.map((d) => d.messageId));
+    await this.markHandled(
+      live,
+      messageIds.filter((id) => still.has(id)),
+      "failed",
+    );
+    await syncSessions(this.deps, {
+      workspaceId: live.workspaceId,
+      runId: live.runId,
+      messageIds,
+      wholeRun: false,
+      phase: "failed",
+      reason: "interrupted",
+    });
+  }
+
   private emit(live: Live, event: Record<string, unknown> & { type: string }) {
-    this.deps.hub.toChannel(live.channel.id, {
+    const payload = {
       runId: live.runId,
       agentId: live.agent.id,
       channelId: live.channel.id,
       threadId: live.threadId,
       ...event,
-    });
+    };
+    // Draft-first: the live text is the draft itself; only the requester follows the run.
+    if (live.draftFor) this.deps.hub.toUser(live.workspaceId, live.draftFor, payload);
+    else this.deps.hub.toChannel(live.channel.id, payload);
   }
 
   private async execute(live: Live): Promise<void> {
@@ -1592,7 +2121,19 @@ export class AgentRuntime implements RuntimePort {
         })
         .where(eq(runs.id, live.runId));
     };
-    const post = async (body: string, meta: MessageMeta = {}) => {
+    const draftFor = live.draftFor;
+    const post = async (body: string, meta: MessageMeta = {}): Promise<Message | null> => {
+      if (draftFor) {
+        await this.saveDraft(live, draftFor, body, {
+          ...live.replyMeta,
+          ...meta,
+          ...(delegatedTo ? { delegation: { agentId: delegatedTo } } : {}),
+          ...(toolSteps > 0 ? { toolSteps } : {}),
+          ...(testModel ? { testModel: true } : {}),
+        });
+        posted++;
+        return null;
+      }
       const { message } = await postMessage(this.deps, {
         workspaceId: live.workspaceId,
         channel: live.channel,
@@ -1622,6 +2163,8 @@ export class AgentRuntime implements RuntimePort {
     let cards = 0;
     let currentCall: { toolUseId: string; tool: string; turn: number } | null = null;
     const postCard = async (body: string, meta: MessageMeta, opts?: CardOptions) => {
+      // A card goes to the channel, in everyone's sight: a draft run shows nothing there.
+      if (draftFor) throw new ToolInputError(DRAFT_REFUSAL);
       const { message } = await postMessage(this.deps, {
         workspaceId: live.workspaceId,
         channel: live.channel,
@@ -1686,7 +2229,10 @@ export class AgentRuntime implements RuntimePort {
       const system = await this.systemPrompt(live);
       // The thread comes from the trigger, a message of this channel (startRun checks it): the assignment
       // tools are picked by thread, so a thread of another channel never reaches toolsFor.
-      const tools = await toolsFor(this.deps, live.agent, { channel: live.channel, threadId: live.threadId });
+      // In a draft, a question doesn't become a card in the channel (whoever didn't ask would read it).
+      const tools = (
+        await toolsFor(this.deps, live.agent, { channel: live.channel, threadId: live.threadId })
+      ).filter((t) => !draftFor || t.name !== "ask_user");
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
       const specs =
@@ -1696,6 +2242,7 @@ export class AgentRuntime implements RuntimePort {
       const history = await this.history(live);
       const toolCtx: ToolContext = {
         deps: this.deps,
+        draftFor,
         workspaceId: live.workspaceId,
         agent: live.agent,
         channel: live.channel,
@@ -1735,6 +2282,15 @@ export class AgentRuntime implements RuntimePort {
           });
         },
         requestApproval: async (req) => {
+          // The approval card goes to the channel, in everyone's sight: a draft run doesn't ask.
+          if (draftFor)
+            return {
+              id: "",
+              decision: "rejected",
+              reason:
+                "this reply is a private draft; actions that need approval only run when you are called without draft mode",
+              byName: "Draft mode",
+            };
           const created = this.deps.now();
           const title = req.card.title ?? req.preview.title;
           const [row] = await db
@@ -1853,6 +2409,8 @@ export class AgentRuntime implements RuntimePort {
           if (row) await publishApproval(this.deps, row, "approval.resolved");
         },
         ask: async (text, choices, opts) => {
+          // No `ask_user` in a draft (the card would be public); if the call comes anyway, it doesn't ask.
+          if (draftFor) return null;
           const [owner] = opts?.toOwner
             ? await db.select({ id: agents.ownerUserId }).from(agents).where(eq(agents.id, live.agent.id))
             : [];
@@ -2207,8 +2765,10 @@ export class AgentRuntime implements RuntimePort {
         });
       }
       if (canceled || archived) {
-        // An archived agent says nothing more, not even what it had half written or that it ran out of time.
-        if (partial.trim() && !archived) await post(partial.trim(), { canceled: true }).catch(() => null);
+        // An archived agent says nothing more, not even what it had half written or that it ran out of time. A
+        // stopped private draft leaves no half-written draft to post.
+        if (partial.trim() && !archived && !live.draftFor)
+          await post(partial.trim(), { canceled: true }).catch(() => null);
         await this.finish(live, { status: "canceled", handled: "canceled", messageId: null });
         return;
       }
@@ -2334,6 +2894,52 @@ export class AgentRuntime implements RuntimePort {
         .set({ state: "handled", status, runId: live.runId })
         .where(and(eq(messageDispatches.messageId, messageId), eq(messageDispatches.agentId, live.agent.id)));
       this.emit(live, { type: "message.handled", messageId, status });
+      await this.ack(live.channel.id, live.agent.id, messageId, false);
+    }
+    // "message.handled" of a draft run reaches only its requester: the channel gets the receipts as they read now,
+    // so nobody keeps reading the agent as working on it (and no run is named).
+    if (!live.draftFor || messageIds.length === 0) return;
+    const receipts = await receiptsFor(this.deps.db, messageIds);
+    for (const messageId of messageIds) {
+      const r = receipts.get(messageId);
+      if (!r) continue;
+      this.deps.hub.toChannel(live.channel.id, {
+        type: "message.routed",
+        messageId,
+        claimedBy: r.claimedBy,
+        viewedBy: r.viewedBy,
+        interruptedBy: r.interruptedBy ?? [],
+        // The queue as it is now too: one the message left (sent into the run, then cut) clears on the page.
+        queuedBy: r.queuedBy ?? [],
+      });
+    }
+  }
+
+  /**
+   * The agent reacts with 👀 to a person's message as soon as it picks it up, before calling the model, and takes
+   * the reaction back once it handled the message. A failure here doesn't bring the run down.
+   */
+  private async ack(channelId: string, agentId: string, messageId: string, on: boolean) {
+    const { db, hub } = this.deps;
+    try {
+      const mine = and(
+        eq(emojiReactions.messageId, messageId),
+        eq(emojiReactions.reaction, ACK_REACTION),
+        eq(emojiReactions.actorType, "agent"),
+        eq(emojiReactions.actorId, agentId),
+      );
+      const changed = on
+        ? await db
+            .insert(emojiReactions)
+            .values({ messageId, reaction: ACK_REACTION, actorType: "agent", actorId: agentId })
+            .onConflictDoNothing()
+            .returning({ id: emojiReactions.messageId })
+        : await db.delete(emojiReactions).where(mine).returning({ id: emojiReactions.messageId });
+      if (!changed.length) return;
+      const reactions = (await reactionsFor(db, [messageId])).get(messageId) ?? [];
+      hub.toChannel(channelId, { type: "message.reactions_updated", messageId, reactions });
+    } catch (err) {
+      log.warn("runtime.ack_failed", { messageId, err });
     }
   }
 
@@ -2390,11 +2996,18 @@ export class AgentRuntime implements RuntimePort {
       await db
         .select()
         .from(messages)
-        .where(and(where, lte(messages.createdAt, live.trigger.createdAt)))
+        .where(and(where, isNull(messages.deletedAt), lte(messages.createdAt, live.trigger.createdAt)))
         .orderBy(desc(messages.createdAt), desc(messages.id))
         .limit(HISTORY_LIMIT)
     ).reverse();
-    if (!rows.some((r) => r.id === live.trigger.id)) rows.push(live.trigger);
+    if (!rows.some((r) => r.id === live.trigger.id)) {
+      // Left out of the read: older than the window, or deleted since the run started (then it stays out).
+      const [gone] = await db
+        .select({ id: messages.id })
+        .from(messages)
+        .where(and(eq(messages.id, live.trigger.id), isNotNull(messages.deletedAt)));
+      if (!gone) rows.push(live.trigger);
+    }
     // An issue request no run took yet isn't this run's to read: the run that admits it works it within its cap.
     const untaken = await untakenRequests(db, rows);
     const names = await this.authorNames(live.workspaceId, rows);
@@ -2556,6 +3169,8 @@ export class AgentRuntime implements RuntimePort {
         agentId: target.id,
         // The run isn't a channel's, but the question came from this one: whoever doesn't read the channel doesn't see it.
         sourceChannelId: live.channel.id,
+        // Asked from a private draft's run: the question stays the asker's too.
+        draftForUserId: live.draftFor,
         status: "running",
         what: whatOf(`@${live.agent.handle}: ${question}`),
         model: target.model,
@@ -2970,6 +3585,8 @@ export class AgentRuntime implements RuntimePort {
     this.ticking = true;
     try {
       const { db } = this.deps;
+      for (const left of this.unfailed.splice(0))
+        await this.failLeft(left.live, left.messageIds).catch(() => this.unfailed.push(left));
       await this.expireWaits();
       // The inbox: a settled request closes its notice, snoozed ones and reminders come back, retention, push and email.
       await notificationTick(this.deps);
@@ -2981,6 +3598,7 @@ export class AgentRuntime implements RuntimePort {
       await expireRunnerRequests(this.deps);
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
+      await resumeUnsettledAgentPosts(this.deps);
       // Outside calendars (ICS, busy only) and Google Calendar (a pending notice, the 15-minute sweep, a push
       // channel to renew) wait on other servers: they run beside the tick, one batch at a time, so a slow
       // calendar doesn't hold reminders and routines.
@@ -3082,7 +3700,7 @@ export async function routeMessage(
   // In the order they appear in the text.
   mentioned.sort((a, b) => handles.indexOf(a.handle) - handles.indexOf(b.handle));
   const inChannel = await db
-    .select({ agent: agents, autoAnswer: channelMemberships.autoAnswer })
+    .select({ agent: agents, mode: channelMemberships.replyMode })
     .from(channelMemberships)
     .innerJoin(agents, eq(agents.id, channelMemberships.memberId))
     .where(
@@ -3093,7 +3711,13 @@ export async function routeMessage(
       ),
     );
   let threadAgentIds: string[] = [];
+  let mutedAgentIds: string[] = [];
   if (post.threadId) {
+    const [thread] = await db
+      .select({ muted: threads.mutedAgentIds })
+      .from(threads)
+      .where(eq(threads.id, post.threadId));
+    mutedAgentIds = thread?.muted ?? [];
     const spoke = await db
       .selectDistinct({ id: messages.authorId })
       .from(messages)
@@ -3114,23 +3738,12 @@ export async function routeMessage(
   const routed = route({
     authorUserId: post.authorId,
     mentioned: mentioned.map(talker),
-    inChannel: inChannel.map((m) => ({ agent: talker(m.agent), autoAnswer: m.autoAnswer })),
+    inChannel: inChannel.map((m) => ({ agent: talker(m.agent), mode: m.mode })),
     isDm: channel.kind === "dm",
     threadAgentIds,
+    mutedAgentIds,
   });
   return { mentioned, threadAgentIds, byId, talker, routed };
-}
-
-/** A short summary of the input for the tool's line: the first text it has. */
-export function toolDetail(input: unknown): string | null {
-  if (typeof input !== "object" || input === null) return null;
-  for (const value of Object.values(input)) {
-    if (typeof value === "string" && value.trim()) {
-      const v = value.trim().replace(/\s+/g, " ");
-      return v.length > 80 ? `${v.slice(0, 79)}…` : v;
-    }
-  }
-  return null;
 }
 
 function whatOf(body: string): string {

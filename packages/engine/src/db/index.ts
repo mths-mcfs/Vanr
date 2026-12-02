@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
@@ -13,7 +14,7 @@ export { schema };
 export type Schema = typeof schema;
 export type Db = PgDatabase<PgQueryResultHKT, Schema>;
 
-export const MIGRATIONS_DIR = new URL("../../drizzle", import.meta.url).pathname;
+export const MIGRATIONS_DIR = fileURLToPath(new URL("../../drizzle", import.meta.url));
 
 /** Where the database lives. A PGlite `dataDir` of null keeps it in memory. */
 export type DbTarget = { kind: "postgres"; url: string } | { kind: "pglite"; dataDir: string | null };

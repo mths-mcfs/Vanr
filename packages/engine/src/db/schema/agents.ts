@@ -105,6 +105,11 @@ export const runs = pgTable(
      * debate is anonymous.
      */
     debateId: text("debate_id"),
+    /**
+     * Draft-first: the run answers only this person. Nobody else sees the run or its steps until a draft of it is
+     * posted (run-access.ts).
+     */
+    draftForUserId: text("draft_for_user_id"),
     threadId: text("thread_id"),
     sourceMessageId: text("source_message_id"),
     status: text("status", {
@@ -154,7 +159,8 @@ export const messageDispatches = pgTable(
   {
     messageId: text("message_id").notNull(),
     agentId: text("agent_id").notNull(),
-    state: text("state", { enum: ["routed", "claimed", "handled", "blocked"] }).notNull(),
+    /** `queued`: the person asked to wait for the run's end; it goes into the next one. */
+    state: text("state", { enum: ["routed", "queued", "claimed", "handled", "blocked"] }).notNull(),
     runId: text("run_id"),
     status: text("status", { enum: ["answered", "silent", "failed", "canceled", "blocked"] }),
     reason: text("reason"),

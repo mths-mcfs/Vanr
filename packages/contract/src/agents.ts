@@ -1,6 +1,7 @@
 // Agents: profile, harness, models, credentials, teams, actions, inbox and reminders.
 
 import type { AgentBody, AgentExtra, AgentMouth } from "./agent-appearance.ts";
+import type { ReplyMode } from "./chat.ts";
 import type { ActorRef } from "./common.ts";
 import type { RunStatus } from "./runs.ts";
 
@@ -72,7 +73,9 @@ export interface Agent {
 
 export interface AgentChannel {
   id: string;
-  autoAnswer: boolean;
+  /** Public channel: the answer becomes a draft only the person who asked sees. */
+  draftFirst: boolean;
+  replyMode: ReplyMode;
 }
 
 export interface AgentDetail extends Agent {

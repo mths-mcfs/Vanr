@@ -1116,4 +1116,398 @@
       border-inline-start: 0;
     }
   }
+
+  /* ---------- Conversation layer: plan, queue, edit, attachments, drafts, recap, "New" ---------- */
+
+  /* The agent's plan hangs on the trace like its steps: a short list, the current step in the accent. */
+  .chat-plan {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0 0 var(--vr-space-2);
+    padding: 0;
+    list-style: none;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-plan__step {
+    display: flex;
+    gap: var(--vr-space-2);
+  }
+
+  .chat-plan__step::before {
+    content: "○";
+    flex: none;
+    width: var(--vr-space-4);
+    color: var(--vr-fg-subtle);
+    text-align: center;
+  }
+
+  .chat-plan__step[data-status="in_progress"] {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .chat-plan__step[data-status="in_progress"]::before {
+    content: "●";
+    color: var(--vr-accent);
+  }
+
+  .chat-plan__step[data-status="done"]::before {
+    content: "✓";
+    color: var(--vr-success-fg);
+  }
+
+  .chat-plan__step[data-status="canceled"] {
+    text-decoration: line-through;
+    color: var(--vr-fg-subtle);
+  }
+
+  .chat-queued {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .chat-edit {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    max-width: 72ch;
+  }
+
+  .chat-edit__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .chat-edit__hint {
+    margin-inline-end: auto;
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .chat-message[data-deleted] .chat-message__head {
+    color: var(--vr-fg-subtle);
+  }
+
+  /* A message the person was taken to (a recap's source) is marked for a moment. */
+  [data-flash] > .chat-message {
+    background-color: var(--vr-accent-wash);
+  }
+
+  /* The "New" line: a rule in the accent with its word at the end, above the first unread message. */
+  .chat-new {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-block: var(--vr-space-2);
+    color: var(--vr-accent);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-strong);
+    text-transform: uppercase;
+  }
+
+  .chat-new::before {
+    content: "";
+    flex: 1;
+    border-top: var(--vr-border) solid var(--vr-accent);
+  }
+
+  .chat-unseen {
+    position: sticky;
+    bottom: var(--vr-space-2);
+    z-index: var(--vr-z-raised);
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin: var(--vr-space-2) auto 0;
+    padding: var(--vr-space-1) var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    cursor: pointer;
+  }
+
+  .chat-unseen:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+  }
+
+  /* Composer: files dropped, the warnings, and when a busy agent reads the message. */
+  .chat-composer[data-dragging] .chat-composer__box {
+    border-style: dashed;
+    border-color: var(--vr-accent);
+  }
+
+  .chat-composer__drop {
+    position: absolute;
+    inset: 0;
+    z-index: var(--vr-z-raised);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-accent-wash);
+    color: var(--vr-accent-fg);
+    font-weight: var(--vr-weight-medium);
+    pointer-events: none;
+  }
+
+  .chat-composer__why {
+    color: var(--vr-fg-subtle);
+  }
+
+  .chat-composer__warn {
+    margin: 0;
+    padding-inline: var(--vr-space-3);
+    color: var(--vr-warning-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .chat-composer__box > .chat-composer__warn {
+    padding-block-start: var(--vr-space-2);
+  }
+
+  .chat-delivery {
+    display: inline-flex;
+    align-self: flex-start;
+    flex-wrap: wrap;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+    overflow: hidden;
+  }
+
+  .chat-delivery__option {
+    padding: var(--vr-space-1) var(--vr-space-3);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    cursor: pointer;
+  }
+
+  .chat-delivery__option + .chat-delivery__option {
+    border-inline-start: var(--vr-border) solid var(--vr-line-control);
+  }
+
+  .chat-delivery__option:has(input:checked) {
+    background-color: var(--vr-accent-wash);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .chat-delivery__option:has(input:focus-visible) {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: calc(var(--vr-ring) * -1);
+  }
+
+  .chat-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: var(--vr-space-2) var(--vr-space-2) 0;
+    list-style: none;
+  }
+
+  .chat-attachment {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    max-width: 100%;
+    width: calc(var(--vr-space-12) * 5);
+    padding: var(--vr-space-1);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+  }
+
+  .chat-attachment[data-state="failed"],
+  .chat-attachment[data-state="tooBig"] {
+    border-color: var(--vr-danger-fg);
+  }
+
+  .chat-attachment__thumb {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: var(--vr-control-lg);
+    height: var(--vr-control-lg);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-muted);
+    object-fit: cover;
+  }
+
+  .chat-attachment__text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .chat-attachment__name {
+    overflow: hidden;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .chat-attachment__state {
+    color: var(--vr-fg-subtle);
+  }
+
+  .chat-attachment[data-state="failed"] .chat-attachment__state,
+  .chat-attachment[data-state="tooBig"] .chat-attachment__state {
+    color: var(--vr-danger-fg);
+  }
+
+  .chat-attachment__progress {
+    display: block;
+    height: var(--vr-ring);
+    margin-block-start: var(--vr-space-1);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    overflow: hidden;
+  }
+
+  .chat-attachment__progress > span {
+    display: block;
+    height: 100%;
+    background-color: var(--vr-accent);
+  }
+
+  /* A private draft: drawn apart from the conversation (a dashed edge), with who alone sees it. */
+  .chat-drafts {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-2) var(--vr-space-6);
+  }
+
+  .chat-thread .chat-drafts {
+    padding-inline: var(--vr-space-4);
+  }
+
+  .chat-draft {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    max-width: 80ch;
+    padding: var(--vr-space-3);
+    border: var(--vr-border) dashed var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+  }
+
+  .chat-draft__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .chat-draft__who {
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .chat-draft__private {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin-inline-start: auto;
+    color: var(--vr-fg-subtle);
+  }
+
+  .chat-draft__bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .chat-recap {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .chat-recap__points {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding-inline-start: var(--vr-space-5);
+  }
+
+  .chat-recap__cite {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--vr-space-5);
+    margin-inline-start: var(--vr-space-1);
+    padding: 0 var(--vr-space-1);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    vertical-align: text-top;
+  }
+
+  button.chat-recap__cite {
+    cursor: pointer;
+  }
+
+  button.chat-recap__cite:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  button.chat-recap__cite:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+  }
+
+  .chat-recap__sources {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .chat-recap__sources ol {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: var(--vr-space-2) 0 0;
+    padding-inline-start: var(--vr-space-6);
+  }
+
+  .chat-recap__who {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
 }

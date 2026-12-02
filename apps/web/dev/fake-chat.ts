@@ -1,6 +1,7 @@
 // The conversation's routes the client's fake lacks: a channel's directory (who can be mentioned),
 // opening a direct message, the live runs of a channel, a run with its saved steps, and stopping a
-// run. Who may stop a run follows the real server: whoever manages agents, the agent's owner, or the
+// run; editing and deleting a message, sending a queued one into the run, the agents' private drafts
+// (`addDraft`), the recap (the server's sample without a model), and muting an agent in a thread. Who may stop a run follows the real server: whoever manages agents, the agent's owner, or the
 // person who asked for the run. A run that already ended answers 409 `run.already_ended`. Tests start
 // a run with `startRun` and drive it with the fake server's `emit`. Never part of the production build.
 import type * as T from "@vanr/contract";
@@ -15,6 +16,8 @@ export type ChatHost = FilesHost & {
   agents: (workspaceId: string) => T.Agent[];
   dms: (workspaceId: string) => T.DirectMessage[];
   messages: () => T.Message[];
+  /** The mode saved for the agent in that channel (its profile's channel list), if any. */
+  replyMode: (agentId: string, channelId: string) => T.ReplyMode | undefined;
 };
 
 type StoredRun = { workspaceId: string; active: T.ActiveRun | null; run: T.Run; steps: T.RunStep[] };
@@ -29,6 +32,12 @@ export class FakeChat {
   threads: T.ThreadInfo[] = [];
   /** Who follows each thread, by thread id: following is each person's own. */
   followers = new Map<string, Set<string>>();
+  /** The agents' answers waiting as one person's private draft. */
+  drafts: (T.ReplyDraft & {
+    workspaceId: string;
+    forUserId: string;
+    status: "pending" | "posted" | "discarded";
+  })[] = [];
   /** Corrections sent to agents' answers, newest last. */
   feedback: { messageId: string; body: string }[] = [];
   /** The agents of each channel, by channel id. */
@@ -83,6 +92,7 @@ export class FakeChat {
       lastMessage: null,
       lastTouchedAt: at,
       manageable: false,
+      mutedAgentIds: [],
       opener: root?.author ?? { type: "person", id: by },
       openingText: root?.body ?? "",
       participants: [],
@@ -159,6 +169,31 @@ export class FakeChat {
     stored.run = { ...stored.run, status: "done", finishedAt: this.host.now().toISOString() };
   }
 
+  /** An agent's answer waiting as `forUserId`'s draft, as a draft-first run leaves it. */
+  addDraft(
+    workspaceId: string,
+    draft: Omit<T.ReplyDraft, "id" | "createdAt"> & { forUserId: string },
+  ): T.ReplyDraft {
+    const { forUserId, ...fields } = draft;
+    const made: T.ReplyDraft = {
+      ...fields,
+      id: this.host.id("drf"),
+      createdAt: this.host.now().toISOString(),
+    };
+    this.drafts.push({ ...made, workspaceId, forUserId, status: "pending" });
+    return made;
+  }
+
+  private replaceMessage(id: string, change: (message: T.Message) => T.Message): T.Message | undefined {
+    const list = this.host.messages();
+    const at = list.findIndex((message) => message.id === id);
+    const found = list[at];
+    if (found === undefined) return undefined;
+    const next = change(found);
+    list[at] = next;
+    return next;
+  }
+
   private isDm(scope: Scope, channelId: string): boolean {
     return this.host.dms(scope.workspaceId).some((dm) => dm.channelId === channelId);
   }
@@ -192,7 +227,172 @@ export class FakeChat {
       manageable:
         (info.createdBy.type === "person" && info.createdBy.id === scope.user.id) || manages(scope.role),
     });
+    const readableMessage = (scope: Scope, messageId: unknown) => {
+      const found = this.host.messages().find((message) => message.id === messageId);
+      return found === undefined || this.room(scope, found.channelId) === undefined ? undefined : found;
+    };
+    const myDraft = (scope: Scope, draftId: unknown) =>
+      this.drafts.find(
+        (each) =>
+          each.id === draftId && each.workspaceId === scope.workspaceId && each.forUserId === scope.user.id,
+      );
+    const setMute = (scope: Scope, params: Record<string, unknown>, muted: boolean) => {
+      const root = readableMessage(scope, params.threadId);
+      if (root === undefined || root.threadId !== null) return fail(404, "not_found", "Thread not found");
+      const agentId = String(params.agentId);
+      if (!this.host.agents(scope.workspaceId).some((agent) => agent.id === agentId))
+        return fail(404, "not_found", "Agent not found");
+      const info = this.thread(root.id, scope.user.id);
+      const others = info.mutedAgentIds.filter((id) => id !== agentId);
+      info.mutedAgentIds = muted ? [...others, agentId] : others;
+      return reply(200, shown(scope, info));
+    };
     return {
+      editMessage: within((scope, params) => {
+        const found = readableMessage(scope, params.messageId);
+        if (found === undefined) return fail(404, "not_found", "Message not found");
+        if (found.author.type !== "person" || found.author.id !== scope.user.id)
+          return fail(403, "forbidden", "Only the author edits a message");
+        if (found.deletedAt != null) return fail(409, "message.deleted", "This message was deleted");
+        const body = typeof params.body === "string" ? params.body.trim() : "";
+        if (body === "") return fail(400, "invalid_request", "Message is empty");
+        const edited = this.replaceMessage(found.id, (message) => ({
+          ...message,
+          body,
+          editedAt: this.host.now().toISOString(),
+        }));
+        if (edited !== undefined)
+          this.pins = this.pins.map((pin) =>
+            pin.messageId === edited.id ? { ...pin, message: edited } : pin,
+          );
+        this.host.emit(scope.workspaceId, { type: "message.updated", message: edited });
+        return reply(200, edited);
+      }),
+      deleteMessage: within((scope, params) => {
+        const found = readableMessage(scope, params.messageId);
+        if (found === undefined) return fail(404, "not_found", "Message not found");
+        const mine = found.author.type === "person" && found.author.id === scope.user.id;
+        if (!mine && !manages(scope.role)) return fail(403, "forbidden", "Not allowed");
+        this.replaceMessage(found.id, (message) => ({
+          ...message,
+          body: "",
+          agentMentionIds: [],
+          deletedAt: message.deletedAt ?? this.host.now().toISOString(),
+          meta: {},
+          reactions: [],
+        }));
+        this.pins = this.pins.filter((pin) => pin.messageId !== found.id);
+        this.host.emit(scope.workspaceId, {
+          type: "message.deleted",
+          messageId: found.id,
+          channelId: found.channelId,
+          threadId: found.threadId,
+        });
+        return reply(204, null);
+      }),
+      steerMessage: within((scope, params) => {
+        const found = readableMessage(scope, params.messageId);
+        if (found === undefined) return fail(404, "not_found", "Message not found");
+        if (found.author.type !== "person" || found.author.id !== scope.user.id)
+          return fail(403, "forbidden", "Only the author sends it now");
+        const waiting = found.receipts.queuedBy ?? [];
+        this.replaceMessage(found.id, (message) => ({
+          ...message,
+          receipts: { ...message.receipts, queuedBy: [] },
+        }));
+        for (const agentId of waiting)
+          this.host.emit(scope.workspaceId, { type: "run.steered", agentId, messageId: found.id });
+        return reply(200, { steered: waiting.length > 0 });
+      }),
+      listChannelDrafts: within((scope, params) => {
+        const room = this.room(scope, params.channelId);
+        if (room === undefined) return notFound();
+        const drafts = this.drafts
+          .filter(
+            (each) =>
+              each.channelId === room.id && each.forUserId === scope.user.id && each.status === "pending",
+          )
+          .map(({ workspaceId: _w, forUserId: _f, status: _s, ...draft }) => draft);
+        return reply(200, { drafts });
+      }),
+      postDraft: within((scope, params) => {
+        const draft = myDraft(scope, params.draftId);
+        if (draft === undefined) return fail(404, "not_found", "Draft not found");
+        if (draft.status !== "pending")
+          return fail(409, "draft.gone", "This draft was already posted or discarded");
+        const text =
+          typeof params.body === "string" && params.body.trim() !== "" ? params.body.trim() : draft.body;
+        draft.status = "posted";
+        const message: T.Message = {
+          id: this.host.id("msg"),
+          actions: [],
+          agentMentionIds: [],
+          author: { type: "agent", id: draft.agentId },
+          body: text,
+          channelId: draft.channelId,
+          clientId: `draft:${draft.id}`,
+          createdAt: this.host.now().toISOString(),
+          editedAt: null,
+          memories: [],
+          meta: { draft: { by: scope.user.id, edited: text !== draft.body } },
+          reactions: [],
+          receipts: { claimedBy: [], handled: [], viewedBy: [] },
+          replyCount: 0,
+          runId: draft.runId,
+          threadId: draft.threadId,
+          usage: null,
+        };
+        this.host.messages().push(message);
+        this.host.emit(scope.workspaceId, { type: "message.posted", message });
+        this.host.emit(scope.workspaceId, {
+          type: "draft.updated",
+          draftId: draft.id,
+          channelId: draft.channelId,
+          status: "posted",
+        });
+        return reply(200, message);
+      }),
+      discardDraft: within((scope, params) => {
+        const draft = myDraft(scope, params.draftId);
+        if (draft === undefined) return fail(404, "not_found", "Draft not found");
+        if (draft.status !== "pending")
+          return fail(409, "draft.gone", "This draft was already posted or discarded");
+        draft.status = "discarded";
+        this.host.emit(scope.workspaceId, {
+          type: "draft.updated",
+          draftId: draft.id,
+          channelId: draft.channelId,
+          status: "discarded",
+        });
+        return reply(204, null);
+      }),
+      recapChannel: within((scope, params) => {
+        const room = this.room(scope, params.channelId);
+        if (room === undefined) return notFound();
+        const threadId = typeof params.threadId === "string" ? params.threadId : null;
+        const read = this.host
+          .messages()
+          .filter(
+            (message) =>
+              message.channelId === room.id &&
+              message.deletedAt == null &&
+              message.body.trim() !== "" &&
+              (threadId === null
+                ? message.threadId === null
+                : message.threadId === threadId || message.id === threadId),
+          );
+        const sources = read.map((message, index) => ({
+          n: index + 1,
+          messageId: message.id,
+          author: message.author,
+          excerpt: message.body.slice(0, 160),
+          createdAt: message.createdAt,
+        }));
+        const points = sources.slice(-5).map((source) => ({ text: source.excerpt, sources: [source.n] }));
+        return reply(200, { points, sources, covered: read.length, testModel: true });
+      }),
+      muteThreadAgent: within((scope, params) => setMute(scope, params, true)),
+      unmuteThreadAgent: within((scope, params) => setMute(scope, params, false)),
       listChannelMessages: within((scope, params) => {
         const room = this.room(scope, params.channelId);
         if (room === undefined) return notFound();
@@ -367,7 +567,12 @@ export class FakeChat {
           .people(scope.workspaceId)
           .filter((person) => room.memberIds.includes(person.userId))
           .map((person) => ({ id: person.userId, type: "person", name: person.name, handle: person.handle }));
-        const roster = this.agentsIn(scope.workspaceId, room.id);
+        // A direct message with an agent has that agent alone, answering every message (as the server opens it).
+        const dm = this.host.dms(scope.workspaceId).find((each) => each.channelId === room.id);
+        const roster =
+          dm === undefined
+            ? this.agentsIn(scope.workspaceId, room.id)
+            : new Set(dm.with.type === "agent" ? [dm.with.id] : []);
         const agents = this.host
           .agents(scope.workspaceId)
           .filter((agent) => agent.archivedAt === null && roster.has(agent.id))
@@ -376,7 +581,7 @@ export class FakeChat {
             type: "agent",
             name: agent.name,
             handle: agent.handle,
-            autoAnswer: false,
+            replyMode: dm === undefined ? (this.host.replyMode(agent.id, room.id) ?? "mention") : "auto",
           }));
         return reply(200, { members: [...agents, ...people] });
       }),

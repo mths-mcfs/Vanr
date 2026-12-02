@@ -19,7 +19,7 @@ import { type Asked, answererNow, mayAnswer, publishQuestion } from "../control"
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { byClientId, postMessage } from "../messages";
-import type { ToolContext } from "../runtime/tools";
+import { DRAFT_REFUSAL, type ToolContext } from "../runtime/tools";
 import type { ConnectionRow } from "./access";
 import { markNeedsReconnect, mcpFor } from "./connectors";
 import { askForms, contentOf, declinedResponses, formsOf } from "./elicit";
@@ -187,6 +187,13 @@ export async function followTask(
   tool: ToolUse & { label: string },
   first: McpTask,
 ): Promise<{ content: string; isError: boolean }> {
+  // A private draft follows no task: its card and its result would go to the channel. The service already started
+  // it, and the model is told so.
+  if (ctx.draftFor)
+    return {
+      content: `${conn.label} started a long task for "${tool.label}", and it may go on there; this private draft doesn't follow it or post its result. ${DRAFT_REFUSAL}`,
+      isError: true,
+    };
   const { deps } = ctx;
   const inlineMs = deps.config.connectorTaskInlineMs;
   const now = deps.now();

@@ -156,7 +156,7 @@ jobs:
               exit 1
             fi
           done
-          for label in invite notice channel; do
+          for label in invite notice channel deleted-post deleted-notice; do
             if ! grep -qF "LOCK_OUTCOME_MISMATCH($label)" forced.log; then
               echo "::error::the forced $label test did not fail on its outcome without the lock"
               exit 1

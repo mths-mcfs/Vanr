@@ -75,6 +75,11 @@ export interface ModelRequest {
   maxTokens: number;
   signal: AbortSignal;
   /**
+   * How many times the transport sends the same request again after a failure (the SDK's own default when
+   * absent). 0 for a caller that must look at its input again before each send.
+   */
+  retries?: number;
+  /**
    * Advisor: the executor (`model`) consults a more capable model in the middle of the answer, through
    * the API's server tool. The pair has to be in `ADVISOR_PAIRS`.
    */

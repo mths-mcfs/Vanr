@@ -302,3 +302,38 @@ describe("the validation is never stricter than the SDK's types", () => {
     expect(opus("turbo")).toBeGreaterThan(opus("standard"));
   });
 });
+
+describe("the transport's own retries", () => {
+  async function attemptsWith(retries: number | undefined) {
+    let attempts = 0;
+    const fakeFetch = (async () => {
+      attempts++;
+      return new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "down" } }), {
+        status: 500,
+        headers: { "content-type": "application/json", "retry-after-ms": "1" },
+      });
+    }) as unknown as typeof fetch;
+    const stream = anthropicProvider("sk-test", { fetch: fakeFetch }).stream({
+      model: "claude-haiku-5-5",
+      system: "s",
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      tools: [],
+      maxTokens: 100,
+      signal: new AbortController().signal,
+      ...(retries === undefined ? {} : { retries }),
+    });
+    const failed = await (async () => {
+      for await (const _ of stream) {
+      }
+    })().then(
+      () => null,
+      (err: unknown) => err,
+    );
+    return { attempts, failed: failed instanceof ModelError };
+  }
+
+  test("a request asking for no retries is sent once; one without the field keeps the SDK's retries", async () => {
+    expect(await attemptsWith(0)).toEqual({ attempts: 1, failed: true });
+    expect(await attemptsWith(undefined)).toEqual({ attempts: 3, failed: true });
+  });
+});

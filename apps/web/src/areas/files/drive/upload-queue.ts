@@ -33,7 +33,7 @@ export const isLive = (item: UploadItem) =>
  * same place (and over the same version) has the same key; anything else is another upload.
  */
 export const fileKey = (workspaceId: string, file: File, target: UploadTarget = {}) =>
-  `${workspaceId}:${target.fileId ?? "new"}:${target.parentVersion ?? ""}:${file.name}:${file.size}:${file.lastModified}`;
+  `${workspaceId}:${target.fileId ?? target.channelId ?? "new"}:${target.parentVersion ?? target.threadId ?? ""}:${file.name}:${file.size}:${file.lastModified}`;
 
 const Saved = z.record(z.string(), z.string());
 
@@ -81,9 +81,12 @@ export type UploadTarget = {
   fileId?: string;
   /** The version the new one replaces. */
   parentVersion?: number;
+  /** A new file of this conversation (a message's attachment) instead of the workspace's. */
+  channelId?: string;
+  threadId?: string;
 };
 
-export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail) => void) {
+export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, item: UploadItem) => void) {
   const client = useVanrClient();
   const { store } = useRuntime();
   const [items, setItems] = useState<UploadItem[]>([]);
@@ -157,7 +160,7 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail) =
         remember(key, null);
         sessions.current.delete(item.id);
         dispatch({ type: "patch", id: item.id, patch: { state: "done", sent: item.file.size } });
-        done.current(detail);
+        done.current(detail, item);
       } catch (cause) {
         if (controller.signal.aborted) return;
         const error = isApiError(cause) ? cause : undefined;

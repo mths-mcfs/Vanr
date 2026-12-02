@@ -10,7 +10,7 @@ import {
   useRealtimeEvent,
   useVanrClient,
 } from "@vanr/client/react";
-import type { Message } from "@vanr/contract";
+import type { FileRef, Message } from "@vanr/contract";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useClock } from "../../platform/clock.tsx";
 import { forgetChannelQueries } from "../../realtime/react.tsx";
@@ -42,7 +42,20 @@ const newClientId = () =>
     ? crypto.randomUUID()
     : `c${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 
-export type Outgoing = { body: string; replyTo?: string; replyExcerpt?: Message["meta"]["replyTo"] };
+/** With an agent at work here: `now` joins its run, `queue` waits for the run to end. */
+export type Delivery = "now" | "queue";
+
+export type Outgoing = {
+  body: string;
+  replyTo?: string;
+  replyExcerpt?: Message["meta"]["replyTo"];
+  /** Files already uploaded to this conversation. */
+  files?: readonly FileRef[];
+  delivery?: Delivery;
+};
+
+const without = (list: readonly string[] | undefined, id: string): string[] =>
+  (list ?? []).filter((each) => each !== id);
 
 const byTime = (a: Message, b: Message) =>
   a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt < b.createdAt ? -1 : 1;
@@ -74,12 +87,18 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
   const [olderError, setOlderError] = useState<unknown>(null);
   const [local, setLocal] = useState<Message[]>([]);
   const [lost, setLost] = useState(false);
+  // When each post still on its way goes to the agent at work (kept for a retry).
+  const deliveries = useRef(new Map<string, Delivery>());
 
   const upsert = useCallback((list: readonly Message[]) => {
     if (list.length === 0) return;
     setKnown((current) => {
       const next = new Map(current);
-      for (const message of list) next.set(message.id, message);
+      for (const message of list) {
+        // A deleted message stays the mark: a version that still has it (a post that was going out) comes late.
+        if (next.get(message.id)?.deletedAt && !message.deletedAt) continue;
+        next.set(message.id, message);
+      }
       return next;
     });
   }, []);
@@ -94,13 +113,49 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     if (latest.data !== undefined) upsert(latest.data);
   }, [latest.data, upsert]);
   // The events refetch only the latest page: these keep the older ones current too.
+  // The channel's main conversation takes messages outside threads (a routine test's opener has its own thread);
+  // a thread, its root and its replies.
+  const here = (message: Message) =>
+    message.channelId === channelId &&
+    (threadId === undefined
+      ? message.threadId === null && message.meta.routine?.test !== true
+      : message.threadId === threadId || message.id === threadId);
   useRealtimeEvent("message.posted", (event) => {
-    const { message } = event.payload;
-    const here =
-      threadId === undefined
-        ? message.threadId === null && message.meta.routine?.test !== true
-        : message.threadId === threadId || message.id === threadId;
-    if (message.channelId === channelId && here) upsert([message]);
+    if (here(event.payload.message)) upsert([event.payload.message]);
+  });
+  useRealtimeEvent("message.updated", (event) => {
+    if (here(event.payload.message)) upsert([event.payload.message]);
+  });
+  // A deleted message keeps its place as a mark: its text, files, reactions and cards are gone.
+  useRealtimeEvent("message.deleted", (event) =>
+    patch(event.payload.messageId, (message) => ({
+      ...message,
+      body: "",
+      agentMentionIds: [],
+      deletedAt: message.deletedAt ?? new Date().toISOString(),
+      meta: {},
+      reactions: [],
+    })),
+  );
+  useRealtimeEvent("message.queued", (event) => {
+    const { agentId } = event.payload;
+    patch(event.payload.messageId, (message) =>
+      message.receipts.queuedBy?.includes(agentId) === true
+        ? message
+        : {
+            ...message,
+            receipts: { ...message.receipts, queuedBy: [...(message.receipts.queuedBy ?? []), agentId] },
+          },
+    );
+  });
+  // Taken into the run ("send now"): it no longer waits for that agent.
+  useRealtimeEvent("run.steered", (event) => {
+    const { messageId, agentId } = event.payload;
+    if (messageId === undefined) return;
+    patch(messageId, (message) => ({
+      ...message,
+      receipts: { ...message.receipts, queuedBy: without(message.receipts.queuedBy, agentId) },
+    }));
   });
   useRealtimeEvent("message.reactions_updated", (event) =>
     patch(event.payload.messageId, (message) => ({ ...message, reactions: event.payload.reactions })),
@@ -124,6 +179,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
             receipts: {
               ...message.receipts,
               claimedBy: [...message.receipts.claimedBy, event.payload.agentId],
+              queuedBy: without(message.receipts.queuedBy, event.payload.agentId),
             },
           },
     ),
@@ -144,7 +200,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     }));
   });
   useRealtimeEvent("message.routed", (event) => {
-    const { claimedBy, viewedBy, blocked } = event.payload;
+    const { claimedBy, viewedBy, blocked, interruptedBy, queuedBy } = event.payload;
     patch(event.payload.messageId, (message) => ({
       ...message,
       receipts: {
@@ -152,6 +208,8 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
         ...(claimedBy !== undefined && { claimedBy }),
         ...(viewedBy !== undefined && { viewedBy }),
         ...(blocked !== undefined && { blocked }),
+        ...(interruptedBy !== undefined && { interruptedBy }),
+        ...(queuedBy !== undefined && { queuedBy }),
       },
     }));
   });
@@ -207,10 +265,13 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
           clientId,
           ...(threadId !== undefined && { threadId }),
           ...(message.meta.replyTo !== undefined && { replyTo: message.meta.replyTo.messageId }),
+          ...(message.meta.files !== undefined && { attachments: message.meta.files.map((file) => file.id) }),
+          ...(deliveries.current.has(clientId) && { delivery: deliveries.current.get(clientId) }),
         },
       });
       // The echo goes in at once, so the local copy and the server's never show together.
       upsert([posted]);
+      deliveries.current.delete(clientId);
       setLocal((current) => current.filter((m) => m.clientId !== clientId));
       // Posting in a public channel joins it, and every post changes what is unread.
       void queryClient.invalidateQueries({
@@ -237,7 +298,10 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
       editedAt: null,
       local: "pending",
       memories: [],
-      meta: outgoing.replyExcerpt === undefined ? {} : { replyTo: outgoing.replyExcerpt },
+      meta: {
+        ...(outgoing.replyExcerpt !== undefined && { replyTo: outgoing.replyExcerpt }),
+        ...(outgoing.files !== undefined && outgoing.files.length > 0 && { files: [...outgoing.files] }),
+      },
       reactions: [],
       receipts: { claimedBy: [], handled: [], viewedBy: [] },
       replyCount: 0,
@@ -245,6 +309,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
       threadId: threadId ?? null,
       usage: null,
     };
+    if (outgoing.delivery !== undefined) deliveries.current.set(clientId, outgoing.delivery);
     setLocal((current) => [...current, message]);
     void deliver(message);
   };

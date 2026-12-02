@@ -48,9 +48,13 @@ export interface ChannelMember {
   type: ActorType;
 }
 
+/** When an agent speaks in a channel: only when @mentioned, also without a mention, or never. */
+export type ReplyMode = "auto" | "mention" | "silent";
+
 export interface DirectoryMember {
   id: string;
-  autoAnswer?: boolean;
+  /** Agents only: when it speaks in this channel. */
+  replyMode?: ReplyMode;
   handle: string | null;
   name: string;
   type: ActorType;
@@ -75,6 +79,10 @@ export interface MessageReceipts {
   blocked?: { agentId: string; reason: string }[];
   claimedBy: string[];
   handled: { agentId: string; runId: string; status: HandledStatus }[];
+  /** Agents whose work on it ended unfinished inside a run the reader can't see (a private draft's): no run named. */
+  interruptedBy?: string[];
+  /** Agents in which the message waits for the run's end (the queue). */
+  queuedBy?: string[];
   referenced?: string[];
   viewedBy: string[];
 }
@@ -212,7 +220,7 @@ export interface MessageMeta {
   assignmentTurn?: { assignmentId: string; itemId: string; n: number };
   job?: { assignmentId?: string; jobId: string };
   delegation?: { agentId: string };
-  /** The agent joined the conversation on its own (nobody called it: it came through `autoAnswer`). */
+  /** The agent joined the conversation on its own (nobody called it: it came through the `auto` reply mode). */
   joined?: boolean;
   /** The request of an agent session on an issue (`sessionId`: the session it opened). */
   workedIssue?: { issueId: string; number: number; sessionId?: string };
@@ -244,6 +252,8 @@ export interface MessageMeta {
   feedback?: { agentId: string; messageId: string };
   /** Message posted by an agent and undone (action `message_posted`): the body is hidden on screen. */
   retracted?: { actorUserId: string; at: string };
+  /** An answer that went through the requester's draft; `edited`: that person changed the text. */
+  draft?: { by: string; edited: boolean };
   [key: string]: unknown;
 }
 
@@ -257,6 +267,8 @@ export interface Message {
   channelId: string;
   clientId: string | null;
   createdAt: string;
+  /** Deleted: the "message deleted" mark stays, with no text, file or reaction. */
+  deletedAt?: string | null;
   editedAt: string | null;
   /** Client only: optimistic send. */
   local?: "failed" | "pending";
@@ -306,6 +318,8 @@ export interface ThreadInfo {
   lastMessage: { author: ActorRef; createdAt: string; excerpt: string } | null;
   lastTouchedAt: string;
   manageable: boolean;
+  /** Agents muted in this thread: they don't carry on without an @mention. */
+  mutedAgentIds: string[];
   opener: ActorRef;
   openingText: string;
   participants: ActorRef[];
@@ -325,4 +339,40 @@ export interface WorkingRun {
   status: string;
   threadId: string | null;
   what: string;
+}
+
+/** An agent's draft that only the person who asked sees. */
+export interface ReplyDraft {
+  id: string;
+  agentId: string;
+  body: string;
+  channelId: string;
+  createdAt: string;
+  runId: string;
+  threadId: string | null;
+}
+
+/** A message a recap cites: the number the recap uses and where it is. */
+export interface RecapSource {
+  author: ActorRef;
+  createdAt: string;
+  excerpt: string;
+  messageId: string;
+  n: number;
+}
+
+export interface RecapPoint {
+  /** Numbers of the messages the point comes from. */
+  sources: number[];
+  /** Plain text, no markdown. */
+  text: string;
+}
+
+export interface Recap {
+  /** How many messages the recap read. */
+  covered: number;
+  points: RecapPoint[];
+  sources: RecapSource[];
+  /** No Anthropic key: a sample made without a model. */
+  testModel: boolean;
 }

@@ -1,12 +1,13 @@
-// A channel or a direct message: its header, its history with the agents at work below it, who is
-// typing, and the composer (or, for someone reading a public channel they have not joined, a way to
-// join). A channel this person cannot read looks exactly like one that does not exist.
+// A channel or a direct message: its header, its history with the agents at work below it, the
+// person's private drafts, who is typing, and the composer (or, for someone reading a public channel
+// they have not joined, a way to join). A channel this person cannot read looks exactly like one that
+// does not exist.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Channel, Message } from "@vanr/contract";
 import { AgentSigil, Avatar, Button, EmptyState, ErrorState, Icon, Spinner } from "@vanr/ui";
 import { Hash, Lock, MessagesSquare, Pin, Settings2, Users, WifiOff } from "lucide-react";
-import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
@@ -17,6 +18,7 @@ import { useDirectory } from "../control/cards.ts";
 import { MembersDialog, PinsDialog, SettingsDialog, useMemberCount, usePinToggle } from "./ChannelPanels.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
+import { Drafts } from "./Drafts.tsx";
 import {
   useForgetChannel,
   useHistory,
@@ -29,24 +31,21 @@ import {
 import { LiveRuns } from "./LiveRuns.tsx";
 import { LANDING_MS, type LiveRun, showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
+import { dayKey, MessageLog, NEAR_END_PX } from "./MessageLog.tsx";
 import { AgentNotices } from "./Notices.tsx";
+import { RecapButton } from "./Recap.tsx";
 import { ThreadPanel } from "./Thread.tsx";
 
 const ThreadAddress = z.object({ thread: z.string().min(1).max(64).optional() });
 const NO_THREAD: z.infer<typeof ThreadAddress> = {};
 
-/** Two messages of one author closer than this read as one. */
-const RUN_OF_MESSAGES_MS = 5 * 60_000;
+/** A message to bring on screen; `at` changes on every request, even for the same message. */
+type Focus = { id: string; at: number };
 
 type Kind =
   | { kind: "channel"; channel: Channel }
   | { kind: "person"; userId: string }
   | { kind: "agent"; agentId: string };
-
-function dayKey(iso: string) {
-  const date = new Date(iso);
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-}
 
 function DayLabel({ iso, now }: { iso: string; now: number }) {
   const t = useMessages("chat");
@@ -124,7 +123,7 @@ function JoinBar({ channel }: { channel: Channel }) {
   );
 }
 
-function Header({ target }: { target: Kind }) {
+function Header({ target, onFocus }: { target: Kind; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
   const { directory } = useConversation();
   if (target.kind === "channel") {
@@ -138,7 +137,7 @@ function Header({ target }: { target: Kind }) {
           <span className="vr-visually-hidden">{priv ? t("room.private") : t("room.public")}</span>
         </h1>
         {channel.topic !== "" && <p className="chat__topic">{channel.topic}</p>}
-        <ChannelTools channel={channel} />
+        <ChannelTools channel={channel} onFocus={onFocus} />
       </header>
     );
   }
@@ -197,12 +196,16 @@ function AgentHeader({ agentId }: { agentId: string }) {
 function History({
   target,
   member,
+  unreadAtOpen,
+  focus,
   onOpenThread,
   onLost,
   children,
 }: {
   target: Kind;
   member: boolean;
+  unreadAtOpen: number;
+  focus: Focus | null;
   onOpenThread: (rootId: string) => void;
   /** The person can no longer read the channel. */
   onLost: () => void;
@@ -221,7 +224,9 @@ function History({
   const scroller = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
-  const heightBefore = useRef<{ first: string | undefined; height: number } | null>(null);
+  // Older messages are on their way in at the start: the list keeps the place from its end.
+  const prepending = useRef(false);
+  const [unread] = useState(unreadAtOpen);
 
   const { messages } = history;
   const lastServer = [...messages].reverse().find((message) => message.local === undefined);
@@ -242,20 +247,19 @@ function History({
   }, []);
   const streamed = live.reduce((sum, run) => sum + run.text.length + run.steps.length, 0);
 
-  // Follow the newest message while the person is at the bottom; keep the place when older ones load.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on every change of what is drawn.
+  // Follow the agents' streaming while the person is at the bottom (new messages: the log follows them).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on every change of what streams.
   useLayoutEffect(() => {
     const element = scroller.current;
-    if (element === null) return;
-    const before = heightBefore.current;
-    if (before !== null && before.first !== messages[0]?.id) {
-      element.scrollTop += element.scrollHeight - before.height;
-      heightBefore.current = null;
-    } else if (atBottom.current) element.scrollTop = element.scrollHeight;
-  }, [messages.length, messages[0]?.id, streamed, live.length]);
+    if (element !== null && atBottom.current) element.scrollTop = element.scrollHeight;
+  }, [streamed, live.length]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once the first message changed, the older ones are in.
+  useLayoutEffect(() => {
+    prepending.current = false;
+  }, [messages[0]?.id, history.loadingOlder]);
 
   const loadOlder = () => {
-    heightBefore.current = { first: messages[0]?.id, height: scroller.current?.scrollHeight ?? 0 };
+    prepending.current = true;
     void history.loadOlder();
   };
 
@@ -267,6 +271,9 @@ function History({
     target.kind === "channel"
       ? t("composer.hintChannel", { channel: target.channel.name })
       : t("composer.hintDm");
+  const liveAgents = new Set(
+    live.flatMap((run) => (run.endedAt === null && run.threadId === null ? [run.agentId] : [])),
+  );
 
   if (history.latest.isPending) return <ScreenLoading />;
   if (history.latest.isError)
@@ -286,7 +293,7 @@ function History({
         ref={scroller}
         onScroll={(event) => {
           const element = event.currentTarget;
-          atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+          atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END_PX;
         }}
       >
         {children}
@@ -309,35 +316,29 @@ function History({
             description={t("history.emptyHint")}
           />
         ) : (
-          <div className="chat__log" role="log" aria-label={t("history.label")}>
-            {messages.map((message, index) => {
-              const previous = messages[index - 1];
-              const newDay =
-                previous === undefined || dayKey(previous.createdAt) !== dayKey(message.createdAt);
-              const continued =
-                !newDay &&
-                previous !== undefined &&
-                previous.author.id === message.author.id &&
-                previous.author.type === message.author.type &&
-                previous.meta.retracted === undefined &&
-                Date.parse(message.createdAt) - Date.parse(previous.createdAt) < RUN_OF_MESSAGES_MS;
-              return (
-                <Fragment key={message.id}>
-                  {newDay && <DayLabel iso={message.createdAt} now={now} />}
-                  <MessageItem
-                    message={message}
-                    continued={continued}
-                    onQuote={onQuote}
-                    onRetry={onRetry}
-                    onOpenThread={onOpenThread}
-                    {...(target.kind === "channel" && member && { pin })}
-                  />
-                </Fragment>
-              );
-            })}
-          </div>
+          <MessageLog
+            messages={messages}
+            unreadAtOpen={unread}
+            scroller={scroller}
+            atEnd={atBottom}
+            prepending={prepending}
+            focus={focus}
+            label={t("history.label")}
+            renderDay={(iso) => <DayLabel iso={iso} now={now} />}
+            renderMessage={(message, continued) => (
+              <MessageItem
+                message={message}
+                continued={continued}
+                onQuote={onQuote}
+                onRetry={onRetry}
+                onOpenThread={onOpenThread}
+                {...(target.kind === "channel" && member && { pin })}
+              />
+            )}
+          />
         )}
         <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={root} />
+        <Drafts threadId={null} />
       </div>
       <TypingLine userIds={typing} />
       <WorkingNotice runs={live} onJump={jumpTo} />
@@ -356,7 +357,9 @@ function History({
           onTyping={signal}
           placeholder={placeholder}
           draftId={`chat:${channelId}`}
-          {...(target.kind === "agent" && { fallbackAnswerers: [target.agentId] })}
+          audience={{ isDm: target.kind !== "channel" }}
+          liveAgents={liveAgents}
+          attach={{ workspaceId, channelId }}
         />
       ) : (
         <JoinBar channel={target.channel} />
@@ -374,10 +377,13 @@ function ConversationView({
   channelId,
   target,
   member,
+  unread,
 }: {
   channelId: string;
   target: Kind;
   member: boolean;
+  /** Unread messages when the conversation opened: the "New" line goes above them. */
+  unread: number;
 }) {
   const { workspaceId } = useRouteParams("home");
   useChannelSubscription(channelId);
@@ -398,13 +404,22 @@ function ConversationView({
   // Once the person lost the channel nothing of it stays on screen, its name included.
   const [lost, setLost] = useState(false);
   const onLost = useCallback(() => setLost(true), []);
+  const [focus, setFocus] = useState<Focus | null>(null);
+  const onFocus = useCallback((id: string) => setFocus({ id, at: Date.now() }), []);
   if (lost) return <Forgotten workspaceId={workspaceId} channelId={channelId} />;
   return (
     <ConversationProvider workspaceId={workspaceId} channelId={channelId} member={member}>
       <div className="chat" data-thread={thread !== undefined || undefined}>
         <div className="chat__main">
-          <Header target={target} />
-          <History target={target} member={member} onOpenThread={openThread} onLost={onLost} />
+          <Header target={target} onFocus={onFocus} />
+          <History
+            target={target}
+            member={member}
+            unreadAtOpen={unread}
+            focus={focus}
+            onOpenThread={openThread}
+            onLost={onLost}
+          />
         </div>
         {thread !== undefined && (
           <ThreadPanel key={thread} rootId={thread} member={member} onClose={() => showThread(undefined)} />
@@ -415,7 +430,7 @@ function ConversationView({
 }
 
 /** The channel's people, pins and settings, from its header. */
-function ChannelTools({ channel }: { channel: Channel }) {
+function ChannelTools({ channel, onFocus }: { channel: Channel; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
   const { member } = useConversation();
   const count = useMemberCount();
@@ -423,6 +438,7 @@ function ChannelTools({ channel }: { channel: Channel }) {
   const close = () => setOpen(null);
   return (
     <div className="chat__tools">
+      <RecapButton onOpenMessage={onFocus} />
       <Button size="sm" variant="ghost" onClick={() => setOpen("members")}>
         <Icon icon={Users} size="sm" />
         {count === undefined ? t("people.button") : t("people.buttonCount", { count })}
@@ -522,7 +538,9 @@ export function ChannelScreen() {
       dm.with.type === "agent"
         ? { kind: "agent", agentId: dm.with.id }
         : { kind: "person", userId: dm.with.id };
-    return <ConversationView key={channelId} channelId={channelId} target={target} member />;
+    return (
+      <ConversationView key={channelId} channelId={channelId} target={target} member unread={dm.unread} />
+    );
   }
   // Not listed: it never existed, or the person lost it; either way nothing of it stays cached.
   if (channel === undefined) return <Forgotten workspaceId={workspaceId} channelId={channelId} />;
@@ -532,6 +550,7 @@ export function ChannelScreen() {
       channelId={channelId}
       target={{ kind: "channel", channel }}
       member={channel.isMember}
+      unread={channel.isMember ? channel.unreadCount : 0}
     />
   );
 }
@@ -543,6 +562,7 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "ag
   const directory = useDirectory(workspaceId);
   const body = target.kind === "agent" ? { agentId: target.agentId } : { userId: target.userId };
   const opened = useApiQuery("createDm", { workspaceId, body }, { staleTime: Number.POSITIVE_INFINITY });
+  const dms = useApiQuery("getDms", { workspaceId });
   // A direct message opened for the first time has no message yet: nothing else would list it.
   const queryClient = useQueryClient();
   const client = useVanrClient();
@@ -560,7 +580,8 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "ag
         ? directory.agentName(target.agentId)
         : directory.personName(target.userId),
   );
-  if (opened.isPending)
+  // The unread count is read once, when the conversation opens: it waits for the list that carries it.
+  if (opened.isPending || dms.isPending)
     return (
       <div className="page" aria-busy="true">
         <Spinner label={t("dm.starting")} />
@@ -569,7 +590,13 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "ag
   if (opened.isError)
     return <Failed title={t("dm.failed")} error={opened.error} onRetry={() => void opened.refetch()} />;
   return (
-    <ConversationView key={opened.data.channelId} channelId={opened.data.channelId} target={target} member />
+    <ConversationView
+      key={opened.data.channelId}
+      channelId={opened.data.channelId}
+      target={target}
+      member
+      unread={dms.data?.find((dm) => dm.channelId === opened.data.channelId)?.unread ?? 0}
+    />
   );
 }
 
