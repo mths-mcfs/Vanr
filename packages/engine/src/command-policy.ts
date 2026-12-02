@@ -88,34 +88,44 @@ function closeParen(src: string, from: number): number {
 }
 
 /**
- * A `{` expands only with an unquoted `,` or `..` before its own `}` (`HEAD@{0}` stays as it is). An escaped
- * or quoted `}` or space doesn't end the word: `{a\},clean}` and `{"a b",clean}` expand. Only bash's own separators
- * end it: a no-break space or a form feed stays in the word.
+ * A `{` expands only with an unquoted `,` or `..` at its own level before its own `}` (`HEAD@{0}` stays as it is).
+ * As in bash, a `}` before the first comma is skipped (`{a},b}` expands to `a}` and `b`), an escaped or quoted `}`
+ * or space doesn't end the word, and only bash's own separators end it: a no-break space stays in the word.
  */
 function braceExpands(src: string, at: number): boolean {
   let depth = 0;
+  let commas = 0;
   for (let j = at + 1; j < src.length; j++) {
     const d = src[j] as string;
-    if (d === "\\") {
-      j++;
-    } else if (d === "'") {
-      const end = src.indexOf("'", j + 1);
-      j = end < 0 ? src.length : end;
-    } else if (d === '"') {
-      for (j++; j < src.length && src[j] !== '"'; j++) if (src[j] === "\\") j++;
-    } else if (d === "{") {
-      depth++;
-    } else if (d === "}") {
-      // Its own `}` came first: `HEAD@{0}..HEAD` doesn't expand.
-      if (depth === 0) return false;
-      depth--;
-    } else if (/[ \t\n;&|<>()]/.test(d)) {
-      return false;
-    } else if (d === "," || (d === "." && src[j + 1] === ".")) {
-      return true;
-    }
+    if (d === "\\") j++;
+    else if (d === "'" || d === '"') j = quoteEnd(src, j);
+    else if (d === "{") depth++;
+    else if (d === "}") {
+      if (depth > 0) depth--;
+      else if (commas > 0) return true;
+    } else if (/[ \t\n;&|<>()]/.test(d)) return false;
+    else if (depth === 0 && (d === "," || (d === "." && src[j + 1] === "." && src[j + 2] !== "}"))) commas++;
   }
   return false;
+}
+
+/** A `[` is a pattern only with an unquoted `]` later in its word: `source[draft` stays as it is. */
+function bracketCloses(src: string, at: number): boolean {
+  for (let j = at + 1; j < src.length; j++) {
+    const d = src[j] as string;
+    if (d === "\\") j++;
+    else if (d === "'" || d === '"') j = quoteEnd(src, j);
+    else if (d === "]") return true;
+    else if (/[ \t\n;&|<>()]/.test(d)) return false;
+  }
+  return false;
+}
+
+/** The index of the quote that closes the one at `at` (the end of the text when none does). */
+function quoteEnd(src: string, at: number): number {
+  let j = at + 1;
+  while (j < src.length && src[j] !== src[at]) j += src[at] === '"' && src[j] === "\\" ? 2 : 1;
+  return Math.min(j, src.length);
 }
 
 function scan(src: string): Scan {
@@ -125,12 +135,15 @@ function scan(src: string): Scan {
   let inWord = false;
   let dyn = false;
   let glob = -1;
+  // Each `{` or `[` reads ahead to the end of its word; past 32 in one word, it counts as a pattern.
+  let scans = 0;
   const flush = () => {
     if (inWord) tokens.push({ t: "word", v: word, dyn, glob });
     word = "";
     inWord = false;
     dyn = false;
     glob = -1;
+    scans = 0;
   };
   let i = 0;
   while (i < src.length) {
@@ -231,7 +244,9 @@ function scan(src: string): Scan {
       continue;
     }
     if (c === "$") dyn = true;
-    if (glob < 0 && ("*?[".includes(c) || (c === "{" && braceExpands(src, i)))) glob = word.length;
+    const opens = c === "{" ? braceExpands : c === "[" ? bracketCloses : null;
+    if (glob < 0 && (c === "*" || c === "?" || (opens && (++scans > 32 || opens(src, i)))))
+      glob = word.length;
     word += c;
     inWord = true;
     i++;

@@ -712,7 +712,6 @@ export class E2BProvider implements ComputerProvider {
   }
 }
 
-/** The installation's provider: E2B with the key; without it, none (only paired runners). */
 /**
  * Locked off until #180 closes the cloud findings left from review: no server turns the cloud computer on, even with
  * E2B_API_KEY set. Tests hand the server a fake provider (`opts.cloud`).

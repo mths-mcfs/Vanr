@@ -140,7 +140,7 @@ async function sandboxOf(deps: AppDeps, workspaceId: string): Promise<SandboxSet
     .where(eq(sandboxPolicies.workspaceId, workspaceId));
   return {
     enabled: row?.enabled ?? false,
-    // The cloud environment needs the installation's provider (its key); without it, only paired runners.
+    // The cloud environment needs the installation's provider; without it, only paired runners.
     available: deps.cloud !== null,
     network: row?.network ?? "allowlist",
     permittedDomains: row?.permittedDomains ?? [],

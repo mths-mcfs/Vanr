@@ -857,6 +857,45 @@ describe("review attacks", () => {
     }
   });
 
+  test("round 14: bash skips a `}` before the first comma, so the brace still expands: it asks, and deny refuses", () => {
+    const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
+    const pushDenied = { ...auto, rules: [denyPush] };
+    const allowGit = { ...auto, mode: "manual" as const, rules: [rule("command", "git", "allow")] };
+    for (const cmd of [
+      "git -c {x.y=1},clean} -fdx",
+      "git -c {x.y=1},push} origin HEAD:main",
+      "sh -c 'git -c {x.y=1},clean} -fdx'",
+      "sudo git -c {x.y=1},clean} -fdx",
+      "xargs git -c {x.y=1},clean} -fdx",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, allowGit).kind }).toEqual({ cmd, kind: "ask" });
+      expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
+      expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "deny" });
+    }
+  });
+
+  test("round 14: an unmatched `[` or `{` in a git path is plain text", () => {
+    const pushDenied = { ...auto, rules: [denyPush] };
+    for (const cmd of [
+      "git -C source[draft status --short",
+      "git -C source{draft,old status --short",
+      "git --attr-source=HEAD@{0}..HEAD log -1",
+      "git --attr-source=HEAD@{1}..HEAD@{0} status",
+    ]) {
+      expect({ cmd, kind: judgeCommand(cmd, auto).kind }).toEqual({ cmd, kind: "run" });
+      expect({ cmd, kind: judgeCommand(cmd, pushDenied).kind }).toEqual({ cmd, kind: "run" });
+    }
+  });
+
+  test("round 14: a word full of `{` or `[` is read in bounded time", () => {
+    for (const opener of ["a{", "a["]) {
+      const start = performance.now();
+      expect(judgeCommand(`git -C ${opener.repeat(9996)}`, auto).kind).toBe("ask");
+      expect(performance.now() - start).toBeLessThan(200);
+    }
+  });
+
   test("round 10: --shallow-file takes the next word, so it doesn't hide git clean", () => {
     const denyClean = { ...auto, rules: [rule("command", "git clean", "deny")] };
     for (const cmd of ["git --shallow-file x clean -fdx", "git -C . --shallow-file x clean -fdx"]) {
