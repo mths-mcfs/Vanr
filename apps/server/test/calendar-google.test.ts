@@ -2183,12 +2183,18 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(google.patches.filter((p) => p.id === copy?.id).at(-1)?.body.status).toBe("confirmed");
   }, 60_000);
 
-  test("E32: a repeat on a private import doesn't freeze it; sharing with a teammate, an agent or the workspace does", async () => {
+  test("A39: a repeat freezes an import for good, like sharing it with a teammate, an agent, the workspace or only from one occurrence on", async () => {
     const { ana, beto, workspaceId, general, w } = await team("ana-e32@gmail.test");
     const there = google.put({
       summary: "Client meeting",
       start: { dateTime: hour(14, 2) },
       end: { dateTime: hour(15, 2) },
+    });
+    const callThere = google.put({
+      summary: "Client call",
+      description: "with ACME",
+      start: { dateTime: hour(16, 2) },
+      end: { dateTime: hour(17, 2) },
     });
     for (const [summary, h] of [
       ["Team", 9],
@@ -2197,17 +2203,32 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     ] as const)
       google.put({ summary, start: { dateTime: hour(h, 3) }, end: { dateTime: hour(h + 1, 3) } });
     await connect(ana, workspaceId);
+    const sent = google.patches.length;
     const meeting = await entry(workspaceId, "Client meeting");
     await updateEvent(ana, w, meeting.id, { rule: { freq: "daily", count: 3, timezone: "UTC" } });
-    await settle();
-    expect(await marks(meeting.id)).toMatchObject({ frozen: false, ruledHere: false });
+    expect(await marks(meeting.id)).toMatchObject({ frozen: true, ruledHere: true });
     await updateEvent(ana, w, meeting.id, { rule: null });
-    await settle();
     await updateEvent(ana, w, meeting.id, { title: "Client meeting (moved)" });
     await settle();
     ok(await sync(ana, w));
-    expect(google.events.get(there)?.summary).toBe("Client meeting (moved)");
-    expect(await marks(meeting.id)).toMatchObject({ frozen: false, ruledHere: false });
+    expect(await marks(meeting.id)).toMatchObject({ frozen: true, ruledHere: true });
+    // Shared only from its second occurrence on: the part shared and the rest of the series stay off the original.
+    const call = await entry(workspaceId, "Client call");
+    await updateEvent(ana, w, call.id, { rule: { freq: "daily", count: 5, timezone: "UTC" } });
+    const later = await updateEvent(ana, w, call.id, {
+      participants: both(ana, beto),
+      scope: "following",
+      instanceStart: hour(16, 3),
+    });
+    expect(await marks(call.id)).toMatchObject({ frozen: true, ruledHere: true });
+    await updateEvent(ana, w, later.id, { title: "Call renamed", description: "notes", scope: "all" });
+    await removeEvent(ana, w, later.id);
+    await settle();
+    ok(await sync(ana, w));
+    expect(google.events.get(there)?.summary).toBe("Client meeting");
+    expect(google.events.get(callThere)).toMatchObject({ summary: "Client call", description: "with ACME" });
+    expect(google.events.get(callThere)?.status).not.toBe("cancelled");
+    expect(google.patches.slice(sent).filter((p) => p.id === there || p.id === callThere)).toEqual([]);
     const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
     for (const [title, participants] of [
       ["Team", both(ana, beto)],
@@ -2247,6 +2268,41 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     expect(await marks(row.id)).toMatchObject({ free: false });
     const busy = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
     expect(busy.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
+  }, 60_000);
+
+  test("an import Google marked Free after the round's read is free in the time search once Vanr's patch returns", async () => {
+    const { ana, workspaceId, general, w } = await team("ana-freepatch@gmail.test");
+    const board = google.put({
+      summary: "Board",
+      start: { dateTime: hour(12, 0) },
+      end: { dateTime: hour(14, 0) },
+    });
+    await connect(ana, workspaceId);
+    const row = await entry(workspaceId, "Board");
+    expect(await marks(row.id)).toMatchObject({ free: false });
+    const held = holdNextPatch();
+    try {
+      await updateEvent(ana, w, row.id, { title: "Board (agenda)" });
+      await held.atPatch;
+      google.edit(board, { transparency: "transparent" });
+    } finally {
+      held.release();
+    }
+    await settle();
+    expect(google.events.get(board)).toMatchObject({
+      summary: "Board (agenda)",
+      transparency: "transparent",
+    });
+    expect(await marks(row.id)).toMatchObject({ free: true });
+    const busy = await server.deps.db
+      .select()
+      .from(schema.googleCalendarBusyTimes)
+      .where(eq(schema.googleCalendarBusyTimes.workspaceId, workspaceId));
+    expect(busy).toHaveLength(0);
+    const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+    const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+    const free = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
+    expect(free.content.split("\n")[0]).toContain("(2026-11-02T12:30:00.000Z)");
   }, 60_000);
 
   test("the time search counts Google busy time no event here shows: an import a teammate deleted, and a copy from another workspace", async () => {

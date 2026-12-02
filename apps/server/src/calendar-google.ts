@@ -754,17 +754,15 @@ function rowFields(c: Content, timezone: string) {
 }
 
 /**
- * Theirs, with them as its only participant: nobody else sees it (an invited agent shares it; one with nobody is the
- * workspace's).
+ * The person's own event: theirs, single, and with them as its only participant (an invited agent shares it; one with
+ * nobody is the workspace's).
  */
-const alone = (row: EventRow, userId: string) =>
+const ownedBy = (row: EventRow, userId: string) =>
   row.createdBy.type === "person" &&
   row.createdBy.id === userId &&
+  !row.rule &&
   row.participants.length > 0 &&
   row.participants.every((p) => p.type === "person" && p.id === userId);
-
-/** The person's own event: theirs alone, and single. */
-const ownedBy = (row: EventRow, userId: string) => alone(row, userId) && !row.rule;
 
 // ---- from Google to here ----
 
@@ -907,26 +905,29 @@ async function lockedRow(tx: Db, conn: Conn, id: string): Promise<EventRow | nul
 /**
  * Google's edits and deletion count here only for the person's own single event (E28), whichever side it came from.
  * An import shared in Vanr (a teammate, an agent or the workspace added) is a Vanr event from then on, even unshared
- * later: the one here rules, and its Google original is left as it was (A39). One made a series stays out while it
- * repeats, and follows Google again once single (E32).
+ * later, and so is one made a series, even single again: the one here rules, and its Google original is left as it was
+ * (A39).
  */
 const followsGoogle = (row: EventRow, link: Pair, userId: string) =>
   link.occurrence === "" && !row.ruledHere && ownedBy(row, userId);
 
 /**
- * In the transaction of a change here: an import shared with someone else (a teammate, an agent, the workspace) stays a
- * Vanr one; a repeat alone doesn't share it (E32). The mark is on the event, so a replacement copy (its Google original cancelled) doesn't hand it back to Google, and
- * on its import's pair, so Vanr never writes to that Google original again, deleted here included (A39).
+ * In the transaction of a change here: an import shared with someone else (a teammate, an agent, the workspace) or made
+ * a series stays a Vanr one. The mark goes on the series root, the import, whichever part changed: sharing only "this
+ * and the following" freezes it too. It is on the event, so a replacement copy (its Google original cancelled) doesn't
+ * hand it back to Google, and on its import's pair, so Vanr never writes to that Google original again, deleted here
+ * included (A39).
  */
 export async function ruleHereIfShared(db: Db, row: EventRow) {
-  if (row.ruledHere || (row.createdBy.type === "person" && alone(row, row.createdBy.id))) return;
+  if (row.ruledHere || (row.createdBy.type === "person" && ownedBy(row, row.createdBy.id))) return;
+  const root = row.seriesId ?? row.id;
   const frozen = await db
     .update(googleCalendarPairs)
     .set({ frozen: true })
-    .where(and(eq(googleCalendarPairs.entryId, row.id), eq(googleCalendarPairs.origin, "google")))
+    .where(and(eq(googleCalendarPairs.entryId, root), eq(googleCalendarPairs.origin, "google")))
     .returning({ entryId: googleCalendarPairs.entryId });
   if (frozen.length > 0)
-    await db.update(calendarEntries).set({ ruledHere: true }).where(eq(calendarEntries.id, row.id));
+    await db.update(calendarEntries).set({ ruledHere: true }).where(eq(calendarEntries.id, root));
 }
 
 /**
@@ -1169,8 +1170,8 @@ async function applyLocked(
   if (link) {
     if (link.hash === hash) return;
     const follows = !!row && followsGoogle(row, link, conn.userId);
-    // Deleted here, or shared in Vanr: the pair keeps the content from there, and the Google original is left as it
-    // is (A39).
+    // Deleted here after sharing, or shared or repeating in Vanr: the pair keeps the content from there, and the
+    // Google original is left as it is (A39).
     await tx.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
     // Its own change coming back (what went from here): nothing changes here.
     if (!row || !follows || hashOf(contentHere(toEvent(row))) === hash) return;
@@ -1407,7 +1408,13 @@ async function push(deps: AppDeps, round: Round, token: string) {
         );
         await db
           .update(googleCalendarPairs)
-          .set({ hash, start: new Date(e.start), ...(seenAt ? { seenAt } : {}) })
+          .set({
+            hash,
+            start: new Date(e.start),
+            ...(seenAt ? { seenAt } : {}),
+            // Google may have marked it Free after the read: its Free mark and busy time follow what it saved.
+            ...(copy ? {} : { free: saved.transparency === "transparent" }),
+          })
           .where(pairWhere(link));
         if (!copy) await busyFrom(saved);
       } catch (err) {
@@ -1477,7 +1484,7 @@ async function push(deps: AppDeps, round: Round, token: string) {
       continue;
     }
     if (l.origin === "here" && l.start < from) continue;
-    // It came from there and still exists here: it stays. Deleted here once shared in Vanr: it stays there too, and
+    // It came from there and still exists here: it stays. Deleted here once shared or made a series in Vanr: it stays there too, and
     // its pair stays, so a full read doesn't bring the original back as a new event (A39). The pair is read again
     // after the event: a share made during this round committed before the delete that followed it.
     if (l.origin === "google" && (row || (await frozenNow(l)))) continue;

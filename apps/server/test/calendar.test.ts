@@ -996,6 +996,45 @@ describe("who may call", () => {
   );
 
   test(
+    'an admin given only the later part of a split series reaches no earlier part private to someone else through "all"',
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const beto1 = [{ type: "person", id: beto.user.id }];
+      const standup = await create(beto, workspaceId, {
+        title: "Standup",
+        start: "2026-11-02T12:00:00Z",
+        end: "2026-11-02T13:00:00Z",
+        participants: beto1,
+        rule: { freq: "daily", count: 6, timezone: "UTC" },
+      });
+      const later = await update(beto, workspaceId, standup.id, {
+        participants: [...beto1, { type: "person", id: ana.user.id }],
+        scope: "following",
+        instanceStart: "2026-11-05T12:00:00Z",
+      });
+      // Ana, the owner (an admin), sees only the later part.
+      const edit = await call(ana, workspaceId, "PATCH", `/calendar/events/${later.id}`, {
+        title: "Admin title",
+        scope: "all",
+      });
+      expect([edit.status, edit.json.error.code]).toEqual([403, "forbidden"]);
+      const gone = await call(ana, workspaceId, "DELETE", `/calendar/events/${later.id}?scope=all`);
+      expect(gone.status).toBe(403);
+      const [earlier] = await server.deps.db
+        .select()
+        .from(schema.calendarEntries)
+        .where(eq(schema.calendarEntries.id, standup.id));
+      expect(earlier?.title).toBe("Standup");
+      expect(
+        (await range(beto, workspaceId, "2026-11-01T00:00:00Z", "2026-11-09T00:00:00Z")).events.map(
+          (x) => x.title,
+        ),
+      ).toEqual(Array(6).fill("Standup"));
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "deleting a whole series tells the people of every part it removes",
     async () => {
       const { workspaceId, ana, beto, caio } = await team();

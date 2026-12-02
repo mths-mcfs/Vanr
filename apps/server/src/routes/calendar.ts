@@ -18,6 +18,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import {
   busyOf,
+  canSeeEvent,
   changesOf,
   clockTime,
   type EventRow,
@@ -166,7 +167,7 @@ export function requireEditor(row: EventRow, me: WorkspaceMember) {
 
 /**
  * Locks the other parts of the family that `where` selects and requires the right on each: a participant of one
- * part is not an editor of the parts they are not in.
+ * part is not an editor of the parts they are not in, and an admin doesn't reach a part they can't see.
  */
 async function requireEditorOfParts(
   tx: Tx,
@@ -174,7 +175,10 @@ async function requireEditorOfParts(
   me: WorkspaceMember,
 ): Promise<EventRow[]> {
   const parts = await tx.select().from(calendarEntries).where(where).for("update");
-  for (const part of parts) requireEditor(part, me);
+  for (const part of parts) {
+    requireEditor(part, me);
+    if (!canSeeEvent(part, me)) throw forbidden("A part of this series is private to someone else");
+  }
   return parts;
 }
 
