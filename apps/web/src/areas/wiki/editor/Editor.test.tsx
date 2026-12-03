@@ -359,7 +359,22 @@ describe("proposed changes in the live text", () => {
         ["Pack.", "Go."],
         [["write", 2, "Pack it."], "Prepare. Wash. Pack it. ! The end."],
         [["put", 2, "Wash."], "Prepare. Wash. Wash. Pack it. ! The end."],
-        [["cut", 3], "Prepare. Wash. Wash. The end."],
+        // A copy more of another block is what it may have become.
+        [["cut", 3], "Prepare. Wash. Wash. ! The end."],
+        [["cut", 2], "Prepare. Wash. The end."],
+      ],
+      // Its last word goes, and it says what the one before it does.
+      [
+        page("Prepare.", "Pack.", "Pack it.", "The end."),
+        ["Pack it.", "Go."],
+        [["write", 2, "Pack."], "Prepare. Pack. Pack. ! The end."],
+      ],
+      // A passage whose blocks changed places has its card after all of them.
+      [
+        one,
+        ["Wash.\n\nPack.", "Go."],
+        [["cut", 1], "Prepare. Pack. ! The end."],
+        [["put", 2, "Wash."], "Prepare. Pack. Wash. ! The end."],
       ],
       // Part of the passage is still there.
       [one, ["Wash.\n\nPack.", "Go."], [["cut", 2], "Prepare. Wash. ! The end."]],
@@ -377,6 +392,21 @@ describe("proposed changes in the live text", () => {
       }
     }
   });
+
+  test("on a page too long to pair all of, a repeated passage is not struck and keeps its card close by", async () => {
+    const lines = Array.from({ length: 1_100 }, (_, n) => (n === 500 || n === 501 ? "Wash." : `Line ${n}.`));
+    const body = `${lines.join("\n\n")}\n\nThe end.\n`;
+    const { mine, theirs } = shared(body);
+    const editor = await open(
+      mine,
+      asksOn(body, ["Wash.\n\nLine 502.", "Line 502."], ["Line 700.", "Line seven hundred."]),
+    );
+    expect([editor.struck(), editor.edited()]).toEqual([["Wash.", "700"], []]);
+    await act(async () => typeAtBlock(theirs, 0, "First. "));
+    await act(async () => typeAtBlock(theirs, 1_100, "Really. "));
+    expect([editor.struck(), editor.edited()]).toEqual([["700"], ["change p/0"]]);
+    expect(editor.before("p/0")).toBe("Wash.");
+  }, 20_000);
 
   test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {
     const editor = await open(shared(BODY).mine, asks(["Not here.", "Here."], ["the", "a"]));

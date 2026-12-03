@@ -209,6 +209,9 @@ function sayingOf(block: Node): string {
   return saying;
 }
 
+/** The most pairs of blocks to compare on each change to the document: about a thousand by a thousand. */
+const MOST_PAIRS = 1_000_000;
+
 /**
  * For each block of the published document, the index of the same block in the document being edited. When
  * equal blocks came or went, the ones both documents have, in order, can be paired in more than one way: a
@@ -241,6 +244,21 @@ function blocksIn(published: Node, live: Node): (index: number) => { at: number;
     if (single(was.at(-at))) tail = at;
   const old = was.slice(head, was.length - tail);
   const fresh = now.slice(head, now.length - tail);
+  const certain = (index: number) => {
+    if (index < head) return index;
+    if (index >= was.length - tail) return index + now.length - was.length;
+    // One with no equal is itself, also where it was moved to.
+    return single(was[index]) ? now.indexOf(was[index] ?? -1) : null;
+  };
+  if (old.length * fresh.length > MOST_PAIRS)
+    return (index) => {
+      const at = certain(index);
+      if (at !== null) return { at, twin: false };
+      // Not told apart from its equals: as far after the closest certain block as it was.
+      let above = index - 1;
+      while (above >= 0 && certain(above) === null) above--;
+      return { at: Math.min((certain(above) ?? -1) + index - above, now.length - 1), twin: true };
+    };
   // How many pairs there can be in the first `i` and `j` blocks, and in those from `i` and `j` on.
   const width = fresh.length + 1;
   const before = new Uint32Array((old.length + 1) * width);
@@ -266,10 +284,8 @@ function blocksIn(published: Node, live: Node): (index: number) => { at: number;
   const mayBeAlone = (i: number) =>
     Array.from({ length: width }, (_, j) => most(before, i, j) + most(after, i + 1, j)).includes(all);
   return (index) => {
-    if (index < head) return { at: index, twin: false };
-    if (index >= was.length - tail) return { at: index + now.length - was.length, twin: false };
-    // One with no equal is itself, also where it was moved to.
-    if (single(was[index])) return { at: now.findIndex((id) => id === was[index]), twin: false };
+    const sure = certain(index);
+    if (sure !== null) return { at: sure, twin: false };
     const i = index - head;
     const pairs = pairsOf(i);
     const at = pairs.at(-1);
@@ -279,7 +295,11 @@ function blocksIn(published: Node, live: Node): (index: number) => { at: number;
     while (next < old.length && pairsOf(next).length === 0) next++;
     const from = previous < 0 ? -1 : (pairsOf(previous)[0] ?? -1);
     const to = next < old.length ? (pairsOf(next).at(-1) ?? width) : width;
-    const edited = fresh.flatMap((id, j) => (j > from && j < to && inWas(id) === 0 ? [head + j] : []));
+    const inPlace = (isNew: (id: number) => boolean) =>
+      fresh.flatMap((id, j) => (j > from && j < to && isNew(id) ? [head + j] : []));
+    // Text the published page doesn't have, or else one more copy of what it has.
+    const written = inPlace((id) => inWas(id) === 0);
+    const edited = written.length > 0 ? written : inPlace((id) => inNow(id) > inWas(id));
     const place = edited[Math.min(i - previous, edited.length) - 1];
     return place === undefined ? null : { at: place, twin: false };
   };
@@ -317,7 +337,7 @@ function locate(live: Node, published: Node, { from, to }: Place, blockIn: Retur
     }
     let start = startOf(live, found.at);
     let end = start + block.nodeSize;
-    after = end;
+    after = Math.max(after ?? 0, end);
     if (found.twin || !block.eq(published.child(index))) {
       edited = true;
       continue;
