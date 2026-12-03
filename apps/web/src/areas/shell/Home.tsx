@@ -369,77 +369,6 @@ function FollowedChannel({ channelId }: { channelId: string }) {
   return null;
 }
 
-const UNSYNCED = {
-  followed: [] as readonly string[],
-  /** The runs that show as soon as `followed` is subscribed to. */
-  ready: [] as readonly string[],
-  shown: [] as readonly string[],
-  error: null as unknown,
-  /** Some run could not be let in: the next read of the runs tries again. */
-  again: false,
-};
-
-/**
- * Which delegated runs may show. They have no channel, only the question someone asked in one, and any private
- * channel may be it: a new run shows once every private channel is followed, so losing its own is always told.
- */
-function useDelegatedRuns(
-  workspaceId: string,
-  { data: runs, dataUpdatedAt, refetch }: ReturnType<typeof useApiQuery<"listRuns">>,
-) {
-  const client = useVanrClient();
-  const queryClient = useQueryClient();
-  const realtime = useRealtime();
-  const [sync, setSync] = useState({ attempt: 0, ...UNSYNCED });
-  const { attempt, ready } = sync;
-  const waiting = (runs ?? [])
-    .flatMap((run) => (run.channelId === null && !sync.shown.includes(run.id) ? run.id : []))
-    .sort()
-    .join(" ");
-  useEffect(() => {
-    if (waiting === "") return;
-    const request = new AbortController();
-    const settle = (change: (now: typeof UNSYNCED) => Partial<typeof UNSYNCED>) => {
-      if (!request.signal.aborted)
-        setSync((now) => (now.attempt === attempt ? { ...now, ...change(now) } : now));
-    };
-    const read = async () => {
-      // Requests of their own: the shared query joins one already on its way, maybe older than the run.
-      const channels = await client.call("listChannels", { workspaceId }, request);
-      const joined = channels.flatMap((channel) => (channel.visibility === "private" ? channel.id : []));
-      // A channel lost before that read is not in it, and nothing tells: the run has to be readable after it.
-      const args = { workspaceId, query: { limit: RUNS_SHOWN } };
-      const readable = (await client.call("listRuns", args, request)).map((run) => run.id);
-      const ready = waiting.split(" ").filter((id) => readable.includes(id));
-      const again = ready.join(" ") !== waiting;
-      // One already followed stays so: letting go of it would miss that it was lost just now.
-      settle((now) => ({ followed: [...new Set([...now.followed, ...joined])], ready, error: null, again }));
-      if (again) void refetch();
-    };
-    read().catch((error: unknown) => settle(() => ({ error, again: true })));
-    return () => request.abort();
-  }, [workspaceId, client, waiting, attempt, refetch]);
-  // The followers' own effects run before this one: their channels are subscribed to before the runs show.
-  useEffect(() => {
-    setSync((now) => (now.ready === ready ? { ...now, shown: [...now.shown, ...ready] } : now));
-  }, [ready]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each new read of the runs is what tries again.
-  useEffect(() => {
-    setSync((now) => (now.again ? { ...now, attempt: now.attempt + 1, again: false } : now));
-  }, [dataUpdatedAt]);
-  useEffect(() => {
-    if (realtime === null) return;
-    return onChannelLost(realtime, () => {
-      setSync((now) => ({ ...UNSYNCED, attempt: now.attempt + 1 }));
-      void queryClient.resetQueries({
-        queryKey: prefixKey(client, { method: "listRuns", args: { workspaceId } }),
-      });
-    });
-  }, [realtime, queryClient, client, workspaceId]);
-  const retry = () => setSync((now) => ({ ...now, attempt: now.attempt + 1, error: null, again: false }));
-  return { ...sync, retry };
-}
-
 /** The latest runs of the conversations the person reads, each one opening beside the page. */
 function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideEmpty: boolean }) {
   const t = useMessages("shell");
@@ -453,15 +382,22 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
     // What a run was asked for is what someone wrote in its channel: none of it outlives the page.
     { refetchInterval: RUNS_REFRESH_MS, gcTime: 0 },
   );
-  const delegated = useDelegatedRuns(workspaceId, runs);
-  const rows = runs.data?.filter((run) => run.channelId !== null || delegated.shown.includes(run.id));
-  const held = rows?.length === 0 && runs.data?.length !== 0;
-  const followed = new Set([
-    ...delegated.followed,
-    ...(runs.data ?? []).flatMap((run) => run.channelId ?? []),
-  ]);
+  const realtime = useRealtime();
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
+  useEffect(() => {
+    if (realtime === null) return;
+    return onChannelLost(realtime, () => {
+      void queryClient.resetQueries({
+        queryKey: prefixKey(client, { method: "listRuns", args: { workspaceId } }),
+      });
+    });
+  }, [realtime, queryClient, client, workspaceId]);
+  // Runs one agent delegated to another have no channel: they are left to the conversation, Agents and Control.
+  const rows = (runs.data ?? []).filter((run) => run.channelId !== null);
+  const followed = new Set(rows.flatMap((run) => run.channelId ?? []));
 
-  if (hideEmpty && !runs.isError && (runs.data ?? []).length === 0) return null;
+  if (hideEmpty && !runs.isError && rows.length === 0) return null;
   return (
     <section className="page__section" aria-labelledby="home-activity">
       <h2 className="page__heading" id="home-activity">
@@ -470,9 +406,7 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
       {[...followed].map((channelId) => (
         <FollowedChannel key={channelId} channelId={channelId} />
       ))}
-      {held && delegated.error !== null ? (
-        <SectionError title={t("home.activity.failed")} error={delegated.error} onRetry={delegated.retry} />
-      ) : runs.isPending || held ? (
+      {runs.isPending ? (
         <SectionLoading />
       ) : runs.isError ? (
         <SectionError
@@ -480,7 +414,7 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
           error={runs.error}
           onRetry={() => void runs.refetch()}
         />
-      ) : rows === undefined || rows.length === 0 ? (
+      ) : rows.length === 0 ? (
         <p className="page__muted">{t("home.activity.none")}</p>
       ) : (
         <ul className="home__activity" aria-labelledby="home-activity">
