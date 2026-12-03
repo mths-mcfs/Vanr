@@ -201,19 +201,25 @@ function place(
   return { published, places };
 }
 
-/** For each block of the published document, the index of the same block in the document being edited. */
-function blocksIn(published: Node, live: Node): (index: number) => number | null {
+/**
+ * For each block of the published document, the index of the same block in the document being edited, and
+ * whether it can't be told from an equal one beside it that was put there or taken out.
+ */
+function blocksIn(published: Node, live: Node): (index: number) => { at: number; twin: boolean } | null {
   const shared = Math.min(published.childCount, live.childCount);
   let head = 0;
   while (head < shared && published.child(head).eq(live.child(head))) head++;
   let tail = 0;
   while (
-    tail < shared - head &&
+    tail < shared &&
     published.child(published.childCount - 1 - tail).eq(live.child(live.childCount - 1 - tail))
   )
     tail++;
   const shift = live.childCount - published.childCount;
-  return (index) => {
+  // Equal blocks in a row may be counted from either end.
+  const twins = shift === 0 ? head : shared - tail;
+  tail = Math.min(tail, shared - head);
+  const sameAs = (index: number) => {
     if (index < head) return index;
     if (index >= published.childCount - tail) return index + shift;
     const same: number[] = [];
@@ -223,6 +229,10 @@ function blocksIn(published: Node, live: Node): (index: number) => number | null
     // While no block came or went, one being edited keeps its turn, unless another one took it.
     const turn = shift === 0 ? live.child(index) : null;
     return turn === null || published.content.content.some((each) => each.eq(turn)) ? null : index;
+  };
+  return (index) => {
+    const at = sameAs(index);
+    return at === null ? null : { at, twin: index < head && index >= twins };
   };
 }
 
@@ -236,7 +246,7 @@ const startOf = (doc: Node, index: number) => {
  * The marks of one change, where its frame goes, and whether the document being edited says something else
  * there now: that text is not what the change replaces, so it has no marks. Null when the passage is gone.
  */
-function locate(live: Node, published: Node, { from, to }: Place, blockIn: (index: number) => number | null) {
+function locate(live: Node, published: Node, { from, to }: Place, blockIn: ReturnType<typeof blocksIn>) {
   const $from = published.resolve(from);
   const $to = published.resolve(to);
   // An end between two blocks belongs to the one before it.
@@ -245,13 +255,17 @@ function locate(live: Node, published: Node, { from, to }: Place, blockIn: (inde
   const marks: Decoration[] = [];
   let after: number | null = null;
   let edited = false;
+  let next: number | null = null;
   for (let index = Math.min($from.index(0), last); index <= last; index++) {
     const found = blockIn(index);
-    const block = found === null ? null : live.child(found);
-    let start = found === null ? 0 : startOf(live, found);
+    const block = found === null ? null : live.child(found.at);
+    // Something put between two blocks of the passage is in it.
+    if (next !== null && found !== null && found.at !== next) edited = true;
+    next = found === null ? null : found.at + 1;
+    let start = found === null ? 0 : startOf(live, found.at);
     let end = start + (block?.nodeSize ?? 0);
     after = block === null ? null : end;
-    if (!block?.eq(published.child(index))) {
+    if (found?.twin || !block?.eq(published.child(index))) {
       edited = true;
       continue;
     }

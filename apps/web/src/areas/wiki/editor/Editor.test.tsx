@@ -280,6 +280,33 @@ describe("proposed changes in the live text", () => {
     expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
   });
 
+  test("a block put inside a passage, or a twin of it put or taken by it, is a passage that changed", async () => {
+    const page = "Prepare.\n\nWash.\n\nPack.\n\nThe end.\n";
+    const twins = page.replace("Wash.", "Wash.\n\nWash.");
+    const put = (doc: Y.Doc, index: number, typed: string) => {
+      const added = new Y.XmlElement("paragraph");
+      added.insert(0, [new Y.XmlText(typed)]);
+      textOf(doc).insert(index, [added]);
+    };
+    for (const [body, oldStr, newStr, change, edited] of [
+      [page, "Wash.\n\nPack.", "Go.", (doc: Y.Doc) => put(doc, 2, "Note."), true],
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 1, "Wash."), true],
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 2, "Wash."), true],
+      [twins, "Prepare.\n\nWash.", "Prepare.", (doc: Y.Doc) => textOf(doc).delete(1, 1), true],
+      // Away from the passage, neither says anything of it.
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 3, "Wash."), false],
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 0, "Note."), false],
+    ] as const) {
+      const { mine, theirs } = shared(body);
+      const editor = await open(mine, asksOn(body, [oldStr, newStr]));
+      expect(editor.edited()).toEqual([]);
+      await act(async () => change(theirs));
+      expect([editor.shown(), editor.edited()]).toEqual([["change p/0"], edited ? ["change p/0"] : []]);
+      // Which of two twins it is can't be told, so neither is struck.
+      if (oldStr !== "Wash.\n\nPack.") expect(editor.struck()).toEqual(edited ? [] : ["Wash"]);
+    }
+  });
+
   test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {
     const editor = await open(shared(BODY).mine, asks(["Not here.", "Here."], ["the", "a"]));
     expect(editor.shown()).toEqual([]);
@@ -352,10 +379,11 @@ describe("a table", () => {
     expect(markdownOf(mine)).toBe(aligned);
   });
 
-  test("stays the same one on screen, scrolled as it was, when a change is proposed in it and when that goes", async () => {
+  test("stays the same one on screen when a change is proposed in it and when that goes", async () => {
     const { text, show, shown } = await open(shared(BODY).mine, none());
     const table = () => text.querySelector(".milkdown-table-block");
     const first = table();
+    expect(first === null).toBe(false);
     await show(asks(["| Till | Jonas |", "| Till | Ana |"]));
     expect(shown()).toHaveLength(1);
     expect(text.querySelector("td .wiki-proposed__old")?.textContent).toBe("Jonas");

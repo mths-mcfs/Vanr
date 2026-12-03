@@ -624,9 +624,12 @@ for (const colorScheme of ["light", "dark"] as const)
  * counts, since an axis or another shape may cross the rest.
  */
 const standsOut = async (shape: SVGGeometryElement, by: "stroke" | "fill") => {
-  const color = getComputedStyle(shape)[by];
+  const style = getComputedStyle(shape);
+  const color = style[by];
+  const painted = by === "fill" || Number.parseFloat(style.strokeWidth) > 0;
+  const solid = [style.opacity, style[`${by}Opacity`]].every((each) => Number(each) === 1);
   // No outline, or one that can be seen through, stands out from nothing.
-  if (!/^rgb\(/.test(color)) return 1;
+  if (!/^rgb\(/.test(color) || !painted || !solid) return 1;
   const svg = shape.ownerSVGElement;
   const matrix = shape.getCTM();
   if (svg === null || matrix === null) throw new Error("the shape is in no drawing");
