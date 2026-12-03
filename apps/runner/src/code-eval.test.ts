@@ -12,6 +12,7 @@ import { Access } from "./access";
 import { BUNDLE_NAME, bundleRunner } from "./bundle";
 import { writeConfig } from "./config";
 import { codeEvalOp as evalOp, type OpContext } from "./ops";
+import { serialize } from "./outbound";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 
@@ -115,6 +116,20 @@ test("a secret is masked in the console, the result and the error, also across t
   const long = await run(`console.log("x".repeat(199_996) + ${parts} + "y".repeat(50_000))`);
   expect(long.truncated).toBe(true);
   expect(long.output).toBe("x".repeat(199_996));
+});
+
+test.each([
+  ["result", `const s = "\\0" + "x".repeat(199_998); s`],
+  ["output", `console.log("\\0" + "x".repeat(199_998))`],
+  ["error", `throw "\\0" + "x".repeat(199_998)`],
+  ["result", `"\\0".repeat(200_000)`],
+  ["result", `["abcd", "EFGH"].join("").repeat(25_000)`],
+] as const)("what the mask and the escaped NUL add to the %s still fits the cap: %s", async (field, code) => {
+  const frame = serialize({ type: "result", id: "req_1", ok: true, data: await run(code) }, []);
+  const { data } = JSON.parse(frame as string);
+  expect(data[field].length).toBeGreaterThan(199_990);
+  expect(data[field].length).toBeLessThanOrEqual(200_000);
+  expect(data.truncated).toBe(true);
 });
 
 test("refused with commands off or the runner paused, and canceled by the server", async () => {

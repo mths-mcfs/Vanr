@@ -69,13 +69,17 @@ export function evaluate(input: {
   });
 }
 
-/** Masks before the cut. In a text that goes on past the cap, what could be the start of a secret is dropped. */
+/**
+ * Masks before the cut. In a text that goes on past the cap, what could be the start of a secret is dropped.
+ * The masked text is cut again: a mask, or a NUL shown escaped (Postgres stores none), can take it past the cap.
+ */
 function maskText(raw: string, masks: [string, string][]): { text: string; cut: boolean } {
   const mask = new StreamMasker(masks);
   const cut = raw.length > TEXT_MAX;
-  const text = mask.push(cutText(raw, TEXT_MAX));
-  // Postgres stores no NUL: it is shown escaped.
-  return { text: (cut ? text : text + mask.end()).replaceAll("\0", "\\u0000"), cut };
+  const start = mask.push(cutText(raw, TEXT_MAX));
+  const shown = (cut ? start : start + mask.end()).replaceAll("\0", "\\u0000");
+  const text = cutText(shown, TEXT_MAX);
+  return { text, cut: cut || text.length < shown.length };
 }
 
 function masked(evaluated: Evaluated, masks: [string, string][]): Evaluated {
