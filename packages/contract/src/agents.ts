@@ -43,7 +43,10 @@ export type HarnessKind = "claude_code" | "codex" | "model";
 export interface AgentHarnessRef {
   environment: string | null;
   kind: HarnessKind;
+  /** The model of this harness; empty when Claude Code or Codex picks its own. */
   model: string;
+  /** The model's name, whoever is looking; null when the harness picks it or it has no known name. */
+  modelLabel: string | null;
 }
 
 /** Advisor: the agent's model asks a more capable one in the middle of an answer. */
@@ -121,6 +124,15 @@ export interface AgentHarness {
   runners: { name: string; online: boolean; options: HarnessOption[]; runnerId: string }[];
 }
 
+/** Whose API a credential opens, and whose models it runs. */
+export type CredentialProvider = "anthropic" | "openai" | "google" | "openrouter";
+export const CREDENTIAL_PROVIDERS = [
+  "anthropic",
+  "openai",
+  "google",
+  "openrouter",
+] as const satisfies readonly CredentialProvider[];
+
 export interface Model {
   id: string;
   /** Advisors this model accepts (empty: no advisor). */
@@ -129,7 +141,7 @@ export interface Model {
   inputPricePerMillion: number;
   label: string;
   outputPricePerMillion: number;
-  provider: "anthropic" | "fake";
+  provider: CredentialProvider | "fake";
 }
 
 export interface TeamAgent {
@@ -161,7 +173,7 @@ export interface Credential {
   createdAt: string;
   keyPreview: string;
   label: string;
-  provider: "anthropic" | "openai";
+  provider: CredentialProvider;
   revokedAt: string | null;
 }
 

@@ -13,6 +13,7 @@ import type { AgentRow } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, notFound } from "./http";
+import { utilityPayer } from "./models";
 
 const { memories, memoryConsolidations } = schema;
 type ConsolidationRow = typeof memoryConsolidations.$inferSelect;
@@ -243,7 +244,8 @@ async function runConsolidation(
     const parsed = reply.safeParse(jsonFrom(res.text));
     let raw: ProposedItem[];
     if (parsed.success) raw = parsed.data.items;
-    else if ((await deps.testModelFor(agent.workspaceId))(agent)) raw = testConsolidation(read);
+    else if ((await deps.testModelFor(agent.workspaceId))(await utilityPayer(deps.db, agent)))
+      raw = testConsolidation(read);
     else
       return await finish({ status: "failed", error: "unreadable", runId: res.runId, decidedAt: deps.now() });
     return await finish({ status: "ready", items: normalizeItems(raw, read), runId: res.runId });

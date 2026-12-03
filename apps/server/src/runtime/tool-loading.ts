@@ -45,12 +45,12 @@ export const definitionTokens = (specs: readonly ToolSpec[]) =>
  * Marks the tools that are not pinned as deferred, when the definitions go over the limit. The
  * pinned ones are the first `PINNED_MAX` of `pinned` that exist in this run.
  */
-export function withLoading(
+export async function withLoading(
   specs: readonly ToolSpec[],
   pinned: readonly string[],
   minTokens = DEFER_FROM_TOKENS,
-): ToolSpec[] {
-  if (definitionTokens(specs) < minTokens) return [...specs];
+): Promise<ToolSpec[]> {
+  if ((await definitionTokens(specs)) < minTokens) return [...specs];
   const names = new Set(specs.map((s) => s.name));
   const fixed = new Set(pinned.filter((p) => names.has(p)).slice(0, PINNED_MAX));
   // The screen toolset goes whole: the API doesn't defer a toolset through the tool's `defer_loading`.

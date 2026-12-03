@@ -57,6 +57,7 @@ describe("the draft", () => {
       taken: new Set(["sales", "sales-2"]),
       current: null,
       testModel: false,
+      kind: "anthropic" as const,
     };
     const draft = toDraft(
       {
@@ -93,13 +94,23 @@ describe("the draft", () => {
     expect(toDraft({ instructions: "y".repeat(25_000) }, ctx).instructions.length).toBe(20_000);
   });
 
+  test("on another provider's key, the draft picks from that provider's models", () => {
+    const ctx = { workspaceSkills: [], taken: new Set<string>(), current: null, testModel: false };
+    const model = (kind: "openai" | "google" | "openrouter", asked: string) =>
+      toDraft({ instructions: "x", model: asked }, { ...ctx, kind }).model;
+    expect(model("openai", "gpt-6.2-sol")).toBe("gpt-6.2-sol");
+    expect(model("openai", "claude-opus-5-5")).toBe("gpt-6-luna");
+    expect(model("google", "gpt-6.2-sol")).toBe("gemini-3.8-flash");
+    expect(model("openrouter", "")).toBe("openai/gpt-6-luna");
+  });
+
   test(
     "an existing agent: the handle never changes, an invalid role or model keeps the agent's own",
     async () => {
       const { agent } = await existingAgent();
       const draft = toDraft(
         { name: "", handle: "hijack", role: "nonsense", model: "nonsense", instructions: "" },
-        { workspaceSkills: [], taken: new Set(), current: agent, testModel: true },
+        { workspaceSkills: [], taken: new Set(), current: agent, testModel: true, kind: "anthropic" },
       );
       expect(draft).toMatchObject({
         name: "Lia",

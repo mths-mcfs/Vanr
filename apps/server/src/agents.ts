@@ -11,13 +11,14 @@ import {
   can,
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { findModel } from "@vanr/engine/models/catalog";
 import type { BudgetScope } from "@vanr/engine/usage";
 import { and, count, eq, gte, inArray, isNull, notInArray, or, sql, sum } from "drizzle-orm";
 import type { Hono } from "hono";
 import { readableChannelsSql } from "./channels";
 import type { AppEnv, WorkspaceMember } from "./context";
 import { badRequest, conflict, forbidden, notFound } from "./http";
-import { requireCanTalk, type Talker, withPlanOwner } from "./runners/plans";
+import { EXECUTOR_MODELS, requireCanTalk, type Talker, withPlanOwner } from "./runners/plans";
 import { canTalkTo } from "./runtime/route";
 
 const { agents, runs, workspaces, channelMemberships, channels, credentials, debates, usageLines } = schema;
@@ -83,7 +84,15 @@ export function toAppearance(stored: AgentAppearance): AgentAppearance {
   };
 }
 
+/** The model that answers now: each harness keeps its own, and "" leaves the choice to the runner's CLI. */
+function answeringModel({ harnessKind, harnessModel, model }: AgentRow) {
+  if (harnessKind === "model") return { model, label: findModel(model)?.label ?? null };
+  const picked = EXECUTOR_MODELS[harnessKind].find((m) => m.value !== "" && m.value === harnessModel);
+  return { model: harnessModel ?? "", label: picked?.label ?? null };
+}
+
 export function toAgent(row: Talker, viewerId: string, busy: boolean, testModel: boolean): Agent {
+  const { model, label } = answeringModel(row);
   return {
     id: row.id,
     name: row.name,
@@ -95,7 +104,12 @@ export function toAgent(row: Talker, viewerId: string, busy: boolean, testModel:
     audience: { mode: row.visibilityMode, userIds: row.audienceUserIds },
     reachable: canTalkTo(row, viewerId),
     appearance: toAppearance(row.appearance),
-    harness: { kind: row.harnessKind, model: row.harnessModel ?? row.model, environment: row.environmentId },
+    harness: {
+      kind: row.harnessKind,
+      model,
+      modelLabel: label,
+      environment: row.environmentId,
+    },
     advisor: row.advisorModel ? { model: row.advisorModel, maxUses: row.advisorMaxUses } : null,
     busy,
     testModel,

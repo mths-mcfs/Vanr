@@ -5,11 +5,12 @@
 // person's messages, routines and assignments run on the plan. Not even the API fallback serves another person.
 import type { AgentHarness, HarnessOption, HarnessUnavailableReason } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { DEFAULT_MODEL, MODELS } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";
 import { forbidden, HttpError } from "../http";
+import { modelProviderOf } from "../models";
 import { talkBlock } from "../runtime/route";
 import type { RunnerRow } from "./runners";
 
@@ -133,12 +134,17 @@ export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: stri
         eq(runners.pairedByUserId, viewerId),
       ),
     );
+  // The test model runs any model: the saved one's provider fills the list. With no key at all, nothing runs.
+  const testModel = await deps.testModelFor(agent.workspaceId);
+  const provider = testModel({ credentialId: agent.credentialId, harnessKind: "model" })
+    ? (findModel(agent.model)?.provider ?? "anthropic")
+    : await modelProviderOf(deps, agent);
   const model: HarnessOption = {
     kind: "model",
     available: true,
     reason: null,
-    defaultModel: DEFAULT_MODEL,
-    models: MODELS.map((m) => ({
+    defaultModel: provider ? utilityModel(provider, DEFAULT_MODEL) : "",
+    models: MODELS.filter((m) => m.provider === provider).map((m) => ({
       value: m.id,
       label: m.label,
       ...(m.recommended ? { recommended: true } : {}),
