@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fakeEmbedder, voyageEmbedder } from "./embeddings";
 import { MODELS } from "./models/catalog";
 import { PRICE_LIST, PRICE_TABLE, PRICES } from "./models/prices";
 import type { Usage } from "./models/types";
@@ -92,6 +93,11 @@ describe("price per call", () => {
     // The list prices a free model at nothing, and matches some ids by pattern: neither is a price here.
     for (const model of ["gemma-4-31b-it", "gpt-4o-2024-08-06", "openai:gpt-6-luna"])
       expect(PRICES.at(model, at)).toBeNull();
+  });
+
+  test("every embedder has a price: the index records each call it makes", () => {
+    for (const { model } of [voyageEmbedder({ apiKey: "k" }), fakeEmbedder()])
+      expect(PRICES.at(model, at)).not.toBeNull();
   });
 
   test("the recorded list version is the installed one", async () => {

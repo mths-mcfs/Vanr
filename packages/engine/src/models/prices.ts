@@ -35,6 +35,8 @@ export const PRICE_TABLE: readonly DatedPrice[] = [
   { model: "claude-opus-5-5", from: FIRST, price: { ...tokens(4, 20, 0.2), fast: 2, usGeo: 1.1 } },
   // Search embeddings (Voyage): input only. https://www.mongodb.com/docs/voyageai/management/billing/
   { model: "voyage-4", from: FIRST, price: tokens(0.06, 0, 0) },
+  // The offline embedder of dev and tests costs nothing.
+  { model: "fake-embed", from: FIRST, price: tokens(0, 0, 0) },
 ];
 
 /** The installed version of the list: goes to the ledger with the model, to recompute a call. */
