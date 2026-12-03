@@ -73,6 +73,22 @@ describe.each(["/dm/agent/agt_scout", "/channel/dm_scout"])(
       expect(server.calls.find((call) => call.method === "getRun")?.params.runId).toBe("run_dm_last");
     });
 
+    test("a conversation with more messages than were read leads to no other one's run", async () => {
+      const server = serverWithDm();
+      const [sample] = server.state.messages;
+      if (sample === undefined) throw new Error("nothing seeded");
+      const add = (id: string) => server.state.messages.push({ ...sample, id, channelId: "dm_scout" });
+      for (let i = 0; i < 99; i++) add(`msg_long_${i}`);
+      const app = await open(path, server);
+      expect(await screen.findByRole("button", { name: "View run" })).toBeDefined();
+      app.unmount();
+      add("msg_long_99");
+      await open(path, server);
+      await screen.findByRole("list", { name: "Messages to begin with" });
+      await screen.findByRole("log");
+      expect(screen.queryByRole("button", { name: "View run" }) === null).toBe(true);
+    });
+
     test("leads to the run going on here", async () => {
       const server = serverWithDm();
       server.chat.startRun({

@@ -85,6 +85,14 @@ test.describe("threads", () => {
     await expect(words).toContainText(/(warp\W+){12}/);
     expect(await below()).toBeGreaterThan(150);
     await expect(words).toHaveCount(0, { timeout: 30_000 });
+    // Opened again, now longer than the screen, it starts at the message that began it.
+    await page.reload();
+    await expect(whole.getByRole("article").filter({ hasText: /weft/ }).first()).toBeAttached();
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    expect(await history.evaluate((box) => box.scrollTop)).toBe(0);
+    expect(await below()).toBeGreaterThan(150);
 
     await whole.getByRole("button", { name: t("chat", "thread.shut") }).click();
     await expect(whole.getByText(t("chat", "thread.state.closed"))).toBeVisible();
