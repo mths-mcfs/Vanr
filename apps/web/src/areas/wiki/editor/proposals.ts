@@ -3,7 +3,7 @@
 // decoration. The document never holds a proposal and no transaction is refused, so what others type
 // keeps arriving, and a decision is the server's to make.
 import { parserCtx, remarkCtx } from "@milkdown/kit/core";
-import type { Node } from "@milkdown/kit/prose/model";
+import type { Node, ResolvedPos } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
@@ -13,7 +13,8 @@ export type ProposedChange = { key: string; oldStr: string; newStr: string };
 /** The published Markdown the changes are on, and the ones still waiting. */
 export type Proposed = { body: string; changes: readonly ProposedChange[] };
 
-type Place = { key: string; from: number; to: number };
+/** What a change replaces, from `from` to `to`, and the blocks all the text it names is in. */
+type Place = { key: string; from: number; to: number; first: number; last: number };
 type Placed = { published: Node; places: readonly Place[] } | null;
 
 type Shown = { placed: Placed; marks: DecorationSet; edited: readonly string[] };
@@ -161,6 +162,9 @@ function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) 
   };
 }
 
+/** The block a position is in; between two, the one before it. */
+const blockBefore = ($at: ResolvedPos) => ($at.depth === 0 ? $at.index(0) - 1 : $at.index(0));
+
 /**
  * The part of the published document each change replaces, from where the Markdown it names is: the same
  * text elsewhere in the page is never it. A change the server would not apply (its passage is gone or
@@ -180,11 +184,13 @@ function place(
   if (page.children.length === 0) return { published, places: [] };
   const places = changes.flatMap((change) => {
     if (!applyEdits(body, [change]).ok) return [];
-    const { start, end, inserted } = narrowed(body, body.indexOf(change.oldStr), change);
+    const named = body.indexOf(change.oldStr);
+    const till = named + change.oldStr.length;
+    const { start, end, inserted } = narrowed(body, named, change);
     const size = published.content.size;
-    let to = Math.min(Math.max(lastOf(page, start, end), 0), size);
-    let from = Math.min(Math.max(firstOf(page, start, end), 0), to);
-    const at = (position: number) => published.resolve(position);
+    const at = (position: number) => published.resolve(Math.min(Math.max(position, 0), size));
+    let to = at(lastOf(page, start, end)).pos;
+    let from = Math.min(at(firstOf(page, start, end)).pos, to);
     if (start === end && !inserted.includes("\n")) {
       // Words put at an end of a paragraph are in it.
       const step = /\s/.test(body[start - 1] ?? " ") ? 1 : -1;
@@ -196,7 +202,9 @@ function place(
     while (at(from).depth < at(to).depth && at(from).nodeAfter?.isLeaf === false) from++;
     const only = at(from).nodeAfter;
     if (only?.isTextblock && from + only.nodeSize === to) [from, to] = [from + 1, to - 1];
-    return [{ key: change.key, from, to }];
+    const first = Math.min(at(firstOf(page, named, till)).index(0), at(from).index(0));
+    const last = Math.max(blockBefore(at(lastOf(page, named, till))), blockBefore(at(to)), first);
+    return [{ key: change.key, from, to, first, last }];
   });
   return { published, places };
 }
@@ -209,99 +217,80 @@ function sayingOf(block: Node): string {
   return saying;
 }
 
-/** The most pairs of blocks to compare on each change to the document: about a thousand by a thousand. */
-const MOST_PAIRS = 1_000_000;
+function add<Key>(places: Map<Key, number[]>, key: Key, at: number) {
+  const same = places.get(key);
+  if (same === undefined) places.set(key, [at]);
+  else same.push(at);
+}
 
 /**
- * For each block of the published document, the index of the same block in the document being edited. When
- * equal blocks came or went, the ones both documents have, in order, can be paired in more than one way: a
- * block that isn't in the same pair in all of them is a `twin`, at the last place it may be. One that is in
- * no pair was edited, and is at the new text in its place, or else it is gone.
+ * Finds a passage of the published document, its blocks `first` to `last`, in the one being edited: `at` is
+ * the block its change goes after, `target` in the published one. It is `sure` on a page nobody edited, and
+ * on an edited one when none of its blocks has an equal and they are still together. Else it is only the
+ * likeliest place, for the card alone. Null when nothing of the passage is left, nor a text in its place.
  */
-function blocksIn(published: Node, live: Node): (index: number) => { at: number; twin: boolean } | null {
-  if (published.eq(live)) return (at) => ({ at, twin: false });
-  const ids = new Map<string, number>();
-  const idOf = (block: Node) => {
-    const saying = sayingOf(block);
-    const id = ids.get(saying) ?? ids.size;
-    ids.set(saying, id);
-    return id;
+function finder(published: Node, live: Node) {
+  if (published.eq(live))
+    return (_first: number, _last: number, target: number) => ({ at: target, sure: true });
+  // A start and an end no block is equal to, so a block is at its index plus one.
+  const [was = [], now = []] = [published, live].map((doc) => [
+    "start",
+    ...doc.children.map(sayingOf),
+    "end",
+  ]);
+  const placesIn = (all: string[]) => {
+    const places = new Map<string, number[]>();
+    for (const [at, each] of all.entries()) add(places, each, at);
+    return (each = "") => places.get(each) ?? [];
   };
-  const was = published.children.map(idOf);
-  const now = live.children.map(idOf);
-  const timesIn = (all: number[]) => {
-    const times = new Uint32Array(ids.size);
-    for (const id of all) times[id] = (times[id] ?? 0) + 1;
-    return (id = -1) => times[id] ?? 0;
-  };
-  const [inWas, inNow] = [timesIn(was), timesIn(now)];
-  const single = (id?: number) => inWas(id) === 1 && inNow(id) === 1;
-  // What both start with, up to its last block with no equal, pairs in one way; so does what both end with.
-  const shared = Math.min(was.length, now.length);
-  let [head, tail] = [0, 0];
-  for (let at = 0; at < shared && was[at] === now[at]; at++) if (single(was[at])) head = at + 1;
-  for (let at = 1; at <= shared - head && was.at(-at) === now.at(-at); at++)
-    if (single(was.at(-at))) tail = at;
-  const old = was.slice(head, was.length - tail);
-  const fresh = now.slice(head, now.length - tail);
-  const certain = (index: number) => {
-    if (index < head) return index;
-    if (index >= was.length - tail) return index + now.length - was.length;
-    // One with no equal is itself, also where it was moved to.
-    return single(was[index]) ? now.indexOf(was[index] ?? -1) : null;
-  };
-  if (old.length * fresh.length > MOST_PAIRS)
-    return (index) => {
-      const at = certain(index);
-      if (at !== null) return { at, twin: false };
-      // Not told apart from its equals: as far after the closest certain block as it was.
-      let above = index - 1;
-      while (above >= 0 && certain(above) === null) above--;
-      return { at: Math.min((certain(above) ?? -1) + index - above, now.length - 1), twin: true };
-    };
-  // How many pairs there can be in the first `i` and `j` blocks, and in those from `i` and `j` on.
-  const width = fresh.length + 1;
-  const before = new Uint32Array((old.length + 1) * width);
-  const after = new Uint32Array(before.length);
-  const most = (table: Uint32Array, i: number, j: number) => table[i * width + j] ?? 0;
-  for (let i = 1; i <= old.length; i++)
-    for (let j = 1; j < width; j++)
-      before[i * width + j] =
-        old[i - 1] === fresh[j - 1]
-          ? most(before, i - 1, j - 1) + 1
-          : Math.max(most(before, i - 1, j), most(before, i, j - 1));
-  for (let i = old.length - 1; i >= 0; i--)
-    for (let j = width - 2; j >= 0; j--)
-      after[i * width + j] =
-        old[i] === fresh[j]
-          ? most(after, i + 1, j + 1) + 1
-          : Math.max(most(after, i + 1, j), most(after, i, j + 1));
-  const all = most(after, 0, 0);
-  const pairsOf = (i: number) =>
-    fresh.flatMap((id, j) =>
-      id === old[i] && most(before, i, j) + 1 + most(after, i + 1, j + 1) === all ? [j] : [],
-    );
-  const mayBeAlone = (i: number) =>
-    Array.from({ length: width }, (_, j) => most(before, i, j) + most(after, i + 1, j)).includes(all);
-  return (index) => {
-    const sure = certain(index);
-    if (sure !== null) return { at: sure, twin: false };
-    const i = index - head;
-    const pairs = pairsOf(i);
-    const at = pairs.at(-1);
-    if (at !== undefined) return { at: head + at, twin: pairs.length > 1 || mayBeAlone(i) };
-    let [previous, next] = [i - 1, i + 1];
-    while (previous >= 0 && pairsOf(previous).length === 0) previous--;
-    while (next < old.length && pairsOf(next).length === 0) next++;
-    const from = previous < 0 ? -1 : (pairsOf(previous)[0] ?? -1);
-    const to = next < old.length ? (pairsOf(next).at(-1) ?? width) : width;
-    const inPlace = (isNew: (id: number) => boolean) =>
-      fresh.flatMap((id, j) => (j > from && j < to && isNew(id) ? [head + j] : []));
-    // Text the published page doesn't have, or else one more copy of what it has.
-    const written = inPlace((id) => inWas(id) === 0);
-    const edited = written.length > 0 ? written : inPlace((id) => inNow(id) > inWas(id));
-    const place = edited[Math.min(i - previous, edited.length) - 1];
-    return place === undefined ? null : { at: place, twin: false };
+  const [inWas, inNow] = [placesIn(was), placesIn(now)];
+  const single = (each?: string) => inWas(each).length === 1 && inNow(each).length === 1;
+  const came = (each?: string) => inNow(each).length > inWas(each).length;
+  return (first: number, last: number, target: number) => {
+    const passage = was.slice(first + 1, last + 2);
+    const [start = 0] = inNow(passage[0]);
+    if (passage.every((each, n) => single(each) && now[start + n] === each))
+      return { at: start - 1 + target - first, sure: true };
+
+    // The room for it: next to the closest blocks around it that are surely still there.
+    let [above, below] = [first, last + 2];
+    while (!single(was[above])) above--;
+    while (!single(was[below])) below++;
+    const room = new Set<number>();
+    for (let at = (inNow(was[above])[0] ?? 0) + 1; !single(now[at]); at++) room.add(at);
+    for (let at = (inNow(was[below])[0] ?? 0) - 1; !single(now[at]); at--) room.add(at);
+
+    // Where most of its blocks are, and then what was around it.
+    const starts = new Map<number, number[]>();
+    for (const [n, each] of passage.entries()) for (const at of inNow(each)) add(starts, at - n, at);
+    let [best, most, known] = [0, 0, false];
+    for (const [at, kept] of [...starts].sort(([one], [other]) => one - other)) {
+      const around = [
+        now[at - 1] === was[first],
+        now[at + passage.length] === was[last + 2],
+        kept.some((each) => room.has(each)),
+      ].filter(Boolean).length;
+      const score = kept.length * 4 + around;
+      if (score < most) continue;
+      [best, most] = [at, score];
+      // One block alone, of which fewer are left, may be only an equal of the passage's.
+      known =
+        kept.length + around > 1 || !kept.some((each) => inNow(now[each]).length < inWas(now[each]).length);
+    }
+    // Without it, the text that came into its room, if any.
+    if (!known) {
+      const put = [...room].filter((at) => came(now[at]));
+      const written = put.filter((at) => inWas(now[at]).length === 0);
+      const places = written.length > 0 ? written : put;
+      const place = places[Math.min(Math.max(target, first) + 1 - above, places.length) - 1];
+      if (place !== undefined) return { at: place - 1, sure: false };
+      if (most === 0) return null;
+    }
+    const ours = (each: string | undefined, n: number) => now[best + n] === each || came(now[best + n]);
+    let n = target - first;
+    while (n >= 0 && !ours(passage[n], n)) n--;
+    if (n < 0 && target >= first) n = passage.findIndex(ours);
+    return { at: best + n - 1, sure: false };
   };
 }
 
@@ -312,37 +301,23 @@ const startOf = (doc: Node, index: number) => {
 };
 
 /**
- * The marks of one change, where its frame goes, and whether the document being edited says something else
- * there now: that text is not what the change replaces, so it has no marks. Null when the passage is gone.
+ * The marks of one change, where its frame goes, and whether the text there may be another than the one the
+ * change replaces: that has no marks. Null when the passage is gone.
  */
-function locate(live: Node, published: Node, { from, to }: Place, blockIn: ReturnType<typeof blocksIn>) {
+function locate(live: Node, published: Node, place: Place, find: ReturnType<typeof finder>) {
+  const { from, to, first, last } = place;
   const $from = published.resolve(from);
   const $to = published.resolve(to);
-  // An end between two blocks belongs to the one before it.
-  const last = $to.depth === 0 ? $to.index(0) - 1 : $to.index(0);
-  if (last < 0) return { marks: [], after: 0, edited: false };
+  const target = blockBefore($to);
+  const found = find(first, last, target);
+  if (found === null) return null;
+  let after = startOf(live, found.at + 1);
+  if (!found.sure) return { marks: [], after, edited: true };
+  const shift = after - startOf(published, target + 1);
   const marks: Decoration[] = [];
-  let after: number | null = null;
-  let edited = false;
-  let next: number | null = null;
-  for (let index = Math.min($from.index(0), last); index <= last; index++) {
-    const found = blockIn(index);
-    const block = found === null ? null : live.child(found.at);
-    // Something put between two blocks of the passage is in it.
-    if (next !== null && found !== null && found.at !== next) edited = true;
-    next = found === null ? null : found.at + 1;
-    if (found === null || block === null) {
-      edited = true;
-      continue;
-    }
-    let start = startOf(live, found.at);
-    let end = start + block.nodeSize;
-    after = Math.max(after ?? 0, end);
-    if (found.twin || !block.eq(published.child(index))) {
-      edited = true;
-      continue;
-    }
-    const shift = start - startOf(published, index);
+  for (let index = $from.index(0); index <= target; index++) {
+    let start = startOf(published, index) + shift;
+    let end = start + published.child(index).nodeSize;
     const [cut, till] = [Math.max(start, from + shift), Math.min(end, to + shift)];
     if (cut < till) marks.push(Decoration.inline(cut, till, { class: "wiki-proposed__old" }));
     // Inside a list or a quote the passage is its paragraph; a table is marked whole.
@@ -351,20 +326,19 @@ function locate(live: Node, published: Node, { from, to }: Place, blockIn: Retur
       end = $to.after() + shift;
       after = end;
     }
-    if (from !== to || $to.depth > 0)
-      marks.push(Decoration.node(start, end, { class: "wiki-proposed__passage" }));
+    marks.push(Decoration.node(start, end, { class: "wiki-proposed__passage" }));
   }
-  return after === null ? null : { marks: edited ? [] : marks, after, edited };
+  return { marks, after, edited: false };
 }
 
 function decorate(live: Node, placed: Placed, host: (key: string) => HTMLElement): Shown {
   if (placed === null) return { placed, marks: DecorationSet.empty, edited: [] };
-  const blockIn = blocksIn(placed.published, live);
+  const find = finder(placed.published, live);
   const edited: string[] = [];
   const marks = DecorationSet.create(
     live,
     placed.places.flatMap((each) => {
-      const found = locate(live, placed.published, each, blockIn);
+      const found = locate(live, placed.published, each, find);
       if (found === null) return [];
       if (found.edited) edited.push(each.key);
       const frame = Decoration.widget(found.after, host(each.key), {

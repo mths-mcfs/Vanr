@@ -754,6 +754,96 @@ test("a proposal on a passage someone rewrites shows the published text it is on
   await other.close();
 });
 
+const section = ["Pack.", "Inventory.", "Milk.", "Wash."];
+// After each step of the other person: the page's blocks, with what is struck in <> and the card as |,
+// followed by the published text it shows.
+for (const { what, blocks, oldStr, newStr, opens, steps } of [
+  {
+    what: "copies it with the next one, and edits that",
+    blocks: ["Prepare.", "Wash.", "Pack.", "The end."],
+    oldStr: "Wash.",
+    newStr: "Scrub.",
+    opens: "Prepare. <Wash>. | Pack. The end.",
+    steps: [
+      ["Wash.", "Home", ["Wash.", "Pack."], "Prepare. Wash. |Wash. Pack. Wash. Pack. The end."],
+      ["Pack.", "End", " Updated.", "Prepare. Wash. |Wash. Pack. Wash. Pack. Updated. The end."],
+    ],
+  },
+  {
+    what: "moves a longer section to before it",
+    blocks: ["Prepare.", "Wash.", ...section, "Stop.", "The end."],
+    oldStr: "Prepare.\n\nWash.",
+    newStr: "Prepare.",
+    opens: "Prepare. <Wash.> | Pack. Inventory. Milk. Wash. Stop. The end.",
+    steps: [
+      ["Wash.", "Backspace", section, "Prepare. Wash. |Prepare. Wash. Stop. The end."],
+      ["Prepare.", "Home", section, `${section.join(" ")} Prepare. Wash. |Prepare. Wash. Stop. The end.`],
+    ],
+  },
+] as const)
+  test(`a proposal keeps its card, and no equal of its passage is struck, when someone ${what}`, async ({
+    page,
+    browser,
+    server,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }, testInfo) => {
+    const owner = await seedUser({ workspace: "Harbour Café" });
+    const teammate = await seedUser({ joins: { by: owner } });
+    const title = "Closing checklist";
+    const api = await apiAs(owner);
+    const slug = await createPage(api, owner, { title, body: blocks.join("\n\n") });
+    await propose(api, owner, slug, { oldStr, newStr });
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+    const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+    const shows = () =>
+      editor.evaluate((root) => {
+        const all = [...(root.cloneNode(true) as Element).children].map((each) => {
+          each.querySelector(".wiki-cursor")?.remove();
+          const published = each.querySelector("del")?.textContent ?? "";
+          if (each.querySelector("section.wiki-proposed")) return `|${published.replace(/\s+/g, " ")}`;
+          const old = each.querySelector(".wiki-proposed__old")?.textContent;
+          return old ? each.textContent?.replace(old, `<${old}>`) : each.textContent;
+        });
+        return all.join(" ");
+      });
+    await expect.poll(shows).toBe(opens);
+
+    const other = await browserOf(browser, server, await apiAs(teammate), testInfo.project.use.locale);
+    const second = await other.newPage();
+    await second.goto(page.url());
+    const theirs = second.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+    await expect(theirs).toHaveAttribute("contenteditable", "true");
+    const named = (block: string) =>
+      theirs
+        .locator(":scope > p")
+        .filter({ hasText: new RegExp(`^${block}$`) })
+        .last();
+    for (const [block, key, does, seen] of steps) {
+      if (key === "Backspace")
+        for (const each of does) {
+          // All of its text, and then the empty block.
+          await named(each).click({ clickCount: 3 });
+          await second.keyboard.press(key);
+          await second.keyboard.press(key);
+        }
+      else {
+        await named(block).click();
+        await second.keyboard.press(key);
+        for (const [n, line] of [does].flat().entries()) {
+          if (n > 0) await second.keyboard.press("Enter");
+          await second.keyboard.type(line);
+        }
+        if (key === "Home") await second.keyboard.press("Enter");
+      }
+      await expect.poll(shows).toBe(seen);
+    }
+    await other.close();
+  });
+
 test("a table's controls and its / menu add rows and align a column, and the page keeps them", async ({
   page,
   t,

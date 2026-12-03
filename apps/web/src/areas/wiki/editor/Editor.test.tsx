@@ -293,8 +293,8 @@ describe("proposed changes in the live text", () => {
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 1, "Wash."), true],
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 2, "Wash."), true],
       [twins, "Prepare.\n\nWash.", "Prepare.", (doc: Y.Doc) => textOf(doc).delete(1, 1), true],
-      // Away from the passage, neither says anything of it.
-      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 3, "Wash."), false],
+      // Also away from the passage a twin may be what it is now; another block says nothing of it.
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 3, "Wash."), true],
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 0, "Note."), false],
     ] as const) {
       const { mine, theirs } = shared(body);
@@ -312,6 +312,7 @@ describe("proposed changes in the live text", () => {
     const one = page("Prepare.", "Wash.", "Pack.", "The end.");
     const two = page("Prepare.", "Wash.", "Wash.", "Pack.", "The end.");
     const three = page("Prepare.", "Wash.", "Wash.", "Wash.", "Pack.", "The end.");
+    const long = page("Prepare.", "Wash.", "Pack.", "Inventory.", "Milk.", "Wash.", "Stop.", "The end.");
     type Step = [does: "put" | "cut" | "write", index: number, text?: string];
     const take = (doc: Y.Doc, [does, index, text = ""]: Step) => {
       if (does === "write") return typeAtBlock(doc, index, text, true);
@@ -321,15 +322,57 @@ describe("proposed changes in the live text", () => {
       textOf(doc).insert(index, [added]);
     };
     const second = ["Wash.\n\nPack.", "Pack."] as const;
-    // After each step: the blocks, with the struck one in <> and the card as | (said to be on other text: !).
+    // After the steps of a line: the blocks, with the struck one in <> and the card as | (said to be on other text: !).
     for (const [body, [oldStr, newStr], ...steps] of [
       [
         one,
         ["Wash.", "Scrub."],
         [["put", 1, "Wash."], "Prepare. Wash. Wash. ! Pack. The end."],
-        [["write", 3, "Pack. Updated."], "Prepare. Wash. Wash. ! Pack. Updated. The end."],
+        [["write", 3, "Pack. Updated."], "Prepare. Wash. ! Wash. Pack. Updated. The end."],
         [["write", 0, "Ready."], "Ready. Wash. Wash. ! Pack. Updated. The end."],
         [["cut", 1], "Ready. <Wash>. | Pack. Updated. The end."],
+      ],
+      // Two blocks are copied before themselves, and then only one of the copied ones has no equal.
+      [
+        one,
+        ["Wash.", "Scrub."],
+        [["put", 1, "Pack."], ["put", 1, "Wash."], "Prepare. Wash. ! Pack. Wash. Pack. The end."],
+        [["write", 4, "Pack. Updated."], "Prepare. Wash. ! Pack. Wash. Pack. Updated. The end."],
+        [["write", 4, "Pack."], "Prepare. Wash. ! Pack. Wash. Pack. The end."],
+      ],
+      // A section longer than the passage, with a twin in it, is moved to before it.
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 2], ["cut", 2], ["cut", 2], ["cut", 2], "Prepare. Wash. ! Stop. The end."],
+        [
+          ["put", 0, "Wash."],
+          ["put", 0, "Milk."],
+          ["put", 0, "Inventory."],
+          ["put", 0, "Pack."],
+          "Pack. Inventory. Milk. Wash. Prepare. Wash. ! Stop. The end.",
+        ],
+        // The one left of the passage's own blocks has the card, not the twin that stood by others.
+        [["cut", 4], "Pack. Inventory. Milk. Wash. Wash. ! Stop. The end."],
+      ],
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 0], ["cut", 0], "Pack. Inventory. Milk. Wash. ! Stop. The end."],
+      ],
+      // As many twins as there were: the passage's is still there, whatever is around it.
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 0], ["write", 1, "Go."], "Wash. ! Go. Inventory. Milk. Wash. Stop. The end."],
+      ],
+      // New text before a passage goes before it, also where it was moved to.
+      [
+        one,
+        ["Pack.", "Note.\n\nPack."],
+        [["put", 0, "First."], "First. Prepare. Wash. | Pack. The end."],
+        [["cut", 3], ["put", 0, "Pack."], "| Pack. First. Prepare. Wash. The end."],
+        [["put", 1, "Pack."], "Pack. ! Pack. First. Prepare. Wash. The end."],
       ],
       [
         two,
@@ -342,16 +385,17 @@ describe("proposed changes in the live text", () => {
       [
         two,
         ["Prepare.\n\nWash.", "Prepare.\n\nScrub."],
-        [["write", 3, "Pack it."], "Prepare. <Wash>. | Wash. Pack it. The end."],
-        [["write", 0, "Ready."], "Ready. <Wash>. | Wash. Pack it. The end."],
+        [["write", 3, "Pack it."], "Prepare. Wash. ! Wash. Pack it. The end."],
+        [["write", 0, "Ready."], "Ready. Wash. ! Wash. Pack it. The end."],
       ],
-      // Which of three is left can't be told, so it may be the one in the middle.
+      // Once the twins are gone the rest of the passage has the card, and it goes with the last of it.
       [
         three,
         ["Prepare.\n\nWash.\n\nWash.", "Prepare.\n\nWash.\n\nScrub."],
         [["cut", 1], "Prepare. Wash. Wash. ! Pack. The end."],
         [["cut", 1], "Prepare. Wash. ! Pack. The end."],
-        [["cut", 1], "Prepare. Pack. The end."],
+        [["cut", 1], "Prepare. ! Pack. The end."],
+        [["cut", 0], "Pack. The end."],
       ],
       // A passage with no equal: written over, with a block of others put before it, and taken out.
       [
@@ -359,6 +403,8 @@ describe("proposed changes in the live text", () => {
         ["Pack.", "Go."],
         [["write", 2, "Pack it."], "Prepare. Wash. Pack it. ! The end."],
         [["put", 2, "Wash."], "Prepare. Wash. Wash. Pack it. ! The end."],
+        [["write", 0, "Ready."], "Ready. Wash. Wash. Pack it. ! The end."],
+        [["write", 0, "Prepare."], "Prepare. Wash. Wash. Pack it. ! The end."],
         // A copy more of another block is what it may have become.
         [["cut", 3], "Prepare. Wash. Wash. ! The end."],
         [["cut", 2], "Prepare. Wash. The end."],
@@ -378,22 +424,23 @@ describe("proposed changes in the live text", () => {
       ],
       // Part of the passage is still there.
       [one, ["Wash.\n\nPack.", "Go."], [["cut", 2], "Prepare. Wash. ! The end."]],
-    ] as [string, readonly [string, string], ...[Step, string][]][]) {
+    ] as [string, readonly [string, string], ...[...Step[], string][]][]) {
       const { mine, theirs } = shared(body);
       const { text } = await open(mine, asksOn(body, [oldStr, newStr]));
-      for (const [step, seen] of steps) {
-        await act(async () => take(theirs, step));
+      for (const line of steps) {
+        const seen = line.at(-1);
+        for (const step of line.slice(0, -1) as Step[]) await act(async () => take(theirs, step));
         const blocks = [...text.children].map((each) => {
           if (each.textContent === "change p/0") return each.querySelector("[data-edited=true]") ? "!" : "|";
           const old = each.querySelector(".wiki-proposed__old")?.textContent;
           return old ? each.textContent?.replace(old, `<${old}>`) : each.textContent;
         });
-        expect(blocks.join(" ")).toBe(seen);
+        expect<unknown>(blocks.join(" ")).toBe(seen);
       }
     }
   });
 
-  test("on a page too long to pair all of, a repeated passage is not struck and keeps its card close by", async () => {
+  test("on a very long page, a repeated passage is not struck and keeps its card, and one with no equal is struck", async () => {
     const lines = Array.from({ length: 1_100 }, (_, n) => (n === 500 || n === 501 ? "Wash." : `Line ${n}.`));
     const body = `${lines.join("\n\n")}\n\nThe end.\n`;
     const { mine, theirs } = shared(body);
