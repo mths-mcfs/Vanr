@@ -196,8 +196,13 @@ export function ThreadPanel({
     if (lost) onLost?.();
   }, [lost, onLost]);
   const root = messages.find((message) => message.id === rootId);
-  // A long thread opens at what started it, not at its end: where it stands is read once it is drawn.
-  const { scroller, content, onScroll } = useFollowEnd(root !== undefined, false);
+  // A long thread opens at what started it, not at its end: where it stands is read once, with its first page
+  // drawn. An event may bring the root alone before that.
+  const drawn = useRef(false);
+  drawn.current ||=
+    root !== undefined &&
+    history.latest.data?.every(({ id }) => messages.some((message) => message.id === id)) === true;
+  const { scroller, content, onScroll } = useFollowEnd(drawn.current, false);
   // The panel holds the latest page of replies; live ones push the oldest out (no paging up yet).
   const known = messages.filter((message) => message.id !== rootId);
   const replies = known.slice(-PAGE);

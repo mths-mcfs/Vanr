@@ -85,8 +85,29 @@ test.describe("threads", () => {
     await expect(words).toContainText(/(warp\W+){12}/);
     expect(await below()).toBeGreaterThan(150);
     await expect(words).toHaveCount(0, { timeout: 30_000 });
-    // Opened again, now longer than the screen, it starts at the message that began it.
+    // Opened again, now longer than the screen, it starts at the message that began it, even when that one
+    // is edited before the first page is in.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(/\/messages\?.*threadId=/, async (route) => {
+      await held;
+      await route.continue();
+    });
+    let heard = false;
+    page.on("websocket", (socket) =>
+      socket.on("framereceived", ({ payload }) => {
+        heard ||= String(payload).includes("message.updated");
+      }),
+    );
     await page.reload();
+    await expect(async () => {
+      const body = `Which thread count for the linen run? ${Date.now()}`;
+      expect((await api.patch(`${base}/messages/${root.id}`, { data: { body } })).ok()).toBe(true);
+      expect(heard).toBe(true);
+    }).toPass({ timeout: 20_000 });
+    release();
     await expect(whole.getByRole("article").filter({ hasText: /weft/ }).first()).toBeAttached();
     await page.evaluate(
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
