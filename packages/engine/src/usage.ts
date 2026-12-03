@@ -243,7 +243,7 @@ export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number
       priceVersion: reported === undefined ? (price?.version ?? null) : `${part.model}@provider`,
     };
   });
-  const unpriced = free ? undefined : lines.find((l) => l.priceVersion === null);
+  const unpriced = lines.find((l) => !free && reported === undefined && !book.at(l.model, call.at));
   if (unpriced)
     unpriced.costUsd = Math.max(0, (ceilingUsd ?? 0) - lines.reduce((sum, l) => sum + l.costUsd, 0));
   return lines;
