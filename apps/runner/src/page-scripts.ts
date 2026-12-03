@@ -56,12 +56,16 @@ const CONTROLS =
 // what is typed in the fields inside it. `all` takes the hidden text too. Masked text (the slot masks it, not the
 // parent it was written in) comes out as dots, like innerText's.
 const SHOWN_TEXT = `const shown = (n, all) => {
-    if (n.nodeType === 3) return getComputedStyle(n.assignedSlot || n.parentElement || n.getRootNode().host).webkitTextSecurity === "none" ? n.data : n.data.replace(/\\S/g, "•");
+    if (n.nodeType === 3) {
+      const st = getComputedStyle(n.assignedSlot || n.parentElement || n.getRootNode().host);
+      return !all && st.visibility !== "visible" ? "" : st.webkitTextSecurity === "none" ? n.data : n.data.replace(/\\S/g, "•");
+    }
     if (n.nodeType !== 1 || /^(TEXTAREA|SELECT)$/.test(n.tagName) || (all && n.isContentEditable)) return "";
     const slotted = n.tagName === "SLOT" ? n.assignedNodes() : [];
     const parts = n.shadowRoot ? n.shadowRoot.childNodes : slotted.length ? slotted : null;
-    const boxless = getComputedStyle(n).display === "contents";
-    if (!all && !parts && !boxless && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
+    const { display } = getComputedStyle(n);
+    if (!all && display === "none") return "";
+    if (!all && !parts && display !== "contents" && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
       return n.getClientRects().length ? n.innerText || "" : "";
     return Array.from(parts || n.childNodes, (c) => shown(c, all)).join(" ");
   };`;
@@ -149,15 +153,26 @@ export const SLOTTED_FN = `function (x, y) {
   return new Set(at.map((n) => n.assignedSlot)).size === 1 ? at[0] : this;
 }`;
 
-/** The node at the click point (`this`) gives the click to `el`: it is inside it, through slots and components. */
-export const GETS_CLICK_FN = `function (el, check) {
-  if (!el.isConnected || (check && (!(el instanceof HTMLInputElement) || !/^(checkbox|radio)$/i.test(el.type)))) return false;
-  const up = (n) => n.assignedSlot || n.parentNode || n.host;
+// The control around a node (button, link, field), through slot and shadow root; a label stands for its field.
+const CONTROL_OF = `const up = (n) => n.assignedSlot || n.parentElement || (n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null);
+  const CONTROL = 'button, input, select, textarea, a[href], label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [role=option], [contenteditable=""], [contenteditable="true"]';
+  const controlOf = (n) => { for (; n && n.nodeType === 1; n = up(n)) if (n.matches(CONTROL)) return (n.tagName === "LABEL" && n.control) || n; return null; };`;
+
+/**
+ * The control that gets the click (the node itself, without one) if the node at the click point (`this`) gives it to
+ * `el`: it is inside it, through slots and components. `was` is the control that was checked there: a component may
+ * have more than one, and what decorates one may change.
+ */
+export const GETS_CLICK_FN = `function (el, check, was) {
+  if (!el.isConnected || (check && (!(el instanceof HTMLInputElement) || !/^(checkbox|radio)$/i.test(el.type)))) return null;
+  ${CONTROL_OF}
   const node = this.nodeType === 3 ? up(this) : this;
+  const control = controlOf(node) || node;
+  if (was && control !== was) return null;
   if (check) return node === el || el.contains(node) ||
-    (node.closest('label')?.control === el && !node.closest('button,a,input,select,textarea,[role=button]'));
-  for (let n = node; n; n = up(n)) if (n === el) return true;
-  return node.contains(el);
+    (node.closest('label')?.control === el && !node.closest('button,a,input,select,textarea,[role=button]')) ? control : null;
+  for (let n = node; n; n = up(n)) if (n === el) return control;
+  return node.contains(el) ? control : null;
 }`;
 
 /**
@@ -173,15 +188,11 @@ export const DESCRIBE_FN = `function (focus) {
     raw = document.activeElement;
     while (raw && raw.shadowRoot && raw.shadowRoot.activeElement) raw = raw.shadowRoot.activeElement;
   }
-  const up = (n) => n.assignedSlot || n.parentElement || (n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null);
+  ${CONTROL_OF}
   if (raw && raw.nodeType === 3) raw = up(raw);
   if (!raw || raw === document.body || raw === document.documentElement) return null;
-  const CONTROL = 'button, input, select, textarea, a[href], label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [role=option], [contenteditable=""], [contenteditable="true"]';
-  let el = null;
-  for (let n = raw; n && n.nodeType === 1; n = up(n)) if (n.matches(CONTROL)) { el = n; break; }
-  const control = !!el;
-  if (!el) el = raw;
-  if (el.tagName === "LABEL" && el.control) el = el.control;
+  const control = !!controlOf(raw);
+  const el = controlOf(raw) || raw;
   const tag = el.tagName.toLowerCase();
   const type = tag === "input" || tag === "button" ? String(el.type || "").toLowerCase() : "";
   const textual = (e) => e.tagName === "TEXTAREA" || (e.tagName === "INPUT" && !/^(submit|button|image|reset|checkbox|radio|file|hidden|range|color)$/i.test(e.type));

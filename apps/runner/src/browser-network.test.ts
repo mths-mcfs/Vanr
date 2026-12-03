@@ -521,6 +521,23 @@ test.skipIf(!chrome)(
     });
     expect(seen(await act(a, { action: "read" }))).toEqual(two);
     t.off();
+    // The tab closes while it is read, before any of it or at the last check: the read is of the one now in front.
+    for (const step of ["Page.getFrameTree", "Accessibility.getFullAXTree", "Runtime.releaseObjectGroup"]) {
+      await s.cdp.send("Target.createTarget", { url: sites.https("site.test", "/One") });
+      while (s.pages.length < 3 || (await act(a, { action: "tabs" })).title !== "One") await Bun.sleep(20);
+      let closed = false;
+      const w = tap(a, async (method, _code, pass) => {
+        if (method === step && !closed) {
+          closed = true;
+          await s.cdp.send("Target.closeTarget", { targetId: s.pages[s.active].targetId });
+          while (s.pages.length > 2) await Bun.sleep(5);
+        }
+        return pass();
+      });
+      const r = await act(a, { action: "read" }).catch((e) => ({ url: String(e), title: step }));
+      expect([step, closed, ...seen(r)]).toEqual([step, true, ...two]);
+      w.off();
+    }
     // A read that fails, and one canceled after it numbered the page, leave [1] as the agent knows it.
     const label = async () => (await inspect(a, { action: "click", selector: "1" })).element?.label;
     for (const [how, why] of [
@@ -589,6 +606,75 @@ test.skipIf(!chrome)(
       "page_changed: The control is covered or missing; nothing was clicked",
       null,
     ]);
+    t.off();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "a click is of the route, the tab and the control it was checked on",
+  async () => {
+    const a = agent();
+    const frame = `<iframe srcdoc="<button onclick='top.hit = 1'>Go</button>"></iframe>`;
+    sites.page("site.test", "/routes", () =>
+      html(`${frame}${frame}<my-two></my-two><script>
+        document.querySelector("my-two").attachShadow({ mode: "open" }).innerHTML =
+          '<style>:host{display:block;position:relative;width:200px;height:40px} button,i{position:absolute;inset:0;width:200px;height:40px}</style>' +
+          '<button onclick="hit = 2">Pay</button><button id="keep" onclick="hit = 1">Keep<i></i></button>';</script>`),
+    );
+    const at = sites.https("site.test", "/routes");
+    await open(a, at);
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    // What happens right after the click's first (before the mouse moves) or second look at the element.
+    let look = 0;
+    let moves = 0;
+    let then: [number, () => unknown] = [0, () => undefined];
+    const t = tap(a, async (method, code, pass) => {
+      if (method === "Input.dispatchMouseEvent") moves++;
+      const out = await pass();
+      if (code.includes("isSubmit") && ++look === then[0]) await then[1]();
+      return out;
+    });
+    const click = async (selector: string, on: number, what: () => unknown) => {
+      const { fingerprint } = await inspect(a, { action: "click", selector });
+      await t.run("window.hit = 0");
+      [look, moves, then] = [0, 0, [on, what]];
+      const r = await failure(act(a, { action: "click", selector, expect: fingerprint }));
+      then = [0, () => undefined];
+      return [r.split(":")[0], await t.run("hit"), moves];
+    };
+    // Two frames with the page's origin, after the page's two buttons, and the same button: each is at its own route.
+    await t.run("frames[0].location.hash = 'overview'; frames[1].location.hash = 'settings'");
+    await act(a, { action: "read" });
+    const [one, two] = [
+      await inspect(a, { action: "click", selector: "3" }),
+      await inspect(a, { action: "click", selector: "4" }),
+    ];
+    expect([one.url, two.url]).toEqual([`${at}#overview`, `${at}#settings`]);
+    expect(one.fingerprint).not.toBe(two.fingerprint);
+    expect(await click("3", 1, () => undefined)).toEqual(["passed", 1, 3]);
+    expect(await click("3", 1, () => t.run("frames[0].location.hash = 'other'"))).toEqual([
+      "page_changed",
+      0,
+      1,
+    ]);
+    expect(await click("3", 1, () => t.run("location.hash = 'other'"))).toEqual(["page_changed", 0, 1]);
+    // Inside a component with two buttons: what decorates the button may go away, the button may not.
+    const inner = (code: string) =>
+      t.run(`document.querySelector("my-two").shadowRoot.querySelector(${code}`);
+    expect(await click("my-two", 2, () => inner(`"i").remove()`))).toEqual(["passed", 1, 3]);
+    expect(await click("my-two", 2, () => inner(`"#keep").remove()`))).toEqual(["page_changed", 0, 1]);
+    // Another tab comes to the front: no mouse goes to it, nor to the one behind it.
+    await s.cdp.send("Target.createTarget", { url: at });
+    while (s.pages.length < 2 || s.active !== 1) await Bun.sleep(20);
+    for (const on of [1, 2]) {
+      await act(a, { action: "tabs", index: 0 });
+      await act(a, { action: "read" });
+      const front = () => {
+        s.active = 1;
+      };
+      expect([on, ...(await click("3", on, front))]).toEqual([on, "page_changed", 0, on - 1]);
+    }
     t.off();
   },
   60_000,

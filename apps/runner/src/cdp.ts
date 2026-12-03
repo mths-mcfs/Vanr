@@ -105,6 +105,13 @@ interface FrameTree {
 
 const urlOf = ({ url, urlFragment = "" }: FrameTree["frame"]) => url + urlFragment;
 
+/** Chrome's answer about a tab or a frame that closed, or moved on, with the command on the way. */
+const ifClosed = (err: unknown) => {
+  const gone = /^(Session with given id not found|Inspected target navigated or closed)/;
+  if (err instanceof Error && gone.test(err.message)) return null;
+  throw err;
+};
+
 /** A document, by its frame and the CDP session that reaches it. */
 interface At {
   sessionId: string;
@@ -114,6 +121,8 @@ interface At {
 /** A document of the active tab the agent may read: the page or, with `parent`, an iframe under its own origin's rule. */
 interface Doc extends At {
   loaderId: string;
+  /** Where the frame is; `url` is whose rule applies, with the frame's own fragment (a srcdoc has its parent's). */
+  address: string;
   url: string;
   site: SiteVerdict;
   parent: Doc | null;
@@ -1204,11 +1213,11 @@ export class CdpBrowser implements BrowserDriver {
    */
   private async readable(s: Session): Promise<Read> {
     for (let i = 0; i < READ_TRIES; i++) {
-      const root = await this.root(s, policyOf(s));
+      const root = await this.root(s, policyOf(s)).catch(ifClosed);
       const { info, site } = await this.here(s);
       if (site.kind === "blocked")
         return { ...info, text: blockMessage(site.reason, hostOf(info.url), site.category) };
-      if (root.doc.site.kind !== "blocked") {
+      if (root && root.doc.site.kind !== "blocked") {
         const read = async () => ({
           text: await this.eval<string>(s, READ_SCRIPT, root.doc),
           ...(await this.elements(s, root)),
@@ -1272,12 +1281,11 @@ export class CdpBrowser implements BrowserDriver {
         if (Date.now() >= end) return;
         const { id: frameId, loaderId } = kid.tree.frame;
         const at = { sessionId: kid.sessionId, frameId };
-        const url = await within(this.originUrl(s, at, urlOf(kid.tree.frame), parent), left()).catch(
-          () => undefined,
-        );
+        const address = urlOf(kid.tree.frame);
+        const url = await within(this.originUrl(s, at, address, parent), left()).catch(() => undefined);
         const site = url ? siteAccess(policy, url) : null;
         if (!url || !site || site.kind === "blocked") continue;
-        const doc: Doc = { ...at, loaderId, url, site, parent };
+        const doc: Doc = { ...at, loaderId, address, url, site, parent };
         yield doc;
         queue.push({ doc, tree: kid.tree });
       }
@@ -1289,7 +1297,10 @@ export class CdpBrowser implements BrowserDriver {
     const tree = await this.tree(s, top.sessionId);
     const url = urlOf(tree.frame);
     const { loaderId } = tree.frame;
-    return { doc: { ...top, loaderId, url, site: siteAccess(policy, url), parent: null }, tree };
+    return {
+      doc: { ...top, loaderId, address: url, url, site: siteAccess(policy, url), parent: null },
+      tree,
+    };
   }
 
   private async tree(s: Session, sessionId: string): Promise<FrameTree> {
@@ -1298,7 +1309,8 @@ export class CdpBrowser implements BrowserDriver {
 
   /** The frame still shows the document the rule was checked on: what was taken from it since is that document's. */
   private async still(s: Session, doc: Doc): Promise<FrameTree["frame"] | null> {
-    const frames = [await this.tree(s, doc.sessionId)];
+    const tree = await this.tree(s, doc.sessionId).catch(ifClosed);
+    const frames = tree ? [tree] : [];
     for (const { frame, childFrames } of frames) {
       if (frame.id === doc.frameId) return frame.loaderId === doc.loaderId ? frame : null;
       frames.push(...(childFrames ?? []));
@@ -1306,22 +1318,28 @@ export class CdpBrowser implements BrowserDriver {
     return null;
   }
 
-  /** The element is still in the document it was taken from, which is at the same address. */
+  /** The element is still in the document it was taken from; in a frame, its `url` still holds too. */
   private async alive(s: Session, t: Target): Promise<boolean> {
     const here = "function () { return this.isConnected && this.ownerDocument === document; }";
-    const there = await this.call<boolean>(s, t.doc, t.objectId, here).catch(() => false);
-    const frame = there && (await this.still(s, t.doc));
-    return !!frame && (!t.doc.parent || !/^http/i.test(frame.url) || urlOf(frame) === t.doc.url);
+    if (!(await this.call<boolean>(s, t.doc, t.objectId, here).catch(() => false))) return false;
+    for (let doc: Doc | null = t.doc; doc; doc = /^about:/i.test(doc.address) ? doc.parent : null) {
+      const frame = await this.still(s, doc);
+      if (!frame || (t.doc.parent && urlOf(frame) !== doc.address)) return false;
+    }
+    return true;
   }
 
-  /** The URL whose rule applies to an iframe: its own or, for a srcdoc or blank one of the same origin, the parent's. */
+  /**
+   * The URL whose rule applies to an iframe: its own or, for a srcdoc or blank one of the same origin, the parent's
+   * with the iframe's fragment after it.
+   */
   private async originUrl(s: Session, at: At, url: string, parent: Doc): Promise<string | undefined> {
     const http = /^https?:/i.test(url);
     if (!http && !/^about:(srcdoc|blank)/i.test(url)) return undefined;
     const origin = await this.eval<string>(s, "self.origin", at);
     if (http) return origin === new URL(url).origin ? url : undefined;
     return origin !== "null" && origin === (await this.eval<string>(s, "self.origin", parent))
-      ? parent.url
+      ? parent.url + url.replace(/^[^#]*/, "")
       : undefined;
   }
 
@@ -1589,11 +1607,20 @@ export class CdpBrowser implements BrowserDriver {
     const expect = action.expect ?? (await this.describe(s, kind, t)).fingerprint;
     const spot = await this.spot(s, t);
     const { x, y } = spot.tab;
-    const sid = this.page(s).sessionId;
+    let root = t.doc;
+    while (root.parent) root = root.parent;
+    const sid = root.sessionId;
+    const inFront = () => {
+      if (this.top(s).sessionId !== sid)
+        throw new RunnerError("page_changed", "Another tab came to the front; nothing was clicked");
+    };
+    inFront();
     await s.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sid);
-    await this.expectSame(s, { ...action, expect }, kind, t, await this.aimed(s, t, spot, kind));
-    // Once more, now that the check took its time: what is at the point the mouse is about to press.
-    await this.aimed(s, t, spot, kind);
+    const { hit, control } = await this.aimed(s, t, spot, kind);
+    await this.expectSame(s, { ...action, expect }, kind, t, hit);
+    // Once more, now that the check took its time: the point the mouse is about to press is of the same control.
+    await this.aimed(s, t, spot, kind, control);
+    inFront();
     await s.cdp.send(
       "Input.dispatchMouseEvent",
       { type: "mousePressed", x, y, button: "left", clickCount: 1 },
@@ -1607,10 +1634,17 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   /**
-   * The node at the click point, with the page as it is now; it must give the click to the element. An element that
-   * moved a little (a button that lifts under the mouse) is still at the point; one that left it gets no click.
+   * The node at the click point and its control, with the page as it is now; it must give the click to the element.
+   * An element that moved a little (a button that lifts under the mouse) is still at the point; one that left it gets
+   * no click. With `was`, the control that was there before, it must still be that one.
    */
-  private async aimed(s: Session, t: Target, { tab }: Spot, kind: "click" | "check"): Promise<string> {
+  private async aimed(
+    s: Session,
+    t: Target,
+    { tab }: Spot,
+    kind: "click" | "check",
+    was?: string,
+  ): Promise<{ hit: string; control: string }> {
     const now = await this.measure(s, t);
     const at = ({ x, y }: Point) => ({ x: x + tab.x - now.tab.x, y: y + tab.y - now.tab.y });
     const hit = await this.hit(s, t, {
@@ -1619,10 +1653,11 @@ export class CdpBrowser implements BrowserDriver {
       tab,
       through: now.through.map((f) => ({ ...f, point: at(f.point) })),
     });
-    const args = [{ objectId: t.objectId }, { value: kind === "check" }];
-    if (!hit || !(await this.call<boolean>(s, t.doc, hit, GETS_CLICK_FN, args)))
+    const args = [{ objectId: t.objectId }, { value: kind === "check" }, ...(was ? [{ objectId: was }] : [])];
+    const control = hit && (await this.nodeOf(s, t.doc, hit, GETS_CLICK_FN, args));
+    if (!hit || !control)
       throw new RunnerError("page_changed", "The control is covered or missing; nothing was clicked");
-    return hit;
+    return { hit, control };
   }
 
   /** Keys and text go to the focus: if the page moved the focus into an iframe, they do not go. */
@@ -1804,16 +1839,17 @@ export class CdpBrowser implements BrowserDriver {
     const executionContextId = await this.world(s, t.doc);
     const objectId = await this.resolve(s, t.doc, node.backendNodeId, { executionContextId });
     if (!objectId) return undefined;
-    const r = await s.cdp.send<{ result: { objectId?: string } }>(
+    return this.nodeOf(s, t.doc, objectId, SLOTTED_FN, [{ value: spot.own.x }, { value: spot.own.y }]);
+  }
+
+  /** The node a function on another one gives. */
+  private async nodeOf(s: Session, at: At, objectId: string, functionDeclaration: string, args: object[]) {
+    const r = await s.cdp.send<{ result: { objectId?: string }; exceptionDetails?: object }>(
       "Runtime.callFunctionOn",
-      {
-        objectId,
-        functionDeclaration: SLOTTED_FN,
-        arguments: [{ value: spot.own.x }, { value: spot.own.y }],
-      },
-      t.doc.sessionId,
+      { objectId, functionDeclaration, arguments: args },
+      at.sessionId,
     );
-    return r.result.objectId;
+    return r.exceptionDetails ? undefined : r.result.objectId;
   }
 
   /** The node at a point of the viewport the document's session draws. Chrome takes the point of its root document. */

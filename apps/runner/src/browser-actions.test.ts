@@ -659,6 +659,7 @@ test.skipIf(!chrome)(
     // As in a design system: the label is slotted text, and one component sits inside another.
     sites.page("site.test", "/shadow", () =>
       html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Confirmar <span style="display: contents">compra<i hidden>não</i></span></my-go>
+        <my-go>Edit<span style="display: contents; visibility: hidden"> Archived <b style="visibility: visible">now</b></span><i hidden>never<my-go>ever</my-go></i></my-go>
         <button aria-hidden="true">Escondido do leitor</button>
         <script>
           const define = (name, mode, body) => customElements.define(name, class extends HTMLElement {
@@ -700,6 +701,10 @@ test.skipIf(!chrome)(
       tag: "button",
       label: "Confirmar compra",
     });
+    // Hidden text does not make the label; what is shown again inside it does.
+    expect(page.text).toContain('button "Edit now"');
+    const edit = await inspect(a, { action: "click", selector: "my-go + my-go" });
+    expect(edit.element?.label).toBe("Edit now");
     expect(posts).toEqual([]);
     await act(a, { action: "click", selector: buy, expect: r.fingerprint });
     expect(posts).toEqual(["nota=rapido&chave=k3y-Shadow-77"]);
