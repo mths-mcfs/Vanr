@@ -90,6 +90,28 @@ export const act = (a: AgentRef, args: Omit<OpArgs<"browser.act">, "policy">, p 
   browser.handle("browser.act", a, { ...args, policy: p }, send) as Promise<BrowserActResult>;
 export const inspect = (a: AgentRef, args: Omit<OpArgs<"browser.inspect">, "policy">, p = policy()) =>
   browser.handle("browser.inspect", a, { ...args, policy: p }, send) as Promise<BrowserInspectResult>;
+/** Stands between the runner and the agent's Chrome: `step` sees each command, with `pass` to send it. */
+export const tap = (
+  a: AgentRef,
+  step: (method: string, code: string, pass: () => Promise<unknown>) => Promise<unknown>,
+) => {
+  const s = Reflect.get(browser, "sessions").get(a.id);
+  const send = s.cdp.send.bind(s.cdp);
+  s.cdp.send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) =>
+    step(method, String(params.functionDeclaration ?? params.expression ?? ""), () =>
+      send(method, params, sessionId),
+    );
+  const page = s.pages[s.active].sessionId;
+  return {
+    run: (expression: string) =>
+      send("Runtime.evaluate", { expression, returnByValue: true }, page).then(
+        (r: { result: { value: unknown } }) => r.result.value,
+      ),
+    off: () => {
+      s.cdp.send = send;
+    },
+  };
+};
 export const failure = (p: Promise<unknown>) =>
   p.then(
     () => "passed",

@@ -79,6 +79,7 @@ const ELEMENTS_MAX = 300;
 const FRAME_TIMEOUT_MS = 2000;
 const FRAMES_TIMEOUT_MS = 5000;
 const FRAME_SCROLL_TRIES = 10;
+const READ_TRIES = 3;
 
 interface Page {
   targetId: string;
@@ -97,9 +98,11 @@ interface Frame {
 }
 
 interface FrameTree {
-  frame: { id: string; parentId?: string; loaderId: string; url: string };
+  frame: { id: string; parentId?: string; loaderId: string; url: string; urlFragment?: string };
   childFrames?: FrameTree[];
 }
+
+const urlOf = ({ url, urlFragment = "" }: FrameTree["frame"]) => url + urlFragment;
 
 /** A document, by its frame and the CDP session that reaches it. */
 interface At {
@@ -124,6 +127,9 @@ interface Ref extends At {
   backendNodeId: number;
 }
 
+/** A result with the numbers it gives; they only count once the agent gets the result. */
+type Read = BrowserActResult & { refs?: Ref[] };
+
 /** The element of an action, in the runner's isolated world of its document. */
 interface Target {
   doc: Doc;
@@ -142,6 +148,11 @@ interface Spot {
   tab: Point;
   /** The frames of other processes the mouse goes through: each must be what is at the point, in its parent. */
   through: { doc: Doc; point: Point; owner: number }[];
+}
+
+interface Root {
+  doc: Doc;
+  tree: FrameTree;
 }
 
 interface AxNode {
@@ -177,6 +188,7 @@ interface PendingDialog {
 }
 
 let dialogSeq = 0;
+let readSeq = 0;
 
 interface Session {
   agent: AgentRef;
@@ -561,14 +573,16 @@ export class CdpBrowser implements BrowserDriver {
               s.op = null;
             }
           };
-          const r = await underSignal(
+          const { refs, ...r } = await underSignal<Read>(
             s,
             signal,
             this.page(s).sessionId,
             work,
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
-          return await this.forAgent(s, await this.withEvidence(s, r));
+          const out = await this.forAgent(s, await this.withEvidence(s, r));
+          if (refs && !signal?.aborted) s.refs = refs;
+          return out;
         });
         s.lock = run.catch(() => {});
         return run;
@@ -1183,14 +1197,25 @@ export class CdpBrowser implements BrowserDriver {
     return { info, site };
   }
 
-  /** The page text only if the agent may read there. */
-  private async readable(s: Session): Promise<BrowserActResult> {
-    const { info, site } = await this.here(s);
-    if (site.kind === "blocked")
-      return { ...info, text: blockMessage(site.reason, hostOf(info.url), site.category) };
-    const text = await this.eval<string>(s, READ_SCRIPT);
-    const elements = await this.elements(s);
-    return { ...info, text: text + (elements.length ? `\n\nElements:\n${elements.join("\n")}` : "") };
+  /** The page text only if the agent may read there. Address, text and numbers are of one document. */
+  private async readable(s: Session): Promise<Read> {
+    for (let i = 0; i < READ_TRIES; i++) {
+      const root = await this.root(s, policyOf(s));
+      const { info, site } = await this.here(s);
+      if (site.kind === "blocked")
+        return { ...info, text: blockMessage(site.reason, hostOf(info.url), site.category) };
+      if (root.doc.site.kind !== "blocked") {
+        const text = await this.eval<string>(s, READ_SCRIPT, root.doc);
+        const { refs, lines } = await this.elements(s, root);
+        if (this.top(s).sessionId === root.doc.sessionId && (await this.still(s, root.doc)))
+          return { ...info, text: text + (lines.length ? `\n\nElements:\n${lines.join("\n")}` : ""), refs };
+      }
+      await this.settle(s);
+    }
+    throw new RunnerError(
+      "page_changed",
+      "The page kept changing while it was read; call browser_read again",
+    );
   }
 
   // ---- documents and elements ----
@@ -1198,16 +1223,13 @@ export class CdpBrowser implements BrowserDriver {
   /**
    * The documents the agent may read in the active tab: the page first, then the iframes, each under its own
    * origin's rule and only inside a document that passed. An iframe the rule blocks, one whose origin is not
-   * known (a data: URL, a sandboxed srcdoc, an error page) and everything inside them stay out of what the
+   * known (a data: URL, a sandboxed frame, an error page) and everything inside them stay out of what the
    * agent sees and of what it acts on.
    */
-  private async *docs(s: Session, policy: BrowserPolicy): AsyncGenerator<Doc> {
-    const top = this.top(s);
-    const tree = await this.tree(s, top.sessionId);
-    const { loaderId, url } = tree.frame;
-    const page: Doc = { ...top, loaderId, url, site: siteAccess(policy, url), parent: null };
-    yield page;
-    if (page.site.kind === "blocked") return;
+  private async *docs(s: Session, policy: BrowserPolicy, root: Root, end: number): AsyncGenerator<Doc> {
+    if (root.doc.site.kind === "blocked") return;
+    yield root.doc;
+    const left = () => Math.min(FRAME_TIMEOUT_MS, end - Date.now());
     const remote = (
       await Promise.all(
         [...s.frames]
@@ -1215,20 +1237,23 @@ export class CdpBrowser implements BrowserDriver {
           .map(([sessionId]) =>
             within(
               this.tree(s, sessionId).then((t) => ({ sessionId, tree: t })),
-              FRAME_TIMEOUT_MS,
+              left(),
             ).catch(() => undefined),
           ),
       )
     ).filter((r) => r !== undefined);
-    const queue = [{ doc: page, tree }];
+    const queue = [root];
     for (const { doc: parent, tree } of queue)
       for (const kid of [
         ...(tree.childFrames ?? []).map((t) => ({ sessionId: parent.sessionId, tree: t })),
         ...remote.filter((r) => r.tree.frame.parentId === parent.frameId),
       ]) {
-        const { id: frameId, loaderId, url: own } = kid.tree.frame;
+        if (Date.now() >= end) return;
+        const { id: frameId, loaderId } = kid.tree.frame;
         const at = { sessionId: kid.sessionId, frameId };
-        const url = await within(this.originUrl(s, at, own, parent), FRAME_TIMEOUT_MS).catch(() => undefined);
+        const url = await within(this.originUrl(s, at, urlOf(kid.tree.frame), parent), left()).catch(
+          () => undefined,
+        );
         const site = url ? siteAccess(policy, url) : null;
         if (!url || !site || site.kind === "blocked") continue;
         const doc: Doc = { ...at, loaderId, url, site, parent };
@@ -1237,37 +1262,54 @@ export class CdpBrowser implements BrowserDriver {
       }
   }
 
+  /** The active tab's own document, with its frames. */
+  private async root(s: Session, policy: BrowserPolicy): Promise<Root> {
+    const top = this.top(s);
+    const tree = await this.tree(s, top.sessionId);
+    const url = urlOf(tree.frame);
+    const { loaderId } = tree.frame;
+    return { doc: { ...top, loaderId, url, site: siteAccess(policy, url), parent: null }, tree };
+  }
+
   private async tree(s: Session, sessionId: string): Promise<FrameTree> {
     return (await s.cdp.send<{ frameTree: FrameTree }>("Page.getFrameTree", {}, sessionId)).frameTree;
   }
 
   /** The frame still shows the document the rule was checked on: what was taken from it since is that document's. */
-  private async still(s: Session, doc: Doc): Promise<boolean> {
+  private async still(s: Session, doc: Doc): Promise<FrameTree["frame"] | null> {
     const frames = [await this.tree(s, doc.sessionId)];
     for (const { frame, childFrames } of frames) {
-      if (frame.id === doc.frameId) return frame.loaderId === doc.loaderId;
+      if (frame.id === doc.frameId) return frame.loaderId === doc.loaderId ? frame : null;
       frames.push(...(childFrames ?? []));
     }
-    return false;
+    return null;
+  }
+
+  /** The element is still in the document it was taken from, which is at the same address. */
+  private async alive(s: Session, t: Target): Promise<boolean> {
+    const here = "function () { return this.isConnected && this.ownerDocument === document; }";
+    const there = await this.call<boolean>(s, t.doc, t.objectId, here).catch(() => false);
+    const frame = there && (await this.still(s, t.doc));
+    return !!frame && (!t.doc.parent || !/^http/i.test(frame.url) || urlOf(frame) === t.doc.url);
   }
 
   /** The URL whose rule applies to an iframe: its own or, for a srcdoc or blank one of the same origin, the parent's. */
   private async originUrl(s: Session, at: At, url: string, parent: Doc): Promise<string | undefined> {
-    if (/^https?:/i.test(url)) return url;
-    if (!/^about:(srcdoc|blank)/i.test(url)) return undefined;
+    const http = /^https?:/i.test(url);
+    if (!http && !/^about:(srcdoc|blank)/i.test(url)) return undefined;
     const origin = await this.eval<string>(s, "self.origin", at);
+    if (http) return origin === new URL(url).origin ? url : undefined;
     return origin !== "null" && origin === (await this.eval<string>(s, "self.origin", parent))
       ? parent.url
       : undefined;
   }
 
   /** Numbers what the agent can use, document by document, and keeps where each number is. */
-  private async elements(s: Session): Promise<string[]> {
+  private async elements(s: Session, root: Root): Promise<{ refs: Ref[]; lines: string[] }> {
     const refs: Ref[] = [];
     const lines: string[] = [];
-    s.refs = refs;
     const end = Date.now() + FRAMES_TIMEOUT_MS;
-    for await (const doc of this.docs(s, policyOf(s))) {
+    for await (const doc of this.docs(s, policyOf(s), root, end)) {
       const left = ELEMENTS_MAX - refs.length;
       if (left <= 0 || (doc.parent && Date.now() >= end)) break;
       const found = doc.parent
@@ -1283,7 +1325,7 @@ export class CdpBrowser implements BrowserDriver {
         lines.push(`[${refs.length}] ${line}`);
       }
     }
-    return lines;
+    return { refs, lines };
   }
 
   /**
@@ -1319,7 +1361,8 @@ export class CdpBrowser implements BrowserDriver {
     }
     const out: { backendNodeId: number; line: string }[] = [];
     const executionContextId = await this.world(s, doc);
-    const objectGroup = "vanr-read";
+    // Its own: a frame that ran out of time still releases its group, while another frame uses the next one.
+    const objectGroup = `vanr-read-${++readSeq}`;
     try {
       for (let i = 0; i < candidates.length && out.length < max; i += ELEMENTS_MAX) {
         const batch = (
@@ -1345,7 +1388,7 @@ export class CdpBrowser implements BrowserDriver {
     } finally {
       await s.cdp.send("Runtime.releaseObjectGroup", { objectGroup }, doc.sessionId).catch(() => {});
     }
-    return !doc.parent || (await this.still(s, doc)) ? out : [];
+    return (await this.still(s, doc)) ? out : [];
   }
 
   /** The node in the document's isolated world; none if it left the document or is of another one. */
@@ -1366,22 +1409,20 @@ export class CdpBrowser implements BrowserDriver {
    * still lets the agent read it, or a CSS selector of the page.
    */
   private async locate(s: Session, selector: string, policy = policyOf(s)): Promise<Target | null> {
+    const root = await this.root(s, policy);
     const ref = REF.exec(selector.trim());
     if (ref) {
       const at = s.refs[Number(ref[1]) - 1];
       if (!at) return null;
-      for await (const doc of this.docs(s, policy)) {
+      for await (const doc of this.docs(s, policy, root, Date.now() + FRAMES_TIMEOUT_MS)) {
         if (doc.frameId !== at.frameId) continue;
         if (doc.sessionId !== at.sessionId || doc.loaderId !== at.loaderId) return null;
         const executionContextId = await this.world(s, doc);
         const objectId = await this.resolve(s, doc, at.backendNodeId, { executionContextId });
-        if (!objectId) return null;
-        const there = await this.call<boolean>(s, doc, objectId, "function () { return this.isConnected; }");
-        return there && (await this.still(s, doc)) ? { doc, objectId } : null;
+        return objectId && (await this.alive(s, { doc, objectId })) ? { doc, objectId } : null;
       }
       return null;
     }
-    const top = this.top(s);
     const r = await s.cdp.send<{
       result: { objectId?: string };
       exceptionDetails?: { text: string; exception?: { description?: string } };
@@ -1389,22 +1430,19 @@ export class CdpBrowser implements BrowserDriver {
       "Runtime.evaluate",
       {
         expression: `document.querySelector(${JSON.stringify(selector)})`,
-        contextId: await this.world(s, top),
+        contextId: await this.world(s, root.doc),
       },
-      top.sessionId,
+      root.doc.sessionId,
     );
     if (r.exceptionDetails)
       throw new RunnerError(
         "bad_request",
         r.exceptionDetails.exception?.description ?? r.exceptionDetails.text,
       );
-    if (!r.result.objectId) return null;
-    const { url } = this.page(s);
-    const doc: Doc = { ...top, loaderId: "", url, site: siteAccess(policy, url), parent: null };
-    return { doc, objectId: r.result.objectId };
+    return r.result.objectId ? { doc: root.doc, objectId: r.result.objectId } : null;
   }
 
-  private async open(s: Session, url: string): Promise<BrowserActResult> {
+  private async open(s: Session, url: string): Promise<Read> {
     if (!/^https?:\/\//i.test(url)) throw new RunnerError("bad_request", "Only http and https pages");
     const site = siteAccess(policyOf(s), url);
     if (site.kind === "blocked")
@@ -1532,21 +1570,9 @@ export class CdpBrowser implements BrowserDriver {
     const { x, y } = spot.tab;
     const sid = this.page(s).sessionId;
     await s.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sid);
-    const hit = await this.hit(s, t, spot);
-    const gets =
-      hit &&
-      (await this.call<boolean>(s, t.doc, hit, GETS_CLICK_FN, [
-        { objectId: t.objectId },
-        { value: kind === "check" },
-      ]));
-    if (!gets)
-      throw new RunnerError("page_changed", "The control is covered or missing; nothing was clicked");
-    await this.expectSame(s, { ...action, expect }, kind);
-    if (spot.through.length) {
-      const now = (await this.measure(s, t)).tab;
-      if (now.x !== x || now.y !== y)
-        throw new RunnerError("page_changed", "The embedded frame moved; nothing was clicked");
-    }
+    await this.expectSame(s, { ...action, expect }, kind, t, await this.aimed(s, t, spot, kind));
+    // Once more, now that the check took its time: what is at the point the mouse is about to press.
+    await this.aimed(s, t, spot, kind);
     await s.cdp.send(
       "Input.dispatchMouseEvent",
       { type: "mousePressed", x, y, button: "left", clickCount: 1 },
@@ -1557,6 +1583,25 @@ export class CdpBrowser implements BrowserDriver {
       { type: "mouseReleased", x, y, button: "left", clickCount: 1 },
       sid,
     );
+  }
+
+  /**
+   * The node at the click point, with the page as it is now; it must give the click to the element. An element that
+   * moved a little (a button that lifts under the mouse) is still at the point; one that left it gets no click.
+   */
+  private async aimed(s: Session, t: Target, { tab }: Spot, kind: "click" | "check"): Promise<string> {
+    const now = await this.measure(s, t);
+    const at = ({ x, y }: Point) => ({ x: x + tab.x - now.tab.x, y: y + tab.y - now.tab.y });
+    const hit = await this.hit(s, t, {
+      own: at(now.own),
+      drawn: at(now.drawn),
+      tab,
+      through: now.through.map((f) => ({ ...f, point: at(f.point) })),
+    });
+    const args = [{ objectId: t.objectId }, { value: kind === "check" }];
+    if (!hit || !(await this.call<boolean>(s, t.doc, hit, GETS_CLICK_FN, args)))
+      throw new RunnerError("page_changed", "The control is covered or missing; nothing was clicked");
+    return hit;
   }
 
   /** Keys and text go to the focus: if the page moved the focus into an iframe, they do not go. */
@@ -1700,12 +1745,13 @@ export class CdpBrowser implements BrowserDriver {
     s: Session,
     action: InspectAction,
     t: Target | null,
+    hit?: string,
   ): Promise<{ url: string; element: ElementFacts | null; fingerprint: string }> {
     const page = await this.info(s);
     const url = t?.doc.parent ? t.doc.url : page.url;
     const element =
       action === "click" && t
-        ? await this.describeHit(s, t)
+        ? await this.describeHit(s, t, hit)
         : action === "press" || t
           ? await this.call<ElementFacts | null>(s, t?.doc ?? this.top(s), t?.objectId ?? null, DESCRIBE_FN, [
               { value: action === "press" },
@@ -1719,10 +1765,12 @@ export class CdpBrowser implements BrowserDriver {
    * Chrome, which sees inside a shadow root (`querySelector` stops at the component host) and skips what
    * has `pointer-events: none`, like the click. Without the node, no click is approved.
    */
-  private async describeHit(s: Session, t: Target): Promise<ElementFacts | null> {
-    const hit = await this.spot(s, t)
-      .then((spot) => this.hit(s, t, spot))
-      .catch(() => null);
+  private async describeHit(s: Session, t: Target, at?: string): Promise<ElementFacts | null> {
+    const hit =
+      at ??
+      (await this.spot(s, t)
+        .then((spot) => this.hit(s, t, spot))
+        .catch(() => null));
     return hit ? this.call<ElementFacts | null>(s, t.doc, hit, DESCRIBE_FN, [{ value: false }]) : null;
   }
 
@@ -1794,18 +1842,23 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  /** Click, key and upload only happen on the element the server checked (`expect`). */
-  private async expectSame(s: Session, a: OpArgs<"browser.act">, action: InspectAction) {
+  /** Click, key and upload only happen on the element the server checked (`expect`): the one the action holds. */
+  private async expectSame(
+    s: Session,
+    a: OpArgs<"browser.act">,
+    action: InspectAction,
+    t: Target | null,
+    hit?: string,
+  ) {
     if (a.expect === undefined) return;
-    const t = action === "press" || !a.selector ? null : await this.locate(s, a.selector);
-    if ((await this.describe(s, action, t)).fingerprint !== a.expect)
+    if ((t && !(await this.alive(s, t))) || (await this.describe(s, action, t, hit)).fingerprint !== a.expect)
       throw new RunnerError(
         "page_changed",
         "The page or the element changed since it was checked; nothing was done. Call browser_read and try again.",
       );
   }
 
-  private async act(s: Session, a: OpArgs<"browser.act">): Promise<BrowserActResult> {
+  private async act(s: Session, a: OpArgs<"browser.act">): Promise<Read> {
     const need = (v: string | undefined, what: string) => {
       if (!v) throw new RunnerError("bad_request", `${a.action} needs ${what}`);
       return v;
@@ -1866,7 +1919,7 @@ export class CdpBrowser implements BrowserDriver {
         };
       }
       case "click":
-        await this.expectSame(s, a, "click");
+        await this.expectSame(s, a, "click", t);
         await this.click(s, target(), a);
         await sleep(300);
         await this.settle(s, 5000);
@@ -1879,7 +1932,7 @@ export class CdpBrowser implements BrowserDriver {
         await this.typeSecret(s, need(a.name, "a secret name"), t, need(a.selector, "an element"));
         return this.info(s);
       case "select": {
-        await this.expectSame(s, a, "select");
+        await this.expectSame(s, a, "select", t);
         const { doc, objectId } = target();
         const ok = await this.call<boolean>(
           s,
@@ -1895,7 +1948,7 @@ export class CdpBrowser implements BrowserDriver {
         return this.info(s);
       }
       case "check": {
-        await this.expectSame(s, a, "check");
+        await this.expectSame(s, a, "check", t);
         const { doc, objectId } = target();
         // Only a checkbox and a radio: on another element the click here would bypass the click
         // check (a purchase button marked as a "checkbox").
@@ -1914,7 +1967,7 @@ export class CdpBrowser implements BrowserDriver {
         return this.info(s);
       }
       case "press":
-        await this.expectSame(s, a, "press");
+        await this.expectSame(s, a, "press", null);
         await this.press(s, need(a.key, "a key"));
         await sleep(200);
         await this.settle(s, 5000);
@@ -1952,7 +2005,7 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "upload": {
         const path = need(upload ?? undefined, "a file path");
-        await this.expectSame(s, a, "upload");
+        await this.expectSame(s, a, "upload", t);
         await s.cdp.send("DOM.setFileInputFiles", { files: [path], objectId: target().objectId }, sid);
         return this.info(s);
       }

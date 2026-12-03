@@ -658,12 +658,13 @@ test.skipIf(!chrome)(
     });
     // As in a design system: the label is slotted text, and one component sits inside another.
     sites.page("site.test", "/shadow", () =>
-      html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed>
+      html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Pagar</my-go>
         <button aria-hidden="true">Escondido do leitor</button>
         <script>
           const define = (name, mode, body) => customElements.define(name, class extends HTMLElement {
             connectedCallback() { this.attachShadow({ mode }).innerHTML = body; } });
           define('my-switch', 'open', '<div role="switch" tabindex="0" aria-label="Avisos" style="width:40px;height:20px" onclick="document.title=\\'ligado\\'"></div>');
+          define('my-go', 'open', '<button><slot></slot></button>');
           define('my-closed', 'closed', '<button>Fechado</button>');
           define('my-form', 'open', '<form method="post" action="/comprar"><input name="nota" placeholder="Nota"><input name="chave" placeholder="Chave"><my-switch></my-switch><button><slot></slot></button></form>');
         </script>`),
@@ -694,8 +695,11 @@ test.skipIf(!chrome)(
     const r = await inspect(a, { action: "click", selector: buy });
     expect(r.element).toMatchObject({ tag: "button", label: "Comprar agora", submits: true });
     expect(consequenceOf(r.element, "click")).toBe("purchase");
-    // The component by its selector: the click lands on the same button, through the slotted text.
-    expect((await inspect(a, { action: "click", selector: "my-form" })).allowed).toBe(true);
+    // A component by its selector: the click lands on the button inside it, through the slotted text.
+    expect((await inspect(a, { action: "click", selector: "my-go" })).element).toMatchObject({
+      tag: "button",
+      label: "Pagar",
+    });
     expect(posts).toEqual([]);
     await act(a, { action: "click", selector: buy, expect: r.fingerprint });
     expect(posts).toEqual(["nota=rapido&chave=k3y-Shadow-77"]);
@@ -719,6 +723,9 @@ test.skipIf(!chrome)(
         <textarea class="m" id="area">tok-AREA-1234</textarea>
         <div class="m" contenteditable="true" id="rich">tok-RICH-1234</div>
         <input type="password" id="pw" value="tok-PASS-1234">
+        <my-mask>tok-SLOT-1234</my-mask><my-mask style="font-size:0">tok-GONE-1234</my-mask>
+        <script>document.querySelectorAll('my-mask').forEach((e, i) => { e.attachShadow({ mode: 'open' }).innerHTML =
+          '<button id="m' + i + '" style="width:90px;height:30px"><slot class="s" style="-webkit-text-security:disc' + (i ? ';display:none' : '') + '"></slot></button>'; })</script>
         <div id="around" style="width:900px"><textarea class="m" style="width:90px">tok-AROUND-1234</textarea></div>`),
     );
     secrets = [{ name: "TOKEN", target: "env", browser: binding(["site.test"]), value: typed }];
@@ -737,7 +744,7 @@ test.skipIf(!chrome)(
     expect(read.text).toContain('text "API token" (secret)');
     expect(read.text).toContain('textarea "area" (secret)');
     const count = read.text?.match(/^\[\d+\]/gm)?.length ?? 0;
-    expect(count).toBe(9);
+    expect(count).toBe(11);
     for (let n = 1; n <= count; n++)
       for (const action of ["click", "check", "select", "upload"] as const) {
         const r = await inspect(a, { action, selector: String(n) });

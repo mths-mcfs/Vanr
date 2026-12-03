@@ -53,15 +53,16 @@ const CONTROLS =
   "a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=checkbox],[role=tab],[role=menuitem],[contenteditable=''],[contenteditable=true],summary";
 
 // The text of an element with what its slots and open components show, which innerText leaves out, and without
-// what is typed in the fields inside it.
-const SHOWN_TEXT = `const shown = (n) => {
-    if (n.nodeType === 3) return getComputedStyle(n.parentElement || n.getRootNode().host).webkitTextSecurity === "none" ? n.data : "";
-    if (n.nodeType !== 1 || /^(TEXTAREA|SELECT)$/.test(n.tagName)) return "";
+// what is typed in the fields inside it. `all` takes the hidden text too. Masked text (the slot masks it, not the
+// parent it was written in) comes out as dots, like innerText's.
+const SHOWN_TEXT = `const shown = (n, all) => {
+    if (n.nodeType === 3) return getComputedStyle(n.assignedSlot || n.parentElement || n.getRootNode().host).webkitTextSecurity === "none" ? n.data : n.data.replace(/\\S/g, "•");
+    if (n.nodeType !== 1 || /^(TEXTAREA|SELECT)$/.test(n.tagName) || (all && n.isContentEditable)) return "";
     const slotted = n.tagName === "SLOT" ? n.assignedNodes() : [];
     const parts = n.shadowRoot ? n.shadowRoot.childNodes : slotted.length ? slotted : null;
-    if (!parts && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
+    if (!all && !parts && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
       return n.getClientRects().length || n.tagName === "SLOT" ? n.innerText || "" : "";
-    return Array.from(parts || n.childNodes, shown).join(" ");
+    return Array.from(parts || n.childNodes, (c) => shown(c, all)).join(" ");
   };`;
 
 /**
@@ -189,7 +190,7 @@ export const DESCRIBE_FN = `function (focus) {
   const labelOf = (e) => (e.labels && e.labels[0] ? e.labels[0].innerText : "");
   const own = tag === "input" ? (editable ? el.placeholder || el.name : labelOf(el) || el.value || el.alt)
     : tag === "select" ? labelOf(el) || el.name
-    : editable ? "" : shown(el).trim() || (el.querySelector("textarea, [contenteditable]") ? "" : el.textContent);
+    : editable ? "" : shown(el).trim() || shown(el, true);
   const label = squash(el.getAttribute("aria-label") || own || el.title);
   const a = el.closest("a[href]");
   const isSubmit = (b) => (b.tagName === "BUTTON" && b.type === "submit") || (b.tagName === "INPUT" && (b.type === "submit" || b.type === "image"));

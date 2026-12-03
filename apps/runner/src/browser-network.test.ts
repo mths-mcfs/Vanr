@@ -15,6 +15,7 @@ import {
   policy,
   send,
   sites,
+  tap,
   useGuardBrowser,
 } from "./testing/browser-guard";
 
@@ -302,8 +303,10 @@ test.skipIf(!chrome)(
         ${frame(sites.https("other.test", "/frame"))}${frame(sites.https("other.test", "/nest"))}
         ${frame(sites.https("in.site.test", "/frame"))}${frame(sites.https("www.itau.com.br", "/frame"))}
         ${frame("data:text/html,<button>In-data</button>")}
-        <iframe sandbox="allow-scripts" srcdoc="<button>In-sandbox</button>"></iframe>`),
+        <iframe sandbox="allow-scripts" srcdoc="<button>In-sandbox</button>"></iframe>
+        <iframe sandbox="" src="${sites.https("frame.test", "/boxed")}"></iframe>`),
     );
+    sites.page("frame.test", "/boxed", () => html("<button>In-boxed</button>"));
     await open(a, sites.https("site.test", "/frames"), strict);
     let text = "";
     const number = (line: string, nth = 0) => {
@@ -318,7 +321,7 @@ test.skipIf(!chrome)(
     const names = [...text.matchAll(/button "In-([^"]+)"/g)].map((m) => m[1]);
     expect(names.toSorted()).toEqual(["frame.test", "read.test", "site.test", "site.test", "srcdoc"]);
     expect(text).toContain(`In the embedded frame https://frame.test:${sites.tlsPort}:`);
-    for (const denied of ["other.test", "in.site.test", "itau", "In-data", "In-sandbox"])
+    for (const denied of ["other.test", "in.site.test", "itau", "In-data", "In-sandbox", "In-boxed"])
       expect(text).not.toContain(denied);
 
     // Each allowed frame: another process, one inside another, the page's own process and a srcdoc.
@@ -406,7 +409,6 @@ test.skipIf(!chrome)(
     const r = await inspect(a, { action: "click", selector: n });
     expect(r.element?.label).toBe("Ir");
     const s = Reflect.get(browser, "sessions").get(a.id);
-    const arrived = async () => (await act(a, { action: "read" })).text?.includes("other.test");
     const refs = s.refs;
     await s.cdp.send(
       "Runtime.evaluate",
@@ -415,7 +417,10 @@ test.skipIf(!chrome)(
       },
       s.pages[0].sessionId,
     );
-    while (!(await arrived())) await Bun.sleep(50);
+    let text = "";
+    for (let i = 0; i < 100 && !text.includes("other.test"); i++)
+      text = (await act(a, { action: "read" })).text ?? "";
+    expect(text).toContain("other.test");
     // The worst case of a number from before: in the new process, its node's id is the same button's.
     s.refs = refs.map((old: object, i: number) => ({ ...old, backendNodeId: s.refs[i].backendNodeId }));
     expect(await failure(act(a, { action: "click", selector: n, expect: r.fingerprint }))).toStartWith(
@@ -426,6 +431,137 @@ test.skipIf(!chrome)(
     // The same frame, in the open: the click goes to the button of that number.
     await act(a, { action: "click", selector: await first("") });
     expect(clicks).toEqual(["frame.test"]);
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "a read gives address, text and numbers of one document, and only a read that got to the agent changes the numbers",
+  async () => {
+    const a = agent();
+    for (const n of ["One", "Two"])
+      sites.page("site.test", `/${n}`, () => html(`${n}<button>B-${n}</button>`));
+    await open(a, sites.https("site.test", "/One"));
+    // The page moves on between its text and its controls.
+    let moved = false;
+    const t = tap(a, async (method, _code, pass) => {
+      if (method === "Accessibility.getFullAXTree" && !moved) {
+        moved = true;
+        await t.run("location.href = '/Two'");
+        while ((await t.run("location.pathname + document.readyState").catch(() => "")) !== "/Twocomplete")
+          await Bun.sleep(20);
+      }
+      return pass();
+    });
+    const r = await act(a, { action: "read" });
+    t.off();
+    expect([r.url, r.text]).toEqual([
+      sites.https("site.test", "/Two"),
+      'Two\nB-Two\n\nElements:\n[1] button "B-Two"'.replace("\nB-", "B-"),
+    ]);
+    // A read that fails, and one canceled after it numbered the page, leave [1] as the agent knows it.
+    const label = async () => (await inspect(a, { action: "click", selector: "1" })).element?.label;
+    for (const how of ["fails", "canceled"]) {
+      const c = new AbortController();
+      const u = tap(a, async (method, _code, pass) => {
+        if (method === "Accessibility.getFullAXTree" && how === "fails") throw new Error("no tree");
+        const out = await pass();
+        if (method === "Runtime.releaseObjectGroup") c.abort();
+        return out;
+      });
+      await u.run("document.body.insertAdjacentHTML('afterbegin', '<button>New</button>')");
+      const read = browser.handle("browser.act", a, { action: "read", policy: policy() }, send, c.signal);
+      expect(await failure(read)).not.toBe("passed");
+      u.off();
+      expect([how, await label()]).toEqual([how, "B-Two"]);
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "the action holds the element it checked, and presses only what is at the point at that moment",
+  async () => {
+    const a = agent();
+    const pick = (v: string) => `<select aria-label="${v}"><option>a<option>b</select>`;
+    sites.page("site.test", "/panel", () =>
+      html(`<body style="margin:0"><button style="width:90px;height:30px" onclick="top.hit = 1">Go</button>`),
+    );
+    sites.page("site.test", "/hold", () =>
+      html(
+        `${pick("Pay")}${pick("Color")}<button style="position:absolute;top:200px;left:0;width:300px;height:99px" onclick="hit = 2">Under</button>
+        <iframe src="/panel#preferences" style="position:absolute;top:200px;left:0"></iframe>`,
+      ),
+    );
+    const page = await open(a, sites.https("site.test", "/hold"));
+    const swap = "for (const e of document.querySelectorAll('select')) e.id = e.id ? '' : 'x'";
+    let after = (_code: string): Promise<unknown> | undefined => undefined;
+    const t = tap(a, async (_method, code, pass) => {
+      const out = await pass();
+      await after(code);
+      return out;
+    });
+    // `#x` is Color when checked, Pay when the action takes it and Color again when it compares.
+    await t.run("document.querySelectorAll('select')[1].id = 'x'");
+    const color = await inspect(a, { action: "select", selector: "#x" });
+    await t.run(swap);
+    after = (code) => (code.includes('querySelector("#x")') ? t.run(swap) : undefined);
+    const select = act(a, { action: "select", selector: "#x", text: "b", expect: color.fingerprint });
+    expect(await failure(select)).toStartWith("page_changed:");
+    expect(await t.run("[...document.querySelectorAll('select')].map((e) => e.value).join()")).toBe("a,a");
+    after = () => undefined;
+    // A frame of the page's own process goes away while the button in it is compared.
+    const go = /\[(\d+)\] button "Go"/.exec(page.text ?? "")?.[1];
+    const r = await inspect(a, { action: "click", selector: go });
+    expect(r.url).toBe(sites.https("site.test", "/panel#preferences"));
+    let described = 0;
+    after = (code) =>
+      code.includes("isSubmit") && ++described === 2
+        ? t.run("document.querySelector('iframe').style.left = '400px'")
+        : undefined;
+    const click = act(a, { action: "click", selector: go, expect: r.fingerprint });
+    expect([await failure(click), await t.run("window.hit ?? null")]).toEqual([
+      "page_changed: The control is covered or missing; nothing was clicked",
+      null,
+    ]);
+    t.off();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "frames that do not answer cost the read neither the page's controls nor another frame's",
+  async () => {
+    const a = agent();
+    const frames = ["slow", "well"]
+      .map((n) => `<iframe srcdoc="<button>In-${n}</button>"></iframe>`)
+      .join("");
+    sites.page("site.test", "/late", () =>
+      html(`<button>Main</button>${frames}${"<iframe></iframe>".repeat(4)}`),
+    );
+    await open(a, sites.https("site.test", "/late"));
+    // The first frame's list waits until the second one has its nodes, and then gives its own back.
+    let lists = 0;
+    const held = Promise.withResolvers<void>();
+    const given = Promise.withResolvers<void>();
+    const t = tap(a, async (method, code, pass) => {
+      const list = code.startsWith("function (roles") ? ++lists : 0;
+      if (list === 2) await held.promise;
+      if (list === 3) {
+        held.resolve();
+        await given.promise;
+      }
+      const out = await pass();
+      if (method === "Runtime.releaseObjectGroup" && lists === 3) given.resolve();
+      return out;
+    });
+    expect((await act(a, { action: "read" })).text).toContain('button "In-well"');
+    t.off();
+    const u = tap(a, (_method, code, pass) => (code === "self.origin" ? new Promise(() => {}) : pass()));
+    const started = Date.now();
+    expect((await act(a, { action: "read" })).text).toContain('button "Main"');
+    expect(Date.now() - started).toBeLessThan(8000);
+    u.off();
   },
   60_000,
 );
