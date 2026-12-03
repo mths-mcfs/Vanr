@@ -8,7 +8,19 @@ import type {
   NotificationSettings,
   NotificationTab,
 } from "@vanr/contract";
-import { Button, Callout, Checkbox, Chip, Field, Input, Select, SelectItem, Surface, Switch } from "@vanr/ui";
+import {
+  Button,
+  Callout,
+  Checkbox,
+  Chip,
+  Field,
+  Icon,
+  Input,
+  Select,
+  SelectItem,
+  Surface,
+  Switch,
+} from "@vanr/ui";
 import { Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
@@ -418,7 +430,7 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
                 <Button
                   size="sm"
                   variant="ghost"
-                  icon={<Trash2 aria-hidden="true" />}
+                  icon={<Icon icon={Trash2} size="sm" />}
                   aria-label={t("prefs.ruleRemove", { n: index + 1 })}
                   onClick={() => set({ rules: s.rules.filter((_, at) => at !== index) })}
                 />
@@ -429,7 +441,7 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
         <div>
           <Button
             size="sm"
-            icon={<Plus aria-hidden="true" />}
+            icon={<Icon icon={Plus} size="sm" />}
             disabled={s.rules.length >= MAX_RULES}
             onClick={() => set({ rules: [...s.rules, { id: crypto.randomUUID().slice(0, 12), tab: "fyi" }] })}
           >

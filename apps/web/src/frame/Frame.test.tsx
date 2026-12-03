@@ -420,48 +420,160 @@ describe("the sidebar on a wide screen", () => {
 });
 
 describe("the home of a workspace", () => {
-  test("a budget event refreshes the percentage shown on home", async () => {
+  const cards = async () =>
+    within(await screen.findByRole("list", { name: "Where things stand" }))
+      .getAllByRole("listitem")
+      .map((card) => card.textContent);
+  const approvals = () => screen.getByRole("region", { name: "Pending approvals" });
+  const activity = () => screen.getByRole("region", { name: "Recent activity" });
+  /** A server whose overview answers what `change` makes of it. */
+  const withOverview = (change: (overview: Record<string, unknown>) => Record<string, unknown>) => {
     const server = newServer();
-    let budgetSpentPct = 38;
     const fetch = server.fetch.bind(server);
     server.fetch = (jar) => {
       const send = fetch(jar);
       return async (url, init) => {
         const response = await send(url, init);
         return url.endsWith("/overview") && response.ok
-          ? Response.json({ ...(await response.json()), budgetSpentPct })
+          ? Response.json(change(await response.json()))
           : response;
       };
     };
+    return server;
+  };
+
+  test("a budget event refreshes the share on the budget card", async () => {
+    let budgetSpentPct = 38;
+    const server = withOverview((overview) => ({ ...overview, budgetSpentPct }));
     const app = await open(HOME, { server });
-    await screen.findByText(/38% of this month's agent budget/);
-    budgetSpentPct = 95;
+    expect((await cards())[0]).toContain("38%");
+    budgetSpentPct = 112.4;
     await act(async () =>
       app.server.emit("workspace_birchwood", {
         type: "budget.threshold_reached",
         agentId: "agt_scout",
-        spentUsd: 95,
+        spentUsd: 112.4,
         budgetUsd: 100,
       }),
     );
-    await screen.findByText(/95% of this month's agent budget/);
+    await waitFor(async () => expect((await cards())[0]).toContain("112%"));
   });
 
-  test("says who works here, who is working and what waits, in sentences", async () => {
+  test("says who works here and what waits, with a card for the budget, the decisions and the runs", async () => {
     await open();
     expect(
       await screen.findByText(
-        "4 people and 3 agents work here. Scout and Ledger are at work. 2 approvals are waiting for you. 38% of this month's agent budget is spent.",
+        "4 people and 3 agents work here. Scout and Ledger are at work. 2 approvals are waiting for you.",
       ),
     ).toBeDefined();
-    expect(screen.queryByRole("heading", { level: 2, name: "First steps" })).toBeNull();
+    expect(await cards()).toEqual([
+      "Agent budget38% of this month's budget spentSee usage",
+      "Waiting for your decision2 requestsSee approvals",
+      "Running now2 runs",
+    ]);
+    expect(screen.queryByRole("heading", { level: 2, name: "First steps" }) === null).toBe(true);
   });
 
-  test("a member without the right to see usage is not told the budget", async () => {
-    await open(HOME, { signedInAs: "usr_iris" });
+  test("a member without the right to see usage has no budget card, whatever the server answers", async () => {
+    const server = withOverview((overview) => ({ ...overview, budgetSpentPct: 38 }));
+    const app = await open(HOME, { server, signedInAs: "usr_iris" });
     expect(
       await screen.findByText("4 people and 3 agents work here. Scout and Ledger are at work."),
     ).toBeDefined();
+    expect(await cards()).toEqual([
+      "Waiting for your decision0 requestsNothing to decide",
+      "Running now2 runs",
+    ]);
+    expect(screen.getByRole("main").textContent).not.toContain("38%");
+    expect(calls(app, "getUsage")).toBe(0);
+  });
+
+  test("only the requests this person decides are listed, not the ones they may read", async () => {
+    const app = await open(HOME, { signedInAs: "usr_iris" });
+    await within(await screen.findByRole("main")).findByText("Nothing is waiting for your approval.");
+    expect(screen.queryByRole("article") === null).toBe(true);
+    // The server did answer some.
+    const answered = await app.runtime.api.client.api.listApprovals({
+      workspaceId: "workspace_birchwood",
+      query: { status: "pending" },
+    });
+    expect(answered.map((approval) => approval.decidable)).toEqual([false, false]);
+  });
+
+  test("approving one takes it off the list and the count, and the focus stays in the list", async () => {
+    const server = withOverview((overview) => ({
+      ...overview,
+      myApprovalQueue: server.control.approvals.filter(({ approval }) => approval.status === "pending")
+        .length,
+    }));
+    // The invoices are asked for by one of Ana's agents too.
+    for (const { approval } of server.control.approvals) approval.agentId = "agt_scout";
+    const app = await open(HOME, { server });
+    // The one that runs out first is first.
+    const listed = async () =>
+      (await within(approvals()).findAllByRole("article")).map((card) => card.getAttribute("aria-label"));
+    expect(await listed()).toEqual(["Email the October invoices", "Post in #print-queue"]);
+    const card = within(approvals()).getByRole("article", { name: "Post in #print-queue" });
+    await app.user.click(within(card).getByRole("button", { name: "Let it send" }));
+    await waitFor(async () => expect(await listed()).toEqual(["Email the October invoices"]));
+    await waitFor(async () => expect((await cards())[1]).toContain("1 request"));
+    expect(within(sidebar()).getByRole("link", { name: "Approvals, 1 waiting" })).toBeDefined();
+    expect(document.activeElement?.textContent).toBe("Pending approvals");
+  });
+
+  test("a long queue shows five requests and how many more there are", async () => {
+    const server = newServer();
+    const [first] = server.control.approvals;
+    if (first === undefined) throw new Error("the fake server has no approval");
+    server.control.approvals = Array.from({ length: 7 }, (_, index) => ({
+      ...first,
+      approval: { ...first.approval, id: `apr_${index}` },
+    }));
+    await open(HOME, { server });
+    await waitFor(() => expect(within(approvals()).getAllByRole("article")).toHaveLength(5));
+    expect(within(approvals()).getByRole("link", { name: "2 more approvals" }).getAttribute("href")).toBe(
+      `${HOME}/approvals`,
+    );
+  });
+
+  test("the latest runs are listed, and one opens in the run panel", async () => {
+    const app = await open();
+    const rows = await within(await screen.findByRole("region", { name: "Recent activity" })).findAllByRole(
+      "button",
+    );
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Scout Summarized the print queueDone"),
+      expect.stringContaining("Scout Checked the paper stockFailed"),
+    ]);
+    expect(app.server.calls.find((call) => call.method === "listRuns")?.params.limit).toBe("8");
+    await app.user.click(rows[0] as HTMLElement);
+    expect(await screen.findByRole("dialog", { name: "Run" })).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "getRun")?.params.runId).toBe("run_scout_1");
+  });
+
+  test("losing a channel drops what its runs were asked for at once", async () => {
+    const app = await open();
+    await within(activity()).findByText(/Summarized the print queue/);
+    await waitFor(() => expect(app.server.openSockets()[0]?.channels).toContain("ch_general"));
+    const late = app.server.delay("listRuns");
+    await act(async () => app.server.dropFromChannel("usr_ana", "ch_general"));
+    await waitFor(() =>
+      expect(within(activity()).queryByText(/Summarized the print queue/) === null).toBe(true),
+    );
+    await act(async () => late.release());
+  });
+
+  test("a failure in the approvals or the activity leaves the rest of the page", async () => {
+    const server = newServer();
+    server.force("listApprovals", { kind: "error", status: 403, code: "forbidden" });
+    server.force("listRuns", { kind: "error", status: 403, code: "forbidden" });
+    const app = await open(HOME, { server });
+    for (const part of [approvals, activity]) {
+      const alert = await within(part()).findByRole("alert");
+      await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    }
+    expect(await within(approvals()).findAllByRole("article")).toHaveLength(1);
+    expect(await within(activity()).findAllByRole("listitem")).toHaveLength(2);
   });
 
   test("a failure to load says so and can be retried", async () => {

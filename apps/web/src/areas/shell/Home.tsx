@@ -1,15 +1,38 @@
-import { useApiQuery } from "@vanr/client/react";
-import { can } from "@vanr/contract";
+// The start of a workspace: who works here, then what the month's budget, the person's decisions and the
+// running agents come to, the requests only this person can settle, and what the agents did lately. A
+// workspace that is still just its creator also gets the first steps.
+import { useQueryClient } from "@tanstack/react-query";
+import { prefixKey, useApiQuery, useRealtime, useVanrClient } from "@vanr/client/react";
+import { type Agent, can, type RunStatus, type WorkingRun, type WorkspaceOverview } from "@vanr/contract";
+import { AgentSigil, StatusBadge, Surface, type WorkStatus } from "@vanr/ui";
+import { type ReactNode, useEffect, useMemo, useRef } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { agentsAtWork } from "../../frame/at-work.ts";
+import { useFrameLayout } from "../../frame/hooks.ts";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
+import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { onChannelLost } from "../../realtime/react.tsx";
 import { useSession } from "../../session/react.tsx";
+import { ApprovalCard, useDirectory, useMe } from "../control/cards.ts";
+import { SectionError, SectionLoading } from "./settings/shared.tsx";
 
-/**
- * The start of a workspace, in sentences: who works here, who is working now and what waits for
- * you. A workspace that is still just its creator also gets the first steps.
- */
+/** How many requests show before the rest is a link to the approvals page. */
+const APPROVALS_SHOWN = 5;
+const RUNS_SHOWN = 8;
+/** A run in a channel this browser does not follow announces itself to no one here: it is asked for. */
+const RUNS_REFRESH_MS = 15_000;
+
+const RUN_STATUS: Record<RunStatus, WorkStatus> = {
+  queued: "running",
+  running: "running",
+  paused_for_approval: "awaiting-approval",
+  paused_for_input: "awaiting-reply",
+  done: "done",
+  failed: "failed",
+  canceled: "paused",
+};
+
 export function HomeScreen() {
   const t = useMessages("shell");
   const { locale } = useLocale();
@@ -30,32 +53,29 @@ export function HomeScreen() {
   const names = new Intl.ListFormat(locale, { type: "conjunction" }).format(
     working.map((agent) => agent.name),
   );
-  const { people, agents: agentCount, myApprovalQueue, budgetSpentPct } = overview.data;
+  const { people, agents: agentCount, myApprovalQueue } = overview.data;
   const justStarted = people <= 1 || agentCount === 0;
-  const seesBudget =
-    workspace !== undefined &&
-    can(workspace.role, "view_usage") &&
-    budgetSpentPct !== null &&
-    budgetSpentPct > 0;
 
   return (
-    <div className="page">
-      <h1 className="page__title">{workspace?.name}</h1>
-      <p className="page__lead">
-        {t("home.census", {
-          people: t("home.people", { count: people }),
-          agents: t("home.agents", { count: agentCount }),
-        })}{" "}
-        {working.length === 0 ? t("home.idle") : t("home.working", { count: working.length, names })}
-        {myApprovalQueue > 0 && <> {t("home.approvals", { count: myApprovalQueue })}</>}
-        {seesBudget && <> {t("home.budget", { percent: Math.round(budgetSpentPct) })}</>}
-      </p>
+    <div className="page home">
+      <div className="home__head">
+        <h1 className="page__title">{workspace?.name}</h1>
+        <p className="page__lead">
+          {t("home.census", {
+            people: t("home.people", { count: people }),
+            agents: t("home.agents", { count: agentCount }),
+          })}{" "}
+          {working.length === 0 ? t("home.idle") : t("home.working", { count: working.length, names })}
+          {myApprovalQueue > 0 && <> {t("home.approvals", { count: myApprovalQueue })}</>}
+        </p>
+      </div>
+      <StatusCards workspaceId={workspaceId} overview={overview.data} runs={runs.data} working={working} />
       {justStarted && (
         <section className="page__section" aria-labelledby="home-start">
           <h2 className="page__heading" id="home-start">
             {t("home.start.title")}
           </h2>
-          <ul className="page__steps">
+          <ul className="home__steps">
             <li>
               <AppLink className="app-link" route="agentNew" params={{ workspaceId }}>
                 {t("home.start.agent")}
@@ -71,6 +91,242 @@ export function HomeScreen() {
           </ul>
         </section>
       )}
+      {/* Without agents nobody asks for anything and nothing runs: the first steps say what to do. */}
+      {(agentCount > 0 || myApprovalQueue > 0) && (
+        <WaitingApprovals key={workspaceId} workspaceId={workspaceId} />
+      )}
+      {agentCount > 0 && <RecentActivity workspaceId={workspaceId} />}
     </div>
+  );
+}
+
+function StatusCards({
+  workspaceId,
+  overview,
+  runs,
+  working,
+}: {
+  workspaceId: string;
+  overview: WorkspaceOverview;
+  runs: readonly WorkingRun[];
+  working: readonly Agent[];
+}) {
+  const t = useMessages("shell");
+  const { locale } = useLocale();
+  const { role } = useMe(workspaceId);
+  const number = new Intl.NumberFormat(locale);
+  const { budgetSpentPct, myApprovalQueue } = overview;
+  return (
+    <ul className="home__cards" aria-label={t("home.cards")}>
+      {can(role, "view_usage") && budgetSpentPct !== null && (
+        <StatusCard
+          label={t("home.budget.label")}
+          value={t("home.budget.value", { percent: number.format(Math.round(budgetSpentPct)) })}
+          unit={t("home.budget.unit")}
+        >
+          <span className="home__meter" aria-hidden="true">
+            <span style={{ inlineSize: `${Math.min(100, Math.max(0, budgetSpentPct))}%` }} />
+          </span>
+          <AppLink className="app-link" route="settings" params={{ workspaceId, section: "usage" }}>
+            {t("home.budget.link")}
+          </AppLink>
+        </StatusCard>
+      )}
+      <StatusCard
+        label={t("home.decisions.label")}
+        value={number.format(myApprovalQueue)}
+        unit={t("home.decisions.unit", { count: myApprovalQueue })}
+        decision={myApprovalQueue > 0}
+      >
+        {myApprovalQueue === 0 ? (
+          <span>{t("home.decisions.none")}</span>
+        ) : (
+          <AppLink className="app-link" route="approvals" params={{ workspaceId }}>
+            {t("home.decisions.link")}
+          </AppLink>
+        )}
+      </StatusCard>
+      <StatusCard
+        label={t("home.runs.label")}
+        value={number.format(runs.length)}
+        unit={t("home.runs.unit", { count: runs.length })}
+      >
+        {working.length === 0 ? (
+          <span>{t("home.runs.none")}</span>
+        ) : (
+          <span className="home__faces" aria-hidden="true">
+            {working.slice(0, 6).map((agent) => (
+              <AgentSigil key={agent.id} agentId={agent.id} name="" size="sm" working />
+            ))}
+          </span>
+        )}
+      </StatusCard>
+    </ul>
+  );
+}
+
+function StatusCard({
+  label,
+  value,
+  unit,
+  decision = false,
+  children,
+}: {
+  label: string;
+  value: string;
+  unit: string;
+  /** Something here waits for the person to decide. */
+  decision?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <Surface as="li" className="home__card">
+      <p className="home__card-label">
+        {label}
+        {decision && <span className="side__decision" aria-hidden="true" />}
+      </p>
+      <p className="home__card-value">
+        <strong>{value}</strong> <span>{unit}</span>
+      </p>
+      <div className="home__card-foot">{children}</div>
+    </Surface>
+  );
+}
+
+/** The requests the server lets this person decide. The list also answers others they may only read. */
+function WaitingApprovals({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("shell");
+  const me = useMe(workspaceId);
+  const directory = useDirectory(workspaceId);
+  const approvals = useApiQuery("listApprovals", { workspaceId, query: { status: "pending" } });
+  const channels = useApiQuery("listChannels", { workspaceId });
+  const readable = useMemo(
+    () => new Set((channels.data ?? []).map((channel) => channel.id)),
+    [channels.data],
+  );
+  // The one that runs out first comes first, and a new one never pushes the others down as one is decided.
+  const waiting = useMemo(
+    () =>
+      (approvals.data ?? [])
+        .filter((approval) => approval.decidable)
+        .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt)),
+    [approvals.data],
+  );
+  const shown = waiting.slice(0, APPROVALS_SHOWN);
+
+  // A decided request leaves the list and takes its button with it: the focus goes to the list's heading.
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focused = useRef<Element | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the list changing is what may take the focus away.
+  useEffect(() => {
+    if (focused.current?.isConnected === false && document.activeElement === document.body)
+      heading.current?.focus({ preventScroll: true });
+  }, [waiting]);
+
+  return (
+    <section
+      className="page__section"
+      aria-labelledby="home-approvals"
+      onFocus={(event) => {
+        focused.current = event.target;
+      }}
+    >
+      <div className="home__section-head">
+        <h2 className="page__heading" id="home-approvals" tabIndex={-1} ref={heading}>
+          {t("home.approvals.title")}
+        </h2>
+        {waiting.length > shown.length && (
+          <AppLink className="app-link" route="approvals" params={{ workspaceId }}>
+            {t("home.approvals.more", { count: waiting.length - shown.length })}
+          </AppLink>
+        )}
+      </div>
+      {approvals.isPending ? (
+        <SectionLoading />
+      ) : approvals.isError ? (
+        <SectionError
+          title={t("home.approvals.failed")}
+          error={approvals.error}
+          onRetry={() => void approvals.refetch()}
+        />
+      ) : shown.length === 0 ? (
+        <p className="page__muted">{t("home.approvals.none")}</p>
+      ) : (
+        <ul className="home__approvals" aria-labelledby="home-approvals">
+          {shown.map((approval) => (
+            <li key={approval.id}>
+              <ApprovalCard
+                workspaceId={workspaceId}
+                approval={approval}
+                me={me}
+                directory={directory}
+                readableChannels={readable}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** The latest runs of the conversations the person reads, each one opening beside the page. */
+function RecentActivity({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("shell");
+  const agentWords = useMessages("agents");
+  const { openRunPanel } = useFrameLayout();
+  const directory = useDirectory(workspaceId);
+  const ago = useRelativeTime();
+  const runs = useApiQuery(
+    "listRuns",
+    { workspaceId, query: { limit: RUNS_SHOWN } },
+    // What a run was asked for is what someone wrote in its channel: none of it outlives the page.
+    { refetchInterval: RUNS_REFRESH_MS, gcTime: 0 },
+  );
+  const realtime = useRealtime();
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
+  useEffect(() => {
+    if (realtime === null) return;
+    return onChannelLost(realtime, () => {
+      void queryClient.resetQueries({
+        queryKey: prefixKey(client, { method: "listRuns", args: { workspaceId } }),
+      });
+    });
+  }, [realtime, queryClient, client, workspaceId]);
+
+  return (
+    <section className="page__section" aria-labelledby="home-activity">
+      <h2 className="page__heading" id="home-activity">
+        {t("home.activity.title")}
+      </h2>
+      {runs.isPending ? (
+        <SectionLoading />
+      ) : runs.isError ? (
+        <SectionError
+          title={t("home.activity.failed")}
+          error={runs.error}
+          onRetry={() => void runs.refetch()}
+        />
+      ) : runs.data.length === 0 ? (
+        <p className="page__muted">{t("home.activity.none")}</p>
+      ) : (
+        <ul className="home__activity" aria-labelledby="home-activity">
+          {runs.data.map((run) => (
+            <li key={run.id}>
+              <button type="button" className="home__run" onClick={() => openRunPanel(run.id)}>
+                <AgentSigil agentId={run.agentId} name="" aria-hidden="true" size="sm" />
+                <span className="home__run-text">
+                  <strong>{directory.agentName(run.agentId)}</strong>{" "}
+                  {run.what === "" ? agentWords("activity.noTitle") : run.what}
+                </span>
+                <StatusBadge status={RUN_STATUS[run.status]} label={agentWords(`run.${run.status}`)} />
+                <time dateTime={run.createdAt}>{ago(run.createdAt)}</time>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
