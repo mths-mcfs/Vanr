@@ -1,13 +1,14 @@
 // A form over the base's table: the properties the view asks for, filled and sent as one new row. Every
 // choice uses the grid's own control. What is typed is a draft until the row is confirmed: it outlives a
 // refusal, a reload and the end of the session.
-import { useForm } from "@tanstack/react-form";
+import { useForm, useStore } from "@tanstack/react-form";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, useApiMutation } from "@vanr/client/react";
 import type { Base, BaseLinkedRow, BasePropDef, BaseRow } from "@vanr/contract";
 import { applyProps, type PropDef } from "@vanr/engine/props";
-import { Button, Callout, Field, Input } from "@vanr/ui";
-import { useId } from "react";
+import { Button, Callout, Field, Input, useToast } from "@vanr/ui";
+import { useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
@@ -76,23 +77,33 @@ export function FormView({
   base: Base;
   /** What a new row makes stale. */
   stale: KeyPrefix[];
-  /** Opens a view that lists the rows, when the base has one. */
-  onCheck: (() => void) | undefined;
+  /** Shows every row, to look for one that may be saved. */
+  onCheck: () => void;
 }) {
   const t = useMessages("files");
   const { workspaceId, table, view } = props;
   const describe = useErrorMessage("files");
   const formId = useId();
   const defs = formDefs(table, view.config);
-  const create = useApiMutation("createBaseTableRow", { invalidates: () => stale });
+  const toast = useToast();
   const { drafts } = useRuntime();
   const draftId = `bases.form.${workspaceId}.${base.id}.${view.id}`;
+  const create = useApiMutation("createBaseTableRow", { mutationKey: [draftId], invalidates: () => stale });
   const [draft, setDraft] = useDraft(draftId);
   const kept = readKept(draft);
   const keep = (values: Draft, unsure: boolean, picked: Record<string, BaseLinkedRow> = {}) => {
     const linked = { ...readKept(drafts.read(draftId) ?? "").linked, ...picked };
     setDraft(JSON.stringify({ values, unsure, linked }));
   };
+  // A row can be answered after its form was left, and maybe opened again: what is typed by then is in the
+  // draft, not in the form that sent it.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const form = useForm({
     defaultValues: EMPTY,
     // A field that was wrong is checked again when the form is sent, not only when it is left.
@@ -120,6 +131,8 @@ export function FormView({
         return each === null ? [] : [[def.id, each] as const];
       });
       keep(value, true);
+      const typedNow = () =>
+        mounted.current ? formApi.state.values : readKept(drafts.read(draftId) ?? "").values;
       try {
         await create.mutateAsync({
           workspaceId,
@@ -128,19 +141,41 @@ export function FormView({
           body: { props: Object.fromEntries(filled) },
         });
         // What was typed while the row was on its way is the start of the next one.
-        const typed = Object.entries(formApi.state.values).filter(([id, each]) => each !== value[id]);
-        formApi.reset();
-        for (const [id, each] of typed) formApi.setFieldValue(id, each);
+        const typed = Object.entries(typedNow()).filter(
+          ([id, each]) => JSON.stringify(each) !== JSON.stringify(value[id]),
+        );
+        if (mounted.current) {
+          formApi.reset();
+          for (const [id, each] of typed) formApi.setFieldValue(id, each);
+        }
         if (typed.length === 0) setDraft("");
         else keep(Object.fromEntries(typed), false);
       } catch (error) {
+        const canceled = isApiError(error) && error.code === "canceled";
         // Someone else's sign-in cancels the call and drops this draft: it stays dropped.
-        const gone = isApiError(error) && error.code === "canceled" && drafts.read(draftId) === undefined;
-        if (refused(error) && !gone) keep(formApi.state.values, false);
+        if (!refused(error) || (canceled && drafts.read(draftId) === undefined)) return;
+        keep(typedNow(), false);
+        if (!mounted.current && !canceled)
+          toast.push({ tone: "danger", title: t("form.refused"), description: describe(error) });
       }
     },
   });
-  const unsure = kept.unsure && !create.isPending;
+  const submitting = useStore(form.store, (state) => state.isSubmitting);
+  const inFlight = useIsMutating({ mutationKey: [draftId] }) > 0;
+  const sending = submitting || inFlight;
+  const unsure = kept.unsure && !sending;
+  // Opened while its last row is still on the way: it waits for that answer, then shows what it left.
+  const queries = useQueryClient();
+  const [follows, setFollows] = useState(() => queries.isMutating({ mutationKey: [draftId] }) > 0);
+  useEffect(() => {
+    if (!follows || inFlight) return;
+    setFollows(false);
+    const left = drafts.read(draftId) ?? "";
+    form.reset();
+    for (const [id, value] of Object.entries(readKept(left).values))
+      form.setFieldValue(id, value, { dontRunListeners: true });
+    setDraft(left);
+  }, [follows, inFlight, drafts, draftId, form, setDraft]);
   if (defs.length === 0) return <p className="page__muted">{t("form.noFields")}</p>;
   return (
     <form
@@ -221,11 +256,9 @@ export function FormView({
           title={t("form.unsure")}
           actions={
             <>
-              {onCheck !== undefined && (
-                <Button size="sm" onClick={onCheck}>
-                  {t("form.check")}
-                </Button>
-              )}
+              <Button size="sm" onClick={onCheck}>
+                {t("form.check")}
+              </Button>
               <Button
                 size="sm"
                 onClick={() => {
@@ -247,7 +280,7 @@ export function FormView({
       )}
       <div className="files__actions">
         {!unsure && (
-          <Button type="submit" variant="primary" loading={create.isPending}>
+          <Button type="submit" variant="primary" loading={sending}>
             {t("form.send")}
           </Button>
         )}

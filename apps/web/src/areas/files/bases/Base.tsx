@@ -12,7 +12,7 @@ import type {
   BaseViewConfig,
   BaseViewType,
 } from "@vanr/contract";
-import { Button, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
+import { Button, Callout, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
 import {
   CalendarDays,
   ChartColumn,
@@ -36,7 +36,7 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
-import { downloadText, narrowing, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
+import { downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
 import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
@@ -107,7 +107,7 @@ export function BaseScreen() {
 function Loaded({
   workspaceId,
   base,
-  view,
+  view: saved,
   table,
   address,
 }: {
@@ -131,6 +131,14 @@ function Loaded({
   const files = useApiQuery("listFiles", { workspaceId });
   const [query, setQuery] = useState("");
   const search = useDeferredValue(query.trim());
+  // A form that doesn't know whether its row was saved shows every row in its place: a grid of no one's,
+  // whose settings are never saved.
+  const [checking, setChecking] = useState<string | null>(null);
+  if (checking !== null && checking !== saved.id) setChecking(null);
+  const view: BaseView =
+    checking === saved.id
+      ? { ...saved, name: viewName(saved, (type) => t(`view.type.${type}`)), type: "table", config: {} }
+      : saved;
   const ownData = OWN_DATA.has(view.type);
   const saveRow = useSaveRow(workspaceId, base.id);
   const [panel, setPanel] = useState<Panel | null>(null);
@@ -177,14 +185,10 @@ function Loaded({
   const count =
     (view.type === "chart" ? totals.data?.total : ownData ? undefined : rows.data?.pages[0]?.total) ??
     (base.kind === "linked" ? undefined : base.rowCount);
-  const lists = base.views.filter((each) => each.tableId === table.id && !OWN_DATA.has(each.type));
-  const list = lists.find((each) => narrowing(table, each, "").filter === null) ?? lists[0];
-  const check =
-    list &&
-    (() => {
-      setQuery("");
-      open({ view: list.id });
-    });
+  const check = (id: string | null) => {
+    setQuery("");
+    setChecking(id);
+  };
   const linked = useMemo(
     () => Object.assign({}, ...(rows.data?.pages ?? []).map((page) => page.linked ?? {})),
     [rows.data],
@@ -196,6 +200,7 @@ function Loaded({
   const filtered = conditions > 0 || search !== "";
 
   const setConfig = (config: BaseViewConfig) => {
+    if (checking !== null) return;
     // A refresh of the base already on its way would bring back the old setting: it is dropped.
     void queries.cancelQueries({ queryKey: baseKey, exact: true });
     queries.setQueryData<BaseData>(baseKey, (old) =>
@@ -459,7 +464,10 @@ function Loaded({
               role="tab"
               aria-selected={each.id === view.id}
               className="bases__tab"
-              onClick={() => open({ view: each.id })}
+              onClick={() => {
+                setChecking(null);
+                open({ view: each.id });
+              }}
             >
               <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" />
               {viewName(each, (type) => t(`view.type.${type}`))}
@@ -510,7 +518,7 @@ function Loaded({
             onChange={(event) => setQuery(event.target.value)}
           />
         )}
-        {panelsOf(view.type).map((each) => (
+        {(checking === null ? panelsOf(view.type) : []).map((each) => (
           <Button key={each} size="sm" variant="ghost" onClick={() => setPanel(each)}>
             {each === "filter" && conditions > 0
               ? t("panel.filterCount", { count: conditions })
@@ -521,7 +529,18 @@ function Loaded({
           {t("property.new")}
         </Button>
       </div>
-      {view.type !== "form" && <QuickFilters table={table} config={view.config} onChange={setConfig} />}
+      {saved.type !== "form" && <QuickFilters table={table} config={view.config} onChange={setConfig} />}
+      {checking !== null && (
+        <Callout
+          role="status"
+          title={t("form.checking")}
+          actions={
+            <Button size="sm" onClick={() => check(null)}>
+              {t("form.back")}
+            </Button>
+          }
+        />
+      )}
       {(view.type !== "table" || all.length === 0) && (
         <fieldset className="bases__defs">
           <legend className="vr-visually-hidden">{t("property.list")}</legend>
@@ -545,7 +564,13 @@ function Loaded({
           ) : view.type === "calendar" ? (
             <CalendarView key={view.id} {...viewProps} base={base} search={search} />
           ) : (
-            <FormView key={view.id} {...viewProps} base={base} stale={rowsStale} onCheck={check} />
+            <FormView
+              key={view.id}
+              {...viewProps}
+              base={base}
+              stale={rowsStale}
+              onCheck={() => check(view.id)}
+            />
           )}
         </Suspense>
       ) : rows.isPending ? (

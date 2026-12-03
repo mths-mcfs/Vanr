@@ -346,24 +346,49 @@ describe("a form", () => {
 
   test("with no answer from the server, it asks to look for the row before it sends another", async () => {
     const server = newServer();
-    // A list that would hide the row comes first.
+    // The only list hides the row, and the form's own filter would too.
     const [grid] = server.bases.bases[0]?.views ?? [];
-    const config = { quickFilters: [{ prop: "status", value: "done" }] };
-    if (grid) server.bases.bases[0]?.views.unshift({ ...grid, id: "dbv_done", name: "Over", config });
-    const { app, tasks, view } = await openView("form", { formProps: ["db_0001_title"] }, { server });
+    const config: BaseViewConfig = {
+      filter: { and: [{ prop: "status", op: "eq", value: "done" }] },
+      quickFilters: [{ prop: "hours", op: "gt", value: 100 }],
+    };
+    if (grid) grid.config = structuredClone(config);
+    const asks = { ...structuredClone(config), formProps: ["db_0001_title"] };
+    const { app, tasks, view } = await openView("form", asks, { server });
     await app.user.type(await box("Name"), "Fold");
     server.force("createBaseTableRow", { kind: "offline" });
     await send(app);
     await screen.findByText("This row may already be saved");
+    server.bases.row(tasks, { [tasks.table.titlePropId]: "Fold" }, ana);
     await app.user.type(await box("Name"), "{Enter}");
     expect(server.calls.filter((call) => call.method === "createBaseTableRow")).toHaveLength(1);
     expect(screen.queryAllByRole("button", { name: "Add row" }).length).toBe(0);
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
-    await screen.findByRole("table", { name: "Grid" });
+    const every = within(await screen.findByRole("table", { name: "Mine" }));
+    expect(await every.findByDisplayValue("Fold")).toBeDefined();
+    // Nothing here can change what the views keep.
+    for (const name of [/^Filter/, "Sort", "Group"])
+      expect(screen.queryAllByRole("button", { name }).length).toBe(0);
+    const search = screen.getByRole("searchbox", { name: "Search rows by title" });
+    await app.user.type(search, "no such row");
+    await app.user.click(await screen.findByRole("button", { name: "Clear filters" }));
+    expect(await screen.findByDisplayValue("Fold")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Back to the form" }));
+    expect((await box("Name")).value).toBe("Fold");
+    // The form's own tab ends it too, and so does any other way to another view.
+    await app.user.click(screen.getByRole("button", { name: "See the rows" }));
     await app.user.click(screen.getByRole("tab", { name: view.name }));
     expect((await box("Name")).value).toBe("Fold");
+    await app.user.click(screen.getByRole("button", { name: "See the rows" }));
+    const to = `${W}/bases/${tasks.id}`;
+    await act(() => app.runtime.router.navigate({ to, search: { view: grid?.id } }));
+    await screen.findByText(/No row matches/);
+    await act(() => app.runtime.router.navigate({ to, search: { view: view.id } }));
+    expect((await box("Name")).value).toBe("Fold");
+    expect(tasks.views.map((each) => each.config)).toEqual([config, asks]);
+    expect(server.calls.filter((call) => call.method === "updateBaseView")).toEqual([]);
     await app.user.click(screen.getByRole("button", { name: "It is not there: send again" }));
-    await waitFor(() => expect(tasks.rows).toHaveLength(3));
+    await waitFor(() => expect(tasks.rows).toHaveLength(4));
     await screen.findByText("Row added.");
     server.force("createBaseTableRow", { kind: "error", status: 502, code: "bad_gateway" });
     await app.user.type(await box("Name"), "Iron");
@@ -371,6 +396,56 @@ describe("a form", () => {
     await app.user.click(await screen.findByRole("button", { name: "It is there: clear the form" }));
     expect([(await box("Name")).value, screen.queryAllByRole("alert").length]).toEqual(["", 0]);
     expect(app.runtime.drafts.read(`bases.form.workspace_birchwood.${tasks.id}.${view.id}`)).toBeUndefined();
+  });
+
+  test.each([
+    ["saved", undefined],
+    ["refused", { kind: "error", status: 409, code: "base.too_many_rows" }],
+    ["lost", { kind: "offline" }],
+  ] as const)(
+    "a row %s after its form was left and opened again leaves the new draft",
+    async (end, forced) => {
+      const { app, server, tasks, view } = await openView("form", {});
+      const leave = async () => {
+        await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+        await screen.findByRole("table", { name: "Grid" });
+        await app.user.click(screen.getByRole("tab", { name: view.name }));
+      };
+      await app.user.type(await box("Name"), "First");
+      await app.user.type(await box("Hours"), "2");
+      const held = server.hold("createBaseTableRow");
+      if (forced !== undefined) server.force("createBaseTableRow", forced);
+      await send(app);
+      await leave();
+      // The row is still on its way: nothing is sent twice, and nothing is called lost.
+      await app.user.clear(await box("Name"));
+      await app.user.type(await box("Name"), "Second unsent{Enter}");
+      expect(screen.queryAllByText("This row may already be saved").length).toBe(0);
+      expect(server.calls.filter((call) => call.method === "createBaseTableRow")).toHaveLength(1);
+      held.release();
+      const hours = end === "saved" ? "" : "2";
+      if (end === "lost") await screen.findByText("This row may already be saved");
+      if (end === "refused") await screen.findByText("The row was not added");
+      await waitFor(async () => expect((await box("Hours")).value).toBe(hours));
+      expect((await box("Name")).value).toBe("Second unsent");
+      app.unmount();
+      await renderApp({ path: app.address(), signedInAs: "usr_ana", server, tabStore: app.tabStore });
+      expect([(await box("Name")).value, (await box("Hours")).value]).toEqual(["Second unsent", hours]);
+      expect(screen.queryAllByText("This row may already be saved").length).toBe(end === "lost" ? 1 : 0);
+      expect(tasks.rows).toHaveLength(end === "saved" ? 3 : 2);
+    },
+  );
+
+  test("a row saved after its form was left leaves nothing to send again", async () => {
+    const { app, server, tasks, view } = await openView("form", {});
+    await app.user.type(await box("Name"), "First");
+    const held = server.hold("createBaseTableRow");
+    await send(app);
+    await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+    held.release();
+    await waitFor(() => expect(tasks.rows).toHaveLength(3));
+    await app.user.click(screen.getByRole("tab", { name: view.name }));
+    await waitFor(async () => expect((await box("Name")).value).toBe(""));
   });
 
   test.each(["answer", "socket"])("the session's end, told by the %s, keeps what was typed", async (by) => {
