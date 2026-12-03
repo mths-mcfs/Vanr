@@ -304,11 +304,12 @@ export class FakeBases {
 
   private grouped(base: FakeBase, rows: FakeRow[], prop: string): Map<string | null, FakeRow[]> {
     const groups = new Map<string | null, FakeRow[]>();
+    const checkbox = base.table.defs.some((def) => def.id === prop && def.type === "checkbox");
     for (const row of rows) {
       const cell = this.cells(base, row)[prop];
       const value = Array.isArray(cell) ? cell.map((each: T.ActorRef) => `${each.type}:${each.id}`)[0] : cell;
       const none = value === undefined || value === null || value === "";
-      const key = none ? null : (daysOf(value)?.[0] ?? String(value));
+      const key = checkbox ? String(value === true) : none ? null : (daysOf(value)?.[0] ?? String(value));
       groups.set(key, [...(groups.get(key) ?? []), row]);
     }
     return groups;

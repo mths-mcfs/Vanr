@@ -36,7 +36,11 @@ afterAll(() => {
 });
 
 /** Tasks with `count` rows ("Row 0"…), opened on its grid. */
-async function openGrid(count: number, config: BaseViewConfig = {}, todo = (n: number) => n % 2 === 0) {
+async function openGrid(
+  count: number,
+  config: BaseViewConfig = {},
+  stage = (n: number): string => (n % 2 === 0 ? "todo" : "done"),
+) {
   const server = newServer();
   const tasks = server.bases.bases[0];
   const view = tasks?.views[0];
@@ -44,11 +48,7 @@ async function openGrid(count: number, config: BaseViewConfig = {}, todo = (n: n
   view.config = config;
   tasks.rows = [];
   for (let n = 0; n < count; n++)
-    server.bases.row(
-      tasks,
-      { [tasks.table.titlePropId]: `Row ${n}`, status: todo(n) ? "todo" : "done", hours: n },
-      ana,
-    );
+    server.bases.row(tasks, { [tasks.table.titlePropId]: `Row ${n}`, status: stage(n), hours: n }, ana);
   const path = `/workspace/workspace_birchwood/bases/${tasks.id}`;
   const app = await renderApp({ path, signedInAs: "usr_ana", server });
   const grid = await screen.findByRole("table", { name: "Grid" });
@@ -144,7 +144,9 @@ describe("a long grid", () => {
   });
 
   test("a group the server cut short says its real size, and the lines after it keep their real place", async () => {
-    const { grid, scroll, title } = await openGrid(200, { groupBy: { prop: "status" } }, (n) => n < 160);
+    const { grid, scroll, title } = await openGrid(200, { groupBy: { prop: "status" } }, (n) =>
+      n < 160 ? "todo" : "done",
+    );
     const head = (name: string) => within(grid).queryByRole("heading", { name });
     expect(head("To do 160")).not.toBeNull();
     expect(grid.getAttribute("aria-rowcount")).toBe("205");
@@ -153,5 +155,13 @@ describe("a long grid", () => {
     // After the header, To do with its 160 rows (100 came) and Doing, which is empty.
     expect(title(99)?.closest("tr")?.getAttribute("aria-rowindex")).toBe("102");
     expect(head("Done 40")?.closest("tr")?.getAttribute("aria-rowindex")).toBe("164");
+  });
+
+  test("options that were removed are one group, with one line of its own", async () => {
+    const { grid } = await openGrid(120, { groupBy: { prop: "status" } }, (n) =>
+      n < 110 ? "gone" : `gone${n}`,
+    );
+    // The header, To do, Doing, Done, none, and the rows.
+    expect(grid.getAttribute("aria-rowcount")).toBe("125");
   });
 });

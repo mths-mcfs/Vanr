@@ -276,8 +276,11 @@ export function TableView(props: ViewProps) {
         lines.push({ key: row.id, group, row, at: at + index });
       at += group.total;
     }
-    // Also the groups and rows the server only counted.
-    return { lines, count: Math.max(at - 1, 1 + props.total + (props.counts?.length ?? 0)) };
+    // Also the groups and rows the server only counted. The groups of a choice are all here: the options
+    // that were removed are one, however many the server counted.
+    const choice = grouped?.type === "select" || grouped?.type === "status";
+    const heads = choice ? groups.length : (props.counts?.length ?? 0);
+    return { lines, count: Math.max(at - 1, 1 + props.total + heads) };
   }, [grouped, groups, props.total, props.counts]);
   const { head, mounted, skipped, measure, focused } = useMountedLines(lines);
 
