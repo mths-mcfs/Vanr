@@ -13,6 +13,7 @@ import {
   serviceKey,
 } from "@vanr/engine/action-credential";
 import { schema } from "@vanr/engine/db";
+import { injectionNotice } from "@vanr/engine/injection";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AgentRow } from "../agents";
@@ -150,6 +151,22 @@ export function normalizeSchema(node: unknown, map = false): unknown {
   return out;
 }
 
+/** Every text of a published schema (descriptions, defaults, enum values): the model reads them with the tool. */
+function schemaTexts(node: unknown): string[] {
+  if (typeof node === "string") return [node];
+  return node && typeof node === "object" ? Object.values(node).flatMap(schemaTexts) : [];
+}
+
+/**
+ * The description the model gets for a connector's tool. Who runs the MCP server writes it, and its schema: when
+ * they give orders to an AI, the notice comes first, so the cut never takes it.
+ */
+function toolDescription(conn: Pick<ConnectionRow, "label">, tool: ConnectionRow["tools"][number]) {
+  const text = `[${conn.label}] ${tool.description || tool.label || tool.name}`;
+  const notice = injectionNotice("tool description", [text, ...schemaTexts(tool.inputSchema)].join("\n"));
+  return (notice ? `${notice} ${text}` : text).slice(0, 1024);
+}
+
 /** The connection's credential as the audit and the card show it (seam 7). */
 export function connectionCredential(conn: ConnectionRow, agent: Pick<AgentRow, "name">): CredentialRef {
   const own = conn.agentId !== null;
@@ -194,7 +211,7 @@ export function connectionTools(
     out.push(
       define<Record<string, unknown>>({
         name,
-        description: `[${conn.label}] ${tool.description || label}`.slice(0, 1024),
+        description: toolDescription(conn, tool),
         effect,
         // A read its owner allowed without asking reaches no one: it may run in a private draft.
         draftSafe: effect === "K0" && !asks,

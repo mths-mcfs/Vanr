@@ -4,6 +4,7 @@
 import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { injectionNotice } from "@vanr/engine/injection";
 import { localParts } from "@vanr/engine/recurrence";
 import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
@@ -189,7 +190,9 @@ const readFile = defineStored({
   async run(ctx, input) {
     const row = await visibleFile(ctx, input.fileId);
     const v = await domain(versionOf(ctx.deps.db, row, input.version));
-    return `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(textOf(v) ?? render(contentOf(v)), 15_000)}`;
+    const text = `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(textOf(v) ?? render(contentOf(v)), 15_000)}`;
+    const notice = injectionNotice("file", text);
+    return notice ? `${notice}\n\n${text}` : text;
   },
 });
 
