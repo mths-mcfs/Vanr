@@ -5,6 +5,7 @@
 // bundle is the whole runner (main.ts runs no command there).
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import type { CodeEvalResult } from "@vanr/engine/runner-protocol";
+import { cutText } from "@vanr/engine/text";
 import { RunnerError } from "./access";
 import { StreamMasker } from "./secrets";
 
@@ -27,7 +28,8 @@ const isJob = (data: unknown): data is Job => typeof data === "object" && data !
 export function evaluate(input: {
   code: string;
   timeoutMs: number;
-  masks: [string, string][];
+  /** Every secret the runner knows, read when the code ends: a secret cut here is out of reach of later masks. */
+  masks: () => [string, string][];
   signal: AbortSignal;
 }): Promise<CodeEvalResult> {
   const { code, timeoutMs, masks, signal } = input;
@@ -47,10 +49,10 @@ export function evaluate(input: {
       finish();
     };
     const fail = (why: string) =>
-      settle(() => reject(new RunnerError("internal", `The evaluator failed: ${maskText(why, masks).text}`)));
+      settle(() => reject(new RunnerError("internal", `Evaluator failed: ${maskText(why, masks()).text}`)));
     const onAbort = () => settle(() => reject(new RunnerError("canceled", "Canceled")));
     const done = (evaluated: Evaluated) =>
-      settle(() => resolve({ ...masked(evaluated, masks), durationMs: Date.now() - started }));
+      settle(() => resolve({ ...masked(evaluated, masks()), durationMs: Date.now() - started }));
     let timer = setTimeout(() => fail("it did not load in time"), LOAD_MS);
     signal.addEventListener("abort", onAbort, { once: true });
     worker.on("message", (message: Message) => {
@@ -71,8 +73,9 @@ export function evaluate(input: {
 function maskText(raw: string, masks: [string, string][]): { text: string; cut: boolean } {
   const mask = new StreamMasker(masks);
   const cut = raw.length > TEXT_MAX;
-  const text = mask.push(raw.slice(0, TEXT_MAX));
-  return { text: cut ? text : text + mask.end(), cut };
+  const text = mask.push(cutText(raw, TEXT_MAX));
+  // Postgres stores no NUL: it is shown escaped.
+  return { text: (cut ? text : text + mask.end()).replaceAll("\0", "\\u0000"), cut };
 }
 
 function masked(evaluated: Evaluated, masks: [string, string][]): Evaluated {
@@ -113,7 +116,16 @@ async function runInWorker(
   type Handle = typeof vm.undefined;
   // One character past the cap tells the runner the text was cut.
   const clip = (text: string) => text.slice(0, TEXT_MAX + 1);
+  // A string crosses to the host as C text, which ends at a NUL: it goes as JSON, where a NUL is escaped.
+  const quote = vm.unwrapResult(
+    vm.evalCode(`((apply, stringify, slice, string) => (value) =>
+      stringify(apply(slice, string(value), [0, ${TEXT_MAX + 1}])))(Reflect.apply, JSON.stringify, String.prototype.slice, String)`),
+  );
   const textOf = (handle: Handle): string => {
+    if (vm.typeof(handle) !== "object") {
+      const quoted = vm.unwrapResult(vm.callFunction(quote, vm.undefined, handle));
+      return JSON.parse(quoted.consume((json) => vm.getString(json)));
+    }
     const value: unknown = vm.dump(handle);
     return typeof value === "object" && value !== null ? JSON.stringify(value, null, 2) : String(value);
   };

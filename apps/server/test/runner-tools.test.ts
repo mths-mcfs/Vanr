@@ -15,7 +15,7 @@ import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { pairFake, requests } from "./fake-runner";
-import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { passThroughSandbox, seedAgent, toolRun } from "./tool-run";
@@ -258,6 +258,48 @@ describe("the agent's runner", () => {
       const out = await t.ask("code_eval", { code: "1" });
       expect(out).toMatchObject({ result: expect.stringContaining("can't evaluate code"), isError: true });
       expect(requests(legacy.runner, "code.eval")).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test.each(["the agent loses the runner", "a legacy runner takes the connection"])(
+    "code_eval checked on one grant is not sent on another: %s",
+    async (change) => {
+      const t = await setup();
+      const hub = server.deps.runners;
+      const legacy: string[] = [];
+      const data = { runnerId: t.config.runnerId };
+      const socket = { data, send: (s: string) => legacy.push(s), close() {} };
+      const has = hub.has.bind(hub);
+      // The change comes right after the check, as it can while the call reads the workspace's limits.
+      const check = spyOn(hub, "has").mockImplementation((id, feature) => {
+        const able = has(id, feature);
+        if (change.startsWith("the agent")) hub.cancelPending(id, t.lia.id);
+        else hub.register(id, socket as never);
+        return able;
+      });
+      const out = await t.ask("code_eval", { code: "6 * 7" }, { signal: AbortSignal.timeout(3000) });
+      check.mockRestore();
+      expect(out).toMatchObject({ result: expect.stringContaining("access it ran under"), isError: true });
+      expect(legacy).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a result cut in an emoji, or with a NUL, is saved with the run",
+    async () => {
+      const t = await setup();
+      const nul = "const s = 'A' + String.fromCharCode(0) + 'B'; console.log(s); s";
+      const call = (code: string) => `[[tool:code_eval ${JSON.stringify({ code })}]]`;
+      const text = `@${t.lia.handle} ${call("'X' + '😀'.repeat(3100)")} ${call(nul)}`;
+      await api(t.ana, "POST", `${t.ws}/channels/${t.general}/messages`, { body: text, clientId: "stored" });
+      await settle(server);
+      const events = await server.deps.db.select().from(schema.runEvents).orderBy(schema.runEvents.seq);
+      expect(events.flatMap((e) => (e.kind === "tool_result" ? [e.data.content] : []))).toEqual([
+        `result: X${"😀".repeat(2999)}\n[… cut 202 chars]`,
+        "result: A\\u0000B\nconsole:\nA\\u0000B\n",
+      ]);
     },
     SERVER_TEST_MS,
   );

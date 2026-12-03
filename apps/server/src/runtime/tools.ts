@@ -392,8 +392,6 @@ export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   "environment_status",
   "read_file",
   "list_files",
-  // JavaScript with nothing of the runner in reach
-  "code_eval",
 ]);
 
 /**

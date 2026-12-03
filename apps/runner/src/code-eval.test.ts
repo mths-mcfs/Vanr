@@ -11,7 +11,7 @@ import {
 import { Access } from "./access";
 import { BUNDLE_NAME, bundleRunner } from "./bundle";
 import { writeConfig } from "./config";
-import { codeEvalOp, type OpContext } from "./ops";
+import { codeEvalOp as evalOp, type OpContext } from "./ops";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 
@@ -27,13 +27,15 @@ function ctx(over: { commands?: boolean; paused?: boolean; signal?: AbortSignal 
       workDir: join(dir, "ws"),
       paused: over.paused ?? false,
     })),
-    secrets: { masks: async () => [[SECRET, "[secret:S]"]] } as unknown as SecretStore,
+    secrets: {} as SecretStore,
     sandbox: sandboxOff(),
     policy: defaultPolicyContext(join(dir, "home")),
     agent: { id: "agt_0000000012345678", handle: "lia" },
     signal: over.signal ?? new AbortController().signal,
   };
 }
+const codeEvalOp = (c: OpContext, args: { code: string; timeoutSeconds: number }) =>
+  evalOp(c, args, () => [[SECRET, "[secret:S]"]]);
 const run = (code: string, timeoutSeconds = 10) => codeEvalOp(ctx(), { code, timeoutSeconds });
 
 test("returns the last expression, a promise's value and what went to the console", async () => {
@@ -49,6 +51,15 @@ test("returns the last expression, a promise's value and what went to the consol
   expect(nested.output).toBe("inner\n1\n");
   expect((await run("2n ** 70n")).result).toBe("1180591620717411303424");
   expect((await run("undefined")).result).toBe("undefined");
+});
+
+test("text keeps what follows a NUL, and is never cut in half a character", async () => {
+  const nul = "'A' + String.fromCharCode(0) + 'B'";
+  const shown = "A\\u0000B";
+  expect(await run(`console.log(${nul}); ${nul}`)).toMatchObject({ result: shown, output: `${shown}\n` });
+  expect((await run(`throw new Error(${nul})`)).error).toContain(`Error: ${shown}`);
+  const long = await run("const s = 'X' + '😀'.repeat(150_000); console.log(s); s");
+  expect([long.result, long.output]).toEqual(Array(2).fill(`X${"😀".repeat(99_999)}`));
 });
 
 test("a failure of the code is its error, with the console before it", async () => {

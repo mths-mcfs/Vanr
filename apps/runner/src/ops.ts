@@ -370,12 +370,13 @@ const masksOf = (ctx: OpContext) => (ctx.agent ? ctx.secrets.masks(ctx.agent) : 
 export async function codeEvalOp(
   ctx: OpContext,
   args: { code: string; timeoutSeconds: number },
+  masks: () => [string, string][],
 ): Promise<CodeEvalResult> {
   ctx.access.requireTool("commands");
   return evaluate({
     code: args.code,
     timeoutMs: args.timeoutSeconds * 1000,
-    masks: await masksOf(ctx),
+    masks,
     signal: ctx.signal,
   });
 }

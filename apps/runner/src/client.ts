@@ -698,7 +698,7 @@ export class RunnerClient {
       case "exec":
         return execOp(ctx, args);
       case "code.eval":
-        return codeEvalOp(ctx, args);
+        return codeEvalOp(ctx, args, () => [...masks, ...(this.allMasks() ?? [])]);
       case "read":
         return readOp(ctx, args);
       case "write":
