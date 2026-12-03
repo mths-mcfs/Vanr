@@ -44,7 +44,14 @@
     }
   }
 
-  /* Floating panels: menu, select list. Separated from the page by a firm edge, not a shadow. */
+  @keyframes vr-drawer-float-in {
+    from {
+      opacity: 0;
+      translate: var(--_from) 0;
+    }
+  }
+
+  /* Floating panels: menu, select list. A quiet edge and a deep shadow lift them off the page. */
 
   .vr-popover {
     z-index: var(--vr-z-dropdown);
@@ -53,9 +60,11 @@
     max-height: var(--radix-popper-available-height, 24rem);
     padding: var(--vr-space-1);
     overflow-y: auto;
-    border: var(--vr-border) solid var(--vr-line-control);
+    border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-overlay);
+    background-image: var(--vr-grain-float);
+    box-shadow: var(--vr-shadow-float);
     color: var(--vr-fg);
     transform-origin: var(--radix-popper-transform-origin);
   }
@@ -165,9 +174,11 @@
     max-height: calc(100vh - max(var(--vr-space-4), 12vh) - var(--vr-space-4));
     padding: var(--vr-space-5);
     overflow-y: auto;
-    border: var(--vr-border) solid var(--vr-line-control);
+    border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-overlay);
+    background-image: var(--vr-grain-float);
+    box-shadow: var(--vr-shadow-float);
     color: var(--vr-fg);
     translate: -50% 0;
   }
@@ -176,7 +187,8 @@
     --_width: 26rem;
   }
 
-  /* Drawer: a panel from the edge, for navigation on a small screen. */
+  /* Drawer: a panel from the edge, for navigation on a small screen. The floating one stands clear
+     of the edges as a card, for the details of something on the page. */
 
   .vr-drawer {
     position: fixed;
@@ -188,17 +200,43 @@
     width: min(20rem, calc(100vw - 3rem));
     overflow-y: auto;
     background-color: var(--vr-bg-sunken);
+    background-image: var(--vr-grain-chrome);
+    box-shadow: var(--vr-shadow-float);
     color: var(--vr-fg);
   }
 
   .vr-drawer[data-side="left"] {
     left: 0;
-    border-right: var(--vr-border) solid var(--vr-line-control);
+    border-right: var(--vr-border) solid var(--vr-line);
   }
 
   .vr-drawer[data-side="right"] {
     right: 0;
-    border-left: var(--vr-border) solid var(--vr-line-control);
+    border-left: var(--vr-border) solid var(--vr-line);
+  }
+
+  .vr-drawer--floating {
+    --_gap: var(--vr-space-3);
+    top: var(--_gap);
+    bottom: var(--_gap);
+    width: min(22.5rem, calc(100vw - 2 * var(--_gap)));
+    background-color: var(--vr-bg-overlay);
+    background-image: var(--vr-grain-float);
+  }
+
+  .vr-drawer--floating[data-side] {
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+  }
+
+  .vr-drawer--floating[data-side="left"] {
+    --_from: -1.5rem;
+    left: var(--_gap);
+  }
+
+  .vr-drawer--floating[data-side="right"] {
+    --_from: 1.5rem;
+    right: var(--_gap);
   }
 
   .vr-drawer:focus-visible {
@@ -285,9 +323,11 @@
     align-items: start;
     gap: var(--vr-space-1) var(--vr-space-3);
     padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line-control);
+    border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-overlay);
+    background-image: var(--vr-grain-float);
+    box-shadow: var(--vr-shadow-float);
     color: var(--vr-fg);
   }
 
@@ -405,6 +445,10 @@
 
     .vr-drawer[data-side="right"][data-state="open"] {
       animation: vr-drawer-in-right var(--vr-duration-slow) var(--vr-ease);
+    }
+
+    .vr-drawer--floating[data-side][data-state="open"] {
+      animation: vr-drawer-float-in var(--vr-duration-slow) var(--vr-ease);
     }
 
     .vr-drawer[data-state="closed"] {

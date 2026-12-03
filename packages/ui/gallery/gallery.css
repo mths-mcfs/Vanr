@@ -15,6 +15,7 @@
     padding: var(--vr-space-2) var(--vr-space-6);
     border-bottom: var(--vr-border) solid var(--vr-line);
     background-color: var(--vr-bg-canvas);
+    background-image: var(--vr-grain-sheet);
   }
 
   .g-bar__brand {
@@ -52,6 +53,7 @@
 
   .g-bar__controls {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--vr-space-2);
     margin-left: auto;
   }
@@ -78,7 +80,7 @@
     font-family: var(--vr-font-title);
     font-size: var(--vr-text-2xl);
     line-height: var(--vr-text-2xl-lh);
-    font-weight: 400;
+    font-weight: var(--vr-weight-strong);
   }
 
   .g-intro p {
@@ -166,6 +168,7 @@
     font-family: var(--vr-font-title);
     font-size: var(--vr-text-2xl);
     line-height: var(--vr-text-2xl-lh);
+    font-weight: var(--vr-weight-strong);
   }
 
   .g-type__lead {
@@ -230,6 +233,37 @@
     margin: 0;
     padding: var(--vr-space-4);
     list-style: none;
+  }
+
+  .g-planes {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(10rem, 100%), 1fr));
+    gap: var(--vr-space-3);
+  }
+
+  .g-plane {
+    min-height: 7rem;
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    color: var(--vr-fg-muted);
+  }
+
+  .g-plane[data-plane="desk"] {
+    background: var(--vr-grain-desk) var(--vr-bg-desk);
+  }
+
+  .g-plane[data-plane="chrome"] {
+    background: var(--vr-grain-chrome) var(--vr-bg-sunken);
+  }
+
+  .g-plane[data-plane="sheet"] {
+    background: var(--vr-grain-sheet) var(--vr-bg-canvas);
+  }
+
+  .g-plane[data-plane="float"] {
+    background: var(--vr-grain-float) var(--vr-bg-overlay);
+    box-shadow: var(--vr-shadow-float);
   }
 
   .g-card-head {

@@ -59,6 +59,47 @@ describe("reduced motion", () => {
   });
 });
 
+describe("surface finish", () => {
+  const tokens = packageCss().find(({ file }) => file === "tokens.css")?.css ?? "";
+  const block = (selector: string) => {
+    const start = tokens.indexOf(`${selector} {`);
+    const body = start === -1 ? "" : tokens.slice(tokens.indexOf("{", start) + 1, tokens.indexOf("}", start));
+    return new Map(
+      [...body.matchAll(/(--vr-[a-z-]+):\s*([^;]+);/g)].map((m) => [m[1] ?? "", (m[2] ?? "").trim()]),
+    );
+  };
+  const PLANES = ["desk", "chrome", "sheet", "float"];
+
+  test("grain is a plain background image: nothing blends", () => {
+    expect(packageCss().filter(({ css }) => /blend-mode/.test(css))).toEqual([]);
+  });
+
+  test.each([
+    [":where(:root)", "light"],
+    [':where(:root:not([data-theme="light"]))', "dark"],
+    [':where(:root[data-theme="dark"])', "dark"],
+  ])("%s picks the %s tiles", (selector, theme) => {
+    expect(Object.fromEntries(block(selector))).toEqual(
+      Object.fromEntries(PLANES.map((p) => [`--vr-grain-${p}`, `url("./grain/${p}-${theme}.png")`])),
+    );
+  });
+
+  test("data-grain=off clears every plane", () => {
+    expect(Object.fromEntries(block('[data-grain="off"]'))).toEqual(
+      Object.fromEntries(PLANES.map((p) => [`--vr-grain-${p}`, "none"])),
+    );
+  });
+
+  test("data-depth only changes shadows the default depth has", () => {
+    const shadows = [...block(":root").keys()].filter((name) => name.startsWith("--vr-shadow-"));
+    for (const depth of ["flat", "rich"]) {
+      const names = [...block(`[data-depth="${depth}"]`).keys()];
+      expect(names.length).toBeGreaterThan(0);
+      expect(names.filter((name) => !shadows.includes(name))).toEqual([]);
+    }
+  });
+});
+
 describe("layers", () => {
   const tokens = readFileSync(join(STYLES, "tokens.css"), "utf8");
   const z = (name: string) => Number(tokens.match(new RegExp(`--vr-z-${name}:\\s*(\\d+)`))?.[1]);

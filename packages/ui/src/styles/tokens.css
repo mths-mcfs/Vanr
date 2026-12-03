@@ -1,10 +1,15 @@
 /*
  * Vanr design tokens.
  *
- * Every color is written once as light-dark(<birch>, <tar>). The active scheme comes from
+ * Every color is written once as light-dark(<sage>, <obsidian>). The active scheme comes from
  * `color-scheme`: it follows the OS by default and is pinned by <html data-theme="light|dark">.
  * Portalled overlays (dialog, menu, tooltip, select, toast) live in <body>, so they inherit the
  * scheme from the document root.
+ *
+ * Three more attributes on <html> restyle the same tokens:
+ *   data-accent="violet|amber|sage"  trades the monochrome accent for a color
+ *   data-depth="flat|rich"           takes the shadows off, or makes them deeper
+ *   data-grain="off"                 makes every surface smooth
  *
  * The contrast test (test/contrast.test.ts) parses this file: keep color values as literal hex.
  */
@@ -12,35 +17,42 @@
   :root {
     color-scheme: light dark;
 
-    /* Surfaces */
-    --vr-bg-canvas: light-dark(#ecebe6, #1a1814);
-    --vr-bg-raised: light-dark(#f7f6f2, #23211c);
-    --vr-bg-sunken: light-dark(#e2e0d9, #14130f);
-    --vr-bg-overlay: light-dark(#fbfaf7, #2a2722);
-    --vr-bg-hover: light-dark(#e3e1da, #322f29);
-    --vr-bg-active: light-dark(#d9d6ce, #3b3730);
-    --vr-bg-inverse: light-dark(#23211c, #ede9e0);
+    /* Surfaces, from the back of the room to the front: desk, list column, sheet, card, panel.
+       Sage light is warm, obsidian dark is a pure gray. */
+    --vr-bg-desk: light-dark(#d8d5c7, #090909);
+    --vr-bg-sunken: light-dark(#e1ded0, #111111);
+    --vr-bg-canvas: light-dark(#eae7dc, #171717);
+    --vr-bg-raised: light-dark(#f2efe6, #1f1f1f);
+    --vr-bg-overlay: light-dark(#f6f4ec, #191919);
+    --vr-bg-hover: light-dark(#e4e1d5, #262626);
+    --vr-bg-active: light-dark(#dcd9cb, #2e2e2e);
+    --vr-bg-inverse: light-dark(#1e201b, #ededed);
     /* Behind a dialog: always darkens the page, in both themes. */
-    --vr-scrim: light-dark(#1d1c19, #000000);
+    --vr-scrim: light-dark(#1b1c18, #000000);
 
-    /* Text */
-    --vr-fg: light-dark(#1d1c19, #ede9e0);
-    --vr-fg-muted: light-dark(#4d4a43, #bdb7aa);
-    --vr-fg-subtle: light-dark(#5f5b52, #aba598);
-    --vr-fg-disabled: light-dark(#625e55, #9d978a);
-    --vr-fg-inverse: light-dark(#f7f6f2, #1a1814);
+    /* Text: all four read (4.5:1) on every surface above, its darkest and lightest grain included, and
+       on every wash below. */
+    --vr-fg: light-dark(#1b1c18, #f0f0f0);
+    --vr-fg-muted: light-dark(#45463e, #b8b8b8);
+    --vr-fg-subtle: light-dark(#4b4b43, #a6a6a6);
+    --vr-fg-disabled: light-dark(#505047, #9d9d9d);
+    --vr-fg-inverse: light-dark(#f5f3eb, #111111);
 
-    /* Lines */
-    --vr-line: light-dark(#d3d0c7, #39352f);
-    --vr-line-control: light-dark(#78746a, #858074);
-    --vr-focus: light-dark(#2944c8, #9aacff);
+    /* Lines: `line` separates and may fade; `line-control` is the edge of a control and reads (3:1). */
+    --vr-line: light-dark(#d2cfc2, #2d2d2d);
+    --vr-line-control: light-dark(#696a62, #858585);
+    --vr-focus: light-dark(#1e201b, #ededed);
 
-    /* Accent: cobalt underglaze on birch */
-    --vr-accent: light-dark(#2944c8, #8ea1ff);
-    --vr-accent-hover: light-dark(#2139ae, #a9b7ff);
-    --vr-on-accent: light-dark(#ffffff, #10173a);
-    --vr-accent-fg: light-dark(#2944c8, #9aacff);
-    --vr-accent-wash: light-dark(#dde2f6, #252b47);
+    /* Accent: ink by default, so the agents own the color. The variants are at the end. */
+    --vr-accent: light-dark(#1e201b, #ededed);
+    --vr-accent-hover: light-dark(#34372f, #ffffff);
+    --vr-on-accent: light-dark(#f5f3eb, #111111);
+    --vr-accent-fg: light-dark(#1e201b, #ededed);
+    --vr-accent-wash: light-dark(#d9d6ca, #2c2c2c);
+
+    /* Waiting on a person's decision: an approval, a question. Other warnings use the warning tone. */
+    --vr-decision: light-dark(#7a4100, #eda33c);
+    --vr-decision-wash: light-dark(#f3e0bf, #3a2a12);
 
     /* Destructive fill */
     --vr-danger: light-dark(#b42318, #ee8579);
@@ -54,10 +66,10 @@
     --vr-success-wash: light-dark(#dbe9dc, #1d3123);
     --vr-warning-fg: light-dark(#7f4d00, #e8b04e);
     --vr-warning-wash: light-dark(#f2e4c9, #382c16);
-    --vr-danger-fg: light-dark(#a8221a, #f2867b);
+    --vr-danger-fg: light-dark(#9b1f18, #f2867b);
     --vr-danger-wash: light-dark(#f4dcd7, #3c1f1b);
-    --vr-neutral-fg: light-dark(#4d4a43, #bdb7aa);
-    --vr-neutral-wash: light-dark(#e2e0d9, #14130f);
+    --vr-neutral-fg: light-dark(#45463e, #b8b8b8);
+    --vr-neutral-wash: light-dark(#e1ded0, #111111);
 
     /* Agent tones: the wash a face is filled with and the ink it is drawn in */
     --vr-agent-teal-wash: light-dark(#d3ebe7, #173430);
@@ -78,9 +90,9 @@
     --vr-agent-ink-ink: light-dark(#3d3a34, #d6d0c4);
 
     /* Type */
-    --vr-font-ui: "Schibsted Grotesk Variable", "Schibsted Grotesk", ui-sans-serif, sans-serif;
-    --vr-font-mono: "Commit Mono", ui-monospace, "SFMono-Regular", monospace;
-    --vr-font-title: "Young Serif", Georgia, serif;
+    --vr-font-ui: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+    --vr-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+    --vr-font-title: var(--vr-font-ui);
 
     --vr-text-xs: 0.6875rem;
     --vr-text-xs-lh: 1rem;
@@ -96,8 +108,8 @@
     --vr-text-2xl-lh: 2.25rem;
 
     --vr-weight-regular: 400;
-    --vr-weight-medium: 520;
-    --vr-weight-strong: 640;
+    --vr-weight-medium: 500;
+    --vr-weight-strong: 600;
 
     /* Space: 4 px grid */
     --vr-space-1: 0.25rem;
@@ -111,11 +123,25 @@
     --vr-space-12: 3rem;
 
     /* Shape */
-    --vr-radius-1: 2px;
-    --vr-radius-2: 4px;
-    --vr-radius-3: 6px;
+    --vr-radius-1: 4px;
+    --vr-radius-2: 8px;
+    --vr-radius-3: 12px;
+    --vr-radius-pill: 999px;
     --vr-border: 1px;
     --vr-ring: 2px;
+
+    /* Elevation: decoration only. A shadow never stands in for the edge of a control. */
+    --vr-shadow-control:
+      inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.06)),
+      0 1px 2px light-dark(rgb(38 39 28 / 0.08), rgb(0 0 0 / 0.3));
+    --vr-shadow-well: inset 0 1px 2px light-dark(rgb(38 39 28 / 0.07), rgb(0 0 0 / 0.24));
+    --vr-shadow-card:
+      inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.055)),
+      0 1px 2px light-dark(rgb(38 39 28 / 0.055), rgb(0 0 0 / 0.34)),
+      0 5px 14px light-dark(rgb(38 39 28 / 0.045), rgb(0 0 0 / 0.2));
+    --vr-shadow-float:
+      inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.08)),
+      0 14px 36px light-dark(rgb(38 39 28 / 0.14), rgb(0 0 0 / 0.56));
 
     /* Control heights */
     --vr-control-sm: 1.5rem;
@@ -144,6 +170,88 @@
 
   :root[data-theme="dark"] {
     color-scheme: dark;
+  }
+
+  /*
+   * Surface grain: a tile for the `background-image` of each plane, painted on the plane itself.
+   * The tiles come from scripts/generate-grain.ts. light-dark() takes only colors, so the theme
+   * picks the tile here; :where() keeps these rules weaker than data-grain="off".
+   */
+  :where(:root) {
+    --vr-grain-desk: url("./grain/desk-light.png");
+    --vr-grain-chrome: url("./grain/chrome-light.png");
+    --vr-grain-sheet: url("./grain/sheet-light.png");
+    --vr-grain-float: url("./grain/float-light.png");
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :where(:root:not([data-theme="light"])) {
+      --vr-grain-desk: url("./grain/desk-dark.png");
+      --vr-grain-chrome: url("./grain/chrome-dark.png");
+      --vr-grain-sheet: url("./grain/sheet-dark.png");
+      --vr-grain-float: url("./grain/float-dark.png");
+    }
+  }
+
+  :where(:root[data-theme="dark"]) {
+    --vr-grain-desk: url("./grain/desk-dark.png");
+    --vr-grain-chrome: url("./grain/chrome-dark.png");
+    --vr-grain-sheet: url("./grain/sheet-dark.png");
+    --vr-grain-float: url("./grain/float-dark.png");
+  }
+
+  [data-grain="off"] {
+    --vr-grain-desk: none;
+    --vr-grain-chrome: none;
+    --vr-grain-sheet: none;
+    --vr-grain-float: none;
+  }
+
+  [data-accent="violet"] {
+    --vr-focus: light-dark(#4c3cb2, #b0a5fa);
+    --vr-accent: light-dark(#4c3cb2, #9d90f8);
+    --vr-accent-hover: light-dark(#4433a6, #b3a8fb);
+    --vr-on-accent: light-dark(#ffffff, #120f2b);
+    --vr-accent-fg: light-dark(#4c3cb2, #b0a5fa);
+    --vr-accent-wash: light-dark(#ddd8e6, #2b2940);
+  }
+
+  [data-accent="amber"] {
+    --vr-focus: light-dark(#754500, #e8b04e);
+    --vr-accent: light-dark(#754500, #e2a03f);
+    --vr-accent-hover: light-dark(#693e00, #eeb45c);
+    --vr-on-accent: light-dark(#ffffff, #161108);
+    --vr-accent-fg: light-dark(#754500, #e8b04e);
+    --vr-accent-wash: light-dark(#ecdcc0, #35291a);
+  }
+
+  [data-accent="sage"] {
+    --vr-focus: light-dark(#1a5b36, #6cc796);
+    --vr-accent: light-dark(#1a5b36, #4bb57d);
+    --vr-accent-hover: light-dark(#154d2c, #66c893);
+    --vr-on-accent: light-dark(#ffffff, #071910);
+    --vr-accent-fg: light-dark(#1a5b36, #6cc796);
+    --vr-accent-wash: light-dark(#d3e1d1, #1d3026);
+  }
+
+  /* Flat: what sits on the page loses its shadow; what floats over it keeps one. */
+  [data-depth="flat"] {
+    --vr-shadow-control: none;
+    --vr-shadow-well: none;
+    --vr-shadow-card: none;
+  }
+
+  [data-depth="rich"] {
+    --vr-shadow-control:
+      inset 0 1px 0 light-dark(rgb(255 254 249 / 0.8), rgb(255 255 255 / 0.09)),
+      0 2px 4px light-dark(rgb(38 39 28 / 0.12), rgb(0 0 0 / 0.42));
+    --vr-shadow-card:
+      inset 0 1px 0 light-dark(rgb(255 254 249 / 0.8), rgb(255 255 255 / 0.08)),
+      0 3px 8px light-dark(rgb(38 39 28 / 0.085), rgb(0 0 0 / 0.42)),
+      0 12px 26px light-dark(rgb(38 39 28 / 0.08), rgb(0 0 0 / 0.28));
+    --vr-shadow-float:
+      inset 0 1px 0 light-dark(rgb(255 254 249 / 0.8), rgb(255 255 255 / 0.1)),
+      0 18px 48px light-dark(rgb(38 39 28 / 0.22), rgb(0 0 0 / 0.68));
   }
 
   @media (prefers-reduced-motion: reduce) {

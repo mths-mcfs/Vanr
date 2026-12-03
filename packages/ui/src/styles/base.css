@@ -22,15 +22,16 @@
     font-weight: var(--vr-weight-regular);
     color: var(--vr-fg);
     background-color: var(--vr-bg-canvas);
+    background-image: var(--vr-grain-sheet);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
 
-  /* The root keeps the browser's font size so rem tokens scale with the reader's setting. */
+  /* The root keeps the browser's font size so rem tokens scale with the reader's setting, and it
+     alone paints the page: a background here would cover the grain. */
   body {
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-    background-color: var(--vr-bg-canvas);
   }
 
   :where(code, kbd, samp, pre) {

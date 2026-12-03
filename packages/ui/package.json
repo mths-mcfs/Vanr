@@ -13,16 +13,16 @@
   },
   "scripts": {
     "gallery": "vite --config gallery/vite.config.ts",
-    "gallery:build": "vite build --config gallery/vite.config.ts"
+    "gallery:build": "vite build --config gallery/vite.config.ts",
+    "grain": "bun scripts/generate-grain.ts"
   },
   "peerDependencies": {
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "dependencies": {
-    "@fontsource-variable/schibsted-grotesk": "5.3.0",
-    "@fontsource/commit-mono": "5.3.0",
-    "@fontsource/young-serif": "5.3.0",
+    "@fontsource/ibm-plex-sans": "5.3.0",
+    "@fontsource/jetbrains-mono": "5.3.0",
     "@vanr/contract": "workspace:*",
     "lucide-react": "1.64.0",
     "radix-ui": "1.8.1"

@@ -123,6 +123,7 @@ for (const size of ["sm", "md", "lg"] as const) {
   add(`AgentSigil ${size}`, <AgentSigil agentId="agt_1" name="Scout" size={size} />);
   add(`Wordmark ${size}`, <Wordmark size={size} />);
 }
+add("Input pill", <Input pill aria-label="Search" />);
 add("Input mono disabled", <Input mono disabled aria-label="Id" />);
 add("Textarea", <Textarea aria-label="Notes" />);
 add("Textarea invalid", <Textarea aria-label="Notes" aria-invalid />);
@@ -238,7 +239,7 @@ add(
     <p>app</p>
   </ToastProvider>,
 );
-for (const tone of ["info", "success", "warning", "danger"] as const) {
+for (const tone of ["info", "success", "warning", "danger", "decision"] as const) {
   add(
     `Callout ${tone}`,
     <Callout tone={tone} title="Title" actions={<Button size="sm">Retry</Button>}>
@@ -321,17 +322,19 @@ for (const tone of ["info", "success", "warning", "danger"] as const) {
 }
 add("Banner without action", <Banner>Connection lost. Reconnecting.</Banner>);
 for (const side of ["left", "right"] as const) {
-  add(
-    `Drawer ${side}`,
-    <Drawer>
-      <DrawerTrigger asChild>
-        <Button>Open navigation</Button>
-      </DrawerTrigger>
-      <DrawerContent title="Workspace navigation" side={side}>
-        content
-      </DrawerContent>
-    </Drawer>,
-  );
+  for (const variant of ["edge", "floating"] as const) {
+    add(
+      `Drawer ${side} ${variant}`,
+      <Drawer>
+        <DrawerTrigger asChild>
+          <Button>Open navigation</Button>
+        </DrawerTrigger>
+        <DrawerContent title="Workspace navigation" side={side} variant={variant}>
+          content
+        </DrawerContent>
+      </Drawer>,
+    );
+  }
 }
 add(
   "Menu with a radio group",
