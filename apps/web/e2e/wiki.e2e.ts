@@ -714,7 +714,7 @@ for (const colorScheme of ["light", "dark"] as const)
     for (const [fill, tone] of people) expect(fill).toBe(tone);
   });
 
-test("a proposal on a passage someone rewrites shows the published text it is on, not theirs as replaced", async ({
+test("a proposal on a passage someone rewrites is by the page alone, never by another paragraph", async ({
   page,
   browser,
   server,
@@ -727,34 +727,71 @@ test("a proposal on a passage someone rewrites shows the published text it is on
   const teammate = await seedUser({ joins: { by: owner } });
   const title = "Closing checklist";
   const api = await apiAs(owner);
-  const slug = await createPage(api, owner, { title, body: "Close the gate.\n\nCount the till." });
-  await propose(api, owner, slug, { oldStr: "Close the gate.", newStr: "Lock the gate." });
+  const slug = await createPage(api, owner, { title, body: "Prepare.\n\nWash.\n\nPack.\n\nThe end." });
+  await propose(api, owner, slug, { oldStr: "Wash.", newStr: "Scrub." });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   const change = editor.getByRole("region", { name: t("wiki", "proposals.by", { who: "Scribe" }) });
-  await expect(change).toContainText("Lock the gate.");
-  await expect(change).not.toContainText("Close the gate.");
+  const marks = editor.locator(".wiki-proposed__passage, .wiki-proposed__old");
+  await expect(change).toContainText("Scrub.");
+  await expect(marks).not.toHaveCount(0);
 
   const other = await browserOf(browser, server, await apiAs(teammate), testInfo.project.use.locale);
   const second = await other.newPage();
   await second.goto(page.url());
   const theirs = second.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await expect(theirs).toHaveAttribute("contenteditable", "true");
-  await theirs.getByText("Close the gate.").click();
-  await second.keyboard.press("Home");
-  await second.keyboard.press("Shift+End");
-  await second.keyboard.type("Water the flowers.");
-
-  await expect(editor).toContainText("Water the flowers.");
-  await expect(change).toContainText(
-    `${t("wiki", "proposals.published")}Close the gate.${t("wiki", "proposals.replacement")}Lock the gate.`,
-  );
-  await expect(editor.locator(".wiki-proposed__passage, .wiki-proposed__old")).toHaveCount(0);
-  await change.getByRole("button", { name: t("wiki", "proposals.reject") }).click();
-  await expect(change).toHaveCount(0);
-  await expect(editor).toContainText("Water the flowers.");
+  const panel = page.getByRole("region", { name: t("wiki", "proposals.title", { count: 1 }) });
+  // It is rewritten, a paragraph comes in above it, and the ones around it trade places.
+  for (const [block, key, typed, all] of [
+    ["Wash.", "End", " Use cold water.", ["Prepare.", "Wash. Use cold water.", "Pack.", "The end."]],
+    ["Prepare.", "Enter", "Note.", ["Prepare.", "Note.", "Wash. Use cold water.", "Pack.", "The end."]],
+    ["Prepare.", "Backspace", "Pack.", ["Pack.", "Note.", "Wash. Use cold water.", "Pack.", "The end."]],
+    ["Pack.", "Backspace", "Prepare.", ["Pack.", "Note.", "Wash. Use cold water.", "Prepare.", "The end."]],
+  ] as const) {
+    const paragraph = theirs.locator(":scope > p").filter({ hasText: new RegExp(`^${block}$`) });
+    await paragraph.last().click({ clickCount: key === "Backspace" ? 3 : 1 });
+    if (key === "Enter") await second.keyboard.press("End");
+    await second.keyboard.press(key);
+    await second.keyboard.type(typed);
+    for (const [n, text] of all.entries())
+      await expect(editor.locator(":scope > p").nth(n)).toContainText(text);
+    await expect(change).toHaveCount(0);
+    await expect(marks).toHaveCount(0);
+    await expect(panel.getByText("Scrub.")).toBeVisible();
+    await expect(panel.getByRole("button", { name: t("wiki", "proposals.accept") })).toBeEnabled();
+    await expect(panel.getByRole("button", { name: t("wiki", "proposals.reject") })).toBeEnabled();
+  }
+  await panel.getByRole("button", { name: t("wiki", "proposals.reject") }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(editor).toContainText("Wash. Use cold water.");
   await other.close();
+});
+
+test("a proposal on a line of a quoted code block strikes that alone, also once the page is edited", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const owner = await seedUser({ workspace: "Harbour Café" });
+  const title = "Fruit";
+  const api = await apiAs(owner);
+  const body = "> ```banana\n> ana\n> tail\n> ```\n\nThe end.";
+  const slug = await createPage(api, owner, { title, body });
+  await propose(api, owner, slug, { oldStr: "\n> ana", newStr: "\n> axa" });
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+  await expect(editor).toHaveAttribute("contenteditable", "true");
+  await expect(editor.locator(".wiki-proposed__old")).toHaveText(["n"]);
+  await editor.getByText("The end.").click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" Really.");
+  await expect(editor).toContainText("The end. Really.");
+  await expect(editor.locator(".wiki-proposed__old")).toHaveText(["n"]);
 });
 
 const section = ["Pack.", "Inventory.", "Milk.", "Wash."];

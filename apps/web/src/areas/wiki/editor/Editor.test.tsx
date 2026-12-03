@@ -129,8 +129,8 @@ describe("proposed changes in the live text", () => {
       expect(text.textContent).toContain("First, Cover the oven. Then leave.");
       expect(text.textContent).toContain("Really. The end.");
     }
-    // The change keeps its place by the paragraph being edited.
-    expect(editor.before("p/0")).toBe("First, Cover the oven. Then leave.");
+    // Its passage is no longer there: the change is by the page alone.
+    expect(editor.shown()).toEqual([]);
 
     await editor.show(none());
     expect(editor.shown()).toEqual([]);
@@ -206,11 +206,10 @@ describe("proposed changes in the live text", () => {
   });
 
   test("among equal words of one block, the one the change names is marked", async () => {
-    const struck = async (page: string, oldStr: string, newStr: string) => {
-      const { text } = await open(
-        shared(`${page}\n\nThe end.\n`).mine,
-        asksOn(`${page}\n\nThe end.\n`, [oldStr, newStr]),
-      );
+    const struck = async (page: string, oldStr: string, newStr: string, edited = false) => {
+      const { mine, theirs } = shared(`${page}\n\nThe end.\n`);
+      const { text } = await open(mine, asksOn(`${page}\n\nThe end.\n`, [oldStr, newStr]));
+      if (edited) await act(async () => typeAtBlock(theirs, 1, "Really. "));
       const marks = [...text.querySelectorAll(".wiki-proposed__old")];
       for (const each of marks) each.replaceWith(`<${each.textContent}>`);
       return text.firstElementChild?.textContent?.replace("change p/0", "");
@@ -248,6 +247,19 @@ describe("proposed changes in the live text", () => {
     // The language of a code block is not its code, also when it says the same.
     expect(await struck("```banana\nana\n```", "\nana", "\naxa")).toBe("a<n>a");
     expect(await struck("```go now\ngo now\n```", "\ngo now", "\ngo on")).toBe("go <now>");
+    // What a quote or an item puts before each line of a code is not in it.
+    const quoted = "> ```banana\n> ana\n>\n> tail\n> ```";
+    for (const edited of [false, true])
+      for (const [page, oldStr, newStr, shown] of [
+        [quoted, "\n> ana", "\n> axa", "a<n>a\n\ntail"],
+        [quoted, "> tail", "> tall", "ana\n\nta<i>l"],
+        [quoted, ">\n> tail", "> tail", "ana\n<\n>tail"],
+        [quoted, "ana\n>\n> tail", "tail", "<ana\n\n>tail"],
+        ["> > ~~~\n> >  ana\n> > tail\n> > ~~~", "\n> > tail", "\n> > tall", " ana\nta<i>l"],
+        ["- ```ana\n  ana\n    tail\n  ```", "\n  ana", "\n  axa", "a<n>a\n  tail"],
+        [">     ana\n>     tail", "tail", "tall", "ana\nta<i>l"],
+      ] as const)
+        expect([page, await struck(page, oldStr, newStr, edited)]).toEqual([page, shown]);
   });
 
   test("a character is struck whole, also one written in many parts", async () => {
@@ -265,7 +277,7 @@ describe("proposed changes in the live text", () => {
     }
   });
 
-  test("a passage another person rewrites loses its marks, and the change is told its text is not the published one", async () => {
+  test("a passage another person rewrites has no marks nor card, until it says what was published again", async () => {
     const { mine, theirs } = shared(BODY);
     const editor = await open(
       mine,
@@ -274,12 +286,12 @@ describe("proposed changes in the live text", () => {
     expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
 
     await act(async () => typeAtBlock(theirs, 4, "Water the flowers.", true));
-    expect(editor.before("p/0")).toBe("Water the flowers.");
-    expect([editor.edited(), editor.railed()]).toEqual([["change p/0"], ["Cover the oven. Then leave."]]);
+    expect([editor.shown(), editor.railed()]).toEqual([["change p/1"], ["Cover the oven. Then leave."]]);
     expect(editor.struck()).toEqual(["oven"]);
     expect(markdownOf(mine)).toBe(BODY.replace("The end.", "Water the flowers."));
 
     await act(async () => typeAtBlock(theirs, 4, "The end.", true));
+    expect(editor.before("p/0")).toBe("The end.");
     expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
   });
 
@@ -310,7 +322,7 @@ describe("proposed changes in the live text", () => {
     }
   });
 
-  test("what others do to the page, step by step, never strikes a twin of the passage or hides its card", async () => {
+  test("what others do to the page, step by step, never strikes a twin of the passage nor takes the card from what is left of it", async () => {
     const page = (...blocks: string[]) => `${blocks.join("\n\n")}\n`;
     const one = page("Prepare.", "Wash.", "Pack.", "The end.");
     const two = page("Prepare.", "Wash.", "Wash.", "Pack.", "The end.");
@@ -330,9 +342,9 @@ describe("proposed changes in the live text", () => {
       [
         one,
         ["Wash.", "Scrub."],
-        [["put", 1, "Wash."], "Prepare. Wash. Wash. ! Pack. The end."],
+        [["put", 1, "Wash."], "Prepare. Wash. ! Wash. Pack. The end."],
         [["write", 3, "Pack. Updated."], "Prepare. Wash. ! Wash. Pack. Updated. The end."],
-        [["write", 0, "Ready."], "Ready. Wash. Wash. ! Pack. Updated. The end."],
+        [["write", 0, "Ready."], "Ready. Wash. ! Wash. Pack. Updated. The end."],
         [["cut", 1], "Ready. <Wash>. | Pack. Updated. The end."],
       ],
       // Two blocks are copied before themselves, and then only one of the copied ones has no equal.
@@ -355,13 +367,24 @@ describe("proposed changes in the live text", () => {
           ["put", 0, "Pack."],
           "Pack. Inventory. Milk. Wash. Prepare. Wash. ! Stop. The end.",
         ],
-        // The one left of the passage's own blocks has the card, not the twin that stood by others.
-        [["cut", 4], "Pack. Inventory. Milk. Wash. Wash. ! Stop. The end."],
+        // Both twins are there and nothing tells which is its own: the card is by one, and none is struck.
+        [["cut", 4], "Pack. Inventory. Milk. Wash. ! Wash. Stop. The end."],
+      ],
+      // It is taken out, and the twin left stands by others.
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 0], ["cut", 0], "Pack. Inventory. Milk. Wash. Stop. The end."],
       ],
       [
         long,
         ["Prepare.\n\nWash.", "Prepare."],
-        [["cut", 0], ["cut", 0], "Pack. Inventory. Milk. Wash. ! Stop. The end."],
+        [
+          ["write", 0, "Ready."],
+          ["write", 5, "Dry."],
+          "Ready. Wash. ! Pack. Inventory. Milk. Dry. Stop. The end.",
+        ],
+        [["write", 1, "Rinse."], "Ready. Rinse. Pack. Inventory. Milk. Dry. Stop. The end."],
       ],
       // As many twins as there were: the passage's is still there, whatever is around it.
       [
@@ -400,23 +423,26 @@ describe("proposed changes in the live text", () => {
         [["cut", 1], "Prepare. ! Pack. The end."],
         [["cut", 0], "Pack. The end."],
       ],
-      // A passage with no equal: written over, with a block of others put before it, and taken out.
+      // A passage written over has no card, whatever comes by it, until it says the same again.
       [
         one,
-        ["Pack.", "Go."],
-        [["write", 2, "Pack it."], "Prepare. Wash. Pack it. ! The end."],
-        [["put", 2, "Wash."], "Prepare. Wash. Wash. Pack it. ! The end."],
-        [["write", 0, "Ready."], "Ready. Wash. Wash. Pack it. ! The end."],
-        [["write", 0, "Prepare."], "Prepare. Wash. Wash. Pack it. ! The end."],
-        // A copy more of another block is what it may have become.
-        [["cut", 3], "Prepare. Wash. Wash. ! The end."],
-        [["cut", 2], "Prepare. Wash. The end."],
+        ["Wash.", "Scrub."],
+        [["write", 1, "Wash. Use cold water."], "Prepare. Wash. Use cold water. Pack. The end."],
+        [["put", 1, "Note."], "Prepare. Note. Wash. Use cold water. Pack. The end."],
+        [
+          ["cut", 1],
+          ["write", 0, "Pack."],
+          ["write", 2, "Prepare."],
+          "Pack. Wash. Use cold water. Prepare. The end.",
+        ],
+        [["write", 1, "Wash."], "Pack. <Wash>. | Prepare. The end."],
       ],
-      // Its last word goes, and it says what the one before it does.
+      // Not by new text either when only a part of it is.
       [
-        page("Prepare.", "Pack.", "Pack it.", "The end."),
-        ["Pack it.", "Go."],
-        [["write", 2, "Pack."], "Prepare. Pack. Pack. ! The end."],
+        one,
+        ["Wash.\n\nPack.", "Go."],
+        [["write", 2, "Pack it."], ["put", 2, "Note."], "Prepare. Wash. ! Note. Pack it. The end."],
+        [["write", 1, "Rinse."], "Prepare. Rinse. Note. Pack it. The end."],
       ],
       // A passage whose blocks changed places has its card after all of them.
       [

@@ -96,10 +96,27 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
     [at, to] = [piece.end, piece.to];
   }
   if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
-  if (md.type === "code" || md.type === "inlineCode") {
-    // The code of a fenced block starts on the line after the fence, which may name the same.
-    const fenced = md.type === "code" && /^(```|~~~)/.test(body.slice(start, start + 3));
-    const inside = body.indexOf(raw, fenced ? Math.max(start, body.indexOf("\n", start) + 1) : start);
+  if (md.type === "code") {
+    // Each line of it ends one of the Markdown, after what a quote, an item or an indent puts before it. The
+    // first is the one after the fence, which may name the same.
+    const fenced = /^(```|~~~)/.test(body.slice(start, start + 3));
+    let [till, place] = [Math.max(fenced ? body.indexOf("\n", start) : -1, start - 1), to];
+    for (const [n, line] of raw.split("\n").entries()) {
+      if (n > 0) children.push({ start: till, end: till + 1, from: place, to: ++place, children: [] });
+      const next = body.indexOf("\n", till + 1);
+      till = next === -1 ? body.length : next;
+      const ends = endsOf(line, body, till - line.length);
+      if (ends === null) {
+        children.length = 0;
+        break;
+      }
+      const piece = { start: till - line.length, end: till, from: place, to: place + line.length };
+      children.push({ ...piece, children: [], ends });
+      place = piece.to;
+    }
+    to += raw.length;
+  } else if (md.type === "inlineCode") {
+    const inside = body.indexOf(raw, start);
     const till = inside + raw.length;
     if (inside !== -1 && till <= end) {
       const ends = endsOf(raw, body, inside) ?? undefined;
@@ -219,17 +236,11 @@ function sayingOf(block: Node): string {
   return saying;
 }
 
-function add<Key>(places: Map<Key, number[]>, key: Key, at: number) {
-  const same = places.get(key);
-  if (same === undefined) places.set(key, [at]);
-  else same.push(at);
-}
-
 /**
  * Finds a passage of the published document, its blocks `first` to `last`, in the one being edited: `at` is
  * the block its change goes after, `target` in the published one. It is `sure` on a page nobody edited, and
- * on an edited one when none of its blocks has an equal and they are still together. Else it is only the
- * likeliest place, for the card alone. Null when nothing of the passage is left, nor a text in its place.
+ * on an edited one when none of its blocks has an equal and they are still together. Else it is a block of
+ * it that is still there, for the card alone. Null when none is: what it became is never guessed.
  */
 function finder(published: Node, live: Node) {
   if (published.eq(live))
@@ -242,57 +253,51 @@ function finder(published: Node, live: Node) {
   ]);
   const placesIn = (all: string[]) => {
     const places = new Map<string, number[]>();
-    for (const [at, each] of all.entries()) add(places, each, at);
+    for (const [at, each] of all.entries()) {
+      const same = places.get(each);
+      if (same === undefined) places.set(each, [at]);
+      else same.push(at);
+    }
     return (each = "") => places.get(each) ?? [];
   };
   const [inWas, inNow] = [placesIn(was), placesIn(now)];
   const single = (each?: string) => inWas(each).length === 1 && inNow(each).length === 1;
-  const came = (each?: string) => inNow(each).length > inWas(each).length;
   return (first: number, last: number, target: number) => {
     const passage = was.slice(first + 1, last + 2);
     const [start = 0] = inNow(passage[0]);
     if (passage.every((each, n) => single(each) && now[start + n] === each))
       return { at: start - 1 + target - first, sure: true };
 
-    // The room for it: next to the closest blocks around it that are surely still there.
-    let [above, below] = [first, last + 2];
-    while (!single(was[above])) above--;
-    while (!single(was[below])) below++;
-    const room = new Set<number>();
-    for (let at = (inNow(was[above])[0] ?? 0) + 1; !single(now[at]); at++) room.add(at);
-    for (let at = (inNow(was[below])[0] ?? 0) - 1; !single(now[at]); at--) room.add(at);
-
-    // Where most of its blocks are, and then what was around it.
-    const starts = new Map<number, number[]>();
-    for (const [n, each] of passage.entries()) for (const at of inNow(each)) add(starts, at - n, at);
-    let [best, most, known] = [0, 0, false];
-    for (const [at, kept] of [...starts].sort(([one], [other]) => one - other)) {
-      const around = [
-        now[at - 1] === was[first],
-        now[at + passage.length] === was[last + 2],
-        kept.some((each) => room.has(each)),
-      ].filter(Boolean).length;
-      const score = kept.length * 4 + around;
-      if (score < most) continue;
-      [best, most] = [at, score];
-      // One block alone, of which fewer are left, may be only an equal of the passage's.
-      known =
-        kept.length + around > 1 || !kept.some((each) => inNow(now[each]).length < inWas(now[each]).length);
+    // What is left of it, by where it would start: which of its blocks, whether one is surely there (as many
+    // of it are as were) and whether one is the same of its equals, counted from the top.
+    const left = new Map<number, { kept: number[]; known: boolean; same: boolean }>();
+    for (const [n, each] of passage.entries()) {
+      const [before, after] = [inWas(each), inNow(each)];
+      const order = before.indexOf(first + 1 + n);
+      for (const [index, at] of after.entries()) {
+        const part = left.get(at - n) ?? { kept: [], known: false, same: false };
+        left.set(at - n, part);
+        part.kept.push(n);
+        part.known ||= after.length >= before.length;
+        part.same ||= index === order;
+      }
     }
-    // Without it, the text that came into its room, if any.
-    if (!known) {
-      const put = [...room].filter((at) => came(now[at]));
-      const written = put.filter((at) => inWas(now[at]).length === 0);
-      const places = written.length > 0 ? written : put;
-      const place = places[Math.min(Math.max(target, first) + 1 - above, places.length) - 1];
-      if (place !== undefined) return { at: place - 1, sure: false };
-      if (most === 0) return null;
+    // The place with most of its blocks, and then with what was around it.
+    const [above, below] = [was[first], was[last + 2]];
+    let [best, most] = [0, 0];
+    for (const [at, { kept, known, same }] of left) {
+      const follows = now[at - 1] === above;
+      const leads = now[at + passage.length] === below;
+      // Else it may be only an equal of a block that is gone.
+      const own =
+        known || kept.length === passage.length || (follows && single(above)) || (leads && single(below));
+      const score = kept.length * 4 + Number(follows) + Number(leads) + Number(same);
+      if (!own || score < most) continue;
+      const after = at + (kept.findLast((n) => n <= target - first) ?? kept[0] ?? 0);
+      if (score > most || after > best) best = after;
+      most = score;
     }
-    const ours = (each: string | undefined, n: number) => now[best + n] === each || came(now[best + n]);
-    let n = target - first;
-    while (n >= 0 && !ours(passage[n], n)) n--;
-    if (n < 0 && target >= first) n = passage.findIndex(ours);
-    return { at: best + n - 1, sure: false };
+    return most === 0 ? null : { at: best - 1, sure: false };
   };
 }
 
