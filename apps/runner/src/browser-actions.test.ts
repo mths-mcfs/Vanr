@@ -23,6 +23,7 @@ import {
   policy,
   send,
   sites,
+  tap,
   useGuardBrowser,
 } from "./testing/browser-guard";
 
@@ -661,6 +662,7 @@ test.skipIf(!chrome)(
       html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Confirmar <span style="display: contents">compra<i hidden>não</i></span></my-go>
         <my-go>Edit<span style="display: contents; visibility: hidden"> Archived <b style="visibility: visible">now</b></span><i hidden>never<my-go>ever</my-go></i></my-go>
         <my-skip>Archived<b slot="on">now</b></my-skip>
+        <my-icon id="boxless">Archived</my-icon><my-icon id="skipped">Archived</my-icon>
         <button aria-hidden="true">Escondido do leitor</button>
         <script>
           const define = (name, mode, body) => customElements.define(name, class extends HTMLElement {
@@ -668,6 +670,7 @@ test.skipIf(!chrome)(
           define('my-switch', 'open', '<div role="switch" tabindex="0" aria-label="Avisos" style="width:40px;height:20px" onclick="document.title=\\'ligado\\'"></div>');
           define('my-go', 'open', '<button><slot></slot></button>');
           define('my-skip', 'open', '<button>Save <span style="display:block;content-visibility:hidden"><slot></slot></span><span style="content-visibility:hidden"><slot name="on"></slot></span></button>');
+          define('my-icon', 'open', '<style>:host(#boxless) span{display:contents;visibility:hidden} :host(#skipped) span{display:block;content-visibility:hidden}</style><button title="Edit" style="width:30px;height:30px"><span><slot></slot></span></button>');
           define('my-closed', 'closed', '<button>Fechado</button>');
           define('my-form', 'open', '<form method="post" action="/comprar"><input name="nota" placeholder="Nota"><input name="chave" placeholder="Chave"><my-switch></my-switch><button><slot></slot></button></form>');
         </script>`),
@@ -709,12 +712,43 @@ test.skipIf(!chrome)(
     expect(edit.element?.label).toBe("Edit now");
     // content-visibility hides what is in a block, and nothing in an inline box.
     expect((await inspect(a, { action: "click", selector: "my-skip" })).element?.label).toBe("Save now");
+    // An icon whose only text is hidden goes by its title, in the list and in the check.
+    expect(page.text?.match(/button "Edit"/g)).toHaveLength(2);
+    for (const selector of ["#boxless", "#skipped"])
+      expect((await inspect(a, { action: "click", selector })).element?.label).toBe("Edit");
     expect(posts).toEqual([]);
     await act(a, { action: "click", selector: buy, expect: r.fingerprint });
     expect(posts).toEqual(["nota=rapido&chave=k3y-Shadow-77"]);
     // The numbers were of the document that went away.
     expect(await failure(act(a, { action: "click", selector: buy }))).toStartWith("not_found:");
     expect((await inspect(a, { action: "click", selector: buy })).element).toBeNull();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "fill clears nothing when the field does not take the focus: the draft that has it stays",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/drafts", () =>
+      html(`<my-ed></my-ed><div id="draft" contenteditable="true">open</div>
+        <input id="jump" value="kept" onfocus="draft.focus()"><script>
+        document.querySelector("my-ed").attachShadow({ mode: "open" }).innerHTML = '<div contenteditable="true">saved</div>';</script>`),
+    );
+    const page = await open(a, sites.https("site.test", "/drafts"));
+    const saved = /\[(\d+)\] \S+ "saved"/.exec(page.text ?? "")?.[1];
+    const t = tap(a, (_method, _code, pass) => pass());
+    const ed = "document.querySelector('my-ed').shadowRoot.firstChild";
+    const fill = async (selector = "none") => {
+      await t.run("draft.focus()");
+      const r = await failure(act(a, { action: "fill", selector, text: "new" }));
+      return [r.split(":")[0], await t.run(`[${ed}.innerText, draft.innerText, jump.value].join()`)];
+    };
+    await t.run(`${ed}.inert = true`);
+    expect(await fill("#jump")).toEqual(["page_changed", "saved,open,kept"]);
+    expect(await fill(saved)).toEqual(["page_changed", "saved,open,kept"]);
+    await t.run(`${ed}.inert = false`);
+    expect(await fill(saved)).toEqual(["passed", "new,open,kept"]);
   },
   60_000,
 );

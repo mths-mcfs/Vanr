@@ -149,9 +149,9 @@ interface Target {
 /** The tab's own document, around an iframe's. */
 const rootOf = (doc: Doc): Doc => (doc.parent ? rootOf(doc.parent) : doc);
 
-/** The addresses a srcdoc or blank iframe's document inherits from, its parent's first. */
-const inherited = (doc?: Doc): string[] =>
-  doc?.parent && /^about:/i.test(doc.address) ? [doc.parent.address, ...inherited(doc.parent)] : [];
+/** How many documents up a srcdoc or blank iframe inherits its address from, all of its own origin. */
+const inherits = (doc?: Doc): number =>
+  doc?.parent && /^about:/i.test(doc.address) ? 1 + inherits(doc.parent) : 0;
 
 interface Point {
   x: number;
@@ -259,6 +259,7 @@ const ACTING = new Set([
   "Runtime.evaluate",
   "Runtime.callFunctionOn",
   "Target.activateTarget",
+  "Page.bringToFront",
   "Target.createTarget",
 ]);
 
@@ -1709,23 +1710,29 @@ export class CdpBrowser implements BrowserDriver {
 
   private async fill(s: Session, t: Target, text: string | undefined) {
     const sid = this.page(s, t.doc.sessionId).sessionId;
-    await this.call(
-      s,
-      t.doc,
-      t.objectId,
-      `function () { this.scrollIntoView({ block: 'center' }); this.focus();
-        if (this.isContentEditable) { document.execCommand('selectAll'); document.execCommand('delete'); return; }
-        const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
-        if (d && d.set) d.set.call(this, ''); else this.value = '';
-        this.dispatchEvent(new Event('input', { bubbles: true })); }`,
-    );
-    await this.focusInPage(s);
-    if (!text) return;
-    // The text goes to the focus: in the field, or on the editor around it.
+    // A page without the focus only hears of `focus()` when the text comes, and may then move it elsewhere.
+    await s.cdp.send("Page.bringToFront", {}, sid);
+    this.page(s, sid);
+    // What clears an editor and the text go to the focus: it must be in the field, or on the editor around it.
     const focused = `function () {
       for (let a = document.activeElement; a; a = a.shadowRoot && a.shadowRoot.activeElement)
         if (this.contains(a) || (a.isContentEditable && a.contains(this))) return true;
       return false; }`;
+    const cleared = await this.call<boolean>(
+      s,
+      t.doc,
+      t.objectId,
+      `function () { this.scrollIntoView({ block: 'center' }); this.focus();
+        if (!(${focused}).call(this)) return false;
+        if (this.isContentEditable) { document.execCommand('selectAll'); document.execCommand('delete'); return true; }
+        const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
+        if (d && d.set) d.set.call(this, ''); else this.value = '';
+        this.dispatchEvent(new Event('input', { bubbles: true })); return true; }`,
+    );
+    await this.focusInPage(s);
+    if (!cleared)
+      throw new RunnerError("page_changed", "The field did not take the focus; nothing was cleared or typed");
+    if (!text) return;
     if (!(await this.call<boolean>(s, t.doc, t.objectId, focused)))
       throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
     this.page(s, sid);
@@ -1826,12 +1833,19 @@ export class CdpBrowser implements BrowserDriver {
     return t?.doc.parent ? { ...seen, url: t.doc.url } : seen;
   }
 
-  /** What a node (without one, the focus) is and its document's address at that moment, with their fingerprint. */
+  /** What a node (without one, the focus) is and its document's addresses at that moment, with their fingerprint. */
   private async facts(s: Session, t: Target | null, at: At, on = "") {
-    const fn = `function (focus) { return { url: location.href, element: (${DESCRIBE_FN}).call(this, focus) }; }`;
-    type Seen = { url: string; element: ElementFacts | null };
-    const seen = await this.call<Seen>(s, at, on || null, fn, [{ value: !on }]);
-    return { ...seen, fingerprint: fingerprintOf([seen.url, ...inherited(t?.doc)], seen.element) };
+    const fn = `function (focus, up) {
+      const route = [];
+      for (let w = window; up--; ) route.push((w = w.parent).location.href);
+      return { url: location.href, route, element: (${DESCRIBE_FN}).call(this, focus) }; }`;
+    type Seen = { url: string; route: string[]; element: ElementFacts | null };
+    const args = [{ value: !on }, { value: inherits(t?.doc) }];
+    const { url, route, element } = await this.call<Seen>(s, at, on || null, fn, args).catch(async (err) => {
+      if (!t || (await this.alive(s, t))) throw err;
+      throw new RunnerError("page_changed", "The element's document went away; nothing more was done");
+    });
+    return { url, element, fingerprint: fingerprintOf([url, ...route], element) };
   }
 
   /**
@@ -1951,15 +1965,22 @@ export class CdpBrowser implements BrowserDriver {
       let where = info.url;
       if (ON_ELEMENT.has(a.action) && (verdict.ok || verdict.reason === "read_only"))
         t = await this.locate(s, need(a.selector, "an element"));
-      if (verdict.ok && t) {
-        if (t.doc.parent && !IN_FRAME.has(a.action)) throw new RunnerError("not_allowed", FRAME_LIMIT);
-        verdict = actionAllowed(t.doc.site, a.action);
-        where = t.doc.url;
+      if (t) {
+        // The rules of the page it was found in, which may be another tab's by now, and of its frame.
+        const root = rootOf(t.doc);
+        verdict = actionAllowed(root.site, a.action);
+        where = root.url;
+        if (verdict.ok && t.doc.parent) {
+          if (!IN_FRAME.has(a.action)) throw new RunnerError("not_allowed", FRAME_LIMIT);
+          verdict = actionAllowed(t.doc.site, a.action);
+          where = t.doc.url;
+        }
       }
       if (!verdict.ok) {
         // A read-only origin: a link becomes a navigation (the rule checks the target), without a click event.
         if (verdict.reason === "read_only" && a.action === "click" && t) {
           const href = await this.linkOf(s, t);
+          this.page(s, rootOf(t.doc).sessionId);
           if (href) return this.open(s, href);
         }
         throw new RunnerError("not_allowed", blockMessage(verdict.reason, hostOf(where), verdict.category));

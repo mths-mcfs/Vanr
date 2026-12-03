@@ -625,14 +625,17 @@ test.skipIf(!chrome)(
     const at = sites.https("site.test", "/routes");
     await open(a, at);
     const s = Reflect.get(browser, "sessions").get(a.id);
-    // What happens right after the click's first (before the mouse moves) or second look at the element.
+    // What happens right after the click's first (before the mouse moves) or second look at the element, or right
+    // before its last one (-3).
     let look = 0;
     let moves = 0;
     let then: [number, () => unknown] = [0, () => undefined];
     const t = tap(a, async (method, code, pass) => {
       if (method === "Input.dispatchMouseEvent") moves++;
+      const nth = code.includes("isSubmit") ? ++look : Number.NaN;
+      if (nth === -then[0]) await then[1]();
       const out = await pass();
-      if (code.includes("isSubmit") && ++look === then[0]) await then[1]();
+      if (nth === then[0]) await then[1]();
       return out;
     });
     const click = async (selector: string, on: number, what: () => unknown) => {
@@ -669,6 +672,17 @@ test.skipIf(!chrome)(
       1,
     ]);
     expect(await click("3", 1, () => t.run("location.hash = 'other'"))).toEqual(["page_changed", 0, 1]);
+    // The addresses a frame inside another inherits are the checked ones up to the press, and both are still there.
+    const nested = `<iframe srcdoc="<button onclick='top.hit = 1'>Deep</button>"></iframe>`;
+    await t.run(`frames[0].document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(nested)})`);
+    expect((await act(a, { action: "read" })).text).toContain('[5] button "Deep"');
+    expect(await click("5", 2, () => undefined)).toEqual(["passed", 1, 3]);
+    for (const change of ["frames[0].location.hash += 'x'", "location.hash += 'x'"])
+      for (const on of [2, -3])
+        expect((await click("5", on, () => t.run(change))).join()).toBe("page_changed,0,1");
+    const drop = () => t.run("document.querySelector('iframe').remove()");
+    expect(await click("5", -3, drop)).toEqual(["page_changed", 0, 1]);
+    await t.run(`document.body.insertAdjacentHTML("afterbegin", ${JSON.stringify(frame)})`);
     // Inside a component with two buttons: what decorates the button may go away, the button may not.
     const inner = (code: string) =>
       t.run(`document.querySelector("my-two").shadowRoot.querySelector(${code}`);
@@ -722,6 +736,52 @@ test.skipIf(!chrome)(
     after = ["document.title", () => s.pages.reverse()];
     const denied = act(a, { action: "fill", selector: "#f", text: "y" }, only);
     expect(await failure(denied)).toStartWith("not_allowed:");
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "an element is under the rule of the page it is in, and of its frame, when its tab comes to the front midway",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/in", () =>
+      html(`<button onclick="document.title = 'hit'">Go</button><a href="/linked">More</a>`),
+    );
+    sites.page("other.test", "/out", () =>
+      html(`<iframe src="${sites.https("site.test", "/in")}"></iframe>`),
+    );
+    sites.page("site.test", "/linked", () => html("<title>linked</title>"));
+    const rules = [
+      { pattern: "site.test", access: "write" as const },
+      { pattern: "other.test", access: "read" as const },
+    ];
+    const strict = policy({ level: "strict", sites: rules });
+    await open(a, sites.https("site.test", "/in"), strict);
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    await s.cdp.send("Target.createTarget", { url: sites.https("other.test", "/out") });
+    while (s.pages.length < 2 || s.active !== 1) await Bun.sleep(20);
+    while (!(await act(a, { action: "read" }, strict)).text?.includes('[1] button "Go"\n[2] link "More"'))
+      await Bun.sleep(20);
+    expect((await inspect(a, { action: "click", selector: "1" }, strict)).allowed).toBe(false);
+    // The writable page is in front when the action starts, the read-only one when its number is looked for.
+    let when = "document.title";
+    const t = tap(a, async (_method, code, pass) => {
+      const out = await pass();
+      if (code.includes(when)) s.active = 1 - s.active;
+      if (code.includes(when)) when = "never";
+      return out;
+    });
+    s.active = 0;
+    expect(await failure(act(a, { action: "click", selector: "1" }, strict))).toContain(
+      `other.test:${sites.tlsPort} is read-only`,
+    );
+    // Its link opens in its own tab, or not at all.
+    when = "a[href]'";
+    expect(await failure(act(a, { action: "click", selector: "2" }, strict))).toStartWith("page_changed:");
+    expect(await t.run("location.pathname")).toBe("/out");
+    s.active = 1;
+    expect((await act(a, { action: "click", selector: "2" }, strict)).title).toBe("linked");
+    t.off();
   },
   60_000,
 );

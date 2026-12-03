@@ -204,8 +204,9 @@ export const DESCRIBE_FN = `function (focus) {
   const labelOf = (e) => (e.labels && e.labels[0] ? e.labels[0].innerText : "");
   const own = tag === "input" ? (editable ? el.placeholder || el.name : labelOf(el) || el.value || el.alt)
     : tag === "select" ? labelOf(el) || el.name
-    : editable ? "" : shown(el).trim() || shown(el, true);
-  const label = squash(el.getAttribute("aria-label") || own || el.title);
+    : editable ? "" : shown(el).trim();
+  // Hidden text only names what shows no name at all.
+  const label = squash(el.getAttribute("aria-label") || own || el.title || shown(el, true));
   const a = el.closest("a[href]");
   const isSubmit = (b) => (b.tagName === "BUTTON" && b.type === "submit") || (b.tagName === "INPUT" && (b.type === "submit" || b.type === "image"));
   const f = el.form || null;
