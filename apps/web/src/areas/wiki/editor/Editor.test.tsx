@@ -307,6 +307,77 @@ describe("proposed changes in the live text", () => {
     }
   });
 
+  test("what others do to the page, step by step, never strikes a twin of the passage or hides its card", async () => {
+    const page = (...blocks: string[]) => `${blocks.join("\n\n")}\n`;
+    const one = page("Prepare.", "Wash.", "Pack.", "The end.");
+    const two = page("Prepare.", "Wash.", "Wash.", "Pack.", "The end.");
+    const three = page("Prepare.", "Wash.", "Wash.", "Wash.", "Pack.", "The end.");
+    type Step = [does: "put" | "cut" | "write", index: number, text?: string];
+    const take = (doc: Y.Doc, [does, index, text = ""]: Step) => {
+      if (does === "write") return typeAtBlock(doc, index, text, true);
+      if (does === "cut") return textOf(doc).delete(index, 1);
+      const added = new Y.XmlElement("paragraph");
+      added.insert(0, [new Y.XmlText(text)]);
+      textOf(doc).insert(index, [added]);
+    };
+    const second = ["Wash.\n\nPack.", "Pack."] as const;
+    // After each step: the blocks, with the struck one in <> and the card as | (said to be on other text: !).
+    for (const [body, [oldStr, newStr], ...steps] of [
+      [
+        one,
+        ["Wash.", "Scrub."],
+        [["put", 1, "Wash."], "Prepare. Wash. Wash. ! Pack. The end."],
+        [["write", 3, "Pack. Updated."], "Prepare. Wash. Wash. ! Pack. Updated. The end."],
+        [["write", 0, "Ready."], "Ready. Wash. Wash. ! Pack. Updated. The end."],
+        [["cut", 1], "Ready. <Wash>. | Pack. Updated. The end."],
+      ],
+      [
+        two,
+        second,
+        [["cut", 1], "Prepare. Wash. ! Pack. The end."],
+        [["write", 2, "Pack it."], "Prepare. Wash. ! Pack it. The end."],
+      ],
+      // What is put between the two blocks of a passage is in it.
+      [two, ["Wash.\n\nPack.", "Go."], [["put", 3, "Note."], "Prepare. Wash. Wash. Note. Pack. ! The end."]],
+      [
+        two,
+        ["Prepare.\n\nWash.", "Prepare.\n\nScrub."],
+        [["write", 3, "Pack it."], "Prepare. <Wash>. | Wash. Pack it. The end."],
+        [["write", 0, "Ready."], "Ready. <Wash>. | Wash. Pack it. The end."],
+      ],
+      // Which of three is left can't be told, so it may be the one in the middle.
+      [
+        three,
+        ["Prepare.\n\nWash.\n\nWash.", "Prepare.\n\nWash.\n\nScrub."],
+        [["cut", 1], "Prepare. Wash. Wash. ! Pack. The end."],
+        [["cut", 1], "Prepare. Wash. ! Pack. The end."],
+        [["cut", 1], "Prepare. Pack. The end."],
+      ],
+      // A passage with no equal: written over, with a block of others put before it, and taken out.
+      [
+        one,
+        ["Pack.", "Go."],
+        [["write", 2, "Pack it."], "Prepare. Wash. Pack it. ! The end."],
+        [["put", 2, "Wash."], "Prepare. Wash. Wash. Pack it. ! The end."],
+        [["cut", 3], "Prepare. Wash. Wash. The end."],
+      ],
+      // Part of the passage is still there.
+      [one, ["Wash.\n\nPack.", "Go."], [["cut", 2], "Prepare. Wash. ! The end."]],
+    ] as [string, readonly [string, string], ...[Step, string][]][]) {
+      const { mine, theirs } = shared(body);
+      const { text } = await open(mine, asksOn(body, [oldStr, newStr]));
+      for (const [step, seen] of steps) {
+        await act(async () => take(theirs, step));
+        const blocks = [...text.children].map((each) => {
+          if (each.textContent === "change p/0") return each.querySelector("[data-edited=true]") ? "!" : "|";
+          const old = each.querySelector(".wiki-proposed__old")?.textContent;
+          return old ? each.textContent?.replace(old, `<${old}>`) : each.textContent;
+        });
+        expect(blocks.join(" ")).toBe(seen);
+      }
+    }
+  });
+
   test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {
     const editor = await open(shared(BODY).mine, asks(["Not here.", "Here."], ["the", "a"]));
     expect(editor.shown()).toEqual([]);

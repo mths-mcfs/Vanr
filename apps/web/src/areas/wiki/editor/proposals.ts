@@ -201,38 +201,87 @@ function place(
   return { published, places };
 }
 
+/** What each block says, to tell equal ones. A node never changes, so it is read once. */
+const sayings = new WeakMap<Node, string>();
+function sayingOf(block: Node): string {
+  const saying = sayings.get(block) ?? JSON.stringify(block);
+  sayings.set(block, saying);
+  return saying;
+}
+
 /**
- * For each block of the published document, the index of the same block in the document being edited, and
- * whether it can't be told from an equal one beside it that was put there or taken out.
+ * For each block of the published document, the index of the same block in the document being edited. When
+ * equal blocks came or went, the ones both documents have, in order, can be paired in more than one way: a
+ * block that isn't in the same pair in all of them is a `twin`, at the last place it may be. One that is in
+ * no pair was edited, and is at the new text in its place, or else it is gone.
  */
 function blocksIn(published: Node, live: Node): (index: number) => { at: number; twin: boolean } | null {
-  const shared = Math.min(published.childCount, live.childCount);
-  let head = 0;
-  while (head < shared && published.child(head).eq(live.child(head))) head++;
-  let tail = 0;
-  while (
-    tail < shared &&
-    published.child(published.childCount - 1 - tail).eq(live.child(live.childCount - 1 - tail))
-  )
-    tail++;
-  const shift = live.childCount - published.childCount;
-  // Equal blocks in a row may be counted from either end.
-  const twins = shift === 0 ? head : shared - tail;
-  tail = Math.min(tail, shared - head);
-  const sameAs = (index: number) => {
-    if (index < head) return index;
-    if (index >= published.childCount - tail) return index + shift;
-    const same: number[] = [];
-    for (let at = head; at < live.childCount - tail; at++)
-      if (live.child(at).eq(published.child(index))) same.push(at);
-    if (same.length === 1) return same[0] ?? null;
-    // While no block came or went, one being edited keeps its turn, unless another one took it.
-    const turn = shift === 0 ? live.child(index) : null;
-    return turn === null || published.content.content.some((each) => each.eq(turn)) ? null : index;
+  if (published.eq(live)) return (at) => ({ at, twin: false });
+  const ids = new Map<string, number>();
+  const idOf = (block: Node) => {
+    const saying = sayingOf(block);
+    const id = ids.get(saying) ?? ids.size;
+    ids.set(saying, id);
+    return id;
   };
+  const was = published.children.map(idOf);
+  const now = live.children.map(idOf);
+  const timesIn = (all: number[]) => {
+    const times = new Uint32Array(ids.size);
+    for (const id of all) times[id] = (times[id] ?? 0) + 1;
+    return (id = -1) => times[id] ?? 0;
+  };
+  const [inWas, inNow] = [timesIn(was), timesIn(now)];
+  const single = (id?: number) => inWas(id) === 1 && inNow(id) === 1;
+  // What both start with, up to its last block with no equal, pairs in one way; so does what both end with.
+  const shared = Math.min(was.length, now.length);
+  let [head, tail] = [0, 0];
+  for (let at = 0; at < shared && was[at] === now[at]; at++) if (single(was[at])) head = at + 1;
+  for (let at = 1; at <= shared - head && was.at(-at) === now.at(-at); at++)
+    if (single(was.at(-at))) tail = at;
+  const old = was.slice(head, was.length - tail);
+  const fresh = now.slice(head, now.length - tail);
+  // How many pairs there can be in the first `i` and `j` blocks, and in those from `i` and `j` on.
+  const width = fresh.length + 1;
+  const before = new Uint32Array((old.length + 1) * width);
+  const after = new Uint32Array(before.length);
+  const most = (table: Uint32Array, i: number, j: number) => table[i * width + j] ?? 0;
+  for (let i = 1; i <= old.length; i++)
+    for (let j = 1; j < width; j++)
+      before[i * width + j] =
+        old[i - 1] === fresh[j - 1]
+          ? most(before, i - 1, j - 1) + 1
+          : Math.max(most(before, i - 1, j), most(before, i, j - 1));
+  for (let i = old.length - 1; i >= 0; i--)
+    for (let j = width - 2; j >= 0; j--)
+      after[i * width + j] =
+        old[i] === fresh[j]
+          ? most(after, i + 1, j + 1) + 1
+          : Math.max(most(after, i + 1, j), most(after, i, j + 1));
+  const all = most(after, 0, 0);
+  const pairsOf = (i: number) =>
+    fresh.flatMap((id, j) =>
+      id === old[i] && most(before, i, j) + 1 + most(after, i + 1, j + 1) === all ? [j] : [],
+    );
+  const mayBeAlone = (i: number) =>
+    Array.from({ length: width }, (_, j) => most(before, i, j) + most(after, i + 1, j)).includes(all);
   return (index) => {
-    const at = sameAs(index);
-    return at === null ? null : { at, twin: index < head && index >= twins };
+    if (index < head) return { at: index, twin: false };
+    if (index >= was.length - tail) return { at: index + now.length - was.length, twin: false };
+    // One with no equal is itself, also where it was moved to.
+    if (single(was[index])) return { at: now.findIndex((id) => id === was[index]), twin: false };
+    const i = index - head;
+    const pairs = pairsOf(i);
+    const at = pairs.at(-1);
+    if (at !== undefined) return { at: head + at, twin: pairs.length > 1 || mayBeAlone(i) };
+    let [previous, next] = [i - 1, i + 1];
+    while (previous >= 0 && pairsOf(previous).length === 0) previous--;
+    while (next < old.length && pairsOf(next).length === 0) next++;
+    const from = previous < 0 ? -1 : (pairsOf(previous)[0] ?? -1);
+    const to = next < old.length ? (pairsOf(next).at(-1) ?? width) : width;
+    const edited = fresh.flatMap((id, j) => (j > from && j < to && inWas(id) === 0 ? [head + j] : []));
+    const place = edited[Math.min(i - previous, edited.length) - 1];
+    return place === undefined ? null : { at: place, twin: false };
   };
 }
 
@@ -262,10 +311,14 @@ function locate(live: Node, published: Node, { from, to }: Place, blockIn: Retur
     // Something put between two blocks of the passage is in it.
     if (next !== null && found !== null && found.at !== next) edited = true;
     next = found === null ? null : found.at + 1;
-    let start = found === null ? 0 : startOf(live, found.at);
-    let end = start + (block?.nodeSize ?? 0);
-    after = block === null ? null : end;
-    if (found?.twin || !block?.eq(published.child(index))) {
+    if (found === null || block === null) {
+      edited = true;
+      continue;
+    }
+    let start = startOf(live, found.at);
+    let end = start + block.nodeSize;
+    after = end;
+    if (found.twin || !block.eq(published.child(index))) {
       edited = true;
       continue;
     }
@@ -281,7 +334,7 @@ function locate(live: Node, published: Node, { from, to }: Place, blockIn: Retur
     if (from !== to || $to.depth > 0)
       marks.push(Decoration.node(start, end, { class: "wiki-proposed__passage" }));
   }
-  return after === null ? null : { marks, after, edited };
+  return after === null ? null : { marks: edited ? [] : marks, after, edited };
 }
 
 function decorate(live: Node, placed: Placed, host: (key: string) => HTMLElement): Shown {
