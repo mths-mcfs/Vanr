@@ -94,7 +94,9 @@ describe("the debate's estimate", () => {
     });
     expect(real * 3).toBeLessThan(estimate.upToUsd ?? 0);
     expect(TURN_EXTRA_CHARS).toBeGreaterThan(0);
-    expect(debateEstimate([agent], { roundLimit: 4 }, at).upToUsd).toBeGreaterThan(estimate.upToUsd ?? Infinity);
+    expect(debateEstimate([agent], { roundLimit: 4 }, at).upToUsd).toBeGreaterThan(
+      estimate.upToUsd ?? Infinity,
+    );
     expect(debateEstimate([], { roundLimit: 1 }, at)).toEqual({ calls: 0, upToUsd: 0 });
     expect(routineEstimate({ upToUsd: null, calls: null, recent: [0.5, 1.5] })).toEqual({
       upToUsd: null,

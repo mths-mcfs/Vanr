@@ -64,9 +64,9 @@ describe("price per call", () => {
     const call = { model: "no-such-model", usage: usage(1), at };
     expect(PRICES.at("no-such-model", at)).toBeNull();
     expect(() => costUsd(PRICES, call)).toThrow("No price for the model no-such-model");
-    expect(() =>
-      estimateUsd(PRICES, { model: "no-such-model", promptBytes: 1, maxTokens: 1, at }),
-    ).toThrow("No price for the model no-such-model");
+    expect(() => estimateUsd(PRICES, { model: "no-such-model", promptBytes: 1, maxTokens: 1, at })).toThrow(
+      "No price for the model no-such-model",
+    );
     // The plan of whoever paired the runner pays for its own models.
     expect(costUsd(PRICES, { ...call, keySource: "plan" })).toBe(0);
   });
@@ -77,7 +77,12 @@ describe("price per call", () => {
     // Over 272k the prompt pays the long tier: 4 + 15.
     expect(cost("gpt-6.2-sol", million)).toBeCloseTo(19, 10);
     // 200k in at 2, 50k read at 0.10, 10k written at 2.50 and 1k out at 10.
-    const cached = { inputTokens: 200_000, cachedTokens: 50_000, cacheWriteTokens: 10_000, outputTokens: 1000 };
+    const cached = {
+      inputTokens: 200_000,
+      cachedTokens: 50_000,
+      cacheWriteTokens: 10_000,
+      outputTokens: 1000,
+    };
     expect(cost("gpt-6.2-sol", cached)).toBeCloseTo(0.4 + 0.005 + 0.025 + 0.01, 10);
     expect(cost("gemini-4-neon", million)).toBeCloseTo(18, 10);
     expect(cost("x-ai/grok-4.7", { ...million, inputTokens: 100_000 })).toBeCloseTo(6.2, 10);

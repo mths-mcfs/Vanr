@@ -2267,9 +2267,9 @@ export class AgentRuntime implements RuntimePort {
         threadId: live.threadId,
         cloud: live.cloud,
       });
-      // The harness on the runner talks through the MCP bridge, which carries only text: without the shot, the
-      // screen is of no use there. Its toolset, and the search for deferred tools, exist only in Anthropic's API. In a draft, a question doesn't become a card in the channel (whoever didn't ask
-      // would read it).
+      // The screen's toolset and the search for deferred tools exist only in Anthropic's API; the harness on the runner
+      // talks through the MCP bridge, which carries only text, and without the shot the screen is of no use. In a
+      // draft, a question doesn't become a card in the channel (whoever didn't ask would read it).
       const claudeApi = provider?.kind === "anthropic" || provider?.kind === "fake";
       const tools = offered.filter(
         (t) => !(!claudeApi && t.builtin === COMPUTER_TOOLSET) && !(draftFor && t.name === "ask_user"),
