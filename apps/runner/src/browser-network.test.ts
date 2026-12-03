@@ -787,6 +787,96 @@ test.skipIf(!chrome)(
 );
 
 test.skipIf(!chrome)(
+  "a read-only page's link opens the address that was checked, or nothing when it changed since",
+  async () => {
+    const a = agent();
+    const ro = policy({
+      level: "strict",
+      sites: ["site.test", "frame.test", "other.test"].map((pattern) => ({
+        pattern,
+        access: "read" as const,
+      })),
+    });
+    const to = (path: string) => sites.https("other.test", path);
+    for (const p of ["/notes", "/swapped"]) sites.page("other.test", p, () => html(`<title>${p}</title>`));
+    // A link with a child, one around a component's slot, and one covered whole by another link.
+    const links = `<a id="l" href="${to("/notes")}"><span id="in">Notes</span></a><button id="b">Go</button><my-l><b id="slotted">Slotted</b></my-l>
+      <div style="position:relative"><a id="under" href="${to("/notes")}">Under</a><a href="${to("/swapped")}" style="position:absolute;inset:0">Over</a></div>
+      <script>document.querySelector("my-l").attachShadow({ mode: "open" }).innerHTML = '<a href="${to("/notes")}"><slot></slot></a>'</script>`;
+    sites.page("frame.test", "/in", () => html(links.replace(">Under<", ">Far<")));
+    sites.page("site.test", "/in", () => html(links));
+    sites.page("site.test", "/ro", () =>
+      html(`${links}<iframe src="${sites.https("frame.test", "/in")}"></iframe><iframe src="/in"></iframe>`),
+    );
+    const start = async () => {
+      let text = "";
+      while (text.split(/link "(?:Under|Far)"/).length < 4) {
+        text = (await open(a, sites.https("site.test", "/ro"), ro)).text ?? "";
+      }
+      return (name: string, nth: number) =>
+        [...text.matchAll(new RegExp(`^\\[(\\d+)\\] link "${name}"`, "gm"))][nth]?.[1] ?? "none";
+    };
+    const check = async (selector: string, p = ro) => {
+      const r = await inspect(a, { action: "click", selector }, p);
+      expect(r).toMatchObject({ allowed: false, element: { href: to("/notes") } });
+      return { action: "click" as const, selector, expect: r.fingerprint };
+    };
+    // The page's own link, one in another process and one in a frame of the page's process.
+    for (const name of ["Notes", "Slotted", "Under", "Far"])
+      for (const nth of { Under: [0, 1], Far: [0] }[name] ?? [0, 1, 2]) {
+        const link = await check((await start())(name, nth));
+        expect((await act(a, link, ro)).url).toBe(to("/notes"));
+      }
+    // A read-only frame in a page the agent may act on.
+    const mixed = {
+      ...ro,
+      sites: [{ pattern: "site.test", access: "write" as const }, ...ro.sites.slice(1)],
+    };
+    const framed = await check((await start())("Far", 0), mixed);
+    expect((await act(a, framed, mixed)).url).toBe(to("/notes"));
+    for (const selector of ["#in", "#slotted"]) {
+      await start();
+      expect((await act(a, await check(selector), ro)).url).toBe(to("/notes"));
+    }
+
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    const swap = `for (const d of [document, ...Array.from(frames, (f) => { try { return f.document } catch { return document } })])
+      d.querySelector("#l").href = ${JSON.stringify(to("/swapped"))}`;
+    const everywhere = async () => {
+      for (const id of [s.pages[s.active].sessionId, ...s.frames.keys()])
+        await s.cdp.send("Runtime.evaluate", { expression: swap }, id).catch(() => {});
+    };
+    const before = sites.hits.length;
+    for (const nth of [0, 1, 2]) {
+      const link = await check((await start())("Notes", nth));
+      await everywhere();
+      expect(await failure(act(a, link, ro))).toStartWith("page_changed:");
+      expect((await act(a, { action: "read" }, ro)).url).toBe(sites.https("site.test", "/ro"));
+    }
+    await start();
+    expect(await failure(act(a, { action: "click", selector: "#l", expect: "" }, ro))).toStartWith(
+      "page_changed:",
+    );
+    // What is not a link stays read-only, checked or not.
+    const b = await inspect(a, { action: "click", selector: "#b" }, ro);
+    const go = act(a, { action: "click", selector: "#b", expect: b.fingerprint }, ro);
+    expect(await failure(go)).toContain("read-only");
+    expect(sites.hits.slice(before).filter((h) => h.startsWith("other.test"))).toEqual([]);
+
+    // The link changes right after it was compared: the address compared is the one that opens.
+    const link = await check((await start())("Notes", 1));
+    const t = tap(a, async (_method, code, pass) => {
+      const out = await pass();
+      if (code.includes("const route = []")) await everywhere();
+      return out;
+    });
+    expect((await act(a, link, ro)).url).toBe(to("/notes"));
+    t.off();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
   "frames that do not answer cost the read neither the page's controls nor another frame's",
   async () => {
     const a = agent();

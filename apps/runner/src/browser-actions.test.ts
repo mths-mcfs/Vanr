@@ -754,6 +754,58 @@ test.skipIf(!chrome)(
 );
 
 test.skipIf(!chrome)(
+  "fill does not take the editor around another editor, or around a field, for the one it fills",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/nested", () =>
+      html(`<div id="draft" contenteditable="true"><p id="p">draft</p>
+          <div contenteditable="false"><my-cap></my-cap><div id="light" contenteditable="true">light</div><input id="plain" value="plain"></div>
+          <input id="within" value="within"></div>
+        <script>document.querySelector("my-cap").attachShadow({ mode: "open" }).innerHTML =
+          '<div contenteditable="true">shadow</div><input aria-label="inner" value="inner">';</script>`),
+    );
+    const page = await open(a, sites.https("site.test", "/nested"));
+    const number = (name: string) =>
+      new RegExp(`\\[(\\d+)\\] \\S+ "${name}"`).exec(page.text ?? "")?.[1] ?? "none";
+    const t = tap(a, (_method, _code, pass) => pass());
+    const cap = "document.querySelector('my-cap').shadowRoot";
+    const all = () =>
+      t.run(
+        `[p.innerText, ${cap}.firstChild.innerText, light.innerText, plain.value, within.value, ${cap}.lastChild.value].join()`,
+      );
+    const fields = [
+      [number("shadow"), `${cap}.firstChild`],
+      ["#light", "light"],
+      ["#plain", "plain"],
+      ["#within", "within"],
+      [number("inner"), `${cap}.lastChild`],
+    ] as const;
+    // The field cannot take the focus, which stays on the editor around it.
+    for (const [selector, field] of fields) {
+      await t.run(`${field}.inert = true; draft.focus()`);
+      expect(await failure(act(a, { action: "fill", selector, text: "new" }))).toStartWith("page_changed:");
+      expect(await all()).toBe("draft,shadow,light,plain,within,inner");
+      await t.run(`${field}.inert = false`);
+    }
+    // Nor does a part of the editor take the text to a field inside it that has the focus.
+    await t.run("within.focus()");
+    expect(await failure(act(a, { action: "fill", selector: "#p", text: "new" }))).toStartWith(
+      "page_changed:",
+    );
+    expect(await all()).toBe("draft,shadow,light,plain,within,inner");
+    for (const [selector] of fields) await act(a, { action: "fill", selector, text: "new" });
+    expect(await all()).toBe("draft,new,new,new,new,new");
+    // The whole page as one editor.
+    sites.page("site.test", "/body", () => html('<body contenteditable="true">old</body>'));
+    await open(a, sites.https("site.test", "/body"));
+    await act(a, { action: "fill", selector: "body", text: "page" });
+    expect(await t.run("document.body.innerText.trim()")).toBe("page");
+    t.off();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
   "what is in a masked field comes out neither in read nor in the check, though the accessibility tree has it",
   async () => {
     const a = agent();

@@ -1713,18 +1713,30 @@ export class CdpBrowser implements BrowserDriver {
     // A page without the focus only hears of `focus()` when the text comes, and may then move it elsewhere.
     await s.cdp.send("Page.bringToFront", {}, sid);
     this.page(s, sid);
-    // What clears an editor and the text go to the focus: it must be in the field, or on the editor around it.
+    // The editor an element is part of. Another one around it ends where something not editable, or a shadow root,
+    // stands between them; a field inside an editor is its own.
+    const editor = `(e) => {
+      while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable) e = e.parentElement;
+      return e; }`;
+    // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
     const focused = `function () {
-      for (let a = document.activeElement; a; a = a.shadowRoot && a.shadowRoot.activeElement)
-        if (this.contains(a) || (a.isContentEditable && a.contains(this))) return true;
-      return false; }`;
+      let a = document.activeElement;
+      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+      const editor = ${editor};
+      if (this.isContentEditable) return !!a && a.isContentEditable && editor(a) === editor(this);
+      while (a && a !== this) a = a.parentElement || a.getRootNode().host;
+      return !!a; }`;
+    // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
     const cleared = await this.call<boolean>(
       s,
       t.doc,
       t.objectId,
       `function () { this.scrollIntoView({ block: 'center' }); this.focus();
         if (!(${focused}).call(this)) return false;
-        if (this.isContentEditable) { document.execCommand('selectAll'); document.execCommand('delete'); return true; }
+        if (this.isContentEditable) {
+          const own = (${editor})(this);
+          if (own.select) own.select(); else getSelection().selectAllChildren(own);
+          document.execCommand('delete'); return true; }
         const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
         if (d && d.set) d.set.call(this, ''); else this.value = '';
         this.dispatchEvent(new Event('input', { bubbles: true })); return true; }`,
@@ -1824,7 +1836,9 @@ export class CdpBrowser implements BrowserDriver {
   ): Promise<{ url: string; element: ElementFacts | null; fingerprint: string }> {
     const tab = this.page(s, t ? rootOf(t.doc).sessionId : undefined);
     const { url } = await this.info(s, tab);
-    const on = t && action === "click" ? (hit ?? (await this.hitNow(s, t))) : t?.objectId;
+    // On a read-only page no mouse goes out: the link itself is followed, whatever is drawn at its center.
+    const pressed = t && action === "click" && ![rootOf(t.doc), t.doc].some((d) => d.site.kind === "read");
+    const on = pressed ? (hit ?? (await this.hitNow(s, t))) : t?.objectId;
     const seen =
       on || action === "press"
         ? await this.facts(s, t, t?.doc ?? this.top(s, tab), on)
@@ -1927,7 +1941,10 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  /** Click, key and upload only happen on the element the server checked (`expect`): the one the action holds. */
+  /**
+   * Click, key and upload only happen on the element the server checked (`expect`): the one the action holds. It
+   * returns what was compared; without `expect`, nothing was.
+   */
   private async expectSame(
     s: Session,
     a: OpArgs<"browser.act">,
@@ -1935,12 +1952,14 @@ export class CdpBrowser implements BrowserDriver {
     t: Target | null,
     hit?: string,
   ) {
-    if (a.expect === undefined) return;
-    if ((t && !(await this.alive(s, t))) || (await this.describe(s, action, t, hit)).fingerprint !== a.expect)
+    if (a.expect === undefined) return null;
+    const seen = t && !(await this.alive(s, t)) ? null : await this.describe(s, action, t, hit);
+    if (seen?.fingerprint !== a.expect)
       throw new RunnerError(
         "page_changed",
         "The page or the element changed since it was checked; nothing was done. Call browser_read and try again.",
       );
+    return seen;
   }
 
   private async act(s: Session, a: OpArgs<"browser.act">): Promise<Read> {
@@ -1979,7 +1998,9 @@ export class CdpBrowser implements BrowserDriver {
       if (!verdict.ok) {
         // A read-only origin: a link becomes a navigation (the rule checks the target), without a click event.
         if (verdict.reason === "read_only" && a.action === "click" && t) {
-          const href = await this.linkOf(s, t);
+          // The address that was checked, not a second look at the link: it may have changed in between.
+          const seen = await this.expectSame(s, a, "click", t);
+          const href = seen ? seen.element?.href : await this.linkOf(s, t);
           this.page(s, rootOf(t.doc).sessionId);
           if (href) return this.open(s, href);
         }
