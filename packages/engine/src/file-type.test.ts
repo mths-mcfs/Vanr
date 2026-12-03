@@ -52,7 +52,27 @@ test("a file named .html is HTML whatever it opens with, and plain text stays pl
   expect(sniffType(b("Notes: a < b and b > c, mail <ana@example.com>"), "notes.html")).toBe("text/plain");
   expect(sniffType(b("<!-- note -->\n# Title"), "notes.md")).toBe("text/markdown");
   expect(sniffType(b("<article> is an HTML element"), "notes.txt")).toBe("text/plain");
-  expect(sniffType(b("<svg onload='alert(1)'/>"), "logo.html")).toBe("image/svg+xml");
+});
+
+test("the first element decides between SVG and HTML, past the declarations and comments before it", () => {
+  const svg = "<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>";
+  const doctype =
+    '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">';
+  for (const drawing of [
+    svg,
+    `<!-- export -->\n${svg}`,
+    `<?xml version="1.0"?>\n<!-- ${"license ".repeat(150)} -->\n${svg}`,
+    `<?xml version="1.0"?><?xml-stylesheet href="a.css"?><!-- a --><!-- b -->${svg}`,
+    `${doctype}${svg}`,
+    "<!-- export --><s:svg xmlns:s='http://www.w3.org/2000/svg'/>",
+  ])
+    for (const name of ["drawing.html", "drawing.svg", "photo.png"])
+      expect(sniffType(b(drawing), name)).toBe("image/svg+xml");
+  // A drawing inside the page, or only named in a comment, doesn't make the page a drawing.
+  const page = `<?xml version="1.0"?><!DOCTYPE html><html><body>${svg}</body></html>`;
+  expect(sniffType(b(page), "page.xhtml")).toBe("text/html");
+  expect(sniffType(b(`<!-- <svg> --><article>${svg}</article>`), "page.html")).toBe("text/html");
+  expect(sniffType(b(`<!-- logo -->\n${svg}\n# Title`), "README.md")).toBe("text/markdown");
 });
 
 test("EPUB by its name, like the Office formats, and a phone's .m4a with a generic brand", () => {

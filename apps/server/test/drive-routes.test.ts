@@ -830,11 +830,17 @@ describe("extraction, preview and search in the content", () => {
     const { call } = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
     const pdf = await uploaded(ana, workspaceId, makePdf(["First clause", "Second clause"]), "two.pdf");
     const long = await uploaded(ana, workspaceId, makeOdt("Long", ["word ".repeat(10_000)]), "long.odt");
-    const rows = [["Item"], ...Array(498).fill([]), [...Array(25).fill(""), "YearEnd"]];
-    const sparse = await uploaded(ana, workspaceId, makeXlsx([{ name: "Sparse", rows }]), "sparse.xlsx");
+    const sparse = (rowsBetween: number, column: number) => {
+      const rows = [["Item"], ...Array(rowsBetween).fill([]), [...Array(column).fill(""), "YearEnd"]];
+      return uploaded(ana, workspaceId, makeXlsx([{ name: "Sparse", rows }]), "sparse.xlsx");
+    };
+    // Z500 and BFX2.
+    const sheets = [await sparse(498, 25), await sparse(0, 1531)];
     await drain();
-    const ends = (await call("read_drive_file", { fileId: sparse.id })).content;
-    expect(ends).toMatch(/\| Item \|[\s\S]* YearEnd \|$/);
+    for (const sheet of sheets)
+      expect((await call("read_drive_file", { fileId: sheet.id })).content).toMatch(
+        /\| Item \|[\s\S]* YearEnd \|$/,
+      );
     expect((await call("read_drive_file", { fileId: pdf.id })).content).toEndWith(
       "[Page 1]\nFirst clause\n\n[Page 2]\nSecond clause",
     );

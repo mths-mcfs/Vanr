@@ -67,7 +67,10 @@ export function makePptx(slides: string[][], order = slides.map((_, i) => i + 1)
   return makeZip(files);
 }
 
-/** One sheet per item; the text cells go in sharedStrings. */
+const columnName = (x: number): string =>
+  (x < 26 ? "" : columnName(Math.floor(x / 26) - 1)) + String.fromCharCode(65 + (x % 26));
+
+/** One sheet per item; the text cells go in sharedStrings, and an empty text is no cell at all. */
 export function makeXlsx(sheets: { name: string; rows: (string | number)[][] }[]): Uint8Array {
   const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
   const shared: string[] = [];
@@ -90,7 +93,8 @@ export function makeXlsx(sheets: { name: string; rows: (string | number)[][] }[]
         (r, y) =>
           `<row r="${y + 1}">${r
             .map((cell, x) => {
-              const at = `r="${String.fromCharCode(65 + x)}${y + 1}"`;
+              if (cell === "") return "";
+              const at = `r="${columnName(x)}${y + 1}"`;
               if (typeof cell === "number") return `<c ${at}><v>${cell}</v></c>`;
               shared.push(cell);
               return `<c ${at} t="s"><v>${shared.length - 1}</v></c>`;

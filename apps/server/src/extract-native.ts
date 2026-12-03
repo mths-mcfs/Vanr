@@ -30,21 +30,36 @@ const config: ExtractionConfig = {
   },
 };
 
+/** Up to this many columns, a sheet keeps the header and the separator of its whole width. */
+const WIDE_SHEET = 50;
+
 /**
- * Xberg fills the sheet's whole rectangle: two distant cells are thousands of empty ones. Under the table's header,
- * the empty rows go away and so do the empty cells after the last value of a row; the other cells keep their column.
+ * Xberg fills the sheet's whole rectangle: two distant cells are thousands of empty ones. The empty rows go away, and
+ * so do the empty cells after the last value of a row. The other cells keep their column, with a long run of empty
+ * ones before them written as bare bars.
  */
 function withoutEmptyCells(sheet: string): string {
-  let inBody = false;
-  const lines: string[] = [];
-  for (const line of sheet.split("\n")) {
-    let end = line.length;
-    // An empty cell is two spaces between bars; `\|` is a bar of the text.
-    if (inBody) while (line.endsWith("|  |", end) && line[end - 5] !== "\\") end -= 3;
-    if (line.startsWith("| ---")) inBody = true;
-    if (!inBody || line.slice(0, end) !== "|") lines.push(line.slice(0, end));
-  }
-  return lines.join("\n");
+  const lines = sheet.split("\n");
+  const top = lines.findIndex((line) => line.startsWith("|"));
+  if (top < 0) return sheet;
+  // An empty cell is two spaces between bars; `\|` is a bar of the text.
+  const trimmed = (row: string) => {
+    let end = row.length;
+    while (row.endsWith("|  |", end) && row[end - 5] !== "\\") end -= 3;
+    return row.slice(0, end);
+  };
+  const short = (row: string) => row.replace(/(?: {2}\|){10,}/g, (run) => "|".repeat(run.length / 3));
+  const [header = "", separator = "", ...rows] = lines.slice(top);
+  const width = separator.split("|").length - 2;
+  const named = width - (header.length - trimmed(header).length) / 3;
+  return [
+    ...lines.slice(0, top),
+    ...(width > WIDE_SHEET ? [short(trimmed(header)), `|${"-|".repeat(named)}`] : [header, separator]),
+    ...rows
+      .map(trimmed)
+      .filter((row) => row !== "|")
+      .map(short),
+  ].join("\n");
 }
 
 async function read(): Promise<Page[]> {

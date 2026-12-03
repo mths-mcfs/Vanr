@@ -54,16 +54,29 @@ function looksLikeText(b: Uint8Array): boolean {
   }
 }
 
+/** The text from its first element or doctype on, past the declarations and comments that end inside it. */
+function fromRoot(text: string): string {
+  for (;;) {
+    text = text.trimStart();
+    const close = text.startsWith("<!--") ? "-->" : text.startsWith("<?") ? "?>" : null;
+    const end = close ? text.indexOf(close, close.length) : -1;
+    if (!close || end < 0) return text;
+    text = text.slice(end + close.length);
+  }
+}
+
 /** Markup the browser renders (and where script runs). */
-function markupType(b: Uint8Array): string | null {
-  const head = new TextDecoder().decode(b.subarray(0, 1024)).replace(/^﻿/, "").trimStart().toLowerCase();
+function markupType(b: Uint8Array, ext: string): string | null {
+  const head = new TextDecoder().decode(b).trimStart().toLowerCase();
   if (
     /^<(!doctype\s+html|html|head|body|script|iframe|object|embed|meta|style|title|a\s|img\s|div|p>)/.test(
       head,
     )
   )
     return "text/html";
-  if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"))) return "image/svg+xml";
+  // A Markdown file may open with a comment and then a drawing: it is still Markdown.
+  const root = /^(md|markdown)$/.test(ext) && head.startsWith("<!--") ? head : fromRoot(head);
+  if (/^<(svg|[\w.-]+:svg[\s>]|!doctype\s+svg)/.test(root)) return "image/svg+xml";
   if (head.startsWith("<?xml")) return "application/xml";
   return null;
 }
@@ -158,7 +171,7 @@ export function sniffType(head: Uint8Array, fileName: string): string | null {
   if (ascii(b, 0, "BM") && e === "bmp") return "image/bmp";
   if (b.length === 0) return "text/plain";
   if (looksLikeText(b)) {
-    const markup = markupType(b);
+    const markup = markupType(b, e);
     if (markup !== "image/svg+xml" && htmlByName(b, e)) return "text/html";
     return markup ?? TEXT_BY_EXT[e] ?? "text/plain";
   }

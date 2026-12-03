@@ -355,8 +355,23 @@ test("XLSX: the empty cells between distant values aren't written, and the value
     XLSX,
   );
   const lines = page?.markdown.split("\n") ?? [];
-  expect(lines.slice(4)).toEqual(["| Pen |  | 3 |", "| a\\| |", `|${"  |".repeat(25)} YearEnd |`]);
+  expect(lines.slice(4)).toEqual(["| Pen |  | 3 |", "| a\\| |", `|${"|".repeat(25)} YearEnd |`]);
   expect(page?.markdown.length).toBeLessThan(500);
+});
+
+test("XLSX: a wide sparse sheet costs about a character for each empty cell before a value", async () => {
+  // BFX is the column 1532.
+  const far = [...Array(1531).fill(""), "YearEnd"];
+  const read = async (rows: string[][]) =>
+    (await extractPages(makeXlsx([{ name: "Wide", rows }]), XLSX))[0]?.markdown;
+  const bars = "|".repeat(1532);
+  expect(await read([["Item"], far])).toBe(`## Wide\n\n| Item |\n|-|\n${bars} YearEnd |`);
+  expect(await read([["Item", "Price"], [], ["Pen", "3"], far])).toBe(
+    `## Wide\n\n| Item | Price |\n|-|-|\n| Pen | 3 |\n${bars} YearEnd |`,
+  );
+  expect(await read([["Item", ...far.slice(1)], ["Pen"]])).toBe(
+    `## Wide\n\n| Item ${bars.slice(1)} YearEnd |\n|${"-|".repeat(1532)}\n| Pen |`,
+  );
 });
 
 test("XLSX: a cell in the last corner of the sheet doesn't allocate the gap before it", async () => {
