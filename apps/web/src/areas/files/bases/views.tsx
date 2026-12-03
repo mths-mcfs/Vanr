@@ -39,6 +39,8 @@ export type ViewProps = {
   table: BaseTable;
   view: BaseView;
   rows: BaseRow[];
+  /** How many rows the view has, also the ones not loaded yet. */
+  total: number;
   context: CellContext;
   relationTargets: readonly BaseRelationTarget[];
   onOpen: (row: BaseRow) => void;
@@ -58,6 +60,9 @@ export type Group = {
   color: string | undefined;
   newProps: Record<string, unknown> | undefined;
 };
+
+/** A group among the others: no value and an empty text are two groups. */
+export const groupId = (group: Group) => JSON.stringify(group.key);
 
 /** The view's groups, or one group of every row when it has none. */
 export function useGroups(props: ViewProps): {
@@ -248,7 +253,7 @@ export function TableView(props: ViewProps) {
   const table = useTable({ features, columns, data: rows, getRowId: (row) => row.id, meta: props });
   const { def: grouped, groups } = useGroups(props);
   const lines = groups.flatMap((group): Line[] => [
-    ...(grouped === undefined ? [] : [{ key: `group:${group.key ?? ""}`, group, row: null }]),
+    ...(grouped === undefined ? [] : [{ key: `group:${groupId(group)}`, group, row: null }]),
     ...group.rows.map((row) => ({ key: row.id, group, row })),
   ]);
   const { head, mounted, skipped, measure, focused } = useMountedLines(lines);
@@ -301,9 +306,11 @@ export function TableView(props: ViewProps) {
   }
   if (next < lines.length) bodies.at(-1)?.children.push(gap(next, lines.length));
 
+  // The header, the groups' own lines, and every row of the view, loaded or not.
+  const count = 1 + (lines.length - rows.length) + props.total;
   return (
     <div className="bases__scroll">
-      <table className="bases__grid" aria-label={props.name} aria-rowcount={lines.length + 1}>
+      <table className="bases__grid" aria-label={props.name} aria-rowcount={count}>
         <colgroup>
           {defs.map((def) => (
             <col key={def.id} style={{ width: `${columnWidth(def, def.id === base.titlePropId)}rem` }} />
@@ -319,7 +326,7 @@ export function TableView(props: ViewProps) {
           ))}
         </thead>
         {bodies.map(({ group, children }) => (
-          <tbody key={group.key ?? "none"} {...(grouped !== undefined && { "aria-label": group.label })}>
+          <tbody key={groupId(group)} {...(grouped !== undefined && { "aria-label": group.label })}>
             {children}
           </tbody>
         ))}
@@ -398,7 +405,7 @@ function Items({
   return (
     <>
       {groups.map((group) => (
-        <section key={group.key ?? "none"} className="bases__group" aria-label={group.label}>
+        <section key={groupId(group)} className="bases__group" aria-label={group.label}>
           <GroupHead group={group} onNewRow={props.onNewRow} />
           {items(group.rows, group.label)}
         </section>

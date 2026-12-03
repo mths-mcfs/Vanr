@@ -1,6 +1,6 @@
 // A board whose cards are moved from the keyboard: within a column, to the one beside it (also an empty
 // one), put back, refused by the server, and on boards where only one of the two can change.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
 import { newServer, renderApp } from "../../../../test/app.tsx";
@@ -12,7 +12,17 @@ const ana = { type: "person", id: "usr_ana" } as const;
 /** To do: Wash, Fold, Iron. Doing: none. Done: Dry. */
 async function openBoard(
   config: BaseViewConfig = { groupBy: { prop: "status" } },
-  { defs = [], languages }: { defs?: BasePropDef[]; languages?: string[] } = {},
+  {
+    defs = [],
+    notes = {},
+    type = "board",
+    languages,
+  }: {
+    defs?: BasePropDef[];
+    notes?: Record<string, string>;
+    type?: "board" | "table";
+    languages?: string[];
+  } = {},
 ) {
   const server = newServer();
   const tasks = server.bases.bases[0];
@@ -20,17 +30,31 @@ async function openBoard(
   if (tasks === undefined || first === undefined) throw new Error("no seeded base");
   tasks.table.defs.push(...defs);
   for (const name of ["Fold", "Iron"])
-    server.bases.row(tasks, { [tasks.table.titlePropId]: name, status: "todo", hours: 1 }, ana);
-  tasks.views.push({ ...first, id: "dbv_board", name: "Mine", type: "board", config });
+    server.bases.row(
+      tasks,
+      {
+        [tasks.table.titlePropId]: name,
+        status: "todo",
+        hours: 1,
+        ...(name in notes && { notes: notes[name] }),
+      },
+      ana,
+    );
+  tasks.views.push({ ...first, id: "dbv_board", name: "Mine", type, config });
   const path = `${W}/bases/${tasks.id}?view=dbv_board`;
   const open = () =>
     renderApp({ path, signedInAs: "usr_ana", server, ...(languages !== undefined && { languages }) });
   const app = await open();
-  await screen.findByRole("region", { name: "Mine" });
-  const column = (name: string) =>
-    within(screen.getByRole("region", { name }))
+  await screen.findByRole(type === "board" ? "region" : "table", { name: "Mine" });
+  const cards = (region: HTMLElement) =>
+    within(region)
       .queryAllByRole("listitem")
       .map((item) => item.querySelector(".bases__card-title")?.textContent);
+  const column = (name: string) => cards(screen.getByRole("region", { name }));
+  const columns = () =>
+    [...screen.getByRole("region", { name: "Mine" }).querySelectorAll<HTMLElement>(".bases__column")].map(
+      cards,
+    );
   const updates = () =>
     server.calls
       .filter((call) => call.method === "updateBaseRow")
@@ -42,7 +66,7 @@ async function openBoard(
     act(() => grip(name).focus());
     await app.user.keyboard(pressed);
   };
-  return { app, open, server, tasks, column, updates, id, grip, keys };
+  return { app, open, server, tasks, column, columns, updates, id, grip, keys };
 }
 
 describe("a card moved from the keyboard", () => {
@@ -106,6 +130,31 @@ describe("a card moved from the keyboard", () => {
     expect(screen.getByText("Wash is back where it was.")).toBeDefined();
     await board.keys("Wash", " {ArrowDown}{Tab}");
     await waitFor(() => expect(board.column("To do")).toEqual(["Wash", "Fold", "Iron"]));
+    expect(board.updates()).toEqual([]);
+  });
+
+  test("when the columns change meanwhile, the card is back, and what was shown of it is not saved", async () => {
+    const board = await openBoard();
+    const status = board.tasks.table.defs.find((def) => def.id === "status");
+    if (status?.options === undefined) throw new Error("no status");
+    await board.keys("Wash", " {ArrowRight}");
+    expect(board.column("Doing")).toEqual(["Wash"]);
+    // As many columns as before, in another order.
+    status.options = status.options.toReversed();
+    act(() =>
+      board.server.emit("workspace_birchwood", {
+        type: "base.updated",
+        baseId: board.tasks.id,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("region", { name: /^(To do|Doing|Done)$/ })[0]?.getAttribute("aria-label"),
+      ).toBe("Done"),
+    );
+    expect(board.column("To do")).toEqual(["Wash", "Fold", "Iron"]);
+    expect(board.column("Doing")).toEqual([]);
+    await board.keys("Wash", " ");
     expect(board.updates()).toEqual([]);
   });
 
@@ -182,6 +231,26 @@ describe("a board that can't keep both", () => {
     await board.keys("Fold", " {ArrowDown} ");
     await waitFor(() => expect(board.updates()).toMatchObject([{ afterId: board.id("Iron") }]));
     expect(board.updates()[0]?.props).toBeUndefined();
+  });
+
+  test.each(["board", "table"] as const)("an empty text and no text are two groups of a %s", async (type) => {
+    // React names the groups that share an identity, which is also the one a card is dropped on.
+    const errors = spyOn(console, "error");
+    const board = await openBoard(
+      { groupBy: { prop: "notes" } },
+      { type, defs: [{ id: "notes", name: "Notes", type: "text" }], notes: { Fold: "", Iron: "" } },
+    );
+    if (type === "board") {
+      await board.keys("Fold", " {ArrowDown} ");
+      await waitFor(() => expect(board.updates()).toMatchObject([{ afterId: board.id("Iron") }]));
+      expect(board.columns()).toEqual([
+        ["Wash", "Dry"],
+        ["Iron", "Fold"],
+      ]);
+    }
+    const said = errors.mock.calls.map((call) => String(call[0]));
+    errors.mockRestore();
+    expect(said.filter((each) => each.includes("same key"))).toEqual([]);
   });
 
   test("grouped so and sorted, cards stay where they are: nothing to pick them up by", async () => {

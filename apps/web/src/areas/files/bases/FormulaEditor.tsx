@@ -112,6 +112,23 @@ function placeAt(before: string): { in: "text"; from: number } | { in: "comment"
   }
 }
 
+/**
+ * How much of `prop("…")` is written after the cursor, inside its text: the rest of the name up to its `")`.
+ * A reference that isn't closed ends at the cursor, or at what is there of its end.
+ */
+function restOfRef(after: string, quote: string): number {
+  for (let i = 0; i < after.length; i++) {
+    if (after[i] === "\\") i++;
+    else if (after[i] === quote) {
+      const close = /^\s*\)/.exec(after.slice(i + 1));
+      if (close !== null) return i + 1 + close[0].length;
+      if (i === 0) return 1;
+      break;
+    }
+  }
+  return /^\s*\)/.exec(after)?.[0].length ?? 0;
+}
+
 /** What completes at the cursor: the properties inside `prop("…")`, and them and the functions elsewhere. */
 export function completeFormula(
   context: CompletionContext,
@@ -132,12 +149,13 @@ export function completeFormula(
       type: "property",
       boost: 1,
       apply: (view, _completion, from, to) => {
-        // Inside `prop("…")`, what is already written of it is replaced whole.
-        const start = inText ? before.slice(0, place.from).lastIndexOf("prop") : from;
-        const closing = inText ? (/^["']?\s*\)?/.exec(state.sliceDoc(to))?.[0].length ?? 0) : 0;
+        // The text may have changed since it was asked: only the editor's own is read here.
+        const doc = view.state.doc.toString();
+        const start = inText ? doc.lastIndexOf("prop", from - 1) : from;
+        const end = inText ? to + restOfRef(doc.slice(to), doc[from - 1] ?? "") : to;
         const insert = propRef(name);
         view.dispatch({
-          changes: { from: start, to: to + closing, insert },
+          changes: { from: start, to: end, insert },
           selection: { anchor: start + insert.length },
           userEvent: "input.complete",
         });

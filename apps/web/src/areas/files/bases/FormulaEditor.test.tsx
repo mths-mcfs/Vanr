@@ -61,6 +61,35 @@ describe("completion", () => {
     expect(taken('prop("The|', 'The "big" one')).toBe('prop("The \\"big\\" one")|');
   });
 
+  test("from the middle of a name, the rest of the reference goes with it, and only that", () => {
+    expect(taken('prop("Ho|urs") + 1', "Hours")).toBe('prop("Hours")| + 1');
+    expect(taken("round(prop('Ho|urs' ) * 2)", "Hours")).toBe('round(prop("Hours")| * 2)');
+    expect(taken('prop("The| \\"big\\" one") + 1', "Hours")).toBe('prop("Hours")| + 1');
+    expect(taken('prop("prop|")', "Hours")).toBe('prop("Hours")|');
+    // Not closed: what comes after is another part of the formula.
+    expect(taken('prop("Ho| + prop("Hours")', "Hours")).toBe('prop("Hours")| + prop("Hours")');
+    expect(taken('prop("Ho|) + 1', "Hours")).toBe('prop("Hours")| + 1');
+    expect(taken('prop("Ho|" + 1', "Hours")).toBe('prop("Hours")| + 1');
+  });
+
+  test("a completion taken after the text changed writes over the text that is there", () => {
+    const { state, result } = at('prop("H|")');
+    const option = result?.options.find((each) => each.label === "Hours");
+    if (typeof option?.apply !== "function" || result == null) throw new Error("Hours is not offered");
+    const view = new EditorView({ state });
+    view.dispatch({
+      changes: [
+        { from: 0, insert: "10 + " },
+        { from: 7, insert: "ou" },
+        { from: 9, insert: " * 2" },
+      ],
+    });
+    expect(view.state.doc.toString()).toBe('10 + prop("Hou") * 2');
+    option.apply(view, option, result.from + 5, 14);
+    expect(view.state.doc.toString()).toBe('10 + prop("Hours") * 2');
+    view.destroy();
+  });
+
   test("after a dot only functions; in another text or a comment, nothing", () => {
     expect(names('prop("Hours").ro|')).toContain("round");
     expect(names('prop("Hours").ro|')).not.toContain("Hours");

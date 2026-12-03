@@ -330,6 +330,7 @@ function Loaded({
     table,
     view,
     rows: all,
+    total: Math.max(rows.data?.pages[0]?.total ?? 0, all.length),
     context,
     relationTargets: base.relationTargets,
     onOpen: (row) => open({ view: view.id, row: row.id }),

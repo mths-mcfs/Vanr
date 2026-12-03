@@ -75,10 +75,18 @@ async function openGrid(count: number, config: BaseViewConfig = {}) {
 describe("a long grid", () => {
   test("500 rows mount fewer than 80 lines, at the top, in the middle and at the end", async () => {
     const { app, grid, scroll, mounted, title, middle } = await openGrid(500);
-    for (const loaded of [200, 400]) {
-      expect(grid.getAttribute("aria-rowcount")).toBe(String(loaded + 1));
+    // The view's whole length, from the first page on.
+    expect(grid.getAttribute("aria-rowcount")).toBe("501");
+    // Each page makes the room below longer.
+    const below = () =>
+      Number.parseInt(
+        [...grid.querySelectorAll<HTMLElement>(".bases__gap td")].at(-1)?.style.height ?? "",
+        10,
+      );
+    for (let page = 1; page < 3; page++) {
+      const was = below();
       await app.user.click(screen.getByRole("button", { name: "Show more rows" }));
-      await waitFor(() => expect(grid.getAttribute("aria-rowcount")).not.toBe(String(loaded + 1)));
+      await waitFor(() => expect(below()).toBeGreaterThan(was));
     }
     expect(grid.getAttribute("aria-rowcount")).toBe("501");
     expect(mounted()).toBeLessThan(80);

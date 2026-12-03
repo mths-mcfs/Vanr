@@ -29,7 +29,7 @@ import {
   titleOf,
   valueForGroup,
 } from "./model.ts";
-import { Card, type Group, others, useGroups, type ViewProps } from "./views.tsx";
+import { Card, type Group, groupId, others, useGroups, type ViewProps } from "./views.tsx";
 
 const ARROWS: Readonly<Record<string, Arrow>> = {
   ArrowUp: "up",
@@ -61,7 +61,7 @@ const PLUGINS: Plugins = (defaults) =>
       : [plugin === Feedback ? Feedback.configure({ dropAnimation: null }) : plugin],
   );
 
-const columnId = (group: Group) => `column:${group.key ?? ""}`;
+const columnId = (group: Group) => `column:${groupId(group)}`;
 /** Cards of a group that can't be set by moving stay in their column. */
 const ANY_COLUMN = "card";
 
@@ -136,11 +136,14 @@ function Board({
     : unordered;
   const saved: Places = groups.map((group) => group.rows.map((row) => row.id));
   // Where the cards are while one is being moved, by the pointer or by the keyboard.
-  const [moving, setMoving] = useState<Places | null>(null);
+  const columns = groups.map(columnId).join("\n");
+  const [moved, setMoved] = useState<{ columns: string; places: Places } | null>(null);
+  const setMoving = (places: Places | null) => setMoved(places && { columns, places });
   const [held, setHeld] = useState<string | null>(null);
   const [said, setSaid] = useState("");
-  // A column that came or went while a card moved leaves nothing to compare: the saved places show.
-  const places = moving?.length === saved.length ? moving : saved;
+  // Columns that came, went or changed order while a card moved make its places another board's: the saved
+  // ones show.
+  const places = moved?.columns === columns ? moved.places : saved;
   const rows = new Map(props.rows.map((row) => [row.id, row]));
   if (held !== null && !rows.has(held)) {
     setHeld(null);
