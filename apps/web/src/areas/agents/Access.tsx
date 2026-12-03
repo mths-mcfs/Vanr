@@ -7,7 +7,18 @@
 // everyone else reads them. The connector screens themselves are the workspace settings'.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, ChannelAccessLevel, ChannelAccessRule, Connection } from "@vanr/contract";
-import { Button, Callout, Chip, ConfirmDialog, EmptyState, Field, Input, Select, SelectItem } from "@vanr/ui";
+import {
+  Button,
+  Callout,
+  Chip,
+  ConfirmDialog,
+  EmptyState,
+  Field,
+  Input,
+  Select,
+  SelectItem,
+  StatusBadge,
+} from "@vanr/ui";
 import { Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
@@ -112,7 +123,11 @@ function Accounts({ agent, workspaceId, rights, connections }: Props & { connect
             <li key={connection.id} className="access-account">
               <strong>{labelOf(connection.connector)}</strong>
               <span>{connection.accountDisplayName ?? connection.label}</span>
-              <Chip>{t(`access.status.${connection.status}`)}</Chip>
+              {connection.status === "active" ? (
+                <StatusBadge status="done" label={t("access.status.active")} />
+              ) : (
+                <Chip>{t(`access.status.${connection.status}`)}</Chip>
+              )}
               {connection.scopeRequest != null && (
                 <span className="page__muted">
                   {t("access.scopeRequest", {

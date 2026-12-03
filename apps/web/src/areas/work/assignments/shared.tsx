@@ -3,7 +3,8 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useVanrClient } from "@vanr/client/react";
-import type { Assignment, AssignmentActorRef } from "@vanr/contract";
+import type { Assignment, AssignmentActorRef, AssignmentPlanItem, AssignmentStatus } from "@vanr/contract";
+import type { WorkStatus } from "@vanr/ui";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Actors } from "../issues/shared.tsx";
 
@@ -11,6 +12,21 @@ export const GOAL_MAX = 4_000;
 export const ASSIGNMENT_TITLE_MAX = 120;
 export const CLOSE_NOTE_MAX = 4_000;
 export const REVIEW_NOTE_MAX = 4_000;
+
+/** How an assignment and a step of its plan read in a badge; one not started yet has none (see Standing). */
+export const ASSIGNMENT_BADGE: Partial<Record<AssignmentStatus, WorkStatus>> = {
+  active: "running",
+  wrapping_up: "running",
+  paused: "paused",
+  done: "done",
+  canceled: "paused",
+};
+
+export const PLAN_BADGE: Partial<Record<AssignmentPlanItem["status"], WorkStatus>> = {
+  doing: "running",
+  done: "done",
+  blocked_on_you: "awaiting-approval",
+};
 
 export const isClosedAssignment = (assignment: Pick<Assignment, "status">) =>
   assignment.status === "done" || assignment.status === "canceled";

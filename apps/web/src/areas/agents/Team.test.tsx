@@ -16,7 +16,10 @@ describe("the team", () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Agents" });
     expect(screen.getByText("3 agents in this workspace.")).toBeDefined();
-    expect(rows("Ana Beatriz Souza's agents")).toEqual(["Scout@scoutAt work", "Ledger@ledgerAt work"]);
+    expect(rows("Ana Beatriz Souza's agents")).toEqual([
+      "Scout@scoutAt workDrafting the release notes",
+      "Ledger@ledgerAt workReconciling the October invoices",
+    ]);
     expect(rows("Jonas Lind's agents")).toEqual(["Tally@tallyIdle"]);
     expect(document.title).toBe("Agents | Birchwood Labs | Vanr");
   });
@@ -147,10 +150,21 @@ describe("the team", () => {
     expect(screen.queryByRole("button", { name: "Add an agent" }) === null).toBe(true);
   });
 
+  test("an agent with several runs shows the one that started last, whatever order they come in", async () => {
+    const server = newServer();
+    const [first] = server.runs;
+    if (first === undefined) throw new Error("the sample has a run under way");
+    const later = new Date(Date.parse(first.startedAt) + 60_000).toISOString();
+    server.runs.unshift({ ...first, runId: "run_later", startedAt: later, what: "Answering Íris" });
+    await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "Ana Beatriz Souza's agents" });
+    expect(rows("Ana Beatriz Souza's agents")[0]).toBe("Scout@scoutAt workAnswering Íris");
+  });
+
   test("an agent starting a run is shown without a reload", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await screen.findByRole("list", { name: "Jonas Lind's agents" });
     await act(async () => app.server.setAgentBusy("agt_tally", true));
-    await waitFor(() => expect(rows("Jonas Lind's agents")).toEqual(["Tally@tallyAt work"]));
+    await waitFor(() => expect(rows("Jonas Lind's agents")).toEqual(["Tally@tallyAt workWorking"]));
   });
 });

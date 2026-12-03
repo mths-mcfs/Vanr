@@ -11,6 +11,7 @@ import {
   Chip,
   Select,
   SelectItem,
+  StatusBadge,
   Tabs,
   TabsContent,
   TabsList,
@@ -32,7 +33,7 @@ import { Instructions } from "./Instructions.tsx";
 import { Lab } from "./Lab.tsx";
 import { MemoryPanel } from "./Memory.tsx";
 import { Settings } from "./Settings.tsx";
-import { type AgentRights, PartError, PartLoading, Section, useAgentRights } from "./shared.tsx";
+import { type AgentRights, PartError, PartLoading, RUN_BADGE, Section, useAgentRights } from "./shared.tsx";
 
 export const TABS = [
   "overview",
@@ -93,7 +94,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
             <span className="agent-cover__handle">@{a.handle}</span>
             <span>{t(`role.${a.role}`)}</span>
             <HarnessLabel agent={a} />
-            {a.busy && <Chip>{t("team.working")}</Chip>}
+            {a.busy && <StatusBadge status="running" label={t("team.working")} />}
             {a.testModel && <Chip>{t("profile.testModel")}</Chip>}
           </p>
         </div>
@@ -432,7 +433,7 @@ function Overview({
             ))}
             {inbox.data.recent.map((item) => (
               <li key={item.runId}>
-                <Chip>{t(`run.${item.status}`)}</Chip> {item.what}
+                <StatusBadge status={RUN_BADGE[item.status]} label={t(`run.${item.status}`)} /> {item.what}
               </li>
             ))}
           </ul>

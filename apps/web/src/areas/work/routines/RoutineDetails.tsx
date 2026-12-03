@@ -3,17 +3,24 @@
 // its versions with a way back to an older one, and, for a webhook, its address and its secret, shown once
 // when it is made.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Routine, RoutineRun, RoutineVersion } from "@vanr/contract";
-import { Button, Chip, ConfirmDialog, Dialog, DialogContent } from "@vanr/ui";
+import type { Routine, RoutineRun, RoutineRunStatus, RoutineVersion } from "@vanr/contract";
+import { Button, Chip, ConfirmDialog, Dialog, DialogContent, type WorkStatus } from "@vanr/ui";
 import { type ReactNode, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { type Actors, useOutcome, useSeesUsage } from "../issues/shared.tsx";
-import { PartError, PartLoading } from "../parts.tsx";
+import { PartError, PartLoading, Standing } from "../parts.tsx";
 
 const RUNS_SHOWN = 10;
 const RUNS_REFRESH_MS = 3_000;
+const RUN_BADGE: Partial<Record<RoutineRunStatus, WorkStatus>> = {
+  running: "running",
+  ok: "done",
+  silent: "done",
+  failed: "failed",
+  skipped: "paused",
+};
 const unfinished = (run: RoutineRun) =>
   run.status === "pending" || run.status === "queued" || run.status === "running";
 
@@ -131,7 +138,7 @@ function Runs({
               : 0;
           return (
             <li key={run.id} className={`work-run work-run--${run.status}`}>
-              <Chip>{t(`recur.status.${run.status}`)}</Chip>
+              <Standing badge={RUN_BADGE[run.status]} label={t(`recur.status.${run.status}`)} />
               <time dateTime={run.at}>{when.format(new Date(run.at))}</time>
               {run.trigger !== null && <span className="page__muted">{t(`recur.via.${run.trigger}`)}</span>}
               {run.version !== null && (

@@ -4,7 +4,18 @@
 // agents elsewhere, revoke it or remove it. Presence and changes arrive as runner events.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Runner } from "@vanr/contract";
-import { Button, Chip, ConfirmDialog, EmptyState, Field, Input, Select, SelectItem, Surface } from "@vanr/ui";
+import {
+  Button,
+  Chip,
+  ConfirmDialog,
+  EmptyState,
+  Field,
+  Input,
+  Select,
+  SelectItem,
+  StatusBadge,
+  Surface,
+} from "@vanr/ui";
 import { ArrowLeft } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
@@ -30,9 +41,9 @@ export function RunnersSection() {
     body = <EmptyState title={t("runners.empty")} description={t("runners.emptyBody")} />;
   else
     body = (
-      <ul className="listing listing--wide" aria-label={t("runners.title")}>
+      <ul className="runner-list" aria-label={t("runners.title")}>
         {runners.data.map((runner) => (
-          <li key={runner.id} className="listing__row">
+          <li key={runner.id} className="runner-row">
             <AppLink
               className="app-link listing__name"
               route="runner"
@@ -43,7 +54,7 @@ export function RunnersSection() {
             <span className="listing__handle">
               {t("runners.pairedBy", { name: runner.pairedByName, os: runner.os, arch: runner.arch })}
             </span>
-            <span className="listing__state">{t(stateOf(runner))}</span>
+            <RunnerState runner={runner} />
           </li>
         ))}
       </ul>
@@ -70,6 +81,12 @@ const stateOf = (runner: Runner) =>
       : runner.online
         ? "runners.online"
         : "runners.offline";
+
+function RunnerState({ runner }: { runner: Runner }) {
+  const t = useMessages("agents");
+  const state = stateOf(runner);
+  return <StatusBadge status={state === "runners.online" ? "done" : "paused"} label={t(state)} />;
+}
 
 /** One runner's page. */
 export function RunnerScreen() {
@@ -157,7 +174,7 @@ function RunnerDetails({
         <div className="agent-cover__text">
           <h1 className="page__title">{runner.name}</h1>
           <p className="agent-cover__meta">
-            <Chip>{t(stateOf(runner))}</Chip>
+            <RunnerState runner={runner} />
             <span>
               {t("runners.pairedBy", { name: runner.pairedByName, os: runner.os, arch: runner.arch })}
             </span>

@@ -3,8 +3,8 @@
  * sources, the agents' access and the usage. Loaded with the control area's chunk. Tokens only, as in
  * app.css (styles.test.ts reads this file).
  *
- * One mark of its own: the wire. Every connection row starts with a short vertical rule whose tone says
- * whether it carries anything: live, waiting for a person (a sign-in again, tools to review), stopped,
+ * One mark of its own: the wire. Every connection is a card that starts with a short vertical bar whose tone
+ * says whether it carries anything: live, waiting for a person (a sign-in again, tools to review), stopped,
  * or not plugged in at all. A column of services then reads by what works before a word of it is read.
  * The state is also written in a chip beside it, so it never depends on color alone.
  */
@@ -38,37 +38,44 @@
   .wire-list {
     display: flex;
     flex-direction: column;
+    gap: var(--vr-space-2);
     margin: 0;
     padding: 0;
-    border-top: var(--vr-border) solid var(--vr-line);
     list-style: none;
   }
 
   .wire-row {
-    --wire-tone: var(--vr-line-control);
+    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: center;
     gap: var(--vr-space-3);
-    padding-block: var(--vr-space-3);
-    padding-inline: var(--vr-space-4) var(--vr-space-1);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    background-image: linear-gradient(var(--wire-tone), var(--wire-tone));
-    background-repeat: no-repeat;
-    background-position: left var(--vr-space-3);
-    background-size: 3px calc(100% - var(--vr-space-6));
+    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-3) var(--vr-space-5);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
-  .wire-row[data-state="active"] {
-    --wire-tone: var(--vr-success-fg);
+  .wire-row::before {
+    content: "";
+    position: absolute;
+    inset-block: var(--vr-space-3);
+    inset-inline-start: 0;
+    width: 3px;
+    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
+    background-color: var(--vr-line-control);
   }
 
-  .wire-row[data-state="reauth_required"] {
-    --wire-tone: var(--vr-warning-fg);
+  .wire-row[data-state="active"]::before {
+    background-color: var(--vr-success-fg);
   }
 
-  .wire-row[data-state="suspended"] {
-    --wire-tone: var(--vr-danger-fg);
+  .wire-row[data-state="reauth_required"]::before {
+    background-color: var(--vr-warning-fg);
+  }
+
+  .wire-row[data-state="suspended"]::before {
+    background-color: var(--vr-danger-fg);
   }
 
   .wire-row__who {
@@ -115,6 +122,15 @@
     align-items: center;
     justify-content: flex-end;
     gap: var(--vr-space-2);
+  }
+
+  .wire-chip--live,
+  .wire-chip--attention,
+  .wire-chip--stopped {
+    min-height: 1.25rem;
+    border-color: transparent;
+    border-radius: var(--vr-radius-pill);
+    font-weight: var(--vr-weight-medium);
   }
 
   .wire-chip--live {
@@ -164,8 +180,8 @@
     flex-direction: column;
     margin: 0;
     padding: 0;
-    border-top: var(--vr-border) solid var(--vr-line);
     list-style: none;
+    gap: var(--vr-space-1);
   }
 
   .wire-rules__row {
@@ -173,8 +189,9 @@
     grid-template-columns: minmax(0, 1fr) 14rem;
     align-items: center;
     gap: var(--vr-space-3);
-    padding-block: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   /* A server's tools under review: what each one is, then its name for people and what agents may do. */
@@ -183,8 +200,8 @@
     flex-direction: column;
     margin: 0;
     padding: 0;
-    border-top: var(--vr-border) solid var(--vr-line);
     list-style: none;
+    gap: var(--vr-space-1);
   }
 
   .tool-review__row {
@@ -192,8 +209,9 @@
     grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 11rem;
     align-items: start;
     gap: var(--vr-space-3);
-    padding-block: var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-3) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .tool-review__what {
@@ -219,13 +237,15 @@
   .grid-wrap {
     max-width: 100%;
     overflow-x: auto;
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
+    padding: var(--vr-space-1);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
   }
 
   .grid {
     min-width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0 2px;
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
@@ -233,7 +253,6 @@
   .grid th,
   .grid td {
     padding: var(--vr-space-2) var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
     text-align: start;
     white-space: nowrap;
   }
@@ -241,23 +260,33 @@
   .grid thead th {
     font-weight: var(--vr-weight-medium);
     color: var(--vr-fg-muted);
-    background: var(--vr-bg-sunken);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .grid tbody td {
+    background-color: var(--vr-bg-raised);
   }
 
   .grid th[scope="row"],
   .grid thead th:first-child {
     position: sticky;
     inset-inline-start: 0;
-    background: var(--vr-bg-raised);
+    z-index: 1;
   }
 
-  .grid tbody tr:last-child th,
-  .grid tbody tr:last-child td {
-    border-bottom: 0;
+  .grid th[scope="row"] {
+    border-start-start-radius: var(--vr-radius-2);
+    border-end-start-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+  }
+
+  .grid tbody td:last-child {
+    border-start-end-radius: var(--vr-radius-2);
+    border-end-end-radius: var(--vr-radius-2);
   }
 
   /* An agent with everything: its cells are moot, and read as such. */
-  .grid tr[data-everything="true"] td + td {
+  .grid tr[data-everything="true"] td + td > * {
     opacity: 0.55;
   }
 
@@ -294,6 +323,7 @@
     font-size: var(--vr-text-2xl);
     line-height: var(--vr-text-2xl-lh);
     font-variant-numeric: tabular-nums;
+    font-weight: var(--vr-weight-strong);
   }
 
   .spend__of {
@@ -316,26 +346,26 @@
     block-size: 6px;
     appearance: none;
     border: 0;
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-pill);
     background: var(--vr-bg-sunken);
   }
 
   .spend-meter::-webkit-meter-bar {
     border: 0;
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-pill);
     background: var(--vr-bg-sunken);
   }
 
   .spend-meter::-webkit-meter-optimum-value,
   .spend-meter::-webkit-meter-suboptimum-value,
   .spend-meter::-webkit-meter-even-less-good-value {
-    border-radius: var(--vr-radius-1);
-    background: var(--vr-success-fg);
+    border-radius: var(--vr-radius-pill);
+    background: var(--vr-accent);
   }
 
   .spend-meter::-moz-meter-bar {
-    border-radius: var(--vr-radius-1);
-    background: var(--vr-success-fg);
+    border-radius: var(--vr-radius-pill);
+    background: var(--vr-accent);
   }
 
   .spend-meter[data-tone="near"]::-webkit-meter-optimum-value {
@@ -357,9 +387,11 @@
   .spend-list {
     display: flex;
     flex-direction: column;
+    gap: 2px;
     margin: 0;
-    padding: 0;
-    border-top: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-1);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
     list-style: none;
   }
 
@@ -368,8 +400,9 @@
     grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: baseline;
     gap: var(--vr-space-1) var(--vr-space-4);
-    padding-block: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
   }
 
   .spend-list__row--agent .spend-meter {
@@ -388,10 +421,16 @@
   .spend-list__amount {
     font-variant-numeric: tabular-nums;
     text-align: end;
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-sm);
   }
 
   .spend__default {
     max-width: 24rem;
+    padding: var(--vr-space-4) var(--vr-space-5);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   /* ---------- tokens for outside agents (MCP access) ---------- */
@@ -411,7 +450,7 @@
     margin: 0;
     padding: var(--vr-space-3);
     overflow-x: auto;
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-2);
     background: var(--vr-bg-sunken);
     font-family: var(--vr-font-mono);
     font-size: var(--vr-text-sm);
@@ -421,6 +460,7 @@
   .mcp-access__list {
     display: flex;
     flex-direction: column;
+    gap: var(--vr-space-2);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -431,8 +471,10 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--vr-space-3);
-    padding-block: var(--vr-space-3);
-    border-block-start: 1px solid var(--vr-border);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .mcp-access__who {
@@ -446,6 +488,10 @@
   @media (max-width: 40rem) {
     .wire-row {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    .wire-row > .vr-chip {
+      justify-self: start;
     }
 
     .wire-row__chips,

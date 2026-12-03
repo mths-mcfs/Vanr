@@ -4,7 +4,7 @@
 // refetch; a delegation refetches the team, and one that arrives after the first load is marked new.
 import { useApiQuery } from "@vanr/client/react";
 import type { Team, TeamAgent } from "@vanr/contract";
-import { AgentSigil, Button, Chip, EmptyState, Surface } from "@vanr/ui";
+import { AgentSigil, Button, Chip, EmptyState, StatusBadge, Surface } from "@vanr/ui";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
@@ -74,7 +74,12 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
       />
     );
   }
-  const atWork = new Set(runs.data.map((run) => run.agentId));
+  // What each agent at work is doing. An agent with several runs shows the one that started last.
+  const doing = new Map(
+    runs.data
+      .toSorted((a, b) => a.startedAt.localeCompare(b.startedAt))
+      .map((run) => [run.agentId, run.what]),
+  );
   const names = new Map(team.data.agents.map((agent) => [agent.id, agent.name]));
   const people = new Map(team.data.people.map((person) => [person.userId, person.name]));
   const card = team.data.agents.find((agent) => agent.id === selected);
@@ -106,29 +111,15 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
               return (
                 <section key={group.key} className="page__section" aria-label={heading}>
                   <h2 className="page__heading">{heading}</h2>
-                  <ul className="listing listing--wide" aria-label={heading}>
+                  <ul className="team__gallery" aria-label={heading}>
                     {group.agents.map((agent) => (
-                      <li key={agent.id} className="listing__row">
-                        <AgentSigil
-                          agentId={agent.id}
-                          appearance={agent.appearance}
-                          name=""
-                          aria-hidden="true"
-                          working={atWork.has(agent.id)}
-                        />
-                        <button
-                          type="button"
-                          className="app-link-button listing__name"
-                          aria-pressed={selected === agent.id}
-                          onClick={() => setSelected(selected === agent.id ? null : agent.id)}
-                        >
-                          {agent.name}
-                        </button>
-                        <span className="listing__handle">@{agent.handle}</span>
-                        <span className="listing__state">
-                          {t(atWork.has(agent.id) ? "team.working" : "team.idle")}
-                        </span>
-                      </li>
+                      <AgentTile
+                        key={agent.id}
+                        agent={agent}
+                        doing={doing.get(agent.id)}
+                        open={selected === agent.id}
+                        onToggle={() => setSelected(selected === agent.id ? null : agent.id)}
+                      />
                     ))}
                   </ul>
                 </section>
@@ -166,7 +157,7 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
             <AgentCard
               agent={card}
               owner={people.get(card.ownerUserId) ?? null}
-              working={atWork.has(card.id)}
+              working={doing.has(card.id)}
               workspaceId={workspaceId}
               onClose={() => setSelected(null)}
             />
@@ -174,6 +165,51 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
         </div>
       )}
     </div>
+  );
+}
+
+/** One agent of the gallery: its face, its name and what it is doing now. Anywhere on it opens its card. */
+function AgentTile({
+  agent,
+  doing,
+  open,
+  onToggle,
+}: {
+  agent: TeamAgent;
+  /** The work under way; undefined while the agent is idle. */
+  doing: string | undefined;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const t = useMessages("agents");
+  return (
+    <li className="team-agent" data-open={open || undefined}>
+      <div className="team-agent__head">
+        <AgentSigil
+          agentId={agent.id}
+          appearance={agent.appearance}
+          name=""
+          aria-hidden="true"
+          working={doing !== undefined}
+        />
+        <div className="team-agent__who">
+          <button type="button" className="team-agent__name" aria-pressed={open} onClick={onToggle}>
+            {agent.name}
+          </button>
+          <span className="listing__handle">@{agent.handle}</span>
+        </div>
+      </div>
+      <div className="team-agent__now">
+        {doing === undefined ? (
+          <span className="team-agent__idle">{t("team.idle")}</span>
+        ) : (
+          <>
+            <StatusBadge status="running" label={t("team.working")} />
+            {doing !== "" && <span className="team-agent__what">{doing}</span>}
+          </>
+        )}
+      </div>
+    </li>
   );
 }
 

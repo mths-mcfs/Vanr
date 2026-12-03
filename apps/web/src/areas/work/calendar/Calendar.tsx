@@ -579,11 +579,11 @@ function AgentLanes({
         return (
           <section
             key={lane.key}
-            className="work-lane"
+            className="work-doer"
             aria-label={name}
             data-tone={lane.doer?.type === "agent" ? tones(lane.doer.id) : undefined}
           >
-            <h4 className="work-lane__name">{name}</h4>
+            <h4 className="work-doer__name">{name}</h4>
             <Entries
               workspaceId={workspaceId}
               entries={lane.entries}

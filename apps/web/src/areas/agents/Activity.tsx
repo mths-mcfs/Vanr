@@ -7,13 +7,13 @@ import {
   Button,
   Callout,
   Checkbox,
-  Chip,
   Dialog,
   DialogContent,
   EmptyState,
   Field,
   Input,
   Spinner,
+  StatusBadge,
   Textarea,
 } from "@vanr/ui";
 import { BookPlus } from "lucide-react";
@@ -24,6 +24,7 @@ import {
   type AgentRights,
   PartError,
   PartLoading,
+  RUN_BADGE,
   Section,
   SKILL_DESCRIPTION_MAX,
   SKILL_NAME_MAX,
@@ -51,7 +52,7 @@ export function Activity({ agent, workspaceId, rights }: Props) {
       <ul className="agent-runs" aria-label={t("activity.title")}>
         {runs.data.map((run) => (
           <li key={run.id} className="agent-runs__row">
-            <Chip>{t(`run.${run.status}`)}</Chip>
+            <StatusBadge status={RUN_BADGE[run.status]} label={t(`run.${run.status}`)} />
             <span className="agent-runs__what">{run.what === "" ? t("activity.noTitle") : run.what}</span>
             <span className="page__muted">{when.format(new Date(run.createdAt))}</span>
             {rights.manage && run.status === "done" && (

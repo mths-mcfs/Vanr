@@ -5,7 +5,7 @@
 // running and every minute otherwise.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Channel, Routine } from "@vanr/contract";
-import { Button, Chip, ConfirmDialog, EmptyState, Switch } from "@vanr/ui";
+import { Button, Chip, ConfirmDialog, EmptyState, StatusBadge, Switch } from "@vanr/ui";
 import { ChevronDown, Plus } from "lucide-react";
 import { useRef, useState } from "react";
 import { useRouteParams } from "../../../app/navigation.tsx";
@@ -164,15 +164,18 @@ function RoutineCard({
   const agentName = actors.name({ type: "agent", id: routine.agentId });
 
   return (
-    <article className={routine.active ? "work-routine" : "work-routine is-paused"} aria-label={routine.name}>
+    <article className="work-routine" aria-label={routine.name}>
       <header className="work-routine__head">
         <h2 className="work-routine__name">{routine.name}</h2>
         {routine.draft !== null && <Chip>{t("recur.draft")}</Chip>}
-        {routine.running && <Chip>{t("recur.running")}</Chip>}
+        {routine.running && <StatusBadge status="running" label={t("recur.running")} />}
         {routine.pausedReason === "failures" ? (
-          <Chip>{t("recur.pausedFailures", { count: routine.policy.pauseAfterFailures })}</Chip>
+          <StatusBadge
+            status="failed"
+            label={t("recur.pausedFailures", { count: routine.policy.pauseAfterFailures })}
+          />
         ) : (
-          !routine.active && <Chip>{t("recur.paused")}</Chip>
+          !routine.active && <StatusBadge status="paused" label={t("recur.paused")} />
         )}
         {mayEdit && (
           <Switch

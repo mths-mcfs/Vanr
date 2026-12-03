@@ -260,7 +260,7 @@ export function Board({
         return (
           <section
             key={column.id}
-            className={`work-lane work-lane--${column.stage}`}
+            className="work-lane"
             aria-label={t("board.column", { name, count: cards.length })}
             onDragOver={(event) => {
               if (dragging !== null) event.preventDefault();
@@ -371,7 +371,7 @@ export function Board({
                           />
                         )}
                         {issue.session === null && issue.work?.state === "blocked" && (
-                          <Chip>{t("tracker.agentBlocked")}</Chip>
+                          <StatusBadge status="paused" label={t("tracker.agentBlocked")} />
                         )}
                       </div>
                     </li>

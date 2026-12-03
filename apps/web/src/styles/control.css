@@ -2,10 +2,11 @@
  * The control center: approvals, proposals and the cards a conversation shows. Loaded with the area's
  * chunk. Tokens only, as in app.css (styles.test.ts reads this file).
  *
- * One mark of its own: reach. Every approval carries a four-step meter, from only reading (K0) to what
- * cannot be undone (K3), and the card's leading rule takes the same tone, so a column of requests reads
- * by how far each one goes before a word of it is read. The exact effect sits in a sunken block in the
- * mono face, because it is the literal text that will run. Decided cards go quiet.
+ * One mark of its own: the amber rail. A request, a proposal or a question that still waits on a person
+ * carries a bar of the decision tone, set in from the card's edge, and loses it once decided, so a column of
+ * them reads by what is left to do. How far a request goes shows in its four-step meter, from only reading
+ * (K0) to what cannot be undone (K3), and in the button that lets it through. The exact effect sits in a well
+ * in the mono face, because it is the literal text that will run.
  */
 @layer vanr.app {
   .control {
@@ -18,13 +19,16 @@
     align-items: flex-end;
     justify-content: space-between;
     gap: var(--vr-space-4);
-    margin-block-end: var(--vr-space-6);
+  }
+
+  .control__head .vr-select {
+    width: 14rem;
   }
 
   .control__layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem);
-    gap: var(--vr-space-8);
+    grid-template-columns: minmax(0, 1fr) minmax(16rem, 20rem);
+    gap: var(--vr-space-5);
     align-items: start;
   }
 
@@ -67,39 +71,27 @@
   .approval,
   .proposal,
   .control-card {
-    --reach: var(--vr-line);
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-3);
     padding: var(--vr-space-4) var(--vr-space-5);
-    border: 1px solid var(--vr-border);
-    border-inline-start: 3px solid var(--reach);
-    border-radius: var(--vr-radius-2);
-    background: var(--vr-bg-raised);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
   }
 
-  .approval[data-effect="K1"] {
-    --reach: var(--vr-info-fg);
-  }
-
-  .approval[data-effect="K2"] {
-    --reach: var(--vr-warning-fg);
-  }
-
-  .approval[data-effect="K3"] {
-    --reach: var(--vr-danger);
-  }
-
-  .approval:not([data-status="pending"]),
-  .proposal:not([data-status="pending"]),
-  .control-card:not([data-open]) {
-    background: var(--vr-bg-canvas);
-  }
-
-  .proposal[data-status="pending"],
-  .control-card[data-open] {
-    --reach: var(--vr-accent);
+  .approval[data-status="pending"]::before,
+  .proposal[data-status="pending"]::before,
+  .control-card[data-open]::before {
+    content: "";
+    position: absolute;
+    inset-block: var(--vr-space-3);
+    inset-inline-start: 0;
+    width: 3px;
+    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
+    background-color: var(--vr-decision);
   }
 
   .approval__head {
@@ -119,6 +111,8 @@
 
   .approval__when {
     margin-inline-end: auto;
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-xs);
   }
 
   .approval__title {
@@ -230,7 +224,7 @@
     max-block-size: 18rem;
     overflow: auto;
     padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-2);
     background: var(--vr-bg-sunken);
     font-family: var(--vr-font-mono);
     font-size: var(--vr-text-sm);
@@ -292,8 +286,8 @@
 
   .approval__remember {
     padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-1);
-    background: var(--vr-accent-wash);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-sunken);
   }
 
   .approval__actions {
@@ -309,6 +303,14 @@
     color: var(--vr-fg-muted);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
+  }
+
+  /* How long is left to decide, in the decision's own tone. */
+  .approval[data-status="pending"] .approval__left {
+    padding: 0 var(--vr-space-2);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-decision-wash);
+    color: var(--vr-decision);
   }
 
   .approval__result {
@@ -391,7 +393,7 @@
     margin: 0;
     padding: var(--vr-space-3);
     overflow: auto;
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-2);
     background: var(--vr-bg-sunken);
     font-family: var(--vr-font-mono);
     font-size: var(--vr-text-sm);
@@ -407,7 +409,7 @@
 
   .receipt {
     padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-1);
+    border-radius: var(--vr-radius-2);
     background: var(--vr-bg-sunken);
   }
 
@@ -470,8 +472,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding-block-start: var(--vr-space-3);
-    border-block-start: 1px solid var(--vr-border);
+    padding: var(--vr-space-4);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .control-panel__title {
@@ -491,7 +495,7 @@
   .control-rules {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-3);
+    gap: var(--vr-space-1);
     margin: var(--vr-space-2) 0 0;
     padding: 0;
     list-style: none;
@@ -502,6 +506,9 @@
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 0 var(--vr-space-2);
     align-items: center;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .control-rule__agent {
@@ -529,10 +536,16 @@
   .control-stats {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-3);
+    gap: var(--vr-space-1);
     margin: var(--vr-space-2) 0 0;
     padding: 0;
     list-style: none;
+  }
+
+  .control-stats__row {
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .control-stats__effect {
@@ -560,7 +573,6 @@
     display: flex;
     justify-content: space-between;
     gap: var(--vr-space-2);
-    border-block-end: 1px solid var(--vr-border);
   }
 
   .control-stats dt {
@@ -570,6 +582,7 @@
   .control-stats dd {
     margin: 0;
     font-variant-numeric: tabular-nums;
+    font-family: var(--vr-font-mono);
   }
 
   /* ---------- test cases ---------- */
@@ -600,8 +613,9 @@
 
   .eval-case {
     padding: var(--vr-space-3);
-    border: 1px solid var(--vr-border);
-    border-radius: var(--vr-radius-1);
+    border: var(--vr-border) solid transparent;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .eval-case[data-worse] {
