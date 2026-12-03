@@ -63,6 +63,27 @@ describe("the open tabs", () => {
     expect(tabs()).toHaveLength(3);
   });
 
+  test("with every tab taken, opening a base or the settings again closes none", async () => {
+    const app = await open();
+    await waitFor(() => expect(names()).toEqual(["Home"]));
+    const base = app.server.bases.bases[0];
+    if (base === undefined) throw new Error("the fake server has no base");
+    const places = ["issues", "wiki", "files", "calendar", "agents", "bases", "channel/ch_general"];
+    for (const place of [...places, "channel/ch_print", "settings/members", "settings", `bases/${base.id}`])
+      await visit(app, `/${place}`);
+    await waitFor(() => expect(app.address()).toContain("view="));
+    await waitFor(() => expect(tabs()).toHaveLength(12));
+    const before = names();
+    expect(before[0]).toBe("Home");
+    await visit(app, "/issues");
+    await visit(app, `/bases/${base.id}`);
+    await waitFor(() => expect(app.address()).toContain("view="));
+    await waitFor(() => expect(names()).toEqual(before));
+    await visit(app, "/settings");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/settings/general`));
+    await waitFor(() => expect(names()).toEqual(before));
+  });
+
   test("a wiki page the person lost leaves no name on its tab", async () => {
     const app = await open(`${HOME}/wiki/salaries`, { signedInAs: "usr_jonas" });
     await waitFor(() => expect(names()).toEqual(["Salaries"]));

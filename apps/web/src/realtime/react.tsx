@@ -45,11 +45,11 @@ export function WorkspaceRealtime({ workspaceId, children }: { workspaceId: stri
         for (const listener of lostListeners.get(created) ?? []) listener(channelId);
         // What was cached about it goes, open or not; an open conversation reads again and is told.
         forgetChannelQueries(queryClient, client, workspaceId, channelId);
-        // The workspace's thread lists start over; the lists of channels, direct messages and runs read again.
+        // The workspace's thread lists start over; the lists of channels and direct messages read again.
         void queryClient.resetQueries({
           queryKey: prefixKey(client, { method: "listThreads", args: { workspaceId } }),
         });
-        for (const method of ["listChannels", "getDms", "listActiveRuns"] as const)
+        for (const method of ["listChannels", "getDms"] as const)
           void queryClient.invalidateQueries({
             queryKey: prefixKey(client, { method, args: { workspaceId } }),
           });
@@ -172,11 +172,14 @@ export function forgetChannelQueries(
       return isOf(data) || (typeof data === "object" && data !== null && "run" in data && isOf(data.run));
     },
   });
-  // What each run was asked for is what someone wrote in its channel.
-  queryClient.setQueriesData<unknown>(
-    { queryKey: prefixKey(client, { method: "listActiveRuns", args: { workspaceId } }) },
-    (data: unknown) => (Array.isArray(data) ? data.filter((run: unknown) => !isOf(run)) : data),
+  // What each run was asked for is what someone wrote in its channel. A read already on its way could
+  // bring it back: it is dropped, and the list is read again.
+  const runs = { queryKey: prefixKey(client, { method: "listActiveRuns", args: { workspaceId } }) };
+  void queryClient.cancelQueries(runs);
+  queryClient.setQueriesData<unknown>(runs, (data: unknown) =>
+    Array.isArray(data) ? data.filter((run: unknown) => !isOf(run)) : data,
   );
+  void queryClient.invalidateQueries(runs);
 }
 
 /** A page of threads, or pages of them, without the threads of one channel. */

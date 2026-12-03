@@ -657,6 +657,35 @@ describe("what CodeRabbit found on round two", () => {
     await act(async () => hung.release());
   });
 
+  test("a read of the runs already on its way does not bring back one of the private channel left", async () => {
+    const server = newServer();
+    board(server);
+    const run = { workspaceId: WS, runId: "run_secret", agentId: "agt_tally", channelId: "ch_board" };
+    server.chat.startRun({ ...run, initiatedBy: "usr_ana" });
+    const app = await open("/channel/ch_board", "usr_iris", server);
+    const { queryClient } = app.runtime;
+    const runs = {
+      predicate: (query: { queryKey: readonly unknown[] }) => query.queryKey[2] === "listActiveRuns",
+    };
+    const known = () => JSON.stringify(queryClient.getQueriesData(runs).map(([, data]) => data));
+    await waitFor(() => expect(known()).toContain("run_secret"));
+    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
+    const leave = await within(dialog).findByRole("button", { name: "Leave channel" });
+    // Answered by the server while the person is still in the channel, and late to arrive.
+    const late = server.delay("listActiveRuns");
+    const asked = () => server.calls.filter((call) => call.method === "listActiveRuns").length;
+    const before = asked();
+    await act(async () => void queryClient.invalidateQueries(runs));
+    await waitFor(() => expect(asked()).toBe(before + 1));
+    await app.user.click(leave);
+    await waitFor(() => expect(app.address()).toBe(`/workspace/${WS}`));
+    expect(known()).not.toContain("run_secret");
+    await act(async () => late.release());
+    await waitFor(() => expect(queryClient.isFetching(runs)).toBe(0));
+    expect(known()).not.toContain("run_secret");
+  });
+
   test("without the channel's own list, nobody is offered to add", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_ana", server);

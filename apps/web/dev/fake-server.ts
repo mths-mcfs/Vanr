@@ -1965,7 +1965,12 @@ export class FakeServer {
         const { agentId, channelId, runId, startedAt, status, threadId } = active;
         runs.push({ agentId, channelId, runId, startedAt, status, threadId, what: "" });
       }
-      return reply(200, { runs });
+      // As the server: only the runs of conversations the person can read.
+      const hidden = this.state.channels.filter(
+        (channel) => channel.visibility === "private" && !channel.memberIds.includes(scope.user.id),
+      );
+      const shown = runs.filter((run) => !hidden.some((channel) => channel.id === run.channelId));
+      return reply(200, { runs: shown });
     },
   };
 }

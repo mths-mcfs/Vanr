@@ -94,7 +94,7 @@ export function useTabs(userId: string, workspaceId: string) {
   const goToAddress = useGoToAddress();
   const here = useDestination();
   const [tabs, setTabs] = useState(() => store.read(userId, workspaceId));
-  const last = useRef<{ id: string; index: number | undefined } | null>(null);
+  const last = useRef<{ id: string; index: number | undefined; closed: Tab | undefined } | null>(null);
   const save = useCallback(
     (next: readonly Tab[]) => {
       store.write(userId, workspaceId, next);
@@ -111,10 +111,11 @@ export function useTabs(userId: string, workspaceId: string) {
     const settled = trim(location.pathname) === fillPath(ROUTES[here.routeId].path, here.params);
     const index = settled ? location.state.__TSR_index : undefined;
     const before = last.current;
-    last.current = { id, index };
     // The address took the place of the one before it in the history.
-    const sameTab = index !== undefined && before?.index === index;
-    save(arrive(store.read(userId, workspaceId), here, sameTab ? before?.id : undefined));
+    const from = index !== undefined && before?.index === index ? before : undefined;
+    const next = arrive(store.read(userId, workspaceId), here, from?.id, from?.closed);
+    last.current = { id, index, closed: next.closed };
+    save(next.tabs);
   }, [here, store, userId, workspaceId, router, save]);
   const active = here === undefined ? undefined : tabId(here);
   const close = useCallback(

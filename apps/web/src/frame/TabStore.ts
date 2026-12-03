@@ -44,18 +44,27 @@ export function tabId({ routeId, params, search }: Destination): string {
  * The tabs after the person arrived somewhere: the tab of that place, with its latest state, or a new
  * one at the end. `from` is the tab they were on when the new address only corrects or completes it
  * (a redirect, the view a base opened with): it is taken over instead, or closed when that place
- * already has a tab.
+ * already has a tab. `closed` is the tab that opening `from` closed for lack of room: the limit is
+ * then decided again with it, unless another one closed since.
  */
-export function arrive(tabs: readonly Tab[], to: Destination, from?: string): readonly Tab[] {
+export function arrive(
+  open: readonly Tab[],
+  to: Destination,
+  from?: string,
+  closed?: Tab,
+): { tabs: readonly Tab[]; closed: Tab | undefined } {
+  const tabs = closed !== undefined && open.length === MAX_TABS ? [closed, ...open] : open;
   const once = ONCE[to.routeId];
   const { [once ?? ""]: _done, ...search } = to.search;
   const tab: Tab = { ...to, search };
   const id = tabId(tab);
   const known = tabs.findIndex((each) => tabId(each) === id);
   const at = known === -1 && from !== undefined ? tabs.findIndex((each) => tabId(each) === from) : known;
-  if (at !== -1)
-    return tabs.flatMap((each, index) => (index === at ? [tab] : tabId(each) === from ? [] : [each]));
-  return [...tabs, tab].slice(-MAX_TABS);
+  const next =
+    at === -1
+      ? [...tabs, tab]
+      : tabs.flatMap((each, index) => (index === at ? [tab] : tabId(each) === from ? [] : [each]));
+  return { tabs: next.slice(-MAX_TABS), closed: next.length > MAX_TABS ? next[0] : undefined };
 }
 
 export type TabStore = {
