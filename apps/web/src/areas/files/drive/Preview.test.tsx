@@ -157,6 +157,19 @@ describe("a file's preview, past the happy path", () => {
     expect(open.querySelector("audio")).not.toBeNull();
   });
 
+  test("an audio file that doesn't load still shows its transcript", async () => {
+    const server = newServer();
+    const notes = server.files.files.find((file) => file.id === "fil_notes");
+    const [first] = notes?.versions ?? [];
+    if (first) first.content = uploaded("memo.wav", 64, "audio/wav", { extract: "ready", totalPages: 1 });
+    server.files.pages = [{ page: 1, markdown: "About the roof." }];
+    server.force("getFileBlob", { kind: "error", status: 404, code: "not_found" }, 99);
+    await renderApp({ path: `${PATH}?file=fil_notes`, signedInAs: "usr_ana", server });
+    const open = await dialog("field-notes.txt");
+    expect(await within(open).findByRole("alert")).toBeDefined();
+    expect(await within(open).findByText("About the roof.")).toBeDefined();
+  });
+
   test("a new version over 1 GB is refused before anything is sent", async () => {
     const app = await renderApp({ path: `${PATH}?file=fil_notes`, signedInAs: "usr_ana" });
     const open = await dialog("field-notes.txt");

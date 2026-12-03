@@ -1,12 +1,14 @@
 // Extraction worker: the PDF parser and the zip run off the server thread, with a deadline (the
 // caller ends the Worker when the deadline passes).
-import { extractPages } from "./drive-extract-core";
+import { DEFAULT_LIMITS, extractPages } from "./drive-extract-core";
 
 declare const self: Worker;
 
 self.onmessage = async (e: MessageEvent<{ bytes: Uint8Array; type: string }>) => {
   try {
-    postMessage({ ok: true, pages: await extractPages(e.data.bytes, e.data.type) });
+    const { bytes, type } = e.data;
+    const pages = await extractPages(bytes, type, DEFAULT_LIMITS, (child) => postMessage({ child }));
+    postMessage({ ok: true, pages });
   } catch (err) {
     postMessage({ ok: false, error: err instanceof Error ? err.message : String(err) });
   }

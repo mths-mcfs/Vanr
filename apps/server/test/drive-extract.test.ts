@@ -46,6 +46,28 @@ describe("extraction by type", () => {
     ]);
   });
 
+  test("PowerPoint: the order is found whatever the prefix and the quotes; without it, the pages keep theirs", async () => {
+    const parts = Object.fromEntries(readZip(makePptx([["One"], ["Two"]], [2, 1]), () => true));
+    const rewritten = (name: string, change: (xml: string) => string) =>
+      zipSync({ ...parts, [name]: strToU8(change(new TextDecoder().decode(parts[name]))) });
+    const read = async (deck: Uint8Array) =>
+      (await extractPages(deck, PPTX)).map((p) => [p.page, p.markdown]);
+    const requoted = rewritten("ppt/presentation.xml", (xml) =>
+      xml.replaceAll("r:id=", "rel:id = ").replaceAll("xmlns:r=", "xmlns:rel=").replaceAll('"', "'"),
+    );
+    expect(await read(requoted)).toEqual([
+      [1, "## Two"],
+      [2, "## One"],
+    ]);
+    const renamed: Record<string, Uint8Array> = {
+      ...parts,
+      "ppt/slides/first.xml": parts["ppt/slides/slide2.xml"] as Uint8Array,
+    };
+    const rels = "ppt/_rels/presentation.xml.rels";
+    renamed[rels] = strToU8(new TextDecoder().decode(parts[rels]).replace("slide2.xml", "first.xml"));
+    expect(new Set((await read(zipSync(renamed))).map(([page]) => page)).size).toBe(2);
+  });
+
   test("Excel: one sheet per page with the name and the cells (shared text and number)", async () => {
     const pages = await extractPages(
       makeXlsx([
@@ -72,6 +94,17 @@ describe("extraction by type", () => {
     ]);
     expect(await extractPages(makeEpub(["Once upon", "The end"]), EPUB)).toEqual([
       { page: 1, markdown: "# Chapter 1\n\nOnce upon\n\n# Chapter 2\n\nThe end" },
+    ]);
+  });
+
+  test("EPUB: a chapter whose file has no extension is read too", async () => {
+    const files = [...readZip(makeEpub(["Once upon"]), () => true)].map(([name, bytes]) => {
+      if (name === "c0.xhtml") return ["text/chapter", bytes] as const;
+      const xml = new TextDecoder().decode(bytes).replace("c0.xhtml", "text/chapter");
+      return [name, strToU8(xml)] as const;
+    });
+    expect(await extractPages(zipSync(Object.fromEntries(files)), EPUB)).toEqual([
+      { page: 1, markdown: "# Chapter 1\n\nOnce upon" },
     ]);
   });
 
@@ -264,6 +297,26 @@ describe("hostile file", () => {
     await expect(extractInWorker(new TextEncoder().encode("%PDF-junk"), "application/pdf")).rejects.toThrow();
   });
 });
+
+test("past the deadline, the process that was reading the document ends with the Worker", async () => {
+  const running = () =>
+    Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "extract-native"])
+      .stdout.toString()
+      .split("\n")
+      .filter(Boolean).length;
+  // 2 KB that keep Xberg busy for many seconds: the same chapter, thousands of times.
+  const slow = makeEpub(["A".repeat(1_000_000)], Array(5000).fill(0));
+  const reading = extractInWorker(slow, EPUB, 3000).catch((err: Error) => err.message);
+  let seen = 0;
+  for (let i = 0; i < 250 && seen === 0; i++) {
+    await Bun.sleep(10);
+    seen = running();
+  }
+  expect(seen).toBe(1);
+  expect(await reading).toBe("extraction timed out");
+  for (let i = 0; i < 50 && running() > 0; i++) await Bun.sleep(20);
+  expect(running()).toBe(0);
+}, 15_000);
 
 // Limits of the origin that had no test of their own.
 describe("hostile file: limits without a test in the origin", () => {

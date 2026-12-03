@@ -46,8 +46,13 @@ test("a WebM is audio only when every one of its tracks is", () => {
     return [...id, 0x40 | (bytes.length >> 8), bytes.length & 0xff, ...bytes];
   };
   const header = el([0x1a, 0x45, 0xdf, 0xa3], ...el([0x42, 0x82], "webm"));
-  const track = (type: number, codecPrivate = 0) =>
-    el([0xae], ...el([0xd7], 1), ...el([0x83], type), ...el([0x63, 0xa2], ...Array(codecPrivate).fill(7)));
+  const track = (type: number, codecPrivate = 0, typePadding: number[] = []) =>
+    el(
+      [0xae],
+      ...el([0xd7], 1),
+      ...el([0x83], ...typePadding, type),
+      ...el([0x63, 0xa2], ...Array(codecPrivate).fill(7)),
+    );
   /** A live recording: the segment doesn't know its size. */
   const webm = (...tracks: number[][]) =>
     b(
@@ -68,6 +73,8 @@ test("a WebM is audio only when every one of its tracks is", () => {
   const [video, audio] = [1, 2];
   expect(sniffType(webm(track(audio)), "voice.webm")).toBe("audio/webm");
   expect(sniffType(webm(track(audio), track(audio)), "voice.webm")).toBe("audio/webm");
+  // The type is a number of any length.
+  expect(sniffType(webm(track(audio, 0, [0])), "voice.webm")).toBe("audio/webm");
   expect(sniffType(webm(track(video)), "clip.webm")).toBe("video/webm");
   expect(sniffType(webm(track(audio), track(video)), "clip.webm")).toBe("video/webm");
   // A Vorbis track carries kilobytes of codebooks: alone, it may end past the bytes read; followed by a track that

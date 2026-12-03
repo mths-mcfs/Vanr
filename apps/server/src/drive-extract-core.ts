@@ -101,15 +101,26 @@ async function pdf(bytes: Uint8Array): Promise<Page[]> {
   return text.map((t, i) => ({ page: i + 1, markdown: t.trim() })).filter((p) => p.markdown);
 }
 
-/** The parts of a zip document that hold text. Media, fonts and embedded files are never inflated. */
-const TEXT_PART = /(?:\.(?:xml|rels|xhtml|html?|opf|ncx)|^mimetype)$/i;
+/**
+ * The parts of a zip document that hold text (an EPUB chapter may have no extension). Media, fonts and embedded files
+ * are never inflated.
+ */
+const TEXT_PART = /(?:\.(?:xml|rels|xhtml|html?|opf|ncx)|(?:^|\/)[^./]+)$/i;
+
+/** Told the process that reads the document, and null when it ended: whoever has the deadline can kill it. */
+export type OnChild = (pid: number | null) => void;
 
 /**
  * Office, OpenDocument and EPUB through Xberg, in a process of its own (see extract-native.ts). Xberg gets a new
  * zip with only the parts that passed the limits: it finds entries through the central directory and `readZip`
  * through the local headers, so the original could show each of them a different file.
  */
-async function zipDocument(bytes: Uint8Array, type: string, limits: ExtractLimits): Promise<Page[]> {
+async function zipDocument(
+  bytes: Uint8Array,
+  type: string,
+  limits: ExtractLimits,
+  onChild?: OnChild,
+): Promise<Page[]> {
   const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits);
   if (!parts.size) return [];
   const child = Bun.spawn(
@@ -122,30 +133,36 @@ async function zipDocument(bytes: Uint8Array, type: string, limits: ExtractLimit
       stderr: "ignore",
     },
   );
+  onChild?.(child.pid);
   const out = await new Response(child.stdout).text();
-  if ((await child.exited) !== 0)
-    throw new ExtractError("the document takes too much memory or time to read");
+  const code = await child.exited;
+  onChild?.(null);
+  if (code !== 0) throw new ExtractError("the document takes too much memory or time to read");
   const result = JSON.parse(out) as { pages: Page[] } | { error: string };
   if ("error" in result) throw new ExtractError(result.error);
   return inSlideOrder(result.pages, parts);
 }
 
-const attribute = (tag: string, name: string) => new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1] ?? "";
+const attribute = (tag: string, name: string) =>
+  new RegExp(`\\s${name}\\s*=\\s*(["'])(.*?)\\1`, "s").exec(tag)?.[2] ?? "";
 
 /** Xberg numbers the slides by their files (slide1.xml, slide2.xml); the presentation may show them in another order. */
 function inSlideOrder(pages: Page[], parts: Map<string, Uint8Array>): Page[] {
   const tags = (part: string, tag: string) =>
-    new TextDecoder().decode(parts.get(part)).match(new RegExp(`<${tag}\\s[^<>]*>`, "g")) ?? [];
+    new TextDecoder().decode(parts.get(part)).match(new RegExp(`<(?:\\w+:)?${tag}\\s[^<>]*>`, "g")) ?? [];
   const targets = new Map(
     tags("ppt/_rels/presentation.xml.rels", "Relationship").map((t) => [
       attribute(t, "Id"),
       Number(/slide(\d+)\.xml$/.exec(attribute(t, "Target"))?.[1]),
     ]),
   );
-  const shown = tags("ppt/presentation.xml", "p:sldId").map((t) => targets.get(attribute(t, "r:id")));
-  const byFile = [...new Set(shown)].sort((a, b) => Number(a) - Number(b));
+  const shown = tags("ppt/presentation.xml", "sldId").map(
+    (t) => targets.get(attribute(t, "\\w+:id")) ?? Number.NaN,
+  );
+  if (shown.some(Number.isNaN)) return pages;
+  const byFile = [...new Set(shown)].sort((a, b) => a - b);
   return pages
-    .map((p) => ({ ...p, page: shown.indexOf(byFile[p.page - 1]) + 1 || p.page }))
+    .map((p) => ({ ...p, page: shown.indexOf(byFile[p.page - 1] ?? -1) + 1 || p.page }))
     .sort((a, b) => a.page - b.page);
 }
 
@@ -181,10 +198,11 @@ export async function extractPages(
   bytes: Uint8Array,
   type: string,
   limits: ExtractLimits = DEFAULT_LIMITS,
+  onChild?: OnChild,
 ): Promise<Page[]> {
   let pages: Page[] = [];
   if (type === "application/pdf") pages = await pdf(bytes);
-  else if (isZipDocument(type)) pages = await zipDocument(bytes, type, limits);
+  else if (isZipDocument(type)) pages = await zipDocument(bytes, type, limits, onChild);
   else if (isTextual(type) || type === "text/html") {
     const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, limits.textChars * 4));
     if (type === "text/html") pages = await html(text.slice(0, limits.textChars));

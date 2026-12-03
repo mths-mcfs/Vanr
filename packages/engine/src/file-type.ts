@@ -105,7 +105,8 @@ function webmIsAudio(b: Uint8Array): boolean {
     read = track.to;
     if (track.id !== 0xae) continue;
     const type = child(0x83, track.from, track.to);
-    if (!type || b[type.from] !== 2) return false;
+    if (!type || type.to > b.length) return false;
+    if (b.subarray(type.from, type.to).reduce((n, byte) => n * 256 + byte, 0) !== 2) return false;
   }
   return read > tracks.from && read === tracks.to;
 }

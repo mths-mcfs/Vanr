@@ -73,7 +73,12 @@ export function extractable(type: string, drive: AppDeps["config"]["drive"]): bo
   );
 }
 
-/** Extracts in a Worker; past the deadline the Worker is terminated (a PDF that hangs doesn't hold the server). */
+type WorkerMessage = { child: number | null } | { ok: true; pages: Page[] } | { ok: false; error: string };
+
+/**
+ * Extracts in a Worker; past the deadline the Worker is terminated (a PDF that hangs doesn't hold the server), and
+ * so is the process it started, which wouldn't end with it.
+ */
 export function extractInWorker(
   bytes: Uint8Array,
   type: string,
@@ -81,18 +86,28 @@ export function extractInWorker(
 ): Promise<Page[]> {
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url).href);
   return new Promise<Page[]>((resolve, reject) => {
+    let child: number | null = null;
     const timer = setTimeout(() => {
       worker.terminate();
+      try {
+        if (child !== null) process.kill(child, "SIGKILL");
+      } catch {
+        // It ended by itself just before.
+      }
       reject(new Error("extraction timed out"));
     }, timeoutMs);
     const done = () => {
       clearTimeout(timer);
       worker.terminate();
     };
-    worker.onmessage = (e: MessageEvent<{ ok: boolean; pages?: Page[]; error?: string }>) => {
+    worker.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
+      if ("child" in data) {
+        child = data.child;
+        return;
+      }
       done();
-      if (e.data.ok) resolve(e.data.pages ?? []);
-      else reject(new Error(e.data.error ?? "extraction failed"));
+      if (data.ok) resolve(data.pages);
+      else reject(new Error(data.error));
     };
     worker.onerror = (e) => {
       done();
