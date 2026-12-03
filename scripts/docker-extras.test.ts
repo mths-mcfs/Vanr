@@ -125,18 +125,20 @@ describe.skipIf(!Bun.which("docker"))("docker compose config", () => {
   });
 });
 
-test("the restore drill reads the copy only once it started and recovery ended", async () => {
+test("the restore drill counts only a recovered copy, always stops it, and fails if it didn't count", async () => {
   const text = await Bun.file(join(dir, "pgbackrest.conf.example")).text();
-  const steps = text.match(/^# +pg_ctl .* start[\s\S]*?\n# +psql .*$/m)?.[0].replace(/^# +/gm, "") ?? "";
+  // To the end of the drill's block, so that its exit status is the one a scheduler sees.
+  const steps = text.match(/^# +rc=0\n[\s\S]*?(?=\n#\n)/m)?.[0].replace(/^# +/gm, "") ?? "";
   const run = (recovery: string, start = "true") => {
     const psql = `psql() { case "$*" in *pg_is_in_recovery*) ${recovery};; *) echo counted;; esac; }; export -f psql`;
-    const script = `${psql}\npg_ctl() { ${start}; }\n${steps.replace("600 sh", "3 bash")}`;
+    const pgCtl = `pg_ctl() { case "$*" in *stop) echo stopped;; *) ${start};; esac; }`;
+    const script = `${psql}\n${pgCtl}\n${steps.replace("600 sh", "3 bash")}`;
     const proc = Bun.spawnSync(["bash", "-c", script], { env: { PATH: process.env.PATH } });
     return { ok: proc.success, out: proc.stdout.toString().trim() };
   };
-  expect(run("[ $SECONDS -ge 1 ] && echo f || echo t")).toEqual({ ok: true, out: "counted" });
-  expect(run("echo t")).toEqual({ ok: false, out: "" });
-  expect(run("echo f", "false")).toEqual({ ok: false, out: "" });
+  expect(run("[ $SECONDS -ge 1 ] && echo f || echo t")).toEqual({ ok: true, out: "counted\nstopped" });
+  expect(run("echo t")).toEqual({ ok: false, out: "stopped" });
+  expect(run("echo f", "false")).toEqual({ ok: false, out: "stopped" });
 }, 20_000);
 
 test("pgbackrest.conf.example holds no credential and names the stanza its commands use", async () => {

@@ -37,10 +37,12 @@
 #      mkdir -m 700 "/var/tmp/$drill"
 #      pgbackrest --stanza=vanr --pg1-path="/var/tmp/$drill" --archive-mode=off \
 #        --type=name --target="$drill" --target-action=promote restore
+#      rc=0
 #      pg_ctl -D "/var/tmp/$drill" -o '-p 5433 -c listen_addresses=127.0.0.1' -w -t 600 start &&
 #        timeout 600 sh -c 'until [ "$(psql -X -p 5433 -Atc "select pg_is_in_recovery()")" = f ]; do sleep 1; done' &&
-#        psql -p 5433 -d vanr -c 'select count(*) from workspaces'
-#      pg_ctl -D "/var/tmp/$drill" stop
+#        psql -p 5433 -d vanr -c 'select count(*) from workspaces' || rc=$?
+#      pg_ctl -D "/var/tmp/$drill" stop || rc=$?
+#      test "$rc" -eq 0    # keep it last: a failed drill then exits with an error, even though the copy was stopped
 #
 #    pg_ctl returns while the copy is still replaying WAL, and a query then reads older data. So the drill waits for the
 #    copy to reach the point. No count means that the drill failed: the copy didn't start, or didn't get there within 600
