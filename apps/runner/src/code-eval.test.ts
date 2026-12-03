@@ -17,7 +17,7 @@ import type { SecretStore } from "./secrets";
 
 const dir = mkdtempSync(join(tmpdir(), "runner-code-eval-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
-const SECRET = "tok-SECRET-9931";
+const SECRET = "abcdEFGH";
 
 function ctx(over: { commands?: boolean; paused?: boolean; signal?: AbortSignal } = {}): OpContext {
   const tools = { claude: false, codex: false, commands: over.commands ?? true, browser: false };
@@ -45,6 +45,8 @@ test("returns the last expression, a promise's value and what went to the consol
     timedOut: false,
   });
   expect((await run("(async () => { await null; return [1, 'two'] })()")).result).toBe('[\n  1,\n  "two"\n]');
+  const nested = await run("console.log({ toJSON() { console.log('inner'); return 1; } })");
+  expect(nested.output).toBe("inner\n1\n");
   expect((await run("2n ** 70n")).result).toBe("1180591620717411303424");
   expect((await run("undefined")).result).toBe("undefined");
 });
@@ -93,15 +95,15 @@ test("memory and stack have a ceiling, and the next evaluation is not touched", 
 }, 20_000);
 
 test("a secret is masked in the console, the result and the error, also across the cut", async () => {
-  const parts = `["tok-SEC", "RET-9931"].join("")`;
+  const parts = `["abcd", "EFGH"].join("")`;
   const shown = await run(`console.log(${parts}); ${parts}`);
   expect(shown).toMatchObject({ output: "[secret:S]\n", result: "[secret:S]" });
   const thrown = await run(`throw new Error(${parts})`);
   expect(thrown.error).toContain("[secret:S]");
-  expect(thrown.error).not.toContain("SECRET");
-  const long = await run(`console.log("x".repeat(199_993) + ${parts} + "y".repeat(50_000))`);
+  expect(thrown.error).not.toContain("abcd");
+  const long = await run(`console.log("x".repeat(199_996) + ${parts} + "y".repeat(50_000))`);
   expect(long.truncated).toBe(true);
-  expect(long.output).toBe("x".repeat(199_993));
+  expect(long.output).toBe("x".repeat(199_996));
 });
 
 test("refused with commands off or the runner paused, and canceled by the server", async () => {

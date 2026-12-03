@@ -126,7 +126,10 @@ async function runInWorker(
 
   let output = "";
   const log = vm.newFunction("log", (...args) => {
-    if (output.length <= TEXT_MAX) output = clip(`${output}${args.map(textOf).join(" ")}\n`);
+    if (output.length > TEXT_MAX) return;
+    // Formatted before `output` is read: a `toJSON` can write to the console too.
+    const line = args.map(textOf).join(" ");
+    output = clip(`${output}${line}\n`);
   });
   const console = vm.newObject();
   for (const level of ["log", "info", "warn", "error", "debug"]) vm.setProp(console, level, log);
