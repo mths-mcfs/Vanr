@@ -92,7 +92,19 @@ test.describe("threads", () => {
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
     );
     expect(await history.evaluate((box) => box.scrollTop)).toBe(0);
+    await expect(whole.getByRole("article").first()).toBeInViewport();
     expect(await below()).toBeGreaterThan(150);
+    // Scrolled to its end, it follows the next answer.
+    await history.hover();
+    await page.mouse.wheel(0, 10_000);
+    await expect.poll(below).toBeLessThan(2);
+    const before = await history.evaluate((box) => box.scrollHeight);
+    await reply.fill(`@${handle} [[slow:500]] ${"warp ".repeat(30)}`);
+    await reply.press("Enter");
+    await expect(words).toContainText(/(warp\W+){12}/, { timeout: 30_000 });
+    expect(await history.evaluate((box) => box.scrollHeight)).toBeGreaterThan(before + 60);
+    await expect.poll(below).toBeLessThan(2);
+    await expect(words).toHaveCount(0, { timeout: 30_000 });
 
     await whole.getByRole("button", { name: t("chat", "thread.shut") }).click();
     await expect(whole.getByText(t("chat", "thread.state.closed"))).toBeVisible();
