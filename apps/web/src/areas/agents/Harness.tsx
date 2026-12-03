@@ -63,6 +63,10 @@ function Choices({
   const option = (kind: HarnessKind) => runtime.options.find((candidate) => candidate.kind === kind);
   const current = option(runtime.harness);
   const remote = runtime.harness !== "model";
+  // The list leaves out other providers' models for who doesn't set agents up; the agent's own still has its name.
+  const own = models.some((model) => model.id === agent.model)
+    ? undefined
+    : option("model")?.models.find((model) => model.value === agent.model);
   const send = (body: {
     harness: HarnessKind;
     model?: string;
@@ -139,6 +143,7 @@ function Choices({
             disabled={!rights.editAll || save.isPending}
             onValueChange={(model) => send({ harness: "model", model })}
           >
+            {own !== undefined && <SelectItem value={own.value}>{own.label}</SelectItem>}
             {models.map((model) => (
               <SelectItem key={model.id} value={model.id} disabled={!model.available}>
                 {model.label}

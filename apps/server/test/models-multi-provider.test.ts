@@ -9,11 +9,12 @@ import { schema } from "@vanr/engine/db";
 import { PRICE_LIST } from "@vanr/engine/models/prices";
 import { and, eq } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
+import { joinWorkspace } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
-import { type Person, seedWorkspace } from "./seed";
+import { memberOf, type Person, seedWorkspace } from "./seed";
 
-const { agents, credentials, messages, runs, usageLines, usageReservations } = schema;
+const { agents, credentials, members, messages, runs, usageLines, usageReservations } = schema;
 
 interface Sent {
   key: string | null;
@@ -203,6 +204,45 @@ describe("credentials and models", () => {
     SERVER_TEST_MS,
   );
 });
+
+test(
+  "the list tells which keys a workspace has only to who sets its agents up",
+  async () => {
+    const { db } = server.deps;
+    const bakery = await team();
+    const cafe = await team();
+    for (const [at, provider] of [
+      [bakery, "openai"],
+      [cafe, "google"],
+    ] as const) {
+      const { id: primaryCredentialId } = await at.key(provider);
+      await at.client.updateSettings({ workspaceId: at.workspaceId, body: { primaryCredentialId } });
+    }
+    const bia = await memberOf(server, bakery.workspaceId, "Bia", `bia${n}@providers.test`);
+    const offered = async (who: Person) => {
+      const { models, defaultModel } = await clientOf(who).listModels();
+      return [...new Set(models.map((m) => m.provider as string))].sort().concat(defaultModel);
+    };
+    const plain = ["anthropic", "claude-haiku-5-5"];
+    expect(await offered(bia)).toEqual(plain);
+    expect(await offered(bakery.ana)).toEqual(["anthropic", "openai", "gpt-6-luna"]);
+
+    // A member here and an admin there: only the second workspace's key counts, for the list and for the default.
+    await joinWorkspace(db, {
+      workspaceId: cafe.workspaceId,
+      userId: bia.user.id,
+      name: "Bia",
+      role: "admin",
+    });
+    expect(await offered(bia)).toEqual(["anthropic", "google", "gemini-3.8-flash"]);
+    await db
+      .update(members)
+      .set({ role: "member" })
+      .where(and(eq(members.workspaceId, cafe.workspaceId), eq(members.userId, bia.user.id)));
+    expect(await offered(bia)).toEqual(plain);
+  },
+  SERVER_TEST_MS,
+);
 
 describe("an agent on an OpenAI key", () => {
   test(

@@ -2,14 +2,14 @@
 // platform key (ANTHROPIC_API_KEY), else the fake provider (dev and tests without a key). In production
 // there is no fake provider (`config.model` is never `fake` there): no credential and no key, `no_credential`.
 // A credential only runs its own provider's models: an agent on another one's model is `unsupported_provider`.
-import type { CredentialProvider } from "@vanr/contract";
+import { type CredentialProvider, PERMISSIONS } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { anthropicProvider } from "@vanr/engine/models/anthropic";
 import { DEFAULT_MODEL, findModel, utilityModel } from "@vanr/engine/models/catalog";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { type PiProviderKind, piProvider } from "@vanr/engine/models/pi-provider";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "./agents";
 import type { AppDeps } from "./context";
 import type { ProviderLookup } from "./runtime/runtime";
@@ -102,25 +102,32 @@ export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<Cred
   return platformKeyAvailable(deps) ? "anthropic" : null;
 }
 
-/** The model a new agent starts on in all of the person's workspaces; empty when they differ, and the person picks. */
+/** The person's memberships that let them set up agents or keys: a plain member doesn't learn which keys exist. */
+const setsUpAgents = (userId: string) =>
+  and(
+    eq(members.userId, userId),
+    inArray(members.role, [...PERMISSIONS.manage_agents, ...PERMISSIONS.manage_credentials]),
+  );
+
+/** The model a new agent starts on where the person sets agents up; empty when the workspaces differ. */
 export async function defaultModelOf(db: Db, userId: string): Promise<string> {
   const rows = await db
     .selectDistinct({ provider: credentials.provider })
     .from(members)
     .innerJoin(workspaces, eq(workspaces.id, members.workspaceId))
     .leftJoin(credentials, eq(credentials.id, workspaces.primaryCredentialId))
-    .where(eq(members.userId, userId));
+    .where(setsUpAgents(userId));
   const [kind = "anthropic", ...others] = new Set(rows.map((r) => r.provider ?? "anthropic"));
   return others.length ? "" : utilityModel(kind, DEFAULT_MODEL);
 }
 
-/** Providers with a live credential in some workspace of the person. */
+/** Providers with a live credential in some workspace where the person sets agents up. */
 export async function credentialProvidersOf(db: Db, userId: string): Promise<Set<CredentialProvider>> {
   const rows = await db
     .selectDistinct({ provider: credentials.provider })
     .from(credentials)
     .innerJoin(members, eq(members.workspaceId, credentials.workspaceId))
-    .where(and(eq(members.userId, userId), isNull(credentials.revokedAt)));
+    .where(and(setsUpAgents(userId), isNull(credentials.revokedAt)));
   return new Set(rows.map((r) => r.provider));
 }
 

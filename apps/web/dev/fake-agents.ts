@@ -64,6 +64,15 @@ export const FAKE_MODELS: T.Model[] = [
     outputPricePerMillion: 20,
     provider: "anthropic",
   },
+  {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2 Sol",
+    advisors: [],
+    available: true,
+    inputPricePerMillion: 2,
+    outputPricePerMillion: 10,
+    provider: "openai",
+  },
 ];
 
 export class FakeAgents {
@@ -359,7 +368,12 @@ export class FakeAgents {
       within((scope, params) => (can(scope.role, "manage_agents") ? handler(scope, params) : forbidden()));
 
     return {
-      listModels: () => reply(200, { models: FAKE_MODELS, defaultModel: "claude-haiku-5-5" }),
+      // Nobody here sets agents up in a workspace with another provider's key.
+      listModels: () =>
+        reply(200, {
+          models: FAKE_MODELS.filter((model) => model.provider === "anthropic"),
+          defaultModel: "claude-haiku-5-5",
+        }),
 
       getTeam: within((scope) => {
         const agents = this.host

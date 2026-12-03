@@ -224,6 +224,14 @@ describe("the harness and the model", () => {
     expect(await screen.findByText("Only admins change the harness and the model.")).toBeDefined();
     expect(screen.getByRole("radio", { name: /^Model/ }).hasAttribute("disabled")).toBe(true);
   });
+
+  test("a member reads the name of a model that their own list leaves out", async () => {
+    const server = newServer();
+    for (const agent of server.agents) agent.model = "gpt-6.2-sol";
+    await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_iris", server });
+    const model = await screen.findByRole("combobox", { name: "Model" });
+    await waitFor(() => expect(model.textContent).toBe("GPT-6.2 Sol"));
+  });
 });
 
 describe("the agent's skills", () => {

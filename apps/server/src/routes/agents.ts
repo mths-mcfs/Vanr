@@ -344,7 +344,7 @@ export function registerAgents(app: Hono<AppEnv>) {
   app.get("/api/v1/models", async (c) => {
     const user = requireUser(c);
     const { db, now } = c.get("deps");
-    // Another provider's models only show to whoever has a workspace with its key: without one, they run nowhere.
+    // Another provider's models only show to whoever sets agents up in a workspace with its key.
     const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
     const models: Model[] = MODELS.flatMap((m) => {
       const price = PRICES.at(m.id, now());
