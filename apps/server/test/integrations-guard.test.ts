@@ -187,6 +187,7 @@ describe("guardedFetch", () => {
         clientSecret: "secret",
       },
       new Date(),
+      CLOSED,
     );
     await expect(exchange).rejects.toThrow("Token exchange failed");
     expect(sent.map((s) => s.url)).toEqual([`https://${PUBLIC_IP}/token`]);
@@ -335,6 +336,19 @@ async function tcpServer(onSocket: (s: Socket) => void) {
   };
 }
 
+/** An IMAP server that takes any login and leaves every later command to `answer`. */
+const imapServer = (answer: (s: Socket, tag: string, command: string) => void) =>
+  tcpServer((s) => {
+    s.write("* OK ready\r\n");
+    s.on("data", (d) => {
+      const [tag = "", ...rest] = d.toString().trimEnd().split(" ");
+      const command = rest.join(" ");
+      if (/^CAPABILITY/.test(command)) s.write("* CAPABILITY IMAP4rev1\r\n");
+      if (/^(CAPABILITY|LOGIN|LIST "" "")/.test(command)) s.write(`${tag} OK done\r\n`);
+      else answer(s, tag, command);
+    });
+  });
+
 let stops: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const stop of stops) await stop();
@@ -365,34 +379,9 @@ describe("IMAP and SMTP go through the same rule", () => {
   });
 
   test("IMAP: a literal larger than the cap is rejected before reading it", async () => {
-    const srv = await tcpServer((s) => {
-      s.write("* OK ready\r\n");
-      s.on("data", (d) => {
-        const tag = d.toString().split(" ")[0];
-        s.write(`* 1 FETCH (UID 1 BODY[] {999999999}\r\n`);
-        s.write(`${tag} OK done\r\n`);
-      });
-    });
-    stops.push(srv.stop);
-    const client = await ImapClient.open({
-      host: "127.0.0.1",
-      port: srv.port,
-      secure: false,
-      policy: LOCAL,
-      user: "u",
-      password: "p",
-      maxReplyBytes: 1024 * 1024,
-    });
-    expect(await failureOf(client.fetch([1]))).toBe("The mail server sent a reply that is too large");
-  });
-
-  test("IMAP: a line that never ends can't grow past the cap", async () => {
-    const srv = await tcpServer((s) => {
-      s.write("* OK ready\r\n");
-      s.on("data", () => {
-        const chunk = "x".repeat(64 * 1024);
-        for (let i = 0; i < 40; i++) s.write(chunk);
-      });
+    const srv = await imapServer((s, tag) => {
+      s.write(`* 1 LIST () "/" {999999999}\r\n`);
+      s.write(`${tag} OK done\r\n`);
     });
     stops.push(srv.stop);
     const client = await ImapClient.open({
@@ -407,14 +396,68 @@ describe("IMAP and SMTP go through the same rule", () => {
     expect(await failureOf(client.folders())).toBe("The mail server sent a reply that is too large");
   });
 
+  test("IMAP: a line that never ends can't grow past the cap", async () => {
+    const srv = await imapServer((s) => {
+      const chunk = "x".repeat(64 * 1024);
+      for (let i = 0; i < 40; i++) s.write(chunk);
+    });
+    stops.push(srv.stop);
+    const client = await ImapClient.open({
+      host: "127.0.0.1",
+      port: srv.port,
+      secure: false,
+      policy: LOCAL,
+      user: "u",
+      password: "p",
+      maxReplyBytes: 1024 * 1024,
+    });
+    expect(await failureOf(client.folders())).toBe("The mail server sent a reply that is too large");
+  });
+
+  test("IMAP: replies that are small one by one can't pass the cap together; each call has its own budget", async () => {
+    const row = `* LIST () "/" "${"x".repeat(64 * 1024)}"\r\n`;
+    let rows = 0;
+    let sent = 0;
+    const srv = await imapServer(async (s, tag) => {
+      sent = 0;
+      for (let i = 0; i < rows && s.writable; i++) {
+        s.write(row);
+        sent += row.length;
+        if (i % 16 === 0) await new Promise((r) => setTimeout(r, 1));
+      }
+      if (s.writable) s.write(`${tag} OK done\r\n`);
+    });
+    stops.push(srv.stop);
+    const open = (maxReplyBytes?: number) =>
+      ImapClient.open({
+        host: "127.0.0.1",
+        port: srv.port,
+        secure: false,
+        policy: LOCAL,
+        user: "u",
+        password: "p",
+        maxReplyBytes,
+      });
+    const small = await open(1024 * 1024);
+    rows = 12;
+    for (let call = 0; call < 3; call++) expect((await small.folders()).length).toBe(12);
+    rows = 17;
+    expect(await failureOf(small.folders())).toBe("The mail server sent a reply that is too large");
+    // The default, 32 MiB over 64 KiB replies. The connection is gone: the next call doesn't read either.
+    const client = await open();
+    rows = 1024;
+    expect(await failureOf(client.folders())).toBe("The mail server sent a reply that is too large");
+    expect(sent).toBeLessThan(64 * 1024 * 1024);
+    expect(await failureOf(client.search({ all: true }))).toBe(
+      "The mail server sent a reply that is too large",
+    );
+  });
+
   test("IMAP: a server that trickles a reply hits the command's deadline", async () => {
     const timers: ReturnType<typeof setInterval>[] = [];
-    const srv = await tcpServer((s) => {
-      s.write("* OK ready\r\n");
-      s.on("data", () => {
-        s.write('* LIST () "/" ');
-        timers.push(setInterval(() => s.writable && s.write("x"), 20));
-      });
+    const srv = await imapServer((s) => {
+      s.write('* LIST () "/" ');
+      timers.push(setInterval(() => s.writable && s.write("x"), 20));
     });
     stops.push(async () => {
       for (const t of timers) clearInterval(t);

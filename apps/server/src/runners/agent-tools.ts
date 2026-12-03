@@ -24,11 +24,14 @@ import { judgeCommand, judgePath } from "@vanr/engine/command-policy";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { injectionSignals, injectionWarning } from "@vanr/engine/injection";
+import { storableText } from "@vanr/engine/props";
 import {
   type AgentRef,
   type BlockedLoad,
   type BrowserActResult,
   type BrowserInspectResult,
+  CODE_EVAL_FEATURE,
+  type CodeEvalResult,
   type ExecResult,
   type ListResult,
   type OpArgs,
@@ -37,6 +40,7 @@ import {
   reservedSecretName,
 } from "@vanr/engine/runner-protocol";
 import { TERMINAL_SIZE } from "@vanr/engine/terminal";
+import { cutText } from "@vanr/engine/text";
 import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";
@@ -224,7 +228,7 @@ async function onRunner<O extends RunnerOp, T>(
   ctx: ToolContext,
   op: O,
   args: OpArgs<O>,
-  opts: { timeoutMs?: number; stream?: boolean; runner: RunnerRow },
+  opts: { timeoutMs?: number; stream?: boolean; runner: RunnerRow; authorized?: () => boolean },
 ): Promise<{ runner: RunnerRow; data: T }> {
   const { runner } = opts;
   try {
@@ -232,6 +236,7 @@ async function onRunner<O extends RunnerOp, T>(
       agent: ref(ctx.agent),
       signal: ctx.signal,
       timeoutMs: opts.timeoutMs,
+      authorized: opts.authorized,
       // Live terminal: each piece goes raw to the screen (the runner already batches every 100 ms).
       ...(opts.stream ? { onOutput: (_s, chunk) => ctx.toolTerminal(chunk) } : {}),
     });
@@ -270,8 +275,10 @@ export async function touch(ctx: ToolContext) {
     .where(eq(agentEnvironments.agentId, ctx.agent.id));
 }
 
-const clip = (text: string, max: number) =>
-  text.length > max ? `${text.slice(0, max)}\n[… cut ${text.length - max} chars]` : text;
+const clip = (text: string, max: number) => {
+  const kept = cutText(text, max);
+  return kept.length < text.length ? `${kept}\n[… cut ${text.length - kept.length} chars]` : text;
+};
 
 export function execText(r: ExecResult): string {
   const parts = [`exit code: ${r.timedOut ? "timeout" : r.exitCode}`];
@@ -417,6 +424,50 @@ const executeCode = defineStored(
         content: blocked ? `${execText(data)}\n\n${blocked}` : execText(data),
         isError: data.exitCode !== 0,
       };
+    },
+  }),
+);
+
+function codeEvalText(r: CodeEvalResult): string {
+  const parts: string[] = [];
+  if (r.timedOut) parts.push("error: the code ran out of time and was stopped");
+  else if (r.error !== null) parts.push(`error: ${clip(r.error, STDERR_MAX)}`);
+  else parts.push(`result: ${clip(r.result ?? "", STDERR_MAX)}`);
+  if (r.output) parts.push(`console:\n${clip(r.output, STDOUT_MAX)}`);
+  if (r.truncated) parts.push("(output truncated on the runner)");
+  // The code can make half a surrogate pair on its own, which the run's events can't store.
+  return storableText(parts.join("\n"));
+}
+
+const codeEval = define(
+  lent({
+    name: "code_eval",
+    description:
+      "Evaluate JavaScript in an isolated interpreter on your runner: exact math, dates, parsing, transforming data you put in the code. It has no files, network, packages or secrets. Returns the value of the last expression and what console.log printed.",
+    // It reaches nothing outside the interpreter: a computation, not a command.
+    effect: "K0",
+    input: z.object({
+      code: z.string().min(1).max(100_000),
+      timeoutSeconds: z.number().int().min(1).max(30).default(10),
+    }),
+    async run(ctx, input, checked) {
+      // Taken before the checks: if the connection or the access changes after them, the call isn't sent.
+      const authorized = ctx.deps.runners.authorization(checked.id, ctx.agent.id);
+      const runner = await sameRunner(ctx, checked);
+      if (!runner.access.tools.commands) throw new ToolInputError(EXPLAIN.exec_disabled as string);
+      if (!ctx.deps.runners.has(runner.id, CODE_EVAL_FEATURE))
+        throw new ToolInputError(
+          "Your runner's version can't evaluate code. Tell the person; it needs a newer version of the runner.",
+        );
+      const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? input.timeoutSeconds;
+      const timeoutSeconds = Math.min(input.timeoutSeconds, limit);
+      const { data } = await onRunner<"code.eval", CodeEvalResult>(
+        ctx,
+        "code.eval",
+        { code: input.code, timeoutSeconds },
+        { timeoutMs: (timeoutSeconds + 15) * 1000, runner, authorized },
+      );
+      return { content: codeEvalText(data), isError: data.timedOut || data.error !== null };
     },
   }),
 );
@@ -792,6 +843,7 @@ const requestSecret = defineStored(
 
 const ENVIRONMENT_TOOLS: readonly ToolDef<unknown>[] = [
   executeCode,
+  codeEval,
   readFile,
   writeFile,
   listFiles,

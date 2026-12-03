@@ -15,7 +15,6 @@ import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { emailTrigger, fireRoutine, type RoutineContext, type RoutineRow, triggersOf } from "../routines";
-import { quote } from "./imap";
 import { mailboxesOf, withImap } from "./mail";
 import { allowedBy } from "./mail-rules";
 import { parseMail } from "./mime";
@@ -107,25 +106,27 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
       (row.cursor.accountId ?? trigger.accountId) === trigger.accountId
         ? row.cursor
         : null;
-    const all = await imap.search("ALL");
+    const all = await imap.search({ all: true });
     const top = all.at(-1) ?? 0;
     if (!cursor || cursor.uidValidity !== uidValidity) return { uidValidity, end: top, messages: [] };
     const fresh = all.filter((u) => u > cursor.lastUid);
     if (fresh.length === 0) return { uidValidity, end: cursor.lastUid, messages: [] };
     const filter = trigger.filter;
-    const criteria = [
-      `UID ${cursor.lastUid + 1}:*`,
-      filter?.subject ? `SUBJECT ${quote(oneLine(filter.subject))}` : "",
-      filter?.text ? `TEXT ${quote(oneLine(filter.text))}` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    const matching = (await imap.search(criteria)).filter((u) => u > cursor.lastUid).sort((a, b) => a - b);
+    const matching = (
+      await imap.search({
+        uid: `${cursor.lastUid + 1}:*`,
+        subject: oneLine(filter?.subject) || undefined,
+        text: oneLine(filter?.text) || undefined,
+      })
+    ).filter((u) => u > cursor.lastUid);
     const batch = matching.slice(0, MAX_PER_POLL);
     // A cut batch: the cursor only goes to the last one of the batch; the rest goes into the next check.
     const end = matching.length > batch.length ? (batch.at(-1) ?? cursor.lastUid) : top;
-    const fetched = (await imap.fetch(batch, 65_536)).sort((a, b) => a.uid - b.uid);
-    return { uidValidity, end, messages: fetched.map((m) => ({ uid: m.uid, mail: parseMail(m.raw) })) };
+    const fetched = await imap.fetch(batch, 65_536);
+    const messages = await Promise.all(
+      fetched.map(async (m) => ({ uid: m.uid, mail: await parseMail(m.raw) })),
+    );
+    return { uidValidity, end, messages };
   });
 
   // Only while the routine still watches this account's folder: an edit during the check moved it elsewhere, and
