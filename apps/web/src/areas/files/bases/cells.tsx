@@ -33,6 +33,10 @@ export type CellProps = {
   rowTitle: string;
   relationTargets: readonly BaseRelationTarget[];
   onSave: (value: unknown) => void;
+  onPicked?: (linked: Linked) => void;
+  /** In a form: the field's own name, and the id its label points at. */
+  label?: string;
+  id?: string;
 };
 
 /** A cell as text, with options as colored marks, people and agents with their faces, and a formula's error named. */
@@ -89,8 +93,9 @@ function Option({ def, id }: { def: BasePropDef; id: string }) {
 /** The control that edits a cell in place, by the property's type. */
 export function CellEditor(props: CellProps) {
   const t = useMessages("files");
-  const { def, row, rowTitle, onSave } = props;
-  const label = t("cell.label", { prop: def.name, row: rowTitle === "" ? t("row.untitled") : rowTitle });
+  const { def, row, rowTitle, onSave, id } = props;
+  const label =
+    props.label ?? t("cell.label", { prop: def.name, row: rowTitle === "" ? t("row.untitled") : rowTitle });
   const value = rawCell(def, row);
   if (isComputed(def)) return <CellValue def={def} row={row} context={props.context} />;
   switch (def.type) {
@@ -102,6 +107,7 @@ export function CellEditor(props: CellProps) {
     case "checkbox":
       return (
         <input
+          id={id}
           type="checkbox"
           data-cell-editor="clearable"
           className="bases__check"
@@ -114,6 +120,7 @@ export function CellEditor(props: CellProps) {
     case "status":
       return (
         <select
+          id={id}
           className="bases__select"
           data-cell-editor="clearable"
           data-color={typeof value === "string" && value !== "" ? optionColor(def, value) : undefined}
@@ -130,7 +137,7 @@ export function CellEditor(props: CellProps) {
         </select>
       );
     case "date":
-      return <DateCell label={label} def={def} value={value} onSave={onSave} />;
+      return <DateCell id={id} label={label} def={def} value={value} onSave={onSave} />;
     case "multi_select":
     case "person":
     case "file":
@@ -234,11 +241,13 @@ export function localInstant(iso: string): string {
 }
 
 function DateCell({
+  id,
   label,
   def,
   value,
   onSave,
 }: {
+  id: string | undefined;
   label: string;
   def: BasePropDef;
   value: unknown;
@@ -251,6 +260,7 @@ function DateCell({
     range.start === undefined ? "" : withTime ? localInstant(range.start) : range.start.slice(0, 10);
   return (
     <input
+      id={id}
       className="bases__input"
       type={withTime ? "datetime-local" : "date"}
       data-cell-editor="clearable"
@@ -267,6 +277,7 @@ function DateCell({
 }
 
 type Choice = { id: string; name: string };
+type Linked = Record<string, BaseLinkedRow>;
 
 /** Several choices: options, people and agents, files or rows of another table, picked in a dialog. */
 function PickCell(props: CellProps & { label: string }) {
@@ -274,11 +285,14 @@ function PickCell(props: CellProps & { label: string }) {
   const common = useMessages("common");
   const { def, row, label, onSave } = props;
   const [open, setOpen] = useState(false);
+  // The rows just picked, until the server's answer names them (a form's row has no answer yet).
+  const [picked, setPicked] = useState<Linked>({});
   const value = rawCell(def, row);
-  const text = cellText(def, row, props.context);
+  const text = cellText(def, row, { ...props.context, linked: { ...picked, ...props.context.linked } });
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <button
+        id={props.id}
         type="button"
         className="bases__pick"
         data-cell-editor="clearable"
@@ -297,8 +311,10 @@ function PickCell(props: CellProps & { label: string }) {
           <Picker
             {...props}
             initial={def.type === "person" ? actorIds(value) : relationIds(value)}
-            onDone={(ids) => {
+            onDone={(ids, linked) => {
               setOpen(false);
+              setPicked((known) => ({ ...known, ...linked }));
+              props.onPicked?.(linked);
               onSave(def.type === "person" ? ids.map(toActor) : ids);
             }}
           />
@@ -321,12 +337,14 @@ const toActor = (key: string): ActorRef => {
   return { type: type === "agent" ? "agent" : "person", id: rest.join(":") };
 };
 
-function Picker(props: CellProps & { initial: string[]; onDone: (ids: string[]) => void }) {
+function Picker(props: CellProps & { initial: string[]; onDone: (ids: string[], linked: Linked) => void }) {
   const t = useMessages("files");
   const common = useMessages("common");
   const [chosen, setChosen] = useState(props.initial);
   const [query, setQuery] = useState("");
+  const [linked, setLinked] = useState<Linked>({});
   const choices = useChoices(props, query.trim());
+  const target = props.relationTargets.find((each) => each.tableId === props.def.relation?.tableId);
   const searchable = props.def.type === "file" || props.def.type === "relation";
   return (
     <div className="bases__picker">
@@ -365,11 +383,13 @@ function Picker(props: CellProps & { initial: string[]; onDone: (ids: string[]) 
                 <input
                   type="checkbox"
                   checked={chosen.includes(choice.id)}
-                  onChange={(event) =>
+                  onChange={(event) => {
                     setChosen(
                       event.target.checked ? [...chosen, choice.id] : chosen.filter((id) => id !== choice.id),
-                    )
-                  }
+                    );
+                    if (target !== undefined)
+                      setLinked({ ...linked, [choice.id]: { ...target, title: choice.name } });
+                  }}
                 />
                 {choice.name}
               </label>
@@ -378,7 +398,7 @@ function Picker(props: CellProps & { initial: string[]; onDone: (ids: string[]) 
         </ul>
       )}
       <div className="files__actions">
-        <Button variant="primary" onClick={() => props.onDone(chosen)}>
+        <Button variant="primary" onClick={() => props.onDone(chosen, linked)}>
           {t("cell.done")}
         </Button>
       </div>

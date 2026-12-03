@@ -12,8 +12,11 @@ import type {
   BaseViewConfig,
   BaseViewType,
 } from "@vanr/contract";
-import { Button, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
+import { Button, Callout, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
 import {
+  CalendarDays,
+  ChartColumn,
+  ClipboardList,
   Download,
   FoldHorizontal,
   LayoutGrid,
@@ -25,7 +28,7 @@ import {
   UnfoldHorizontal,
   Upload,
 } from "lucide-react";
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
@@ -33,20 +36,38 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
-import { downloadText, useRows, useSaveRow } from "./data.ts";
-import { type CellContext, flatFilter, viewName } from "./model.ts";
+import { downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
+import { FormView } from "./FormView.tsx";
+import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
 import { RowPanel } from "./Row.tsx";
-import { type Panel, QuickFilters, ViewPanel } from "./toolbar.tsx";
+import { type Panel, panelsOf, QuickFilters, ViewPanel } from "./toolbar.tsx";
 import { BoardView, GalleryView, ListView, TableView, type ViewProps } from "./views.tsx";
 
-const VIEW_TYPES: readonly BaseViewType[] = ["table", "board", "list", "gallery"];
-/** The other types of the contract have no screen yet, and show as the grid. */
+// Each brings a library of its own, so it loads with the first view that needs it.
+const ChartView = lazy(() => import("./ChartView.tsx"));
+const CalendarView = lazy(() => import("./CalendarView.tsx"));
+
+const VIEW_TYPES: readonly BaseViewType[] = [
+  "table",
+  "board",
+  "list",
+  "gallery",
+  "calendar",
+  "chart",
+  "form",
+];
+/** A timeline has no screen yet, and shows as the grid. */
 const VIEW_ICON: Partial<Record<BaseViewType, LucideIcon>> = {
   board: SquareKanban,
   list: List,
   gallery: LayoutGrid,
+  calendar: CalendarDays,
+  chart: ChartColumn,
+  form: ClipboardList,
 };
+/** The views that don't show the rows page by page: they ask for what they show, or for nothing. */
+const OWN_DATA: ReadonlySet<BaseViewType> = new Set(["calendar", "chart", "form"]);
 const BaseAddress = z.object({ view: z.string().min(1).optional(), row: z.string().min(1).optional() });
 type BaseAddress = z.infer<typeof BaseAddress>;
 const EMPTY: BaseAddress = {};
@@ -86,7 +107,7 @@ export function BaseScreen() {
 function Loaded({
   workspaceId,
   base,
-  view,
+  view: saved,
   table,
   address,
 }: {
@@ -110,10 +131,29 @@ function Loaded({
   const files = useApiQuery("listFiles", { workspaceId });
   const [query, setQuery] = useState("");
   const search = useDeferredValue(query.trim());
-  const rows = useRows(workspaceId, base, table, view, search);
+  // A form that doesn't know whether its row was saved shows every row in its place: a grid of no one's,
+  // whose settings are never saved.
+  const [checking, setChecking] = useState<string | null>(null);
+  const check = (id: string | null) => {
+    setQuery("");
+    setChecking(id);
+  };
+  if (checking !== null && checking !== saved.id) check(null);
+  const view: BaseView =
+    checking === saved.id
+      ? { ...saved, name: viewName(saved, (type) => t(`view.type.${type}`)), type: "table", config: {} }
+      : saved;
+  const ownData = OWN_DATA.has(view.type);
   const saveRow = useSaveRow(workspaceId, base.id);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [editing, setEditing] = useState<BasePropDef | "new" | null>(null);
+  // These views need no rows here, only one for the formula of a property to be tried on.
+  const rows = useRows(workspaceId, base, table, view, search, {
+    enabled: !ownData || editing !== null,
+    limit: ownData ? 1 : PAGE,
+  });
+  const chart = chartOf(table, view.config);
+  const totals = useTotals(workspaceId, base, table, view, search, chart, view.type === "chart");
   const [schemaError, setSchemaError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -126,7 +166,10 @@ function Loaded({
   const opening = useRef(0);
   const toast = useToast();
   const baseKey = queryKey(client, "getBase", { workspaceId, baseId: base.id });
-  const rowsPrefix = { method: "createBaseTableQuery" as const, args: { workspaceId, tableId: table.id } };
+  const rowsStale = (["createBaseTableQuery", "createBaseTableAggregate"] as const).map((method) => ({
+    method,
+    args: { workspaceId, tableId: table.id },
+  }));
   const open = (next: BaseAddress) =>
     void go("base", { workspaceId, baseId: base.id }, { search: { view: next.view, row: next.row } });
 
@@ -142,7 +185,10 @@ function Loaded({
   }, [settled, address.view, address.row, view.id, go, workspaceId, base.id]);
 
   const all = rows.data?.pages.flatMap((page) => page.rows) ?? [];
-  const first = rows.data?.pages[0];
+  // A linked base owns no rows: until its view is counted, it has no number to show.
+  const count =
+    (view.type === "chart" ? totals.data?.total : ownData ? undefined : rows.data?.pages[0]?.total) ??
+    (base.kind === "linked" ? undefined : base.rowCount);
   const linked = useMemo(
     () => Object.assign({}, ...(rows.data?.pages ?? []).map((page) => page.linked ?? {})),
     [rows.data],
@@ -154,6 +200,7 @@ function Loaded({
   const filtered = conditions > 0 || search !== "";
 
   const setConfig = (config: BaseViewConfig) => {
+    if (checking !== null) return;
     // A refresh of the base already on its way would bring back the old setting: it is dropped.
     void queries.cancelQueries({ queryKey: baseKey, exact: true });
     queries.setQueryData<BaseData>(baseKey, (old) =>
@@ -177,7 +224,7 @@ function Loaded({
   };
 
   const saveSchema = useApiMutation("setBaseTableSchema", {
-    invalidates: () => [{ method: "getBase", args: { workspaceId, baseId: base.id } }, rowsPrefix],
+    invalidates: () => [{ method: "getBase", args: { workspaceId, baseId: base.id } }, ...rowsStale],
   });
   const writeDefs = (defs: BasePropDef[]) => {
     const mine = opening.current;
@@ -216,7 +263,7 @@ function Loaded({
   };
 
   const newRow = useApiMutation("createBaseTableRow", {
-    invalidates: () => [rowsPrefix],
+    invalidates: () => rowsStale,
     onSuccess: (row) => {
       if (view.type !== "table") open({ view: view.id, row: row.id });
     },
@@ -254,12 +301,13 @@ function Loaded({
     onSuccess: (file) => downloadText(file.fileName, file.csv),
   });
   const importCsv = useApiMutation("importBaseTable", {
-    invalidates: () => [rowsPrefix, { method: "getBase", args: { workspaceId, baseId: base.id } }],
+    invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
   });
 
   const createView = (type: BaseViewType) => {
     const group =
       table.defs.find((def) => def.type === "status") ?? table.defs.find((def) => def.type === "select");
+    const date = table.defs.find((def) => def.type === "date") ?? table.defs.find(isDated);
     addView.mutate({
       workspaceId,
       baseId: base.id,
@@ -268,6 +316,10 @@ function Loaded({
         name: t(`view.type.${type}`),
         type,
         ...(type === "board" && group !== undefined && { config: { groupBy: { prop: group.id } } }),
+        ...(type === "chart" && {
+          config: { chart: { kind: "column", x: group?.id ?? null, agg: "count" } },
+        }),
+        ...(type === "calendar" && date !== undefined && { config: { dateProp: date.id } }),
       },
     });
   };
@@ -324,7 +376,7 @@ function Loaded({
             />
           )}
           <p className="page__muted">
-            {t("bases.rows", { count: first?.total ?? base.rowCount })}
+            {count !== undefined && t("bases.rows", { count })}
             {base.kind === "linked" && ` ${t("base.linkedNote")}`}
             {table.recalc.pending && (
               <span className="bases__recalc" role="status">
@@ -350,7 +402,12 @@ function Loaded({
             icon={<Icon icon={Download} />}
             loading={exportCsv.isPending}
             onClick={() =>
-              exportCsv.mutate({ workspaceId, baseId: base.id, tableId: table.id, body: { viewId: view.id } })
+              exportCsv.mutate({
+                workspaceId,
+                baseId: base.id,
+                tableId: table.id,
+                body: checking === null ? { viewId: view.id } : {},
+              })
             }
           >
             {t("base.export")}
@@ -412,7 +469,10 @@ function Loaded({
               role="tab"
               aria-selected={each.id === view.id}
               className="bases__tab"
-              onClick={() => open({ view: each.id })}
+              onClick={() => {
+                if (checking !== null) check(null);
+                open({ view: each.id });
+              }}
             >
               <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" />
               {viewName(each, (type) => t(`view.type.${type}`))}
@@ -453,15 +513,17 @@ function Loaded({
         )}
       </div>
       <div className="files__toolbar">
-        <Input
-          type="search"
-          aria-label={t("base.search")}
-          placeholder={t("base.search")}
-          value={query}
-          maxLength={TITLE_MAX}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-        {(["filter", "sort", "group", "properties"] as const).map((each) => (
+        {view.type !== "form" && (
+          <Input
+            type="search"
+            aria-label={t("base.search")}
+            placeholder={t("base.search")}
+            value={query}
+            maxLength={TITLE_MAX}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        )}
+        {(checking === null ? panelsOf(view.type) : []).map((each) => (
           <Button key={each} size="sm" variant="ghost" onClick={() => setPanel(each)}>
             {each === "filter" && conditions > 0
               ? t("panel.filterCount", { count: conditions })
@@ -472,7 +534,18 @@ function Loaded({
           {t("property.new")}
         </Button>
       </div>
-      <QuickFilters table={table} config={view.config} onChange={setConfig} />
+      {saved.type !== "form" && <QuickFilters table={table} config={view.config} onChange={setConfig} />}
+      {checking !== null && (
+        <Callout
+          role="status"
+          title={t("form.checking")}
+          actions={
+            <Button size="sm" onClick={() => check(null)}>
+              {t("form.back")}
+            </Button>
+          }
+        />
+      )}
       {(view.type !== "table" || all.length === 0) && (
         <fieldset className="bases__defs">
           <legend className="vr-visually-hidden">{t("property.list")}</legend>
@@ -489,7 +562,23 @@ function Loaded({
           ))}
         </fieldset>
       )}
-      {rows.isPending ? (
+      {ownData ? (
+        <Suspense fallback={<ScreenLoading />}>
+          {view.type === "chart" ? (
+            <ChartView {...viewProps} chart={chart} totals={totals} />
+          ) : view.type === "calendar" ? (
+            <CalendarView key={view.id} {...viewProps} base={base} search={search} />
+          ) : (
+            <FormView
+              key={view.id}
+              {...viewProps}
+              base={base}
+              stale={rowsStale}
+              onCheck={() => check(view.id)}
+            />
+          )}
+        </Suspense>
+      ) : rows.isPending ? (
         <ScreenLoading />
       ) : rows.isError ? (
         <ScreenError
@@ -597,7 +686,7 @@ function Loaded({
           rowId={address.row}
           onClose={() => {
             open({ view: view.id });
-            void refetch([rowsPrefix]);
+            void refetch(rowsStale);
           }}
         />
       )}

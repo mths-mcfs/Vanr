@@ -1,6 +1,6 @@
-// The one layout of every screen outside the frame: an open column on the canvas, with the
-// language and theme controls in the corner.
-import { Select, SelectItem, Wordmark } from "@vanr/ui";
+// The one layout of every screen outside the frame: a card on the desk, with the language and theme
+// controls in the corner.
+import { Select, SelectItem, Surface, Wordmark } from "@vanr/ui";
 import { type ReactNode, useEffect, useRef } from "react";
 import { LOCALES } from "../i18n/locales.ts";
 import { useLocale, useMessages } from "../i18n/react.tsx";
@@ -75,14 +75,17 @@ export function StandalonePage({
       <Controls />
       <main className="acct__column">
         <Wordmark size="md" />
-        <div className="acct__head">
-          <h1 className="acct__title" tabIndex={-1} ref={heading}>
-            {title}
-          </h1>
-          {why !== undefined && <p className="acct__why">{why}</p>}
-        </div>
-        {children}
-        {footer !== undefined && <p className="acct__foot">{footer}</p>}
+        {/* Only the wordmark and the controls sit on the desk itself: the tones do not read on its grain. */}
+        <Surface className="acct__card">
+          <div className="acct__head">
+            <h1 className="acct__title" tabIndex={-1} ref={heading}>
+              {title}
+            </h1>
+            {why !== undefined && <p className="acct__why">{why}</p>}
+          </div>
+          {children}
+          {footer !== undefined && <p className="acct__foot">{footer}</p>}
+        </Surface>
       </main>
     </div>
   );

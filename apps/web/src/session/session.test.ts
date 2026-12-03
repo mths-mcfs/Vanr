@@ -135,7 +135,7 @@ describe("drafts", () => {
     },
   );
 
-  test("a storage that throws loses the draft and nothing else", () => {
+  test("a storage that throws keeps the drafts for the page, and still drops them", () => {
     const drafts = createDraftStore({
       getItem: () => {
         throw new Error("blocked");
@@ -145,7 +145,14 @@ describe("drafts", () => {
       },
       removeItem: () => {},
     });
+    drafts.claim("usr_ana");
     drafts.write("a", "text");
+    drafts.claim("usr_ana");
+    expect(drafts.read("a")).toBe("text");
+    drafts.claim("usr_jonas");
+    expect(drafts.read("a")).toBeUndefined();
+    drafts.write("a", "text");
+    drafts.clear();
     expect(drafts.read("a")).toBeUndefined();
   });
 });

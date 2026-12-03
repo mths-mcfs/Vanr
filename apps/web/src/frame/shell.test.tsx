@@ -312,7 +312,9 @@ describe("the command palette", () => {
 
   test("it changes the theme, and Escape gives the focus back", async () => {
     const app = await open();
-    const button = await within(await screen.findByRole("banner")).findByRole("button", { name: "New tab" });
+    // The frame's own header: the sidebar has a "New tab" too, and a card on the page has a header.
+    const [header] = await screen.findAllByRole("banner");
+    const button = await within(header as HTMLElement).findByRole("button", { name: "New tab" });
     await app.user.click(button);
     await field();
     await app.user.keyboard("dark");

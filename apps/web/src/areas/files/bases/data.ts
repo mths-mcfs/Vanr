@@ -4,7 +4,7 @@
 // failure puts the row back, reloads and says so.
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import type { BaseQueryResult, BaseRowBody } from "@vanr/client";
-import { prefixKey, queryKey, useVanrClient } from "@vanr/client/react";
+import { prefixKey, queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Base, BaseFilter, BaseRow, BaseTable, BaseView } from "@vanr/contract";
 import { effectiveFilter, type ViewConfig } from "@vanr/engine/bases/view";
 import type { PropDef } from "@vanr/engine/props";
@@ -12,37 +12,77 @@ import { useToast } from "@vanr/ui";
 import { useCallback } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { type Chart, chartReady } from "./model.ts";
 
 export const PAGE = 200;
+
+/** The rows a view keeps: its filter with its quick filters, and the search by title. */
+const narrowing = (table: BaseTable, view: BaseView, search: string) => ({
+  viewId: view.id,
+  filter: (effectiveFilter(view.config as ViewConfig, table.defs as PropDef[]) as BaseFilter | null) ?? null,
+  ...(search !== "" && { search }),
+});
+
+type RowsAsked = { enabled?: boolean; within?: BaseFilter | undefined; limit?: number };
 
 /**
  * The rows of a view, page by page. The view's filter (with its quick filters), sorts and group go in
  * the query itself, from the view as this screen holds it: a change shows at once, without waiting for
  * the view to be saved, and an answer never reflects a setting the person already changed.
  */
-export function useRows(workspaceId: string, base: Base, table: BaseTable, view: BaseView, search: string) {
+export function useRows(
+  workspaceId: string,
+  base: Base,
+  table: BaseTable,
+  view: BaseView,
+  search: string,
+  { enabled = true, within, limit = PAGE }: RowsAsked = {},
+) {
   const client = useVanrClient();
   const args = {
     workspaceId,
     baseId: base.id,
     tableId: view.tableId,
     body: {
-      viewId: view.id,
-      limit: PAGE,
-      filter:
-        (effectiveFilter(view.config as ViewConfig, table.defs as PropDef[]) as BaseFilter | null) ?? null,
+      ...narrowing(table, view, search),
+      limit,
       sorts: view.config.sorts ?? [],
-      groupBy: view.config.groupBy ?? null,
-      ...(search !== "" && { search }),
+      // A grouped answer is cut at so many rows per group, and a window has to come whole.
+      groupBy: within === undefined ? (view.config.groupBy ?? null) : null,
+      ...(within !== undefined && { within }),
     },
   };
   return useInfiniteQuery({
+    enabled,
     queryKey: queryKey(client, "createBaseTableQuery", args),
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) =>
       client.call("createBaseTableQuery", { ...args, body: { ...args.body, cursor: pageParam } }, { signal }),
     getNextPageParam: (last: BaseQueryResult) => last.nextCursor,
   });
+}
+
+/** What a chart shows, added up by the server over every row the view keeps. */
+export function useTotals(
+  workspaceId: string,
+  base: Base,
+  table: BaseTable,
+  view: BaseView,
+  search: string,
+  chart: Chart,
+  enabled: boolean,
+) {
+  const { x, y, agg } = chart;
+  return useApiQuery(
+    "createBaseTableAggregate",
+    {
+      workspaceId,
+      baseId: base.id,
+      tableId: view.tableId,
+      body: { ...narrowing(table, view, search), x: x?.id ?? null, y: y?.id ?? null, agg },
+    },
+    { enabled: enabled && chartReady(chart) },
+  );
 }
 
 type Pages = { pages: BaseQueryResult[]; pageParams: unknown[] };

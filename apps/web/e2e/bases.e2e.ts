@@ -116,3 +116,115 @@ test("bases: a relation links projects to tasks and a rollup adds up their hours
       .filter({ hasText: /^7[.,]5$/ }),
   ).toBeVisible();
 });
+
+/** The lowest contrast of these elements' text with the color behind it, as the browser worked both out. */
+const lowestContrast = (elements: Element[]) => {
+  const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
+  const light = (color: string) => {
+    const [r = 0, g = 0, b = 0] = channels(color).map((each) => {
+      const part = each / 255;
+      return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrasts = elements.map((element) => {
+    let box: Element | null = element;
+    while (box !== null && channels(getComputedStyle(box).backgroundColor)[3] === 0) box = box.parentElement;
+    const { color, fill } = getComputedStyle(element);
+    const text = light(element instanceof SVGElement ? fill : color);
+    const behind = light(getComputedStyle(box ?? document.body).backgroundColor);
+    return (Math.max(text, behind) + 0.05) / (Math.min(text, behind) + 0.05);
+  });
+  return Math.min(...contrasts);
+};
+
+test("bases: a chart adds up every row, a form adds one, and a calendar shows a busy month whole", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const user = await seedUser({ workspace: "Harvest" });
+  const now = new Date();
+  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  // 230 rows: more than one answer of the server holds. The last is a range of its own.
+  const rows = Array.from(
+    { length: 229 },
+    (_, n) => `Crate ${n},${n % 2 === 0 ? "Pears" : "Figs"},2,${month}-20,`,
+  );
+  const csv = ["Name,Fruit,Weight,Picked,Sold", ...rows, `Last crate,Figs,4,${month}-07,${month}-09`].join(
+    "\n",
+  );
+  const api = await apiAs(user);
+  const imported = await api.post(`/api/v1/workspaces/${user.workspace.id}/bases/import`, {
+    data: { title: "Crates", csv },
+  });
+  expect(imported.ok()).toBe(true);
+  await signIn(user);
+  await page.goto(`/workspace/${user.workspace.id}/bases/${(await imported.json()).id}`);
+  await expect(
+    page.getByRole("button", { name: t("files", "base.rename", { title: "Crates" }) }),
+  ).toBeVisible();
+  const newView = async (type: "chart" | "form" | "calendar") => {
+    await page.getByRole("button", { name: t("files", "view.new") }).click();
+    await page.getByRole("button", { name: t("files", `view.type.${type}`), exact: true }).click();
+  };
+
+  const readsInBothThemes = async (texts: string[]) => {
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      for (const text of texts) {
+        await expect(page.locator(text).first()).toBeVisible();
+        expect(await page.locator(text).evaluateAll(lowestContrast)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  };
+
+  // 115 crates of pears weigh 230; 114 of figs and the last one, 232.
+  await newView("chart");
+  const values = page.getByRole("list", { name: t("files", "chart.values") }).getByRole("listitem");
+  await expect(values).toHaveText(["Pears: 115", "Figs: 115"]);
+  await page.getByRole("button", { name: t("files", "panel.chart") }).click();
+  await page
+    .getByRole("combobox", { name: t("files", "chart.show") })
+    .selectOption({ label: t("files", "chart.agg.sum") });
+  await page.keyboard.press("Escape");
+  await expect(values).toHaveText(["Pears: 230", "Figs: 232"]);
+  await expect(page.locator(".recharts-bar-rectangle")).toHaveCount(2);
+  await readsInBothThemes([".bases__chart tspan"]);
+
+  await newView("form");
+  const form = page.getByRole("form", { name: t("files", "view.type.form") });
+  await form.getByRole("textbox", { name: "Name" }).fill("Late crate");
+  await form.getByRole("combobox", { name: "Fruit" }).selectOption({ label: "Figs" });
+  await form.getByRole("textbox", { name: "Weight" }).fill("1,5");
+  await form.getByRole("button", { name: t("files", "form.send") }).click();
+  await expect(form.getByRole("status")).toHaveText(t("files", "form.sent"));
+  await page.getByRole("tab", { name: t("files", "view.type.chart"), exact: true }).click();
+  await page.reload();
+  await expect(values).toHaveText([/^Pears: 230$/, /^Figs: 233[.,]5$/]);
+
+  await newView("calendar");
+  await page.getByRole("button", { name: t("files", "panel.calendar"), exact: true }).click();
+  await page.getByRole("combobox", { name: t("files", "calendar.end") }).selectOption({ label: "Sold" });
+  await page.keyboard.press("Escape");
+  const bar = page.getByRole("button", { name: "Last crate" });
+  // The range covers its last day: its last bar ends where the 9th does.
+  const ninth = page.locator(`td[data-date="${month}-09"]`);
+  await expect
+    .poll(async () => {
+      const [end, day] = [await bar.last().boundingBox(), await ninth.boundingBox()];
+      if (end === null || day === null) return Number.NaN;
+      return Math.round(Math.abs(end.x + end.width - (day.x + day.width)) + (end.y > day.y ? 0 : 1000));
+    })
+    .toBeLessThan(8);
+  await readsInBothThemes([
+    ".fc-event-title",
+    ".fc-day-other .fc-daygrid-day-number",
+    ".fc-day-today .fc-daygrid-day-number",
+  ]);
+  await bar.first().click();
+  const panel = page.getByRole("dialog", { name: t("files", "row.panel") });
+  await expect(panel.getByRole("textbox", { name: t("files", "row.title") })).toHaveValue("Last crate");
+});
