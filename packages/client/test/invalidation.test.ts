@@ -91,6 +91,7 @@ describe("invalidation table", () => {
     const baseId = "linked";
     const keys = ["w", "other"].flatMap((workspaceId) => [
       queryKey(client, "createBaseTableQuery", { workspaceId, baseId, tableId: "t", body: {} }),
+      queryKey(client, "createBaseTableAggregate", { workspaceId, baseId, tableId: "t", body: {} }),
       queryKey(client, "getBaseRow", { workspaceId, baseId, rowId: "r" }),
       queryKey(client, "getBase", { workspaceId, baseId }),
       queryKey(client, "listBases", { workspaceId }),
@@ -102,7 +103,7 @@ describe("invalidation table", () => {
       "w",
       client,
     );
-    expect(keys.filter((key) => qc.getQueryState(key)?.isInvalidated)).toEqual(keys.slice(0, 4));
+    expect(keys.filter((key) => qc.getQueryState(key)?.isInvalidated)).toEqual(keys.slice(0, 5));
     for (const done of [false, true]) {
       const key = queryKey(client, "getBase", { workspaceId: "w", baseId });
       qc.setQueryData(key, {});

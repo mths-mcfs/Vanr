@@ -18,6 +18,7 @@ import {
   isTabular,
   optionColor,
   optionName,
+  titleOf,
   valueForGroup,
   viewColumns,
 } from "./model.ts";
@@ -36,11 +37,6 @@ export type ViewProps = {
   onEditProperty: (def: BasePropDef) => void;
   /** The view's name as shown (a nameless view goes by its type). */
   name: string;
-};
-
-const titleOf = (table: BaseTable, row: BaseRow) => {
-  const value = row.props[table.titlePropId];
-  return typeof value === "string" ? value : "";
 };
 
 type Group = {

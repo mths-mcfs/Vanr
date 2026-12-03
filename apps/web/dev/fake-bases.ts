@@ -14,6 +14,7 @@ export type FakeBase = {
   table: T.BaseTable;
   views: T.BaseView[];
   rows: FakeRow[];
+  linked?: boolean;
 };
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
@@ -25,9 +26,17 @@ const record = (value: unknown) =>
     ? (value as Record<string, unknown>)
     : undefined;
 
+/** The days a date cell covers, or none. */
+function daysOf(value: unknown): [from: string, to: string] | undefined {
+  const { start, end } = record(value) ?? {};
+  if (typeof start !== "string") return undefined;
+  return [start.slice(0, 10), typeof end === "string" ? end.slice(0, 10) : start.slice(0, 10)];
+}
+
 /** One condition on a row, for the few operators the tests use. */
 function matches(condition: { prop: string; op?: string; value?: unknown }, row: FakeRow): boolean {
   const value = row.props[condition.prop];
+  const days = daysOf(value);
   const empty =
     value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
   switch (condition.op ?? "eq") {
@@ -47,6 +56,14 @@ function matches(condition: { prop: string; op?: string; value?: unknown }, row:
       return typeof value === "number" && value >= Number(condition.value);
     case "lte":
       return typeof value === "number" && value <= Number(condition.value);
+    case "overlaps": {
+      const [from, to] = condition.value as [string, string];
+      return days !== undefined && days[0] <= to && days[1] >= from;
+    }
+    case "on_or_before":
+      return days !== undefined && days[0] <= String(condition.value);
+    case "on_or_after":
+      return days !== undefined && days[0] >= String(condition.value);
     case "has":
       return Array.isArray(value) && value.includes(condition.value);
     default:
@@ -227,9 +244,9 @@ export class FakeBases {
       id: base.id,
       createdBy: base.createdBy,
       icon: null,
-      kind: "database",
+      kind: base.linked ? "linked" : "database",
       page: null,
-      rowCount: base.rows.length,
+      rowCount: base.linked ? 0 : base.rows.length,
       tableId: base.table.id,
       title: base.title,
       updatedAt: base.updatedAt,
@@ -257,6 +274,36 @@ export class FakeBases {
       tables: [base.table],
       views: base.views,
     };
+  }
+
+  /** A row's cells as the server reads them: its props, what is worked out, and when and by whom it was made. */
+  private cells(base: FakeBase, row: FakeRow): Record<string, unknown> {
+    const system: Partial<Record<T.BasePropType, unknown>> = {
+      created_time: { start: row.createdAt },
+      edited_time: { start: row.editedAt },
+      creator: [row.createdBy],
+      editor: [row.editedBy],
+    };
+    const own = base.table.defs.flatMap((def) => (def.type in system ? [[def.id, system[def.type]]] : []));
+    return { ...row.props, ...this.computed(base, row), ...Object.fromEntries(own) };
+  }
+
+  /** The rows a query or a chart keeps. */
+  private kept(base: FakeBase, params: Record<string, unknown>): FakeRow[] {
+    const search = text(params.search)?.toLowerCase();
+    const view = base.views.find((each) => each.id === params.viewId);
+    return base.rows.filter((stored) => {
+      const row = { ...stored, props: this.cells(base, stored) };
+      const title = row.props[base.table.titlePropId];
+      const found =
+        search === undefined || (typeof title === "string" && title.toLowerCase().includes(search));
+      // The filter sent with the query wins over the view's, as on the server.
+      const filtered =
+        params.filter !== undefined
+          ? matchesFilter(params.filter as T.BaseFilter | null, row)
+          : view === undefined || matchesView(view.config, row);
+      return found && filtered && matchesFilter(params.within as T.BaseFilter | null | undefined, row);
+    });
   }
 
   private touched(base: FakeBase, type = "base.updated") {
@@ -329,24 +376,50 @@ export class FakeBases {
         return reply(200, base.table);
       }),
       createBaseTableQuery: inBase((base, params) => {
-        const search = text(params.search)?.toLowerCase();
-        const view = base.views.find((each) => each.id === params.viewId);
-        const rows = base.rows.filter((row) => {
-          const title = row.props[base.table.titlePropId];
-          const found =
-            search === undefined || (typeof title === "string" && title.toLowerCase().includes(search));
-          // The filter sent with the query wins over the view's, as on the server.
-          const kept =
-            params.filter !== undefined
-              ? matchesFilter(params.filter as T.BaseFilter | null, row)
-              : view === undefined || matchesView(view.config, row);
-          return found && kept;
-        });
+        const rows = this.kept(base, params);
+        const from = Number(params.cursor ?? 0);
+        const to = from + (typeof params.limit === "number" ? params.limit : 200);
+        const page = rows.slice(from, to);
         return reply(200, {
-          rows: rows.map((row) => this.shown(base, row)),
+          rows: page.map((row) => this.shown(base, row)),
           total: rows.length,
-          nextCursor: null,
-          linked: this.linked(rows, base),
+          nextCursor: rows.length > to ? String(to) : null,
+          linked: this.linked(page, base),
+        });
+      }),
+      createBaseTableAggregate: inBase((base, params) => {
+        const rows = this.kept(base, params);
+        const numbers = (each: FakeRow[]) =>
+          each.flatMap((row) => {
+            const value = this.cells(base, row)[String(params.y)];
+            return typeof value === "number" ? [value] : [];
+          });
+        const total = (each: FakeRow[]): number | null => {
+          const values = numbers(each);
+          const sum = values.reduce((a, b) => a + b, 0);
+          if (params.agg === "sum") return sum;
+          if (params.agg === "count" || params.agg === undefined) return each.length;
+          if (values.length === 0) return null;
+          if (params.agg === "avg") return sum / values.length;
+          return params.agg === "min" ? Math.min(...values) : Math.max(...values);
+        };
+        const groups = new Map<string | null, FakeRow[]>();
+        if (typeof params.x !== "string") groups.set(null, rows);
+        else
+          for (const row of rows) {
+            const cell = this.cells(base, row)[params.x];
+            const value = Array.isArray(cell)
+              ? cell.map((each: T.ActorRef) => `${each.type}:${each.id}`)[0]
+              : cell;
+            const key = value === undefined || value === null ? null : (daysOf(value)?.[0] ?? String(value));
+            groups.set(key, [...(groups.get(key) ?? []), row]);
+          }
+        return reply(200, {
+          groups: [...groups].map(([key, each]) => {
+            const value = total(each);
+            return { key, value: value === null || Number.isFinite(value) ? value : { err: "not_finite" } };
+          }),
+          total: rows.length,
         });
       }),
       createBaseTableRow: inBase((base, params, user) => {

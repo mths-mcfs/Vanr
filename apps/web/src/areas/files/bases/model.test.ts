@@ -1,10 +1,14 @@
 // The base screens' own reckoning: a cell's text, the columns of a view, a new condition per type, the
 // group a row falls in and the value that moves it there, and a number typed with a comma.
 import { describe, expect, test } from "bun:test";
-import type { BasePropDef, BaseRow, BaseTable } from "@vanr/contract";
+import type { BaseFilter, BasePropDef, BaseRow, BaseTable } from "@vanr/contract";
+import { checkFilter, type Filter } from "@vanr/engine/bases/view";
+import type { PropDef } from "@vanr/engine/props";
 import { formatEditable, localInstant, parseNumber } from "./cells.tsx";
 import {
   actorsOf,
+  calendarSpan,
+  calendarWindow,
   cellText,
   flatFilter,
   groupKeyOf,
@@ -163,4 +167,64 @@ test("actorsOf: who a person, an editor or a rollup of people names, and no one 
   // A linked row also has an id and a name, but it is no one.
   expect(actorsOf(def("rollup"), row({}, { p: [{ type: "row", id: "dbr_2" }] }))).toEqual([]);
   expect(actorsOf(def("formula"), row({}, { p: 3 }))).toEqual([]);
+});
+
+describe("the days of a calendar", () => {
+  const start: BasePropDef = { id: "start", name: "Start", type: "date" };
+  const end: BasePropDef = { id: "end", name: "End", type: "date" };
+  const span = (props: Record<string, unknown>, until?: BasePropDef) =>
+    calendarSpan({ start, end: until }, row(props));
+
+  test("a range's last day is included, so it ends when the next day starts", () => {
+    expect(span({ start: { start: "2026-12-10" } })).toEqual({
+      start: "2026-12-10",
+      end: "2026-12-11",
+      allDay: true,
+    });
+    expect(span({ start: { start: "2026-12-30", end: "2026-12-31" } })?.end).toBe("2027-01-01");
+    expect(span({ start: { start: "2026-12-10" }, end: { start: "2026-12-12" } }, end)?.end).toBe(
+      "2026-12-13",
+    );
+    // An end before the start leaves the row on the day it starts.
+    expect(span({ start: { start: "2026-12-10" }, end: { start: "2026-12-01" } }, end)?.end).toBe(
+      "2026-12-11",
+    );
+  });
+
+  test("a time keeps its instant, and a day it lasts until is included", () => {
+    const at = "2026-12-10T15:00:00.000Z";
+    expect(span({ start: { start: at } })).toEqual({ start: at, end: undefined, allDay: false });
+    expect(span({ start: { start: at, end: "2026-12-10T16:00:00.000Z" } })?.end).toBe(
+      "2026-12-10T16:00:00.000Z",
+    );
+    expect(span({ start: { start: at }, end: { start: "2026-12-12" } }, end)?.end).toBe(
+      new Date(2026, 11, 13).toISOString(),
+    );
+  });
+
+  test("a row with no date is not on it", () => {
+    expect(span({})).toBeNull();
+    expect(span({ start: null })).toBeNull();
+    expect(span({ end: { start: "2026-12-12" } }, end)).toBeNull();
+  });
+
+  test("the window asks the server for a day more on each side", () => {
+    const from = new Date(2026, 10, 30);
+    const to = new Date(2027, 0, 4);
+    const own = { prop: "start", op: "overlaps", value: ["2026-11-29", "2027-01-04"] };
+    expect(calendarWindow({ start, end: undefined }, from, to)).toEqual(own as BaseFilter);
+    const both = calendarWindow({ start, end }, from, to);
+    expect(both).toEqual({
+      or: [
+        own,
+        {
+          and: [
+            { prop: "start", op: "on_or_before", value: "2027-01-04" },
+            { prop: "end", op: "on_or_after", value: "2026-11-29" },
+          ],
+        },
+      ],
+    } as BaseFilter);
+    expect(checkFilter(both as Filter, [start, end] as PropDef[])).toEqual([]);
+  });
 });
