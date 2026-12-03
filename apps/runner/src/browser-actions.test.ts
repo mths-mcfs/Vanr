@@ -23,6 +23,7 @@ import {
   policy,
   send,
   sites,
+  tap,
   useGuardBrowser,
 } from "./testing/browser-guard";
 
@@ -592,7 +593,7 @@ test.skipIf(!chrome)(
     let paused = false;
     // The first step of `fill` (focus and clear the field) is held until the request is canceled.
     s.cdp.send = async (...x: unknown[]) => {
-      const [method, params] = x as [string, { expression?: string }];
+      const [method, params] = x as [string, { functionDeclaration?: string }];
       const late = c.signal.aborted;
       const going = original(...x);
       if (late && method !== "Page.stopLoading") tried.push(going.catch(() => {}));
@@ -600,8 +601,8 @@ test.skipIf(!chrome)(
       if (late) after.push(method);
       if (
         !paused &&
-        method === "Runtime.evaluate" &&
-        params?.expression?.includes("getOwnPropertyDescriptor")
+        method === "Runtime.callFunctionOn" &&
+        params?.functionDeclaration?.includes("getOwnPropertyDescriptor")
       ) {
         paused = true;
         reached();
@@ -645,6 +646,274 @@ test.skipIf(!chrome)(
     }
   },
   30_000,
+);
+
+test.skipIf(!chrome)(
+  "read numbers what is inside open components, and the number takes the click, the text and the secret",
+  async () => {
+    const a = agent();
+    const posts: string[] = [];
+    sites.page("site.test", "/comprar", async (req) => {
+      posts.push(await req.text());
+      return html("<title>feito</title><button>Outro</button>");
+    });
+    // As in a design system: the label is slotted text, and one component sits inside another.
+    sites.page("site.test", "/shadow", () =>
+      html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Confirmar <span style="display: contents">compra<i hidden>não</i></span></my-go>
+        <my-go>Edit<span style="display: contents; visibility: hidden"> Archived <b style="visibility: visible">now</b></span><i hidden>never<my-go>ever</my-go></i></my-go>
+        <my-skip>Archived<b slot="on">now</b></my-skip>
+        <my-icon id="boxless">Archived</my-icon><my-icon id="skipped">Archived</my-icon>
+        <button aria-hidden="true">Escondido do leitor</button>
+        <script>
+          const define = (name, mode, body) => customElements.define(name, class extends HTMLElement {
+            connectedCallback() { this.attachShadow({ mode }).innerHTML = body; } });
+          define('my-switch', 'open', '<div role="switch" tabindex="0" aria-label="Avisos" style="width:40px;height:20px" onclick="document.title=\\'ligado\\'"></div>');
+          define('my-go', 'open', '<button><slot></slot></button>');
+          define('my-skip', 'open', '<button>Save <span style="display:block;content-visibility:hidden"><slot></slot></span><span style="content-visibility:hidden"><slot name="on"></slot></span></button>');
+          define('my-icon', 'open', '<style>:host(#boxless) span{display:contents;visibility:hidden} :host(#skipped) span{display:block;content-visibility:hidden}</style><button title="Edit" style="width:30px;height:30px"><span><slot></slot></span></button>');
+          define('my-closed', 'closed', '<button>Fechado</button>');
+          define('my-form', 'open', '<form method="post" action="/comprar"><input name="nota" placeholder="Nota"><input name="chave" placeholder="Chave"><my-switch></my-switch><button><slot></slot></button></form>');
+        </script>`),
+    );
+    const page = await open(a, sites.https("site.test", "/shadow"));
+    const number = (line: string) => {
+      const n = new RegExp(`\\[(\\d+)\\] ${line}`).exec(page.text ?? "")?.[1];
+      if (!n) throw new Error(`${line} not in ${page.text}`);
+      return n;
+    };
+    expect(page.text).toContain('button "Escondido do leitor"');
+    expect(page.text).not.toContain("Fechado");
+    await act(a, { action: "click", selector: number('switch "Avisos"') });
+    expect((await act(a, { action: "tabs" })).title).toBe("ligado");
+    await act(a, { action: "fill", selector: number('text "Nota"'), text: "rapido" });
+    secrets = [{ name: "CHAVE", target: "env", browser: binding(["site.test"]), value: "k3y-Shadow-77" }];
+    try {
+      await act(a, { action: "type_secret", selector: `@${number('text "Chave"')}`, name: "CHAVE" });
+      secrets = [];
+      const filled = await act(a, { action: "read" });
+      expect(filled.text).toContain('= "rapido"');
+      expect(filled.text).toContain('text "Chave" (secret)');
+      expect(filled.text).not.toContain("k3y-Shadow-77");
+    } finally {
+      secrets = [];
+    }
+    const buy = number('button "Comprar agora"');
+    const r = await inspect(a, { action: "click", selector: buy });
+    expect(r.element).toMatchObject({ tag: "button", label: "Comprar agora", submits: true });
+    expect(consequenceOf(r.element, "click")).toBe("purchase");
+    // A component by its selector: the click lands on the button inside it, through the slotted text.
+    expect((await inspect(a, { action: "click", selector: "my-go" })).element).toMatchObject({
+      tag: "button",
+      label: "Confirmar compra",
+    });
+    // Hidden text does not make the label; what is shown again inside it does.
+    expect(page.text).toContain('button "Edit now"');
+    const edit = await inspect(a, { action: "click", selector: "my-go + my-go" });
+    expect(edit.element?.label).toBe("Edit now");
+    // content-visibility hides what is in a block, and nothing in an inline box.
+    expect((await inspect(a, { action: "click", selector: "my-skip" })).element?.label).toBe("Save now");
+    // An icon whose only text is hidden goes by its title, in the list and in the check.
+    expect(page.text?.match(/button "Edit"/g)).toHaveLength(2);
+    for (const selector of ["#boxless", "#skipped"])
+      expect((await inspect(a, { action: "click", selector })).element?.label).toBe("Edit");
+    expect(posts).toEqual([]);
+    await act(a, { action: "click", selector: buy, expect: r.fingerprint });
+    expect(posts).toEqual(["nota=rapido&chave=k3y-Shadow-77"]);
+    // The numbers were of the document that went away.
+    expect(await failure(act(a, { action: "click", selector: buy }))).toStartWith("not_found:");
+    expect((await inspect(a, { action: "click", selector: buy })).element).toBeNull();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "fill clears nothing when the field does not take the focus: the draft that has it stays",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/drafts", () =>
+      html(`<my-ed></my-ed><div id="draft" contenteditable="true">open</div>
+        <input id="jump" value="kept" onfocus="draft.focus()"><script>
+        document.querySelector("my-ed").attachShadow({ mode: "open" }).innerHTML = '<div contenteditable="true">saved</div>';</script>`),
+    );
+    const page = await open(a, sites.https("site.test", "/drafts"));
+    const saved = /\[(\d+)\] \S+ "saved"/.exec(page.text ?? "")?.[1];
+    const t = tap(a, (_method, _code, pass) => pass());
+    const ed = "document.querySelector('my-ed').shadowRoot.firstChild";
+    const fill = async (selector = "none") => {
+      await t.run("draft.focus()");
+      const r = await failure(act(a, { action: "fill", selector, text: "new" }));
+      return [r.split(":")[0], await t.run(`[${ed}.innerText, draft.innerText, jump.value].join()`)];
+    };
+    await t.run(`${ed}.inert = true`);
+    expect(await fill("#jump")).toEqual(["page_changed", "saved,open,kept"]);
+    expect(await fill(saved)).toEqual(["page_changed", "saved,open,kept"]);
+    await t.run(`${ed}.inert = false`);
+    expect(await fill(saved)).toEqual(["passed", "new,open,kept"]);
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "fill does not take the editor around another editor, or around a field, for the one it fills",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/nested", () =>
+      html(`<div id="draft" contenteditable="true"><p id="p">draft</p>
+          <div contenteditable="false"><my-cap></my-cap><div id="light" contenteditable="true">light</div><input id="plain" value="plain"></div>
+          <input id="within" value="within"></div>
+        <script>document.querySelector("my-cap").attachShadow({ mode: "open" }).innerHTML =
+          '<div contenteditable="true">shadow</div><input aria-label="inner" value="inner">';</script>`),
+    );
+    const page = await open(a, sites.https("site.test", "/nested"));
+    const number = (name: string) =>
+      new RegExp(`\\[(\\d+)\\] \\S+ "${name}"`).exec(page.text ?? "")?.[1] ?? "none";
+    const t = tap(a, (_method, _code, pass) => pass());
+    const cap = "document.querySelector('my-cap').shadowRoot";
+    const all = () =>
+      t.run(
+        `[p.innerText, ${cap}.firstChild.innerText, light.innerText, plain.value, within.value, ${cap}.lastChild.value].join()`,
+      );
+    const fields = [
+      [number("shadow"), `${cap}.firstChild`],
+      ["#light", "light"],
+      ["#plain", "plain"],
+      ["#within", "within"],
+      [number("inner"), `${cap}.lastChild`],
+    ] as const;
+    // The field cannot take the focus, which stays on the editor around it.
+    for (const [selector, field] of fields) {
+      await t.run(`${field}.inert = true; draft.focus()`);
+      expect(await failure(act(a, { action: "fill", selector, text: "new" }))).toStartWith("page_changed:");
+      expect(await all()).toBe("draft,shadow,light,plain,within,inner");
+      await t.run(`${field}.inert = false`);
+    }
+    // Nor does a part of the editor take the text to a field inside it that has the focus.
+    await t.run("within.focus()");
+    expect(await failure(act(a, { action: "fill", selector: "#p", text: "new" }))).toStartWith(
+      "page_changed:",
+    );
+    expect(await all()).toBe("draft,shadow,light,plain,within,inner");
+    for (const [selector] of fields) await act(a, { action: "fill", selector, text: "new" });
+    expect(await all()).toBe("draft,new,new,new,new,new");
+    // The whole page as one editor.
+    sites.page("site.test", "/body", () => html('<body contenteditable="true">old</body>'));
+    await open(a, sites.https("site.test", "/body"));
+    await act(a, { action: "fill", selector: "body", text: "page" });
+    expect(await t.run("document.body.innerText.trim()")).toBe("page");
+    t.off();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "fill touches nothing when a component inside an editor shows the field in its slot",
+  async () => {
+    const a = agent();
+    const slot = "<slot></slot>";
+    // What the component has around its slot: something not editable, nothing, or an editor of its own.
+    for (const [around, outer, mode, tag = "my-box"] of [
+      [`<div contenteditable="false">${slot}</div>`, true, "open"],
+      [`<div contenteditable="false">${slot}</div>`, true, "closed"],
+      [slot, true, "open", "section"],
+      [slot, true, "closed", "section"],
+      [`<div contenteditable="true">${slot}</div>`, true, "open"],
+      [slot, false, "open"],
+      [slot, false, "closed"],
+    ] as const)
+      for (const inert of [true, false]) {
+        sites.page("site.test", "/slotted", () =>
+          html(`<my-doc></my-doc><script>
+            const doc = document.querySelector("my-doc").attachShadow({ mode: "open" });
+            doc.innerHTML = '<div id="outer" tabindex="0" contenteditable="${outer}"><p>Draft</p><${tag}><div><div id="cap" tabindex="0" contenteditable="true">Caption</div></div></${tag}><p>End</p></div>';
+            doc.querySelector("${tag}").attachShadow({ mode: "${mode}" }).innerHTML = ${JSON.stringify(around)};</script>`),
+        );
+        const page = await open(a, sites.https("site.test", "/slotted"));
+        const cap = /\[(\d+)\] \S+ "Caption"$/.exec(page.text ?? "")?.[1] ?? "none";
+        const t = tap(a, (_method, _code, pass) => pass());
+        await t.run(
+          `doc.getElementById("cap").inert = ${inert}; doc.getElementById("${inert ? "outer" : "cap"}").focus()`,
+        );
+        const r = await failure(act(a, { action: "fill", selector: cap, text: "new" }));
+        const texts = `[doc.activeElement.id, ...Array.from(doc.querySelectorAll("p, #cap"), (e) => e.textContent)].join()`;
+        const fills = !outer && !inert;
+        expect([r.split(":")[0], await t.run(texts)]).toEqual([
+          fills ? "passed" : "page_changed",
+          `${inert ? "outer" : "cap"},Draft,${fills ? "new" : "Caption"},End`,
+        ]);
+        t.off();
+      }
+    // Nor is the focus on such a field, or inside the component, taken for the focus on the editor, when a part of
+    // that one is filled. An inert part takes no text even with the focus on the editor.
+    for (const mode of ["open", "closed"])
+      for (const [focus, part] of ["c p", "i p", "c sub", "i sub", "o sub"].map((x) => x.split(" "))) {
+        sites.page("site.test", "/part", () =>
+          html(`<div id="o" contenteditable="true"><p id="p">Draft</p><div id="sub" tabindex="0" inert>Sub</div><section id="h"><b id="c" tabindex="0">Cap</b></section></div>
+            <script>const root = h.attachShadow({ mode: "${mode}" }); root.innerHTML = '${slot}<input id="i" value="own">';</script>`),
+        );
+        await open(a, sites.https("site.test", "/part"));
+        const t = tap(a, (_method, _code, pass) => pass());
+        await t.run(`(document.getElementById("${focus}") ?? root.lastChild).focus()`);
+        const r = await failure(act(a, { action: "fill", selector: `#${part}`, text: "new" }));
+        const now =
+          "[(root.activeElement ?? document.activeElement).id, o.textContent, root.lastChild.value]";
+        expect([mode, focus, part, r.split(":")[0], await t.run(`${now}.join()`)].join()).toBe(
+          `${mode},${focus},${part},page_changed,${focus},DraftSubCap,own`,
+        );
+        t.off();
+      }
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "what is in a masked field comes out neither in read nor in the check, though the accessibility tree has it",
+  async () => {
+    const a = agent();
+    const typed = "tok-TYPED-9931";
+    sites.page("site.test", "/masked", () =>
+      html(`<style>.m { -webkit-text-security: disc }</style>
+        <input id="token" aria-label="API token"><button id="copy" aria-labelledby="token">x</button>
+        <input class="m" id="own" name="own" value="tok-OWN-1234"><button aria-labelledby="own">y</button>
+        <input class="m" id="bare" value="tok-BARE-1234" style="width:200px">
+        <textarea class="m" id="area">tok-AREA-1234</textarea>
+        <div class="m" contenteditable="true" id="rich">tok-RICH-1234</div>
+        <input type="password" id="pw" value="tok-PASS-1234">
+        <my-mask>tok-SLOT-1234</my-mask><my-mask style="font-size:0">tok-GONE-1234</my-mask>
+        <script>document.querySelectorAll('my-mask').forEach((e, i) => { e.attachShadow({ mode: 'open' }).innerHTML =
+          '<button id="m' + i + '" style="width:90px;height:30px"><slot class="s" style="-webkit-text-security:disc' + (i ? ';display:none' : '') + '"></slot></button>'; })</script>
+        <div id="around" style="width:900px"><textarea class="m" style="width:90px">tok-AROUND-1234</textarea></div>`),
+    );
+    secrets = [{ name: "TOKEN", target: "env", browser: binding(["site.test"]), value: typed }];
+    try {
+      await open(a, sites.https("site.test", "/masked"));
+      await act(a, { action: "type_secret", selector: "#token", name: "TOKEN" });
+    } finally {
+      // From here on nothing masks the value by its text: only the field's own protection is left.
+      secrets = [];
+    }
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    const tree = JSON.stringify(await s.cdp.send("Accessibility.getFullAXTree", {}, s.pages[0].sessionId));
+    for (const v of [typed, "tok-OWN-1234", "tok-BARE-1234"]) expect(tree).toContain(v);
+    const read = await act(a, { action: "read" });
+    const seen = [read.text];
+    expect(read.text).toContain('text "API token" (secret)');
+    expect(read.text).toContain('textarea "area" (secret)');
+    const count = read.text?.match(/^\[\d+\]/gm)?.length ?? 0;
+    expect(count).toBe(11);
+    for (let n = 1; n <= count; n++)
+      for (const action of ["click", "check", "select", "upload"] as const) {
+        const r = await inspect(a, { action, selector: String(n) });
+        expect(r.element).not.toBeNull();
+        seen.push(JSON.stringify(r));
+      }
+    const around = await inspect(a, { action: "click", selector: "#around" });
+    expect(around.element?.tag).toBe("div");
+    seen.push(JSON.stringify(around));
+    await act(a, { action: "click", selector: "#token" });
+    seen.push(JSON.stringify(await inspect(a, { action: "press" })));
+    expect(seen.filter((x) => x?.includes("tok-"))).toEqual([]);
+  },
+  60_000,
 );
 
 test.skipIf(!chrome)("keyboard rejects frame focus inside open and closed shadow roots", async () => {
