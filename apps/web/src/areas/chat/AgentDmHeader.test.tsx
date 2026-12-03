@@ -89,6 +89,40 @@ describe.each(["/dm/agent/agt_scout", "/channel/dm_scout"])(
       expect(screen.queryByRole("button", { name: "View run" }) === null).toBe(true);
     });
 
+    test("a short conversation leads to the agent's last run elsewhere, unless it has replies in a thread", async () => {
+      const server = serverWithDm();
+      const [run] = server.agentWork.runs;
+      const [sample] = server.state.messages;
+      if (run === undefined || sample === undefined) throw new Error("nothing seeded");
+      server.agentWork.runs = Array.from({ length: 50 }, (_, i) => ({
+        ...run,
+        id: `run_elsewhere_${i}`,
+        channelId: "ch_general",
+      }));
+      const root = { ...sample, id: "msg_root", channelId: "dm_scout", replyCount: 0 };
+      server.state.messages.push(root);
+      const app = await open(path, server);
+      await app.user.click(await screen.findByRole("button", { name: "View run" }));
+      await waitFor(() => expect(server.calls.some((call) => call.method === "getRun")).toBe(true));
+      expect(server.calls.find((call) => call.method === "getRun")?.params.runId).toBe("run_elsewhere_0");
+      app.unmount();
+
+      // The agent answered in a thread: that run is older than the 50 listed, and the page has no replies.
+      root.replyCount = 1;
+      server.state.messages.push({
+        ...sample,
+        id: "msg_reply",
+        channelId: "dm_scout",
+        threadId: "msg_root",
+        author: { type: "agent", id: "agt_scout" },
+        runId: "run_dm_thread",
+      });
+      const again = await open(path, server);
+      await screen.findByRole("button", { name: "1 reply" });
+      await waitFor(() => expect(again.runtime.queryClient.isFetching()).toBe(0));
+      expect(screen.queryByRole("button", { name: "View run" }) === null).toBe(true);
+    });
+
     test("leads to the run going on here", async () => {
       const server = serverWithDm();
       server.chat.startRun({

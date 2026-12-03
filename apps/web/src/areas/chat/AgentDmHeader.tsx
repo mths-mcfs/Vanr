@@ -77,8 +77,11 @@ export function AgentDmHeader({ agentId }: { agentId: string }) {
     going?.runId ??
     past?.find((run) => run.channelId === channelId)?.id ??
     wrote?.runId ??
-    // A full page has older ones behind it, which may name a run: only a conversation seen whole has none.
-    (messages !== undefined && messages.length < PAGE ? past?.[0]?.id : undefined);
+    // Older messages behind a full page, and replies in threads, may name a run: only a conversation seen whole
+    // has none.
+    (messages !== undefined && messages.length < PAGE && messages.every((message) => message.replyCount === 0)
+      ? past?.[0]?.id
+      : undefined);
 
   const owner = directory.agentOwner(agentId);
   const facts: string[] = [];
