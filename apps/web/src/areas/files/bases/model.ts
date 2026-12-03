@@ -448,6 +448,8 @@ export function chartOf(table: BaseTable, config: BaseViewConfig): Chart {
   };
 }
 
+export const chartReady = ({ agg, y }: Chart) => agg === "count" || y !== undefined;
+
 /** The properties a form asks for, in its order; one that never chose asks for all that can be filled. */
 export function formDefs(table: BaseTable, config: BaseViewConfig): BasePropDef[] {
   const fillable = table.defs.filter((def) => !isComputed(def));

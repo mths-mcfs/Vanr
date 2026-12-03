@@ -12,7 +12,7 @@ import { useToast } from "@vanr/ui";
 import { useCallback } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import type { Chart } from "./model.ts";
+import { type Chart, chartReady } from "./model.ts";
 
 export const PAGE = 200;
 
@@ -22,6 +22,8 @@ const narrowing = (table: BaseTable, view: BaseView, search: string) => ({
   filter: (effectiveFilter(view.config as ViewConfig, table.defs as PropDef[]) as BaseFilter | null) ?? null,
   ...(search !== "" && { search }),
 });
+
+type RowsAsked = { enabled?: boolean; within?: BaseFilter | undefined; limit?: number };
 
 /**
  * The rows of a view, page by page. The view's filter (with its quick filters), sorts and group go in
@@ -34,7 +36,7 @@ export function useRows(
   table: BaseTable,
   view: BaseView,
   search: string,
-  { enabled = true, within }: { enabled?: boolean; within?: BaseFilter | undefined } = {},
+  { enabled = true, within, limit = PAGE }: RowsAsked = {},
 ) {
   const client = useVanrClient();
   const args = {
@@ -43,7 +45,7 @@ export function useRows(
     tableId: view.tableId,
     body: {
       ...narrowing(table, view, search),
-      limit: PAGE,
+      limit,
       sorts: view.config.sorts ?? [],
       // A grouped answer is cut at so many rows per group, and a window has to come whole.
       groupBy: within === undefined ? (view.config.groupBy ?? null) : null,
@@ -67,9 +69,10 @@ export function useTotals(
   table: BaseTable,
   view: BaseView,
   search: string,
-  { x, y, agg }: Chart,
+  chart: Chart,
   enabled: boolean,
 ) {
+  const { x, y, agg } = chart;
   return useApiQuery(
     "createBaseTableAggregate",
     {
@@ -78,7 +81,7 @@ export function useTotals(
       tableId: view.tableId,
       body: { ...narrowing(table, view, search), x: x?.id ?? null, y: y?.id ?? null, agg },
     },
-    { enabled },
+    { enabled: enabled && chartReady(chart) },
   );
 }
 

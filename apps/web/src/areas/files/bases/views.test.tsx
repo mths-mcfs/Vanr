@@ -1,10 +1,11 @@
 // The chart, the form and the calendar of a base, as a person uses them: the server's totals, a row sent
 // from a form, and a month with more rows than one answer holds.
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import type { BasePropDef, BaseViewConfig, BaseViewType } from "@vanr/contract";
-import { newServer, renderApp } from "../../../../test/app.tsx";
+import { EXAMPLE_PASSWORD } from "../../../../dev/fake-server.ts";
+import { type App, newServer, renderApp } from "../../../../test/app.tsx";
 import { shiftDay } from "./model.ts";
 
 const W = "/workspace/workspace_birchwood";
@@ -68,6 +69,7 @@ describe("a chart", () => {
     await app.user.keyboard("{Escape}");
     await waitFor(async () => expect(await values()).toEqual(["To do: 2", "Done: 3"]));
     expect(screen.getByText("Sum of Hours by Status")).toBeDefined();
+    expect(screen.queryByText("Only groups above zero have a slice.")).toBeNull();
     await waitFor(() =>
       expect(tasks?.views.at(-1)?.config.chart).toEqual({
         kind: "donut",
@@ -104,6 +106,11 @@ describe("a chart", () => {
       expect(await values()).toEqual(["To do: 2", "Done: 3"]);
       const chart = screen.getByRole("region", { name: "Mine" });
       await waitFor(() => expect(chart.querySelectorAll(mark)).toHaveLength(count));
+      if (kind !== "line") return;
+      fireEvent.focus(chart.querySelector(".recharts-surface") as Element);
+      const active = () => chart.querySelector(".recharts-active-dot circle");
+      await waitFor(() => expect(active()?.getAttribute("stroke")).toBe("var(--vr-bg-canvas)"));
+      expect(active()?.getAttribute("fill")).toBe("var(--vr-accent)");
     } finally {
       for (const side of Object.keys(size)) Reflect.deleteProperty(HTMLElement.prototype, side);
     }
@@ -134,6 +141,44 @@ describe("a chart", () => {
     first.app.unmount();
     await openView("chart", { chart: { kind: "column", x: "status", y: "hours", agg: "max" } }, { rows });
     expect(await values()).toContain("No Status: No value");
+  });
+
+  test.each([
+    [1e307, /^Doing: 10(,000)+$/],
+    [1234.567, /^Doing: 1,234\.57$/],
+    [0.0012345, /^Doing: 0\.00123$/],
+  ])("an average of %p shows as a number", async (hours, shown) => {
+    const chart = { kind: "column", x: "status", y: "hours", agg: "avg" } as const;
+    await openView("chart", { chart }, { rows: [{ status: "doing", hours }] });
+    expect((await values()).at(-1)).toMatch(shown);
+  });
+
+  test("a donut says when a group is left out of the ring", async () => {
+    const chart = { kind: "donut", x: "status", y: "hours", agg: "sum" } as const;
+    await openView("chart", { chart }, { rows: [{ status: "doing", hours: -20 }] });
+    expect(await screen.findByText("Only groups above zero have a slice.")).toBeDefined();
+  });
+
+  test("over a linked base, the count is the view's, or none", async () => {
+    const server = newServer();
+    Object.assign(server.bases.bases[0] ?? {}, { linked: true });
+    const { app, tasks, view } = await openView("chart", { chart: { kind: "number" } }, { server });
+    expect((await screen.findByRole("region", { name: "Mine" })).textContent).toBe("2Number of rows");
+    expect(screen.getByText(/^2 rows Linked view/)).toBeDefined();
+    app.unmount();
+    view.type = "form";
+    await renderApp({ path: `${W}/bases/${tasks.id}?view=${view.id}`, signedInAs: "usr_ana", server });
+    expect((await screen.findByText(/Linked view: edits/)).textContent).not.toMatch(/\d/);
+  });
+
+  test.each(["chart", "form", "calendar"] as const)("a %s: a formula is tried on a row", async (type) => {
+    const { app, bodies } = await openView(type, {});
+    await app.user.click(await screen.findByRole("button", { name: "New property" }));
+    expect(bodies("createBaseTableQuery")).toMatchObject([{ limit: 1 }]);
+    const dialog = within(await screen.findByRole("dialog"));
+    await app.user.selectOptions(dialog.getByRole("combobox", { name: "Type" }), "Formula");
+    await app.user.type(dialog.getByRole("textbox", { name: "Formula" }), "1+2");
+    expect(await dialog.findByText("On the first row: 3")).toBeDefined();
   });
 
   test("an average of percentages keeps the decimals of its format", async () => {
@@ -260,6 +305,7 @@ describe("a form", () => {
     expect(tasks.rows).toHaveLength(2);
     await app.user.clear(hours);
     await app.user.type(hours, "4");
+    expect(hours.getAttribute("aria-invalid")).not.toBe("true");
     const link = within(form).getByRole("textbox", { name: "Link" });
     await app.user.clear(link);
     await app.user.type(link, "https://vanr.test/");
@@ -289,6 +335,65 @@ describe("a form", () => {
     held.release();
     await within(form).findByText("Row added.");
     expect(tasks.rows).toHaveLength(3);
+  });
+
+  const box = (name: string) => screen.findByRole<HTMLInputElement>("textbox", { name });
+  const send = (app: App) => app.user.click(screen.getByRole("button", { name: "Add row" }));
+  test("a checkbox ticked and unticked is a no; one never touched is no answer", async () => {
+    const defs: BasePropDef[] = [{ id: "ready", name: "Ready", type: "checkbox" }];
+    const { app, tasks } = await openView("form", {}, { defs });
+    const check = await screen.findByRole("checkbox", { name: "Ready" });
+    const sent = [{ ready: false }, { hours: 2, ready: false }, { hours: 3 }];
+    for (const [index, props] of sent.entries()) {
+      if (props.hours !== undefined) await app.user.type(await box("Hours"), String(props.hours));
+      if (props.ready !== undefined) await app.user.dblClick(check);
+      await send(app);
+      await waitFor(() => expect(tasks.rows[2 + index]?.props).toEqual(props));
+    }
+  });
+
+  test("with no answer from the server, it asks to look for the row before it sends another", async () => {
+    const { app, server, tasks, view } = await openView("form", { formProps: ["db_0001_title"] });
+    await app.user.type(await box("Name"), "Fold");
+    server.force("createBaseTableRow", { kind: "offline" });
+    await send(app);
+    await screen.findByText("This row may already be saved");
+    await app.user.type(await box("Name"), "{Enter}");
+    expect(server.calls.filter((call) => call.method === "createBaseTableRow")).toHaveLength(1);
+    expect(screen.queryAllByRole("button", { name: "Add row" }).length).toBe(0);
+    await app.user.click(screen.getByRole("button", { name: "See the rows" }));
+    await screen.findByRole("table", { name: "Grid" });
+    await app.user.click(screen.getByRole("tab", { name: view.name }));
+    expect((await box("Name")).value).toBe("Fold");
+    await app.user.click(screen.getByRole("button", { name: "It is not there: send again" }));
+    await screen.findByText("Row added.");
+    expect(tasks.rows).toHaveLength(3);
+    server.force("createBaseTableRow", { kind: "error", status: 502, code: "bad_gateway" });
+    await app.user.type(await box("Name"), "Iron");
+    await send(app);
+    await app.user.click(await screen.findByRole("button", { name: "It is there: clear the form" }));
+    expect([(await box("Name")).value, screen.queryAllByRole("alert").length]).toEqual(["", 0]);
+    expect(app.runtime.drafts.read(`bases.form.workspace_birchwood.${tasks.id}.${view.id}`)).toBeUndefined();
+  });
+
+  test("a session that ends while it is sent costs nothing that was typed", async () => {
+    const server = newServer();
+    // Without a socket to say it first, the session's end is this call's answer.
+    server.blockConnections(true);
+    const { app } = await openView("form", {}, { server });
+    await app.user.type(await box("Name"), "Fold");
+    server.expireSessions();
+    await send(app);
+    await app.user.type(await screen.findByLabelText("Email"), "ana@birchwood.example");
+    await app.user.type(screen.getByLabelText("Password"), EXAMPLE_PASSWORD);
+    await app.user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect((await box("Name")).value).toBe("Fold");
+    expect(screen.queryAllByText("This row may already be saved").length).toBe(0);
+    await send(app);
+    await screen.findByText("Row added.");
+    app.unmount();
+    await renderApp({ path: app.address(), signedInAs: "usr_ana", server, tabStore: app.tabStore });
+    expect((await box("Name")).value).toBe("");
   });
 
   test("what is typed while a row is sent stays for the next one", async () => {
@@ -326,6 +431,9 @@ describe("a form", () => {
     await app.user.click(await within(dialog).findByRole("checkbox", { name: "Wash" }));
     await app.user.click(within(dialog).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(tasks.textContent).toBe("Wash"));
+    app.unmount();
+    await renderApp({ path: app.address(), signedInAs: "usr_ana", server, tabStore: app.tabStore });
+    expect((await screen.findByRole("button", { name: "Tasks" })).textContent).toBe("Wash");
   });
 
   test("its fields are chosen for everyone, and with none it says so", async () => {

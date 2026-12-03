@@ -14,6 +14,7 @@ export type FakeBase = {
   table: T.BaseTable;
   views: T.BaseView[];
   rows: FakeRow[];
+  linked?: boolean;
 };
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
@@ -243,9 +244,9 @@ export class FakeBases {
       id: base.id,
       createdBy: base.createdBy,
       icon: null,
-      kind: "database",
+      kind: base.linked ? "linked" : "database",
       page: null,
-      rowCount: base.rows.length,
+      rowCount: base.linked ? 0 : base.rows.length,
       tableId: base.table.id,
       title: base.title,
       updatedAt: base.updatedAt,

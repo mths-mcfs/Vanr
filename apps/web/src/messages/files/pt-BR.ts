@@ -456,6 +456,7 @@ export default {
   "chart.needsNumber": "Este gráfico precisa de uma propriedade de número. Escolha uma em Opções do gráfico.",
   "chart.empty": "Nenhuma linha para o gráfico",
   "chart.failed": "Não foi possível carregar o gráfico",
+  "chart.noSlice": "Só grupos acima de zero têm fatia.",
   "chart.truncated":
     "Só os primeiros {count} grupos aparecem. Filtre as linhas ou agrupe por outra propriedade.",
 
@@ -475,6 +476,11 @@ export default {
   "form.open": "Abrir a linha",
   "form.nothing": "Preencha pelo menos um campo.",
   "form.noFields": "Este formulário ainda não pede nada. Escolha os campos em Campos do formulário.",
+  "form.unsure": "Esta linha pode já estar salva",
+  "form.unsureBody": "A resposta do servidor não chegou. Procure a linha antes de enviar de novo.",
+  "form.check": "Ver as linhas",
+  "form.wasSaved": "Está lá: limpar o formulário",
+  "form.notSaved": "Não está lá: enviar de novo",
   "form.notNumber": "Digite um número.",
   "form.notUrl": "Digite um endereço que comece com http:// ou https://.",
   "form.notValid": "Este valor não serve para a propriedade.",

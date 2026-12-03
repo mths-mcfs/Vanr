@@ -33,6 +33,7 @@ export type CellProps = {
   rowTitle: string;
   relationTargets: readonly BaseRelationTarget[];
   onSave: (value: unknown) => void;
+  onPicked?: (linked: Linked) => void;
   /** In a form: the field's own name, and the id its label points at. */
   label?: string;
   id?: string;
@@ -313,6 +314,7 @@ function PickCell(props: CellProps & { label: string }) {
             onDone={(ids, linked) => {
               setOpen(false);
               setPicked((known) => ({ ...known, ...linked }));
+              props.onPicked?.(linked);
               onSave(def.type === "person" ? ids.map(toActor) : ids);
             }}
           />

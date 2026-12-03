@@ -125,7 +125,7 @@ describe("the calendar of a base", () => {
   });
   const library = new Set(
     sheets.flatMap((sheet) =>
-      [...sheet.matchAll(/[{;](--fc-[a-z-]+-color):/g)].map((match) => match[1] ?? ""),
+      [...sheet.matchAll(/[{;(](--fc-[a-z-]+)(?=[:,)])/g)].map((match) => match[1] ?? ""),
     ),
   );
   const ours = new Map(
@@ -135,18 +135,17 @@ describe("the calendar of a base", () => {
   );
   const token = (name: string) => ours.get(name)?.match(/^var\(--vr-([a-z0-9-]+)\)$/)?.[1];
 
-  test("every color of FullCalendar's palette is one of Vanr's tokens", () => {
+  test("every variable of FullCalendar is one of Vanr's tokens", () => {
     expect([...library].sort()).toContain("--fc-today-bg-color");
-    expect(library.size).toBeGreaterThanOrEqual(20);
-    // The overlay of a selected event hides nothing: events here are opened, never selected.
-    const clear = [...library].filter((name) => ours.get(name) === "transparent");
-    expect(clear).toEqual(["--fc-event-selected-overlay-color"]);
-    expect([...library].filter((name) => !clear.includes(name) && token(name) === undefined)).toEqual([]);
+    expect(library.size).toBeGreaterThanOrEqual(28);
+    expect([...library].filter((name) => token(name) === undefined)).toEqual([]);
     expect([...ours.values()].filter((value) => value.includes("decision"))).toEqual([]);
   });
 
   const TEXT: [text: string, surface: string][] = [
     ["--fc-event-text-color", "--fc-event-bg-color"],
+    // Under the text of the event that has the focus.
+    ["--fc-event-text-color", "--fc-event-selected-overlay-color"],
     ["--fc-button-text-color", "--fc-button-bg-color"],
     ["--fc-button-text-color", "--fc-button-hover-bg-color"],
     ["--fc-button-text-color", "--fc-button-active-bg-color"],

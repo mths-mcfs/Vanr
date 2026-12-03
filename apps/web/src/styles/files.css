@@ -1088,7 +1088,7 @@
   }
 
   /*
-   * FullCalendar writes its own sheet into the page, with a palette on :root. Every color of it is set
+   * FullCalendar writes its own sheet into the page, with a palette on :root. Every variable of it is set
    * again here, nearer to the calendar (styles.test.ts reads the library's list). The popover of a busy
    * day has a layer of its own, kept under the row's panel.
    */
@@ -1110,11 +1110,17 @@
     --fc-event-bg-color: var(--vr-accent-wash);
     --fc-event-border-color: var(--vr-line-control);
     --fc-event-text-color: var(--vr-fg);
-    --fc-event-selected-overlay-color: transparent;
+    --fc-event-selected-overlay-color: var(--vr-bg-active);
+    --fc-event-resizer-thickness: var(--vr-space-2);
+    --fc-event-resizer-dot-total-width: var(--vr-space-2);
+    --fc-event-resizer-dot-border-width: var(--vr-border);
+    --fc-daygrid-event-dot-width: var(--vr-space-2);
+    --fc-small-font-size: var(--vr-text-sm);
     --fc-more-link-bg-color: var(--vr-bg-sunken);
     --fc-more-link-text-color: var(--vr-fg-muted);
     --fc-non-business-color: var(--vr-bg-sunken);
     --fc-bg-event-color: var(--vr-bg-active);
+    --fc-bg-event-opacity: var(--vr-opacity-solid);
     --fc-highlight-color: var(--vr-bg-active);
     --fc-today-bg-color: var(--vr-bg-active);
     --fc-now-indicator-color: var(--vr-accent);

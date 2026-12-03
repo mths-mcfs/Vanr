@@ -36,9 +36,9 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
-import { downloadText, useRows, useSaveRow } from "./data.ts";
+import { downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
-import { type CellContext, flatFilter, isDated, viewName } from "./model.ts";
+import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
 import { RowPanel } from "./Row.tsx";
 import { type Panel, panelsOf, QuickFilters, ViewPanel } from "./toolbar.tsx";
@@ -132,10 +132,16 @@ function Loaded({
   const [query, setQuery] = useState("");
   const search = useDeferredValue(query.trim());
   const ownData = OWN_DATA.has(view.type);
-  const rows = useRows(workspaceId, base, table, view, search, { enabled: !ownData });
   const saveRow = useSaveRow(workspaceId, base.id);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [editing, setEditing] = useState<BasePropDef | "new" | null>(null);
+  // These views need no rows here, only one for the formula of a property to be tried on.
+  const rows = useRows(workspaceId, base, table, view, search, {
+    enabled: !ownData || editing !== null,
+    limit: ownData ? 1 : PAGE,
+  });
+  const chart = chartOf(table, view.config);
+  const totals = useTotals(workspaceId, base, table, view, search, chart, view.type === "chart");
   const [schemaError, setSchemaError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -167,7 +173,18 @@ function Loaded({
   }, [settled, address.view, address.row, view.id, go, workspaceId, base.id]);
 
   const all = rows.data?.pages.flatMap((page) => page.rows) ?? [];
-  const first = rows.data?.pages[0];
+  // A linked base owns no rows: until its view is counted, it has no number to show.
+  const count =
+    (view.type === "chart" ? totals.data?.total : ownData ? undefined : rows.data?.pages[0]?.total) ??
+    (base.kind === "linked" ? undefined : base.rowCount);
+  const lists = base.views.filter((each) => each.tableId === table.id && !OWN_DATA.has(each.type));
+  const list = lists.find((each) => flatFilter(each.config.filter).conditions.length === 0) ?? lists[0];
+  const check =
+    list &&
+    (() => {
+      setQuery("");
+      open({ view: list.id });
+    });
   const linked = useMemo(
     () => Object.assign({}, ...(rows.data?.pages ?? []).map((page) => page.linked ?? {})),
     [rows.data],
@@ -354,7 +371,7 @@ function Loaded({
             />
           )}
           <p className="page__muted">
-            {t("bases.rows", { count: first?.total ?? base.rowCount })}
+            {count !== undefined && t("bases.rows", { count })}
             {base.kind === "linked" && ` ${t("base.linkedNote")}`}
             {table.recalc.pending && (
               <span className="bases__recalc" role="status">
@@ -524,11 +541,11 @@ function Loaded({
       {ownData ? (
         <Suspense fallback={<ScreenLoading />}>
           {view.type === "chart" ? (
-            <ChartView {...viewProps} base={base} search={search} />
+            <ChartView {...viewProps} chart={chart} totals={totals} />
           ) : view.type === "calendar" ? (
             <CalendarView key={view.id} {...viewProps} base={base} search={search} />
           ) : (
-            <FormView key={view.id} {...viewProps} base={base} stale={rowsStale} />
+            <FormView key={view.id} {...viewProps} base={base} stale={rowsStale} onCheck={check} />
           )}
         </Suspense>
       ) : rows.isPending ? (

@@ -1,14 +1,18 @@
 // A form over the base's table: the properties the view asks for, filled and sent as one new row. Every
-// choice uses the grid's own control; what is typed stays in the form until it is sent, and is kept when
-// the row is refused.
+// choice uses the grid's own control. What is typed is a draft until the row is confirmed: it outlives a
+// refusal, a reload and the end of the session.
 import { useForm } from "@tanstack/react-form";
+import { isApiError } from "@vanr/client";
 import { type KeyPrefix, useApiMutation } from "@vanr/client/react";
-import type { Base, BasePropDef, BaseRow } from "@vanr/contract";
+import type { Base, BaseLinkedRow, BasePropDef, BaseRow } from "@vanr/contract";
 import { applyProps, type PropDef } from "@vanr/engine/props";
-import { Button, Field, Input } from "@vanr/ui";
+import { Button, Callout, Field, Input } from "@vanr/ui";
 import { useId } from "react";
+import { z } from "zod";
+import { useRuntime } from "../../../app/context.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { useDraft } from "../../../session/react.tsx";
 import { CellEditor, parseNumber, TEXT_MAX } from "./cells.tsx";
 import { formDefs } from "./model.ts";
 import type { ViewProps } from "./views.tsx";
@@ -16,11 +20,27 @@ import type { ViewProps } from "./views.tsx";
 type Draft = Record<string, unknown>;
 const EMPTY: Draft = {};
 
+/** A form as it is kept. `unsure`: sent, with no answer yet. `linked`: the rows it picked, by name. */
+const Kept = z.object({
+  values: z.record(z.string(), z.unknown()),
+  unsure: z.boolean(),
+  linked: z.record(z.string(), z.custom<BaseLinkedRow>()),
+});
+function readKept(text: string): z.infer<typeof Kept> {
+  try {
+    return Kept.parse(JSON.parse(text));
+  } catch {
+    return { values: EMPTY, unsure: false, linked: {} };
+  }
+}
+
+/** The server itself said no. Any other failure may have come after it saved the row. */
+const refused = (error: unknown) => isApiError(error) && error.status >= 400 && error.status < 500;
 const isTyped = (def: BasePropDef) => def.type === "text" || def.type === "url" || def.type === "number";
 
 /** A field as the row stores it; null when it was left empty, undefined when it doesn't fit the property. */
 function toValue(def: BasePropDef, value: unknown): unknown {
-  if (value === undefined || value === null || value === "" || value === false) return null;
+  if (value === undefined || value === null || value === "") return null;
   if (Array.isArray(value) && value.length === 0) return null;
   const parsed = def.type === "number" ? parseNumber(String(value)) : value;
   if (parsed === null || parsed === undefined) return parsed;
@@ -49,11 +69,14 @@ const draftRow = (tableId: string, props: Draft): BaseRow => {
 export function FormView({
   base,
   stale,
+  onCheck,
   ...props
 }: Pick<ViewProps, "workspaceId" | "table" | "view" | "context" | "name" | "onOpen"> & {
   base: Base;
   /** What a new row makes stale. */
   stale: KeyPrefix[];
+  /** Opens a view that lists the rows, when the base has one. */
+  onCheck: (() => void) | undefined;
 }) {
   const t = useMessages("files");
   const { workspaceId, table, view } = props;
@@ -61,10 +84,29 @@ export function FormView({
   const formId = useId();
   const defs = formDefs(table, view.config);
   const create = useApiMutation("createBaseTableRow", { invalidates: () => stale });
+  const { drafts } = useRuntime();
+  const draftId = `bases.form.${workspaceId}.${base.id}.${view.id}`;
+  const [draft, setDraft] = useDraft(draftId);
+  const kept = readKept(draft);
+  const keep = (values: Draft, unsure: boolean, picked: Record<string, BaseLinkedRow> = {}) => {
+    const linked = { ...readKept(drafts.read(draftId) ?? "").linked, ...picked };
+    setDraft(JSON.stringify({ values, unsure, linked }));
+  };
   const form = useForm({
     defaultValues: EMPTY,
     // A field that was wrong is checked again when the form is sent, not only when it is left.
     canSubmitWhenInvalid: true,
+    listeners: {
+      onMount: ({ formApi }) => {
+        for (const [id, value] of Object.entries(kept.values))
+          formApi.setFieldValue(id, value, { dontRunListeners: true });
+      },
+      onChange: ({ formApi, fieldApi }) => {
+        keep(formApi.state.values, kept.unsure || formApi.state.isSubmitting);
+        // What was wrong goes with the first key: the button below doesn't move under the pointer.
+        fieldApi.setMeta((meta) => ({ ...meta, errorMap: {} }));
+      },
+    },
     validators: {
       onSubmit: ({ value }) =>
         defs.every((def) => toValue(def, value[def.id]) === null) ? t("form.nothing") : undefined,
@@ -76,6 +118,7 @@ export function FormView({
         const each = toValue(def, value[def.id]);
         return each === null ? [] : [[def.id, each] as const];
       });
+      keep(value, true);
       try {
         await create.mutateAsync({
           workspaceId,
@@ -87,11 +130,16 @@ export function FormView({
         const typed = Object.entries(formApi.state.values).filter(([id, each]) => each !== value[id]);
         formApi.reset();
         for (const [id, each] of typed) formApi.setFieldValue(id, each);
-      } catch {
-        // The alert says why; what was typed stays.
+        if (typed.length === 0) setDraft("");
+        else keep(Object.fromEntries(typed), false);
+      } catch (error) {
+        // The end of the session cancels the call; after someone else's sign-in, the draft stays gone.
+        const canceled = isApiError(error) && error.code === "canceled";
+        if (canceled ? drafts.read(draftId) !== undefined : refused(error)) keep(formApi.state.values, false);
       }
     },
   });
+  const unsure = kept.unsure && !create.isPending;
   if (defs.length === 0) return <p className="page__muted">{t("form.noFields")}</p>;
   return (
     <form
@@ -100,7 +148,7 @@ export function FormView({
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        void form.handleSubmit();
+        if (!unsure) void form.handleSubmit();
       }}
     >
       {defs.map((def) => {
@@ -136,7 +184,8 @@ export function FormView({
                       workspaceId={workspaceId}
                       def={def}
                       row={draftRow(table.id, { [def.id]: field.state.value })}
-                      context={props.context}
+                      context={{ ...props.context, linked: kept.linked }}
+                      onPicked={(linked) => keep(form.state.values, kept.unsure, linked)}
                       rowTitle=""
                       relationTargets={base.relationTargets}
                       onSave={field.handleChange}
@@ -159,15 +208,48 @@ export function FormView({
           )
         }
       </form.Subscribe>
-      {create.isError && (
+      {create.isError && !unsure && (
         <p className="bases__error" role="alert">
           {describe(create.error)}
         </p>
       )}
+      {unsure && (
+        <Callout
+          tone="warning"
+          role="alert"
+          title={t("form.unsure")}
+          actions={
+            <>
+              {onCheck !== undefined && (
+                <Button size="sm" onClick={onCheck}>
+                  {t("form.check")}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                onClick={() => {
+                  create.reset();
+                  form.reset();
+                  setDraft("");
+                }}
+              >
+                {t("form.wasSaved")}
+              </Button>
+              <Button size="sm" onClick={() => void form.handleSubmit()}>
+                {t("form.notSaved")}
+              </Button>
+            </>
+          }
+        >
+          {t("form.unsureBody")}
+        </Callout>
+      )}
       <div className="files__actions">
-        <Button type="submit" variant="primary" loading={create.isPending}>
-          {t("form.send")}
-        </Button>
+        {!unsure && (
+          <Button type="submit" variant="primary" loading={create.isPending}>
+            {t("form.send")}
+          </Button>
+        )}
         {create.isSuccess && (
           <>
             <span className="files__meta" role="status">

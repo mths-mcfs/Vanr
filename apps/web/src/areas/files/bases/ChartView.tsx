@@ -1,7 +1,6 @@
 // A chart of a view: its rows grouped by one property and counted, or added up over a number, always by
 // the server, over every row the view keeps. The values are also a list: the donut's legend, and what a
 // screen reader gets from the other kinds.
-import type { Base } from "@vanr/contract";
 import { filterKind } from "@vanr/engine/bases/view";
 import type { PropDef } from "@vanr/engine/props";
 import { EmptyState } from "@vanr/ui";
@@ -21,8 +20,8 @@ import {
 } from "recharts";
 import { ScreenError, ScreenLoading } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { useTotals } from "./data.ts";
-import { type Chart, chartOf, formatDay, formatNumber, optionName } from "./model.ts";
+import type { useTotals } from "./data.ts";
+import { type Chart, chartReady, formatDay, formatNumber, optionName } from "./model.ts";
 import type { ViewProps } from "./views.tsx";
 
 /** The groups the server answers with at most. */
@@ -45,20 +44,24 @@ const sliceOf = (index: number) => SLICES[index % SLICES.length];
 
 type Point = { key: string; label: string; value: number | null; text: string };
 
+/** A slice is a share of the whole: nothing, or less than nothing, has none. */
+const hasSlice = (point: Point) => (point.value ?? 0) > 0;
+
 /** An average without its endless decimals; a percentage or a currency is rounded by its own format. */
-const rounded = (n: number) => (Math.abs(n) >= 1 ? Math.round(n * 100) / 100 : Number(n.toPrecision(3)));
+const AVERAGE: Intl.NumberFormatOptions = {
+  maximumFractionDigits: 2,
+  maximumSignificantDigits: 3,
+  roundingPriority: "morePrecision",
+};
 
 export default function ChartView({
-  base,
-  search,
-  ...props
-}: Pick<ViewProps, "workspaceId" | "table" | "view" | "context" | "name"> & { base: Base; search: string }) {
+  chart,
+  totals,
+  context,
+  name,
+}: Pick<ViewProps, "context" | "name"> & { chart: Chart; totals: ReturnType<typeof useTotals> }) {
   const t = useMessages("files");
-  const { table, view, context } = props;
-  const chart = chartOf(table, view.config);
-  const ready = chart.agg === "count" || chart.y !== undefined;
-  const totals = useTotals(props.workspaceId, base, table, view, search, chart, ready);
-  if (!ready) return <p className="page__muted">{t("chart.needsNumber")}</p>;
+  if (!chartReady(chart)) return <p className="page__muted">{t("chart.needsNumber")}</p>;
   if (totals.isPending) return <ScreenLoading />;
   if (totals.isError) {
     return (
@@ -74,11 +77,9 @@ export default function ChartView({
 
   const numberFormat = chart.y?.numberFormat ?? "plain";
   const format = (n: number) =>
-    formatNumber(
-      chart.agg === "avg" && numberFormat === "plain" ? rounded(n) : n,
-      numberFormat,
-      context.locale,
-    );
+    chart.agg === "avg" && numberFormat === "plain"
+      ? new Intl.NumberFormat(context.locale, AVERAGE).format(n)
+      : formatNumber(n, numberFormat, context.locale);
   const groupName = (key: string | null): string => {
     const { x } = chart;
     if (x === undefined) return t("chart.all");
@@ -114,14 +115,14 @@ export default function ChartView({
 
   if (chart.kind === "number") {
     return (
-      <section className="bases__chart" aria-label={props.name}>
+      <section className="bases__chart" aria-label={name}>
         <p className="bases__figure">{points[0]?.text}</p>
         <p className="files__meta">{measure}</p>
       </section>
     );
   }
   return (
-    <section className="bases__chart" aria-label={props.name}>
+    <section className="bases__chart" aria-label={name}>
       <p className="files__meta">
         {chart.x === undefined ? measure : t("chart.by", { measure, prop: chart.x.name })}
       </p>
@@ -147,6 +148,9 @@ export default function ChartView({
           </li>
         ))}
       </ul>
+      {chart.kind === "donut" && points.some((point) => !hasSlice(point)) && (
+        <p className="files__meta">{t("chart.noSlice")}</p>
+      )}
       {points.length >= GROUPS_MAX && (
         <p className="files__meta">{t("chart.truncated", { count: GROUPS_MAX })}</p>
       )}
@@ -219,6 +223,7 @@ function drawing(
             stroke="var(--vr-accent)"
             strokeWidth={2}
             dot={{ fill: "var(--vr-accent)", r: 3 }}
+            activeDot={{ fill: "var(--vr-accent)", stroke: "var(--vr-bg-canvas)", strokeWidth: 2, r: 4 }}
           />
         </LineChart>
       );
@@ -228,10 +233,7 @@ function drawing(
           {tip}
           <Pie
             {...mark}
-            // A slice is a share of the whole: nothing, or less than nothing, has none.
-            data={points
-              .map((point, index) => ({ ...point, fill: sliceOf(index) }))
-              .filter((point) => (point.value ?? 0) > 0)}
+            data={points.map((point, index) => ({ ...point, fill: sliceOf(index) })).filter(hasSlice)}
             nameKey="label"
             innerRadius="60%"
             outerRadius="95%"

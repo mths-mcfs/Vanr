@@ -132,6 +132,9 @@
     --vr-border: 1px;
     --vr-ring: 2px;
 
+    /* Surfaces and washes are solid colors of their own, never another one seen through. */
+    --vr-opacity-solid: 1;
+
     /* Elevation: decoration only. A shadow never stands in for the edge of a control. */
     --vr-shadow-control:
       inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.06)),
