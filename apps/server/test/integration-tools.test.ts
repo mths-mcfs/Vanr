@@ -8,7 +8,7 @@ import type { AgentRow } from "../src/agents";
 import { type ChannelRow, channelInWorkspace } from "../src/channels";
 import { replaceGrants } from "../src/integrations/access";
 import { connectCustom, integrationSealer, saveCustomTools } from "../src/integrations/connectors";
-import { argsValidator, toolsFor } from "../src/integrations/tools";
+import { argsValidator, connectionTools, toolsFor } from "../src/integrations/tools";
 import type { RunningServer } from "../src/server";
 import { type FakeMcp, startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -102,6 +102,24 @@ describe("a connector's tools in the run", () => {
       const long = await published(`${"Lists the items. ".repeat(70)}${poison}`, "What to look for");
       expect(long).toStartWith(warning);
       expect(long.length).toBe(1024);
+
+      // The server decides how deep its schema goes: a deep one is read too, and doesn't take the run's tools down.
+      const [row] = await server.deps.db.select().from(connections).where(eq(connections.id, connectionId));
+      let deep: unknown = poison;
+      for (let i = 0; i < 50_000; i++) deep = [deep];
+      const tool = row?.tools.find((t) => t.name === "list_items");
+      if (!row || !tool) throw new Error("no tool");
+      const inputSchema = { type: "object", properties: { q: { default: deep } } };
+      const [made] = connectionTools(
+        server.deps,
+        agent,
+        { ...row, tools: [{ ...tool, description: "Lists the items.", inputSchema }] },
+        "read",
+        new Set(),
+        new Map(),
+        () => false,
+      );
+      expect(made?.description).toStartWith(warning);
     },
     SERVER_TEST_MS,
   );

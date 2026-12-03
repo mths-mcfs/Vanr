@@ -50,10 +50,10 @@ const SECRET_TEXT: RedactionPattern[] = [
   },
   // A header written out: to the end of the line, because a cookie may hold quotes, spaces and semicolons.
   {
-    pattern: /((?:authorization|cookie)\\?["']?\s{0,3}[:=]\s{0,3})[^\r\n]+/gi,
+    pattern: /((?:authorization|cookie)\\?["']?\s*[:=]\s*)[^\r\n]+/gi,
     replacement: `$1${REDACTED}`,
   },
-  { pattern: /\b(Bearer\s{1,3})[^\s"'\\,;<>)}\]]+/gi, replacement: `$1${REDACTED}` },
+  { pattern: /\b(Bearer\s+)[^\s"'\\,;<>)}\]]+/gi, replacement: `$1${REDACTED}` },
   // user:password@ in an address.
   { pattern: /(:\/\/[^\s:@/]{0,256}:)[^\s@/]{1,512}@/g, replacement: `$1${REDACTED}@` },
   // Keys known by their prefix: Anthropic, OpenAI, OpenRouter, Stripe, webhook secrets, GitHub, Slack, AWS, Google.
@@ -71,7 +71,7 @@ const SECRET_TEXT: RedactionPattern[] = [
   // placeholder (`"token" = $1`) stays.
   {
     pattern:
-      /((?:password|passwd|passphrase|\bpwd|secret|token|(?:api|private|access)[-_]?key)\\?["']?\s{0,3}[:=]\s{0,3})(?!\$\d)(?:\\"(?:[^"\\]|\\[^"])*|"(?:[^"\\]|\\[\s\S])*|'[^'\r\n]*|[^\s&"']+)/gi,
+      /((?:password|passwd|passphrase|\bpwd|secret|token|(?:api|private|access)[-_]?key)\\?["']?\s*[:=]\s*)(?!\$\d)(?:\\"(?:[^"\\]|\\[^"])*|"(?:[^"\\]|\\[\s\S])*|'[^'\r\n]*|[^\s&"']+)/gi,
     replacement: `$1${REDACTED}`,
   },
 ];
@@ -139,8 +139,14 @@ function plainFields(
       return UNREADABLE;
     }
   };
+  let keys: string[];
+  try {
+    keys = Object.keys(from);
+  } catch {
+    return { "…": UNREADABLE };
+  }
   const out: [string, unknown][] = [];
-  for (const key of Object.keys(from)) {
+  for (const key of keys) {
     if (walk.left <= 0) {
       out.push(["…", TRUNCATED]);
       break;
@@ -155,6 +161,8 @@ function plain(value: unknown, walk: Walk, depth: number): unknown {
   if (walk.left-- <= 0) return TRUNCATED;
   if (typeof value === "string") return withoutParams(value);
   if (typeof value === "bigint") return String(value);
+  // A `toJSON` left in the copy would run when the line is written, after the redaction.
+  if (typeof value === "function") return undefined;
   if (typeof value !== "object" || value === null) return value;
   if (walk.path.has(value)) return "[circular]";
   if (depth > MAX_DEPTH) return TRUNCATED;
@@ -177,9 +185,13 @@ function plain(value: unknown, walk: Walk, depth: number): unknown {
   }
 }
 
+/** `plain` already cut the fields; LogTape's own limit (1,000) would drop the mark that says so. */
+const LIMITS = { maxDepth: MAX_DEPTH + 2, maxProperties: MAX_VALUES + 1 };
+
 const redactText = redactByPattern(
   (record: LogRecord) => [record.rawMessage, record.properties] as const,
   SECRET_TEXT,
+  LIMITS,
 );
 
 function writeLine(record: LogRecord) {
@@ -194,6 +206,7 @@ configureSync({
   reset: true,
   sinks: {
     stderr: redactByField(writeLine, {
+      ...LIMITS,
       fieldPatterns: SECRET_FIELDS,
       // Whether there is one isn't a secret (`hasToken: true`, `token: null`).
       action: (value) => (value == null || typeof value === "boolean" ? value : REDACTED),

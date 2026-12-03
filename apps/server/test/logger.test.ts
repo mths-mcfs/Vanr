@@ -3,7 +3,13 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";
-import { log } from "../src/logger";
+
+// The level is read when the module loads: these tests need every line, whatever the shell that runs them asks for.
+const level = process.env.LOG_LEVEL;
+process.env.LOG_LEVEL = "info";
+const { log } = await import("../src/logger");
+if (level === undefined) delete process.env.LOG_LEVEL;
+else process.env.LOG_LEVEL = level;
 
 /** What one call writes to stderr: the line as it goes out and what it says. */
 function logged(run: () => void) {
@@ -109,6 +115,8 @@ describe("log", () => {
       ["first line\nsk-ant-hunter2", `first line\n${R}`],
       ["key sk-proj-hunter2 is off", `key ${R} is off`],
       ["sent Bearer hunter2.x/y+z= twice", `sent Bearer ${R} twice`],
+      ["sent Bearer      hunter2 twice", `sent Bearer      ${R} twice`],
+      ["password      =      hunter2 twice", `password      =      ${R} twice`],
       ["signed with whsec_hunter2+/=", `signed with ${R}`],
       ["postgres://vanr:hunter2@db:5432/vanr", `postgres://vanr:${R}@db:5432/vanr`],
       ["GET /cb?state=1&access_token=hunter2&x=1", `GET /cb?state=1&access_token=${R}&x=1`],
@@ -210,6 +218,31 @@ describe("log", () => {
       broken: "[unreadable]",
       json: "[unreadable]",
     });
+  });
+
+  test("a toJSON never runs after the redaction, and fields that can't be listed keep the message", () => {
+    const toJSON = () => ({ password: "hunter2" });
+    const err = Object.assign(new Error("x"), { toJSON });
+    for (const fields of [{ toJSON }, { err }, { nested: { toJSON } }]) {
+      const { raw, line } = logged(() => log.error("odd", fields));
+      expect(raw).not.toContain("hunter2");
+      expect(line.msg).toBe("odd");
+    }
+    const locked = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error("no");
+        },
+      },
+    );
+    expect(logged(() => log.error("odd", locked)).line).toMatchObject({ msg: "odd", "…": "[unreadable]" });
+  });
+
+  test("a long list is whole up to the limit, and says when it was cut", () => {
+    const list = (n: number) => logged(() => log.info("x", { list: Array(n).fill(1) })).line.list;
+    expect(list(1_500)).toHaveLength(1_500);
+    expect(list(5_000).at(-1)).toBe("[truncated]");
   });
 
   test("an error that hangs on to a web of objects (a socket, a response) is cut, not walked to the end", () => {

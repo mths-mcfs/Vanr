@@ -23,7 +23,7 @@ import {
 import { judgeCommand, judgePath } from "@vanr/engine/command-policy";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { injectionSignals, injectionWarning } from "@vanr/engine/injection";
+import { injectionWarning, pageSignals } from "@vanr/engine/injection";
 import { storableText } from "@vanr/engine/props";
 import {
   type AgentRef,
@@ -1013,7 +1013,7 @@ async function browserCall<O extends BrowserOp>(
   // The prompt-injection detector (a second layer): on what goes to the model, title and dialogs included.
   // The address too (a page rewrites it with `history.replaceState`), and every tab's title and address.
   const signals = r
-    ? injectionSignals(
+    ? pageSignals(
         readableUrl(r.url),
         r.title,
         r.text,

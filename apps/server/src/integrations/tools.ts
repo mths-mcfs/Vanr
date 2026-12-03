@@ -152,9 +152,15 @@ export function normalizeSchema(node: unknown, map = false): unknown {
 }
 
 /** Every text of a published schema (descriptions, defaults, enum values): the model reads them with the tool. */
-function schemaTexts(node: unknown): string[] {
-  if (typeof node === "string") return [node];
-  return node && typeof node === "object" ? Object.values(node).flatMap(schemaTexts) : [];
+function schemaTexts(schema: unknown): string[] {
+  const texts: string[] = [];
+  // A list instead of recursion: the server decides how deep its schema goes.
+  const nodes = [schema];
+  for (const node of nodes) {
+    if (typeof node === "string") texts.push(node);
+    else if (node && typeof node === "object") for (const child of Object.values(node)) nodes.push(child);
+  }
+  return texts;
 }
 
 /**
