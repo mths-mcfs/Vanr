@@ -275,11 +275,24 @@ export class FakeBases {
     };
   }
 
+  /** A row's cells as the server reads them: its props, what is worked out, and when and by whom it was made. */
+  private cells(base: FakeBase, row: FakeRow): Record<string, unknown> {
+    const system: Partial<Record<T.BasePropType, unknown>> = {
+      created_time: { start: row.createdAt },
+      edited_time: { start: row.editedAt },
+      creator: [row.createdBy],
+      editor: [row.editedBy],
+    };
+    const own = base.table.defs.flatMap((def) => (def.type in system ? [[def.id, system[def.type]]] : []));
+    return { ...row.props, ...this.computed(base, row), ...Object.fromEntries(own) };
+  }
+
   /** The rows a query or a chart keeps. */
   private kept(base: FakeBase, params: Record<string, unknown>): FakeRow[] {
     const search = text(params.search)?.toLowerCase();
     const view = base.views.find((each) => each.id === params.viewId);
-    return base.rows.filter((row) => {
+    return base.rows.filter((stored) => {
+      const row = { ...stored, props: this.cells(base, stored) };
       const title = row.props[base.table.titlePropId];
       const found =
         search === undefined || (typeof title === "string" && title.toLowerCase().includes(search));
@@ -377,7 +390,7 @@ export class FakeBases {
         const rows = this.kept(base, params);
         const numbers = (each: FakeRow[]) =>
           each.flatMap((row) => {
-            const value = row.props[String(params.y)];
+            const value = this.cells(base, row)[String(params.y)];
             return typeof value === "number" ? [value] : [];
           });
         const total = (each: FakeRow[]): number | null => {
@@ -393,7 +406,10 @@ export class FakeBases {
         if (typeof params.x !== "string") groups.set(null, rows);
         else
           for (const row of rows) {
-            const value = row.props[params.x];
+            const cell = this.cells(base, row)[params.x];
+            const value = Array.isArray(cell)
+              ? cell.map((each: T.ActorRef) => `${each.type}:${each.id}`)[0]
+              : cell;
             const key = value === undefined || value === null ? null : (daysOf(value)?.[0] ?? String(value));
             groups.set(key, [...(groups.get(key) ?? []), row]);
           }

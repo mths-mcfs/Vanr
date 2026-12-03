@@ -83,7 +83,10 @@ export function FormView({
           tableId: table.id,
           body: { props: Object.fromEntries(filled) },
         });
+        // What was typed while the row was on its way is the start of the next one.
+        const typed = Object.entries(formApi.state.values).filter(([id, each]) => each !== value[id]);
         formApi.reset();
+        for (const [id, each] of typed) formApi.setFieldValue(id, each);
       } catch {
         // The alert says why; what was typed stays.
       }

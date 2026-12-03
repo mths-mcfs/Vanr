@@ -45,7 +45,7 @@ const sliceOf = (index: number) => SLICES[index % SLICES.length];
 
 type Point = { key: string; label: string; value: number | null; text: string };
 
-/** An average without its endless decimals. */
+/** An average without its endless decimals; a percentage or a currency is rounded by its own format. */
 const rounded = (n: number) => (Math.abs(n) >= 1 ? Math.round(n * 100) / 100 : Number(n.toPrecision(3)));
 
 export default function ChartView({
@@ -72,8 +72,13 @@ export default function ChartView({
   }
   if (totals.data.total === 0) return <EmptyState className="page__narrow" title={t("chart.empty")} />;
 
+  const numberFormat = chart.y?.numberFormat ?? "plain";
   const format = (n: number) =>
-    formatNumber(chart.agg === "avg" ? rounded(n) : n, chart.y?.numberFormat, context.locale);
+    formatNumber(
+      chart.agg === "avg" && numberFormat === "plain" ? rounded(n) : n,
+      numberFormat,
+      context.locale,
+    );
   const groupName = (key: string | null): string => {
     const { x } = chart;
     if (x === undefined) return t("chart.all");

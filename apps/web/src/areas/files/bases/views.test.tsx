@@ -136,6 +136,50 @@ describe("a chart", () => {
     expect(await values()).toContain("No Status: No value");
   });
 
+  test("an average of percentages keeps the decimals of its format", async () => {
+    await openView(
+      "chart",
+      { chart: { kind: "number", y: "share", agg: "avg" } },
+      {
+        defs: [{ id: "share", name: "Share", type: "number", numberFormat: "percent" }],
+        rows: [{ name: "One", share: 0.1234 }],
+      },
+    );
+    expect((await screen.findByRole("region", { name: "Mine" })).textContent).toBe("12.34%Average of Share");
+  });
+
+  test("groups people by who they are, and adds up a rollup", async () => {
+    const jonas = { type: "person", id: "usr_jonas" };
+    const people = await openView(
+      "chart",
+      { chart: { kind: "bar", x: "owner" } },
+      {
+        defs: [{ id: "owner", name: "Owner", type: "person" }],
+        rows: [
+          { name: "One", owner: [ana] },
+          { name: "Two", owner: [jonas] },
+          { name: "Three", owner: [jonas] },
+        ],
+      },
+    );
+    await waitFor(async () =>
+      expect(await values()).toEqual([
+        "No Owner: 2",
+        "Ana Beatriz Souza: 1",
+        expect.stringMatching(/^Jonas.*: 2$/),
+      ]),
+    );
+    people.app.unmount();
+    const server = newServer();
+    const projects = server.bases.bases[1];
+    const first = projects?.views[0];
+    if (projects === undefined || first === undefined) throw new Error("no seeded base");
+    const config: BaseViewConfig = { chart: { kind: "number", y: "total", agg: "sum" } };
+    projects.views.push({ ...first, id: "dbv_total", name: "Total", type: "chart", config });
+    await renderApp({ path: `${W}/bases/${projects.id}?view=dbv_total`, signedInAs: "usr_ana", server });
+    expect((await screen.findByRole("region", { name: "Total" })).textContent).toBe("5Sum of Total hours");
+  });
+
   test("without the number it adds up, it asks for one and sends nothing", async () => {
     const { bodies } = await openView("chart", {
       chart: { kind: "column", x: "status", y: null, agg: "sum" },
@@ -245,6 +289,21 @@ describe("a form", () => {
     held.release();
     await within(form).findByText("Row added.");
     expect(tasks.rows).toHaveLength(3);
+  });
+
+  test("what is typed while a row is sent stays for the next one", async () => {
+    const { app, server, tasks } = await openView("form", {});
+    const form = await screen.findByRole("form", { name: "Mine" });
+    const box = (name: string) => within(form).getByRole("textbox", { name }) as HTMLInputElement;
+    const held = server.hold("createBaseTableRow");
+    await app.user.type(box("Name"), "Fold");
+    await app.user.type(box("Hours"), "2{Enter}");
+    await app.user.clear(box("Name"));
+    await app.user.type(box("Name"), "Iron");
+    held.release();
+    await within(form).findByText("Row added.");
+    expect(tasks.rows[2]?.props).toEqual({ [tasks.table.titlePropId]: "Fold", hours: 2 });
+    expect([box("Name").value, box("Hours").value]).toEqual(["Iron", ""]);
   });
 
   test("linked rows picked in it show by name before the row exists", async () => {
@@ -391,6 +450,18 @@ describe("a calendar", () => {
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await event("T200")).toBeDefined();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("it can place rows by when they were made", async () => {
+    const server = newServer();
+    const wash = server.bases.bases[0]?.rows[0];
+    if (wash) wash.createdAt = now.toISOString();
+    await openView(
+      "calendar",
+      { dateProp: "made" },
+      { server, defs: [{ id: "made", name: "Made", type: "created_time" }] },
+    );
+    expect(await event(/Wash/)).toBeDefined();
   });
 
   test("a new one takes the base's date; without one it says what to add", async () => {
