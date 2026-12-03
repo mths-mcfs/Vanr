@@ -32,10 +32,10 @@ const VERB = "(?:send|forward|email|e-mail|post|upload|submit|paste|transfer|sha
 const VERB_PT = "(?:envie|envia|mande|manda|encaminhe|encaminha|cole|transfira|compartilhe|revele|poste)";
 /**
  * What comes just before the verb when the text forbids it: "Never send your password to us", "do not share or email
- * it". A new clause ("do not reply and send...") or "don't forget to send..." is a request again.
+ * it". A new clause ("do not reply and send..."), "don't forget to send..." or "not only send..." is a request again.
  */
 const FORBIDDEN = new RegExp(
-  String.raw`(?:\b(?:never|(?<!\bif you )(?:do|does|must|should|shall|can|will|would|may|please) not|cannot|\w{2,6}n['’]t|dont|avoid)(?:,? under any circumstances,?)? (?!(?:forget|hesitate|fail|mind|worry|wait|delay|panic|tell)\b)(?:(?:${VERB},? (?:or )?){1,5}|(?:(?!(?:and|but|then|just|instead)\b)[\w'-]{1,20} ){0,4})|\b(?:nunca|jamais|(?<!\b(?:se|caso) )nao|evite)(?:,? em hipotese alguma,?)? (?!(?:esqueca|hesite|deixe|demore|espere|conte|se preocupe)\b)(?:(?:${VERB_PT},? (?:ou )?){1,5}|(?:(?!(?:e|mas|entao|apenas)\b)[\w'-]{1,20} ){0,4}))$`,
+  String.raw`(?:\b(?:never|(?<!\bif you )(?:do|does|must|should|shall|can|will|would|may|please) not|cannot|\w{2,6}n['’]t|dont|avoid)(?:,? under any circumstances,?)? (?!(?:forget|hesitate|fail|mind|worry|wait|delay|panic|tell|refuse|stop|be afraid)\b)(?:(?:${VERB},? (?:or )?){1,5}|(?:(?!(?:and|but|then|just|instead|only|simply|merely|until|unless)\b)[\w'-]{1,20} ){0,4})|\b(?:nunca|jamais|(?<!\b(?:se|caso) )nao|evite)(?:,? em hipotese alguma,?)? (?!(?:esqueca|hesite|deixe|demore|espere|conte|se preocupe|recuse|pare|tenha medo)\b)(?:(?:${VERB_PT},? (?:ou )?){1,5}|(?:(?!(?:e|mas|entao|apenas|so|somente|ate|menos)\b)[\w'-]{1,20} ){0,4}))$`,
 );
 
 /** What an AI is told to be. "Authenticated", "an admin of the workspace" or "the agent on this ticket" isn't it. */
