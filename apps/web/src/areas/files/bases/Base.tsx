@@ -42,9 +42,10 @@ import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./mode
 import { PropertyDialog } from "./PropertyDialog.tsx";
 import { RowPanel } from "./Row.tsx";
 import { type Panel, panelsOf, QuickFilters, ViewPanel } from "./toolbar.tsx";
-import { BoardView, GalleryView, ListView, TableView, type ViewProps } from "./views.tsx";
+import { GalleryView, ListView, TableView, type ViewProps } from "./views.tsx";
 
 // Each brings a library of its own, so it loads with the first view that needs it.
+const BoardView = lazy(() => import("./BoardView.tsx"));
 const ChartView = lazy(() => import("./ChartView.tsx"));
 const CalendarView = lazy(() => import("./CalendarView.tsx"));
 
@@ -184,7 +185,7 @@ function Loaded({
     void go("base", { workspaceId, baseId: base.id }, { search, replace: true });
   }, [settled, address.view, address.row, view.id, go, workspaceId, base.id]);
 
-  const all = rows.data?.pages.flatMap((page) => page.rows) ?? [];
+  const all = useMemo(() => rows.data?.pages.flatMap((page) => page.rows) ?? [], [rows.data]);
   // A linked base owns no rows: until its view is counted, it has no number to show.
   const count =
     (view.type === "chart" ? totals.data?.total : ownData ? undefined : rows.data?.pages[0]?.total) ??
@@ -333,6 +334,7 @@ function Loaded({
     relationTargets: base.relationTargets,
     onOpen: (row) => open({ view: view.id, row: row.id }),
     onSave: (row, propId, value) => void saveRow(row, { props: { [propId]: value } }),
+    onMove: (row, { position, ...patch }) => void saveRow(row, patch, position),
     onNewRow: addRow,
     onEditProperty: edit,
     name: viewName(view, (type) => t(`view.type.${type}`)),
@@ -619,7 +621,9 @@ function Loaded({
       ) : (
         <>
           {view.type === "board" ? (
-            <BoardView {...viewProps} />
+            <Suspense fallback={<ScreenLoading />}>
+              <BoardView key={view.id} {...viewProps} />
+            </Suspense>
           ) : view.type === "list" ? (
             <ListView {...viewProps} />
           ) : view.type === "gallery" ? (

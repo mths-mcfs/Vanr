@@ -1,21 +1,32 @@
-// The four ways a view shows rows. The grid edits cells in place and opens a row from its title; the
-// board needs a group and moves a card to another column by dragging it (or by its own control); the
-// list shows up to four properties and a gallery card two, or six when large. With a group, each one
-// shows a section per group with its count and a new row that starts in that group when it can.
+// The ways a view shows rows as they are. The grid edits cells in place, opens a row from its title and
+// mounts only the rows near the screen; the list shows up to four properties and a gallery card two, or
+// six when large. With a group, each one shows a section per group with its count and a new row that
+// starts in that group when it can. The board, which moves cards, is in BoardView.tsx.
+
+import {
+  type ColumnDef,
+  type HeaderContext,
+  metaHelper,
+  type CellContext as TableCellContext,
+  tableFeatures,
+  useTable,
+} from "@tanstack/react-table";
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import type { BasePropDef, BaseRelationTarget, BaseRow, BaseTable, BaseView } from "@vanr/contract";
 import { Button, Icon } from "@vanr/ui";
 import { Maximize2, Plus } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { CellEditor, CellValue } from "./cells.tsx";
 import {
   type CellContext,
   cellText,
+  columnWidth,
   groupable,
-  groupKeyOf,
   groupRows,
   isComputed,
   isTabular,
+  type Move,
   optionColor,
   optionName,
   titleOf,
@@ -32,6 +43,7 @@ export type ViewProps = {
   relationTargets: readonly BaseRelationTarget[];
   onOpen: (row: BaseRow) => void;
   onSave: (row: BaseRow, propId: string, value: unknown) => void;
+  onMove: (row: BaseRow, move: Move) => void;
   onNewRow: (props?: Record<string, unknown>) => void;
   /** The grid's column headers open their property. */
   onEditProperty: (def: BasePropDef) => void;
@@ -39,7 +51,7 @@ export type ViewProps = {
   name: string;
 };
 
-type Group = {
+export type Group = {
   key: string | null;
   label: string;
   rows: BaseRow[];
@@ -48,7 +60,11 @@ type Group = {
 };
 
 /** The view's groups, or one group of every row when it has none. */
-function useGroups(props: ViewProps): { def: BasePropDef | undefined; groups: Group[]; every: Group[] } {
+export function useGroups(props: ViewProps): {
+  def: BasePropDef | undefined;
+  groups: Group[];
+  every: Group[];
+} {
   const t = useMessages("files");
   const def = props.table.defs.find((each) => each.id === props.view.config.groupBy?.prop);
   if (def === undefined) {
@@ -112,77 +128,201 @@ const clearOnDelete =
     save(def.type === "checkbox" ? false : null);
   };
 
+const features = tableFeatures({ tableMeta: metaHelper<ViewProps>() });
+type Column = ColumnDef<typeof features, BaseRow>;
+
+/** One cell. The same component for every column, so a change of columns never drops what is being typed. */
+function GridCell({ table, column, row: { original: row } }: TableCellContext<typeof features, BaseRow>) {
+  const t = useMessages("files");
+  const props = table.options.meta;
+  const def = props?.table.defs.find((each) => each.id === column.id);
+  if (props === undefined || def === undefined) return null;
+  const title = titleOf(props.table, row);
+  const save = (value: unknown) => props.onSave(row, def.id, value);
+  const editor = <CellEditor {...props} def={def} row={row} rowTitle={title} onSave={save} />;
+  return (
+    <td className={isTabular(def) ? "bases__num" : undefined} onKeyDown={clearOnDelete(def, save)}>
+      {def.id === props.table.titlePropId ? (
+        <div className="bases__title-cell">
+          {editor}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Icon icon={Maximize2} />}
+            aria-label={t("row.open", { title: title === "" ? t("row.untitled") : title })}
+            onClick={() => props.onOpen(row)}
+          />
+        </div>
+      ) : (
+        editor
+      )}
+    </td>
+  );
+}
+
+function GridHead({ table, column }: HeaderContext<typeof features, BaseRow>) {
+  const t = useMessages("files");
+  const props = table.options.meta;
+  const def = props?.table.defs.find((each) => each.id === column.id);
+  if (props === undefined || def === undefined) return null;
+  return (
+    <th scope="col" className={isTabular(def) ? "bases__num" : undefined}>
+      <button
+        type="button"
+        className="bases__header"
+        aria-label={t("property.editNamed", { name: def.name })}
+        onClick={() => props.onEditProperty(def)}
+      >
+        {def.name}
+      </button>
+    </th>
+  );
+}
+
+/** The space between two rows, the same the stylesheet puts there (`border-spacing`). */
+const ROW_GAP = 2;
+/** A row's height until it is measured. */
+const ROW_HEIGHT = 38;
+/** Rows kept ready on each side of the screen, so Tab and a quick scroll find them there. */
+const OVERSCAN = 8;
+
+/** What scrolls a base: the page itself. */
+const scroller = () => document.getElementById("content");
+
+type Line = { key: string; group: Group; row: BaseRow | null };
+
+/**
+ * The lines of the grid that are mounted: the ones near the screen, and the one being edited (with its
+ * neighbors, for Tab), which stays however far the person scrolls, so a draft is never lost. Without a
+ * layout to measure, every line is mounted.
+ */
+function useMountedLines(lines: Line[]) {
+  const head = useRef<HTMLTableSectionElement>(null);
+  const [virtual] = useState(() => (scroller()?.clientHeight ?? 0) > 0);
+  const [margin, setMargin] = useState(0);
+  const focused = useRef<string | null>(null);
+  const virtualizer = useVirtualizer<HTMLElement, HTMLTableRowElement>({
+    enabled: virtual,
+    count: lines.length,
+    getScrollElement: scroller,
+    getItemKey: (index) => lines[index]?.key ?? index,
+    estimateSize: () => ROW_HEIGHT,
+    gap: ROW_GAP,
+    overscan: OVERSCAN,
+    scrollMargin: margin,
+    rangeExtractor: (range) => {
+      const near = defaultRangeExtractor(range);
+      const kept = lines.findIndex((line) => line.key === focused.current);
+      if (kept < 0) return near;
+      const around = [kept - 1, kept, kept + 1].filter((index) => index >= 0 && index < lines.length);
+      return [...new Set([...near, ...around])].sort((a, b) => a - b);
+    },
+  });
+  // What sits above the rows (the header, the filters) pushes them down within the page.
+  useLayoutEffect(() => {
+    const [box, top] = [scroller(), head.current];
+    if (!virtual || box === null || top === null) return;
+    const next =
+      top.getBoundingClientRect().bottom - box.getBoundingClientRect().top + box.scrollTop + ROW_GAP;
+    if (Math.abs(next - margin) >= 1) setMargin(next);
+  });
+  const mounted = virtual
+    ? virtualizer.getVirtualItems().map((item) => item.index)
+    : lines.map((_, index) => index);
+  /** The height of the lines from one index up to another, which are not mounted. */
+  const skipped = (from: number, to: number) => {
+    const [first, last] = [virtualizer.measurementsCache[from], virtualizer.measurementsCache[to - 1]];
+    return first === undefined || last === undefined ? 0 : last.end - first.start;
+  };
+  return { head, mounted, skipped, measure: virtual ? virtualizer.measureElement : undefined, focused };
+}
+
 export function TableView(props: ViewProps) {
   const t = useMessages("files");
-  const { table, view } = props;
-  const columns = viewColumns(table, view.config);
+  const { table: base, view, rows } = props;
+  const defs = useMemo(() => viewColumns(base, view.config), [base, view.config]);
+  const columns = useMemo(
+    () => defs.map((def): Column => ({ id: def.id, header: GridHead, cell: GridCell })),
+    [defs],
+  );
+  const table = useTable({ features, columns, data: rows, getRowId: (row) => row.id, meta: props });
   const { def: grouped, groups } = useGroups(props);
-  const row = (each: BaseRow) => {
-    const title = titleOf(table, each);
+  const lines = groups.flatMap((group): Line[] => [
+    ...(grouped === undefined ? [] : [{ key: `group:${group.key ?? ""}`, group, row: null }]),
+    ...group.rows.map((row) => ({ key: row.id, group, row })),
+  ]);
+  const { head, mounted, skipped, measure, focused } = useMountedLines(lines);
+
+  const line = (index: number) => {
+    const { key, group, row } = lines[index] as Line;
     return (
-      <tr key={each.id}>
-        {columns.map((def) => {
-          const save = (value: unknown) => props.onSave(each, def.id, value);
-          const editor = <CellEditor {...props} def={def} row={each} rowTitle={title} onSave={save} />;
-          return (
-            <td
-              key={def.id}
-              className={isTabular(def) ? "bases__num" : undefined}
-              onKeyDown={clearOnDelete(def, save)}
-            >
-              {def.id === table.titlePropId ? (
-                <div className="bases__title-cell">
-                  {editor}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon={<Icon icon={Maximize2} />}
-                    aria-label={t("row.open", { title: title === "" ? t("row.untitled") : title })}
-                    onClick={() => props.onOpen(each)}
-                  />
-                </div>
-              ) : (
-                editor
-              )}
-            </td>
-          );
-        })}
+      <tr
+        key={key}
+        ref={measure}
+        data-index={index}
+        aria-rowindex={index + 2}
+        onFocus={() => {
+          focused.current = key;
+        }}
+      >
+        {row === null ? (
+          <th scope="rowgroup" colSpan={defs.length}>
+            <GroupHead group={group} onNewRow={props.onNewRow} />
+          </th>
+        ) : (
+          table
+            .getRow(row.id)
+            .getAllCells()
+            .map((cell) => <table.FlexRender key={cell.id} cell={cell} />)
+        )}
       </tr>
     );
   };
+  /** The room of the lines from one index up to another, which are not mounted. */
+  const gap = (from: number, to: number) => (
+    // biome-ignore lint/a11y/noAriaHiddenOnFocusable: an empty row, with nothing to focus.
+    <tr key={`gap:${from}`} className="bases__gap" aria-hidden="true">
+      <td colSpan={defs.length} style={{ height: skipped(from, to) }} />
+    </tr>
+  );
+  // One body per group. A line never changes body while it is mounted: it would start over, without its draft.
+  const bodies: { group: Group; children: ReactNode[] }[] = [];
+  let next = 0;
+  for (const index of mounted) {
+    const { group } = lines[index] as Line;
+    let body = bodies.at(-1);
+    if (body?.group !== group) {
+      body = { group, children: [] };
+      bodies.push(body);
+    }
+    if (index > next) body.children.push(gap(next, index));
+    body.children.push(line(index));
+    next = index + 1;
+  }
+  if (next < lines.length) bodies.at(-1)?.children.push(gap(next, lines.length));
+
   return (
     <div className="bases__scroll">
-      <table className="bases__grid" aria-label={props.name}>
-        <thead>
-          <tr>
-            {columns.map((def) => (
-              <th key={def.id} scope="col" className={isTabular(def) ? "bases__num" : undefined}>
-                <button
-                  type="button"
-                  className="bases__header"
-                  aria-label={t("property.editNamed", { name: def.name })}
-                  onClick={() => props.onEditProperty(def)}
-                >
-                  {def.name}
-                </button>
-              </th>
-            ))}
-          </tr>
+      <table className="bases__grid" aria-label={props.name} aria-rowcount={lines.length + 1}>
+        <colgroup>
+          {defs.map((def) => (
+            <col key={def.id} style={{ width: `${columnWidth(def, def.id === base.titlePropId)}rem` }} />
+          ))}
+        </colgroup>
+        <thead ref={head}>
+          {table.getHeaderGroups().map((group) => (
+            <tr key={group.id} aria-rowindex={1}>
+              {group.headers.map((header) => (
+                <table.FlexRender key={header.id} header={header} />
+              ))}
+            </tr>
+          ))}
         </thead>
-        {grouped === undefined ? (
-          <tbody>{props.rows.map(row)}</tbody>
-        ) : (
-          groups.map((group) => (
-            <tbody key={group.key ?? "none"} aria-label={group.label}>
-              <tr>
-                <th scope="rowgroup" colSpan={columns.length}>
-                  <GroupHead group={group} onNewRow={props.onNewRow} />
-                </th>
-              </tr>
-              {group.rows.map(row)}
-            </tbody>
-          ))
-        )}
+        {bodies.map(({ group, children }) => (
+          <tbody key={group.key ?? "none"} {...(grouped !== undefined && { "aria-label": group.label })}>
+            {children}
+          </tbody>
+        ))}
       </table>
       {grouped === undefined && (
         <Button size="sm" variant="ghost" icon={<Icon icon={Plus} />} onClick={() => props.onNewRow()}>
@@ -193,7 +333,7 @@ export function TableView(props: ViewProps) {
   );
 }
 
-function Card({ props, row, shown }: { props: ViewProps; row: BaseRow; shown: BasePropDef[] }) {
+export function Card({ props, row, shown }: { props: ViewProps; row: BaseRow; shown: BasePropDef[] }) {
   const t = useMessages("files");
   const title = titleOf(props.table, row);
   return (
@@ -213,7 +353,7 @@ function Card({ props, row, shown }: { props: ViewProps; row: BaseRow; shown: Ba
   );
 }
 
-const others = (props: ViewProps) =>
+export const others = (props: ViewProps) =>
   viewColumns(props.table, props.view.config).filter((def) => def.id !== props.table.titlePropId);
 
 /** List and gallery: the same rows as items or cards, one section per group when there are groups. */
@@ -276,82 +416,4 @@ export function ListView(props: ViewProps) {
 export function GalleryView(props: ViewProps) {
   const shown = others(props).slice(0, props.view.config.cardSize === "large" ? 6 : 2);
   return <Items props={props} className="bases__gallery" itemClass="bases__card" shown={shown} />;
-}
-
-export function BoardView(props: ViewProps) {
-  const t = useMessages("files");
-  const { table, rows } = props;
-  const [dragging, setDragging] = useState<string | null>(null);
-  const { def, groups, every } = useGroups(props);
-  if (def === undefined) return <p className="page__muted">{t("board.needsGroup")}</p>;
-  const movable = groupable(def);
-  const shown = others(props)
-    .filter((each) => each.id !== def.id)
-    .slice(0, 3);
-  const move = (row: BaseRow, key: string | null) => {
-    const value = valueForGroup(def, key);
-    if (value !== undefined && groupKeyOf(def, row) !== key) props.onSave(row, def.id, value);
-  };
-  return (
-    <section className="bases__board" aria-label={props.name}>
-      {groups.map((group) => (
-        <section
-          key={group.key ?? "none"}
-          className="bases__column"
-          aria-label={group.label}
-          data-color={group.color}
-          onDragOver={(event) => {
-            if (movable && dragging !== null) event.preventDefault();
-          }}
-          onDrop={(event) => {
-            event.preventDefault();
-            const row = rows.find((each) => each.id === dragging);
-            setDragging(null);
-            if (row !== undefined) move(row, group.key);
-          }}
-        >
-          <h3 className="bases__column-title">
-            {group.label} <span className="files__meta">{group.rows.length}</span>
-          </h3>
-          <ul className="bases__cards">
-            {group.rows.map((row) => (
-              <li
-                key={row.id}
-                className="bases__card"
-                draggable={movable}
-                onDragStart={() => setDragging(row.id)}
-                onDragEnd={() => setDragging(null)}
-              >
-                <Card props={props} row={row} shown={shown} />
-                {movable && (
-                  <select
-                    className="bases__select bases__card-move"
-                    aria-label={t("board.move", { title: titleOf(table, row) || t("row.untitled") })}
-                    value={group.key ?? ""}
-                    onChange={(event) => move(row, event.target.value === "" ? null : event.target.value)}
-                  >
-                    {every.map((each) => (
-                      <option key={each.key ?? "none"} value={each.key ?? ""}>
-                        {each.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </li>
-            ))}
-          </ul>
-          {movable && (
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<Icon icon={Plus} />}
-              onClick={() => props.onNewRow(group.newProps)}
-            >
-              {t("row.new")}
-            </Button>
-          )}
-        </section>
-      ))}
-    </section>
-  );
 }

@@ -12,6 +12,7 @@ import type {
   BaseView,
   BaseViewConfig,
 } from "@vanr/contract";
+import { keyBetween } from "@vanr/engine/bases/position";
 import { filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
 import { previewFormula } from "@vanr/engine/formula";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
@@ -67,6 +68,25 @@ export const isTabular = (def: BasePropDef) => {
     ((def.type === "formula" || def.type === "rollup") && (result === "number" || result === "date"))
   );
 };
+
+/**
+ * The width of a grid column, in rem, by its type and its name. The grid mounts only some of its rows, so
+ * a width that followed their content would change as the person scrolls.
+ */
+export function columnWidth(def: BasePropDef, isTitle: boolean): number {
+  const byType: Partial<Record<BasePropDef["type"], number>> = {
+    checkbox: 7,
+    number: 8,
+    date: def.withTime === true ? 14 : 10,
+    text: isTitle ? 20 : 14,
+    multi_select: 14,
+    person: 14,
+    relation: 14,
+    file: 14,
+    url: 14,
+  };
+  return Math.max(byType[def.type] ?? 11, Math.min(def.name.length * 0.55 + 2, 20));
+}
 
 /** The cell's raw value: its prop, the computed value of a formula or rollup, or a system column. */
 export function rawCell(def: BasePropDef, row: BaseRow): unknown {
@@ -391,6 +411,60 @@ export function valueForGroup(def: BasePropDef, key: string | null): unknown {
     default:
       return undefined;
   }
+}
+
+/** The order rows are left in, as the server keeps it (by bytes, not by language). */
+export const byPosition = (a: BaseRow, b: BaseRow) =>
+  a.position === b.position ? (a.id < b.id ? -1 : 1) : a.position < b.position ? -1 : 1;
+
+/** A card that moved: the cell it changed, and the card it goes after (or before), with its new place. */
+export type Move = {
+  props?: Record<string, unknown>;
+  afterId?: string;
+  beforeId?: string;
+  position?: string;
+};
+
+/** The place between two cards; `position` is a guess to show until the server's own answer. */
+export function moveBetween(previous: BaseRow | undefined, next: BaseRow | undefined): Move {
+  if (previous === undefined) {
+    return next === undefined ? {} : { beforeId: next.id, position: keyBetween(null, next.position) };
+  }
+  const tied = next !== undefined && previous.position >= next.position;
+  return {
+    afterId: previous.id,
+    position: tied ? previous.position : keyBetween(previous.position, next?.position ?? null),
+  };
+}
+
+/** The cards of each column of a board, in order, by the row's id. */
+export type Places = readonly (readonly string[])[];
+export type Arrow = "up" | "down" | "left" | "right";
+
+/** The places with one card put at an index of a column; the same ones when it is there already. */
+export function placeCard(places: Places, id: string, column: number, index: number): Places {
+  const at = Math.min(Math.max(index, 0), (places[column] ?? []).filter((each) => each !== id).length);
+  if (places[column]?.[at] === id) return places;
+  return places.map((ids, each) => {
+    const rest = ids.filter((other) => other !== id);
+    return each === column ? rest.toSpliced(at, 0, id) : rest;
+  });
+}
+
+/** The places after one arrow: up and down within the column, left and right to the one beside it. */
+export function stepCard(
+  places: Places,
+  id: string,
+  arrow: Arrow,
+  can: { across: boolean; within: boolean },
+): Places {
+  const column = places.findIndex((ids) => ids.includes(id));
+  const index = places[column]?.indexOf(id) ?? -1;
+  if (arrow === "up" || arrow === "down") {
+    return can.within ? placeCard(places, id, column, index + (arrow === "up" ? -1 : 1)) : places;
+  }
+  const beside = column + (arrow === "left" ? -1 : 1);
+  return can.across && places[beside] !== undefined ? placeCard(places, id, beside, index) : places;
 }
 
 /** A view's name; one saved without a name (a base's first view) goes by its type. */

@@ -362,6 +362,8 @@ export default {
   "formula.noSample": "No row yet to try it on.",
   "formula.properties": "Properties",
   "formula.functions": "Functions",
+  "formula.property": "Property",
+  "formula.function": "Function",
   "formula.type.number": "number",
   "formula.type.text": "text",
   "formula.type.boolean": "yes or no",
@@ -426,6 +428,22 @@ export default {
   "board.checked": "Checked",
   "board.unchecked": "Not checked",
   "board.move": "Move {title} to",
+  "board.grip": "Reorder {title}",
+  "board.help":
+    "Press Space to pick the card up, the arrows to move it within its column or to the one beside it, Space to put it down and Escape to put it back.",
+  "board.helpWithin":
+    "Press Space to pick the card up, the up and down arrows to move it, Space to put it down and Escape to put it back.",
+  "board.helpSorted":
+    "Press Space to pick the card up, the left and right arrows to change its column, Space to put it down and Escape to put it back.",
+  "board.held": "{title} picked up from {group}, {n} of {total}.",
+  "board.heldSorted": "{title} picked up from {group}.",
+  "board.at": "{title}: {group}, {n} of {total}.",
+  "board.atSorted": "{title}: {group}.",
+  "board.dropped": "{title} put down in {group}, {n} of {total}.",
+  "board.droppedSorted": "{title} put down in {group}.",
+  "board.putBack": "{title} is back where it was.",
+  "board.sorted":
+    "This view is sorted, so the sort places the cards in each column. Dragging one only changes its {prop}.",
 
   "chart.kind": "Draw as",
   "chart.kind.column": "Columns",

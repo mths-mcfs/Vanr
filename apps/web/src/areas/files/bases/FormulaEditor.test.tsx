@@ -1,0 +1,170 @@
+// The formula editor: what completes at the cursor and what it writes, where an error is underlined, and a
+// sheet of its own made only of Vanr's tokens.
+import { describe, expect, test } from "bun:test";
+import { CompletionContext, currentCompletions, startCompletion } from "@codemirror/autocomplete";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import type { BasePropDef } from "@vanr/contract";
+import { readStyles } from "../../../../../../packages/ui/test/tokens.ts";
+import { newServer, renderApp } from "../../../../test/app.tsx";
+import { formulaView, writeFormula } from "../../../../test/formula.ts";
+import { completeFormula, diagnosticsOf, FORMULA_THEME } from "./FormulaEditor.tsx";
+import { previewOf } from "./model.ts";
+
+const defs: BasePropDef[] = [
+  { id: "hours", name: "Hours", type: "number" },
+  { id: "quoted", name: 'The "big" one', type: "number" },
+];
+const labels = { property: "Property", function: "Function" };
+
+/** The completions where the text has a "|". */
+function at(text: string, explicit = false) {
+  const pos = text.indexOf("|");
+  const state = EditorState.create({ doc: text.replace("|", ""), selection: { anchor: pos } });
+  return { state, result: completeFormula(new CompletionContext(state, pos, explicit), defs, labels) };
+}
+const names = (text: string, explicit?: boolean) => at(text, explicit).result?.options.map((o) => o.label);
+
+/** The text (with "|" at the cursor) after a completion is taken. */
+function taken(text: string, label: string) {
+  const { state, result } = at(text);
+  const option = result?.options.find((each) => each.label === label);
+  if (option === undefined || result == null) throw new Error(`${label} is not offered`);
+  const view = new EditorView({ state });
+  if (typeof option.apply === "function") option.apply(view, option, result.from, state.selection.main.head);
+  else {
+    const insert = option.apply ?? label;
+    view.dispatch({
+      changes: { from: result.from, to: state.selection.main.head, insert },
+      selection: { anchor: result.from + insert.length },
+    });
+  }
+  const { head } = view.state.selection.main;
+  const after = `${view.state.sliceDoc(0, head)}|${view.state.sliceDoc(head)}`;
+  view.destroy();
+  return after;
+}
+
+describe("completion", () => {
+  test("a word offers the properties and every function", () => {
+    expect(names("ro|")).toEqual(expect.arrayContaining(["Hours", 'The "big" one', "round", "if"]));
+    expect(taken("ro|", "round")).toBe("round(|");
+    expect(taken("1 + Ho|", "Hours")).toBe('1 + prop("Hours")|');
+  });
+
+  test('inside prop("…") only the properties, and the reference is written whole', () => {
+    expect(names('prop("|')).toEqual(["Hours", 'The "big" one']);
+    expect(taken('prop("Ho|', "Hours")).toBe('prop("Hours")|');
+    expect(taken('2 * prop("Ho|") + 1', "Hours")).toBe('2 * prop("Hours")| + 1');
+    expect(taken("prop( 'Ho|", "Hours")).toBe('prop("Hours")|');
+    expect(taken('prop("The|', 'The "big" one')).toBe('prop("The \\"big\\" one")|');
+  });
+
+  test("after a dot only functions; in another text or a comment, nothing", () => {
+    expect(names('prop("Hours").ro|')).toContain("round");
+    expect(names('prop("Hours").ro|')).not.toContain("Hours");
+    for (const text of ['"Ho|', 'concat("Ho|', "/* Ho|", "1 // Ho|"])
+      expect(names(text, true)).toBeUndefined();
+  });
+
+  test("an empty place offers nothing until it is asked", () => {
+    expect(names("1 + |")).toBeUndefined();
+    expect(names("1 + |", true)).toContain("Hours");
+    expect(names("# Ho|")).toContain("Hours");
+  });
+});
+
+describe("the marks of errors", () => {
+  const marked = (text: string) => {
+    const preview = previewOf(text, defs, null, { now: 0, names: () => "", locale: "en" });
+    if (preview.kind !== "errors") throw new Error("no error");
+    return diagnosticsOf(
+      text.length,
+      preview.errors.map(({ at, code }) => ({ at, message: code })),
+    ).map(({ from, to, message }) => [text.slice(from, to), message]);
+  };
+
+  test("fall on what the engine points at", () => {
+    expect(marked('1 + prop("Nope")')).toEqual([['"Nope"', "unknown_prop"]]);
+    expect(marked("1 + # 2")).toEqual([["#", "unexpected_char"]]);
+    expect(marked('concat("a')).toEqual([['"a', "unterminated_string"]]);
+  });
+
+  test("an error at the end takes the last character, and an empty formula has none", () => {
+    expect(marked("(1 + 2")).toEqual([["2", "expected"]]);
+    expect(marked("")).toEqual([]);
+    expect(diagnosticsOf(3, [{ at: [9, 20], message: "x" }])).toMatchObject([{ from: 2, to: 3 }]);
+  });
+});
+
+describe("in the property's dialog", () => {
+  async function openFormula() {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    if (tasks === undefined) throw new Error("no seeded base");
+    const path = `/workspace/workspace_birchwood/bases/${tasks.id}`;
+    const app = await renderApp({ path, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "New property" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New property" }));
+    await app.user.type(dialog.getByRole("textbox", { name: /Name/ }), "Double");
+    await app.user.selectOptions(dialog.getByRole("combobox", { name: "Type" }), "Formula");
+    const formula = await dialog.findByRole("textbox", { name: "Formula" });
+    return { app, tasks, dialog, formula };
+  }
+  const underlined = () =>
+    [...document.querySelectorAll(".cm-lintRange-error")].map((each) => each.textContent);
+
+  test("an error is underlined in place, goes once it is fixed, and the formula is saved", async () => {
+    const { app, tasks, dialog, formula } = await openFormula();
+    await writeFormula(formula, 'prop("Nope") * 2');
+    await dialog.findByText("There is no property named Nope.");
+    expect(underlined()).toEqual(['"Nope"']);
+    await writeFormula(formula, "");
+    await app.user.click(dialog.getByText("Properties"));
+    await app.user.click(dialog.getByRole("button", { name: "Hours" }));
+    expect(formulaView(formula).state.doc.toString()).toBe('prop("Hours")');
+    await dialog.findByText("On the first row: 2");
+    expect(underlined()).toEqual([]);
+    await app.user.click(dialog.getByRole("button", { name: "Save property" }));
+    await waitFor(() =>
+      expect(tasks.table.defs.at(-1)).toMatchObject({
+        name: "Double",
+        formula: { expression: 'prop("Hours")' },
+      }),
+    );
+  });
+
+  test("Escape closes the completions first, and the dialog after", async () => {
+    const { app, formula } = await openFormula();
+    const view = formulaView(formula);
+    await writeFormula(formula, "ro");
+    act(() => view.focus());
+    act(() => void startCompletion(view));
+    await waitFor(() => expect(currentCompletions(view.state).length).toBeGreaterThan(0));
+    await app.user.keyboard("{Escape}");
+    expect(currentCompletions(view.state)).toHaveLength(0);
+    expect(screen.queryByRole("dialog") === null).toBe(false);
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+  });
+});
+
+test("the sheet CodeMirror gets names only tokens", () => {
+  const rules = (spec: object): [string, string][] =>
+    Object.entries(spec).flatMap(([key, value]) =>
+      typeof value === "object" ? rules(value) : [[key, String(value)] as [string, string]],
+    );
+  const all = rules(FORMULA_THEME);
+  expect(all.length).toBeGreaterThan(20);
+  const styled = /color|background|font(Family|Size|Weight)|lineHeight|^border|shadow|textDecoration/i;
+  const free = new Set(["transparent", "none"]);
+  expect(
+    all.filter(([key, value]) => styled.test(key) && !value.includes("var(--vr-") && !free.has(value)),
+  ).toEqual([]);
+  const tokens = readStyles("tokens.css");
+  const named = all.flatMap(([, value]) => [...value.matchAll(/var\((--vr-[a-z0-9-]+)\)/g)].map((m) => m[1]));
+  expect(named.filter((name) => !tokens.includes(`${name}:`))).toEqual([]);
+  expect(all.filter(([, value]) => /#[0-9a-f]{3}|\b(rgb|hsl|okl)|decision/i.test(value))).toEqual([]);
+  expect(all.filter(([key]) => /^(animation|transition)/.test(key))).toEqual([]);
+});

@@ -6,6 +6,7 @@ import { QUERY_RETRIES } from "@vanr/client/react";
 import type { BasePropDef, BaseViewConfig, BaseViewType } from "@vanr/contract";
 import { EXAMPLE_PASSWORD } from "../../../../dev/fake-server.ts";
 import { type App, newServer, renderApp } from "../../../../test/app.tsx";
+import { writeFormula } from "../../../../test/formula.ts";
 import { type KeyValueStore, memoryStore } from "../../../platform/storage.ts";
 import { shiftDay } from "./model.ts";
 
@@ -173,7 +174,7 @@ describe("a chart", () => {
     expect(bodies("createBaseTableQuery")).toMatchObject([{ limit: 1 }]);
     const dialog = within(await screen.findByRole("dialog"));
     await app.user.selectOptions(dialog.getByRole("combobox", { name: "Type" }), "Formula");
-    await app.user.type(dialog.getByRole("textbox", { name: "Formula" }), "1+2");
+    await writeFormula(await dialog.findByRole("textbox", { name: "Formula" }), "1+2");
     expect(await dialog.findByText("On the first row: 3")).toBeDefined();
   });
 

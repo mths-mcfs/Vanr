@@ -1,0 +1,137 @@
+// The grid of a long base: only the rows near the screen are mounted, whatever is being typed stays, and
+// the table still says how long it is. The test gives the page a height, as a browser would.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import type { BaseViewConfig } from "@vanr/contract";
+import { newServer, renderApp } from "../../../../test/app.tsx";
+
+const ana = { type: "person", id: "usr_ana" } as const;
+const SCREEN = 900;
+const ROW = 40;
+
+const heights = ["clientHeight", "offsetHeight"] as const;
+const rect = HTMLElement.prototype.getBoundingClientRect;
+const original = heights.map((name) => Object.getOwnPropertyDescriptor(HTMLElement.prototype, name));
+beforeAll(() => {
+  for (const name of heights)
+    Object.defineProperty(HTMLElement.prototype, name, {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.id === "content" ? SCREEN : this.tagName === "TR" ? ROW : 0;
+      },
+    });
+  // The table starts at the top of the page, and goes up as the page scrolls.
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.tagName !== "THEAD") return rect.call(this);
+    return new DOMRect(0, -(document.getElementById("content")?.scrollTop ?? 0), 0, 0);
+  };
+});
+afterAll(() => {
+  HTMLElement.prototype.getBoundingClientRect = rect;
+  for (const [index, name] of heights.entries()) {
+    const was = original[index];
+    if (was === undefined) Reflect.deleteProperty(HTMLElement.prototype, name);
+    else Object.defineProperty(HTMLElement.prototype, name, was);
+  }
+});
+
+/** Tasks with `count` rows ("Row 0"…), opened on its grid. */
+async function openGrid(count: number, config: BaseViewConfig = {}) {
+  const server = newServer();
+  const tasks = server.bases.bases[0];
+  const view = tasks?.views[0];
+  if (tasks === undefined || view === undefined) throw new Error("no seeded base");
+  view.config = config;
+  tasks.rows = [];
+  for (let n = 0; n < count; n++)
+    server.bases.row(
+      tasks,
+      { [tasks.table.titlePropId]: `Row ${n}`, status: n % 2 === 0 ? "todo" : "done", hours: n },
+      ana,
+    );
+  const path = `/workspace/workspace_birchwood/bases/${tasks.id}`;
+  const app = await renderApp({ path, signedInAs: "usr_ana", server });
+  const grid = await screen.findByRole("table", { name: "Grid" });
+  const scroll = async (top: number) => {
+    const page = document.getElementById("content") as HTMLElement;
+    await act(async () => {
+      page.scrollTop = top;
+      page.dispatchEvent(new Event("scroll"));
+    });
+  };
+  const mounted = () => grid.querySelectorAll("tr").length;
+  const title = (n: number) =>
+    within(grid).queryByRole("textbox", { name: `Name of Row ${n}` }) as HTMLInputElement | null;
+  /** The row in the middle of what is mounted near the screen. */
+  const middle = () => {
+    const near = [...grid.querySelectorAll("tr[data-index]")].map((row) =>
+      Number(row.getAttribute("data-index")),
+    );
+    return near[Math.floor(near.length / 2)] ?? -1;
+  };
+  return { app, server, tasks, grid, scroll, mounted, title, middle };
+}
+
+describe("a long grid", () => {
+  test("500 rows mount fewer than 80 lines, at the top, in the middle and at the end", async () => {
+    const { app, grid, scroll, mounted, title, middle } = await openGrid(500);
+    for (const loaded of [200, 400]) {
+      expect(grid.getAttribute("aria-rowcount")).toBe(String(loaded + 1));
+      await app.user.click(screen.getByRole("button", { name: "Show more rows" }));
+      await waitFor(() => expect(grid.getAttribute("aria-rowcount")).not.toBe(String(loaded + 1)));
+    }
+    expect(grid.getAttribute("aria-rowcount")).toBe("501");
+    expect(mounted()).toBeLessThan(80);
+    expect(title(0)).not.toBeNull();
+    expect(title(250)).toBeNull();
+
+    await scroll(250 * (ROW + 2));
+    await waitFor(() => expect(middle()).toBeGreaterThan(200));
+    expect(title(0)).toBeNull();
+    expect(mounted()).toBeLessThan(80);
+    expect(title(middle())?.closest("tr")?.getAttribute("aria-rowindex")).toBe(String(middle() + 2));
+
+    await scroll(500 * (ROW + 2));
+    await waitFor(() => expect(title(499)).not.toBeNull());
+    expect(mounted()).toBeLessThan(80);
+    // The rows that are not mounted keep their room: 2 px between them, and around the empty row.
+    const [gap] = grid.querySelectorAll<HTMLElement>(".bases__gap td");
+    const first = Number(grid.querySelector("tr[data-index]")?.getAttribute("data-index"));
+    expect(gap?.style.height).toMatch(/^\d+px$/);
+    expect(Number.parseInt(gap?.style.height ?? "", 10)).toBeGreaterThan(first * 38);
+  });
+
+  test("a cell being typed in stays, with its text, however far the person scrolls, and then saves", async () => {
+    const { app, tasks, scroll, mounted, title, middle } = await openGrid(200);
+    const typing = title(3) as HTMLInputElement;
+    await app.user.click(typing);
+    await app.user.type(typing, " draft");
+    await scroll(150 * (ROW + 2));
+    await waitFor(() => expect(middle()).toBeGreaterThan(100));
+    expect(typing.isConnected).toBe(true);
+    expect(document.activeElement === typing).toBe(true);
+    expect(typing.value).toBe("Row 3 draft");
+    // Its neighbors stay too, so Tab goes on from it.
+    expect(title(4)).not.toBeNull();
+    expect(title(8)).toBeNull();
+    expect(mounted()).toBeLessThan(80);
+    await app.user.keyboard("{Enter}");
+    await waitFor(() => expect(tasks.rows[3]?.props[tasks.table.titlePropId]).toBe("Row 3 draft"));
+  });
+
+  test("grouped: each group is one body with its name, and a draft stays in its own", async () => {
+    const { app, grid, scroll, mounted, title } = await openGrid(200, { groupBy: { prop: "status" } });
+    const groups = () =>
+      within(grid)
+        .getAllByRole("rowgroup")
+        .flatMap((body) => body.getAttribute("aria-label") ?? []);
+    expect(groups()).toEqual(["To do"]);
+    const typing = title(2) as HTMLInputElement;
+    await app.user.click(typing);
+    await app.user.type(typing, "!");
+    await scroll(150 * (ROW + 2));
+    await waitFor(() => expect(groups()).toEqual(["To do", "Done"]));
+    expect(typing.isConnected && typing.value === "Row 2!").toBe(true);
+    expect(mounted()).toBeLessThan(80);
+  });
+});

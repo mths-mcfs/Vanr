@@ -2,6 +2,7 @@
 // and sum, worked out when a row is read), searches by title, and the version checks that give a
 // conflict. Changes announce themselves on the workspace's socket. Never part of the production build.
 import type * as T from "@vanr/contract";
+import { keyBetween } from "@vanr/engine/bases/position";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type FakeRow = Omit<T.BaseRow, "computed"> & { body: string };
@@ -125,13 +126,26 @@ export class FakeBases {
     return base;
   }
 
+  /** The key after a row, before one, or at the end, as the server works it out over the whole table. */
+  private place(base: FakeBase, at: { id?: string; afterId?: unknown; beforeId?: unknown }): string {
+    const keys = base.rows
+      .filter((each) => each.id !== at.id)
+      .map((each) => each.position)
+      .sort((a, b) => (a < b ? -1 : 1));
+    const of = (id: unknown) => base.rows.find((each) => each.id === id)?.position;
+    const [after, before] = [of(at.afterId), of(at.beforeId)];
+    if (after !== undefined) return keyBetween(after, keys.find((key) => key > after) ?? null);
+    if (before !== undefined) return keyBetween(keys.findLast((key) => key < before) ?? null, before);
+    return keyBetween(keys.at(-1) ?? null, null);
+  }
+
   row(base: FakeBase, props: Record<string, unknown>, by: T.ActorRef): FakeRow {
     const now = this.host.now().toISOString();
     const row: FakeRow = {
       id: this.nextId("dbr"),
       databaseId: base.id,
       tableId: base.table.id,
-      position: String(base.rows.length).padStart(4, "0"),
+      position: this.place(base, {}),
       props,
       createdAt: now,
       createdBy: by,
@@ -292,7 +306,8 @@ export class FakeBases {
   private kept(base: FakeBase, params: Record<string, unknown>): FakeRow[] {
     const search = text(params.search)?.toLowerCase();
     const view = base.views.find((each) => each.id === params.viewId);
-    return base.rows.filter((stored) => {
+    const ordered = base.rows.toSorted((a, b) => (a.position < b.position ? -1 : 1));
+    return ordered.filter((stored) => {
       const row = { ...stored, props: this.cells(base, stored) };
       const title = row.props[base.table.titlePropId];
       const found =
@@ -438,6 +453,11 @@ export class FakeBases {
         if (params.parentVersion !== undefined && params.parentVersion !== row.version) {
           return fail(409, "base.row_conflict", "Changed first");
         }
+        const neighbor = params.afterId ?? params.beforeId;
+        if (neighbor !== undefined && !base.rows.some((each) => each.id === neighbor)) {
+          return fail(400, "base.bad_position", "Neighbor row not found");
+        }
+        if (neighbor !== undefined) row.position = this.place(base, { ...params, id: row.id });
         row.props = { ...row.props, ...(record(params.props) ?? {}) };
         if (typeof params.body === "string") {
           row.body = params.body;
