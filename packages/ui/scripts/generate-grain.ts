@@ -24,8 +24,7 @@ const TILES: Tile[] = [
   { name: "float-dark", seed: 29, shade: [0, 0, 0, 15], light: [255, 255, 255, 11] },
 ];
 
-/** mulberry32: the same seed always gives the same numbers in [0, 1). */
-function random(seed: number): () => number {
+function mulberry32(seed: number): () => number {
   let state = seed;
   return () => {
     state = (state + 0x6d2b79f5) | 0;
@@ -37,15 +36,14 @@ function random(seed: number): () => number {
 
 /** PNG scanlines: each row is a filter byte (0, none) and its RGBA pixels. */
 function scanlines({ seed, shade, light }: Tile): Uint8Array {
-  const next = random(seed);
+  const next = mulberry32(seed);
   const stride = 1 + TILE_SIZE * 4;
   const out = new Uint8Array(stride * TILE_SIZE);
   for (let y = 0; y < TILE_SIZE; y++) {
     for (let x = 0; x < TILE_SIZE; x++) {
-      // The difference of two draws is centered on zero: most pixels barely change, few stand out.
-      const value = next() - next();
-      const [red, green, blue, alpha] = value > 0 ? light : shade;
-      out.set([red, green, blue, Math.floor(Math.abs(value) * alpha)], y * stride + 1 + x * 4);
+      const centered = next() - next();
+      const [red, green, blue, alpha] = centered > 0 ? light : shade;
+      out.set([red, green, blue, Math.floor(Math.abs(centered) * alpha)], y * stride + 1 + x * 4);
     }
   }
   return out;

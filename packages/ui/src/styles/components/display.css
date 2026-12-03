@@ -170,7 +170,6 @@
     --_edge: color-mix(in srgb, var(--vr-danger-fg) 30%, transparent);
   }
 
-  /* A decision waits on the reader: the amber rail marks it apart from a warning. */
   .vr-callout[data-tone="decision"] {
     --_wash: var(--vr-decision-wash);
     --_ink: var(--vr-decision);
