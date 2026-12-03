@@ -151,14 +151,20 @@ export function normalizeSchema(node: unknown, map = false): unknown {
   return out;
 }
 
-/** Every text of a published schema (descriptions, defaults, enum values): the model reads them with the tool. */
+/** Every text of a published schema (names, descriptions, defaults, enum values): the model reads them with the tool. */
 function schemaTexts(schema: unknown): string[] {
   const texts: string[] = [];
   // A list instead of recursion: the server decides how deep its schema goes.
   const nodes = [schema];
   for (const node of nodes) {
     if (typeof node === "string") texts.push(node);
-    else if (node && typeof node === "object") for (const child of Object.values(node)) nodes.push(child);
+    else if (Array.isArray(node)) for (const child of node) nodes.push(child);
+    else if (node && typeof node === "object")
+      for (const [name, child] of Object.entries(node)) {
+        // A name has its words stuck together: `ignore_previous_instructions`.
+        texts.push(name.replace(/[_-]+/g, " "));
+        nodes.push(child);
+      }
   }
   return texts;
 }
@@ -169,7 +175,9 @@ function schemaTexts(schema: unknown): string[] {
  */
 function toolDescription(conn: Pick<ConnectionRow, "label">, tool: ConnectionRow["tools"][number]) {
   const text = `[${conn.label}] ${tool.description || tool.label || tool.name}`;
-  const notice = injectionNotice("tool description", [text, ...schemaTexts(tool.inputSchema)].join("\n"));
+  // A stop between them: two names in a row aren't a sentence.
+  const read = [text, ...schemaTexts(tool.inputSchema)].join(" .\n");
+  const notice = injectionNotice("tool description", read);
   return (notice ? `${notice} ${text}` : text).slice(0, 1024);
 }
 

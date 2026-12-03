@@ -241,16 +241,17 @@ const SCAN_MAX = 100 * 1024;
 const EDGE = 2_000;
 type Texts = readonly (string | null | undefined)[];
 
+/** The text, or its two ends when it is longer than `max`. */
+const ends = (text: string, max: number) =>
+  text.length > max ? `${text.slice(0, max / 2)} . . . ${text.slice(-max / 2)}` : text;
+
 function scan(rules: typeof RULES, texts: Texts): InjectionSignal[] {
-  const fields = texts.filter((t): t is string => !!t);
   // Each field is read by itself, with its own ceiling. The fields together catch orders split across them: of a
-  // long one only the two ends count there, so it can't push the others out.
-  const together = fields.map((t) =>
-    t.length > 2 * EDGE ? `${t.slice(0, EDGE)}\n. . .\n${t.slice(-EDGE)}` : t,
-  );
-  const scans = (fields.length === 1 ? fields : [together.join("\n"), ...fields]).map((t) =>
-    normalizeForScan(t.slice(0, SCAN_MAX)),
-  );
+  // long one only the two ends count there, so it can't push the others out. The ends are taken after the
+  // normalization, so invisible characters don't fill them.
+  const fields = texts.filter((t): t is string => !!t).map((t) => normalizeForScan(ends(t, SCAN_MAX)));
+  const together = fields.map((t) => ends(t, 2 * EDGE)).join(" ");
+  const scans = fields.length === 1 ? fields : [together.replace(/ +/g, " "), ...fields];
   const found: InjectionSignal[] = [];
   for (const { kind, re } of rules) {
     if (found.length >= MAX_SIGNALS) break;
