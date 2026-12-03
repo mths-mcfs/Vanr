@@ -136,14 +136,16 @@ async function team() {
   return { ana, client, workspaceId, general, key, post, support };
 }
 
-/** Runs `work` once, when the next edit opens its transaction. */
-function beforeWrite(work: () => Promise<unknown>) {
+/** Runs `work` once, when the next edit opens its transaction, and `after` as soon as it commits. */
+function beforeWrite(work: () => Promise<unknown>, after?: () => Promise<unknown>) {
   const { db } = server.deps;
   const open = db.transaction;
   db.transaction = async (...args) => {
     db.transaction = open;
     await work();
-    return open.apply(db, args) as never;
+    const out = await open.apply(db, args);
+    await after?.();
+    return out as never;
   };
 }
 
@@ -388,14 +390,12 @@ test(
     expect((await refusal(edit()))[0]).toBe(409);
     expect(await saved()).toEqual(before);
     await archive(null);
-    // Who reads in the middle of an edit that goes through sees the agent as it was.
-    let during: unknown;
-    beforeWrite(async () => {
-      during = await saved();
-    });
+    // One transaction has all of it: nothing is written before it opens, nor left for after it commits.
+    const seen: unknown[] = [];
+    const look = async () => seen.push(await saved());
+    beforeWrite(look, look);
     await edit();
-    expect(during).toEqual(before);
-    expect(await saved()).toEqual(["claude-opus-5-5", 9, "people", "New."]);
+    expect(seen).toEqual([before, ["claude-opus-5-5", 9, "people", "New."]]);
   },
   SERVER_TEST_MS,
 );
