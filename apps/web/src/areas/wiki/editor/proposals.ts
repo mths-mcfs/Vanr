@@ -52,7 +52,10 @@ function endsOf(text: string, body: string, at: number, entities?: Source["entit
     if (raw === undefined) return null;
     const said = entities?.get(raw) ?? raw.replace(/^\\(?=.)/, "");
     if (!text.startsWith(said, ends.length)) return null;
-    for (let unit = 0; unit < said.length; unit++) ends.push(next.lastIndex);
+    // One that is no entity is read as it is written.
+    const literal = said.length > 1 && said === raw ? next.lastIndex - raw.length + 1 : null;
+    for (let unit = 0; unit < said.length; unit++)
+      ends.push(literal === null ? next.lastIndex : literal + unit);
   }
   for (const { index, segment } of characters.segment(text)) {
     const till = index + segment.length;
@@ -229,6 +232,9 @@ function sayingOf(block: Node): string {
   return saying;
 }
 
+/** The most pairs of equal blocks to look at for a passage, on each change to the document. */
+const MOST_PAIRS = 200_000;
+
 /**
  * Finds a passage of the published document, its blocks `first` to `last`, in the one being edited: `at` is
  * the block its change goes after, `target` in the published one. It is `sure` on a page nobody edited, and
@@ -264,8 +270,12 @@ function finder(published: Node, live: Node) {
     // What is left of it, by where it would start: which of its blocks, whether one is surely there (as many
     // of it are as were) and whether one is the same of its equals, counted from the top.
     const left = new Map<number, { kept: number[]; known: boolean; same: boolean }>();
+    let pairs = 0;
     for (const [n, each] of passage.entries()) {
       const [before, after] = [inWas(each), inNow(each)];
+      pairs += after.length;
+      // Its first blocks tell the place well enough.
+      if (pairs > MOST_PAIRS) break;
       const order = before.indexOf(first + 1 + n);
       for (const [index, at] of after.entries()) {
         const part = left.get(at - n) ?? { kept: [], known: false, same: false };

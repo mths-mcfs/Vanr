@@ -630,8 +630,8 @@ const standsOut = async (shape: SVGGeometryElement, by: "stroke" | "fill") => {
   const painted = drawn && style.visibility === "visible";
   const svg = shape.ownerSVGElement;
   let solid = Number(style[`${by}Opacity`]) === 1;
-  // What a group is drawn with, all in it is.
-  for (let each: Element | null = shape; each && svg?.contains(each); each = each.parentElement)
+  // What a group, or anything the drawing is in, is drawn with, all in it is.
+  for (let each: Element | null = shape; each; each = each.parentElement)
     solid &&= Number(getComputedStyle(each).opacity) === 1;
   // No outline, or one that can be seen through, stands out from nothing.
   if (!/^rgb\(/.test(color) || !painted || !solid) return 1;
