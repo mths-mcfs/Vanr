@@ -15,9 +15,11 @@
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.81",
+    "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
     "@vanr/contract": "workspace:*",
     "@vanr/engine": "workspace:*",
     "@vanr/product": "workspace:*",
+    "quickjs-emscripten-core": "0.32.0",
     "zod": "4.6.7"
   }
 }

@@ -29,6 +29,8 @@ import {
   type BlockedLoad,
   type BrowserActResult,
   type BrowserInspectResult,
+  CODE_EVAL_FEATURE,
+  type CodeEvalResult,
   type ExecResult,
   type ListResult,
   type OpArgs,
@@ -421,6 +423,46 @@ const executeCode = defineStored(
   }),
 );
 
+function codeEvalText(r: CodeEvalResult): string {
+  const parts: string[] = [];
+  if (r.timedOut) parts.push("error: the code ran out of time and was stopped");
+  else if (r.error !== null) parts.push(`error: ${clip(r.error, STDERR_MAX)}`);
+  else parts.push(`result: ${clip(r.result ?? "", STDERR_MAX)}`);
+  if (r.output) parts.push(`console:\n${clip(r.output, STDOUT_MAX)}`);
+  if (r.truncated) parts.push("(output truncated on the runner)");
+  return parts.join("\n");
+}
+
+const codeEval = define(
+  lent({
+    name: "code_eval",
+    description:
+      "Evaluate JavaScript in an isolated interpreter on your runner: exact math, dates, parsing, transforming data you put in the code. It has no files, network, packages or secrets. Returns the value of the last expression and what console.log printed.",
+    // It reaches nothing outside the interpreter: a computation, not a command.
+    effect: "K0",
+    input: z.object({
+      code: z.string().min(1).max(100_000),
+      timeoutSeconds: z.number().int().min(1).max(30).default(10),
+    }),
+    async run(ctx, input, runner) {
+      if (!runner.access.tools.commands) throw new ToolInputError(EXPLAIN.exec_disabled as string);
+      if (!ctx.deps.runners.has(runner.id, CODE_EVAL_FEATURE))
+        throw new ToolInputError(
+          "Your runner's version can't evaluate code. Tell the person; it needs a newer version of the runner.",
+        );
+      const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? input.timeoutSeconds;
+      const timeoutSeconds = Math.min(input.timeoutSeconds, limit);
+      const { data } = await onRunner<"code.eval", CodeEvalResult>(
+        ctx,
+        "code.eval",
+        { code: input.code, timeoutSeconds },
+        { timeoutMs: (timeoutSeconds + 15) * 1000, runner },
+      );
+      return { content: codeEvalText(data), isError: data.timedOut || data.error !== null };
+    },
+  }),
+);
+
 /** The agent's runner is still the one checked before a wait. */
 async function sameRunner(ctx: ToolContext, before: RunnerRow): Promise<RunnerRow> {
   const now = await runnerOf(ctx);
@@ -792,6 +834,7 @@ const requestSecret = defineStored(
 
 const ENVIRONMENT_TOOLS: readonly ToolDef<unknown>[] = [
   executeCode,
+  codeEval,
   readFile,
   writeFile,
   listFiles,

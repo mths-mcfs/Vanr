@@ -394,6 +394,7 @@ describe("runner tools in a private draft", () => {
         environment_status: {},
         read_file: { path: "/work/carla-exit.txt" },
         list_files: { path: "/work" },
+        code_eval: { code: "6 * 7" },
       };
       expect([...DRAFT_ALLOWED].filter((name) => !(name in inputs))).toEqual([]);
       // The allowed tools, run in the draft, change no row anywhere. A first pass outside the draft does the

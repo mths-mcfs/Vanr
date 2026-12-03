@@ -13,6 +13,7 @@ import {
   type AgentRef,
   BROWSER_GUARD_FEATURE,
   type CliStates,
+  CODE_EVAL_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
   JOB_DENY_FEATURE,
@@ -44,7 +45,7 @@ import {
 import { Harnesses } from "./harness";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
-import { execOp, listOp, type OpContext, readOp, writeOp } from "./ops";
+import { codeEvalOp, execOp, listOp, type OpContext, readOp, writeOp } from "./ops";
 import {
   assemble,
   Flows,
@@ -82,6 +83,9 @@ export interface RunnerClientOptions {
   bundlePath?: string | null;
   version?: string;
 }
+
+/** What every runner of this version does beyond the protocol; the browser's feature depends on the environment. */
+const FEATURES = [JOB_DENY_FEATURE, CODE_EVAL_FEATURE];
 
 /** A runner without an installed update asks again only after this. */
 const UPDATE_RETRY_MS = 30 * 60_000;
@@ -321,10 +325,7 @@ export class RunnerClient {
         const hello = assemble(frame, []);
         if (hello?.type !== "hello") return false;
         this.helloNeutral = true;
-        return this.write(
-          serialize(neutralHello(hello, [BROWSER_GUARD_FEATURE, JOB_DENY_FEATURE]), []),
-          frame,
-        );
+        return this.write(serialize(neutralHello(hello, [BROWSER_GUARD_FEATURE, ...FEATURES]), []), frame);
       }
       if (frame.type !== "pong") {
         this.hold(frame, masks);
@@ -456,7 +457,7 @@ export class RunnerClient {
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
         sandbox: this.sandbox.status(),
-        features: this.browser ? [BROWSER_GUARD_FEATURE, JOB_DENY_FEATURE] : [JOB_DENY_FEATURE],
+        features: this.browser ? [BROWSER_GUARD_FEATURE, ...FEATURES] : FEATURES,
       });
     };
     // Until the welcome of THIS connection the server has not proven who it is: only the welcome, a ping and a
@@ -696,6 +697,8 @@ export class RunnerClient {
     switch (op) {
       case "exec":
         return execOp(ctx, args);
+      case "code.eval":
+        return codeEvalOp(ctx, args);
       case "read":
         return readOp(ctx, args);
       case "write":

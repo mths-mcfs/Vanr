@@ -16,6 +16,7 @@ import {
 import { dirname, join } from "node:path";
 import type {
   AgentRef,
+  CodeEvalResult,
   ExecResult,
   ListResult,
   NetworkPolicyFrame,
@@ -24,6 +25,7 @@ import type {
 import { plainTerminal } from "@vanr/engine/terminal";
 import { type Access, protectedPath, RunnerError, WALK_MAX } from "./access";
 import { cliEnv, noPlanEnv } from "./cli";
+import { evaluate } from "./code-eval";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -364,6 +366,19 @@ const looksBinary = (buf: Buffer) => {
 
 /** The masks of the agent's secrets (none without an agent, or while the secrets are locked). */
 const masksOf = (ctx: OpContext) => (ctx.agent ? ctx.secrets.masks(ctx.agent) : Promise.resolve([]));
+
+export async function codeEvalOp(
+  ctx: OpContext,
+  args: { code: string; timeoutSeconds: number },
+): Promise<CodeEvalResult> {
+  ctx.access.requireTool("commands");
+  return evaluate({
+    code: args.code,
+    timeoutMs: args.timeoutSeconds * 1000,
+    masks: await masksOf(ctx),
+    signal: ctx.signal,
+  });
+}
 
 export async function readOp(ctx: OpContext, args: { path: string; maxBytes?: number }): Promise<ReadResult> {
   ctx.access.requireActive();

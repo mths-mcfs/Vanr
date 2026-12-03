@@ -14,18 +14,22 @@ import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
+import { pairFake, requests } from "./fake-runner";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { passThroughSandbox, seedAgent, toolRun } from "./tool-run";
 
 let server: RunningServer;
 const clients: RunnerClient[] = [];
 const homes: string[] = [];
+const fakes: ProtocolRunner[] = [];
 beforeAll(async () => {
   server = await startTestServer();
 }, SERVER_TEST_MS);
 afterAll(async () => {
   for (const c of clients) await c.stop();
+  for (const f of fakes) await f.close();
   await server.stop();
   for (const h of homes) rmSync(h, { recursive: true, force: true });
 }, SERVER_TEST_MS);
@@ -199,6 +203,66 @@ describe("the agent's runner", () => {
   );
 
   test(
+    "code_eval computes on the runner, stops a loop, and asks nobody, under the commands switch",
+    async () => {
+      const t = await setup();
+      const asked: ApprovalRequest[] = [];
+      // Approval required for commands: a computation that reaches nothing is not one.
+      expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
+        200,
+      );
+      const ok = await t.ask(
+        "code_eval",
+        { code: "console.log('adding'); [1, 2, 39].reduce((a, b) => a + b)" },
+        { requestApproval: approve(asked) },
+      );
+      expect(ok).toMatchObject({ result: "result: 42\nconsole:\nadding\n", isError: false });
+      expect(asked).toEqual([]);
+      const thrown = await t.ask("code_eval", { code: "null.x" });
+      expect(thrown.isError).toBe(true);
+      expect(thrown.result).toContain("error: TypeError");
+      const loop = await t.ask("code_eval", { code: "for (;;) {}", timeoutSeconds: 1 });
+      expect(loop).toMatchObject({ result: expect.stringContaining("ran out of time"), isError: true });
+
+      const calls = spyOn(server.deps.runners, "call");
+      expect(
+        (
+          await api(t.ana, "POST", `${t.ws}/runners/${t.config.runnerId}/access/reduce`, {
+            disableTool: "commands",
+          })
+        ).status,
+      ).toBe(200);
+      calls.mockClear();
+      const off = await t.ask("code_eval", { code: "1" });
+      expect(off).toMatchObject({ result: "Commands are turned off on this runner.", isError: true });
+      expect(calls).not.toHaveBeenCalled();
+      calls.mockRestore();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a runner that didn't announce code.eval gets no code_eval",
+    async () => {
+      const t = await setup();
+      const legacy = await pairFake(server, t.ana, t.workspaceId, { open: fakes });
+      expect(
+        (
+          await api(t.ana, "PUT", `${t.ws}/agents/${t.lia.id}/environment/target`, {
+            runnerId: legacy.runnerId,
+          })
+        ).status,
+      ).toBe(200);
+      const command = await t.ask("execute_code", { command: "echo x" }, { requestApproval: approve([]) });
+      expect(command.isError).toBe(false);
+      const out = await t.ask("code_eval", { code: "1" });
+      expect(out).toMatchObject({ result: expect.stringContaining("can't evaluate code"), isError: true });
+      expect(requests(legacy.runner, "code.eval")).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a secret request: the card carries the key, the person delivers it sealed and the command gets it",
     async () => {
       const t = await setup();
@@ -262,6 +326,8 @@ describe("the agent's runner", () => {
       expect(used.result).toContain("matches");
       expect(used.result).toContain("[secret:API_TOKEN]");
       expect(used.result).not.toContain(value);
+      const evaluated = await t.ask("code_eval", { code: `console.log("${value}"); "${value}"` });
+      expect(evaluated.result).toBe("result: [secret:API_TOKEN]\nconsole:\n[secret:API_TOKEN]\n");
 
       // Declining another request; a file as the target. A lowercase name fails at the boundary.
       const second = (

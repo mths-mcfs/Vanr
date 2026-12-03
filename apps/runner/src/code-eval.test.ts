@@ -1,0 +1,207 @@
+import { afterAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CODE_EVAL_FEATURE,
+  type RunnerFrame,
+  runnerFrame,
+  type ServerFrame,
+} from "@vanr/engine/runner-protocol";
+import { Access } from "./access";
+import { BUNDLE_NAME, bundleRunner } from "./bundle";
+import { writeConfig } from "./config";
+import { codeEvalOp, type OpContext } from "./ops";
+import { defaultPolicyContext, sandboxOff } from "./sandbox";
+import type { SecretStore } from "./secrets";
+
+const dir = mkdtempSync(join(tmpdir(), "runner-code-eval-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const SECRET = "tok-SECRET-9931";
+
+function ctx(over: { commands?: boolean; paused?: boolean; signal?: AbortSignal } = {}): OpContext {
+  const tools = { claude: false, codex: false, commands: over.commands ?? true, browser: false };
+  return {
+    access: new Access(() => ({
+      access: { folders: [], tools },
+      workDir: join(dir, "ws"),
+      paused: over.paused ?? false,
+    })),
+    secrets: { masks: async () => [[SECRET, "[secret:S]"]] } as unknown as SecretStore,
+    sandbox: sandboxOff(),
+    policy: defaultPolicyContext(join(dir, "home")),
+    agent: { id: "agt_0000000012345678", handle: "lia" },
+    signal: over.signal ?? new AbortController().signal,
+  };
+}
+const run = (code: string, timeoutSeconds = 10) => codeEvalOp(ctx(), { code, timeoutSeconds });
+
+test("returns the last expression, a promise's value and what went to the console", async () => {
+  expect(await run("console.log('a', { b: 1 }); const x = 6; x * 7")).toMatchObject({
+    result: "42",
+    output: 'a {\n  "b": 1\n}\n',
+    error: null,
+    truncated: false,
+    timedOut: false,
+  });
+  expect((await run("(async () => { await null; return [1, 'two'] })()")).result).toBe('[\n  1,\n  "two"\n]');
+  expect((await run("2n ** 70n")).result).toBe("1180591620717411303424");
+  expect((await run("undefined")).result).toBe("undefined");
+});
+
+test("a failure of the code is its error, with the console before it", async () => {
+  const thrown = await run("console.log('before'); throw new TypeError('no good')");
+  expect(thrown).toMatchObject({ result: null, output: "before\n" });
+  expect(thrown.error).toContain("TypeError: no good");
+  expect((await run("let = ;")).error).toContain("SyntaxError");
+  expect((await run("Promise.reject(new Error('late'))")).error).toContain("Error: late");
+  expect((await run("new Promise(() => {})")).error).toContain("never settles");
+  expect((await run("throw null")).error).toBe("null");
+});
+
+test("the code reaches no file, network, process or variable of the environment", async () => {
+  process.env.CODE_EVAL_CANARY = "canary-value";
+  const { result } = await run(`[
+    "process", "require", "fetch", "Bun", "WebSocket", "XMLHttpRequest", "Deno", "std", "os", "setTimeout", "WebAssembly",
+  ].filter((name) => name in globalThis).join()`);
+  delete process.env.CODE_EVAL_CANARY;
+  expect(result).toBe("");
+  for (const module of ["fs", "node:fs", "file:///etc/hostname", "std"])
+    expect((await run(`import(${JSON.stringify(module)})`)).error).toBeTruthy();
+  expect((await run("console.log.constructor('return typeof process')()")).result).toBe("undefined");
+});
+
+test("a loop that never ends is stopped at the deadline and keeps its console, without holding the runner", async () => {
+  let ticks = 0;
+  const ticking = setInterval(() => ticks++, 20);
+  const loop = await run("console.log('in'); for (;;) { try { for (;;) {} } catch {} }", 1);
+  clearInterval(ticking);
+  expect(loop).toMatchObject({ timedOut: true, result: null, error: null, output: "in\n" });
+  expect(loop.durationMs).toBeLessThan(3000);
+  expect(ticks).toBeGreaterThan(10);
+  expect((await run("const f = () => Promise.resolve().then(f); f()", 1)).timedOut).toBe(true);
+});
+
+test("memory and stack have a ceiling, and the next evaluation is not touched", async () => {
+  expect((await run("'x'.repeat(100e6).length")).error).toContain("out of memory");
+  expect((await run("const f = () => f() + 1; f()")).error).toMatch(/stack/i);
+  // The collector runs between allocations, where QuickJS does not look at the deadline: the worker is killed.
+  const greedy = await run("const a = []; for (;;) a.push('x'.repeat(1e6) + a.length)", 1);
+  expect(greedy.timedOut || greedy.error?.includes("out of memory")).toBe(true);
+  expect(greedy.durationMs).toBeLessThan(3000);
+  expect((await run("1 + 1")).result).toBe("2");
+}, 20_000);
+
+test("a secret is masked in the console, the result and the error, also across the cut", async () => {
+  const parts = `["tok-SEC", "RET-9931"].join("")`;
+  const shown = await run(`console.log(${parts}); ${parts}`);
+  expect(shown).toMatchObject({ output: "[secret:S]\n", result: "[secret:S]" });
+  const thrown = await run(`throw new Error(${parts})`);
+  expect(thrown.error).toContain("[secret:S]");
+  expect(thrown.error).not.toContain("SECRET");
+  const long = await run(`console.log("x".repeat(199_993) + ${parts} + "y".repeat(50_000))`);
+  expect(long.truncated).toBe(true);
+  expect(long.output).toBe("x".repeat(199_993));
+});
+
+test("refused with commands off or the runner paused, and canceled by the server", async () => {
+  const args = { code: "1", timeoutSeconds: 10 };
+  await expect(codeEvalOp(ctx({ commands: false }), args)).rejects.toMatchObject({ code: "exec_disabled" });
+  await expect(codeEvalOp(ctx({ paused: true }), args)).rejects.toMatchObject({ code: "paused" });
+  const abort = new AbortController();
+  const running = codeEvalOp(ctx({ signal: abort.signal }), { code: "for (;;) {}", timeoutSeconds: 30 });
+  setTimeout(() => abort.abort(), 300);
+  await expect(running).rejects.toMatchObject({ code: "canceled" });
+  await expect(codeEvalOp(ctx({ signal: abort.signal }), args)).rejects.toMatchObject({ code: "canceled" });
+});
+
+test.each(["node", "bun"])(
+  "the emitted bundle, alone in a folder without node_modules, evaluates code under %s",
+  async (runtime) => {
+    // Outside the repo: a module or a .wasm the bundle still looked for next to it would not be found.
+    const alone = mkdtempSync(join(tmpdir(), "runner-bundle-"));
+    const bundle = join(alone, BUNDLE_NAME);
+    writeFileSync(bundle, await bundleRunner());
+    const agent = { id: "agt_0000000012345678", handle: "lia" };
+    const { promise: answer, resolve } = Promise.withResolvers<RunnerFrame[]>();
+    const answers: RunnerFrame[] = [];
+    const codes = ["console.log('hi'); [1, 2, 3].map((n) => n * 14).at(-1)", "for (;;) {}"];
+    let features: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        if (new URL(req.url).pathname === "/api/v1/runners/session")
+          return Response.json({ session: `rst_${"s".repeat(24)}`, credential: "rrt_rotated_0001" });
+        return srv.upgrade(req) ? undefined : new Response("not found", { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const frame = runnerFrame.parse(JSON.parse(String(raw)));
+          const push = (f: ServerFrame) => ws.send(JSON.stringify(f));
+          if (frame.type === "result" && answers.push(frame) === codes.length) resolve(answers);
+          if (frame.type !== "hello") return;
+          features = frame.features;
+          push({
+            type: "welcome",
+            runnerId: "rnr_0000000000000001",
+            name: "laptop",
+            heartbeatMs: 25_000,
+            storeKey: Buffer.alloc(32, 7).toString("base64"),
+            agents: [{ ...agent, name: "Lia" }],
+          });
+          // The first hello is neutral; the runner reconnects with the real one, which gets the requests.
+          if (frame.hostname === "unknown") return;
+          for (const [i, code] of codes.entries())
+            push({
+              type: "request",
+              id: `req_${i}`,
+              op: "code.eval",
+              agent,
+              stream: false,
+              args: { code, timeoutSeconds: 1 },
+            });
+        },
+      },
+    });
+    const home = join(alone, "home");
+    writeConfig(home, {
+      server: `http://127.0.0.1:${server.port}`,
+      runnerId: "rnr_0000000000000001",
+      name: "laptop",
+      token: "rrt_initial_0001",
+      workspaceId: "workspace_1",
+      workspaceName: "Workspace",
+      workDir: join(alone, "work"),
+      access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+      paused: false,
+      maxConcurrentJobs: 1,
+      jobMaxSeconds: 60,
+      sandbox: false,
+      autoUpdate: false,
+    });
+    const proc = Bun.spawn([Bun.which(runtime) ?? runtime, bundle, "start"], {
+      cwd: alone,
+      env: { PATH: process.env.PATH, HOME: alone, VANR_RUNNER_HOME: home },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const died = proc.exited.then(async (code) => {
+      throw new Error(`the bundle exited with ${code}: ${await new Response(proc.stderr).text()}`);
+    });
+    try {
+      const got = await Promise.race([answer, died]);
+      expect(features).toContain(CODE_EVAL_FEATURE);
+      const data = Object.fromEntries(got.map((f) => (f.type === "result" ? [f.id, f.ok && f.data] : [])));
+      expect(data.req_0).toMatchObject({ result: "42", output: "hi\n", error: null, timedOut: false });
+      expect(data.req_1).toMatchObject({ result: null, timedOut: true });
+    } finally {
+      died.catch(() => {});
+      proc.kill();
+      await proc.exited;
+      server.stop(true);
+      rmSync(alone, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
