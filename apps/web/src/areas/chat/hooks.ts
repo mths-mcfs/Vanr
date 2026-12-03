@@ -41,18 +41,22 @@ export function useTicker(on: boolean, ms: number): number {
 /**
  * Keeps a person who is at the end of a history there: as an answer streams, and as what stands around the
  * history takes room or gives it back. Scrolling up leaves the end, and so does opening something in the
- * history that doesn't fit: it stays where it was pressed. Scrolling back down follows again.
+ * history that doesn't fit: it stays where it was pressed. Scrolling back down follows again. `loaded` is
+ * whether the messages are drawn now: what stands in their place (loading, an error) says nothing of where
+ * the person is.
  */
 export function useFollowEnd(loaded: boolean, opensAtEnd: boolean) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const atEnd = useRef(opensAtEnd);
   const lastTop = useRef(0);
+  const placed = useRef(opensAtEnd);
   useEffect(() => {
     const [box, inner] = [scroller.current, content.current];
     if (!loaded || box === null || inner === null) return;
     const below = () => box.scrollHeight - box.scrollTop - box.clientHeight;
-    if (!opensAtEnd) atEnd.current = below() < NEAR_END_PX;
+    if (!placed.current) atEnd.current = below() < NEAR_END_PX;
+    placed.current = true;
     const follow = new ResizeObserver(() => {
       if (atEnd.current) box.scrollTop = box.scrollHeight;
     });
@@ -71,14 +75,18 @@ export function useFollowEnd(loaded: boolean, opensAtEnd: boolean) {
       follow.disconnect();
       box.removeEventListener("click", onClick);
     };
-  }, [loaded, opensAtEnd]);
-  const onScroll = useCallback((event: UIEvent<HTMLElement>) => {
-    const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
-    // Only going up leaves the end: something new below, not followed yet, does not.
-    if (scrollHeight - scrollTop - clientHeight < NEAR_END_PX) atEnd.current = true;
-    else if (scrollTop < lastTop.current) atEnd.current = false;
-    lastTop.current = scrollTop;
-  }, []);
+  }, [loaded]);
+  const onScroll = useCallback(
+    (event: UIEvent<HTMLElement>) => {
+      if (!loaded) return;
+      const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+      // Only going up leaves the end: something new below, not followed yet, does not.
+      if (scrollHeight - scrollTop - clientHeight < NEAR_END_PX) atEnd.current = true;
+      else if (scrollTop < lastTop.current) atEnd.current = false;
+      lastTop.current = scrollTop;
+    },
+    [loaded],
+  );
   return { scroller, content, atEnd, onScroll };
 }
 
