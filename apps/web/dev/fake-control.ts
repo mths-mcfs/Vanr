@@ -450,8 +450,7 @@ export class FakeControl {
       edit?: Record<string, unknown>,
     ): FilesReply => {
       const stored = approvalOf(scope, params.approvalId);
-      const view = stored === undefined ? undefined : this.view(scope, stored);
-      if (stored === undefined || view === undefined) return fail(404, "not_found", "Approval not found");
+      if (stored === undefined) return fail(404, "not_found", "Approval not found");
       if (!this.decides(scope, stored.approval.agentId))
         return fail(403, "forbidden", "Only the agent's owner decides");
       if (stored.approval.status !== "pending")
@@ -509,7 +508,7 @@ export class FakeControl {
       }
       if (decision === "approved") this.carryOut(stored, scope.user.id);
       this.announce(stored, "approval.resolved");
-      return reply(200, this.view(scope, stored));
+      return reply(200, { ...approval, decidable: false });
     };
     const toggle = (
       scope: Scope,

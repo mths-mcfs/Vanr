@@ -130,6 +130,37 @@ describe("edit and approve", () => {
   );
 });
 
+test(
+  "a person's own pending request is listed behind 300 newer ones that others decide",
+  async () => {
+    const { workspaceId, w, general, ana, beto, carla, lia } = await team();
+    const hers = await seedAgent(server, workspaceId, ana, `hers${n}`, [general]);
+    const mine = await pendingIn(workspaceId, hers.id, general, beto.user.id);
+    const later = (index: number) => new Date(mine.createdAt.getTime() + 1000 + index);
+    await server.deps.db.insert(approvals).values(
+      Array.from({ length: 300 }, (_, index) => ({
+        ...mine,
+        id: newId("apv"),
+        agentId: lia.id,
+        createdAt: later(index),
+      })),
+    );
+    const pending = async (who: Parameters<typeof call>[0]) =>
+      (await call(who, "GET", `${w}/approvals?status=pending`)).body.approvals as {
+        id: string;
+        decidable: boolean;
+        createdAt: string;
+      }[];
+    const listed = await pending(ana);
+    expect(listed.filter((approval) => approval.decidable).map((approval) => approval.id)).toEqual([mine.id]);
+    expect(listed.at(-1)?.id).toBe(mine.id);
+    expect([listed.length, new Set(listed.map((approval) => approval.id)).size]).toEqual([301, 301]);
+    // Whoever decides the newer ones gets each of them once; whoever decides none, only the newest.
+    expect([(await pending(beto)).length, (await pending(carla)).length]).toEqual([300, 300]);
+  },
+  SERVER_TEST_MS,
+);
+
 describe("counts that leave out conversations the viewer can't read", () => {
   test(
     "the agent's queued approvals",

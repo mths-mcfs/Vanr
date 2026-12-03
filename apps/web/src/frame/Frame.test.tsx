@@ -586,6 +586,29 @@ describe("the home of a workspace", () => {
     expect(calls(app, "approveApproval")).toBe(1);
   });
 
+  test("so it is to an admin who decided for an owner who left, once the request is no longer theirs to read", async () => {
+    const { app, server, names, pressAt } = await openTwoRequests();
+    const stored = server.control.approvals.find(({ approval }) => approval.id === "apr_invoices");
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    const [general] = server.state.channels;
+    if (stored === undefined || scout === undefined || general === undefined) throw new Error("not seeded");
+    scout.ownerUserId = stored.approval.ownerUserId = "usr_left";
+    server.state.channels.push({ ...general, id: "ch_secret", visibility: "private", memberIds: [] });
+    stored.approval.channelId = "ch_secret";
+    stored.approval.status = "rejected";
+    const answer = server.delay("approveApproval");
+    await pressAt(0);
+    await act(async () =>
+      server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
+    );
+    await waitFor(() => expect(names()).toEqual(["Post in #print-queue"]));
+    // Whatever leaves the page with it has left before the answer comes.
+    await app.advance(0);
+    await act(async () => answer.release());
+    expect(await screen.findByText("Someone already decided this request.")).toBeDefined();
+    await waitFor(() => expect(app.container.querySelectorAll(".home__approvals > li")).toHaveLength(1));
+  });
+
   test("a long queue shows five requests and how many more there are", async () => {
     const server = newServer();
     const [first] = server.control.approvals;
@@ -659,6 +682,38 @@ describe("the home of a workspace", () => {
 
   test("so does losing the private channel a delegated run was asked in, which the run does not name", () =>
     losePrivateChannel(null));
+
+  test("a delegated run waits for the channels to be read again, and goes with one joined meanwhile", async () => {
+    const server = newServer();
+    const [general] = server.state.channels;
+    const [run] = server.agentWork.runs;
+    if (general === undefined || run === undefined) throw new Error("not seeded");
+    const asked = () => within(activity()).queryByText(/Asked in private/) !== null;
+    const ended = { type: "run.stopped", agentId: run.agentId, runId: run.id };
+    const app = await open(HOME, { server });
+    await within(activity()).findByText(/Summarized the print queue/);
+    server.state.channels.push({ ...general, id: "ch_joined", visibility: "private" });
+    const delegated = { ...run, id: "run_delegated", channelId: null, what: "Asked in private" };
+    server.agentWork.runs.unshift(delegated);
+    const channels = server.hold("listChannels");
+    const before = calls(app, "listChannels");
+    await act(async () => server.emit("workspace_birchwood", ended));
+    await waitFor(() => expect(calls(app, "listChannels")).toBe(before + 1));
+    expect(asked()).toBe(false);
+    expect(within(activity()).getAllByRole("listitem")).toHaveLength(2);
+    await act(async () => channels.release());
+    await waitFor(() => expect(asked()).toBe(true));
+    expect(server.openSockets()[0]?.channels).toContain("ch_joined");
+    // Once shown it stays through the next reads, which ask for the channels no more.
+    const shown = calls(app, "listChannels");
+    run.what = "Summarized it again";
+    await act(async () => server.emit("workspace_birchwood", ended));
+    await within(activity()).findByText(/Summarized it again/);
+    expect([asked(), calls(app, "listChannels")]).toEqual([true, shown]);
+    server.agentWork.runs = server.agentWork.runs.filter((candidate) => candidate !== delegated);
+    await act(async () => server.dropFromChannel("usr_ana", "ch_joined"));
+    await waitFor(() => expect(asked()).toBe(false));
+  });
 
   test("without active agents the runs of archived ones stay listed, under the first steps", async () => {
     await open(HOME, {

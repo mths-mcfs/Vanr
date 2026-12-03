@@ -1,7 +1,7 @@
 // The start of a workspace: who works here, then what the month's budget, the person's decisions and the
 // running agents come to, the requests only this person can settle, and what the agents did lately. A
 // workspace that is still just its creator also gets the first steps.
-import { useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiQuery, useRealtime, useVanrClient } from "@vanr/client/react";
 import {
@@ -255,14 +255,25 @@ function HomeApproval({
   }, [unread, refetch]);
   // What a decided request says goes with the right to read it.
   const refused = settled && isApiError(error) && (error.status === 403 || error.status === 404);
+  const [revoked, setRevoked] = useState(false);
   useEffect(() => {
-    if (refused) onGone(id);
     if (!settled || realtime === null) return;
-    return onChannelLost(realtime, (lost) => lost === channelId && onGone(id));
-  }, [refused, settled, realtime, channelId, id, onGone]);
+    return onChannelLost(realtime, (lost) => lost === channelId && setRevoked(true));
+  }, [settled, realtime, channelId]);
+  // Out of sight at once, but a decision still on its way is answered to the card: it goes after that.
+  const gone = refused || revoked;
+  const mutating = useIsMutating();
+  useEffect(() => {
+    if (gone && mutating === 0) onGone(id);
+  }, [gone, mutating, id, onGone]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the status changing is what may take the focus away.
   useEffect(onChange, [current.status]);
-  return <ApprovalCard {...card} approval={current} />;
+  return (
+    <li hidden={gone}>
+      {/* Not being decidable closes the card's dialogs, which open outside of it. */}
+      <ApprovalCard {...card} approval={gone ? { ...current, decidable: false } : current} />
+    </li>
+  );
 }
 
 /** The requests this person decides. One decided while the page is open stays until they leave. */
@@ -328,18 +339,17 @@ function WaitingApprovals({ workspaceId, hideEmpty }: { workspaceId: string; hid
       ) : (
         <ul className="home__approvals" aria-labelledby="home-approvals">
           {shown.map((approval) => (
-            <li key={approval.id}>
-              <HomeApproval
-                workspaceId={workspaceId}
-                approval={approval}
-                settled={!read.includes(approval)}
-                onGone={drop}
-                onChange={keepFocus}
-                me={me}
-                directory={directory}
-                readableChannels={readable}
-              />
-            </li>
+            <HomeApproval
+              key={approval.id}
+              workspaceId={workspaceId}
+              approval={approval}
+              settled={!read.includes(approval)}
+              onGone={drop}
+              onChange={keepFocus}
+              me={me}
+              directory={directory}
+              readableChannels={readable}
+            />
           ))}
         </ul>
       )}
@@ -372,6 +382,21 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
     ...(channels.data ?? []).flatMap((channel) => (channel.visibility === "private" ? channel.id : [])),
     ...(runs.data ?? []).flatMap((run) => run.channelId ?? []),
   ]);
+  // So a delegated run shows only once the channels were read after it: the person may have just joined its own.
+  const [followedRuns, setFollowedRuns] = useState<typeof runs.data>();
+  const rows = runs.data?.filter(
+    (run) => run.channelId !== null || followedRuns?.some((followed) => followed.id === run.id),
+  );
+  const { refetch: readChannels } = channels;
+  const behind = rows?.length !== runs.data?.length && channels.dataUpdatedAt < runs.dataUpdatedAt;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each read of the runs asks again after a failure.
+  useEffect(() => {
+    if (behind) void readChannels();
+  }, [behind, runs.dataUpdatedAt, readChannels]);
+  // The followers below subscribe in this same commit, before this effect lets the rows in.
+  useEffect(() => {
+    if (!behind) setFollowedRuns(runs.data);
+  }, [behind, runs.data]);
   const realtime = useRealtime();
   const queryClient = useQueryClient();
   const client = useVanrClient();
@@ -393,7 +418,7 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
       {[...followed].map((channelId) => (
         <FollowedChannel key={channelId} channelId={channelId} />
       ))}
-      {runs.isPending ? (
+      {runs.isPending || (rows?.length === 0 && runs.data?.length !== 0) ? (
         <SectionLoading />
       ) : runs.isError ? (
         <SectionError
@@ -401,11 +426,11 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
           error={runs.error}
           onRetry={() => void runs.refetch()}
         />
-      ) : runs.data.length === 0 ? (
+      ) : rows === undefined || rows.length === 0 ? (
         <p className="page__muted">{t("home.activity.none")}</p>
       ) : (
         <ul className="home__activity" aria-labelledby="home-activity">
-          {runs.data.map((run) => (
+          {rows.map((run) => (
             <li key={run.id}>
               <button type="button" className="home__run" onClick={() => openRunPanel(run.id)}>
                 <AgentSigil agentId={run.agentId} name="" aria-hidden="true" size="sm" />
