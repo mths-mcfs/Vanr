@@ -500,25 +500,72 @@ describe("the home of a workspace", () => {
     expect(answered.map((approval) => approval.decidable)).toEqual([false, false]);
   });
 
-  test("approving one takes it off the list and the count, and the focus stays in the list", async () => {
+  /** Both of the fake server's requests are Ana's to decide; the invoices run out first. */
+  const openTwoRequests = async (agents = 3) => {
     const server = withOverview((overview) => ({
       ...overview,
+      agents,
       myApprovalQueue: server.control.approvals.filter(({ approval }) => approval.status === "pending")
         .length,
     }));
-    // The invoices are asked for by one of Ana's agents too.
     for (const { approval } of server.control.approvals) approval.agentId = "agt_scout";
     const app = await open(HOME, { server });
-    // The one that runs out first is first.
-    const listed = async () =>
-      (await within(approvals()).findAllByRole("article")).map((card) => card.getAttribute("aria-label"));
-    expect(await listed()).toEqual(["Email the October invoices", "Post in #print-queue"]);
-    const card = within(approvals()).getByRole("article", { name: "Post in #print-queue" });
-    await app.user.click(within(card).getByRole("button", { name: "Let it send" }));
-    await waitFor(async () => expect(await listed()).toEqual(["Email the October invoices"]));
+    const listed = () => within(approvals()).getAllByRole("article");
+    await waitFor(() => expect(listed()).toHaveLength(2));
+    /** Presses what approves in the card at a place of the list, whichever request that is by now. */
+    const pressAt = async (place: number) => {
+      const button = within(listed()[place] as HTMLElement).queryByRole("button", { name: /^(Let it|Send)/ });
+      if (button !== null) await app.user.click(button);
+    };
+    const names = () => listed().map((card) => card.getAttribute("aria-label"));
+    return { app, server, names, pressAt, first: listed()[0] as HTMLElement };
+  };
+  const BOTH = ["Email the October invoices", "Post in #print-queue"];
+
+  test("an approved request stays in its place with its receipt and Undo, and leaves the count", async () => {
+    const { names, pressAt, first } = await openTwoRequests();
+    expect(names()).toEqual(BOTH);
+    await pressAt(0);
+    const receipt = await within(first).findByRole("region", { name: "What the agent changed" });
+    expect(within(receipt).getByRole("button", { name: "Undo" })).toBeDefined();
+    expect(names()).toEqual(BOTH);
     await waitFor(async () => expect((await cards())[1]).toContain("1 request"));
     expect(within(sidebar()).getByRole("link", { name: "Approvals, 1 waiting" })).toBeDefined();
     expect(document.activeElement?.textContent).toBe("Pending approvals");
+  });
+
+  test("a double-click on an approval decides only that request", async () => {
+    const { app, server, pressAt } = await openTwoRequests();
+    await pressAt(0);
+    await waitFor(async () => expect((await cards())[1]).toContain("1 request"));
+    await pressAt(0);
+    expect(calls(app, "approveApproval")).toBe(1);
+    const other = server.control.approvals.find(({ approval }) => approval.id === "apr_post");
+    expect(other?.approval.status).toBe("pending");
+  });
+
+  test("the last request decided keeps its receipt in a workspace whose agents are all archived", async () => {
+    const { names, pressAt } = await openTwoRequests(0);
+    await pressAt(0);
+    await pressAt(1);
+    await waitFor(async () => expect((await cards())[1]).toContain("0 requests"));
+    expect(names()).toEqual(BOTH);
+  });
+
+  test("a decision someone else took first is said, even when the list is read before the answer", async () => {
+    const { app, server, pressAt, first } = await openTwoRequests();
+    const stored = server.control.approvals.find(({ approval }) => approval.id === "apr_invoices");
+    if (stored === undefined) throw new Error("the fake server has no invoices request");
+    stored.approval.status = "rejected";
+    const answer = server.delay("approveApproval");
+    await pressAt(0);
+    await act(async () =>
+      server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
+    );
+    await waitFor(() => expect(first.dataset.status).toBe("rejected"));
+    await act(async () => answer.release());
+    expect(await screen.findByText("Someone already decided this request.")).toBeDefined();
+    expect(calls(app, "approveApproval")).toBe(1);
   });
 
   test("a long queue shows five requests and how many more there are", async () => {
@@ -561,6 +608,36 @@ describe("the home of a workspace", () => {
       expect(within(activity()).queryByText(/Summarized the print queue/) === null).toBe(true),
     );
     await act(async () => late.release());
+  });
+
+  test("losing a private channel only a run is in drops its text, and a read on its way can't bring it back", async () => {
+    const server = newServer();
+    const [run] = server.agentWork.runs;
+    if (run === undefined) throw new Error("the fake server has no run");
+    run.channelId = "ch_private";
+    const app = await open(HOME, { server });
+    await within(activity()).findByText(/Summarized the print queue/);
+    await waitFor(() => expect(server.openSockets()[0]?.channels).toContain("ch_private"));
+    const late = server.delay("listRuns");
+    const before = calls(app, "listRuns");
+    const ended = { type: "run.stopped", agentId: run.agentId, channelId: run.channelId, runId: run.id };
+    await act(async () => server.emit("workspace_birchwood", ended));
+    await waitFor(() => expect(calls(app, "listRuns")).toBe(before + 1));
+    server.agentWork.runs = server.agentWork.runs.filter((candidate) => candidate !== run);
+    await act(async () => server.dropFromChannel("usr_ana", "ch_private"));
+    const gone = () => expect(screen.queryByText(/Summarized the print queue/) === null).toBe(true);
+    await waitFor(gone);
+    await act(async () => late.release());
+    await within(activity()).findByText(/Checked the paper stock/);
+    gone();
+  });
+
+  test("without active agents the runs of archived ones stay listed, under the first steps", async () => {
+    await open(HOME, {
+      server: withOverview((overview) => ({ ...overview, agents: 0, myApprovalQueue: 0 })),
+    });
+    expect(await screen.findByRole("heading", { level: 2, name: "First steps" })).toBeDefined();
+    await waitFor(() => expect(within(activity()).getAllByRole("button")).toHaveLength(2));
   });
 
   test("a failure in the approvals or the activity leaves the rest of the page", async () => {

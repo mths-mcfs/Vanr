@@ -12,7 +12,7 @@ import { agentsAtWork } from "../../frame/at-work.ts";
 import { useFrameLayout } from "../../frame/hooks.ts";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
-import { onChannelLost } from "../../realtime/react.tsx";
+import { onChannelLost, useChannelSubscription } from "../../realtime/react.tsx";
 import { useSession } from "../../session/react.tsx";
 import { ApprovalCard, useDirectory, useMe } from "../control/cards.ts";
 import { SectionError, SectionLoading } from "./settings/shared.tsx";
@@ -91,11 +91,9 @@ export function HomeScreen() {
           </ul>
         </section>
       )}
-      {/* Without agents nobody asks for anything and nothing runs: the first steps say what to do. */}
-      {(agentCount > 0 || myApprovalQueue > 0) && (
-        <WaitingApprovals key={workspaceId} workspaceId={workspaceId} />
-      )}
-      {agentCount > 0 && <RecentActivity workspaceId={workspaceId} />}
+      {/* Without agents the first steps say what to do: only what is left of archived ones shows. */}
+      <WaitingApprovals key={workspaceId} workspaceId={workspaceId} hideEmpty={agentCount === 0} />
+      <RecentActivity workspaceId={workspaceId} hideEmpty={agentCount === 0} />
     </div>
   );
 }
@@ -193,35 +191,47 @@ function StatusCard({
   );
 }
 
-/** The requests the server lets this person decide. The list also answers others they may only read. */
-function WaitingApprovals({ workspaceId }: { workspaceId: string }) {
+/**
+ * The requests the server lets this person decide. The list also answers others they may only read. One decided
+ * while the page is open stays in its place, as on the approvals page: its card says how it went and offers Undo,
+ * and the next request never slides under the pointer.
+ */
+function WaitingApprovals({ workspaceId, hideEmpty }: { workspaceId: string; hideEmpty: boolean }) {
   const t = useMessages("shell");
   const me = useMe(workspaceId);
   const directory = useDirectory(workspaceId);
-  const approvals = useApiQuery("listApprovals", { workspaceId, query: { status: "pending" } });
+  const approvals = useApiQuery("listApprovals", { workspaceId });
   const channels = useApiQuery("listChannels", { workspaceId });
   const readable = useMemo(
     () => new Set((channels.data ?? []).map((channel) => channel.id)),
     [channels.data],
   );
-  // The one that runs out first comes first, and a new one never pushes the others down as one is decided.
-  const waiting = useMemo(
-    () =>
-      (approvals.data ?? [])
-        .filter((approval) => approval.decidable)
-        .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt)),
-    [approvals.data],
-  );
-  const shown = waiting.slice(0, APPROVALS_SHOWN);
+  const onScreen = useRef<readonly string[]>([]);
+  const { shown, more } = useMemo(() => {
+    const mine = (approvals.data ?? []).filter((approval) => approval.decidable);
+    const kept = onScreen.current.flatMap((id) => mine.find((approval) => approval.id === id) ?? []);
+    // The one that runs out first comes first; those already on screen keep their place above it.
+    const others = mine
+      .filter((approval) => approval.status === "pending" && !kept.includes(approval))
+      .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+    const undecided = kept.filter((approval) => approval.status === "pending").length;
+    const next = others.slice(0, Math.max(0, APPROVALS_SHOWN - undecided));
+    return { shown: [...kept, ...next], more: others.length - next.length };
+  }, [approvals.data]);
+  useEffect(() => {
+    onScreen.current = shown.map((approval) => approval.id);
+  }, [shown]);
 
-  // A decided request leaves the list and takes its button with it: the focus goes to the list's heading.
+  // A decided request's card loses the button that was pressed: the focus goes to the list's heading.
   const heading = useRef<HTMLHeadingElement>(null);
   const focused = useRef<Element | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the list changing is what may take the focus away.
   useEffect(() => {
     if (focused.current?.isConnected === false && document.activeElement === document.body)
       heading.current?.focus({ preventScroll: true });
-  }, [waiting]);
+  }, [shown]);
+
+  if (hideEmpty && !approvals.isError && shown.length === 0) return null;
 
   return (
     <section
@@ -235,9 +245,9 @@ function WaitingApprovals({ workspaceId }: { workspaceId: string }) {
         <h2 className="page__heading" id="home-approvals" tabIndex={-1} ref={heading}>
           {t("home.approvals.title")}
         </h2>
-        {waiting.length > shown.length && (
+        {more > 0 && (
           <AppLink className="app-link" route="approvals" params={{ workspaceId }}>
-            {t("home.approvals.more", { count: waiting.length - shown.length })}
+            {t("home.approvals.more", { count: more })}
           </AppLink>
         )}
       </div>
@@ -270,8 +280,14 @@ function WaitingApprovals({ workspaceId }: { workspaceId: string }) {
   );
 }
 
+/** The server only tells who follows a channel that they lost it: a listed run's channel is followed. */
+function FollowedChannel({ channelId }: { channelId: string | null }) {
+  useChannelSubscription(channelId ?? undefined);
+  return null;
+}
+
 /** The latest runs of the conversations the person reads, each one opening beside the page. */
-function RecentActivity({ workspaceId }: { workspaceId: string }) {
+function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideEmpty: boolean }) {
   const t = useMessages("shell");
   const agentWords = useMessages("agents");
   const { openRunPanel } = useFrameLayout();
@@ -295,6 +311,7 @@ function RecentActivity({ workspaceId }: { workspaceId: string }) {
     });
   }, [realtime, queryClient, client, workspaceId]);
 
+  if (hideEmpty && !runs.isError && (runs.data ?? []).length === 0) return null;
   return (
     <section className="page__section" aria-labelledby="home-activity">
       <h2 className="page__heading" id="home-activity">
@@ -314,6 +331,7 @@ function RecentActivity({ workspaceId }: { workspaceId: string }) {
         <ul className="home__activity" aria-labelledby="home-activity">
           {runs.data.map((run) => (
             <li key={run.id}>
+              <FollowedChannel channelId={run.channelId} />
               <button type="button" className="home__run" onClick={() => openRunPanel(run.id)}>
                 <AgentSigil agentId={run.agentId} name="" aria-hidden="true" size="sm" />
                 <span className="home__run-text">
