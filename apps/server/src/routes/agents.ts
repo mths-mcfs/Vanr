@@ -7,6 +7,7 @@ import {
   AGENT_MOUTHS,
   type AgentAppearance,
   type AgentInbox,
+  CREDENTIAL_PROVIDERS,
   type Credential,
   can,
   type InstructionVersion,
@@ -27,7 +28,9 @@ import {
   DEFAULT_MODEL,
   findModel,
   MODELS,
+  utilityModel,
 } from "@vanr/engine/models/catalog";
+import { PRICES } from "@vanr/engine/models/prices";
 import { ANSWER_MODES } from "@vanr/engine/reply-rule";
 import { keyPreview } from "@vanr/engine/seal";
 import { HANDLE_RE } from "@vanr/engine/text";
@@ -60,7 +63,7 @@ import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, 
 import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
-import { platformKeyAvailable } from "../models";
+import { credentialProvidersOf, modelProviderOf, platformKeyAvailable } from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
 import { type Executor, executorModelOk, harnessView, withPlanOwner, withPlanOwners } from "../runners/plans";
@@ -134,6 +137,17 @@ function advisorColumns(
       advisor: asked.model,
     });
   return { advisorModel: asked.model, advisorMaxUses: asked.maxUses };
+}
+
+/** A credential only runs its own provider's models: the pair is refused here, before a run fails on it. */
+async function requireModelRuns(
+  deps: AppDeps,
+  payer: Pick<AgentRow, "workspaceId" | "credentialId">,
+  model: string,
+) {
+  const provider = await modelProviderOf(deps, payer);
+  if (provider && findModel(model)?.provider !== provider)
+    throw badRequest("The agent's credential does not run this model", { field: "model", provider });
 }
 
 const agentFields = {
@@ -317,17 +331,24 @@ const firstSentence = (text: string) => {
 };
 
 export function registerAgents(app: Hono<AppEnv>) {
-  app.get("/api/v1/models", (c) => {
-    requireUser(c);
-    const models: Model[] = MODELS.map((m) => ({
-      id: m.id,
-      label: m.label,
-      provider: "anthropic",
-      inputPricePerMillion: m.price.input,
-      outputPricePerMillion: m.price.output,
-      advisors: [...(ADVISOR_PAIRS[m.id] ?? [])],
-      available: true,
-    }));
+  app.get("/api/v1/models", async (c) => {
+    const user = requireUser(c);
+    const { db, now } = c.get("deps");
+    // Another provider's models only show to whoever has a workspace with its key: without one, they run nowhere.
+    const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
+    const models: Model[] = MODELS.flatMap((m) => {
+      const price = PRICES.at(m.id, now());
+      if (!price || !providers.has(m.provider)) return [];
+      return {
+        id: m.id,
+        label: m.label,
+        provider: m.provider,
+        inputPricePerMillion: price.input,
+        outputPricePerMillion: price.output,
+        advisors: [...(ADVISOR_PAIRS[m.id] ?? [])],
+        available: true,
+      };
+    });
     return c.json({ models, defaultModel: DEFAULT_MODEL });
   });
 
@@ -357,7 +378,12 @@ export function registerAgents(app: Hono<AppEnv>) {
     await requireMemberIds(db, me.workspaceId, [ownerUserId, ...(input.audience?.userIds ?? [])]);
     await requireCredential(db, me.workspaceId, input.credentialId);
     const channelIds = await workspaceChannelIds(db, me.workspaceId, [...new Set(input.channelIds ?? [])]);
-    const advised = advisorColumns(input.model ?? DEFAULT_MODEL, input.advisor, null);
+    const payer = { workspaceId: me.workspaceId, credentialId: input.credentialId ?? null };
+    const model =
+      input.model ??
+      utilityModel((await modelProviderOf(c.get("deps"), payer)) ?? "anthropic", DEFAULT_MODEL);
+    await requireModelRuns(c.get("deps"), payer, model);
+    const advised = advisorColumns(model, input.advisor, null);
     const id = newId("agt");
     let row: AgentRow | undefined;
     try {
@@ -371,7 +397,7 @@ export function registerAgents(app: Hono<AppEnv>) {
             handle: input.handle,
             role: input.role,
             instructions: input.instructions ?? "",
-            model: input.model ?? DEFAULT_MODEL,
+            model,
             ownerUserId,
             visibilityMode: input.audience?.mode ?? "everyone",
             audienceUserIds: input.audience?.userIds ?? [],
@@ -458,7 +484,11 @@ export function registerAgents(app: Hono<AppEnv>) {
       ...(input.audience?.userIds ?? []),
     ]);
     await requireCredential(db, me.workspaceId, input.credentialId);
-    const advised = advisorColumns(input.model ?? row.model, input.advisor, row);
+    const model = input.model ?? row.model;
+    const credentialId = input.credentialId === undefined ? row.credentialId : input.credentialId;
+    if (model !== row.model || credentialId !== row.credentialId)
+      await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model);
+    const advised = advisorColumns(model, input.advisor, row);
     // Instructions only change through the versioned writer (author, reason, undo).
     if (input.instructions !== undefined)
       await writeInstructions(db, now(), {
@@ -653,6 +683,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (input.model !== undefined) {
       const ok = remote ? executorModelOk(input.harness as Executor, input.model) : !!findModel(input.model);
       if (!ok) throw badRequest("Unknown model", { field: "model" });
+      if (!remote && input.model !== row.model) await requireModelRuns(deps, row, input.model);
     }
     const fallback = input.fallback !== undefined ? { harnessFallback: input.fallback } : {};
     const [updated] = await db
@@ -711,7 +742,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       z
         .object({
           label: z.string().trim().min(1).max(60),
-          provider: z.enum(["anthropic", "openai"]),
+          provider: z.enum(CREDENTIAL_PROVIDERS),
           apiKey,
           providerAccount: z.string().max(100).optional(),
           providerProject: z.string().max(100).optional(),

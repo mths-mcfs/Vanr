@@ -33,6 +33,8 @@ export interface TestServerOptions {
   runtime?: (port: RuntimePort) => RuntimePort;
   /** Every agent uses this provider (scripted or simulated) in place of the fake one. */
   modelProvider?: ModelProvider;
+  /** A local server in place of a provider's API (with `realModels`). */
+  modelBaseUrls?: Parameters<typeof startServer>[0]["modelBaseUrls"];
   /** The cloud environment's provider (a fake one); without it the installation has none, as without a key. */
   cloud?: ComputerProvider;
 }
@@ -75,6 +77,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Run
     assignmentVerifier: opts.assignmentVerifier,
     runtime: opts.runtime,
     modelProvider: opts.modelProvider,
+    modelBaseUrls: opts.modelBaseUrls,
     cloud: opts.cloud,
     // The runtime's sweep runs only where a test calls `tick()`.
     tickEveryMs: 0,

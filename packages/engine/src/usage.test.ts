@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { MODELS } from "./models/catalog";
-import { PRICE_TABLE, PRICES } from "./models/prices";
+import { PRICE_LIST, PRICE_TABLE, PRICES } from "./models/prices";
+import type { Usage } from "./models/types";
 import {
   type BudgetScope,
   costUsd,
@@ -55,7 +58,41 @@ describe("price per call", () => {
     expect(
       costUsd(PRICES, { model: "claude-haiku-5-5", usage: usage(100_000), at, batch: true }),
     ).toBeCloseTo(0.00525, 6);
-    expect(costUsd(PRICES, { model: "no-such-model", usage: usage(1), at })).toBe(0);
+  });
+
+  test("a model with no price is refused before the call, never charged as another or as nothing", () => {
+    const call = { model: "no-such-model", usage: usage(1), at };
+    expect(PRICES.at("no-such-model", at)).toBeNull();
+    expect(() => costUsd(PRICES, call)).toThrow("No price for the model no-such-model");
+    expect(() =>
+      estimateUsd(PRICES, { model: "no-such-model", promptBytes: 1, maxTokens: 1, at }),
+    ).toThrow("No price for the model no-such-model");
+    // The plan of whoever paired the runner pays for its own models.
+    expect(costUsd(PRICES, { ...call, keySource: "plan" })).toBe(0);
+  });
+
+  test("OpenAI, Google and OpenRouter models: the list's price, with its long tier and its dated changes", () => {
+    const million = { inputTokens: 1_000_000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 };
+    const cost = (model: string, u: Usage, when = at) => costUsd(PRICES, { model, usage: u, at: when });
+    // Over 272k the prompt pays the long tier: 4 + 15.
+    expect(cost("gpt-6.2-sol", million)).toBeCloseTo(19, 10);
+    // 200k in at 2, 50k read at 0.10, 10k written at 2.50 and 1k out at 10.
+    const cached = { inputTokens: 200_000, cachedTokens: 50_000, cacheWriteTokens: 10_000, outputTokens: 1000 };
+    expect(cost("gpt-6.2-sol", cached)).toBeCloseTo(0.4 + 0.005 + 0.025 + 0.01, 10);
+    expect(cost("gemini-4-neon", million)).toBeCloseTo(18, 10);
+    expect(cost("x-ai/grok-4.7", { ...million, inputTokens: 100_000 })).toBeCloseTo(6.2, 10);
+    expect(cost("gemini-3.8-flash", million, new Date("2026-12-31T00:00:00Z"))).toBeCloseTo(4.5, 10);
+    expect(cost("gemini-3.8-flash", million, new Date("2027-01-01T00:00:00Z"))).toBeCloseTo(9, 10);
+    expect(PRICES.at("gpt-6.2-sol", at)?.version).toBe(`gpt-6.2-sol@${PRICE_LIST}`);
+    // The list prices a free model at nothing, and matches some ids by pattern: neither is a price here.
+    for (const model of ["gemma-4-31b-it", "gpt-4o-2024-08-06", "openai:gpt-6-luna"])
+      expect(PRICES.at(model, at)).toBeNull();
+  });
+
+  test("the recorded list version is the installed one", async () => {
+    const dir = dirname(dirname(fileURLToPath(import.meta.resolve("@pydantic/genai-prices"))));
+    const { version } = await Bun.file(join(dir, "package.json")).json();
+    expect(PRICE_LIST).toBe(`genai-prices-${version}`);
   });
 
   test("the 1 h cache costs 2x the input; the 5 min one, 1.25x", () => {
@@ -155,11 +192,14 @@ describe("table versioned by date", () => {
     expect(book.at("m", new Date("2026-11-02T00:00:00Z"))?.version).toBe("m@2026-11-01");
   });
 
-  test("the last row of each model is the catalog price (the screen shows the same)", () => {
+  test("every catalog model has a price, and Claude's come from our own table", () => {
     for (const m of MODELS) {
       const p = PRICES.at(m.id, new Date("2100-01-01T00:00:00Z"));
-      expect(p && { input: p.input, output: p.output, cacheRead: p.cacheRead }).toEqual(m.price);
-      expect(PRICE_TABLE.some((r) => r.model === m.id)).toBe(true);
+      expect(p?.input).toBeGreaterThan(0);
+      expect(p?.output).toBeGreaterThan(0);
+      // The reservation counts the whole prompt as a cache write: it has to be the dearest input.
+      expect(p?.cacheWrite5m).toBeGreaterThanOrEqual(p?.input ?? Number.POSITIVE_INFINITY);
+      expect(PRICE_TABLE.some((r) => r.model === m.id)).toBe(m.provider === "anthropic");
     }
   });
 });

@@ -5,11 +5,12 @@
 // person's messages, routines and assignments run on the plan. Not even the API fallback serves another person.
 import type { AgentHarness, HarnessOption, HarnessUnavailableReason } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { DEFAULT_MODEL, MODELS } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";
 import { forbidden, HttpError } from "../http";
+import { modelProviderOf } from "../models";
 import { talkBlock } from "../runtime/route";
 import type { RunnerRow } from "./runners";
 
@@ -133,12 +134,14 @@ export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: stri
         eq(runners.pairedByUserId, viewerId),
       ),
     );
+  const provider =
+    (await modelProviderOf(deps, agent)) ?? findModel(agent.model)?.provider ?? ("anthropic" as const);
   const model: HarnessOption = {
     kind: "model",
     available: true,
     reason: null,
-    defaultModel: DEFAULT_MODEL,
-    models: MODELS.map((m) => ({
+    defaultModel: utilityModel(provider, DEFAULT_MODEL),
+    models: MODELS.filter((m) => m.provider === provider).map((m) => ({
       value: m.id,
       label: m.label,
       ...(m.recommended ? { recommended: true } : {}),

@@ -121,6 +121,15 @@ export interface AgentHarness {
   runners: { name: string; online: boolean; options: HarnessOption[]; runnerId: string }[];
 }
 
+/** Whose API a credential opens, and whose models it runs. */
+export type CredentialProvider = "anthropic" | "openai" | "google" | "openrouter";
+export const CREDENTIAL_PROVIDERS = [
+  "anthropic",
+  "openai",
+  "google",
+  "openrouter",
+] as const satisfies readonly CredentialProvider[];
+
 export interface Model {
   id: string;
   /** Advisors this model accepts (empty: no advisor). */
@@ -129,7 +138,7 @@ export interface Model {
   inputPricePerMillion: number;
   label: string;
   outputPricePerMillion: number;
-  provider: "anthropic" | "fake";
+  provider: CredentialProvider | "fake";
 }
 
 export interface TeamAgent {
@@ -161,7 +170,7 @@ export interface Credential {
   createdAt: string;
   keyPreview: string;
   label: string;
-  provider: "anthropic" | "openai";
+  provider: CredentialProvider;
   revokedAt: string | null;
 }
 

@@ -12,6 +12,7 @@
 // that land together check once.
 import type { WikiCheckFinding, WikiCheckReport } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
 import { and, asc, eq, isNull, lt } from "drizzle-orm";
@@ -88,6 +89,7 @@ async function askPair(
   const text = (p: PageRow) => stripPageTags(p.body.slice(0, PAIR_CHARS));
   const title = (p: PageRow) => p.title.replace(/[<>"]/g, "");
   const prompt = `<page title="${title(a)}">\n${text(a)}\n</page>\n\n<page title="${title(b)}">\n${text(b)}\n</page>`;
+  const modelId = utilityModel(model.provider.kind, CHECK_MODEL);
   try {
     // Each pair reserves on the workspace's month budget before it is asked.
     const out = await onWorkspaceBudget(
@@ -96,7 +98,7 @@ async function askPair(
         workspaceId,
         userId: null,
         source: "wiki",
-        model: CHECK_MODEL,
+        model: modelId,
         promptBytes: utf8Bytes(CHECK_SYSTEM) + utf8Bytes(prompt),
         maxTokens: PAIR_MAX_TOKENS,
         test: model.test,
@@ -105,7 +107,7 @@ async function askPair(
         let usage: Usage = emptyUsage();
         let value = "";
         for await (const ev of model.provider.stream({
-          model: CHECK_MODEL,
+          model: modelId,
           system: CHECK_SYSTEM,
           messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
           tools: [],

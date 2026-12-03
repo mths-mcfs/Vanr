@@ -1,0 +1,413 @@
+// OpenAI, Google and OpenRouter credentials on the real server, through the real client, with a local server in place
+// of each provider's API: what a workspace registers and picks, what an agent's turn costs to the micro and what its
+// cap refuses, and that the product's own calls stay on the workspace's key. The installation has its own Anthropic
+// and OpenAI keys all along: no call may use them.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { type Api, ApiError, createClient } from "@vanr/client";
+import type { CredentialProvider } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { PRICE_LIST } from "@vanr/engine/models/prices";
+import { and, eq } from "drizzle-orm";
+import { createMemory } from "../src/agent-memory";
+import type { RunningServer } from "../src/server";
+import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { type Person, seedWorkspace } from "./seed";
+
+const { agents, credentials, messages, runs, usageLines, usageReservations } = schema;
+
+interface Sent {
+  key: string | null;
+  // biome-ignore lint/suspicious/noExplicitAny: the API's request body, checked by the assertions
+  body: any;
+}
+const sent: Sent[] = [];
+/** What the API answers next; with nothing scripted, a short text. */
+let script: unknown[][] = [];
+
+// 100 tokens in, 1000 read from the cache, 100 written to it, 50 out.
+const usage = {
+  input_tokens: 1200,
+  input_tokens_details: { cached_tokens: 1000, cache_write_tokens: 100 },
+  output_tokens: 50,
+  total_tokens: 1250,
+};
+const ended = { type: "response.completed", response: { id: "resp", status: "completed", usage } };
+const says = (text: string) => [
+  {
+    type: "response.output_item.added",
+    output_index: 0,
+    item: { type: "message", id: "msg", role: "assistant", content: [] },
+  },
+  {
+    type: "response.content_part.added",
+    output_index: 0,
+    content_index: 0,
+    part: { type: "output_text", text: "" },
+  },
+  { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text },
+  {
+    type: "response.output_item.done",
+    output_index: 0,
+    item: { type: "message", id: "msg", role: "assistant", content: [{ type: "output_text", text }] },
+  },
+  ended,
+];
+const calls = (name: string, args: object) => {
+  const item = { type: "function_call", id: "fc", call_id: "call_0", name, arguments: JSON.stringify(args) };
+  return [
+    { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+    { type: "response.output_item.done", output_index: 0, item },
+    ended,
+  ];
+};
+
+let api: ReturnType<typeof Bun.serve>;
+let server: RunningServer;
+const serverKey = process.env.OPENAI_API_KEY;
+beforeAll(async () => {
+  process.env.OPENAI_API_KEY = "sk-installation";
+  api = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      sent.push({ key: req.headers.get("authorization"), body: await req.json() });
+      const events = script.shift() ?? says("NONE");
+      return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  server = await startTestServer({
+    realModels: true,
+    env: { ANTHROPIC_API_KEY: "sk-ant-installation" },
+    modelBaseUrls: { openai: api.url.origin },
+  });
+}, SERVER_TEST_MS);
+afterAll(async () => {
+  if (serverKey === undefined) delete process.env.OPENAI_API_KEY;
+  else process.env.OPENAI_API_KEY = serverKey;
+  api.stop(true);
+  await server?.stop();
+}, SERVER_TEST_MS);
+beforeEach(() => {
+  sent.length = 0;
+  script = [];
+});
+
+const clientOf = (who: Person): Api =>
+  createClient({
+    baseUrl: who.browser.base,
+    fetch: (url, init) => who.browser.fetch(url, init),
+  }).api;
+
+let n = 0;
+async function team() {
+  const ana = await signedIn(server, "Ana", `ana${++n}@providers.test`);
+  const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
+  const client = clientOf(ana);
+  const key = (provider: CredentialProvider, apiKey = `sk-workspace-${provider}`) =>
+    client.createCredential({ workspaceId, body: { label: provider, provider, apiKey } });
+  const post = async (body: string) => {
+    const message = await client.createChannelMessage({
+      workspaceId,
+      channelId: general,
+      body: { body, clientId: crypto.randomUUID() },
+    });
+    await settle(server);
+    const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, message.id));
+    return run;
+  };
+  return { ana, client, workspaceId, general, key, post };
+}
+
+const refusal = async (call: Promise<unknown>) => {
+  const err = await call.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  if (!(err instanceof ApiError)) throw new Error(`expected an ApiError, got ${err}`);
+  return [err.status, err.params?.field];
+};
+
+describe("credentials and models", () => {
+  test(
+    "each provider's key is registered and read back, and its models show up and run on it only",
+    async () => {
+      const { client, workspaceId, key } = await team();
+      const models = async () => (await client.listModels()).models;
+      expect(new Set((await models()).map((m) => m.provider))).toEqual(new Set(["anthropic"]));
+      for (const [provider, fallback, model] of [
+        ["openai", "gpt-6-luna", "gpt-6.2-sol"],
+        ["google", "gemini-3.8-flash", "gemini-4-neon"],
+        ["openrouter", "openai/gpt-6-luna", "x-ai/grok-4.7"],
+      ] as const) {
+        const credential = await key(provider);
+        expect(credential).toMatchObject({ provider, revokedAt: null });
+        expect((await models()).filter((m) => m.provider === provider).map((m) => m.id)).toContain(model);
+        const create = (handle: string, model?: string) =>
+          client.createAgent({
+            workspaceId,
+            body: { name: provider, handle, role: "support", credentialId: credential.id, model },
+          });
+        const agent = await create(`${provider}-a`);
+        expect(agent.model).toBe(fallback);
+        const update = (body: { model?: string; credentialId?: string | null }) =>
+          client.updateAgent({ workspaceId, agentId: agent.id, body });
+        expect((await update({ model })).model).toBe(model);
+        // Another provider's model: refused on create, on the edit and when only the key changes.
+        const claude = "claude-haiku-5-5";
+        expect(await refusal(create(`${provider}-b`, claude))).toEqual([400, "model"]);
+        expect(await refusal(update({ model: claude }))).toEqual([400, "model"]);
+        expect(await refusal(update({ credentialId: null }))).toEqual([400, "model"]);
+        expect((await update({ credentialId: null, model: claude })).model).toBe(claude);
+      }
+      expect((await client.listCredentials({ workspaceId })).map((c) => c.provider)).toEqual([
+        "openai",
+        "google",
+        "openrouter",
+      ]);
+      expect((await models()).find((m) => m.id === "gpt-6.2-sol")).toMatchObject({
+        inputPricePerMillion: 2,
+        outputPricePerMillion: 10,
+      });
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("an agent on an OpenAI key", () => {
+  test(
+    "a turn with a tool: the workspace's key, the exact cost in the ledger and the cap it decides",
+    async () => {
+      const { client, workspaceId, general, key, post } = await team();
+      const credential = await key("openai");
+      const agent = await client.createAgent({
+        workspaceId,
+        body: {
+          name: "Sol",
+          handle: "sol",
+          role: "support",
+          model: "gpt-6.2-sol",
+          credentialId: credential.id,
+          budgetPerMonthUsd: 5,
+          channelIds: [general],
+        },
+      });
+      script = [calls("react", { emoji: "👍" }), says("Noted.")];
+      const run = await post("@sol got the flour?");
+      expect([run?.status, run?.errorCode, run?.model]).toEqual(["done", null, "gpt-6.2-sol"]);
+      const { db } = server.deps;
+      const [reply] = await db
+        .select()
+        .from(messages)
+        .where(and(eq(messages.runId, run?.id ?? ""), eq(messages.authorKind, "agent")));
+      expect(reply?.body).toBe("Noted.");
+      const reactions = await db
+        .select()
+        .from(schema.emojiReactions)
+        .where(eq(schema.emojiReactions.actorId, agent.id));
+      expect(reactions.map((r) => r.reaction)).toEqual(["👍"]);
+
+      expect(sent.map((s) => [s.key, s.body.model])).toEqual([
+        ["Bearer sk-workspace-openai", "gpt-6.2-sol"],
+        ["Bearer sk-workspace-openai", "gpt-6.2-sol"],
+      ]);
+      // Every tool goes whole: this API has no search for the deferred ones, and no computer toolset.
+      const body = JSON.stringify(sent[0]?.body);
+      expect(body).toContain('"name":"react"');
+      expect(body).toContain('"name":"use_skill"');
+      expect(body).not.toContain("defer_loading");
+
+      // 100 at 2 + 1000 at 0.10 + 100 at 2.50 + 50 at 10, per million: 1050 micros a call.
+      const lines = await db.select().from(usageLines).where(eq(usageLines.agentId, agent.id));
+      expect(lines.map((l) => [l.model, l.costMicros, l.keySource, l.priceVersion])).toEqual([
+        ["gpt-6.2-sol", 1050, "workspace", `gpt-6.2-sol@${PRICE_LIST}`],
+        ["gpt-6.2-sol", 1050, "workspace", `gpt-6.2-sol@${PRICE_LIST}`],
+      ]);
+      expect(run?.costUsd).toBeCloseTo(0.0021, 10);
+
+      // The reservation is the same price's worst case: the whole output at 10 (0.16) and the prompt at 2.50.
+      const [held] = await db
+        .select()
+        .from(usageReservations)
+        .where(eq(usageReservations.workspaceId, workspaceId))
+        .orderBy(usageReservations.at);
+      const worst = (held?.estimateMicros ?? 0) / 1_000_000;
+      expect(worst).toBeGreaterThan(0.16);
+      const cap = (budgetPerMonthUsd: number) =>
+        client.updateAgent({ workspaceId, agentId: agent.id, body: { budgetPerMonthUsd } });
+      sent.length = 0;
+      // Room for the answer alone, not for the prompt: the run starts and its reservation is refused. At Haiku's
+      // price (0.008 for the same output) it would go out.
+      await cap(0.0021 + 0.161);
+      expect((await post("@sol again?"))?.errorCode).toBe("budget_exhausted");
+      // Not even the answer fits: no run starts.
+      await cap(0.0021 + 0.159);
+      expect(await post("@sol and now?")).toBeUndefined();
+      expect(sent).toEqual([]);
+      await cap(0.0021 + worst * 1.1);
+      expect((await post("@sol now it fits"))?.status).toBe("done");
+      expect(sent).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a model nobody priced, another provider's model and a blank key: no call, no charge, no other key",
+    async () => {
+      const { client, workspaceId, general, key, post } = await team();
+      const credential = await key("openai");
+      const agent = await client.createAgent({
+        workspaceId,
+        body: {
+          name: "Sol",
+          handle: "sol",
+          role: "support",
+          credentialId: credential.id,
+          channelIds: [general],
+        },
+      });
+      const { db } = server.deps;
+      const set = (model: string) => db.update(agents).set({ model }).where(eq(agents.id, agent.id));
+      await set("gpt-unpriced");
+      expect((await post("@sol hi"))?.error).toBe("unsupported_provider");
+      await set("claude-haiku-5-5");
+      expect((await post("@sol hi"))?.error).toBe("unsupported_provider");
+      await set("gpt-6-luna");
+      await db
+        .update(credentials)
+        .set({ secret: server.deps.sealer.seal("  ") })
+        .where(eq(credentials.id, credential.id));
+      expect((await post("@sol hi"))?.error).toBe("no_credential");
+      expect(sent).toEqual([]);
+      expect(await db.select().from(usageLines).where(eq(usageLines.workspaceId, workspaceId))).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("the product's own calls", () => {
+  test(
+    "on an OpenAI primary key they run its fast model, never the installation's Anthropic key",
+    async () => {
+      const { ana, client, workspaceId, general, key, post } = await team();
+      await client.updateSettings({ workspaceId, body: { primaryCredentialId: (await key("openai")).id } });
+      const { db } = server.deps;
+      const agent = await client.createAgent({
+        workspaceId,
+        body: { name: "Sol", handle: "sol", role: "support", model: "gpt-6.2-sol", channelIds: [general] },
+      });
+      /** The models asked while `work` ran, and the sources it left in the ledger. */
+      const during = async (work: () => Promise<unknown>) => {
+        sent.length = 0;
+        await db.delete(usageLines).where(eq(usageLines.workspaceId, workspaceId));
+        await work();
+        expect(sent.every((s) => s.key === "Bearer sk-workspace-openai")).toBe(true);
+        const lines = await db.select().from(usageLines).where(eq(usageLines.workspaceId, workspaceId));
+        expect(lines.map((l) => l.model)).toEqual(sent.map((s) => s.body.model));
+        expect(lines.every((l) => l.costMicros > 0)).toBe(true);
+        return sent.map((s, i) => [s.body.model, lines[i]?.source]);
+      };
+
+      // Triage: the agent answers without a mention, and this message is not for it.
+      await db
+        .update(schema.channelMemberships)
+        .set({ replyMode: "auto" })
+        .where(eq(schema.channelMemberships.memberId, agent.id));
+      expect(
+        await during(async () => {
+          script = [says("SKIP")];
+          expect(await post("good morning")).toBeUndefined();
+        }),
+      ).toEqual([["gpt-6-luna", "triage"]]);
+
+      expect(
+        await during(async () => {
+          script = [says("- Ana said good morning [1]")];
+          const recap = await client.recapChannel({ workspaceId, channelId: general, body: {} });
+          expect(recap.points).toEqual([{ text: "Ana said good morning", sources: [1] }]);
+        }),
+      ).toEqual([["gpt-6-luna", "recap"]]);
+
+      await client.createWikiPage({
+        workspaceId,
+        body: { title: "Hours", body: "We open at 8. See [[Shop]]." },
+      });
+      await client.createWikiPage({
+        workspaceId,
+        body: { title: "Shop", body: "We open at 9. See [[Hours]]." },
+      });
+      expect(
+        await during(() => ana.browser.json(`/api/v1/workspaces/${workspaceId}/wiki/checks`, "POST")),
+      ).toEqual([["gpt-6-luna", "wiki"]]);
+
+      expect(
+        await during(async () => {
+          script = [says("At 8 [1].")];
+          const answer = await client.askSearch({ workspaceId, body: { q: "open Hours" } });
+          expect(answer.blocks).toEqual([{ text: "At 8 [1].", sources: [] }]);
+        }),
+      ).toEqual([["gpt-6-luna", "search"]]);
+
+      // A new agent's draft, on a model its key can run.
+      expect(
+        await during(async () => {
+          const draft = { name: "Bea", handle: "bea", instructions: "Help.", model: "claude-opus-5-5" };
+          script = [says(JSON.stringify(draft))];
+          expect((await client.createAgentDraft({ workspaceId, body: { description: "helps" } })).model).toBe(
+            "gpt-6-luna",
+          );
+        }),
+      ).toEqual([["gpt-6-luna", "other"]]);
+
+      const { runtime } = server;
+      const [row] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      if (!row) throw new Error("no agent");
+      for (const text of ["Opens at 8.", "opens at 8."])
+        await createMemory(
+          db,
+          new Date(),
+          {
+            workspaceId,
+            agentId: agent.id,
+            scope: "agent",
+            path: null,
+            text,
+            untrustedSource: false,
+            origin: { by: null, name: null, channel: null, at: new Date().toISOString() },
+          },
+          { author: { type: "system" } },
+        );
+      expect(
+        await during(async () => {
+          script = [says('{"items":[]}')];
+          await client.createAgentMemoryConsolidation({ workspaceId, agentId: agent.id });
+          await runtime.settle();
+        }),
+      ).toEqual([["gpt-6-luna", "memory"]]);
+
+      await db
+        .update(schema.workspaces)
+        .set({ approvalReviewer: true })
+        .where(eq(schema.workspaces.id, workspaceId));
+      expect(
+        await during(async () => {
+          script = [says("ALLOW")];
+          await runtime.reviewCall({
+            agent: row,
+            channelId: general,
+            threadId: null,
+            requesterId: ana.user.id,
+            requestAt: new Date(),
+            req: {
+              tool: "email_send",
+              effect: "K2",
+              reason: "untrusted_to_external",
+              preview: { title: "Send an e-mail" },
+            },
+          });
+        }),
+      ).toEqual([["gpt-6-luna", "review"]]);
+    },
+    SERVER_TEST_MS,
+  );
+});

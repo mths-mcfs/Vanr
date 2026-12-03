@@ -7,8 +7,8 @@
 import { type AgentDraft, type BuilderResult, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_MODEL, MODELS } from "@vanr/engine/models/catalog";
-import { emptyUsage, type Usage } from "@vanr/engine/models/types";
+import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
+import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { HANDLE_RE } from "@vanr/engine/text";
 import { utf8Bytes } from "@vanr/engine/usage";
 import { asc, eq } from "drizzle-orm";
@@ -32,11 +32,17 @@ export const DESCRIPTION_MAX = 2000;
 export const DRAFTS_PER_HOUR = 20;
 
 /**
- * The models a draft may pick: Haiku for the routine work, Opus for the deep one. The catalog has more, but a
+ * The Claude models a draft may pick: Haiku for the routine work, Opus for the deep one. The catalog has more, but a
  * drafted agent only gets one of these two.
  */
 export const DRAFT_MODELS: readonly string[] = ["claude-haiku-5-5", "claude-opus-5-5"];
-const draftModels = MODELS.filter((m) => DRAFT_MODELS.includes(m.id));
+
+type ProviderKind = ModelProvider["kind"];
+/** What a draft picks from: the models of the provider that will run the agent. */
+const draftModels = (kind: ProviderKind) =>
+  MODELS.filter((m) =>
+    kind === "anthropic" || kind === "fake" ? DRAFT_MODELS.includes(m.id) : m.provider === kind,
+  );
 
 const drafted = new Map<string, number[]>();
 
@@ -64,8 +70,14 @@ const reply = z.object({
 
 type WorkspaceSkill = { id: string; name: string; description: string };
 
-function builderSystem(workspaceSkills: WorkspaceSkill[], current: AgentRow | null): string {
-  const models = draftModels.map((m) => `- ${m.id}: ${m.label}`).join("\n");
+function builderSystem(
+  workspaceSkills: WorkspaceSkill[],
+  current: AgentRow | null,
+  kind: ProviderKind,
+): string {
+  const models = draftModels(kind)
+    .map((m) => `- ${m.id}: ${m.label}`)
+    .join("\n");
   return [
     "You design AI agents for a team chat. From the person's description, draft one agent.",
     "Reply with only a JSON object, no other text:",
@@ -73,7 +85,7 @@ function builderSystem(workspaceSkills: WorkspaceSkill[], current: AgentRow | nu
       `"role": one of ${JSON.stringify(AGENT_ROLES)}, "instructions": string (the full instructions, written to the agent ` +
       'in the second person, in the language of the description, at most 4000 characters), "model": one of the ids below, ' +
       '"skills": [names from the skill list that fit], "why": string (one or two sentences on the choices, in the language of the description)}',
-    `# Models\n${models}\nPick ${DEFAULT_MODEL} unless the work needs deep reasoning.`,
+    `# Models\n${models}\nPick ${utilityModel(kind, DEFAULT_MODEL)} unless the work needs deep reasoning.`,
     workspaceSkills.length
       ? `# Skills of the team\n${workspaceSkills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}`
       : "# Skills of the team\nNone yet: return an empty list.",
@@ -122,6 +134,7 @@ export function toDraft(
     taken: Set<string>;
     current: AgentRow | null;
     testModel: boolean;
+    kind: ProviderKind;
   },
 ): AgentDraft {
   const { current } = ctx;
@@ -142,7 +155,10 @@ export function toDraft(
     handle: current ? current.handle : freeHandle(raw.handle ?? "", name, ctx.taken),
     role,
     instructions: (raw.instructions ?? "").trim().slice(0, 20_000) || current?.instructions || "",
-    model: raw.model && DRAFT_MODELS.includes(raw.model) ? raw.model : (current?.model ?? DEFAULT_MODEL),
+    model:
+      draftModels(ctx.kind).find((m) => m.id === raw.model)?.id ??
+      current?.model ??
+      utilityModel(ctx.kind, DEFAULT_MODEL),
     skillIds,
     why: (raw.why ?? "").trim().slice(0, 500),
     testModel: ctx.testModel,
@@ -196,7 +212,8 @@ export async function draftNewAgent(
   if ("error" in provider)
     throw new HttpError(503, "agent_draft.no_model", "No model is available for this workspace");
   const workspaceSkills = await workspaceSkillsOf(deps, me.workspaceId);
-  const system = builderSystem(workspaceSkills, null);
+  const system = builderSystem(workspaceSkills, null, provider.kind);
+  const model = utilityModel(provider.kind, BUILDER_MODEL);
   const viaTest = (await deps.testModelFor(me.workspaceId))({ credentialId: null, harnessKind: "model" });
   // On the workspace's month budget: out of it, 402 workspace.budget before the call.
   let text: string;
@@ -207,7 +224,7 @@ export async function draftNewAgent(
         workspaceId: me.workspaceId,
         userId: me.userId,
         source: "other",
-        model: BUILDER_MODEL,
+        model,
         promptBytes: utf8Bytes(system) + utf8Bytes(description),
         maxTokens: BUILDER_MAX_TOKENS,
         test: viaTest,
@@ -216,7 +233,7 @@ export async function draftNewAgent(
         let value = "";
         let usage: Usage = emptyUsage();
         for await (const ev of provider.stream({
-          model: BUILDER_MODEL,
+          model,
           system,
           messages: [{ role: "user", content: [{ type: "text", text: description }] }],
           tools: [],
@@ -241,6 +258,7 @@ export async function draftNewAgent(
     taken: await takenHandles(deps.db, me.workspaceId),
     current: null,
     testModel,
+    kind: provider.kind,
   });
 }
 
@@ -259,10 +277,12 @@ export async function proposeFromDescription(
     throw forbidden("Only the agent's owner changes it");
   takeDraftSlot(me.userId, deps.now());
   const workspaceSkills = await workspaceSkillsOf(deps, me.workspaceId);
+  // The agent's credential runs its model's provider, or the call below doesn't go out.
+  const kind = findModel(agent.model)?.provider ?? "anthropic";
   const res = await deps.runtime.complete({
     agent,
     initiatedBy: me.userId,
-    system: builderSystem(workspaceSkills, agent),
+    system: builderSystem(workspaceSkills, agent, kind),
     prompt: description,
     what: "Describe and build",
     maxTokens: BUILDER_MAX_TOKENS,
@@ -276,7 +296,7 @@ export async function proposeFromDescription(
   }
   const viaTest = (await deps.testModelFor(me.workspaceId))(agent);
   const { raw, testModel } = parsed(res.text, viaTest, description, agent);
-  const draft = toDraft(raw, { workspaceSkills, taken: new Set(), current: agent, testModel });
+  const draft = toDraft(raw, { workspaceSkills, taken: new Set(), current: agent, testModel, kind });
   if (draft.instructions === agent.instructions) return { draft, proposal: null };
   const [row] = await deps.db
     .insert(proposals)

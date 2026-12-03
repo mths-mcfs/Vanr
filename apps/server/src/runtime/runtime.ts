@@ -17,7 +17,7 @@ import { actionCredential, type CredentialRef } from "@vanr/engine/action-creden
 import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
-import { ADVISOR_MAX_TOKENS, advisorPairOk, DEFAULT_MODEL } from "@vanr/engine/models/catalog";
+import { ADVISOR_MAX_TOKENS, advisorPairOk, utilityModel } from "@vanr/engine/models/catalog";
 import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
 import {
@@ -198,9 +198,12 @@ const BUDGET_WARNING_RATIO = 0.8;
 /** The channel cap's warnings: one of each per month, plus the "ran out" one. */
 const CHANNEL_WARNINGS = [0.75, 0.9] as const;
 
-/** Only the workspace and the credential decide the provider (drafting an agent asks before the agent exists). */
+/**
+ * The workspace and the credential decide the provider (drafting an agent asks before the agent exists); with the
+ * agent's model, one the credential doesn't run is `unsupported_provider`.
+ */
 export type ProviderLookup = (
-  agent: Pick<AgentRow, "workspaceId" | "credentialId">,
+  agent: Pick<AgentRow, "workspaceId" | "credentialId"> & Partial<Pick<AgentRow, "model">>,
 ) => Promise<ModelProvider | ProviderUnavailable>;
 
 /** Why there is no provider for the agent; it becomes the run's `errorCode`. */
@@ -646,7 +649,9 @@ export class AgentRuntime implements RuntimePort {
       return { ok: false, code: "personal_plan", error: `${agent.name} ${PERSONAL_PLAN_TEXT}` };
     const at = this.deps.now();
     const maxTokens = input.maxTokens ?? 4000;
-    const model = input.model ?? agent.model;
+    const provider = await this.opts.providerFor(agent);
+    if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
+    const model = input.model ? utilityModel(provider.kind, input.model) : agent.model;
     const channelId = input.channelId ?? null;
     const held = await this.reserveCall({
       agent,
@@ -679,11 +684,6 @@ export class AgentRuntime implements RuntimePort {
     }
     const reservation = held.reservation;
     // From here every way out settles or releases the reservation.
-    const provider = await this.releasing(reservation, () => this.opts.providerFor(agent));
-    if ("error" in provider) {
-      await this.deps.ledger.release(reservation);
-      return { ok: false, code: "failed", error: provider.error };
-    }
     const runId = newId("run");
     await this.releasing(reservation, () =>
       db.insert(runs).values({
@@ -1522,7 +1522,7 @@ export class AgentRuntime implements RuntimePort {
       if ("error" in provider) return true;
       const held = await this.reserveCall({
         agent,
-        model: TRIAGE_MODEL,
+        model: utilityModel(provider.kind, TRIAGE_MODEL),
         channelId: channel.id,
         promptBytes: utf8Bytes(TRIAGE_SYSTEM) + utf8Bytes(prompt),
         maxTokens: TRIAGE_MAX_TOKENS,
@@ -1552,11 +1552,12 @@ export class AgentRuntime implements RuntimePort {
     reservation: Reservation,
     prompt: string,
   ): Promise<boolean | "retry"> {
+    const model = utilityModel(provider.kind, TRIAGE_MODEL);
     let usage = emptyUsage();
     let text = "";
     try {
       for await (const ev of provider.stream({
-        model: TRIAGE_MODEL,
+        model,
         system: TRIAGE_SYSTEM,
         messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
         tools: [],
@@ -1584,7 +1585,7 @@ export class AgentRuntime implements RuntimePort {
       runId: null,
       channelId: channel.id,
       source: "triage",
-      model: this.billed(TRIAGE_MODEL, at),
+      model,
       usage,
       keySource: agent.credentialId ? "workspace" : "platform",
       at,
@@ -2267,16 +2268,17 @@ export class AgentRuntime implements RuntimePort {
         cloud: live.cloud,
       });
       // The harness on the runner talks through the MCP bridge, which carries only text: without the shot, the
-      // screen is of no use there. In a draft, a question doesn't become a card in the channel (whoever didn't ask
+      // screen is of no use there. Its toolset, and the search for deferred tools, exist only in Anthropic's API. In a draft, a question doesn't become a card in the channel (whoever didn't ask
       // would read it).
+      const claudeApi = provider?.kind === "anthropic" || provider?.kind === "fake";
       const tools = offered.filter(
-        (t) => !(remote && t.builtin === COMPUTER_TOOLSET) && !(draftFor && t.name === "ask_user"),
+        (t) => !(!claudeApi && t.builtin === COMPUTER_TOOLSET) && !(draftFor && t.name === "ask_user"),
       );
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
       const specs =
-        !remote && this.deps.config.toolSearch === "auto"
-          ? withLoading(toolSpecs(tools), await pinnedTools(db, live.agent.id, this.deps.now()))
+        claudeApi && this.deps.config.toolSearch === "auto"
+          ? await withLoading(toolSpecs(tools), await pinnedTools(db, live.agent.id, this.deps.now()))
           : toolSpecs(tools);
       const history = await this.history(live);
       const toolCtx: ToolContext = {
@@ -3207,6 +3209,11 @@ export class AgentRuntime implements RuntimePort {
       `You are ${target.name} (@${target.handle}), an AI agent on ${PRODUCT.name}. ` +
       `Another agent, ${live.agent.name} (@${live.agent.handle}), is asking you for help. Answer briefly.\n\n` +
       `# Your instructions\n${target.instructions.trim() || "-"}`;
+    const provider = await this.opts.providerFor(target);
+    if ("error" in provider) {
+      await finish("failed", null);
+      return `@${target.handle} could not be reached.`;
+    }
     // The delegation spends from the delegate: without room on its cap, the model isn't even called. The spend
     // is the asking channel's, and the cap of the asking run (a routine's execution) pays too.
     const held = await this.reserveCall({
@@ -3232,12 +3239,6 @@ export class AgentRuntime implements RuntimePort {
       return `@${target.handle} is out of budget this month and can't take a delegation.`;
     }
     const reserved = held.reservation;
-    const provider = await this.releasing(reserved, () => this.opts.providerFor(target));
-    if ("error" in provider) {
-      await this.deps.ledger.release(reserved);
-      await finish("failed", null);
-      return `@${target.handle} could not be reached.`;
-    }
     const runId = newId("run");
     await this.releasing(reserved, () =>
       db.insert(runs).values({
@@ -3313,11 +3314,6 @@ export class AgentRuntime implements RuntimePort {
 
   // ---- cost ----
 
-  /** A model with no row in the price table is charged as the default one. */
-  private billed(model: string, at: Date): string {
-    return PRICES.at(model, at) ? model : DEFAULT_MODEL;
-  }
-
   /**
    * Reserves the next call's worst case on the agent's monthly cap and the extra scopes, all or none (seam 2).
    * ok: false = some cap doesn't fit: the call doesn't go out.
@@ -3342,7 +3338,7 @@ export class AgentRuntime implements RuntimePort {
       ...(req.scopes ?? []),
     ];
     let estimate = estimateUsd(PRICES, {
-      model: this.billed(req.model ?? req.agent.model, at),
+      model: req.model ?? req.agent.model,
       promptBytes: req.promptBytes,
       maxTokens: req.maxTokens,
       at,
@@ -3351,7 +3347,7 @@ export class AgentRuntime implements RuntimePort {
       estimate +=
         req.advisor.maxUses *
         estimateUsd(PRICES, {
-          model: this.billed(req.advisor.model, at),
+          model: req.advisor.model,
           // Reads the prompt and what the executor already wrote (at most its whole output).
           promptBytes: req.promptBytes + req.maxTokens,
           maxTokens: req.advisor.maxTokens,
@@ -3390,7 +3386,7 @@ export class AgentRuntime implements RuntimePort {
       channelId: call.channelId,
       assignmentId: call.assignmentId ?? null,
       source: call.source,
-      model: this.billed(call.model ?? call.agent.model, at),
+      model: call.model ?? call.agent.model,
       usage: call.usage,
       keySource: call.agent.credentialId ? "workspace" : "platform",
       at,
@@ -3522,12 +3518,10 @@ export class AgentRuntime implements RuntimePort {
     const at = this.deps.now();
     const scope = await agentBudgetScope(this.deps.db, agent);
     const spent = await this.deps.ledger.spent(scope, at);
-    const floor = estimateUsd(PRICES, {
-      model: this.billed(agent.model, at),
-      promptBytes: 0,
-      maxTokens: MAX_TOKENS,
-      at,
-    });
+    // A model with no price has no floor: its call is refused on its own, not as a budget that ran out.
+    const floor = PRICES.at(agent.model, at)
+      ? estimateUsd(PRICES, { model: agent.model, promptBytes: 0, maxTokens: MAX_TOKENS, at })
+      : 0;
     if (rejected || spent + floor > scope.limitUsd) {
       await this.notifyBudget(agent, "exhausted", spent, scope.limitUsd);
       return "exhausted";

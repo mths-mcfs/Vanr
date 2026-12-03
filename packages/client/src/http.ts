@@ -17,7 +17,7 @@ export interface TransportOptions {
   timeoutMs?: number;
   /** Extra headers on every call (a bearer token outside the browser, for instance). */
   headers?: () => Record<string, string>;
-  credentials?: RequestCredentials;
+  credentials?: RequestInit["credentials"];
   /** The clock the deadline runs on; tests pass a manual one. */
   clock?: Clock;
 }
@@ -242,7 +242,7 @@ export function createTransport(options: TransportOptions = {}): Transport {
     const target = url(filled.fixed ? `${filled.path}?${filled.fixed}` : filled.path, query);
 
     const headers: Record<string, string> = { accept: "application/json", ...options.headers?.() };
-    let body: BodyInit | undefined;
+    let body: RequestInit["body"];
     if (endpoint.send === "json") {
       headers["content-type"] = "application/json";
       body = JSON.stringify(args.body ?? {});

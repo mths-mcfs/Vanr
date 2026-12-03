@@ -1,5 +1,6 @@
 // Contract between the agent runtime and whatever generates the answers (a real model or the fake one).
 // The runtime knows only these types; each provider translates them to its own API.
+import type { CredentialProvider } from "@vanr/contract";
 
 export interface ToolSpec {
   name: string;
@@ -148,7 +149,7 @@ export type ModelEvent =
   | { type: "turn"; content: ModelContent[]; raw: unknown; stop: StopReason; usage: Usage };
 
 export interface ModelProvider {
-  readonly kind: "fake" | "anthropic";
+  readonly kind: "fake" | CredentialProvider;
   stream(req: ModelRequest): AsyncIterable<ModelEvent>;
 }
 

@@ -6,6 +6,7 @@
 // The cost goes into the ledger as `recap`, on the workspace's month budget, with a cap per person.
 import type { ActorRef, Recap, RecapPoint, RecapSource } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
@@ -170,6 +171,7 @@ export async function recapConversation(
       reason: lookup.error,
     });
   const provider = lookup;
+  const model = utilityModel(provider.kind, RECAP_MODEL);
 
   const list = rows
     .map(
@@ -186,7 +188,7 @@ export async function recapConversation(
         workspaceId: me.workspaceId,
         userId: me.userId,
         source: "recap",
-        model: RECAP_MODEL,
+        model,
         promptBytes: utf8Bytes(RECAP_SYSTEM) + utf8Bytes(prompt),
         maxTokens: RECAP_MAX_TOKENS,
         test: false,
@@ -195,7 +197,7 @@ export async function recapConversation(
         let usage: Usage = emptyUsage();
         let out = "";
         for await (const ev of provider.stream({
-          model: RECAP_MODEL,
+          model,
           system: RECAP_SYSTEM,
           messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
           tools: [],
