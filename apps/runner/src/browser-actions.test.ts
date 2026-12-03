@@ -842,18 +842,25 @@ test.skipIf(!chrome)(
         ]);
         t.off();
       }
-    // Nor is the focus on such a field taken for the focus on the editor, when a part of that one is filled.
-    sites.page("site.test", "/part", () =>
-      html(`<div id="o" contenteditable="true"><p id="p">Draft</p><section id="h"><b id="c" tabindex="0">Cap</b></section></div>
-        <script>h.attachShadow({ mode: "open" }).innerHTML = "${slot}"</script>`),
-    );
-    await open(a, sites.https("site.test", "/part"));
-    const t = tap(a, (_method, _code, pass) => pass());
-    await t.run("c.focus()");
-    expect(await failure(act(a, { action: "fill", selector: "#p", text: "new" }))).toStartWith(
-      "page_changed:",
-    );
-    expect(await t.run("[document.activeElement.id, o.textContent].join()")).toBe("c,DraftCap");
+    // Nor is the focus on such a field, or inside the component, taken for the focus on the editor, when a part of
+    // that one is filled. An inert part takes no text even with the focus on the editor.
+    for (const mode of ["open", "closed"])
+      for (const [focus, part] of ["c p", "i p", "c sub", "i sub", "o sub"].map((x) => x.split(" "))) {
+        sites.page("site.test", "/part", () =>
+          html(`<div id="o" contenteditable="true"><p id="p">Draft</p><div id="sub" tabindex="0" inert>Sub</div><section id="h"><b id="c" tabindex="0">Cap</b></section></div>
+            <script>const root = h.attachShadow({ mode: "${mode}" }); root.innerHTML = '${slot}<input id="i" value="own">';</script>`),
+        );
+        await open(a, sites.https("site.test", "/part"));
+        const t = tap(a, (_method, _code, pass) => pass());
+        await t.run(`(document.getElementById("${focus}") ?? root.lastChild).focus()`);
+        const r = await failure(act(a, { action: "fill", selector: `#${part}`, text: "new" }));
+        const now =
+          "[(root.activeElement ?? document.activeElement).id, o.textContent, root.lastChild.value]";
+        expect([mode, focus, part, r.split(":")[0], await t.run(`${now}.join()`)].join()).toBe(
+          `${mode},${focus},${part},page_changed,${focus},DraftSubCap,own`,
+        );
+        t.off();
+      }
   },
   60_000,
 );

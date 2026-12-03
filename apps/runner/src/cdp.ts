@@ -1663,33 +1663,39 @@ export class CdpBrowser implements BrowserDriver {
     return { hit, control };
   }
 
-  /** Keys and text go to the focus: if the page moved the focus into an iframe, they do not go. */
-  private async focusInPage(s: Session) {
-    const sid = this.page(s).sessionId;
+  /**
+   * The node with the focus, inside open and closed components too. Keys and text go to it: if the page moved the
+   * focus into an iframe, they do not go.
+   */
+  private async focusInPage(s: Session, at: At = this.top(s)): Promise<string | undefined> {
+    const sid = at.sessionId;
     let focused = await s.cdp.send<{ result: { objectId?: string } }>(
       "Runtime.evaluate",
       {
         expression: "document.activeElement",
-        contextId: await this.world(s),
+        contextId: await this.world(s, at),
       },
       sid,
     );
-    let inFrame = false;
+    let deepest: string | undefined;
     while (focused.result.objectId) {
+      deepest = focused.result.objectId;
       const { node } = await s.cdp.send<{
-        node: { nodeName: string; shadowRoots?: { backendNodeId: number }[] };
-      }>("DOM.describeNode", { objectId: focused.result.objectId, depth: 1, pierce: true }, sid);
-      if (/^(IFRAME|FRAME|FENCEDFRAME)$/.test(node.nodeName)) {
-        inFrame = true;
-        break;
-      }
-      const root = node.shadowRoots?.[0];
+        node: { nodeName: string; shadowRoots?: { backendNodeId: number; shadowRootType: string }[] };
+      }>("DOM.describeNode", { objectId: deepest, depth: 1, pierce: true }, sid);
+      if (/^(IFRAME|FRAME|FENCEDFRAME)$/.test(node.nodeName))
+        throw new RunnerError(
+          "not_allowed",
+          "The focus is inside an embedded frame from another page; typing there is not allowed.",
+        );
+      // What Chrome draws inside a field of its own is that field.
+      const root = node.shadowRoots?.find((r) => r.shadowRootType !== "user-agent");
       if (!root) break;
       const { object } = await s.cdp.send<{ object: { objectId: string } }>(
         "DOM.resolveNode",
         {
           backendNodeId: root.backendNodeId,
-          executionContextId: await this.world(s),
+          executionContextId: await this.world(s, at),
         },
         sid,
       );
@@ -1702,11 +1708,33 @@ export class CdpBrowser implements BrowserDriver {
         sid,
       );
     }
-    if (inFrame)
-      throw new RunnerError(
-        "not_allowed",
-        "The focus is inside an embedded frame from another page; typing there is not allowed.",
+    return deepest;
+  }
+
+  /**
+   * Whether a component inside an editor shows the element in its slot: by the document it is of that editor, by what
+   * is drawn of the component, and Chrome mixes the two. The page's scripts do not see the slot of a closed component.
+   */
+  private async slottedInEditor(s: Session, t: Target): Promise<boolean> {
+    for (let at = t.objectId; ; ) {
+      const up = await this.nodeOf(
+        s,
+        t.doc,
+        at,
+        `function () {
+          const p = this.isContentEditable && !this.matches('input, textarea, select') && this.parentElement;
+          return p && p.isContentEditable ? p : null; }`,
+        [],
       );
+      if (!up) return false;
+      const { node } = await s.cdp.send<{ node: { assignedSlot?: object } }>(
+        "DOM.describeNode",
+        { objectId: at },
+        t.doc.sessionId,
+      );
+      if (node.assignedSlot) return true;
+      at = up;
+    }
   }
 
   private async fill(s: Session, t: Target, text: string | undefined) {
@@ -1714,61 +1742,56 @@ export class CdpBrowser implements BrowserDriver {
     // A page without the focus only hears of `focus()` when the text comes, and may then move it elsewhere.
     await s.cdp.send("Page.bringToFront", {}, sid);
     this.page(s, sid);
-    // The editor an element is part of. Another one around it ends where something not editable, or a shadow root,
-    // stands between them; a field inside an editor is its own. None for what a component inside an editor shows in
-    // its slot: by the document it is of that editor, by what is drawn of the component, and Chrome mixes the two.
-    // The slot of a closed component is only known outside the page's scripts.
-    const editor = `(e) => {
-      while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable) {
-        if (e.assignedSlot) return null;
-        e = e.parentElement; }
-      return e; }`;
-    const around = `function () {
-      const p = this.isContentEditable && !this.matches('input, textarea, select') && this.parentElement;
-      return p && p.isContentEditable ? p : null; }`;
-    for (let at: string | undefined = t.objectId; at; ) {
-      const up: string | undefined = await this.nodeOf(s, t.doc, at, around, []);
-      const { node } = await s.cdp.send<{ node: { assignedSlot?: object } }>(
-        "DOM.describeNode",
-        { objectId: at },
-        sid,
-      );
-      if (up && node.assignedSlot)
-        throw new RunnerError(
-          "page_changed",
-          "The field is in a component inside another editor; nothing was cleared or typed",
-        );
-      at = up;
-    }
-    // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
-    const focused = `function () {
-      let a = document.activeElement;
-      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
-      const editor = ${editor};
-      const own = editor(this);
-      if (this.isContentEditable) return !!own && !!a && a.isContentEditable && editor(a) === own;
-      while (a && a !== this) a = a.parentElement || a.getRootNode().host;
-      return !!a; }`;
-    // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
-    const cleared = await this.call<boolean>(
+    await this.call(
       s,
       t.doc,
       t.objectId,
-      `function () { this.scrollIntoView({ block: 'center' }); this.focus();
-        if (!(${focused}).call(this)) return false;
-        if (this.isContentEditable) {
-          const own = (${editor})(this);
-          if (own.select) own.select(); else getSelection().selectAllChildren(own);
-          document.execCommand('delete'); return true; }
-        const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
-        if (d && d.set) d.set.call(this, ''); else this.value = '';
-        this.dispatchEvent(new Event('input', { bubbles: true })); return true; }`,
+      "function () { this.scrollIntoView({ block: 'center' }); this.focus(); }",
     );
-    await this.focusInPage(s);
+    // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
+    // Another editor around that one ends where something not editable, or a shadow root, stands between them; a field
+    // inside an editor is its own. Chrome may give an editor the focus that was on something in it when the tab comes to
+    // the front: an inert part still takes no text. `run` goes in the same call, if the focus is still on that node.
+    const focused = async (run = "") => {
+      const focus = await this.focusInPage(s, t.doc);
+      if (!focus) return false;
+      for (const objectId of [t.objectId, focus])
+        if (await this.slottedInEditor(s, { doc: t.doc, objectId })) return false;
+      this.page(s, sid);
+      return this.call<boolean>(
+        s,
+        t.doc,
+        t.objectId,
+        `function (focus) {
+          if (this.closest('[inert]')) return false;
+          for (let e = focus; e; e = e.getRootNode().host) if (e.getRootNode().activeElement !== e) return false;
+          const editor = (e) => {
+            while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable)
+              e = e.parentElement;
+            return e; };
+          const own = editor(this);
+          let a = focus;
+          if (!this.isContentEditable) while (a && a !== this) a = a.parentElement || a.getRootNode().host;
+          if (!a || (this.isContentEditable && !(a.isContentEditable && editor(a) === own))) return false;
+          ${run}
+          return true; }`,
+        [{ objectId: focus }],
+      );
+    };
+    // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
+    const cleared = await focused(`if (this.isContentEditable) {
+            if (own.select) own.select(); else getSelection().selectAllChildren(own);
+            document.execCommand('delete'); return true; }
+          const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
+          if (d && d.set) d.set.call(this, ''); else this.value = '';
+          this.dispatchEvent(new Event('input', { bubbles: true }));`);
     if (!cleared)
-      throw new RunnerError("page_changed", "The field did not take the focus; nothing was cleared or typed");
+      throw new RunnerError(
+        "page_changed",
+        "The field did not take the focus, or is in a component inside another editor; nothing was cleared or typed",
+      );
     if (!text) return;
-    if (!(await this.call<boolean>(s, t.doc, t.objectId, focused)))
+    if (!(await focused()))
       throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
     this.page(s, sid);
     await s.cdp.send("Input.insertText", { text }, sid);
