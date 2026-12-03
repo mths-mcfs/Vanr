@@ -1,6 +1,7 @@
 // A wiki page: its title, the properties on top and the live block editor. Editing changes the page's
 // shared draft, kept in sync with everyone on the page and saved by the server on its own; "Publish"
-// makes it a version. The header says who changed it last, the version, the lock, who is here and
+// makes it a version. A change an agent proposes stands by its passage in the text too, to accept or
+// reject there. The header says who changed it last, the version, the lock, who is here and
 // where the draft stands. Beside it, the outline, the links and who reads it.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
@@ -53,7 +54,14 @@ import {
   useWikiRefresh,
 } from "../shared.tsx";
 import { AccessDialog, accessSummary } from "./Access.tsx";
-import { Annotations, anchorFor, inPublished } from "./Annotations.tsx";
+import {
+  Annotations,
+  anchorFor,
+  inPublished,
+  ProposedChangeCard,
+  useProposed,
+  useReview,
+} from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { HistoryDialog } from "./History.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
@@ -179,6 +187,20 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     [refresh, t],
   );
   const live = useLive(workspaceId, slug, p !== undefined, onEvent);
+
+  const review = useReview(
+    { workspaceId, pageId: slug, enabled: p !== undefined },
+    ({ page: saved, applied, rejected, stale }) => {
+      // Only a change that landed made a version; a stale one is said not to have.
+      if (applied > 0)
+        toast.push({ tone: "success", title: t("proposals.decided", { version: saved.version }) });
+      if (stale > 0) toast.push({ tone: "warning", title: t("proposals.staleCount", { count: stale }) });
+      if (applied === 0 && stale === 0 && rejected > 0)
+        toast.push({ tone: "info", title: t("proposals.rejected", { count: rejected }) });
+      void refresh();
+    },
+  );
+  const proposed = useProposed(review, p?.body ?? "");
 
   const pages = tree.data ?? [];
   const resolveSlug = useMemo(() => linkResolver(pages), [pages]);
@@ -696,6 +718,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 label={t("page.editor", { title: p.title })}
                 pages={pages}
                 hooks={hooks}
+                proposed={proposed}
+                renderChange={(change) => (
+                  <ProposedChangeCard
+                    workspaceId={workspaceId}
+                    review={review}
+                    change={change}
+                    editable={canWrite}
+                  />
+                )}
                 onPick={setPicked}
                 onReady={seekAnchor}
               />
@@ -714,16 +745,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             page={{ ...p, editable: canWrite }}
             draft={anchor}
             onDraftDone={() => setAnchor(null)}
-            onDecided={({ page: saved, applied, rejected, stale }) => {
-              // Only a change that landed made a version; a stale one is said not to have.
-              if (applied > 0)
-                toast.push({ tone: "success", title: t("proposals.decided", { version: saved.version }) });
-              if (stale > 0)
-                toast.push({ tone: "warning", title: t("proposals.staleCount", { count: stale }) });
-              if (applied === 0 && stale === 0 && rejected > 0)
-                toast.push({ tone: "info", title: t("proposals.rejected", { count: rejected }) });
-              void refresh();
-            }}
+            review={review}
           />
         </SidePanel>
       </div>

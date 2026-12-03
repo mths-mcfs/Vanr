@@ -1,5 +1,5 @@
 // The items of the editor's `/` menu: turn the block into a paragraph, a heading, a list, a task, a
-// quote, a callout, code, a table or a divider. The search reads the label and keywords in English
+// quote, a callout, code, a diagram, a table or a divider. The search reads the label and keywords in English
 // and Portuguese, without accents.
 import { type CmdKey, commandsCtx, editorViewCtx } from "@milkdown/kit/core";
 import type { Ctx } from "@milkdown/kit/ctx";
@@ -28,6 +28,7 @@ import {
   Pilcrow,
   Quote,
   Table,
+  Workflow,
 } from "lucide-react";
 
 export type SlashId =
@@ -41,6 +42,7 @@ export type SlashId =
   | "quote"
   | "callout"
   | "code"
+  | "diagram"
   | "table"
   | "divider";
 
@@ -134,6 +136,12 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
     run: (ctx) => call(ctx, createCodeBlockCommand.key),
   },
   {
+    id: "diagram",
+    icon: Workflow,
+    keywords: ["diagram", "mermaid", "flowchart", "diagrama", "fluxograma"],
+    run: (ctx) => call(ctx, createCodeBlockCommand.key, "mermaid"),
+  },
+  {
     id: "table",
     icon: Table,
     keywords: ["table", "tabela"],
@@ -153,14 +161,10 @@ export const fold = (text: string) =>
     .replace(/\p{Diacritic}/gu, "")
     .toLowerCase();
 
-/** The items whose label or keywords hold the query, at most 12. */
+/** The items whose label or keywords hold the query. */
 export function filterSlash(query: string, label: (item: SlashItem) => string): SlashItem[] {
   const wanted = fold(query.trim());
-  const hits =
-    wanted === ""
-      ? [...SLASH_ITEMS]
-      : SLASH_ITEMS.filter((item) =>
-          [label(item), ...item.keywords].some((word) => fold(word).includes(wanted)),
-        );
-  return hits.slice(0, 12);
+  return SLASH_ITEMS.filter((item) =>
+    [label(item), ...item.keywords].some((word) => fold(word).includes(wanted)),
+  );
 }

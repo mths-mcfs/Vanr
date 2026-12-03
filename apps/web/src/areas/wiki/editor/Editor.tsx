@@ -1,7 +1,8 @@
 // The wiki's block editor: Milkdown (ProseMirror) with the engine's Markdown schema, the same one the
 // server reads and writes, bound to the page's live Y.Doc. `/` changes the block, `[[` links a page,
 // a handle drags a block, and the cursors of the others on the page show where they are; the block an
-// agent just changed is lit for a few seconds. Without a live document (it is still connecting, or the
+// agent just changed is lit for a few seconds. The changes agents proposed stand by their passage
+// (proposals.ts), a table has its controls (tables.ts) and a diagram is drawn (mermaid.ts). Without a live document (it is still connecting, or the
 // server refused it), the published text is shown read only.
 import {
   defaultValueCtx,
@@ -22,13 +23,26 @@ import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { configureWikiMarkdown, wikiLinkNode, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { Icon } from "@vanr/ui";
 import { FilePlus, FileText, GripVertical, type LucideIcon } from "lucide-react";
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import { relativePositionToAbsolutePosition, ySyncPluginKey } from "y-prosemirror";
 import * as Y from "yjs";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
+import { diagrams } from "./mermaid.ts";
 import { type EditorHooks, type Trigger, triggerPlugin, wikiLinkInputRule, wikiLinkView } from "./plugins.ts";
+import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
 import { filterSlash, fold, type SlashItem } from "./slash.ts";
+import { configureTables, tables } from "./tables.ts";
 
 export type LinkCandidate = { slug: string; title: string; folder: string; altTitles: readonly string[] };
 
@@ -55,6 +69,10 @@ type Props = {
   label: string;
   pages: readonly LinkCandidate[];
   hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links">;
+  /** The changes waiting for a decision, shown by the passage each one replaces. */
+  proposed: Proposed;
+  /** One of them, as the person reads and decides it. */
+  renderChange: (key: string) => ReactNode;
   /** The passage selected now, with a little of the text around it (null: nothing selected). */
   onPick?: (picked: Picked | null) => void;
   /** The editor is made and holds its document: the live one, or the published text read only. */
@@ -163,6 +181,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const editable = useRef(props.editable);
   const latest = useRef(props);
   latest.current = props;
+  const words = useRef(t);
+  words.current = t;
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState(0);
   const menu = useRef<{ items: MenuItem[]; active: number; pick: (item: MenuItem) => void }>({
@@ -202,6 +222,14 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     },
   });
 
+  // The element each proposed change is drawn in: the editor places it, React fills it.
+  const frames = useRef(new Map<string, HTMLElement>());
+  const frame = useCallback((key: string) => {
+    const made = frames.current.get(key) ?? document.createElement("div");
+    frames.current.set(key, made);
+    return made;
+  }, []);
+
   const source = props.source;
   // The editor is made once per document; everything else reaches it through the refs, since making it
   // again would lose the cursor and the undo history.
@@ -215,6 +243,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .config((ctx) => {
         ctx.set(rootCtx, element);
         configureWikiMarkdown(ctx);
+        configureTables((control) => words.current(`table.${control}`))(ctx);
         if (source.kind === "static") ctx.set(defaultValueCtx, source.body);
         ctx.update(editorViewOptionsCtx, (options) => ({
           ...options,
@@ -248,7 +277,18 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(triggerPlugin(hooks))
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
-      .use(pickPlugin(() => latest.current.onPick));
+      .use(pickPlugin(() => latest.current.onPick))
+      .use(proposedChanges(() => latest.current.proposed, frame))
+      .use(tables)
+      .use(
+        diagrams(() => ({
+          label: words.current("diagram.label"),
+          showSource: words.current("diagram.showSource"),
+          hideSource: words.current("diagram.hideSource"),
+          broken: words.current("diagram.broken"),
+          outside: words.current("diagram.outside"),
+        })),
+      );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
     void editor.create().then(() => {
       if (disposed) {
@@ -277,7 +317,14 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source]);
+  }, [source, frame]);
+
+  useEffect(() => {
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setMeta(proposedKey, props.proposed));
+    });
+  }, [props.proposed]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the label is read through `latest`; a new one asks the view to apply it.
   useEffect(() => {
@@ -403,6 +450,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         <Icon icon={GripVertical} />
       </div>
       <div ref={root} className="wiki-editor__root" />
+      {props.proposed.changes.map(({ key }) => createPortal(props.renderChange(key), frame(key), key))}
       {at !== null && (
         <div
           className="wiki-menu"
