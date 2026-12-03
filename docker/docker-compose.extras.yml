@@ -66,6 +66,9 @@ services:
   #   - forward the whole host, because the OAuth endpoints are at its root;
   #   - send `Host` and `X-Forwarded-Proto: https`, or Activepieces announces http:// OAuth endpoints, which Vanr refuses.
   # Don't set ALLOW_PLAINTEXT_INTEGRATIONS to get around this: it drops the HTTPS rule for every integration.
+  #
+  # On a new database, the first person to sign up becomes the administrator. Keep the proxy restricted to yourself (by
+  # IP address, for example) until you have created that account and signed in with it. Only then open it to others.
   activepieces:
     profiles: [connectors]
     image: ghcr.io/activepieces/activepieces:0.94.0-hotfix.1

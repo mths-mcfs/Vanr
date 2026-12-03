@@ -125,6 +125,19 @@ describe.skipIf(!Bun.which("docker"))("docker compose config", () => {
   });
 });
 
+test("the restore drill reads the copy only after recovery ends, and gives up if it doesn't", async () => {
+  const text = await Bun.file(join(dir, "pgbackrest.conf.example")).text();
+  const wait = text.match(/^# +timeout 600 [\s\S]*?&&\n# +psql .*$/m)?.[0].replace(/^# +/gm, "") ?? "";
+  const run = (recovery: string) => {
+    const psql = `psql() { case "$*" in *pg_is_in_recovery*) ${recovery};; *) echo counted;; esac; }; export -f psql`;
+    const script = `${psql}\n${wait.replace("600 sh", "3 bash")}`;
+    const proc = Bun.spawnSync(["bash", "-c", script], { env: { PATH: process.env.PATH } });
+    return { ok: proc.success, out: proc.stdout.toString().trim() };
+  };
+  expect(run("[ $SECONDS -ge 1 ] && echo f || echo t")).toEqual({ ok: true, out: "counted" });
+  expect(run("echo t")).toEqual({ ok: false, out: "" });
+}, 20_000);
+
 test("pgbackrest.conf.example holds no credential and names the stanza its commands use", async () => {
   const text = await Bun.file(join(dir, "pgbackrest.conf.example")).text();
   const settings = text.split("\n").filter((line) => line && !line.startsWith("#"));
