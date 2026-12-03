@@ -2,12 +2,11 @@
 // after it, a frame where the screen draws the new text and its Accept and Reject. All of it is
 // decoration. The document never holds a proposal and no transaction is refused, so what others type
 // keeps arriving, and a decision is the server's to make.
-import { parserCtx } from "@milkdown/kit/core";
+import { parserCtx, remarkCtx } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
-import { INLINE_RAW } from "@vanr/engine/wiki/milkdown";
 import { applyEdits } from "@vanr/engine/wiki-edit";
 
 export type ProposedChange = { key: string; oldStr: string; newStr: string };
@@ -21,81 +20,139 @@ type Shown = { placed: Placed; marks: DecorationSet; edited: readonly string[] }
 
 export const proposedKey = new PluginKey<Shown>("wiki-proposed");
 
-/** What makes the Markdown in spite of its letters: the wiki's own snippets, a tag, an address, an entity, a list's mark. */
-const SYNTAX = new RegExp(
-  `${INLINE_RAW.source}|${/<[^>]*>|\]\([^)]*\)|\[[xX]\]|\w+:\/\/\S+|&#?\w+;|^[ \t>]*(?:\d+[.)]|(?:```|~~~).*)/.source}`,
-  "gmu",
-);
+type Markdown = {
+  type: string;
+  value?: string;
+  children?: Markdown[];
+  position?: { start: { offset?: number }; end: { offset?: number } };
+};
+/** A piece of the page: where it is in the Markdown (`start`, `end`) and in the document (`from`, `to`). */
+type Piece = { start: number; end: number; from: number; to: number; children: Piece[] };
 
-/** Letters of no alphabet, for the text before a passage and after it. */
-const [BEFORE, AFTER] = ["\uE000", "\uE001"];
-
-const WORDS = /[\p{L}\p{N}\p{So}]/u;
-
-/** The text with every letter and digit made `letter`: the same Markdown, of words found nowhere else. */
-function masked(text: string, letter: string): string {
-  const mask = (words: string) =>
-    words.replace(new RegExp(WORDS, "gu"), (each) => letter.repeat(each.length));
-  let [out, at] = ["", 0];
-  for (const { 0: syntax, index } of text.matchAll(SYNTAX)) {
-    out += mask(text.slice(at, index)) + syntax;
-    at = index + syntax.length;
+/**
+ * The pieces of a Markdown node the document has as `node` from `from` on (inline ones are in no node of
+ * their own). The wiki's plugins split a text without saying where its parts are, so a part with no
+ * position is looked for after `cursor`, the end of the one before it.
+ */
+function pieceOf(md: Markdown, body: string, cursor: number, from: number, node: Node | null): Piece {
+  const raw = md.value ?? "\n";
+  const found = md.children === undefined ? body.indexOf(raw, cursor) : -1;
+  let start = md.position?.start.offset ?? (found === -1 ? cursor : found);
+  let end = md.position?.end.offset ?? (found === -1 ? cursor : found + raw.length);
+  // A table's cell holds its text in a paragraph the Markdown has no node for.
+  const inner = md.type === "tableCell" ? (node?.firstChild ?? null) : node;
+  // An item that opens with another block has an empty paragraph before it.
+  const blank = md.type === "listItem" && inner?.childCount === (md.children?.length ?? 0) + 1 ? 1 : 0;
+  const opening = from + (node === null ? 0 : inner === node ? 1 + 2 * blank : 2);
+  const children: Piece[] = [];
+  let [at, to] = [start, opening];
+  for (const [index, child] of (md.children ?? []).entries()) {
+    const block = inner === null || inner.isTextblock ? null : inner.maybeChild(index + blank);
+    const piece = pieceOf(child, body, at, to, block);
+    children.push(piece);
+    [at, to] = [piece.end, piece.to];
   }
-  return out + mask(text.slice(at));
+  if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
+  if (md.type === "code" || md.type === "inlineCode") {
+    const text = body.indexOf(raw, start);
+    if (text !== -1 && text + raw.length <= end)
+      children.push({ start: text, end: text + raw.length, from: to, to: to + raw.length, children: [] });
+    to += raw.length;
+  } else if (md.children === undefined && node === null) to += md.type === "text" ? raw.length : 1;
+  if (node === null) return { start, end, from, to, children };
+  // A node the two trees have differently is one piece.
+  const alike = to + (inner === node ? 1 : 2) === from + node.nodeSize;
+  return { start, end, from, to: from + node.nodeSize, children: alike ? children : [] };
 }
 
-/** Where the masked words before the passage end and the ones after it start. */
-function wordsAround(now: Node): [number, number] {
-  let [lowest, highest] = [0, now.content.size];
-  now.descendants(({ text = "" }, at) => {
-    if (text.includes(BEFORE)) lowest = at + text.lastIndexOf(BEFORE) + 1;
-    if (text.includes(AFTER)) highest = Math.min(highest, at + text.indexOf(AFTER));
-  });
-  return [lowest, highest];
+/** How many characters of the document a text's Markdown is: an escape or an entity is one. */
+const shown = (raw: string) => raw.replace(/\\[!-/:-@[-`{-~]|&#?\w+;/g, "-").length;
+
+/** Where in a piece with no others in it a place in its Markdown is; null when it can't be divided. */
+function within({ start, end, from, to }: Piece, at: number, body: string): number | null {
+  return shown(body.slice(start, end)) === to - from ? from + shown(body.slice(start, at)) : null;
+}
+
+/** The document's position of the first thing in `piece` the Markdown from `start` to `end` takes. */
+function firstOf(piece: Piece, start: number, end: number, body: string): number {
+  if (start <= piece.start) return piece.from;
+  if (start >= piece.end) return piece.to;
+  const child = piece.children.find((each) => each.end > start);
+  if (child !== undefined) return firstOf(child, start, end, body);
+  // Its own syntax after the rest, as a link's address: a change to it is one to the whole.
+  if (piece.children.length > 0) return end > piece.end ? piece.to : piece.from;
+  return within(piece, start, body) ?? piece.from;
+}
+
+/** The position after the last thing in `piece` it takes. */
+function lastOf(piece: Piece, start: number, end: number, body: string): number {
+  if (end >= piece.end) return piece.to;
+  if (end <= piece.start) return piece.from;
+  const child = piece.children.findLast((each) => each.start < end);
+  if (child !== undefined) return lastOf(child, start, end, body);
+  // Its own syntax before the rest, as a list's mark.
+  if (piece.children.length > 0) return start < piece.start ? piece.from : piece.to;
+  return within(piece, end, body) ?? piece.to;
 }
 
 /**
- * The part of the published document each change replaces: where the page as it is and the page with the
- * change differ. A change the server would not apply (its passage is gone or repeated) has no place.
- *
- * Text like the passage around it would make the same difference one paragraph on, so the rest of the page
- * is masked: the two can only differ in the passage itself.
+ * What a change takes out of the Markdown and puts there, without what both texts have at their ends. Where
+ * that could be told in more than one way, as with two equal lines, it is whole lines or else whole words.
  */
-function place(parse: (markdown: string) => Node, { body, changes }: Proposed): Placed {
+function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) {
+  const least = Math.min(oldStr.length, newStr.length);
+  let [head, tail] = [0, 0];
+  while (head < least && oldStr[head] === newStr[head]) head++;
+  while (tail < least && oldStr.at(-1 - tail) === newStr.at(-1 - tail)) tail++;
+  const longer = oldStr.length > newStr.length ? oldStr : newStr;
+  const whole = (cut: number) => {
+    const before = longer[cut - 1] ?? body[at - 1] ?? "\n";
+    return before === "\n" || longer[cut] === "\n" ? 2 : /[\p{L}\p{N}\p{Cs}]/u.test(before) ? 0 : 1;
+  };
+  let cut = head;
+  for (let each = head; each >= least - tail; each--) if (whole(each) > whole(cut)) cut = each;
+  const kept = Math.min(tail, least - cut);
+  return {
+    start: at + cut,
+    end: at + oldStr.length - kept,
+    inserted: newStr.slice(cut, newStr.length - kept),
+  };
+}
+
+/**
+ * The part of the published document each change replaces, from where the Markdown it names is: the same
+ * text elsewhere in the page is never it. A change the server would not apply (its passage is gone or
+ * repeated) has no place.
+ */
+function place(
+  parse: (markdown: string) => Node,
+  read: (markdown: string) => Markdown,
+  proposed: Proposed,
+): Placed {
+  const { body, changes } = proposed;
   if (changes.length === 0) return null;
   const published = parse(body);
-  const places = changes.flatMap(({ key, oldStr, newStr }) => {
-    const edited = applyEdits(body, [{ oldStr, newStr }]);
-    if (!edited.ok) return [];
-    const at = body.indexOf(oldStr);
-    const [before, after] = [
-      masked(body.slice(0, at), BEFORE),
-      masked(body.slice(at + oldStr.length), AFTER),
-    ];
-    let [now, next] = [parse(before + oldStr + after), parse(before + newStr + after)];
-    // Masked Markdown that reads as another structure can't tell places in the page's own.
-    if (now.content.size !== published.content.size) [now, next] = [published, parse(edited.text)];
-    const start = now.content.findDiffStart(next.content);
-    const end = now.content.findDiffEnd(next.content);
-    if (start === null || end === null) return [];
-    // What is the same on both sides of the change is counted from both ends, so the change is as much
-    // anywhere along it: there, it is the one that takes whole blocks.
-    const repeated = Math.max(0, start - Math.min(end.a, end.b));
-    let from = start;
-    for (let each = start; each >= start - repeated; each--)
-      if (published.resolve(each).depth < published.resolve(from).depth) from = each;
-    // Two lists the change brings together are numbered and spaced anew, which is no change to the words of
-    // the one beside it: the change stays between the words around the passage.
-    const [lowest, highest] = wordsAround(now);
-    let to = Math.min(end.a + repeated - (start - from), highest);
-    from = Math.min(Math.max(from, lowest), to);
-    const [$from, $to] = [published.resolve(from), published.resolve(to)];
-    const closes = $from.depth === 0 ? from : $from.after(1);
-    const opens = $to.depth === 0 ? to : $to.before(1);
-    const bare = (start: number, end: number) => !WORDS.test(published.textBetween(start, end, "", "0"));
-    if (from < opens && bare(opens, to)) to = opens;
-    if (closes <= to && bare(from, closes)) from = closes;
-    return [{ key, from, to }];
+  const page = pieceOf(read(body), body, 0, -1, published);
+  if (page.children.length === 0) return { published, places: [] };
+  const places = changes.flatMap((change) => {
+    if (!applyEdits(body, [change]).ok) return [];
+    const { start, end, inserted } = narrowed(body, body.indexOf(change.oldStr), change);
+    const size = published.content.size;
+    let to = Math.min(Math.max(lastOf(page, start, end, body), 0), size);
+    let from = Math.min(Math.max(firstOf(page, start, end, body), 0), to);
+    const at = (position: number) => published.resolve(position);
+    if (start === end && !inserted.includes("\n")) {
+      // Words put at an end of a paragraph are in it.
+      const step = /\s/.test(body[start - 1] ?? " ") ? 1 : -1;
+      while (!at(from).parent.isTextblock && from + step >= 0 && from + step <= size) from += step;
+      to = from;
+    }
+    // Both ends as deep as the deeper one: an item's only paragraph, and not the rest of its list.
+    while (at(to).depth < at(from).depth && at(to).nodeBefore?.isLeaf === false) to--;
+    while (at(from).depth < at(to).depth && at(from).nodeAfter?.isLeaf === false) from++;
+    const only = at(from).nodeAfter;
+    if (only?.isTextblock && from + only.nodeSize === to) [from, to] = [from + 1, to - 1];
+    return [{ key: change.key, from, to }];
   });
   return { published, places };
 }
@@ -210,7 +267,9 @@ export const proposedChanges = (
           apply(tr, shown) {
             const proposed: Proposed | undefined = tr.getMeta(proposedKey);
             if (proposed === undefined && !tr.docChanged) return shown;
-            const placed = proposed === undefined ? shown.placed : place(ctx.get(parserCtx), proposed);
+            const remark = ctx.get(remarkCtx);
+            const read = (markdown: string) => remark.runSync(remark.parse(markdown), markdown) as Markdown;
+            const placed = proposed === undefined ? shown.placed : place(ctx.get(parserCtx), read, proposed);
             return decorate(tr.doc, placed, host);
           },
         },

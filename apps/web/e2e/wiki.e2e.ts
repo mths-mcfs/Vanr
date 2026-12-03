@@ -618,20 +618,48 @@ for (const colorScheme of ["light", "dark"] as const)
     expect(wrong).toEqual([]);
   });
 
-/** How far an element's outline stands out from what is behind its drawing (WCAG contrast, 1 to 21). */
-const outlineContrast = (element: Element) => {
-  const luminance = (color: string) => {
-    const [r = 0, g = 0, b = 0] = (color.match(/[\d.]+/g) ?? []).map((part) =>
-      Number(part) <= 10 ? Number(part) / 3295 : ((Number(part) / 255 + 0.055) / 1.055) ** 2.4,
+/**
+ * How far a shape of a drawing stands out from what is painted behind it (WCAG contrast, 1 to 21), by its
+ * outline or its fill. Behind it is the drawing without the shape, at points along its edge: the middle one
+ * counts, since an axis or another shape may cross the rest.
+ */
+const standsOut = async (shape: SVGGeometryElement, by: "stroke" | "fill") => {
+  const color = getComputedStyle(shape)[by];
+  // No outline, or one that can be seen through, stands out from nothing.
+  if (!/^rgb\(/.test(color)) return 1;
+  const svg = shape.ownerSVGElement;
+  const matrix = shape.getCTM();
+  if (svg === null || matrix === null) throw new Error("the shape is in no drawing");
+  let sheet: Element = svg;
+  while (sheet.parentElement && /, 0\)$/.test(getComputedStyle(sheet).backgroundColor))
+    sheet = sheet.parentElement;
+  const { width, height } = svg.getBoundingClientRect();
+  shape.dataset.measured = "";
+  const rest = svg.cloneNode(true) as SVGSVGElement;
+  delete shape.dataset.measured;
+  rest.querySelector("[data-measured]")?.remove();
+  for (const [side, size] of Object.entries({ width, height })) rest.setAttribute(side, `${size}`);
+  const image = new Image();
+  image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(rest))}`;
+  await image.decode();
+  const canvas = new OffscreenCanvas(Math.ceil(width), Math.ceil(height)).getContext("2d");
+  if (canvas === null) throw new Error("no canvas to paint on");
+  canvas.fillStyle = getComputedStyle(sheet).backgroundColor;
+  canvas.fillRect(0, 0, width, height);
+  canvas.drawImage(image, 0, 0, width, height);
+  const luminance = (channels: Iterable<number>) => {
+    const [r = 0, g = 0, b = 0] = [...channels].map((each) =>
+      each <= 10 ? each / 3295 : ((each / 255 + 0.055) / 1.055) ** 2.4,
     );
     return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
   };
-  let behind = element;
-  while (behind.parentElement && /, 0\)$/.test(getComputedStyle(behind).backgroundColor))
-    behind = behind.parentElement;
-  const ratio =
-    luminance(getComputedStyle(element).stroke) / luminance(getComputedStyle(behind).backgroundColor);
-  return Math.max(ratio, 1 / ratio);
+  const own = luminance((color.match(/\d+/g) ?? []).map(Number));
+  const ratios = Array.from({ length: 9 }, (_, n) => {
+    const { x, y } = shape.getPointAtLength((shape.getTotalLength() * (n + 1)) / 10).matrixTransform(matrix);
+    const ratio = own / luminance(canvas.getImageData(x, y, 1, 1).data.slice(0, 3));
+    return Math.max(ratio, 1 / ratio);
+  });
+  return ratios.sort((a, b) => a - b)[4] ?? 1;
 };
 
 for (const colorScheme of ["light", "dark"] as const)
@@ -644,23 +672,26 @@ for (const colorScheme of ["light", "dark"] as const)
     const owner = await seedUser({ workspace: "Harbour Café" });
     const charts = [
       'pie\n  "Rye" : 3\n  "Corn" : 1',
-      'radar-beta\n  axis a["A"], b["B"], c["C"]\n  curve x["Rye"]{1,2,3}\n  curve y["Corn"]{3,1,2}',
+      'radar-beta\n  axis a["A"], b["B"], c["C"]\n  curve x["Rye"]{8,8,8}\n  curve y["Corn"]{5,5,5}',
       "xychart-beta\n  x-axis [May, June]\n  bar [5, 6]\n  line [3, 8]",
+      "journey\n  section Shift\n    Check: 5: A, B, C, D, E, F, G, H",
     ];
     const body = charts.map((chart) => `\`\`\`mermaid\n${chart}\n\`\`\``).join("\n\n");
     const slug = await createPage(await apiAs(owner), owner, { title: "Sales", body });
     await page.emulateMedia({ colorScheme });
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
-    for (const [drawn, count] of [
-      [".legend rect", 2],
-      ["[class^=radarCurve], [class^=radarLegendBox]", 4],
-      ["[class^=bar-plot] rect, [class^=line-plot] path", 3],
+    for (const [drawn, count, by] of [
+      [".legend rect", 2, "stroke"],
+      ["[class^=radarCurve], [class^=radarLegendBox]", 4, "stroke"],
+      ["[class^=bar-plot] rect, [class^=line-plot] path", 3, "stroke"],
+      // The list of people; on a task the same dots lie over one another.
+      ["circle[class^=actor][cx='20']", 8, "fill"],
     ] as const) {
       const shapes = page.locator("figure svg").locator(drawn);
       await expect(shapes).toHaveCount(count, { timeout: 15_000 });
       for (const shape of await shapes.all())
-        expect(await shape.evaluate(outlineContrast), drawn).toBeGreaterThanOrEqual(3);
+        expect(await shape.evaluate(standsOut, by), drawn).toBeGreaterThanOrEqual(3);
     }
   });
 

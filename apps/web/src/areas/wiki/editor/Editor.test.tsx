@@ -173,21 +173,63 @@ describe("proposed changes in the live text", () => {
     const takesOut = async (oldStr: string, newStr: string, page = body) => {
       const { text, struck, railed } = await open(shared(page).mine, asksOn(page, [oldStr, newStr]));
       const blocks = [...text.children];
-      const marked = blocks.flatMap((each, at) => (each.querySelector(".wiki-proposed__old") ? [at] : []));
+      const marked = blocks.flatMap((each, at) =>
+        each.outerHTML.includes("wiki-proposed__old") ? [at] : [],
+      );
       const card = blocks.findIndex((each) => each.textContent === "change p/0");
       return { struck: struck(), railed: railed(), marked, card };
     };
     const first = { struck: ["Wash."], railed: ["Wash."], marked: [1], card: 2 };
     expect(await takesOut("Prepare.\n\nWash.", "Prepare.")).toEqual(first);
     expect(await takesOut("Wash.\n\nPack.", "Pack.")).toEqual({ ...first, marked: [2], card: 3 });
+    // What has no letters, or is one thing to the editor, is told apart as well.
+    for (const same of ["[[Checklist]]", "…", "![](vanr:a)", "#tag", "***"]) {
+      const page = body.replaceAll("Wash.", same);
+      // A divider has no text to strike: its rail and the card say which one.
+      const struck = same !== "***";
+      const one = await takesOut(`Prepare.\n\n${same}`, "Prepare.", page);
+      expect([same, one.marked, one.railed.length, one.card]).toEqual([same, struck ? [1] : [], 1, 2]);
+      const two = await takesOut(`${same}\n\nPack.`, "Pack.", page);
+      expect([same, two.marked, two.railed.length, two.card]).toEqual([same, struck ? [2] : [], 1, 3]);
+    }
     // The next paragraph starts with the same letters, and a page has snippets of the wiki's own.
     const alike = "> [!note] #tag Wash.\n\nWash.\n\nWater.\n\n[[Wash]] ^end\n\nThe end.\n";
     expect(await takesOut("Wash.\n\nWater.", "Water.", alike)).toEqual(first);
     // A new paragraph like the one after it goes before that one.
     expect(await takesOut("Prepare.", "Prepare.\n\nWash.")).toMatchObject({ railed: [], card: 1 });
+    // A change of the Markdown alone, which reads the same, is also where it would be.
+    const apart = await takesOut("Prepare.\n\nWash.", "Prepare.\n\n\nWash.");
+    expect(apart).toEqual({ struck: [], railed: [], marked: [], card: 1 });
     // Two lists become one when what is between them goes: only that is marked.
     const lists = "- Wash.\n\nThen.\n\n- Dry.\n\nThe end.\n";
     expect(await takesOut("Then.", "", lists)).toEqual({ ...first, struck: ["Then."], railed: ["Then."] });
+  });
+
+  test("among equal words of one block, the one the change names is marked", async () => {
+    const struck = async (page: string, oldStr: string, newStr: string) => {
+      const { text } = await open(
+        shared(`${page}\n\nThe end.\n`).mine,
+        asksOn(`${page}\n\nThe end.\n`, [oldStr, newStr]),
+      );
+      const marks = [...text.querySelectorAll(".wiki-proposed__old")];
+      for (const each of marks) each.replaceWith(`<${each.textContent}>`);
+      return text.firstElementChild?.textContent?.replace("change p/0", "");
+    };
+    expect(await struck("Go … … on.", "Go …", "Go")).toBe("Go< …> … on.");
+    expect(await struck("- Dry.\n- Wash.\n- Wash.\n- Pack.", "Dry.\n- Wash.", "Dry.")).toBe(
+      "Dry.<Wash.>Wash.Pack.",
+    );
+    expect(await struck("> - Wash.\n> - Wash.\n> - Pack.", "Wash.\n> - Pack.", "Scrub.\n> - Pack.")).toBe(
+      "Wash.<Wash>.Pack.",
+    );
+    expect(await struck("- Dry.\n- Wash.\n- Wash.\n- Pack.", "Wash.\n- Pack.", "Pack.")).toBe(
+      "Dry.Wash.<Wash.>Pack.",
+    );
+    expect(await struck("[[Wash]] or [[Wash]] it.", "[[Wash]] or", "Dry or")).toBe("<Wash> or Wash it.");
+    expect(await struck("[[Wash]] or [[Wash]] it.", "or [[Wash]]", "or")).toBe("Wash or< ><Wash> it.");
+    expect(await struck("a\\_b &amp; 1\\. go go", "&amp; 1\\. go", "&amp; 1\\. run")).toBe(
+      "a_b & 1. <go> go",
+    );
   });
 
   test("a passage another person rewrites loses its marks, and the change is told its text is not the published one", async () => {

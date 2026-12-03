@@ -116,7 +116,7 @@ function configuration(): MermaidConfig {
     doneTaskBorderColor: line,
     critBkgColor: color("danger-wash"),
     critBorderColor: color("danger"),
-    radar: { graticuleColor: line, graticuleOpacity: 0.05 },
+    radar: { graticuleColor: color("line"), graticuleOpacity: 0.1 },
     // The list is apart by commas, so each color goes without its own.
     xyChart: { plotColorPalette: inks.map((ink) => ink.replaceAll(",", " ")).join() },
     // Mermaid counts slices from 1 and the rest from 0, up to 12 of each.
@@ -147,11 +147,15 @@ function configuration(): MermaidConfig {
     theme: "base",
     fontFamily,
     themeVariables,
+    // The theme colors only the first six people of a journey: the rest take theirs from this list, in turns.
+    journey: { actorColours: inks },
     // What tells one thing from another has to read: an arrow's label, a swatch, a line over a bar, a curve.
     themeCSS: [
       `.edgeLabel rect { opacity: 1 } .legend rect { stroke: ${line} !important }`,
       "[class^=bar-plot] rect { fill-opacity: 0.3; stroke-width: 2px }",
+      // A curve may lie inside another, so what one fills is faint.
       ...inks.map((ink, n) => `.radarCurve-${n}, .radarLegendBox-${n} { fill: ${ink}; stroke: ${ink} }`),
+      "[class^=radarCurve] { fill-opacity: 0.1 } [class^=radarLegendBox] { fill-opacity: 1 }",
     ].join(" "),
     // What a diagram's own text may not change.
     secure: [
