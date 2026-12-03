@@ -33,8 +33,9 @@ export interface SmtpOptions {
   timeoutMs?: number;
 }
 
-/** One bare `addr-spec`: no display name, list, group, comment, quoted string or domain literal. */
-const BARE_ADDRESS = /^[^\s\p{Cc}<>()[\],;:\\"@]+@[^\s\p{Cc}<>()[\],;:\\"@]+$/u;
+/** One bare `addr-spec` of two dot-atoms: no display name, list, group, comment, quoted string or domain literal. */
+const ATOM = String.raw`[^\s\p{Cc}<>()[\],;:\\"@.]+`;
+const BARE_ADDRESS = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${ATOM}(?:\\.${ATOM})*$`, "u");
 
 /**
  * An envelope address goes inside `MAIL FROM:<…>` / `RCPT TO:<…>`, so anything that could end the command or name

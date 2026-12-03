@@ -146,6 +146,12 @@ describe("protocol strings", () => {
         { from: "a@b.com", to: ["grp:evil@y.test;"] },
         { from: "a@b.com", to: ["@relay.test:evil@y.test"] },
         { from: "a@b.com", to: ["evil"] },
+        { from: "a@b.com", to: ["first..last@example.test"] },
+        { from: "a@b.com", to: [".first@example.test"] },
+        { from: "a@b.com", to: ["last.@example.test"] },
+        { from: "a@b.com", to: ["somebody@bad..example.test"] },
+        { from: "a@b.com", to: ["somebody@.example.test"] },
+        { from: "a@b.com", to: ["somebody@example.test."] },
         { from: "", to: ["x@y.com"] },
       ]) {
         const err = await smtpSend(opts, envelope, "Subject: hi\r\n\r\nhello").catch((e: unknown) => e);

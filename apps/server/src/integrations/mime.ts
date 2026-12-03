@@ -2,7 +2,7 @@
 // message and reply. HTML becomes plain text; attachments only show up by name. postal-mime decodes the parts and
 // their charsets; who sent the message and what a file is called are read here, from the raw header, because they
 // fail closed and postal-mime doesn't.
-import PostalMime, { type Attachment, decodeWords } from "postal-mime";
+import PostalMime, { decodeWords } from "postal-mime";
 import { HttpError } from "../http";
 
 export interface ParsedMail {
@@ -268,38 +268,66 @@ export function addresses(value: string | undefined): string[] {
   return out;
 }
 
-/**
- * Doubles the lone backslashes of a part's quoted name. Senders write a Windows path as it is, and postal-mime
- * reads `\` as an escape: `..\win.ini` would reach `attachmentName` as `..win.ini`, its folders glued to the name.
- */
-const keepBackslashes = (raw: Buffer): Buffer =>
-  Buffer.from(
-    raw
-      .toString("latin1")
-      .replace(/^content-(?:type|disposition):.*(?:\r?\n[ \t].*)*/gim, (header) =>
-        header.replace(/\\(.)/g, (pair, next) => (next === '"' || next === "\\" ? pair : `\\\\${next}`)),
-      ),
-    "latin1",
-  );
+/** A part as postal-mime decoded it. The tree is not in its types: what is (`text`, `html`) joins every part. */
+interface MimePart {
+  childNodes: MimePart[];
+  contentType: MimeHeader & { multipart: string | false };
+  contentDisposition: MimeHeader;
+  /** The content in the part's own charset. */
+  getTextContent(): string;
+  parseStructuredHeader(value: string): MimeHeader["parsed"];
+}
+interface MimeHeader {
+  /** As it was sent, unfolded. */
+  value: string;
+  parsed: { value: string; params: Record<string, string> };
+}
+
+const leaves = (part: MimePart): MimePart[] =>
+  part.contentType.multipart ? part.childNodes.flatMap(leaves) : [part];
 
 /**
- * The readable text and the attachments' names. A message past postal-mime's limits (thousands of parts, deep
- * nesting) has neither: it comes from outside, and one that can't be read must not stop the ones after it.
+ * The name a part was sent with. Senders write a Windows path as it is and postal-mime reads `\` as an escape
+ * (`..\win.ini` would become `..win.ini`, its folders glued to the name), so a lone one is doubled first.
  */
-async function bodyOf(raw: Buffer): Promise<{ text: string; attachments: string[] }> {
-  const mail = await PostalMime.parse(keepBackslashes(raw), { rfc822Attachments: true }).catch(() => null);
-  if (!mail) return { text: "", attachments: [] };
-  const isFile = (a: Attachment) => a.disposition === "attachment" || a.filename !== null;
-  let text = mail.text ?? (mail.html === undefined ? undefined : htmlToText(mail.html));
-  // Only text/plain and text/html are a body for postal-mime: an invitation may be nothing but text/calendar.
-  if (text === undefined) {
-    const other = mail.attachments.find((a) => !isFile(a) && a.mimeType.startsWith("text"));
-    text = other ? Buffer.from(other.content as ArrayBuffer).toString("utf8") : "";
+function fileName(part: MimePart): string | undefined {
+  const params = ({ value }: MimeHeader) =>
+    part.parseStructuredHeader(
+      value.replace(/\\(.)/g, (pair, next) => (/["\\]/.test(next) ? pair : `\\${pair}`)),
+    ).params;
+  return params(part.contentDisposition).filename || params(part.contentType).name;
+}
+
+/**
+ * The readable text and the attachments' names. The text is the first plain part; without one, the first HTML
+ * one; without both, another kind of text (an invitation may be nothing but text/calendar). A message past
+ * postal-mime's limits (thousands of parts, deep nesting) has neither: it comes from outside, and one that can't
+ * be read must not stop the ones after it.
+ */
+async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments: string[] }> {
+  const parser = new PostalMime({ forceRfc822Attachments: true });
+  try {
+    await parser.parse(raw);
+  } catch {
+    return { text: "", attachments: [] };
   }
-  return {
-    text: text.trim(),
-    attachments: mail.attachments.filter(isFile).map((a) => attachmentName(a.filename)),
-  };
+  const bodies: { plain?: MimePart; html?: MimePart; other?: MimePart } = {};
+  const attachments: string[] = [];
+  for (const part of leaves((parser as unknown as { root: MimePart }).root)) {
+    const type = part.contentType.parsed.value;
+    const kind = type === "text/plain" ? "plain" : type === "text/html" ? "html" : "other";
+    const name = fileName(part);
+    if (part.contentDisposition.parsed.value === "attachment" || (name && kind === "other"))
+      attachments.push(attachmentName(name));
+    else if (type.startsWith("text")) bodies[kind] ??= part;
+  }
+  const { plain, html, other } = bodies;
+  const text =
+    plain?.getTextContent().trim() ||
+    (html && htmlToText(html.getTextContent())) ||
+    other?.getTextContent().trim() ||
+    "";
+  return { text, attachments };
 }
 
 /** `raw` as bytes when it comes from a server: each part decodes in its own charset. */
@@ -317,7 +345,7 @@ export async function parseMail(raw: string | Buffer): Promise<ParsedMail> {
     date: headers.get("date") ?? null,
     inReplyTo: headers.get("in-reply-to") ?? null,
     references: headers.get("references") ?? null,
-    ...(await bodyOf(typeof raw === "string" ? Buffer.from(raw) : raw)),
+    ...(await bodyOf(raw)),
   };
 }
 

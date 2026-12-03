@@ -248,15 +248,32 @@ export class ImapClient {
   }
 
   /**
-   * Moves with the MOVE extension; without it, copies and expunges that UID alone, which needs UIDPLUS. With
-   * neither, ImapFlow would send a plain EXPUNGE, which erases every message marked deleted: refused here.
-   * Needs the folder opened with SELECT.
+   * Sends one command about one message. ImapFlow keeps `exec` out of its types; its own move picks the commands
+   * by the capabilities of each moment, and may end in a plain EXPUNGE, which erases every message marked deleted.
+   */
+  private async onMessage(command: "UID MOVE" | "UID COPY" | "UID EXPUNGE", uid: number, to?: string) {
+    const flow = this.flow as unknown as {
+      exec(command: string, attributes: { type: string; value: string }[]): Promise<{ next(): void }>;
+    };
+    const target = to === undefined ? [] : [{ type: "ATOM", value: to }];
+    await this.run(command, async () =>
+      (await flow.exec(command, [{ type: "SEQUENCE", value: `${uid}` }, ...target])).next(),
+    );
+  }
+
+  /**
+   * Moves with MOVE (part of IMAP4rev2, which may not announce it apart); without it, copies and expunges that UID
+   * alone, which needs UIDPLUS. With neither, refuses. Needs the folder opened with SELECT.
    */
   async move(uid: number, to: string): Promise<void> {
-    const path = this.path(to);
-    if (!this.flow.capabilities.has("MOVE") && !this.flow.capabilities.has("UIDPLUS"))
+    this.path(to);
+    const { capabilities } = this.flow;
+    if (capabilities.has("MOVE") || capabilities.has("IMAP4rev2")) return this.onMessage("UID MOVE", uid, to);
+    if (!capabilities.has("UIDPLUS"))
       throw new ImapError("Moving safely requires MOVE or UIDPLUS", "protocol");
-    this.accepted(await this.run("MOVE", () => this.flow.messageMove(`${uid}`, path, { uid: true })), "MOVE");
+    await this.onMessage("UID COPY", uid, to);
+    await this.addFlag(uid, "\\Deleted");
+    await this.onMessage("UID EXPUNGE", uid);
   }
 
   async append(folder: string, raw: string, flags: readonly string[] = ["\\Seen"]): Promise<void> {

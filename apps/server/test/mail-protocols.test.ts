@@ -246,6 +246,13 @@ test("SMTP: one refused recipient means nobody receives the message", () =>
     expect(server.sent).toEqual([]);
   }));
 
+test("SMTP: dotted and international addresses reach the server as they are", () =>
+  withFake({}, async (server) => {
+    const to = ["first.last+tag@mail.example.test", "josé.silva@exämple.test", "用户@例子.测试"];
+    await smtpSend(smtpOpts(server, "none"), { from: "a@b.test", to }, "x");
+    expect(server.sent[0]?.to).toEqual(to);
+  }));
+
 test("SMTP: a server without STARTTLS never sees the password when the account needs it", () =>
   withFake({}, async (server) => {
     const sending = smtpSend(smtpOpts(server, "starttls"), { from: "a@b.test", to: ["c@d.test"] }, "x");
@@ -362,13 +369,46 @@ describe("MIME: what postal-mime would accept and the sender check doesn't", () 
     expect([both.text, both.attachments]).toEqual(["Come", []]);
   });
 
-  test("a forwarded message is an attachment: its text and files aren't the sender's", async () => {
+  test.each([
+    "Content-Type: message/rfc822; name=fwd.eml",
+    "Content-Type: message/rfc822\r\nContent-Disposition: inline; filename=fwd.eml",
+  ])("a forwarded message is an attachment: its text and files aren't the sender's (%j)", async (head) => {
     const forwarded =
       "Content-Type: multipart/mixed; boundary=n\r\n\r\n--n\r\n\r\nPay now\r\n--n\r\nContent-Disposition: attachment; filename=in.pdf\r\n\r\nx\r\n--n--";
     const mail = await parseMail(
-      `From: x@y.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nSee below\r\n--b\r\nContent-Type: message/rfc822; name=fwd.eml\r\n\r\n${forwarded}\r\n--b--`,
+      `From: x@y.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nSee below\r\n--b\r\n${head}\r\n\r\n${forwarded}\r\n--b--`,
     );
     expect([mail.text, mail.attachments]).toEqual(["See below", ["fwd.eml"]]);
+  });
+
+  const mixed = (...parts: string[]) =>
+    parseMail(
+      `From: x@y.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n${parts.map((p) => `--b\r\n${p}\r\n`).join("")}--b--`,
+    );
+
+  test("the plain part is the text, and HTML only ever goes through htmlToText", async () => {
+    const plain = "Content-Type: text/plain\r\n\r\nPlain summary";
+    const html =
+      'Content-Type: text/html\r\n\r\n<p>HTML summary</p><a href="https://example.test/terms">Terms</a>';
+    expect((await mixed(plain, html)).text).toBe("Plain summary");
+    expect((await mixed(html, plain)).text).toBe("Plain summary");
+    expect((await mixed(html)).text).toBe("HTML summary\nTerms");
+    expect((await mixed("Content-Type: text/plain\r\n\r\n", html)).text).toBe("HTML summary\nTerms");
+  });
+
+  test("a body that is another kind of text reads in its own charset", async () => {
+    const csv =
+      "Content-Type: text/csv; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9";
+    expect((await parseMail(csv)).text).toBe("Café");
+  });
+
+  test("a body line that looks like a header stays as it was written", async () => {
+    const line = "Content-Type: C:\\docs\\file.txt";
+    expect((await parseMail(`From: x@y.test\r\n\r\n${line}`)).text).toBe(line);
+    const file =
+      'Content-Type: text/x-log\r\nContent-Disposition: attachment; filename="C:\\docs\\a.log"\r\n\r\nx';
+    const both = await mixed(`\r\n${line}`, file);
+    expect([both.text, both.attachments]).toEqual([line, ["a.log"]]);
   });
 
   test("a hostile header of 256 KB reads in linear time", async () => {
@@ -413,6 +453,32 @@ test.each([true, false])("IMAP fallback preserves other deleted messages (UIDPLU
     local.stop();
   }
 });
+
+test("IMAP: a move never expunges the folder, even when the server stops announcing UIDPLUS halfway", () =>
+  withFake({ move: false, uidPlus: true, losesUidPlus: true }, async (server) => {
+    const client = await ImapClient.open({ ...imapOpts(), port: server.imapPort });
+    server.deliver("INBOX", "one");
+    server.deliver("INBOX", "two");
+    await client.open("INBOX", false);
+    await client.addFlag(2, "\\Deleted");
+    await expect(client.move(1, "Archive")).rejects.toBeInstanceOf(ImapError);
+    await client.close();
+    expect(server.folders.get("INBOX")?.messages.map((m) => m.uid)).toEqual([1, 2]);
+    expect(server.imapLines.filter((l) => l.includes("EXPUNGE")).map((l) => l.replace(/^\S+ /, ""))).toEqual([
+      "UID EXPUNGE 1",
+    ]);
+  }));
+
+test("IMAP: a server that announces only IMAP4rev2 moves with MOVE, which is part of it", () =>
+  withFake({ rev2: true }, async (server) => {
+    const client = await ImapClient.open({ ...imapOpts(), port: server.imapPort });
+    server.deliver("INBOX", "one");
+    await client.open("INBOX", false);
+    await client.move(1, "Archive");
+    await client.close();
+    expect(server.folders.get("Archive")?.messages).toHaveLength(1);
+    expect(server.folders.get("INBOX")?.messages).toEqual([]);
+  }));
 
 test.each([true, false])("mail response timeout closes the socket (IMAP=%s)", async (imap) => {
   let peer: Socket | undefined;

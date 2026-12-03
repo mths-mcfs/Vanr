@@ -114,6 +114,10 @@ export async function startFakeMail(
     namespace?: string;
     refuse?: string;
     startTls?: boolean;
+    /** Announces IMAP4rev2 alone, whose base has MOVE. */
+    rev2?: boolean;
+    /** Stops supporting UIDPLUS once a message is copied. */
+    losesUidPlus?: boolean;
   } = {},
 ): Promise<FakeMailServer> {
   const user = "lia@workshop.test";
@@ -155,6 +159,10 @@ export async function startFakeMail(
       if (cmd === "UID") {
         cmd = `UID ${(args[0] ?? "").toUpperCase()}`;
         args = args.slice(1);
+      }
+      if (cmd === "CAPABILITY" && options.rev2) {
+        send("* CAPABILITY IMAP4rev2");
+        return send(`${tag} OK capabilities`);
       }
       if (cmd === "CAPABILITY") {
         send(
@@ -237,6 +245,10 @@ export async function startFakeMail(
         const to = folders.get(unquote(args[1] ?? ""));
         if (!msg || !to) return send(`${tag} NO cannot copy`);
         to.messages.push({ ...msg, uid: to.nextUid++ });
+        if (options.losesUidPlus) {
+          options.uidPlus = false;
+          send("* CAPABILITY IMAP4rev1");
+        }
         return send(`${tag} OK copied`);
       }
       if (cmd === "UID EXPUNGE" && options.uidPlus) {
