@@ -1,25 +1,28 @@
-// A channel or a direct message: its header, its history with the agents at work below it, the
-// person's private drafts, who is typing, and the composer (or, for someone reading a public channel
-// they have not joined, a way to join). A channel this person cannot read looks exactly like one that
-// does not exist.
+// A channel or a direct message, in one column for reading: what stands above it (the channel's tools, or
+// who the agent is), its history with the agents at work below it, the person's private drafts, who is
+// typing, and the composer (or, for someone reading a public channel they have not joined, a way to
+// join). The open tab shows the name, so the heading is there for who can't see it. A channel this person
+// cannot read looks exactly like one that does not exist.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Channel, Message } from "@vanr/contract";
-import { AgentSigil, Avatar, Button, EmptyState, ErrorState, Icon, Spinner } from "@vanr/ui";
-import { Hash, Lock, MessagesSquare, Pin, Settings2, Users, WifiOff } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Button, EmptyState, ErrorState, Icon, Spinner } from "@vanr/ui";
+import { Lock, MessagesSquare, Pin, Settings2, Users, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
-import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
+import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { useChannelSubscription, useRealtimeStatus } from "../../realtime/react.tsx";
 import { useDirectory } from "../control/cards.ts";
+import { AgentDmHeader, useStarters } from "./AgentDmHeader.tsx";
 import { MembersDialog, PinsDialog, SettingsDialog, useMemberCount, usePinToggle } from "./ChannelPanels.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { Drafts } from "./Drafts.tsx";
 import {
+  useFollowEnd,
   useForgetChannel,
   useHistory,
   useLiveRuns,
@@ -31,7 +34,7 @@ import {
 import { LiveRuns } from "./LiveRuns.tsx";
 import { LANDING_MS, type LiveRun, showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
-import { dayKey, MessageLog, NEAR_END_PX } from "./MessageLog.tsx";
+import { dayKey, MessageLog } from "./MessageLog.tsx";
 import { AgentNotices } from "./Notices.tsx";
 import { RecapButton } from "./Recap.tsx";
 import { ThreadPanel } from "./Thread.tsx";
@@ -126,69 +129,21 @@ function JoinBar({ channel }: { channel: Channel }) {
 function Header({ target, onFocus }: { target: Kind; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
   const { directory } = useConversation();
-  if (target.kind === "channel") {
-    const { channel } = target;
-    const priv = channel.visibility === "private";
-    return (
-      <header className="chat__head">
-        <h1 className="chat__title">
-          <Icon icon={priv ? Lock : Hash} size="sm" />
-          <span>{channel.name}</span>
-          <span className="vr-visually-hidden">{priv ? t("room.private") : t("room.public")}</span>
-        </h1>
-        {channel.topic !== "" && <p className="chat__topic">{channel.topic}</p>}
-        <ChannelTools channel={channel} onFocus={onFocus} />
-      </header>
-    );
-  }
-  if (target.kind === "person") {
-    const name = directory.personName(target.userId);
-    return (
-      <header className="chat__head">
-        <h1 className="chat__title">
-          <Avatar name={name} size="sm" aria-hidden="true" />
-          <span>{name}</span>
-        </h1>
-      </header>
-    );
-  }
-  return <AgentHeader agentId={target.agentId} />;
-}
-
-/** A direct message with an agent: who it is, what it does, who looks after it and what it runs on. */
-function AgentHeader({ agentId }: { agentId: string }) {
-  const t = useMessages("chat");
-  const agents = useLookup("agents");
-  const { workspaceId, directory } = useConversation();
-  const listed = useApiQuery("listAgents", { workspaceId });
-  const agent = listed.data?.find((candidate) => candidate.id === agentId);
-  const owner = directory.agentOwner(agentId);
-  const role = agent === undefined ? undefined : agents(`role.${agent.role}`);
-  // An agent on the API is described by its model alone; Claude Code and Codex by name, then model.
-  const runsOn =
-    agent === undefined
-      ? undefined
-      : agent.harness.kind === "model"
-        ? agent.harness.model === ""
-          ? undefined
-          : t("dm.agentModel", { model: agent.harness.model })
-        : agent.harness.model === ""
-          ? t("dm.agentHarnessOnly", { harness: agents(`harness.kind.${agent.harness.kind}`) ?? "" })
-          : t("dm.agentHarness", {
-              harness: agents(`harness.kind.${agent.harness.kind}`) ?? "",
-              model: agent.harness.model,
-            });
+  if (target.kind === "agent") return <AgentDmHeader agentId={target.agentId} />;
+  if (target.kind === "person")
+    return <h1 className="vr-visually-hidden">{directory.personName(target.userId)}</h1>;
+  const { channel } = target;
+  const priv = channel.visibility === "private";
   return (
     <header className="chat__head">
-      <h1 className="chat__title">
-        <AgentSigil agentId={agentId} name="" size="sm" aria-hidden="true" />
-        <span>{directory.agentName(agentId)}</span>
+      <h1 className="vr-visually-hidden">
+        {channel.name} {priv ? t("room.private") : t("room.public")}
       </h1>
-      <ul className="chat__facts" aria-label={t("dm.agentFacts")}>
-        {role !== undefined && <li>{role}</li>}
-        {owner !== undefined && <li>{t("dm.agentOwner", { name: directory.personName(owner) })}</li>}
-        {runsOn !== undefined && <li>{runsOn}</li>}
-      </ul>
+      {priv && <Icon icon={Lock} size="sm" />}
+      <p className="chat__topic" title={channel.topic}>
+        {channel.topic}
+      </p>
+      <ChannelTools channel={channel} onFocus={onFocus} />
     </header>
   );
 }
@@ -200,7 +155,6 @@ function History({
   focus,
   onOpenThread,
   onLost,
-  children,
 }: {
   target: Kind;
   member: boolean;
@@ -209,7 +163,6 @@ function History({
   onOpenThread: (rootId: string) => void;
   /** The person can no longer read the channel. */
   onLost: () => void;
-  children?: ReactNode;
 }) {
   const t = useMessages("chat");
   const common = useMessages("common");
@@ -221,9 +174,9 @@ function History({
   const signal = useTypingSignal(channelId);
   const status = useRealtimeStatus();
   const [quoting, setQuoting] = useState<Message | null>(null);
-  const scroller = useRef<HTMLDivElement>(null);
+  const starters = useStarters(workspaceId, target.kind === "agent" ? target.agentId : undefined);
+  const { scroller, content, atEnd, onScroll } = useFollowEnd(history.latest.isSuccess);
   const root = useRef<HTMLDivElement>(null);
-  const atBottom = useRef(true);
   // Older messages are on their way in at the start: the list keeps the place from its end.
   const prepending = useRef(false);
   const [unread] = useState(unreadAtOpen);
@@ -245,14 +198,7 @@ function History({
   const jumpTo = useCallback(() => {
     root.current?.querySelector(".chat-live")?.scrollIntoView({ block: "nearest" });
   }, []);
-  const streamed = live.reduce((sum, run) => sum + run.text.length + run.steps.length, 0);
 
-  // Follow the agents' streaming while the person is at the bottom (new messages: the log follows them).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on every change of what streams.
-  useLayoutEffect(() => {
-    const element = scroller.current;
-    if (element !== null && atBottom.current) element.scrollTop = element.scrollHeight;
-  }, [streamed, live.length]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: once the first message changed, the older ones are in.
   useLayoutEffect(() => {
     prepending.current = false;
@@ -288,57 +234,51 @@ function History({
 
   return (
     <div className="chat__body" ref={root}>
-      <div
-        className="chat__scroll"
-        ref={scroller}
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END_PX;
-        }}
-      >
-        {children}
-        {history.canLoadOlder && (
-          <div className="chat__older">
-            <Button size="sm" variant="ghost" loading={history.loadingOlder} onClick={loadOlder}>
-              {t("history.older")}
-            </Button>
-            {history.olderError !== null && (
-              <p className="chat-note chat-note--danger" role="alert">
-                {t("history.olderFailed", { error: describe(history.olderError) })}
-              </p>
-            )}
-          </div>
-        )}
-        {messages.length === 0 && live.length === 0 ? (
-          <EmptyState
-            icon={<Icon icon={MessagesSquare} size="lg" />}
-            title={target.kind === "channel" ? t("history.emptyChannel") : t("history.emptyDm")}
-            description={t("history.emptyHint")}
-          />
-        ) : (
-          <MessageLog
-            messages={messages}
-            unreadAtOpen={unread}
-            scroller={scroller}
-            atEnd={atBottom}
-            prepending={prepending}
-            focus={focus}
-            label={t("history.label")}
-            renderDay={(iso) => <DayLabel iso={iso} now={now} />}
-            renderMessage={(message, continued) => (
-              <MessageItem
-                message={message}
-                continued={continued}
-                onQuote={onQuote}
-                onRetry={onRetry}
-                onOpenThread={onOpenThread}
-                {...(target.kind === "channel" && member && { pin })}
-              />
-            )}
-          />
-        )}
-        <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={root} />
-        <Drafts threadId={null} />
+      <div className="chat__scroll" ref={scroller} onScroll={onScroll}>
+        <div className="chat__column" ref={content}>
+          {history.canLoadOlder && (
+            <div className="chat__older">
+              <Button size="sm" variant="ghost" loading={history.loadingOlder} onClick={loadOlder}>
+                {t("history.older")}
+              </Button>
+              {history.olderError !== null && (
+                <p className="chat-note chat-note--danger" role="alert">
+                  {t("history.olderFailed", { error: describe(history.olderError) })}
+                </p>
+              )}
+            </div>
+          )}
+          {messages.length === 0 && live.length === 0 ? (
+            <EmptyState
+              icon={<Icon icon={MessagesSquare} size="lg" />}
+              title={target.kind === "channel" ? t("history.emptyChannel") : t("history.emptyDm")}
+              description={t("history.emptyHint")}
+            />
+          ) : (
+            <MessageLog
+              messages={messages}
+              unreadAtOpen={unread}
+              scroller={scroller}
+              atEnd={atEnd}
+              prepending={prepending}
+              focus={focus}
+              label={t("history.label")}
+              renderDay={(iso) => <DayLabel iso={iso} now={now} />}
+              renderMessage={(message, continued) => (
+                <MessageItem
+                  message={message}
+                  continued={continued}
+                  onQuote={onQuote}
+                  onRetry={onRetry}
+                  onOpenThread={onOpenThread}
+                  {...(target.kind === "channel" && member && { pin })}
+                />
+              )}
+            />
+          )}
+          <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={root} />
+          <Drafts threadId={null} />
+        </div>
       </div>
       <TypingLine userIds={typing} />
       <WorkingNotice runs={live} onJump={jumpTo} />
@@ -360,6 +300,7 @@ function History({
           audience={{ isDm: target.kind !== "channel" }}
           liveAgents={liveAgents}
           attach={{ workspaceId, channelId }}
+          starters={starters}
         />
       ) : (
         <JoinBar channel={target.channel} />
@@ -429,7 +370,7 @@ function ConversationView({
   );
 }
 
-/** The channel's people, pins and settings, from its header. */
+/** The channel's people, pins and settings, above the history. */
 function ChannelTools({ channel, onFocus }: { channel: Channel; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
   const { member } = useConversation();
@@ -439,17 +380,24 @@ function ChannelTools({ channel, onFocus }: { channel: Channel; onFocus: (messag
   return (
     <div className="chat__tools">
       <RecapButton onOpenMessage={onFocus} />
-      <Button size="sm" variant="ghost" onClick={() => setOpen("members")}>
-        <Icon icon={Users} size="sm" />
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => setOpen("members")}
+        icon={<Icon icon={Users} size="sm" />}
+      >
         {count === undefined ? t("people.button") : t("people.buttonCount", { count })}
       </Button>
-      <Button size="sm" variant="ghost" onClick={() => setOpen("pins")}>
-        <Icon icon={Pin} size="sm" />
+      <Button size="sm" variant="ghost" onClick={() => setOpen("pins")} icon={<Icon icon={Pin} size="sm" />}>
         {t("pins.button")}
       </Button>
       {member && (
-        <Button size="sm" variant="ghost" onClick={() => setOpen("settings")}>
-          <Icon icon={Settings2} size="sm" />
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => setOpen("settings")}
+          icon={<Icon icon={Settings2} size="sm" />}
+        >
           {t("setup.button")}
         </Button>
       )}

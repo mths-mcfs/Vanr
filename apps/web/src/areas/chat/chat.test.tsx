@@ -282,6 +282,51 @@ describe("a channel", () => {
     expect(screen.queryByRole("listbox") === null).toBe(true);
   });
 
+  test("the @ button opens the same list, with a space before it when a word is there", async () => {
+    const app = await open("/channel/ch_general");
+    const field = await screen.findByRole("textbox", { name: "Write in #general" });
+    await app.user.type(field, "ask");
+    await app.user.click(screen.getByRole("button", { name: "Mention someone" }));
+    expect((field as HTMLTextAreaElement).value).toBe("ask @");
+    expect(screen.getByRole("listbox", { name: "People and agents to mention" })).toBeDefined();
+    expect(document.activeElement === field).toBe(true);
+  });
+
+  test("Ctrl+B makes the selection bold and leaves the workspace's list where it is", async () => {
+    const app = await open("/channel/ch_general");
+    const field = (await screen.findByRole("textbox", { name: "Write in #general" })) as HTMLTextAreaElement;
+    await app.user.type(field, "warm kiln");
+    field.setSelectionRange(0, 4);
+    await app.user.keyboard("{Control>}b{/Control}");
+    expect(field.value).toBe("**warm** kiln");
+    expect(screen.getByRole("button", { name: "Hide navigation" })).toBeDefined();
+  });
+
+  test("the formatting buttons show on demand", async () => {
+    const app = await open("/channel/ch_general");
+    const field = (await screen.findByRole("textbox", { name: "Write in #general" })) as HTMLTextAreaElement;
+    expect(screen.queryByRole("toolbar", { name: "Formatting" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Formatting" }));
+    const marks = screen.getByRole("toolbar", { name: "Formatting" });
+    await app.user.click(within(marks).getByRole("button", { name: "Italic" }));
+    expect(field.value).toBe("__");
+  });
+
+  test("the screen's heading names the channel, and its people, pins and settings are above the history", async () => {
+    const app = await open("/channel/ch_general");
+    const main = await screen.findByRole("main");
+    expect(await within(main).findByRole("heading", { level: 1, name: /general/ })).toBeDefined();
+    for (const [button, dialog] of [
+      [/in the channel$/, "People in #general"],
+      ["Pinned", "Pinned messages"],
+      ["Settings", "Settings for #general"],
+    ] as const) {
+      await app.user.click(await within(main).findByRole("button", { name: button }));
+      await screen.findByRole("dialog", { name: dialog });
+      await app.user.keyboard("{Escape}");
+    }
+  });
+
   test("a quote rides along and can be dropped before sending", async () => {
     const server = newServer();
     server.state.messages.push(message({ id: "msg_hi", body: "Proofs at noon" }));
@@ -418,6 +463,9 @@ describe("an agent at work", () => {
       });
       server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_1", tool: null });
     });
+    const row = within(run).getByRole("button", { name: /Scout.*remember.*Kiln B runs hot/ });
+    expect(within(run).queryByRole("list", { name: "What Scout did so far" }) === null).toBe(true);
+    await app.user.click(row);
     const steps = within(run).getByRole("list", { name: "What Scout did so far" });
     const tool = within(steps).getByRole("button", { name: /remember/ });
     await app.user.click(tool);
@@ -440,6 +488,57 @@ describe("an agent at work", () => {
     });
     expect(await screen.findByText("Saved: Kiln B runs hot")).toBeDefined();
     await waitFor(() => expect(screen.queryByRole("region", { name: "Scout at work" }) === null).toBe(true));
+  });
+
+  test("a row says how far the plan is, opens into the latest steps, and leads to the whole run", async () => {
+    const server = newServer();
+    live(server);
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    const run = await screen.findByRole("region", { name: "Scout at work" });
+    expect(within(run).queryByText(/ of /) === null).toBe(true);
+    await act(async () => {
+      server.emit(WS, {
+        type: "run.tool_call",
+        ...base,
+        toolUseId: "tu_plan",
+        tool: "update_plan",
+        input: {
+          steps: [
+            { text: "Read the log", status: "done" },
+            { text: "Ask Jonas", status: "canceled" },
+            { text: "Write the notice", status: "in_progress" },
+          ],
+        },
+      });
+      for (let i = 1; i <= 6; i += 1) {
+        const call = { ...base, toolUseId: `tu_${i}`, tool: `tool_${i}` };
+        server.emit(WS, { type: "run.tool_call", ...call });
+        if (i < 6) server.emit(WS, { type: "run.tool_result", ...call, text: "ok", isError: false });
+      }
+      server.emit(WS, {
+        type: "run.tool_terminal",
+        ...base,
+        toolUseId: "tu_6",
+        offset: 0,
+        chunk: "\u001b[32mfirst line\u001b[0m\r\n",
+      });
+    });
+    expect(within(run).getByText("1 of 2")).toBeDefined();
+    const row = within(run).getByRole("button", { name: /tool_6/ });
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    await app.user.click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    expect(within(run).getByText("Write the notice")).toBeDefined();
+    const steps = within(run).getByRole("list", { name: "What Scout did so far" });
+    expect(within(steps).getAllByRole("button")).toHaveLength(5);
+    expect(within(steps).queryByRole("button", { name: /tool_1/ }) === null).toBe(true);
+    expect(within(run).getByText(/earlier step/)).toBeDefined();
+    expect(within(run).getByRole("region", { name: "The command's terminal" }).textContent).toBe(
+      "first line",
+    );
+    await app.user.click(within(run).getByRole("button", { name: "View details" }));
+    const panel = await screen.findByRole("dialog", { name: "Run" });
+    expect(await within(panel).findByRole("button", { name: /tool_1/ })).toBeDefined();
   });
 
   test("whoever asked may stop it after confirming; someone else gets no stop button", async () => {
@@ -519,6 +618,8 @@ describe("an agent at work", () => {
     expect(within(steps).getByRole("region", { name: "What went wrong" }).textContent).toBe("3 pages");
     // No browser tool in the run: its browser steps are never asked for.
     expect(app.server.calls.some((call) => call.method === "listAgentBrowserLog")).toBe(false);
+    await app.user.click(screen.getByRole("button", { name: "View details" }));
+    expect(await screen.findByRole("dialog", { name: "Run" })).toBeDefined();
   });
 
   test("a run that used the browser shows its browser steps under the saved ones", async () => {

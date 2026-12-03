@@ -645,7 +645,7 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
   const t = useMessages("chat");
   const lookup = useLookup("chat");
   const { locale } = useLocale();
-  const { mention, directory } = useConversation();
+  const { mention, directory, me } = useConversation();
   const authorName = useAuthorName();
   const name = authorName(message.author);
   const { meta } = message;
@@ -663,6 +663,7 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
       className="chat-message"
       data-continued={continued || undefined}
       data-author={message.author.type}
+      data-mine={(message.author.type === "person" && message.author.id === me.userId) || undefined}
       data-local={message.local}
       data-retracted={retracted !== undefined || undefined}
       data-deleted={deleted || undefined}

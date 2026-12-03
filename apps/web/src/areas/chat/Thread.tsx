@@ -63,8 +63,12 @@ function MuteMenu({
   return (
     <Menu>
       <MenuTrigger asChild>
-        <Button size="sm" variant="ghost" loading={mute.isPending || unmute.isPending}>
-          <Icon icon={MicOff} size="sm" />
+        <Button
+          size="sm"
+          variant="ghost"
+          loading={mute.isPending || unmute.isPending}
+          icon={<Icon icon={MicOff} size="sm" />}
+        >
           {muted.length === 0 ? t("mute.button") : t("mute.buttonCount", { count: muted.length })}
         </Button>
       </MenuTrigger>
@@ -126,8 +130,8 @@ function Controls({
         onClick={() =>
           toggle.mutate({ workspaceId, threadId: rootId }, { onError: (error) => outcome.failed(error) })
         }
+        icon={<Icon icon={following ? BellOff : Bell} size="sm" />}
       >
-        <Icon icon={following ? BellOff : Bell} size="sm" />
         {following ? t("thread.tracking") : t("thread.track")}
       </Button>
       {member && <MuteMenu rootId={rootId} agentIds={agentIds} muted={info?.mutedAgentIds ?? []} />}
@@ -233,9 +237,6 @@ export function ThreadPanel({
             {replyCount > 0 && <span>{counted}</span>}
           </p>
         </div>
-        {(data !== undefined || root !== undefined) && (
-          <Controls rootId={rootId} info={data} agentIds={spoke} />
-        )}
         {onClose !== undefined && (
           <div className="chat-thread__window">
             {/* A thread with no record yet has no page of its own: it lives beside its channel. */}
@@ -258,6 +259,9 @@ export function ThreadPanel({
               <Icon icon={X} size="sm" />
             </button>
           </div>
+        )}
+        {(data !== undefined || root !== undefined) && (
+          <Controls rootId={rootId} info={data} agentIds={spoke} />
         )}
       </header>
       {info.isError && info.error.status !== 404 && (

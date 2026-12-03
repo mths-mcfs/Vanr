@@ -80,9 +80,10 @@ describe("losing a private channel while it is open", () => {
       });
     });
     expect(await screen.findByText("There's no conversation here")).toBeDefined();
-    expect(screen.queryByText("board-room") === null).toBe(true);
     expect(screen.queryByText("Pricing for next year") === null).toBe(true);
     expect(screen.queryByText("Raise it 4% secret") === null).toBe(true);
+    // Its name leaves the sidebar and the tab with the next read of the lists.
+    await waitFor(() => expect(screen.queryByText("board-room") === null).toBe(true));
     expect(cached(app, "ch_board")).toBe(0);
   });
 
