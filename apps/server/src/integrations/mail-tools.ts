@@ -10,6 +10,7 @@ import { effectiveLevel } from "@vanr/engine/action-credential";
 import { schema } from "@vanr/engine/db";
 import type { Preview } from "@vanr/engine/effects";
 import { randomId } from "@vanr/engine/ids";
+import { injectionNotice } from "@vanr/engine/injection";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { queueSend } from "../outbox";
@@ -362,7 +363,7 @@ const mailRead = define({
     const { mail } = await withImap(ctx.deps, b.account, (imap) =>
       readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now()),
     );
-    return [
+    const text = [
       `From: ${mail.from}`,
       `To: ${mail.to.join(", ")}`,
       ...(mail.cc.length ? [`Cc: ${mail.cc.join(", ")}`] : []),
@@ -372,6 +373,8 @@ const mailRead = define({
       "",
       mail.text,
     ].join("\n");
+    const notice = injectionNotice("email", text);
+    return notice ? `${notice}\n\n${text}` : text;
   },
 });
 
