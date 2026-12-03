@@ -69,6 +69,8 @@ export function FormView({
       onSubmit: ({ value }) =>
         defs.every((def) => toValue(def, value[def.id]) === null) ? t("form.nothing") : undefined,
     },
+    // The last row's "added" would sit beside what is wrong with this one.
+    onSubmitInvalid: () => create.reset(),
     onSubmit: async ({ value, formApi }) => {
       const filled = defs.flatMap((def) => {
         const each = toValue(def, value[def.id]);

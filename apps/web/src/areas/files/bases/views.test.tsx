@@ -220,8 +220,11 @@ describe("a form", () => {
     await app.user.clear(link);
     await app.user.type(link, "https://vanr.test/");
     await app.user.click(send);
-    await waitFor(() => expect(tasks.rows).toHaveLength(3));
+    await within(form).findByText("Row added.");
     expect(tasks.rows[2]?.props).toEqual({ hours: 4, link: "https://vanr.test/" });
+    await app.user.click(send);
+    await within(form).findByText("Fill in at least one field.");
+    expect(within(form).queryByText("Row added.")).toBeNull();
   });
 
   test("a refused row keeps what was typed, and sending twice adds one row", async () => {

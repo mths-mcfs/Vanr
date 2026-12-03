@@ -45,7 +45,7 @@ const sliceOf = (index: number) => SLICES[index % SLICES.length];
 
 type Point = { key: string; label: string; value: number | null; text: string };
 
-/** A whole number of things, or an average without its endless decimals. */
+/** An average without its endless decimals. */
 const rounded = (n: number) => (Math.abs(n) >= 1 ? Math.round(n * 100) / 100 : Number(n.toPrecision(3)));
 
 export default function ChartView({
