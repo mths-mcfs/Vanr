@@ -84,13 +84,12 @@ describe("sameLook", () => {
 
 describe("randomLook", () => {
   test("uses the randomness it is given", () => {
-    expect(randomLook(() => 0)).toEqual({ ...DEFAULT, adornment: "none" });
+    expect(randomLook(() => 0)).toEqual(DEFAULT);
     expect(randomLook(() => 0.999)).toEqual({
       body: "peek",
       color: "noite",
       eyes: "dot",
       ink: "light",
-      adornment: "none",
     });
   });
 });

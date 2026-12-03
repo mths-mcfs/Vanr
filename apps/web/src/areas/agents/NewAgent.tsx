@@ -86,7 +86,10 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
   const [role, setRole] = useState<AgentRole>("assistant");
   const [name, setName] = useState("");
   const [typedHandle, setTypedHandle] = useState<string | null>(null);
-  const [appearance, setAppearance] = useState<AgentAppearance>(() => randomLook());
+  const [appearance, setAppearance] = useState<AgentAppearance>(() => ({
+    ...randomLook(),
+    adornment: "none",
+  }));
   const [instructions, setInstructions] = useState("");
   const [channelIds, setChannelIds] = useState<string[] | null>(null);
   const [model, setModel] = useState<string | null>(null);

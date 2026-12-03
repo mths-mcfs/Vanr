@@ -51,7 +51,7 @@ export function AppearanceFields({
             variant="secondary"
             icon={<Shuffle size={16} />}
             disabled={disabled}
-            onClick={() => onChange(randomLook())}
+            onClick={() => onChange({ ...value, ...randomLook() })}
           >
             {t("appearance.random")}
           </Button>

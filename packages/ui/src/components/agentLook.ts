@@ -2,7 +2,7 @@
 // Colour and eyes are free text at the API; body and ink are the contract's closed lists. Every list starts
 // with the value a missing or unknown part reads as. Agents saved before these options existed keep what they
 // have stored, and each of their parts is drawn as the closest option of today.
-import { AGENT_INKS, type AgentAppearance, type AgentInk, OFFERED_AGENT_BODIES } from "@vanr/contract";
+import { AGENT_INKS, type AgentInk, OFFERED_AGENT_BODIES } from "@vanr/contract";
 
 /** The gradient of the tile behind the body. */
 export const AGENT_COLORS = [
@@ -88,14 +88,13 @@ export function sameLook(a: unknown, b: unknown): boolean {
   return (Object.keys(LOOK_PARTS) as LookPart[]).every((part) => x[part] === y[part]);
 }
 
-/** A look for "Shuffle". */
-export function randomLook(random: () => number = Math.random): AgentLook & AgentAppearance {
+/** A look for "Shuffle": the drawn parts only, so what else an agent has stored can stay. */
+export function randomLook(random: () => number = Math.random): AgentLook {
   const at = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length) % list.length] as T;
   return {
     body: at(OFFERED_AGENT_BODIES),
     color: at(AGENT_COLORS),
     eyes: at(AGENT_EYES),
     ink: at(AGENT_INKS),
-    adornment: "none",
   };
 }

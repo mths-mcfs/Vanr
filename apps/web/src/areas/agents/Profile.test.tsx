@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
+import type { AgentAppearance } from "@vanr/contract";
 import { type App, chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
 const BASE = "/workspace/workspace_birchwood/agents";
@@ -379,8 +380,12 @@ describe("the agent's settings", () => {
     expect(unsaved()).toBe(false);
   });
 
-  test("Shuffle gives the agent another look", async () => {
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
+  test("Shuffle gives the agent another look, and saving it keeps the parts that are no longer drawn", async () => {
+    const server = newServer();
+    const earlier = { adornment: "leaf", mouth: "grin", extra: "tie" } as const;
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) tally.appearance = { ...earlier, color: "moss", eyes: "sleepy" };
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
     const preview = await screen.findByRole("img", { name: "How the agent looks" });
     const look = () => JSON.stringify({ ...preview.dataset });
     const before = look();
@@ -388,6 +393,15 @@ describe("the agent's settings", () => {
     for (let i = 0; i < 4 && look() === before; i++)
       await app.user.click(screen.getByRole("button", { name: "Shuffle" }));
     expect(look() === before).toBe(false);
+    await app.user.click(screen.getByRole("button", { name: "Save settings" }));
+    expect(await screen.findByText("Settings saved")).toBeDefined();
+    expect(agentIn(app, "agt_tally").appearance).toEqual({
+      ...earlier,
+      body: preview.dataset.body,
+      color: preview.dataset.tone,
+      eyes: preview.dataset.eyes,
+      ink: preview.dataset.ink,
+    } as AgentAppearance);
   });
 
   test("Enter in a read-only settings form sends nothing", async () => {
