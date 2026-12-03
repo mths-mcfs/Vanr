@@ -54,7 +54,7 @@ function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: Age
   const option = (kind: HarnessKind) => runtime.options.find((candidate) => candidate.kind === kind);
   const current = option(runtime.harness);
   const remote = runtime.harness !== "model";
-  // What the agent's key runs. The saved model may have stayed behind when the key changed: it still shows.
+  // What the agent's key runs, nothing without one. A saved model left behind by a key change still shows.
   const runs = option("model")?.models ?? [];
   const stale = !runs.some((model) => model.value === agent.model);
   const send = (body: {
@@ -135,7 +135,7 @@ function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: Age
           >
             {stale && (
               <SelectItem value={agent.model} disabled>
-                {agent.model}
+                {agent.harness.modelLabel ?? agent.model}
               </SelectItem>
             )}
             {runs.map((model) => (

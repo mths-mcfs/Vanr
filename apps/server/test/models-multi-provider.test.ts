@@ -244,6 +244,38 @@ test(
   SERVER_TEST_MS,
 );
 
+test(
+  "once its last key is revoked, the harness offers only what still answers, and the saved model keeps its name",
+  async () => {
+    const { client, workspaceId, key, support } = await team();
+    const credential = await key("openai");
+    const { id: agentId } = await support("sol", { model: "gpt-6.2-sol", credentialId: credential.id });
+    const offered = async () => {
+      const { options } = await client.getAgentRuntime({ workspaceId, agentId });
+      return options.find((o) => o.kind === "model")?.models.map((m) => m.value);
+    };
+    const gpt = ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"];
+    expect(await offered()).toEqual(gpt);
+    await client.deleteCredential({ workspaceId, credentialId: credential.id });
+
+    const { config } = server.deps;
+    const installed = config.model;
+    try {
+      // The installation's own key answers now, then no key at all, then the test model of a dev installation.
+      expect(await offered()).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
+      config.model = { provider: "workspace_only" };
+      expect(await offered()).toEqual([]);
+      config.model = { provider: "fake", delayMs: 0, forced: false };
+      expect(await offered()).toEqual(gpt);
+    } finally {
+      config.model = installed;
+    }
+    const { model, harness } = await client.getAgent({ workspaceId, agentId });
+    expect([model, harness.modelLabel]).toEqual(["gpt-6.2-sol", "GPT-6.2 Sol"]);
+  },
+  SERVER_TEST_MS,
+);
+
 describe("an agent on an OpenAI key", () => {
   test(
     "a turn with a tool: the workspace's key, the exact cost in the ledger and the cap it decides",

@@ -19,7 +19,7 @@ export const AgentRole: Schema<C.AgentRole> = s.literal("assistant", "content", 
 export const AgentAppearance: Schema<C.AgentAppearance> = s.object({ adornment: s.string, body: s.lenient(s.lazy(() => AgentBody)), color: s.string, extra: s.lenient(s.lazy(() => AgentExtra)), eyes: s.string, ink: s.lenient(s.lazy(() => AgentInk)), mouth: s.lenient(s.lazy(() => AgentMouth)) });
 export const AgentAudience: Schema<C.AgentAudience> = s.object({ mode: s.literal("everyone", "owner", "people"), userIds: s.array(s.string) });
 export const HarnessKind: Schema<C.HarnessKind> = s.literal("claude_code", "codex", "model");
-export const AgentHarnessRef: Schema<C.AgentHarnessRef> = s.object({ environment: s.nullable(s.string), kind: s.lazy(() => HarnessKind), model: s.string });
+export const AgentHarnessRef: Schema<C.AgentHarnessRef> = s.object({ environment: s.nullable(s.string), kind: s.lazy(() => HarnessKind), model: s.string, modelLabel: s.nullable(s.string) });
 export const AgentAdvisor: Schema<C.AgentAdvisor> = s.object({ maxUses: s.number, model: s.string });
 export const Agent: Schema<C.Agent> = s.object({ id: s.string, advisor: s.nullable(s.lazy(() => AgentAdvisor)), appearance: s.lazy(() => AgentAppearance), archivedAt: s.nullable(s.string), audience: s.lazy(() => AgentAudience), busy: s.boolean, createdAt: s.string, handle: s.string, harness: s.lazy(() => AgentHarnessRef), instructions: s.string, model: s.string, name: s.string, ownerUserId: s.string, reachable: s.boolean, role: s.lazy(() => AgentRole), testModel: s.boolean });
 export const AgentChannel: Schema<C.AgentChannel> = s.object({ id: s.string, draftFirst: s.boolean, replyMode: s.lazy(() => ReplyMode) });

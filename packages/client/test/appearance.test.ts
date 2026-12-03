@@ -12,7 +12,7 @@ const agent = (id: string, appearance: Record<string, unknown>) => ({
   busy: false,
   createdAt: "2026-11-01T00:00:00.000Z",
   handle: id,
-  harness: { environment: null, kind: "model", model: "m" },
+  harness: { environment: null, kind: "model", model: "m", modelLabel: null },
   instructions: "",
   model: "m",
   name: id,

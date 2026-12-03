@@ -225,18 +225,37 @@ describe("the harness and the model", () => {
     expect(screen.getByRole("radio", { name: /^Model/ }).hasAttribute("disabled")).toBe(true);
   });
 
-  test("only the models its key runs are offered, and a saved one the key no longer runs still shows", async () => {
+  test("only the models its key runs are offered, none without a key, and the saved one keeps its name", async () => {
     const server = newServer();
-    for (const agent of server.agents) agent.model = "gpt-6.2-sol";
-    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
-    const model = await screen.findByRole("combobox", { name: "Model" });
-    expect(model.textContent).toBe("GPT-6.2 Sol");
-    await app.user.click(model);
-    expect((await screen.findAllByRole("option")).map((each) => each.textContent)).toEqual(["GPT-6.2 Sol"]);
-    agentIn(app, "agt_scout").model = "gpt-old";
-    cleanup();
-    await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_iris", server });
-    expect((await screen.findByRole("combobox", { name: "Model" })).textContent).toBe("gpt-old");
+    for (const agent of server.agents) {
+      agent.model = "gpt-6.2-sol";
+      agent.harness = { ...agent.harness, model: "gpt-6.2-sol", modelLabel: "GPT-6.2 Sol" };
+    }
+    const offered = async (name = "GPT-6.2 Sol") => {
+      const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
+      const model = await screen.findByRole("combobox", { name: "Model" });
+      expect(model.textContent).toBe(name);
+      await app.user.click(model);
+      const options = await screen.findAllByRole("option");
+      const found = options.map((each) => [each.textContent, each.getAttribute("aria-disabled") === "true"]);
+      cleanup();
+      return found;
+    };
+    expect(await offered()).toEqual([["GPT-6.2 Sol", false]]);
+    server.agentWork.withoutKey.add("agt_scout");
+    expect(await offered()).toEqual([["GPT-6.2 Sol", true]]);
+    // Out of the catalog: its id is the only name there is.
+    for (const agent of server.agents) agent.harness = { ...agent.harness, modelLabel: null };
+    expect(await offered("gpt-6.2-sol")).toEqual([["gpt-6.2-sol", true]]);
+  });
+
+  test("a member reads the model's name on the cover, though their own list leaves its provider out", async () => {
+    const server = newServer();
+    for (const agent of server.agents)
+      agent.harness = { ...agent.harness, model: "gemini-4-neon", modelLabel: "Gemini 4 Neon" };
+    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
+    expect(await screen.findByText("Model · Gemini 4 Neon")).toBeDefined();
+    expect(app.server.calls.some((call) => call.method === "listModels")).toBe(false);
   });
 });
 

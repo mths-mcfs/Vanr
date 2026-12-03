@@ -75,6 +75,11 @@ export const FAKE_MODELS: T.Model[] = [
   },
 ];
 
+const named = (id: string) => ({
+  model: id,
+  modelLabel: FAKE_MODELS.find((model) => model.id === id)?.label ?? null,
+});
+
 export class FakeAgents {
   readonly extras = new Map<string, Extra>();
   skills: FakeSkill[] = [];
@@ -87,6 +92,8 @@ export class FakeAgents {
   privateRuns = new Set<string>();
   /** Someone else's private drafts each agent is writing, by agent id: only how many. */
   readonly privateDrafts = new Map<string, number>();
+  /** The agents no key answers: their harness offers no model. */
+  readonly withoutKey = new Set<string>();
 
   constructor(private readonly host: Host) {}
 
@@ -98,6 +105,7 @@ export class FakeAgents {
     this.delegations = [];
     this.privateRuns = new Set();
     this.privateDrafts.clear();
+    this.withoutKey.clear();
   }
 
   seed(): void {
@@ -299,10 +307,9 @@ export class FakeAgents {
           available: true,
           reason: null,
           defaultModel: "claude-haiku-5-5",
-          models: FAKE_MODELS.filter((model) => model.provider === provider).map((model) => ({
-            label: model.label,
-            value: model.id,
-          })),
+          models: FAKE_MODELS.filter(
+            (model) => model.provider === provider && !this.withoutKey.has(agent.id),
+          ).map((model) => ({ label: model.label, value: model.id })),
         },
         remote("claude_code"),
         remote("codex"),
@@ -437,7 +444,7 @@ export class FakeAgents {
           archivedAt: null,
           busy: false,
           createdAt: this.host.now().toISOString(),
-          harness: { environment: null, kind: "model", model: text(params.model) ?? "claude-haiku-5-5" },
+          harness: { environment: null, kind: "model", ...named(text(params.model) ?? "claude-haiku-5-5") },
           reachable: true,
           testModel: false,
         };
@@ -553,7 +560,7 @@ export class FakeAgents {
         }
         if (manager && model !== undefined) {
           agent.model = model;
-          agent.harness = { ...agent.harness, model };
+          agent.harness = { ...agent.harness, ...named(model) };
         }
         if (typeof params.fallback === "boolean") this.extra(agent).fallback = params.fallback;
         return reply(200, this.harness(agent));

@@ -44,6 +44,8 @@ export interface AgentHarnessRef {
   environment: string | null;
   kind: HarnessKind;
   model: string;
+  /** The model's name, whoever is looking; null when the catalog doesn't have it. */
+  modelLabel: string | null;
 }
 
 /** Advisor: the agent's model asks a more capable one in the middle of an answer. */

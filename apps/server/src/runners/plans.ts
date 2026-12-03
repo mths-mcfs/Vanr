@@ -134,13 +134,16 @@ export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: stri
         eq(runners.pairedByUserId, viewerId),
       ),
     );
-  const provider =
-    (await modelProviderOf(deps, agent)) ?? findModel(agent.model)?.provider ?? ("anthropic" as const);
+  // The test model runs any model: the saved one's provider fills the list. With no key at all, nothing runs.
+  const testModel = await deps.testModelFor(agent.workspaceId);
+  const provider = testModel({ credentialId: agent.credentialId, harnessKind: "model" })
+    ? (findModel(agent.model)?.provider ?? "anthropic")
+    : await modelProviderOf(deps, agent);
   const model: HarnessOption = {
     kind: "model",
     available: true,
     reason: null,
-    defaultModel: utilityModel(provider, DEFAULT_MODEL),
+    defaultModel: provider ? utilityModel(provider, DEFAULT_MODEL) : "",
     models: MODELS.filter((m) => m.provider === provider).map((m) => ({
       value: m.id,
       label: m.label,

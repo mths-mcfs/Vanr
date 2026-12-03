@@ -11,6 +11,7 @@ import {
   can,
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { findModel } from "@vanr/engine/models/catalog";
 import type { BudgetScope } from "@vanr/engine/usage";
 import { and, count, eq, gte, inArray, isNull, notInArray, or, sql, sum } from "drizzle-orm";
 import type { Hono } from "hono";
@@ -84,6 +85,7 @@ export function toAppearance(stored: AgentAppearance): AgentAppearance {
 }
 
 export function toAgent(row: Talker, viewerId: string, busy: boolean, testModel: boolean): Agent {
+  const model = row.harnessModel ?? row.model;
   return {
     id: row.id,
     name: row.name,
@@ -95,7 +97,12 @@ export function toAgent(row: Talker, viewerId: string, busy: boolean, testModel:
     audience: { mode: row.visibilityMode, userIds: row.audienceUserIds },
     reachable: canTalkTo(row, viewerId),
     appearance: toAppearance(row.appearance),
-    harness: { kind: row.harnessKind, model: row.harnessModel ?? row.model, environment: row.environmentId },
+    harness: {
+      kind: row.harnessKind,
+      model,
+      modelLabel: findModel(model)?.label ?? null,
+      environment: row.environmentId,
+    },
     advisor: row.advisorModel ? { model: row.advisorModel, maxUses: row.advisorMaxUses } : null,
     busy,
     testModel,
