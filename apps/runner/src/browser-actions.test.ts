@@ -592,7 +592,7 @@ test.skipIf(!chrome)(
     let paused = false;
     // The first step of `fill` (focus and clear the field) is held until the request is canceled.
     s.cdp.send = async (...x: unknown[]) => {
-      const [method, params] = x as [string, { expression?: string }];
+      const [method, params] = x as [string, { functionDeclaration?: string }];
       const late = c.signal.aborted;
       const going = original(...x);
       if (late && method !== "Page.stopLoading") tried.push(going.catch(() => {}));
@@ -600,8 +600,8 @@ test.skipIf(!chrome)(
       if (late) after.push(method);
       if (
         !paused &&
-        method === "Runtime.evaluate" &&
-        params?.expression?.includes("getOwnPropertyDescriptor")
+        method === "Runtime.callFunctionOn" &&
+        params?.functionDeclaration?.includes("getOwnPropertyDescriptor")
       ) {
         paused = true;
         reached();
@@ -645,6 +645,113 @@ test.skipIf(!chrome)(
     }
   },
   30_000,
+);
+
+test.skipIf(!chrome)(
+  "read numbers what is inside open components, and the number takes the click, the text and the secret",
+  async () => {
+    const a = agent();
+    const posts: string[] = [];
+    sites.page("site.test", "/comprar", async (req) => {
+      posts.push(await req.text());
+      return html("<title>feito</title><button>Outro</button>");
+    });
+    // As in a design system: the label is slotted text, and one component sits inside another.
+    sites.page("site.test", "/shadow", () =>
+      html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed>
+        <button aria-hidden="true">Escondido do leitor</button>
+        <script>
+          const define = (name, mode, body) => customElements.define(name, class extends HTMLElement {
+            connectedCallback() { this.attachShadow({ mode }).innerHTML = body; } });
+          define('my-switch', 'open', '<div role="switch" tabindex="0" aria-label="Avisos" style="width:40px;height:20px" onclick="document.title=\\'ligado\\'"></div>');
+          define('my-closed', 'closed', '<button>Fechado</button>');
+          define('my-form', 'open', '<form method="post" action="/comprar"><input name="nota" placeholder="Nota"><input name="chave" placeholder="Chave"><my-switch></my-switch><button><slot></slot></button></form>');
+        </script>`),
+    );
+    const page = await open(a, sites.https("site.test", "/shadow"));
+    const number = (line: string) => {
+      const n = new RegExp(`\\[(\\d+)\\] ${line}`).exec(page.text ?? "")?.[1];
+      if (!n) throw new Error(`${line} not in ${page.text}`);
+      return n;
+    };
+    expect(page.text).toContain('button "Escondido do leitor"');
+    expect(page.text).not.toContain("Fechado");
+    await act(a, { action: "click", selector: number('switch "Avisos"') });
+    expect((await act(a, { action: "tabs" })).title).toBe("ligado");
+    await act(a, { action: "fill", selector: number('text "Nota"'), text: "rapido" });
+    secrets = [{ name: "CHAVE", target: "env", browser: binding(["site.test"]), value: "k3y-Shadow-77" }];
+    try {
+      await act(a, { action: "type_secret", selector: `@${number('text "Chave"')}`, name: "CHAVE" });
+      secrets = [];
+      const filled = await act(a, { action: "read" });
+      expect(filled.text).toContain('= "rapido"');
+      expect(filled.text).toContain('text "Chave" (secret)');
+      expect(filled.text).not.toContain("k3y-Shadow-77");
+    } finally {
+      secrets = [];
+    }
+    const buy = number('button "Comprar agora"');
+    const r = await inspect(a, { action: "click", selector: buy });
+    expect(r.element).toMatchObject({ tag: "button", label: "Comprar agora", submits: true });
+    expect(consequenceOf(r.element, "click")).toBe("purchase");
+    // The component by its selector: the click lands on the same button, through the slotted text.
+    expect((await inspect(a, { action: "click", selector: "my-form" })).allowed).toBe(true);
+    expect(posts).toEqual([]);
+    await act(a, { action: "click", selector: buy, expect: r.fingerprint });
+    expect(posts).toEqual(["nota=rapido&chave=k3y-Shadow-77"]);
+    // The numbers were of the document that went away.
+    expect(await failure(act(a, { action: "click", selector: buy }))).toStartWith("not_found:");
+    expect((await inspect(a, { action: "click", selector: buy })).element).toBeNull();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "what is in a masked field comes out neither in read nor in the check, though the accessibility tree has it",
+  async () => {
+    const a = agent();
+    const typed = "tok-TYPED-9931";
+    sites.page("site.test", "/masked", () =>
+      html(`<style>.m { -webkit-text-security: disc }</style>
+        <input id="token" aria-label="API token"><button id="copy" aria-labelledby="token">x</button>
+        <input class="m" id="own" name="own" value="tok-OWN-1234"><button aria-labelledby="own">y</button>
+        <input class="m" id="bare" value="tok-BARE-1234" style="width:200px">
+        <textarea class="m" id="area">tok-AREA-1234</textarea>
+        <div class="m" contenteditable="true" id="rich">tok-RICH-1234</div>
+        <input type="password" id="pw" value="tok-PASS-1234">
+        <div id="around" style="width:900px"><textarea class="m" style="width:90px">tok-AROUND-1234</textarea></div>`),
+    );
+    secrets = [{ name: "TOKEN", target: "env", browser: binding(["site.test"]), value: typed }];
+    try {
+      await open(a, sites.https("site.test", "/masked"));
+      await act(a, { action: "type_secret", selector: "#token", name: "TOKEN" });
+    } finally {
+      // From here on nothing masks the value by its text: only the field's own protection is left.
+      secrets = [];
+    }
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    const tree = JSON.stringify(await s.cdp.send("Accessibility.getFullAXTree", {}, s.pages[0].sessionId));
+    for (const v of [typed, "tok-OWN-1234", "tok-BARE-1234"]) expect(tree).toContain(v);
+    const read = await act(a, { action: "read" });
+    const seen = [read.text];
+    expect(read.text).toContain('text "API token" (secret)');
+    expect(read.text).toContain('textarea "area" (secret)');
+    const count = read.text?.match(/^\[\d+\]/gm)?.length ?? 0;
+    expect(count).toBe(9);
+    for (let n = 1; n <= count; n++)
+      for (const action of ["click", "check", "select", "upload"] as const) {
+        const r = await inspect(a, { action, selector: String(n) });
+        expect(r.element).not.toBeNull();
+        seen.push(JSON.stringify(r));
+      }
+    const around = await inspect(a, { action: "click", selector: "#around" });
+    expect(around.element?.tag).toBe("div");
+    seen.push(JSON.stringify(around));
+    await act(a, { action: "click", selector: "#token" });
+    seen.push(JSON.stringify(await inspect(a, { action: "press" })));
+    expect(seen.filter((x) => x?.includes("tok-"))).toEqual([]);
+  },
+  60_000,
 );
 
 test.skipIf(!chrome)("keyboard rejects frame focus inside open and closed shadow roots", async () => {

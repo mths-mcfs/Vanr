@@ -257,3 +257,175 @@ test.skipIf(!chrome)(
   },
   60_000,
 );
+
+test.skipIf(!chrome)(
+  "iframes: the allowed ones are read and clicked under their own rule, the denied and unknown ones are not there",
+  async () => {
+    const a = agent();
+    for (const h of ["in.site.test", "read.test", "late.test"]) sites.dns.set(h, [SITE_IP]);
+    const clicks: string[] = [];
+    const rules = [
+      { pattern: "site.test", access: "write" as const },
+      { pattern: "frame.test", access: "write" as const },
+      { pattern: "read.test", access: "read" as const },
+    ];
+    const strict = policy({ level: "strict", sites: rules });
+    const button = (name: string) =>
+      `<button style="width:120px;height:30px" onclick="fetch('/clicked?${name}')">${name}</button>`;
+    for (const host of ["site.test", "in.site.test", "frame.test", "read.test", "other.test"]) {
+      sites.page(host, "/clicked", (_req, url) => {
+        clicks.push(`${host} ${url.search.slice(1)}`);
+        return new Response("ok");
+      });
+      // The button starts below the fold of the frame.
+      sites.page(host, "/frame", () =>
+        html(`<div style="height:600px"></div>${button(`In-${host}`)}<input type="checkbox" aria-label="Box-${host}">
+          <input value="typed-${host}" aria-label="Field-${host}"><div style="height:600px"></div>`),
+      );
+    }
+    // A process of its own inside another, with an allowed site inside a denied one.
+    sites.page("frame.test", "/nest", () =>
+      html(
+        `<iframe src="${sites.https("site.test", "/frame")}" style="margin:17px;border:4px solid"></iframe>`,
+      ),
+    );
+    sites.page("other.test", "/nest", () =>
+      html(`<iframe src="${sites.https("frame.test", "/frame")}"></iframe>`),
+    );
+    const frame = (src: string) =>
+      `<iframe src="${src}" style="border:3px solid;padding:9px;margin:5px"></iframe>`;
+    sites.page("site.test", "/frames", () =>
+      html(`<div style="height:1500px">topo</div>
+        ${frame(sites.https("frame.test", "/frame"))}${frame(sites.https("frame.test", "/nest"))}
+        ${frame("/frame")}${frame(sites.https("read.test", "/frame"))}
+        <iframe srcdoc="<button onclick=&quot;fetch('/clicked?srcdoc')&quot;>In-srcdoc</button>"></iframe>
+        ${frame(sites.https("other.test", "/frame"))}${frame(sites.https("other.test", "/nest"))}
+        ${frame(sites.https("in.site.test", "/frame"))}${frame(sites.https("www.itau.com.br", "/frame"))}
+        ${frame("data:text/html,<button>In-data</button>")}
+        <iframe sandbox="allow-scripts" srcdoc="<button>In-sandbox</button>"></iframe>`),
+    );
+    await open(a, sites.https("site.test", "/frames"), strict);
+    let text = "";
+    const number = (line: string, nth = 0) => {
+      const n = [...text.matchAll(new RegExp(`^\\[(\\d+)\\] ${line}`, "gm"))][nth]?.[1];
+      if (!n) throw new Error(`${line} not in ${text}`);
+      return n;
+    };
+    const read = async (p = strict) => {
+      text = (await act(a, { action: "read" }, p)).text ?? "";
+    };
+    await read();
+    const names = [...text.matchAll(/button "In-([^"]+)"/g)].map((m) => m[1]);
+    expect(names.toSorted()).toEqual(["frame.test", "read.test", "site.test", "site.test", "srcdoc"]);
+    expect(text).toContain(`In the embedded frame https://frame.test:${sites.tlsPort}:`);
+    for (const denied of ["other.test", "in.site.test", "itau", "In-data", "In-sandbox"])
+      expect(text).not.toContain(denied);
+
+    // Each allowed frame: another process, one inside another, the page's own process and a srcdoc.
+    const target = number('button "In-frame.test"');
+    const r = await inspect(a, { action: "click", selector: target }, strict);
+    expect(r).toMatchObject({
+      allowed: true,
+      url: sites.https("frame.test", "/frame"),
+      element: { tag: "button", label: "In-frame.test" },
+    });
+    await act(a, { action: "click", selector: target, expect: r.fingerprint }, strict);
+    await act(a, { action: "check", selector: number('checkbox "Box-frame.test"') }, strict);
+    await act(a, { action: "click", selector: number('button "In-site.test"', 0) }, strict);
+    await act(a, { action: "click", selector: number('button "In-site.test"', 1) }, strict);
+    await act(a, { action: "click", selector: number('button "In-srcdoc"') }, strict);
+    expect(clicks).toEqual([
+      "frame.test In-frame.test",
+      "site.test In-site.test",
+      "site.test In-site.test",
+      "site.test srcdoc",
+    ]);
+    const field = number('text "Field-frame.test"');
+    expect(await failure(act(a, { action: "fill", selector: field, text: "x" }, strict))).toContain(
+      "Inside an embedded frame",
+    );
+    expect((await inspect(a, { action: "upload", selector: field }, strict)).allowed).toBe(false);
+    const readOnly = number('button "In-read.test"');
+    expect((await inspect(a, { action: "click", selector: readOnly }, strict)).allowed).toBe(false);
+    expect(await failure(act(a, { action: "click", selector: readOnly }, strict))).toContain("read-only");
+    expect(await failure(act(a, { action: "click", selector: "iframe" }, strict))).toStartWith(
+      "not_allowed:",
+    );
+    await read();
+    expect(text).toContain('checkbox "Box-frame.test" [x]');
+
+    // Numbers taken while the rule let the agent in stop working when it no longer does.
+    const free = policy();
+    await read(free);
+    for (const [name, nth] of [["other.test"], ["in.site.test"], ["frame.test", 1]] as const) {
+      const n = number(`button "In-${name}"`, nth);
+      expect((await inspect(a, { action: "click", selector: n }, free)).element?.label).toBe(`In-${name}`);
+      expect((await inspect(a, { action: "click", selector: n }, strict)).element).toBeNull();
+      expect(await failure(act(a, { action: "click", selector: n }, strict))).toStartWith("not_found:");
+    }
+    expect(clicks).toHaveLength(4);
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "a frame that moved on, is covered or is scaled gets no click",
+  async () => {
+    const a = agent();
+    const clicks: string[] = [];
+    for (const host of ["frame.test", "other.test"])
+      sites.page(host, "/clicked", (_req, url) => {
+        clicks.push(host + url.search);
+        return new Response("ok");
+      });
+    const body = `<body style="margin:0"><button style="width:300px;height:60px" onclick="fetch('/clicked')">Ir</button>
+      <button style="width:300px;height:60px" onclick="fetch('/clicked?wrong')">Apagar</button>`;
+    sites.page("frame.test", "/go", () => html(body));
+    sites.page("other.test", "/go", () => html(body));
+    sites.page("site.test", "/one", (_req, url) =>
+      html(`<iframe id="f" src="${sites.https("frame.test", "/go")}" style="border:0;${url.searchParams.get("css") ?? ""}"></iframe>
+        ${url.searchParams.has("cover") ? '<div style="position:fixed;inset:0"></div>' : ""}`),
+    );
+    const at = (query: string) => sites.https("site.test", `/one?${query}`);
+    const first = async (query: string) => {
+      const text = (await open(a, at(query))).text ?? "";
+      const n = /\[(\d+)\] button "Ir"/.exec(text)?.[1];
+      if (!n) throw new Error(text);
+      return n;
+    };
+    for (const css of ["transform:scale(0.5)", "transform:rotate(180deg)", "transform:scaleX(-1)"]) {
+      const n = await first(`css=${encodeURIComponent(css)}`);
+      expect((await inspect(a, { action: "click", selector: n })).element).toBeNull();
+      expect(await failure(act(a, { action: "click", selector: n }))).toContain("scaled or rotated");
+    }
+    expect(await failure(act(a, { action: "click", selector: await first("cover") }))).toStartWith(
+      "page_changed:",
+    );
+    // The frame keeps its place and goes to another site with the same button.
+    const n = await first("");
+    const r = await inspect(a, { action: "click", selector: n });
+    expect(r.element?.label).toBe("Ir");
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    const arrived = async () => (await act(a, { action: "read" })).text?.includes("other.test");
+    const refs = s.refs;
+    await s.cdp.send(
+      "Runtime.evaluate",
+      {
+        expression: `document.querySelector("#f").src = ${JSON.stringify(sites.https("other.test", "/go"))}`,
+      },
+      s.pages[0].sessionId,
+    );
+    while (!(await arrived())) await Bun.sleep(50);
+    // The worst case of a number from before: in the new process, its node's id is the same button's.
+    s.refs = refs.map((old: object, i: number) => ({ ...old, backendNodeId: s.refs[i].backendNodeId }));
+    expect(await failure(act(a, { action: "click", selector: n, expect: r.fingerprint }))).toStartWith(
+      "page_changed:",
+    );
+    expect(await failure(act(a, { action: "click", selector: n }))).toStartWith("not_found:");
+    expect(clicks).toEqual([]);
+    // The same frame, in the open: the click goes to the button of that number.
+    await act(a, { action: "click", selector: await first("") });
+    expect(clicks).toEqual(["frame.test"]);
+  },
+  60_000,
+);
