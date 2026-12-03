@@ -34,6 +34,52 @@ test("signatures of the formats the Drive shows", () => {
   expect(sniffType(b(0, 1, 2, 3, 0xfe), "x.bin")).toBeNull();
 });
 
+test("EPUB by its name, like the Office formats, and a phone's .m4a with a generic brand", () => {
+  expect(sniffType(b("PK", 3, 4, 20), "book.epub")).toBe("application/epub+zip");
+  expect(sniffType(b(0, 0, 0, 0x20, "ftypmp42"), "memo.m4a")).toBe("audio/mp4");
+  expect(sniffType(b(0, 0, 0, 0x20, "ftypmp42"), "clip.mp4")).toBe("video/mp4");
+});
+
+test("a WebM is audio only when every one of its tracks is", () => {
+  const el = (id: number[], ...body: (number | string)[]) => {
+    const bytes = [...b(...body)];
+    return [...id, 0x40 | (bytes.length >> 8), bytes.length & 0xff, ...bytes];
+  };
+  const header = el([0x1a, 0x45, 0xdf, 0xa3], ...el([0x42, 0x82], "webm"));
+  const track = (type: number, codecPrivate = 0) =>
+    el([0xae], ...el([0xd7], 1), ...el([0x83], type), ...el([0x63, 0xa2], ...Array(codecPrivate).fill(7)));
+  /** A live recording: the segment doesn't know its size. */
+  const webm = (...tracks: number[][]) =>
+    b(
+      ...header,
+      0x18,
+      0x53,
+      0x80,
+      0x67,
+      1,
+      ...Array(7).fill(0xff),
+      ...el([0x15, 0x49, 0xa9, 0x66], "info"),
+      ...el([0x16, 0x54, 0xae, 0x6b], ...tracks.flat()),
+      0x1f,
+      0x43,
+      0xb6,
+      0x75,
+    );
+  const [video, audio] = [1, 2];
+  expect(sniffType(webm(track(audio)), "voice.webm")).toBe("audio/webm");
+  expect(sniffType(webm(track(audio), track(audio)), "voice.webm")).toBe("audio/webm");
+  expect(sniffType(webm(track(video)), "clip.webm")).toBe("video/webm");
+  expect(sniffType(webm(track(audio), track(video)), "clip.webm")).toBe("video/webm");
+  // A Vorbis track carries kilobytes of codebooks: alone, it may end past the bytes read; followed by a track that
+  // isn't seen, it doesn't decide.
+  expect(sniffType(webm(track(audio, 5000)), "voice.webm")).toBe("audio/webm");
+  expect(sniffType(webm(track(audio, 5000), track(video)), "clip.webm")).toBe("video/webm");
+  // Cut anywhere, it never becomes audio by accident.
+  const both = webm(track(audio), track(video));
+  for (let at = 4; at < both.length; at++)
+    expect(sniffType(both.subarray(0, at), "x.webm")).not.toBe("audio/webm");
+});
+
 test("attack: HTML or SVG with an image name and type stay HTML and SVG (and are not safe inline)", () => {
   for (const [body, type] of [
     ["<!DOCTYPE html><script>fetch('/api')</script>", "text/html"],

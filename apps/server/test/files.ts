@@ -1,4 +1,4 @@
-// Test files made on the spot (a PDF with text per page, docx, pptx, xlsx, PNG), with no binary kept
+// Test files made on the spot (a PDF with text per page, docx, pptx, xlsx, odt, epub, PNG), with no binary kept
 // in the repository.
 import { strToU8, zipSync } from "fflate";
 import sharp from "sharp";
@@ -37,6 +37,10 @@ export function makeZip(files: Record<string, string | Uint8Array>): Uint8Array 
   );
 }
 
+const OFFICE_RELS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const relationships = (...rels: [id: string, type: string, target: string][]) =>
+  `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.map(([id, type, target]) => `<Relationship Id="${id}" Type="${OFFICE_RELS}/${type}" Target="${target}"/>`).join("")}</Relationships>`;
+
 const para = (text: string, style?: string) =>
   `<w:p>${style ? `<w:pPr><w:pStyle w:val="${style}"/></w:pPr>` : ""}<w:r><w:t>${text}</w:t></w:r></w:p>`;
 
@@ -47,46 +51,82 @@ export function makeDocx(paragraphs: { text: string; style?: string }[]): Uint8A
   });
 }
 
-export function makePptx(slides: string[][]): Uint8Array {
-  // The presentation's manifest and its relationships, as every real .pptx has: they give the slide order.
-  const ids = slides.map((_, i) => i + 1);
+/** `order` gives the slide file (1-based) at each position of the presentation. */
+export function makePptx(slides: string[][], order = slides.map((_, i) => i + 1)): Uint8Array {
   const files: Record<string, string> = {
     "[Content_Types].xml": "<Types/>",
-    "ppt/presentation.xml": `<p:presentation><p:sldIdLst>${ids.map((n) => `<p:sldId id="${255 + n}" r:id="rId${n}"/>`).join("")}</p:sldIdLst></p:presentation>`,
-    "ppt/_rels/presentation.xml.rels": `<Relationships>${ids.map((n) => `<Relationship Id="rId${n}" Target="slides/slide${n}.xml"/>`).join("")}</Relationships>`,
+    "_rels/.rels": relationships(["rId1", "officeDocument", "ppt/presentation.xml"]),
+    "ppt/presentation.xml": `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="${OFFICE_RELS}"><p:sldIdLst>${order.map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 1}"/>`).join("")}</p:sldIdLst></p:presentation>`,
+    "ppt/_rels/presentation.xml.rels": relationships(
+      ...order.map((n, i): [string, string, string] => [`rId${i + 1}`, "slide", `slides/slide${n}.xml`]),
+    ),
   };
   for (const [i, lines] of slides.entries())
     files[`ppt/slides/slide${i + 1}.xml`] =
-      `<p:sld><p:cSld><p:spTree>${lines.map((l) => `<a:p><a:r><a:t>${l}</a:t></a:r></a:p>`).join("")}</p:spTree></p:cSld></p:sld>`;
+      `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody>${lines.map((l) => `<a:p><a:r><a:t>${l}</a:t></a:r></a:p>`).join("")}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
   return makeZip(files);
 }
 
 /** One sheet per item; the text cells go in sharedStrings. */
 export function makeXlsx(sheets: { name: string; rows: (string | number)[][] }[]): Uint8Array {
+  const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
   const shared: string[] = [];
   const files: Record<string, string> = {
     "[Content_Types].xml": "<Types/>",
-    "xl/workbook.xml": `<workbook><sheets>${sheets.map((s, i) => `<sheet name="${s.name}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`,
-    // The workbook's relationships, as every real .xlsx has: they point each sheet at its part.
-    "xl/_rels/workbook.xml.rels": `<Relationships>${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}</Relationships>`,
+    "_rels/.rels": relationships(["rId1", "officeDocument", "xl/workbook.xml"]),
+    "xl/workbook.xml": `<workbook xmlns="${main}" xmlns:r="${OFFICE_RELS}"><sheets>${sheets.map((s, i) => `<sheet name="${s.name}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": relationships(
+      ...sheets.map((_, i): [string, string, string] => [
+        `rId${i + 1}`,
+        "worksheet",
+        `worksheets/sheet${i + 1}.xml`,
+      ]),
+      [`rId${sheets.length + 1}`, "sharedStrings", "sharedStrings.xml"],
+    ),
   };
   for (const [i, s] of sheets.entries()) {
     const rows = s.rows
       .map(
-        (r) =>
-          `<row>${r
-            .map((cell) => {
-              if (typeof cell === "number") return `<c><v>${cell}</v></c>`;
+        (r, y) =>
+          `<row r="${y + 1}">${r
+            .map((cell, x) => {
+              const at = `r="${String.fromCharCode(65 + x)}${y + 1}"`;
+              if (typeof cell === "number") return `<c ${at}><v>${cell}</v></c>`;
               shared.push(cell);
-              return `<c t="s"><v>${shared.length - 1}</v></c>`;
+              return `<c ${at} t="s"><v>${shared.length - 1}</v></c>`;
             })
             .join("")}</row>`,
       )
       .join("");
-    files[`xl/worksheets/sheet${i + 1}.xml`] = `<worksheet><sheetData>${rows}</sheetData></worksheet>`;
+    files[`xl/worksheets/sheet${i + 1}.xml`] =
+      `<worksheet xmlns="${main}"><sheetData>${rows}</sheetData></worksheet>`;
   }
-  files["xl/sharedStrings.xml"] = `<sst>${shared.map((t) => `<si><t>${t}</t></si>`).join("")}</sst>`;
+  files["xl/sharedStrings.xml"] =
+    `<sst xmlns="${main}">${shared.map((t) => `<si><t>${t}</t></si>`).join("")}</sst>`;
   return makeZip(files);
+}
+
+/** An OpenDocument text: a heading and its paragraphs. */
+export function makeOdt(heading: string, paragraphs: string[]): Uint8Array {
+  return makeZip({
+    mimetype: "application/vnd.oasis.opendocument.text",
+    "content.xml": `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:h text:outline-level="1">${heading}</text:h>${paragraphs.map((p) => `<text:p>${p}</text:p>`).join("")}</office:text></office:body></office:document-content>`,
+  });
+}
+
+/** An EPUB with one file per chapter; `spine` gives the chapter (0-based) at each position of the reading order. */
+export function makeEpub(chapters: string[], spine = chapters.map((_, i) => i)): Uint8Array {
+  return makeZip({
+    mimetype: "application/epub+zip",
+    "META-INF/container.xml": `<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+    "book.opf": `<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest>${chapters.map((_, i) => `<item id="c${i}" href="c${i}.xhtml" media-type="application/xhtml+xml"/>`).join("")}</manifest><spine>${spine.map((i) => `<itemref idref="c${i}"/>`).join("")}</spine></package>`,
+    ...Object.fromEntries(
+      chapters.map((text, i) => [
+        `c${i}.xhtml`,
+        `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter ${i + 1}</h1><p>${text}</p></body></html>`,
+      ]),
+    ),
+  });
 }
 
 export async function makePng(width = 800, height = 600): Promise<Uint8Array> {

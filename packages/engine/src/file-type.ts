@@ -13,6 +13,7 @@ const OFFICE: Record<string, string> = {
   ods: "application/vnd.oasis.opendocument.spreadsheet",
   odp: "application/vnd.oasis.opendocument.presentation",
 };
+const EPUB = "application/epub+zip";
 const LEGACY_OFFICE: Record<string, string> = {
   doc: "application/msword",
   xls: "application/vnd.ms-excel",
@@ -67,6 +68,48 @@ function markupType(b: Uint8Array): string | null {
   return null;
 }
 
+/** An EBML number at `pos`: its first byte says how many bytes it takes. An id keeps that mark, a size doesn't. */
+function ebmlNumber(b: Uint8Array, pos: number, kind: "id" | "size"): { value: number; next: number } | null {
+  const first = b[pos] ?? 0;
+  const length = Math.clz32(first) - 23;
+  if (length > 8 || pos + length > b.length) return null;
+  let value = kind === "id" ? first : first & (0xff >> length);
+  for (let i = 1; i < length; i++) value = value * 256 + (b[pos + i] ?? 0);
+  // A size with every bit on means "unknown": a live recording.
+  if (kind === "size" && value >= 2 ** (7 * length) - 1) value = Number.POSITIVE_INFINITY;
+  return { value, next: pos + length };
+}
+
+/** The EBML elements from `at` to `end`, while they start inside `b` (the last one may end past it). */
+function* ebml(b: Uint8Array, at: number, end: number): Generator<{ id: number; from: number; to: number }> {
+  while (at < Math.min(end, b.length)) {
+    const id = ebmlNumber(b, at, "id");
+    const size = id && ebmlNumber(b, id.next, "size");
+    if (!size) return;
+    at = Math.min(size.next + size.value, end);
+    yield { id: id.value, from: size.next, to: at };
+  }
+}
+
+/** Every track of the WebM is audio. Tracks that don't fit in the first bytes count as video. */
+function webmIsAudio(b: Uint8Array): boolean {
+  const child = (id: number, from: number, to: number) => {
+    for (const e of ebml(b, from, to)) if (e.id === id) return e;
+    return null;
+  };
+  const segment = child(0x18538067, 0, Number.POSITIVE_INFINITY);
+  const tracks = segment && child(0x1654ae6b, segment.from, segment.to);
+  if (!tracks) return false;
+  let read = tracks.from;
+  for (const track of ebml(b, tracks.from, tracks.to)) {
+    read = track.to;
+    if (track.id !== 0xae) continue;
+    const type = child(0x83, track.from, track.to);
+    if (!type || b[type.from] !== 2) return false;
+  }
+  return read > tracks.from && read === tracks.to;
+}
+
 /** Detected type, or null when the bytes say nothing (then the file is served as binary). */
 export function sniffType(head: Uint8Array, fileName: string): string | null {
   const b = head.subarray(0, SNIFF_BYTES);
@@ -84,17 +127,20 @@ export function sniffType(head: Uint8Array, fileName: string): string | null {
     if (brand === "avif" || brand === "avis") return "image/avif";
     if (["heic", "heix", "mif1", "msf1"].includes(brand)) return "image/heic";
     if (brand === "qt  ") return "video/quicktime";
-    if (brand === "M4A " || brand === "M4B ") return "audio/mp4";
+    // Phone recorders write the generic brands in an .m4a.
+    if (brand === "M4A " || brand === "M4B " || e === "m4a") return "audio/mp4";
     return "video/mp4";
   }
-  if (bytesAt(b, 0, [0x1a, 0x45, 0xdf, 0xa3]))
-    return new TextDecoder().decode(b.subarray(0, 64)).includes("webm") ? "video/webm" : "video/x-matroska";
+  if (bytesAt(b, 0, [0x1a, 0x45, 0xdf, 0xa3])) {
+    if (!new TextDecoder().decode(b.subarray(0, 64)).includes("webm")) return "video/x-matroska";
+    return webmIsAudio(b) ? "audio/webm" : "video/webm";
+  }
   if (ascii(b, 0, "OggS")) return "audio/ogg";
   if (ascii(b, 0, "fLaC")) return "audio/flac";
   if (ascii(b, 0, "ID3") || (b[0] === 0xff && ((b[1] ?? 0) & 0xe0) === 0xe0)) return "audio/mpeg";
   if (ascii(b, 0, "%PDF-")) return "application/pdf";
   if (bytesAt(b, 0, [0x50, 0x4b, 0x03, 0x04]) || bytesAt(b, 0, [0x50, 0x4b, 0x05, 0x06]))
-    return OFFICE[e] ?? "application/zip";
+    return OFFICE[e] ?? (e === "epub" ? EPUB : "application/zip");
   if (bytesAt(b, 0, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))
     return LEGACY_OFFICE[e] ?? "application/x-ole-storage";
   if (bytesAt(b, 0, [0x1f, 0x8b])) return "application/gzip";
@@ -118,9 +164,5 @@ export function isTextual(type: string): boolean {
 
 export const isOffice = (type: string) => Object.values(OFFICE).includes(type);
 export const isLegacyOffice = (type: string) => Object.values(LEGACY_OFFICE).includes(type);
-export const officeKind = (type: string): "docx" | "xlsx" | "pptx" | null => {
-  if (type === OFFICE.docx) return "docx";
-  if (type === OFFICE.xlsx) return "xlsx";
-  if (type === OFFICE.pptx) return "pptx";
-  return null;
-};
+/** A zip of text parts: Office, OpenDocument and EPUB. */
+export const isZipDocument = (type: string) => isOffice(type) || type === EPUB;

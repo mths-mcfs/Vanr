@@ -159,8 +159,13 @@ function Uploaded({
       // biome-ignore lint/a11y/useMediaCaption: a file someone uploaded, with no captions to attach.
       view = <video className="files__media" src={url} controls preload="metadata" />;
     else if (type.startsWith("audio/"))
-      // biome-ignore lint/a11y/useMediaCaption: a file someone uploaded, with no captions to attach.
-      view = <audio src={url} controls preload="metadata" />;
+      view = (
+        <>
+          {/* biome-ignore lint/a11y/useMediaCaption: the transcript, when there is one, comes right below. */}
+          <audio src={url} controls preload="metadata" />
+          {content.totalPages > 0 && <ExtractedText workspaceId={workspaceId} detail={detail} />}
+        </>
+      );
     else view = <iframe className="files__frame" title={detail.title} src={`${url}${atPage}`} />;
   } else if (content.text !== null) view = <pre className="files__text">{content.text}</pre>;
   else if (content.totalPages > 0)

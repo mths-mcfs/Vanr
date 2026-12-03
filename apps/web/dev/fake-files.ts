@@ -95,6 +95,8 @@ export class FakeFiles {
   uploads: Upload[] = [];
   /** The part size upload sessions announce; tests make it small to see a file go up in parts. */
   partSize = 8 * 1024 * 1024;
+  /** The pages of text read from every uploaded file. */
+  pages: { page: number; markdown: string }[] = [];
 
   constructor(private readonly host: FilesHost) {}
 
@@ -325,7 +327,11 @@ export class FakeFiles {
       getFileText: within((scope, params) => {
         const file = this.find(scope.workspaceId, params.fileId);
         if (file === undefined) return notFound();
-        return reply(200, { version: file.versions.at(-1)?.version ?? 1, status: "none", pages: [] });
+        return reply(200, {
+          version: file.versions.at(-1)?.version ?? 1,
+          status: this.pages.length ? "ready" : "none",
+          pages: this.pages,
+        });
       }),
       getFileDownload: within((scope, params) => {
         const file = this.find(scope.workspaceId, params.fileId);
