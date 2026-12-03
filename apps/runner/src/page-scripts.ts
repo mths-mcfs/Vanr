@@ -160,6 +160,14 @@ const CONTROL_OF = `const up = (n) => n.assignedSlot || n.parentElement || (n.ge
   const CONTROL = 'button, input, select, textarea, a[href], label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [role=option], [contenteditable=""], [contenteditable="true"]';
   const controlOf = (n) => { for (; n && n.nodeType === 1; n = up(n)) if (n.matches(CONTROL)) return (n.tagName === "LABEL" && n.control) || n; return null; };`;
 
+/** The http(s) link a node is in, through slot and shadow root. A label is in its own links only, not in its field's. */
+export const LINK_FN = `function () {
+  ${CONTROL_OF}
+  let a = this;
+  while (a && !a.matches("a[href]")) a = up(a);
+  return a && /^https?:/i.test(a.href) ? a.href : null;
+}`;
+
 /**
  * The control that gets the click (the node itself, without one) if the node at the click point (`this`) gives it to
  * `el`: it is inside it, through slots and components. `was` is the control that was checked there: a component may

@@ -39,6 +39,7 @@ import {
   fingerprintOf,
   GETS_CLICK_FN,
   KEYS,
+  LINK_FN,
   LIST_FN,
   READ_SCRIPT,
   SLOTTED_FN,
@@ -1714,16 +1715,21 @@ export class CdpBrowser implements BrowserDriver {
     await s.cdp.send("Page.bringToFront", {}, sid);
     this.page(s, sid);
     // The editor an element is part of. Another one around it ends where something not editable, or a shadow root,
-    // stands between them; a field inside an editor is its own.
+    // stands between them; a field inside an editor is its own. None for what a component inside an editor shows in
+    // its slot: by the document it is of that editor, by what is drawn of the component, and Chrome mixes the two.
+    // A closed component does not tell its slot, so its name is enough.
     const editor = `(e) => {
-      while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable) e = e.parentElement;
+      while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable) {
+        if (e.assignedSlot || e.parentElement.localName.includes('-')) return null;
+        e = e.parentElement; }
       return e; }`;
     // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
     const focused = `function () {
       let a = document.activeElement;
       while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
       const editor = ${editor};
-      if (this.isContentEditable) return !!a && a.isContentEditable && editor(a) === editor(this);
+      const own = editor(this);
+      if (this.isContentEditable) return !!own && !!a && a.isContentEditable && editor(a) === own;
       while (a && a !== this) a = a.parentElement || a.getRootNode().host;
       return !!a; }`;
     // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
@@ -1782,14 +1788,9 @@ export class CdpBrowser implements BrowserDriver {
     await s.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base }, sid);
   }
 
-  /** The element's http(s) link (or that of the surrounding `<a>`), to follow without clicking on a read-only origin. */
+  /** The link to follow without clicking on a read-only origin, when no check came with the action. */
   private async linkOf(s: Session, t: Target): Promise<string | null> {
-    return this.call<string | null>(
-      s,
-      t.doc,
-      t.objectId,
-      "function () { const a = this.closest('a[href]'); return a && /^https?:/i.test(a.href) ? a.href : null; }",
-    );
+    return this.call<string | null>(s, t.doc, t.objectId, LINK_FN);
   }
 
   private async typeSecret(s: Session, name: string, t: Target | null, selector: string) {
@@ -1841,20 +1842,25 @@ export class CdpBrowser implements BrowserDriver {
     const on = pressed ? (hit ?? (await this.hitNow(s, t))) : t?.objectId;
     const seen =
       on || action === "press"
-        ? await this.facts(s, t, t?.doc ?? this.top(s, tab), on)
+        ? await this.facts(s, t, t?.doc ?? this.top(s, tab), on, action === "click" && !pressed)
         : { url, element: null, fingerprint: fingerprintOf([url], null) };
     this.page(s, tab.sessionId);
     return t?.doc.parent ? { ...seen, url: t.doc.url } : seen;
   }
 
-  /** What a node (without one, the focus) is and its document's addresses at that moment, with their fingerprint. */
-  private async facts(s: Session, t: Target | null, at: At, on = "") {
-    const fn = `function (focus, up) {
+  /**
+   * What a node (without one, the focus) is and its document's addresses at that moment, with their fingerprint. For
+   * a link to `follow`, the address is the node's own: a label's field may be inside a link the label is not in.
+   */
+  private async facts(s: Session, t: Target | null, at: At, on = "", follow = false) {
+    const fn = `function (focus, up, follow) {
       const route = [];
       for (let w = window; up--; ) route.push((w = w.parent).location.href);
-      return { url: location.href, route, element: (${DESCRIBE_FN}).call(this, focus) }; }`;
+      const element = (${DESCRIBE_FN}).call(this, focus);
+      if (element && follow) element.href = (${LINK_FN}).call(this);
+      return { url: location.href, route, element }; }`;
     type Seen = { url: string; route: string[]; element: ElementFacts | null };
-    const args = [{ value: !on }, { value: inherits(t?.doc) }];
+    const args = [{ value: !on }, { value: inherits(t?.doc) }, { value: follow }];
     const { url, route, element } = await this.call<Seen>(s, at, on || null, fn, args).catch(async (err) => {
       if (!t || (await this.alive(s, t))) throw err;
       throw new RunnerError("page_changed", "The element's document went away; nothing more was done");

@@ -776,7 +776,7 @@ test.skipIf(!chrome)(
       `other.test:${sites.tlsPort} is read-only`,
     );
     // Its link opens in its own tab, or not at all.
-    when = "a[href]'";
+    when = 'matches("a[href]")';
     expect(await failure(act(a, { action: "click", selector: "2" }, strict))).toStartWith("page_changed:");
     expect(await t.run("location.pathname")).toBe("/out");
     s.active = 1;
@@ -805,8 +805,14 @@ test.skipIf(!chrome)(
       <script>document.querySelector("my-l").attachShadow({ mode: "open" }).innerHTML = '<a href="${to("/notes")}"><slot></slot></a>'</script>`;
     sites.page("frame.test", "/in", () => html(links.replace(">Under<", ">Far<")));
     sites.page("site.test", "/in", () => html(links));
+    const labels = `<label id="used" for="m">Used</label><label id="named" for="f">Name</label><my-s><label id="shown" for="f">Shown</label></my-s>
+      <a href="${to("/swapped")}"><meter id="m" value="0.5"></meter><input id="f"></a>
+      <a href="${to("/notes")}"><label id="linked" for="b">Linked</label></a>
+      <script>document.querySelector("my-s").attachShadow({ mode: "open" }).innerHTML = "<p><slot></slot></p>"</script>`;
     sites.page("site.test", "/ro", () =>
-      html(`${links}<iframe src="${sites.https("frame.test", "/in")}"></iframe><iframe src="/in"></iframe>`),
+      html(
+        `${links}${labels}<iframe src="${sites.https("frame.test", "/in")}"></iframe><iframe src="/in"></iframe>`,
+      ),
     );
     const start = async () => {
       let text = "";
@@ -834,9 +840,12 @@ test.skipIf(!chrome)(
     };
     const framed = await check((await start())("Far", 0), mixed);
     expect((await act(a, framed, mixed)).url).toBe(to("/notes"));
-    for (const selector of ["#in", "#slotted"]) {
+    // With the check and without it, the same link.
+    for (const selector of ["#in", "#slotted", "#linked"]) {
       await start();
       expect((await act(a, await check(selector), ro)).url).toBe(to("/notes"));
+      await start();
+      expect((await act(a, { action: "click", selector }, ro)).url).toBe(to("/notes"));
     }
 
     const s = Reflect.get(browser, "sessions").get(a.id);
@@ -857,10 +866,15 @@ test.skipIf(!chrome)(
     expect(await failure(act(a, { action: "click", selector: "#l", expect: "" }, ro))).toStartWith(
       "page_changed:",
     );
-    // What is not a link stays read-only, checked or not.
-    const b = await inspect(a, { action: "click", selector: "#b" }, ro);
-    const go = act(a, { action: "click", selector: "#b", expect: b.fingerprint }, ro);
-    expect(await failure(go)).toContain("read-only");
+    // What is not in a link stays read-only, checked or not: a label is not in the link around its field.
+    for (const selector of ["#b", "#used", "#named", "#shown"]) {
+      const { element, fingerprint } = await inspect(a, { action: "click", selector }, ro);
+      expect(element?.href).toBeNull();
+      for (const expect_ of [fingerprint, undefined]) {
+        const refused = await failure(act(a, { action: "click", selector, expect: expect_ }, ro));
+        expect(refused).toMatch(/^not_allowed: .*read-only/);
+      }
+    }
     expect(sites.hits.slice(before).filter((h) => h.startsWith("other.test"))).toEqual([]);
 
     // The link changes right after it was compared: the address compared is the one that opens.

@@ -806,6 +806,44 @@ test.skipIf(!chrome)(
 );
 
 test.skipIf(!chrome)(
+  "fill touches nothing when a component inside an editor shows the field in its slot",
+  async () => {
+    const a = agent();
+    const slot = "<slot></slot>";
+    // What the component has around its slot: something not editable, nothing, or an editor of its own.
+    for (const [around, outer, mode, tag = "my-box"] of [
+      [`<div contenteditable="false">${slot}</div>`, true, "open"],
+      [`<div contenteditable="false">${slot}</div>`, true, "closed"],
+      [slot, true, "open", "section"],
+      [`<div contenteditable="true">${slot}</div>`, true, "open"],
+      [slot, false, "open"],
+      [slot, false, "closed"],
+    ] as const)
+      for (const inert of [true, false]) {
+        sites.page("site.test", "/slotted", () =>
+          html(`<my-doc></my-doc><script>
+            const doc = document.querySelector("my-doc").attachShadow({ mode: "open" });
+            doc.innerHTML = '<div id="outer" tabindex="0" contenteditable="${outer}"><p>Draft</p><${tag}><div id="cap" tabindex="0" contenteditable="true">Caption</div></${tag}><p>End</p></div>';
+            doc.querySelector("${tag}").attachShadow({ mode: "${mode}" }).innerHTML = ${JSON.stringify(around)};</script>`),
+        );
+        const page = await open(a, sites.https("site.test", "/slotted"));
+        const cap = /\[(\d+)\] \S+ "Caption"$/.exec(page.text ?? "")?.[1] ?? "none";
+        const t = tap(a, (_method, _code, pass) => pass());
+        await t.run(`doc.getElementById("outer").focus(); doc.getElementById("cap").inert = ${inert}`);
+        const r = await failure(act(a, { action: "fill", selector: cap, text: "new" }));
+        const texts = `[doc.activeElement.id, ...Array.from(doc.querySelectorAll("p, #cap"), (e) => e.textContent)].join()`;
+        const fills = !outer && !inert;
+        expect([r.split(":")[0], await t.run(texts)]).toEqual([
+          fills ? "passed" : "page_changed",
+          `${inert ? "outer" : "cap"},Draft,${fills ? "new" : "Caption"},End`,
+        ]);
+        t.off();
+      }
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
   "what is in a masked field comes out neither in read nor in the check, though the accessibility tree has it",
   async () => {
     const a = agent();
