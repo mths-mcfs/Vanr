@@ -41,7 +41,10 @@
   /* Three cards to a line, fewer as the sheet narrows or the open card takes its share. */
   .team__gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(max(13.5rem, (100% - 2 * var(--vr-space-3)) / 3), 1fr));
+    grid-template-columns: repeat(
+        auto-fill,
+        minmax(min(100%, max(13.5rem, (100% - 2 * var(--vr-space-3)) / 3)), 1fr)
+      );
     gap: var(--vr-space-3);
     margin: 0;
     padding: 0;

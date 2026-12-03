@@ -965,6 +965,13 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* Today's fill is close to the other days' in the light theme. */
+  .work-month__cell[data-today] .work-month__date {
+    font-weight: var(--vr-weight-strong);
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+  }
+
   .work-month__cell[data-outside] .work-month__date {
     color: var(--vr-fg-subtle);
   }

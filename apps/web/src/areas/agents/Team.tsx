@@ -3,7 +3,7 @@
 // narrow screen); Escape closes it. Who is at work comes from the active runs, which the run events
 // refetch; a delegation refetches the team, and one that arrives after the first load is marked new.
 import { useApiQuery } from "@vanr/client/react";
-import type { Team, TeamAgent } from "@vanr/contract";
+import type { Team, TeamAgent, WorkingRun } from "@vanr/contract";
 import { AgentSigil, Button, Chip, EmptyState, StatusBadge, Surface } from "@vanr/ui";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -11,7 +11,14 @@ import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
-import { useAgentRights } from "./shared.tsx";
+import { RUN_BADGE, useAgentRights } from "./shared.tsx";
+
+/** How a live run reads on the team: at work, or waiting on a person. */
+function standing({ status }: WorkingRun) {
+  return status === "paused_for_approval" || status === "paused_for_input"
+    ? ({ badge: RUN_BADGE[status], label: `run.${status}` } as const)
+    : ({ badge: "running", label: "team.working" } as const);
+}
 
 type Group = { key: string; name: string | null; agents: TeamAgent[] };
 
@@ -74,11 +81,9 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
       />
     );
   }
-  // What each agent at work is doing. An agent with several runs shows the one that started last.
+  // The run each busy agent shows: with several, the one that started last.
   const doing = new Map(
-    runs.data
-      .toSorted((a, b) => a.startedAt.localeCompare(b.startedAt))
-      .map((run) => [run.agentId, run.what]),
+    runs.data.toSorted((a, b) => a.startedAt.localeCompare(b.startedAt)).map((run) => [run.agentId, run]),
   );
   const names = new Map(team.data.agents.map((agent) => [agent.id, agent.name]));
   const people = new Map(team.data.people.map((person) => [person.userId, person.name]));
@@ -157,7 +162,7 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
             <AgentCard
               agent={card}
               owner={people.get(card.ownerUserId) ?? null}
-              working={doing.has(card.id)}
+              doing={doing.get(card.id)}
               workspaceId={workspaceId}
               onClose={() => setSelected(null)}
             />
@@ -176,12 +181,13 @@ function AgentTile({
   onToggle,
 }: {
   agent: TeamAgent;
-  /** The work under way; undefined while the agent is idle. */
-  doing: string | undefined;
+  /** The run under way; undefined while the agent is idle. */
+  doing: WorkingRun | undefined;
   open: boolean;
   onToggle: () => void;
 }) {
   const t = useMessages("agents");
+  const now = doing && standing(doing);
   return (
     <li className="team-agent" data-open={open || undefined}>
       <div className="team-agent__head">
@@ -190,7 +196,7 @@ function AgentTile({
           appearance={agent.appearance}
           name=""
           aria-hidden="true"
-          working={doing !== undefined}
+          working={now?.badge === "running"}
         />
         <div className="team-agent__who">
           <button type="button" className="team-agent__name" aria-pressed={open} onClick={onToggle}>
@@ -200,12 +206,12 @@ function AgentTile({
         </div>
       </div>
       <div className="team-agent__now">
-        {doing === undefined ? (
+        {now === undefined ? (
           <span className="team-agent__idle">{t("team.idle")}</span>
         ) : (
           <>
-            <StatusBadge status="running" label={t("team.working")} />
-            {doing !== "" && <span className="team-agent__what">{doing}</span>}
+            <StatusBadge status={now.badge} label={t(now.label)} />
+            {doing?.what && <span className="team-agent__what">{doing.what}</span>}
           </>
         )}
       </div>
@@ -216,20 +222,27 @@ function AgentTile({
 function AgentCard({
   agent,
   owner,
-  working,
+  doing,
   workspaceId,
   onClose,
 }: {
   agent: TeamAgent;
   owner: string | null;
-  working: boolean;
+  doing: WorkingRun | undefined;
   workspaceId: string;
   onClose: () => void;
 }) {
   const t = useMessages("agents");
   const common = useMessages("common");
+  const now = doing && standing(doing);
+  const card = useRef<HTMLElement>(null);
+  // Below the list on a narrow screen, the card would open out of sight.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each agent picked brings the card back into view.
+  useEffect(() => {
+    card.current?.scrollIntoView({ block: "nearest" });
+  }, [agent.id]);
   return (
-    <Surface variant="card" className="team__card" role="region" aria-label={agent.name}>
+    <Surface ref={card} variant="card" className="team__card" role="region" aria-label={agent.name}>
       <header className="team__card-head">
         <AgentSigil
           agentId={agent.id}
@@ -237,7 +250,7 @@ function AgentCard({
           name=""
           aria-hidden="true"
           size="lg"
-          working={working}
+          working={now?.badge === "running"}
         />
         <div className="team__card-name">
           <h2 className="page__heading">{agent.name}</h2>
@@ -257,7 +270,7 @@ function AgentCard({
         <dt>{t("card.owner")}</dt>
         <dd>{owner ?? t("team.noOwner")}</dd>
         <dt>{t("card.availability")}</dt>
-        <dd>{t(working ? "team.working" : "team.idle")}</dd>
+        <dd>{t(now?.label ?? "team.idle")}</dd>
         {agent.useWhen !== "" && (
           <>
             <dt>{t("card.useWhen")}</dt>

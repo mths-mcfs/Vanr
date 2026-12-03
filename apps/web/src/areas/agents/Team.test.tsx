@@ -161,6 +161,44 @@ describe("the team", () => {
     expect(rows("Ana Beatriz Souza's agents")[0]).toBe("Scout@scoutAt workAnswering Íris");
   });
 
+  test.each([
+    ["paused_for_approval", "Paused for approval"],
+    ["paused_for_input", "Paused for an answer"],
+  ])("an agent whose run is %s is waiting, not at work", async (status, label) => {
+    const server = newServer();
+    const [first] = server.runs;
+    if (first === undefined) throw new Error("the sample has a run under way");
+    first.status = status;
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "Ana Beatriz Souza's agents" });
+    expect(rows("Ana Beatriz Souza's agents")[0]).toBe(`Scout@scout${label}Drafting the release notes`);
+    await app.user.click(screen.getByRole("button", { name: "Scout" }));
+    const card = screen.getByRole("region", { name: "Scout" });
+    expect(within(card).getByText(label)).toBeDefined();
+    expect(within(card).queryByText("At work") === null).toBe(true);
+  });
+
+  test("the card of each agent picked is brought into view", async () => {
+    const scrolled: [string | null, unknown][] = [];
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement, options) {
+      scrolled.push([this.getAttribute("aria-label"), options]);
+      // As in current browsers: an effect that returned this would break the screen.
+      return Promise.resolve();
+    };
+    try {
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+      await app.user.click(await screen.findByRole("button", { name: "Tally" }));
+      await app.user.click(screen.getByRole("button", { name: "Ledger" }));
+      expect(scrolled).toEqual([
+        ["Tally", { block: "nearest" }],
+        ["Ledger", { block: "nearest" }],
+      ]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
   test("an agent starting a run is shown without a reload", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await screen.findByRole("list", { name: "Jonas Lind's agents" });
