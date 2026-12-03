@@ -7,7 +7,7 @@ import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { PRICE_LIST } from "@vanr/engine/models/prices";
-import { and, eq } from "drizzle-orm";
+import { and, eq, type SQL } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
@@ -343,6 +343,43 @@ test(
     expect((await refusal(client.updateAgent({ workspaceId, agentId, body })))[0]).toBe(409);
     const [row] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
     expect([row?.model, row?.credentialId, row?.instructions]).toEqual(["gemini-4-neon", credentialId, ""]);
+  },
+  SERVER_TEST_MS,
+);
+
+test(
+  "nor a model and an advisor, whichever of the two edits lands first",
+  async () => {
+    const { client, workspaceId, support } = await team();
+    const { db } = server.deps;
+    const model = { model: "claude-opus-5-5" };
+    const advisor = { advisor: { model: "claude-opus-5-5", maxUses: 2 } };
+    for (const [handle, late, first, saved] of [
+      ["lia", advisor, model, ["claude-opus-5-5", null]],
+      ["bea", model, advisor, ["claude-haiku-5-5", "claude-opus-5-5"]],
+    ] as const) {
+      const { id: agentId } = await support(handle, {});
+      const edit = (body: typeof model | typeof advisor) =>
+        client.updateAgent({ workspaceId, agentId, body });
+      // `first` lands right before the late edit's first write, after its checks.
+      const update = db.update.bind(db);
+      const held = (set: object) => ({
+        where: (where: SQL) => ({
+          returning: async () => {
+            await edit(first);
+            return update(agents).set(set).where(where).returning();
+          },
+        }),
+      });
+      db.update = ((table: typeof agents) => {
+        if (table !== agents) return update(table);
+        db.update = update;
+        return { set: held };
+      }) as typeof db.update;
+      expect((await refusal(edit(late)))[0]).toBe(409);
+      const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+      expect([row?.model, row?.advisorModel]).toEqual([...saved]);
+    }
   },
   SERVER_TEST_MS,
 );

@@ -150,12 +150,13 @@ async function requireModelRuns(
     throw badRequest("The agent's credential does not run this model", { field: "model", provider });
 }
 
-/** The agent, if its model and credential are still the ones that were checked: another edit may have landed since. */
+/** The agent, if its model, credential and advisor are still the ones that were checked: another edit may have landed. */
 const samePair = (row: AgentRow) =>
   and(
     eq(agents.id, row.id),
     eq(agents.model, row.model),
     sql`${agents.credentialId} is not distinct from ${row.credentialId}`,
+    sql`${agents.advisorModel} is not distinct from ${row.advisorModel}`,
   );
 const pairChanged = () => conflict("agent.changed", "Someone else just changed this agent. Try again.");
 
@@ -498,7 +499,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (model !== row.model || credentialId !== row.credentialId)
       await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model);
     const advised = advisorColumns(model, input.advisor, row);
-    if (input.model !== undefined || input.credentialId !== undefined) {
+    if (input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined) {
       const write = db.update(agents).set({ model, credentialId, ...advised });
       if (!(await write.where(samePair(row)).returning()).length) throw pairChanged();
     }
@@ -524,7 +525,6 @@ export function registerAgents(app: Hono<AppEnv>) {
           ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
           : {}),
         ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
-        ...advised,
         updatedAt: now(),
       })
       .where(eq(agents.id, row.id))
