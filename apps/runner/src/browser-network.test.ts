@@ -612,7 +612,7 @@ test.skipIf(!chrome)(
 );
 
 test.skipIf(!chrome)(
-  "a click is of the route, the tab and the control it was checked on",
+  "a click is of the route, the tab and the control it was checked on, and a check and a text are of one tab",
   async () => {
     const a = agent();
     const frame = `<iframe srcdoc="<button onclick='top.hit = 1'>Go</button>"></iframe>`;
@@ -620,7 +620,7 @@ test.skipIf(!chrome)(
       html(`${frame}${frame}<my-two></my-two><script>
         document.querySelector("my-two").attachShadow({ mode: "open" }).innerHTML =
           '<style>:host{display:block;position:relative;width:200px;height:40px} button,i{position:absolute;inset:0;width:200px;height:40px}</style>' +
-          '<button onclick="hit = 2">Pay</button><button id="keep" onclick="hit = 1">Keep<i></i></button>';</script>`),
+          '<button onclick="hit = 2">Pay</button><form onsubmit="return false"><button id="keep" onclick="hit = 1">Keep<i></i></button></form>';</script>`),
     );
     const at = sites.https("site.test", "/routes");
     await open(a, at);
@@ -643,6 +643,16 @@ test.skipIf(!chrome)(
       then = [0, () => undefined];
       return [r.split(":")[0], await t.run("hit"), moves];
     };
+    // The same text out of the page's and the frame's fragments, cut elsewhere, is another route.
+    const route = async (hashes: string) => {
+      await t.run(hashes);
+      return inspect(a, { action: "click", selector: "3" });
+    };
+    const cut = await route("frames[0].location.hash = 'a#b'");
+    const moved = await route("location.hash = 'a'; frames[0].location.hash = 'b'");
+    expect([cut.url, moved.url]).toEqual([`${at}#a#b`, `${at}#a#b`]);
+    expect(cut.fingerprint).not.toBe(moved.fingerprint);
+    await open(a, at);
     // Two frames with the page's origin, after the page's two buttons, and the same button: each is at its own route.
     await t.run("frames[0].location.hash = 'overview'; frames[1].location.hash = 'settings'");
     await act(a, { action: "read" });
@@ -663,19 +673,55 @@ test.skipIf(!chrome)(
     const inner = (code: string) =>
       t.run(`document.querySelector("my-two").shadowRoot.querySelector(${code}`);
     expect(await click("my-two", 2, () => inner(`"i").remove()`))).toEqual(["passed", 1, 3]);
+    // What it submits, and the page it is on, are still the checked ones when it is pressed.
+    expect(await click("my-two", 2, () => inner(`"form").method = "post"`))).toEqual(["page_changed", 0, 1]);
+    expect(await click("my-two", 2, () => t.run("location.hash = 'pay'"))).toEqual(["page_changed", 0, 1]);
     expect(await click("my-two", 2, () => inner(`"#keep").remove()`))).toEqual(["page_changed", 0, 1]);
     // Another tab comes to the front: no mouse goes to it, nor to the one behind it.
-    await s.cdp.send("Target.createTarget", { url: at });
+    sites.page("other.test", "/tab", () => html(`<input id="f" value="theirs">`));
+    await s.cdp.send("Target.createTarget", { url: sites.https("other.test", "/tab") });
     while (s.pages.length < 2 || s.active !== 1) await Bun.sleep(20);
+    const front = () => {
+      s.active = 1;
+    };
     for (const on of [1, 2]) {
       await act(a, { action: "tabs", index: 0 });
       await act(a, { action: "read" });
-      const front = () => {
-        s.active = 1;
-      };
       expect([on, ...(await click("3", on, front))]).toEqual([on, "page_changed", 0, on - 1]);
     }
     t.off();
+    // The same after the command with some code, for a tab of a site the rule leaves out: nothing of it comes out.
+    let after: [string, () => unknown] = ["never", front];
+    tap(a, async (_method, code, pass) => {
+      const out = await pass();
+      if (code.includes(after[0])) await after[1]();
+      return out;
+    });
+    await t.run(`document.body.insertAdjacentHTML("beforeend", '<input id="f"><input id="g">')`);
+    const only = policy({ level: "strict", sites: [{ pattern: "other.test", access: "write" }] });
+    for (const when of ['querySelector("#f")', "isSubmit"]) {
+      [s.active, after] = [0, [when, front]];
+      const r = inspect(a, { action: "select", selector: "#f" }, only);
+      expect(await failure(r)).toStartWith("page_changed:");
+    }
+    // A field is cleared, and takes the text, only in the tab in front and with the focus in it.
+    const fill = async (when: string, what: () => unknown) => {
+      await act(a, { action: "tabs", index: 0 });
+      await t.run("f.value = 'mine'");
+      after = [when, what];
+      const r = await failure(act(a, { action: "fill", selector: "#f", text: "x" }));
+      const theirs = await s.cdp.send("Runtime.evaluate", { expression: "f.value" }, s.pages[1].sessionId);
+      return [r.split(":")[0], await t.run("f.value + g.value"), theirs.result.value].join();
+    };
+    expect(await fill("never", front)).toBe("passed,x,theirs");
+    expect(await fill('querySelector("#f")', front)).toBe("page_changed,mine,theirs");
+    expect(await fill("selectAll", front)).toBe("page_changed,,theirs");
+    expect(await fill("selectAll", () => t.run("g.focus()"))).toBe("page_changed,,theirs");
+    expect(await fill("document.title", front)).toBe("passed,mine,x");
+    // The tab that comes to the front before the field is looked for is under its own rule.
+    after = ["document.title", () => s.pages.reverse()];
+    const denied = act(a, { action: "fill", selector: "#f", text: "y" }, only);
+    expect(await failure(denied)).toStartWith("not_allowed:");
   },
   60_000,
 );

@@ -146,6 +146,13 @@ interface Target {
   objectId: string;
 }
 
+/** The tab's own document, around an iframe's. */
+const rootOf = (doc: Doc): Doc => (doc.parent ? rootOf(doc.parent) : doc);
+
+/** The addresses a srcdoc or blank iframe's document inherits from, its parent's first. */
+const inherited = (doc?: Doc): string[] =>
+  doc?.parent && /^about:/i.test(doc.address) ? [doc.parent.address, ...inherited(doc.parent)] : [];
+
 interface Point {
   x: number;
   y: number;
@@ -1080,9 +1087,12 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  private page(s: Session): Page {
+  /** The active tab; with a session, it must still be that one. */
+  private page(s: Session, sessionId?: string): Page {
     const p = s.pages[s.active] ?? s.pages[0];
     if (!p) throw new RunnerError("browser_not_running", "The browser has no page open");
+    if (sessionId && p.sessionId !== sessionId)
+      throw new RunnerError("page_changed", "Another tab came to the front; nothing more was done");
     return p;
   }
 
@@ -1119,8 +1129,7 @@ export class CdpBrowser implements BrowserDriver {
   // ---- page ----
 
   /** The active tab's own document. */
-  private top(s: Session): At {
-    const page = this.page(s);
+  private top(s: Session, page = this.page(s)): At {
     return { sessionId: page.sessionId, frameId: page.targetId };
   }
 
@@ -1188,12 +1197,8 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  private async info(s: Session): Promise<BrowserActResult> {
-    const r = await this.eval<{ url: string; title: string }>(s, ADDRESS).catch(() => ({
-      url: this.page(s).url,
-      title: this.page(s).title,
-    }));
-    const p = this.page(s);
+  private async info(s: Session, p = this.page(s)): Promise<BrowserActResult> {
+    const r = await this.eval<{ url: string; title: string }>(s, ADDRESS, this.top(s, p)).catch(() => p);
     p.url = r.url;
     p.title = r.title;
     return { ok: true, url: r.url, title: r.title };
@@ -1607,20 +1612,16 @@ export class CdpBrowser implements BrowserDriver {
     const expect = action.expect ?? (await this.describe(s, kind, t)).fingerprint;
     const spot = await this.spot(s, t);
     const { x, y } = spot.tab;
-    let root = t.doc;
-    while (root.parent) root = root.parent;
-    const sid = root.sessionId;
-    const inFront = () => {
-      if (this.top(s).sessionId !== sid)
-        throw new RunnerError("page_changed", "Another tab came to the front; nothing was clicked");
-    };
-    inFront();
+    const sid = this.page(s, rootOf(t.doc).sessionId).sessionId;
     await s.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sid);
     const { hit, control } = await this.aimed(s, t, spot, kind);
     await this.expectSame(s, { ...action, expect }, kind, t, hit);
-    // Once more, now that the check took its time: the point the mouse is about to press is of the same control.
-    await this.aimed(s, t, spot, kind, control);
-    inFront();
+    // Once more, now that the check took its time: the mouse is about to press the same control, with the same facts.
+    const last = await this.aimed(s, t, spot, kind, control);
+    const { fingerprint } = await this.facts(s, t, t.doc, kind === "check" ? t.objectId : last.hit);
+    if (fingerprint !== expect)
+      throw new RunnerError("page_changed", "The control changed since it was checked; nothing was clicked");
+    this.page(s, sid);
     await s.cdp.send(
       "Input.dispatchMouseEvent",
       { type: "mousePressed", x, y, button: "left", clickCount: 1 },
@@ -1706,7 +1707,8 @@ export class CdpBrowser implements BrowserDriver {
       );
   }
 
-  private async focusAndClear(s: Session, t: Target) {
+  private async fill(s: Session, t: Target, text: string | undefined) {
+    const sid = this.page(s, t.doc.sessionId).sessionId;
     await this.call(
       s,
       t.doc,
@@ -1718,6 +1720,16 @@ export class CdpBrowser implements BrowserDriver {
         this.dispatchEvent(new Event('input', { bubbles: true })); }`,
     );
     await this.focusInPage(s);
+    if (!text) return;
+    // The text goes to the focus: in the field, or on the editor around it.
+    const focused = `function () {
+      for (let a = document.activeElement; a; a = a.shadowRoot && a.shadowRoot.activeElement)
+        if (this.contains(a) || (a.isContentEditable && a.contains(this))) return true;
+      return false; }`;
+    if (!(await this.call<boolean>(s, t.doc, t.objectId, focused)))
+      throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
+    this.page(s, sid);
+    await s.cdp.send("Input.insertText", { text }, sid);
   }
 
   private async press(s: Session, key: string) {
@@ -1803,17 +1815,23 @@ export class CdpBrowser implements BrowserDriver {
     t: Target | null,
     hit?: string,
   ): Promise<{ url: string; element: ElementFacts | null; fingerprint: string }> {
-    const page = await this.info(s);
-    const url = t?.doc.parent ? t.doc.url : page.url;
-    const element =
-      action === "click" && t
-        ? await this.describeHit(s, t, hit)
-        : action === "press" || t
-          ? await this.call<ElementFacts | null>(s, t?.doc ?? this.top(s), t?.objectId ?? null, DESCRIBE_FN, [
-              { value: action === "press" },
-            ])
-          : null;
-    return { url, element, fingerprint: fingerprintOf(url, element) };
+    const tab = this.page(s, t ? rootOf(t.doc).sessionId : undefined);
+    const { url } = await this.info(s, tab);
+    const on = t && action === "click" ? (hit ?? (await this.hitNow(s, t))) : t?.objectId;
+    const seen =
+      on || action === "press"
+        ? await this.facts(s, t, t?.doc ?? this.top(s, tab), on)
+        : { url, element: null, fingerprint: fingerprintOf([url], null) };
+    this.page(s, tab.sessionId);
+    return t?.doc.parent ? { ...seen, url: t.doc.url } : seen;
+  }
+
+  /** What a node (without one, the focus) is and its document's address at that moment, with their fingerprint. */
+  private async facts(s: Session, t: Target | null, at: At, on = "") {
+    const fn = `function (focus) { return { url: location.href, element: (${DESCRIBE_FN}).call(this, focus) }; }`;
+    type Seen = { url: string; element: ElementFacts | null };
+    const seen = await this.call<Seen>(s, at, on || null, fn, [{ value: !on }]);
+    return { ...seen, fingerprint: fingerprintOf([seen.url, ...inherited(t?.doc)], seen.element) };
   }
 
   /**
@@ -1821,13 +1839,9 @@ export class CdpBrowser implements BrowserDriver {
    * Chrome, which sees inside a shadow root (`querySelector` stops at the component host) and skips what
    * has `pointer-events: none`, like the click. Without the node, no click is approved.
    */
-  private async describeHit(s: Session, t: Target, at?: string): Promise<ElementFacts | null> {
-    const hit =
-      at ??
-      (await this.spot(s, t)
-        .then((spot) => this.hit(s, t, spot))
-        .catch(() => null));
-    return hit ? this.call<ElementFacts | null>(s, t.doc, hit, DESCRIBE_FN, [{ value: false }]) : null;
+  private async hitNow(s: Session, t: Target): Promise<string | undefined> {
+    const spot = await this.spot(s, t).catch(() => null);
+    return spot ? this.hit(s, t, spot).catch(() => undefined) : undefined;
   }
 
   /** The node of the element's document at the point, if nothing on the way covers its frames. */
@@ -1879,7 +1893,7 @@ export class CdpBrowser implements BrowserDriver {
     const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
     const t = a.selector && a.action !== "press" ? await this.locate(s, a.selector, policy) : null;
     const d = await this.describe(s, a.action, t);
-    const site = siteAccess(policy, this.page(s).url);
+    const site = t?.doc.parent ? rootOf(t.doc).site : siteAccess(policy, d.url);
     const readable = actionAllowed(site, "read").ok;
     const mask = browserMasker(await this.opts.secrets.values(s.agent).catch(() => []));
     const url = (u: string) => mask.url(forModel(u));
@@ -1937,8 +1951,8 @@ export class CdpBrowser implements BrowserDriver {
       let where = info.url;
       if (ON_ELEMENT.has(a.action) && (verdict.ok || verdict.reason === "read_only"))
         t = await this.locate(s, need(a.selector, "an element"));
-      if (verdict.ok && t?.doc.parent) {
-        if (!IN_FRAME.has(a.action)) throw new RunnerError("not_allowed", FRAME_LIMIT);
+      if (verdict.ok && t) {
+        if (t.doc.parent && !IN_FRAME.has(a.action)) throw new RunnerError("not_allowed", FRAME_LIMIT);
         verdict = actionAllowed(t.doc.site, a.action);
         where = t.doc.url;
       }
@@ -1982,8 +1996,7 @@ export class CdpBrowser implements BrowserDriver {
         await this.settle(s, 5000);
         return (await this.here(s)).info;
       case "fill":
-        await this.focusAndClear(s, target());
-        if (a.text) await s.cdp.send("Input.insertText", { text: a.text }, sid);
+        await this.fill(s, target(), a.text);
         return this.info(s);
       case "type_secret":
         await this.typeSecret(s, need(a.name, "a secret name"), t, need(a.selector, "an element"));

@@ -63,8 +63,10 @@ const SHOWN_TEXT = `const shown = (n, all) => {
     if (n.nodeType !== 1 || /^(TEXTAREA|SELECT)$/.test(n.tagName) || (all && n.isContentEditable)) return "";
     const slotted = n.tagName === "SLOT" ? n.assignedNodes() : [];
     const parts = n.shadowRoot ? n.shadowRoot.childNodes : slotted.length ? slotted : null;
-    const { display } = getComputedStyle(n);
-    if (!all && display === "none") return "";
+    const { display, contentVisibility } = getComputedStyle(n);
+    // content-visibility does nothing on these boxes: what is inside them shows.
+    const skips = contentVisibility === "hidden" && !/^(inline|contents|ruby.*|(inline-)?table(?!-c[ea]).*)$/.test(display);
+    if (!all && (display === "none" || skips)) return "";
     if (!all && !parts && display !== "contents" && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
       return n.getClientRects().length ? n.innerText || "" : "";
     return Array.from(parts || n.childNodes, (c) => shown(c, all)).join(" ");
@@ -227,8 +229,8 @@ export const DESCRIBE_FN = `function (focus) {
   return { tag, type: type || null, role: el.getAttribute("role"), label, href: a && /^https?:/i.test(a.href) ? a.href : null, form, submits, editable, control };
 }`;
 
-/** Fingerprint of the page and the element: what the server checked is what the runner hits. */
-export const fingerprintOf = (url: string, el: ElementFacts | null) =>
+/** Fingerprint of the element and its document's addresses: what the server checked is what the runner hits. */
+export const fingerprintOf = (route: string[], el: ElementFacts | null) =>
   createHash("sha256")
-    .update(JSON.stringify([url, el]))
+    .update(JSON.stringify([route, el]))
     .digest("base64url");
