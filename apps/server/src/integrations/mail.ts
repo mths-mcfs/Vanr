@@ -240,7 +240,6 @@ export async function withImap<T>(
       user: secret.username,
       password: secret.password,
     });
-    await imap.login();
     return await fn(imap, secret);
   } catch (err) {
     if (err instanceof ImapError && err.kind === "auth") {
@@ -345,7 +344,6 @@ export async function connectImap(
       user: secret.username,
       password: secret.password,
     });
-    await imap.login();
     await imap.folders();
   } catch (err) {
     if (err instanceof ImapError && err.kind === "auth")
@@ -552,7 +550,6 @@ export async function updateMailAccount(
         user: next.username,
         password: next.password,
       });
-      await imap.login();
     } catch (err) {
       if (err instanceof ImapError && err.kind === "auth")
         throw new HttpError(400, "mail.auth", "The mail server rejected the password");

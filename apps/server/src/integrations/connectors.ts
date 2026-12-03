@@ -403,7 +403,12 @@ async function liveSecret(deps: AppDeps, row: ConnectionRow): Promise<ConnSecret
     if (!locked?.secret || locked.revokedAt) throw new McpAuthRequired(null);
     const current = openSecret(deps, locked.secret);
     if (current.kind !== "oauth" || !needsRefresh(current.tokens, deps.now())) return current;
-    const tokens = await freshTokens(deps.fetchExternal, current.tokens, deps.now()).catch(() => null);
+    const tokens = await freshTokens(
+      deps.fetchExternal,
+      current.tokens,
+      deps.now(),
+      netPolicy(deps.config.integrations),
+    ).catch(() => null);
     if (!tokens) throw new McpAuthRequired(null);
     const next: ConnSecret = { ...current, tokens };
     await tx
@@ -585,11 +590,12 @@ async function beginOAuth(
       server.registration_endpoint,
       redirectUri,
       PRODUCT.name,
+      netPolicy(deps.config.integrations),
     ).catch(() => null);
   }
   if (!client)
     throw new HttpError(400, "connector.oauth_unavailable", "The server rejected the client registration");
-  const { verifier, challenge: pkce } = pkcePair();
+  const { verifier, challenge: pkce } = await pkcePair();
   const secret: Omit<StateSecret, "sessionId"> = {
     credential: row.secret,
     verifier,
@@ -801,6 +807,7 @@ export async function finishOAuth(
         scope: s.scope ?? null,
       },
       deps.now(),
+      netPolicy(deps.config.integrations),
     );
     const secret: ConnSecret = { kind: "oauth", tokens, authorizationId: randomId(16) };
     received.push(...secretsOf(secret));

@@ -75,8 +75,8 @@ test("OAuth with discovery, dynamic registration and PKCE gives a token the serv
   const server = await discoverAuthServer(fetch, mcp.url, null, LOCAL);
   expect(server.token_endpoint).toBe(`${mcp.origin}/token`);
   const redirectUri = "http://localhost:9/api/v1/connectors/oauth/callback";
-  const client = await registerClient(fetch, server.registration_endpoint ?? "", redirectUri, "test");
-  const { verifier, challenge } = pkcePair();
+  const client = await registerClient(fetch, server.registration_endpoint ?? "", redirectUri, "test", LOCAL);
+  const { verifier, challenge } = await pkcePair();
   const url = consentUrl({
     endpoint: server.authorization_endpoint,
     clientId: client.clientId,
@@ -94,6 +94,7 @@ test("OAuth with discovery, dynamic registration and PKCE gives a token the serv
       fetch,
       { tokenEndpoint: server.token_endpoint, code: back.code, verifier: "other", redirectUri, ...client },
       now,
+      LOCAL,
     ),
   ).rejects.toThrow();
   const again = await mcp.authorize(url);
@@ -101,6 +102,7 @@ test("OAuth with discovery, dynamic registration and PKCE gives a token the serv
     fetch,
     { tokenEndpoint: server.token_endpoint, code: again.code, verifier, redirectUri, ...client },
     now,
+    LOCAL,
   );
   expect(tokens.expiresAt).toBe("2026-10-20T13:00:00.000Z");
   const authed = new McpClient({

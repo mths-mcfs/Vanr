@@ -1,9 +1,22 @@
 // The token response's lifetime read at the boundary, and the one door outside text goes through before it
 // reaches an error or a log line.
-import { describe, expect, test } from "bun:test";
-import { discoverAuthServer, exchangeCode, MAX_EXPIRES_IN_S, needsRefresh } from "../src/integrations/oauth";
+
+import { describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { guardedFetch } from "../src/integrations/net";
+import {
+  discoverAuthServer,
+  exchangeCode,
+  freshTokens,
+  MAX_EXPIRES_IN_S,
+  needsRefresh,
+  pkcePair,
+  registerClient,
+} from "../src/integrations/oauth";
 import { OUTSIDE_TEXT_MAX, outsideText } from "../src/integrations/outside-text";
 
+/** The default of a production installation. */
+const CLOSED = { allowPrivate: false, allowPlaintext: false };
 const NOW = new Date("2026-11-14T12:00:00Z");
 const input = {
   tokenEndpoint: "https://auth.example.test/token",
@@ -20,19 +33,21 @@ const answering = (body: Record<string, unknown>) =>
 
 describe("the token's lifetime", () => {
   test("0 is expired now and the next call refreshes; absent never expires; the ceiling is accepted", async () => {
-    const zero = await exchangeCode(answering({ expires_in: 0 }), input, NOW);
+    const zero = await exchangeCode(answering({ expires_in: 0 }), input, NOW, CLOSED);
     expect(zero.expiresAt).toBe(NOW.toISOString());
     expect(needsRefresh(zero, NOW)).toBe(true);
-    const none = await exchangeCode(answering({}), input, NOW);
+    const none = await exchangeCode(answering({}), input, NOW, CLOSED);
     expect(none.expiresAt).toBeNull();
     expect(needsRefresh(none, NOW)).toBe(false);
-    const max = await exchangeCode(answering({ expires_in: MAX_EXPIRES_IN_S }), input, NOW);
+    const max = await exchangeCode(answering({ expires_in: MAX_EXPIRES_IN_S }), input, NOW, CLOSED);
     expect(max.expiresAt).toBe(new Date(NOW.getTime() + MAX_EXPIRES_IN_S * 1000).toISOString());
   });
 
   test("past the ten-year ceiling, negative, fractional, text or huge: the response is malformed", async () => {
     for (const value of [MAX_EXPIRES_IN_S + 1, -1, 1.5, "3600", 1e100, Number.MAX_VALUE]) {
-      const out = await exchangeCode(answering({ expires_in: value }), input, NOW).catch((e: unknown) => e);
+      const out = await exchangeCode(answering({ expires_in: value }), input, NOW, CLOSED).catch(
+        (e: unknown) => e,
+      );
       expect([value, out instanceof Error ? out.message : out]).toEqual([
         value,
         "Token response has no access_token",
@@ -158,4 +173,106 @@ test("with the local network allowed and plain text off, a plain http OAuth endp
     authorization_endpoint: secure.authorize,
     token_endpoint: secure.token,
   });
+});
+
+describe("every OAuth request goes through the caller's guarded fetch", () => {
+  /** Each request the module makes, to `origin`. */
+  const requests = (fetcher: typeof fetch, origin: string, net: typeof CLOSED) => [
+    discoverAuthServer(fetcher, `${origin}/mcp`, null, net),
+    discoverAuthServer(fetcher, "https://93.184.216.34/mcp", `${origin}/meta`, net),
+    registerClient(fetcher, `${origin}/register`, input.redirectUri, "test", net),
+    exchangeCode(fetcher, { ...input, tokenEndpoint: `${origin}/token` }, NOW, net),
+    freshTokens(
+      fetcher,
+      {
+        accessToken: "t",
+        refreshToken: "r",
+        expiresAt: NOW.toISOString(),
+        tokenEndpoint: `${origin}/token`,
+        clientId: "c",
+        clientSecret: "s",
+      },
+      NOW,
+      net,
+    ),
+  ];
+  const recorder = () => {
+    const seen: string[] = [];
+    const raw = Object.assign(
+      async (url: string | URL | Request) => {
+        seen.push(String(url));
+        return new Response("{}", { status: 404 });
+      },
+      { preconnect() {} },
+    ) as typeof fetch;
+    return { seen, raw };
+  };
+
+  test("the cloud's metadata address is never called, by it or by the global fetch", async () => {
+    const global = spyOn(globalThis, "fetch");
+    try {
+      const { seen, raw } = recorder();
+      const results = await Promise.allSettled(
+        requests(guardedFetch(raw, false), "https://169.254.169.254", CLOSED),
+      );
+      expect(results.map((r) => r.status)).toEqual(Array(5).fill("rejected"));
+      expect(seen.filter((url) => url.includes("169.254"))).toEqual([]);
+      expect(global).not.toHaveBeenCalled();
+    } finally {
+      global.mockRestore();
+    }
+  });
+
+  test("plain http is refused before the fetch, unless the installation allows plain text", async () => {
+    const closed = recorder();
+    await Promise.allSettled(requests(closed.raw, "http://auth.test", CLOSED));
+    expect(closed.seen.filter((url) => url.startsWith("http:"))).toEqual([]);
+    const open = recorder();
+    await Promise.allSettled(requests(open.raw, "http://auth.test", { ...CLOSED, allowPlaintext: true }));
+    expect(new Set(open.seen.filter((url) => url.startsWith("http:")))).toEqual(
+      new Set([
+        "http://auth.test/.well-known/oauth-protected-resource/mcp",
+        "http://auth.test/.well-known/oauth-protected-resource",
+        "http://auth.test/.well-known/oauth-authorization-server",
+        "http://auth.test/.well-known/openid-configuration",
+        "http://auth.test/meta",
+        "http://auth.test/register",
+        "http://auth.test/token",
+      ]),
+    );
+  });
+});
+
+test("servers that stray from the specs still connect: registration with 200, moved metadata, no token_type", async () => {
+  const answers: Record<string, () => Response> = {
+    "https://93.184.216.34/.well-known/oauth-authorization-server": () =>
+      new Response(null, { status: 302, headers: { location: "/moved" } }),
+    "https://93.184.216.34/moved": () =>
+      Response.json({
+        issuer: "https://93.184.216.34",
+        authorization_endpoint: "https://93.184.216.34/auth",
+        token_endpoint: "https://93.184.216.34/token",
+      }),
+    "https://93.184.216.34/register": () => Response.json({ client_id: "c1", client_secret: "s1" }),
+  };
+  const raw = Object.assign(
+    async (url: string | URL | Request) =>
+      answers[String(url)]?.() ?? new Response("not found", { status: 404 }),
+    { preconnect() {} },
+  ) as typeof fetch;
+  const fetcher = guardedFetch(raw, false);
+  expect(await discoverAuthServer(fetcher, "https://93.184.216.34/mcp", null, CLOSED)).toMatchObject({
+    token_endpoint: "https://93.184.216.34/token",
+  });
+  expect(
+    await registerClient(fetcher, "https://93.184.216.34/register", input.redirectUri, "test", CLOSED),
+  ).toEqual({ clientId: "c1", clientSecret: "s1" });
+  expect((await exchangeCode(answering({}), input, NOW, CLOSED)).accessToken).toBe("t");
+});
+
+test("the PKCE challenge is the S256 of a verifier of its own", async () => {
+  const [a, b] = [await pkcePair(), await pkcePair()];
+  expect(a.challenge).toBe(createHash("sha256").update(a.verifier).digest("base64url"));
+  expect(a.verifier).toMatch(/^[\w-]{43}$/);
+  expect(a.verifier).not.toBe(b.verifier);
 });
