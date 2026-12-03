@@ -18,7 +18,6 @@ import { define, type ToolContext, type ToolDef, ToolInputError, type ToolPlan }
 import { channelRulesOf } from "./access";
 import { classifyRecipients, workspaceDomains } from "./destinations";
 import type { ImapClient } from "./imap";
-import { imapDate, quote } from "./imap";
 import { folderByRole, type MailAccountRow, mailboxesOf, withImap } from "./mail";
 import { actionMode, allowedBy, isAddress, type MailAction, WRITE_ACTIONS } from "./mail-rules";
 import { buildMail, type ParsedMail, parseMail } from "./mime";
@@ -151,7 +150,7 @@ async function readOne(
   await imap.open(folder, !writable);
   const [msg] = await imap.fetch([uid], 262_144);
   if (!msg) throw new ToolInputError(`No message ${uid} in ${folder}.`);
-  const mail = parseMail(msg.raw);
+  const mail = await parseMail(msg.raw);
   if (!visible(policy, mail, now)) throw new ToolInputError("That message is outside what you can read.");
   return { mail, flags: msg.flags };
 }
@@ -322,23 +321,22 @@ const mailSearch = define({
     folderAllowed(policy, input.folder);
     const now = ctx.deps.now();
     const days = [input.sinceDays, policy.lookbackDays].filter((d): d is number => typeof d === "number");
-    const criteria = [
-      input.from ? `FROM ${quote(input.from)}` : "",
-      input.subject ? `SUBJECT ${quote(input.subject)}` : "",
-      input.text ? `TEXT ${quote(input.text)}` : "",
-      input.unreadOnly ? "UNSEEN" : "",
-      days.length ? `SINCE ${imapDate(new Date(now.getTime() - Math.min(...days) * 86_400_000))}` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
+    const query = {
+      all: true,
+      from: input.from || undefined,
+      subject: input.subject || undefined,
+      text: input.text || undefined,
+      ...(input.unreadOnly ? { seen: false } : {}),
+      ...(days.length ? { since: new Date(now.getTime() - Math.min(...days) * 86_400_000) } : {}),
+    };
     const lines = await withImap(ctx.deps, b.account, async (imap) => {
       await imap.open(input.folder, true);
-      const uids = (await imap.search(criteria || "ALL")).slice(-200).reverse();
+      const uids = (await imap.search(query)).slice(-200).reverse();
       const out: string[] = [];
       for (let i = 0; i < uids.length && out.length < input.limit; i += 20) {
         const batch = await imap.fetch(uids.slice(i, i + 20), 8_192);
         for (const m of batch.sort((x, y) => y.uid - x.uid)) {
-          const mail = parseMail(m.raw);
+          const mail = await parseMail(m.raw);
           if (!visible(policy, mail, now)) continue;
           const unread = m.flags.includes("\\Seen") ? "" : " [unread]";
           out.push(`${m.uid}\t${mail.date ?? ""}\t${mail.from}\t${mail.subject}${unread}`);
@@ -412,7 +410,7 @@ const mailDraft = define({
     const folder = await withImap(ctx.deps, b.account, async (imap) => {
       const drafts = await folderByRole(imap, "drafts", "Drafts");
       folderAllowed(b.box.policy, drafts);
-      await imap.append(drafts, raw, "\\Draft \\Seen");
+      await imap.append(drafts, raw, ["\\Draft", "\\Seen"]);
       return drafts;
     });
     return `Draft saved in ${folder}.`;
@@ -468,8 +466,8 @@ const mailOrganize = define({
         assertDeletable(b);
       }
       await readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now(), true);
-      if (input.markRead) await imap.addFlags(input.uid, "\\Seen");
-      if (input.flag) await imap.addFlags(input.uid, "\\Flagged");
+      if (input.markRead) await imap.addFlag(input.uid, "\\Seen");
+      if (input.flag) await imap.addFlag(input.uid, "\\Flagged");
       if (input.moveTo) await imap.move(input.uid, input.moveTo);
     });
     return "Done.";
