@@ -134,7 +134,11 @@ function Loaded({
   // A form that doesn't know whether its row was saved shows every row in its place: a grid of no one's,
   // whose settings are never saved.
   const [checking, setChecking] = useState<string | null>(null);
-  if (checking !== null && checking !== saved.id) setChecking(null);
+  const check = (id: string | null) => {
+    setQuery("");
+    setChecking(id);
+  };
+  if (checking !== null && checking !== saved.id) check(null);
   const view: BaseView =
     checking === saved.id
       ? { ...saved, name: viewName(saved, (type) => t(`view.type.${type}`)), type: "table", config: {} }
@@ -185,10 +189,6 @@ function Loaded({
   const count =
     (view.type === "chart" ? totals.data?.total : ownData ? undefined : rows.data?.pages[0]?.total) ??
     (base.kind === "linked" ? undefined : base.rowCount);
-  const check = (id: string | null) => {
-    setQuery("");
-    setChecking(id);
-  };
   const linked = useMemo(
     () => Object.assign({}, ...(rows.data?.pages ?? []).map((page) => page.linked ?? {})),
     [rows.data],
@@ -402,7 +402,12 @@ function Loaded({
             icon={<Icon icon={Download} />}
             loading={exportCsv.isPending}
             onClick={() =>
-              exportCsv.mutate({ workspaceId, baseId: base.id, tableId: table.id, body: { viewId: view.id } })
+              exportCsv.mutate({
+                workspaceId,
+                baseId: base.id,
+                tableId: table.id,
+                body: checking === null ? { viewId: view.id } : {},
+              })
             }
           >
             {t("base.export")}
@@ -465,7 +470,7 @@ function Loaded({
               aria-selected={each.id === view.id}
               className="bases__tab"
               onClick={() => {
-                setChecking(null);
+                if (checking !== null) check(null);
                 open({ view: each.id });
               }}
             >

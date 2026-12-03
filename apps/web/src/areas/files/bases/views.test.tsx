@@ -6,6 +6,7 @@ import { QUERY_RETRIES } from "@vanr/client/react";
 import type { BasePropDef, BaseViewConfig, BaseViewType } from "@vanr/contract";
 import { EXAMPLE_PASSWORD } from "../../../../dev/fake-server.ts";
 import { type App, newServer, renderApp } from "../../../../test/app.tsx";
+import { type KeyValueStore, memoryStore } from "../../../platform/storage.ts";
 import { shiftDay } from "./model.ts";
 
 const W = "/workspace/workspace_birchwood";
@@ -20,11 +21,13 @@ async function openView(
     rows = [],
     languages,
     server = newServer(),
+    tabStore = memoryStore(),
   }: {
     defs?: BasePropDef[];
     rows?: Record<string, unknown>[];
     languages?: string[];
     server?: ReturnType<typeof newServer>;
+    tabStore?: KeyValueStore;
   } = {},
 ) {
   const tasks = server.bases.bases[0];
@@ -39,6 +42,7 @@ async function openView(
     path: `${W}/bases/${tasks.id}?view=${view.id}`,
     signedInAs: "usr_ana",
     server,
+    tabStore,
     ...(languages !== undefined && { languages }),
   });
   const bodies = (method: string) =>
@@ -354,7 +358,7 @@ describe("a form", () => {
     };
     if (grid) grid.config = structuredClone(config);
     const asks = { ...structuredClone(config), formProps: ["db_0001_title"] };
-    const { app, tasks, view } = await openView("form", asks, { server });
+    const { app, tasks, view, bodies } = await openView("form", asks, { server });
     await app.user.type(await box("Name"), "Fold");
     server.force("createBaseTableRow", { kind: "offline" });
     await send(app);
@@ -380,6 +384,9 @@ describe("a form", () => {
     await app.user.click(screen.getByRole("tab", { name: view.name }));
     expect((await box("Name")).value).toBe("Fold");
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
+    // The file has the rows on screen, not the ones the form's filter keeps.
+    await app.user.click(screen.getByRole("button", { name: "Export CSV" }));
+    await waitFor(() => expect(bodies("exportBaseTable").map((each) => each.viewId)).toEqual([undefined]));
     const to = `${W}/bases/${tasks.id}`;
     await act(() => app.runtime.router.navigate({ to, search: { view: grid?.id } }));
     await screen.findByText(/No row matches/);
@@ -396,6 +403,25 @@ describe("a form", () => {
     await app.user.click(await screen.findByRole("button", { name: "It is there: clear the form" }));
     expect([(await box("Name")).value, screen.queryAllByRole("alert").length]).toEqual(["", 0]);
     expect(app.runtime.drafts.read(`bases.form.workspace_birchwood.${tasks.id}.${view.id}`)).toBeUndefined();
+  });
+
+  test.each(["tab", "address"])("a search among its rows ends with them, left by the %s", async (by) => {
+    const { app, server, tasks } = await openView("form", {});
+    await app.user.type(await box("Name"), "Fold");
+    server.force("createBaseTableRow", { kind: "offline" });
+    await send(app);
+    await app.user.click(await screen.findByRole("button", { name: "See the rows" }));
+    const search = () => screen.getByRole<HTMLInputElement>("searchbox", { name: "Search rows by title" });
+    await app.user.type(search(), "no such row");
+    await screen.findByText(/No row matches/);
+    if (by === "tab") await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+    else {
+      const to = `${W}/bases/${tasks.id}`;
+      await act(() => app.runtime.router.navigate({ to, search: { view: tasks.views[0]?.id } }));
+    }
+    const grid = within(await screen.findByRole("table", { name: "Grid" }));
+    expect(search().value).toBe("");
+    await waitFor(() => expect(grid.getAllByRole("textbox", { name: /Name/ })).toHaveLength(2));
   });
 
   test.each([
@@ -433,6 +459,39 @@ describe("a form", () => {
       expect([(await box("Name")).value, (await box("Hours")).value]).toEqual(["Second unsent", hours]);
       expect(screen.queryAllByText("This row may already be saved").length).toBe(end === "lost" ? 1 : 0);
       expect(tasks.rows).toHaveLength(end === "saved" ? 3 : 2);
+    },
+  );
+
+  test.each(["First", "Second"])(
+    "a tab with no room from the %s draft on keeps the new one",
+    async (full) => {
+      const tabStore = memoryStore();
+      const { setItem } = tabStore;
+      let room = true;
+      tabStore.setItem = (key, value) => {
+        if (!room) throw new DOMException("full", "QuotaExceededError");
+        setItem(key, value);
+      };
+      const { app, server, tasks, view } = await openView("form", {}, { tabStore });
+      room = full !== "First";
+      await app.user.type(await box("Name"), "First");
+      const held = server.hold("createBaseTableRow");
+      await send(app);
+      room = false;
+      await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+      await screen.findByRole("table", { name: "Grid" });
+      await app.user.click(screen.getByRole("tab", { name: view.name }));
+      await app.user.clear(await box("Name"));
+      await app.user.type(await box("Name"), "Second unsent");
+      held.release();
+      await waitFor(() => expect(tasks.rows).toHaveLength(3));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Add row" }).ariaBusy).not.toBe("true"));
+      expect((await box("Name")).value).toBe("Second unsent");
+      // Nothing of it is left for the next person.
+      act(() => app.runtime.drafts.claim("usr_jonas"));
+      expect(
+        app.runtime.drafts.read(`bases.form.workspace_birchwood.${tasks.id}.${view.id}`),
+      ).toBeUndefined();
     },
   );
 
