@@ -15,8 +15,8 @@ test("the team, in Portuguese", async () => {
     "listitem",
   );
   expect(rows.map((row) => row.textContent)).toEqual([
-    "Scout@scoutEm atividade",
-    "Ledger@ledgerEm atividade",
+    "Scout@scoutEm atividadeDrafting the release notes",
+    "Ledger@ledgerEm atividadeReconciling the October invoices",
   ]);
   expect(screen.getByRole("list", { name: "Delegações de hoje" }).textContent).toContain(
     "Scout delegou a Ledger",

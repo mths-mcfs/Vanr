@@ -44,13 +44,25 @@ export function RoundRail({ debate }: { debate: Pick<Debate, "round" | "roundLim
   );
 }
 
-/** The table in speaking order. A person or agent the round still waits on is ringed. */
-export function Table({ debate, directory }: { debate: Debate; directory: Directory }) {
+/**
+ * The table in speaking order, with whoever the round still waits on marked. In a list it is a run of small
+ * faces; `named`, on the debate's own page, it is a card per participant.
+ */
+export function Table({
+  debate,
+  directory,
+  named = false,
+}: {
+  debate: Debate;
+  directory: Directory;
+  named?: boolean;
+}) {
   const t = useMessages("debates");
   const seats = seatsOf(debate);
   const live = debate.status === "open";
+  const size = named ? "lg" : "sm";
   return (
-    <ul className="debate-table" aria-label={t("row.seats")}>
+    <ul className={named ? "debate-seats" : "debate-table"} aria-label={t("row.seats")}>
       {seats.map((seat) => {
         const name = directory.name(seat);
         const waited = live && seat.type === "person" && debate.waitingUserIds.includes(seat.id);
@@ -59,16 +71,16 @@ export function Table({ debate, directory }: { debate: Debate; directory: Direct
         return (
           <li
             key={`${seat.type}:${seat.id}`}
-            className="debate-table__seat"
+            className={named ? "debate-seats__seat" : "debate-table__seat"}
             data-waited={waited || undefined}
-            title={label}
+            title={named ? undefined : label}
           >
             {seat.type === "agent" ? (
-              <AgentSigil agentId={seat.id} name={name} size="sm" working={thinking} aria-hidden="true" />
+              <AgentSigil agentId={seat.id} name={name} size={size} working={thinking} aria-hidden="true" />
             ) : (
-              <Avatar name={name} size="sm" aria-hidden="true" />
+              <Avatar name={name} size={size} aria-hidden="true" />
             )}
-            <span className="vr-visually-hidden">{label}</span>
+            <span className={named ? undefined : "vr-visually-hidden"}>{label}</span>
           </li>
         );
       })}

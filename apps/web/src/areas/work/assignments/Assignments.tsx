@@ -3,15 +3,16 @@
 // The search waits for the typing to pause and runs on the server. A new assignment opens on its page.
 import { useApiQuery } from "@vanr/client/react";
 import type { Assignment } from "@vanr/contract";
-import { Button, Chip, EmptyState, Field, Input, Tabs, TabsList, TabsTrigger } from "@vanr/ui";
+import { Button, EmptyState, Field, Input, Tabs, TabsList, TabsTrigger } from "@vanr/ui";
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { type Actors, useActors } from "../issues/shared.tsx";
+import { Standing } from "../parts.tsx";
 import { NewAssignmentDialog } from "./NewAssignment.tsx";
-import { pendingOf } from "./shared.tsx";
+import { ASSIGNMENT_BADGE, pendingOf } from "./shared.tsx";
 
 const SEARCH_PAUSE_MS = 250;
 const TABS = ["open", "blocked_on_you", "closed"] as const;
@@ -147,10 +148,7 @@ function AssignmentRow({
   const channel = channelName(assignment.channelId);
   const { open, waiting } = pendingOf(assignment);
   return (
-    <article
-      className={`work-assignment work-assignment--${assignment.status}`}
-      aria-label={assignment.title}
-    >
+    <article className="work-assignment" aria-label={assignment.title}>
       <div className="work-assignment__head">
         <AppLink
           className="work-assignment__title"
@@ -159,7 +157,7 @@ function AssignmentRow({
         >
           {assignment.title}
         </AppLink>
-        <Chip>{t(`asg.status.${assignment.status}`)}</Chip>
+        <Standing badge={ASSIGNMENT_BADGE[assignment.status]} label={t(`asg.status.${assignment.status}`)} />
       </div>
       <p className="work-assignment__meta">
         <span>{actors.name({ type: "agent", id: assignment.agentId })}</span>

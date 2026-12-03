@@ -67,7 +67,11 @@ export function ProposalCard({
   const chosen = (proposal.chosen === null ? undefined : options[proposal.chosen]) ?? options[0];
 
   return (
-    <article className="work-proposal" aria-label={proposal.title}>
+    <article
+      className="work-proposal"
+      data-open={proposal.status === "pending" || undefined}
+      aria-label={proposal.title}
+    >
       <p className="work-proposal__by">
         {t("prop.card", { name: actors.name({ type: "agent", id: proposal.agentId }) })}
       </p>

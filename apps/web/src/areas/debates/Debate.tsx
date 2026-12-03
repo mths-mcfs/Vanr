@@ -154,7 +154,7 @@ function DebatePage({
       </header>
       {debate.goal.trim() !== debate.title.trim() && <p className="debate-page__goal">{debate.goal}</p>}
       <div className="debate-page__table">
-        <Table debate={debate} directory={directory} />
+        <Table debate={debate} directory={directory} named />
         <Spend workspaceId={workspaceId} debate={debate} />
       </div>
       <RolesLine debate={debate} directory={directory} />

@@ -18,8 +18,8 @@ import {
 } from "../cards/AssignmentCards.tsx";
 import { type Actors, useMyId, useOutcome, useSeesUsage } from "../issues/shared.tsx";
 import { decimalMark, formatLimit, type Limit, readLimit } from "../limits.ts";
-import { PartError, PartLoading } from "../parts.tsx";
-import { assignmentKeys, useActorName } from "./shared.tsx";
+import { PartError, PartLoading, Standing } from "../parts.tsx";
+import { assignmentKeys, PLAN_BADGE, useActorName } from "./shared.tsx";
 import { askOlder, EMPTY_TRAIL, type TrailState, withLatest, withOlder } from "./trail.ts";
 
 type Part = { workspaceId: string; assignment: Assignment };
@@ -50,7 +50,7 @@ export function Summary({ workspaceId, assignment }: Part) {
   const meter = (used: string, limit: string | null) =>
     limit === null ? used : t("asg.summary.of", { used, limit });
   return (
-    <div className="work-section">
+    <div className="work-section work-tab-card">
       <p>
         {t("asg.summary.plan", {
           done: plan.done,
@@ -115,7 +115,7 @@ export function Plan({ workspaceId, assignment, actors }: Part & { actors: Actor
             <li key={item.id} className={`work-plan__item work-plan__item--${item.status}`}>
               <div className="work-plan__head">
                 <span className="work-plan__title">{item.title}</span>
-                <Chip>{t(`asg.item.${item.status}`)}</Chip>
+                <Standing badge={PLAN_BADGE[item.status]} label={t(`asg.item.${item.status}`)} />
                 {item.passes === true && <Chip>{t("asg.plan.passed")}</Chip>}
                 {item.passes === false && <Chip>{t("asg.plan.failedCheck")}</Chip>}
               </div>
@@ -215,7 +215,7 @@ export function Trail({ workspaceId, assignment, actors }: Part & { actors: Acto
     return known === undefined ? t("asg.ev.other") : t(`asg.ev.${known}`);
   };
   return (
-    <div className="work-section">
+    <div className="work-section work-tab-card">
       <ol className="work-timeline">
         {events.map((event) => (
           <li
@@ -331,7 +331,7 @@ export function People({ workspaceId, assignment }: Part) {
   const pending = (requests.data ?? []).filter((request) => request.status === "pending");
   const requestsFailed = answers && requests.isError && requests.data === undefined;
   return (
-    <div className="work-section">
+    <div className="work-section work-tab-card">
       <p>{t("asg.people.owner", { name: people.data.owner.name })}</p>
       <ul className="work-people">
         {people.data.participants.map((person) => (
@@ -440,7 +440,7 @@ export function Files({ workspaceId, assignment }: Part) {
   ];
   if (all.length === 0) return <p className="page__muted">{t("asg.files.empty")}</p>;
   return (
-    <div className="work-section">
+    <div className="work-section work-tab-card">
       {all.map((file) => (
         <details key={file.name} className="work-file">
           <summary className="work-file__name">{file.name}</summary>
@@ -495,7 +495,7 @@ function SettingsForm({ workspaceId, assignment }: Part) {
     limits[key].trim() === "" ? null : readLimit(limits[key], BOUNDS[key], mark);
   const valid = LIMITS.every((key) => parsed(key) !== undefined);
   return (
-    <div className="work-section">
+    <div className="work-section work-tab-card">
       <Field label={t("asg.form.policy")}>
         <Select
           value={assignment.commandPolicy}

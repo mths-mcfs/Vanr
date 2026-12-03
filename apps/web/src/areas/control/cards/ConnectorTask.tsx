@@ -123,7 +123,11 @@ export function ConnectorTaskCardView({
   };
 
   return (
-    <section className="control-card" data-open={open || undefined} aria-label={title}>
+    <section
+      className="control-card"
+      data-open={card.status === "input_required" || undefined}
+      aria-label={title}
+    >
       <header className="approval__head">
         <AgentSigil agentId={agentId} name="" aria-hidden="true" size="sm" />
         <span className="approval__asks">{title}</span>

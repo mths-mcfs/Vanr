@@ -586,7 +586,9 @@ function IssueTable({
                   </AppLink>
                   <span className="work-table__marks">
                     <CriteriaMark criteria={issue.criteria} />
-                    {issue.work?.state === "working" && <Chip>{t("tracker.agentWorking")}</Chip>}
+                    {issue.work?.state === "working" && (
+                      <StatusBadge status="running" label={t("tracker.agentWorking")} />
+                    )}
                   </span>
                 </td>
                 <td>

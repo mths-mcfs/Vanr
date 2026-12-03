@@ -11,6 +11,7 @@ import {
   Chip,
   Select,
   SelectItem,
+  StatusBadge,
   Tabs,
   TabsContent,
   TabsList,
@@ -32,7 +33,7 @@ import { Instructions } from "./Instructions.tsx";
 import { Lab } from "./Lab.tsx";
 import { MemoryPanel } from "./Memory.tsx";
 import { Settings } from "./Settings.tsx";
-import { type AgentRights, PartError, PartLoading, Section, useAgentRights } from "./shared.tsx";
+import { type AgentRights, PartError, PartLoading, RUN_BADGE, Section, useAgentRights } from "./shared.tsx";
 
 export const TABS = [
   "overview",
@@ -432,7 +433,7 @@ function Overview({
             ))}
             {inbox.data.recent.map((item) => (
               <li key={item.runId}>
-                <Chip>{t(`run.${item.status}`)}</Chip> {item.what}
+                <StatusBadge status={RUN_BADGE[item.status]} label={t(`run.${item.status}`)} /> {item.what}
               </li>
             ))}
           </ul>

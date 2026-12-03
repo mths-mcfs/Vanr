@@ -3,7 +3,7 @@
 // a position. Nothing can be posted once the debate has closed or while its synthesis is being written.
 import { isApiError } from "@vanr/client";
 import type { DebateDetail, DebateEvidenceCheck, DebatePost } from "@vanr/contract";
-import { Button, Callout, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
+import { AgentSigil, Avatar, Button, Callout, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
@@ -70,6 +70,22 @@ export function Talk({
   );
 }
 
+/** Who spoke: their face, or the letter an agent speaks under while the debate is blind. */
+function Face({ post, directory }: { post: DebatePost; directory: Directory }) {
+  if (post.author === null)
+    return (
+      <span className="debate-post__letter" aria-hidden="true">
+        {post.pseudonym ?? "?"}
+      </span>
+    );
+  const name = directory.name(post.author);
+  return post.author.type === "agent" ? (
+    <AgentSigil agentId={post.author.id} name={name} aria-hidden="true" />
+  ) : (
+    <Avatar name={name} aria-hidden="true" />
+  );
+}
+
 function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
   const t = useMessages("debates");
   const when = useRelativeTime();
@@ -81,6 +97,7 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
       : null;
   return (
     <li id={`debate-post-${post.id}`} className="debate-post" data-kind={post.kind}>
+      <Face post={post} directory={directory} />
       <article aria-label={speaker(post)}>
         <header className="debate-post__head">
           <strong>{speaker(post)}</strong>
@@ -197,7 +214,7 @@ function Composer({ workspaceId, debate }: { workspaceId: string; debate: Debate
   return (
     <section className="debate-composer" aria-label={myTurn ? t("turn.title") : t("comment.text")}>
       {myTurn && (
-        <Callout tone="info" title={t("turn.title")}>
+        <Callout tone="decision" title={t("turn.title")}>
           {t("turn.body")}
         </Callout>
       )}

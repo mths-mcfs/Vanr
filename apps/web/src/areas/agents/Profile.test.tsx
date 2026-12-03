@@ -26,6 +26,16 @@ describe("an agent's profile", () => {
     expect(app.address()).toBe("/workspace/workspace_birchwood/dm/agent/agt_scout");
   });
 
+  test("the header says it is at work, not that a run is going: the run may wait on a person", async () => {
+    const server = newServer();
+    for (const run of server.runs) run.status = "paused_for_approval";
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
+    const name = await screen.findByRole("heading", { level: 1, name: "Scout" });
+    const cover = name.parentElement;
+    expect(cover?.textContent).toContain("At work");
+    expect(cover?.querySelectorAll('[data-status="running"]').length).toBe(0);
+  });
+
   test("the overview: where it works, its owner and what it did lately", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
     const where = await screen.findByRole("list", { name: "Channels it is in" });

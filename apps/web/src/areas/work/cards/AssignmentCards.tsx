@@ -41,7 +41,7 @@ export function DecisionCard({ decision, ...base }: CardBase & { decision: Assig
   const open = decision.status !== "taken";
   const args = { workspaceId: base.workspaceId, assignmentId: base.assignmentId, decisionId: decision.id };
   return (
-    <article className="work-card-box work-card-box--decision" aria-label={t("card.decision")}>
+    <article className="work-card-box" data-open={open || undefined} aria-label={t("card.decision")}>
       <header className="work-card-box__head">
         <span className="work-card-box__kind">{t("card.decision")}</span>
         {decision.status === "taken" && decision.chosen !== null && (
@@ -111,7 +111,8 @@ export function ReviewCard({ review, ...base }: CardBase & { review: AssignmentR
     });
   return (
     <article
-      className="work-card-box work-card-box--review"
+      className="work-card-box"
+      data-open={review.status === "pending" || undefined}
       aria-label={`${t("card.review")}: ${review.title}`}
     >
       <header className="work-card-box__head">
@@ -171,7 +172,7 @@ export function SubmissionCard({ submission, ...base }: CardBase & { submission:
   };
   const pending = submission.status === "pending";
   return (
-    <article className="work-card-box work-card-box--submission" aria-label={t("card.submission")}>
+    <article className="work-card-box" data-open={pending || undefined} aria-label={t("card.submission")}>
       <header className="work-card-box__head">
         <span className="work-card-box__kind">{t("card.submission")}</span>
         {submission.status === "accepted" && <Chip>{t("card.submission.accepted")}</Chip>}
@@ -243,7 +244,11 @@ export function CommandCard({ command, ...base }: CardBase & { command: Assignme
   const retry = useCardMutation("retryAssignmentCommand", base);
   const args = { workspaceId: base.workspaceId, assignmentId: base.assignmentId, commandId: command.id };
   return (
-    <article className="work-card-box work-card-box--command" aria-label={t("card.command")}>
+    <article
+      className="work-card-box"
+      data-open={command.state === "pending" || undefined}
+      aria-label={t("card.command")}
+    >
       <header className="work-card-box__head">
         <span className="work-card-box__kind">{t("card.command")}</span>
         {command.state !== "pending" && <Chip>{t(`card.command.${command.state}`)}</Chip>}

@@ -1,8 +1,8 @@
 // What the agents area shares: what the signed-in person may do with an agent, the limits the server
 // checks, the roles, and the small blocks every agent screen draws (a titled section, its loading and
 // failed states, the toast a change leaves).
-import { type Agent, type AgentRole, can, type Role } from "@vanr/contract";
-import { Button, ErrorState, Skeleton, useToast } from "@vanr/ui";
+import { type Agent, type AgentRole, can, type Role, type RunStatus } from "@vanr/contract";
+import { Button, ErrorState, Skeleton, useToast, type WorkStatus } from "@vanr/ui";
 import type { ReactNode } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -36,6 +36,17 @@ export const ROLES = [
   "people",
   "custom",
 ] as const satisfies readonly AgentRole[];
+
+/** How a run's status reads in a badge. */
+export const RUN_BADGE: Record<RunStatus, WorkStatus> = {
+  queued: "paused",
+  running: "running",
+  paused_for_approval: "awaiting-approval",
+  paused_for_input: "awaiting-reply",
+  done: "done",
+  failed: "failed",
+  canceled: "paused",
+};
 
 /** A handle from a name: no accents, lowercase, words joined by a hyphen, at most 32 characters. */
 export function handleFromName(name: string): string {

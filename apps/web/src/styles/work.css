@@ -2,10 +2,12 @@
  * The work area: the issues' board and list and one issue's page. Loaded with the area's chunk. Tokens
  * only, as in app.css (styles.test.ts reads this file too).
  *
- * One mark of its own: the stage rail. Each column of the board carries a thick rule in its stage's tone
- * along its top edge, and the same tone shows as a dot beside an issue anywhere else, so where a piece of
- * work stands reads before its words do. A card counts its acceptance criteria as notches that fill as
- * they are met, and its priority as four rising ticks. Everything else stays quiet.
+ * Depth does the work of lines. A column of the board, a day of the calendar and a list of rows are trays
+ * sunk into the sheet, and what can be picked up or opened is a card raised from them. Where an issue stands
+ * is a dot in its stage's tone, beside its words everywhere. A card counts its acceptance criteria as notches
+ * that fill as they are met, and its priority as four rising ticks.
+ *
+ * The amber rail (--vr-decision) marks one thing: an agent waits on a person's decision.
  */
 @layer vanr.app {
   .work__head {
@@ -14,7 +16,6 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--vr-space-4);
-    margin-block-end: var(--vr-space-6);
   }
 
   .work__tools {
@@ -63,40 +64,20 @@
     background-color: var(--vr-line-control);
   }
 
-  .work-lane.work-lane--todo {
-    border-top-color: var(--vr-line-control);
-  }
-
   .work-stage--in_progress {
     background-color: var(--vr-accent);
-  }
-
-  .work-lane.work-lane--in_progress {
-    border-top-color: var(--vr-accent);
   }
 
   .work-stage--reviewing {
     background-color: var(--vr-warning-fg);
   }
 
-  .work-lane.work-lane--reviewing {
-    border-top-color: var(--vr-warning-fg);
-  }
-
   .work-stage--done {
     background-color: var(--vr-success-fg);
   }
 
-  .work-lane.work-lane--done {
-    border-top-color: var(--vr-success-fg);
-  }
-
   .work-stage--canceled {
     background-color: var(--vr-fg-subtle);
-  }
-
-  .work-lane.work-lane--canceled {
-    border-top-color: var(--vr-fg-subtle);
   }
 
   /* ---------- the board ---------- */
@@ -104,21 +85,20 @@
   .work-board {
     display: grid;
     grid-auto-flow: column;
-    grid-auto-columns: minmax(16rem, 1fr);
-    gap: var(--vr-space-4);
+    grid-auto-columns: minmax(15rem, 1fr);
+    gap: var(--vr-space-3);
     align-items: start;
     overflow-x: auto;
-    padding-block-end: var(--vr-space-2);
+    padding-block-end: var(--vr-space-4);
   }
 
   .work-lane {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-3);
+    gap: var(--vr-space-2);
     min-width: 0;
     padding: var(--vr-space-3);
-    border-top: var(--vr-space-1) solid var(--vr-line-control);
-    border-radius: var(--vr-radius-2);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-sunken);
   }
 
@@ -126,6 +106,8 @@
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
+    min-height: var(--vr-control-sm);
+    padding-inline: var(--vr-space-1);
   }
 
   .work-lane__name {
@@ -138,6 +120,7 @@
 
   .work-lane__count {
     margin-inline-start: auto;
+    font-family: var(--vr-font-mono);
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
     color: var(--vr-fg-muted);
@@ -147,8 +130,6 @@
   .work-lane__empty {
     margin: 0;
     padding: var(--vr-space-4) var(--vr-space-2);
-    border: var(--vr-border) dashed var(--vr-line);
-    border-radius: var(--vr-radius-2);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-subtle);
@@ -169,14 +150,20 @@
     flex-direction: column;
     gap: var(--vr-space-2);
     padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line);
+    border: var(--vr-border) solid transparent;
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
     cursor: grab;
   }
 
+  .work-card:hover {
+    background-color: var(--vr-bg-overlay);
+  }
+
   .work-card.is-lifted {
+    box-shadow: none;
     border-style: dashed;
     border-color: var(--vr-accent);
     background-color: var(--vr-accent-wash);
@@ -196,6 +183,7 @@
   }
 
   .work-card__number {
+    font-family: var(--vr-font-mono);
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
   }
@@ -237,7 +225,7 @@
   .work-card__title {
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-medium);
+    font-weight: var(--vr-weight-strong);
     color: var(--vr-fg);
     text-decoration: none;
     overflow-wrap: anywhere;
@@ -326,18 +314,21 @@
 
   .work-table {
     overflow-x: auto;
+    padding: var(--vr-space-1);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
   }
 
   .work-table table {
     width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0 2px;
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
 
   .work-table th {
     padding: var(--vr-space-2) var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
     font-weight: var(--vr-weight-medium);
     color: var(--vr-fg-muted);
     text-align: start;
@@ -346,8 +337,26 @@
 
   .work-table td {
     padding: var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    background-color: var(--vr-bg-raised);
     vertical-align: top;
+  }
+
+  .work-table td:first-child {
+    border-start-start-radius: var(--vr-radius-2);
+    border-end-start-radius: var(--vr-radius-2);
+  }
+
+  .work-table td:last-child {
+    border-start-end-radius: var(--vr-radius-2);
+    border-end-end-radius: var(--vr-radius-2);
+  }
+
+  .work-table tbody tr:hover td {
+    background-color: var(--vr-bg-overlay);
+  }
+
+  .work-table tbody tr[aria-selected="true"] td {
+    background-color: var(--vr-accent-wash);
   }
 
   .work-table__title {
@@ -404,7 +413,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    margin-block-end: var(--vr-space-6);
   }
 
   .work-issue__head .page__title {
@@ -441,8 +449,10 @@
     flex-direction: column;
     gap: var(--vr-space-4);
     min-width: 0;
-    padding-inline-start: var(--vr-space-6);
-    border-inline-start: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-4);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .work-issue__work {
@@ -493,12 +503,12 @@
     flex-direction: column;
     gap: var(--vr-space-3);
     margin: 0;
-    padding: 0 0 0 var(--vr-space-4);
-    border-inline-start: var(--vr-border) solid var(--vr-line);
+    padding: 0;
     list-style: none;
   }
 
   .work-timeline__event {
+    padding-inline: var(--vr-space-1);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
@@ -506,9 +516,9 @@
 
   .work-timeline__comment {
     padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .work-timeline__who {
@@ -596,10 +606,11 @@
 
   .work-choice {
     display: inline-flex;
+    gap: 2px;
     min-inline-size: 0;
     margin: 0;
+    padding: 3px;
     border: 0;
-    padding: 2px;
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
   }
@@ -625,6 +636,7 @@
     background-color: var(--vr-bg-raised);
     color: var(--vr-fg);
     font-weight: var(--vr-weight-medium);
+    box-shadow: var(--vr-shadow-control);
   }
 
   .work-choice__option:focus-visible {
@@ -646,8 +658,7 @@
   .work-week {
     display: grid;
     grid-template-columns: repeat(7, minmax(0, 1fr));
-    border-top: var(--vr-border) solid var(--vr-line);
-    border-inline-start: var(--vr-border) solid var(--vr-line);
+    gap: var(--vr-space-1);
   }
 
   .work-day {
@@ -655,10 +666,10 @@
     flex-direction: column;
     gap: var(--vr-space-2);
     min-width: 0;
-    min-height: 12rem;
+    min-height: 14rem;
     padding: var(--vr-space-2);
-    border-inline-end: var(--vr-border) solid var(--vr-line);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
   }
 
   .work-day[data-today] {
@@ -717,7 +728,7 @@
     list-style: none;
   }
 
-  /* What the agents will do sits under its own rule, at the foot of the day. */
+  /* What the agents will do sits under its own name, at the foot of the day. */
   .work-day__agents {
     display: flex;
     flex-direction: column;
@@ -727,20 +738,11 @@
   }
 
   .work-day__rule {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
     margin: 0;
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
     font-weight: var(--vr-weight-medium);
     color: var(--vr-fg-subtle);
-  }
-
-  .work-day__rule::after {
-    content: "";
-    flex: 1;
-    border-top: var(--vr-border) dashed var(--vr-line-control);
   }
 
   .work-entry {
@@ -753,6 +755,7 @@
     border: 0;
     border-inline-start: 2px solid var(--vr-line-control);
     border-radius: var(--vr-radius-1);
+    box-shadow: var(--vr-shadow-control);
     background-color: var(--vr-bg-raised);
     color: var(--vr-fg);
     font: inherit;
@@ -798,6 +801,7 @@
       var(--vr-bg-canvas) 6px 12px
     );
     color: var(--vr-fg-muted);
+    box-shadow: none;
     cursor: default;
   }
 
@@ -894,6 +898,7 @@
 
   .work-entry--run[data-skipped] {
     background-color: transparent;
+    box-shadow: none;
     color: var(--vr-fg-subtle);
     text-decoration: line-through;
   }
@@ -912,14 +917,11 @@
   .work-month {
     display: grid;
     grid-template-columns: repeat(7, minmax(0, 1fr));
-    border-top: var(--vr-border) solid var(--vr-line);
-    border-inline-start: var(--vr-border) solid var(--vr-line);
+    gap: var(--vr-space-1);
   }
 
   .work-month__weekday {
     padding: var(--vr-space-1) var(--vr-space-2);
-    border-inline-end: var(--vr-border) solid var(--vr-line);
-    border-bottom: var(--vr-border) solid var(--vr-line);
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
     color: var(--vr-fg-muted);
@@ -932,12 +934,12 @@
     min-width: 0;
     min-height: 7rem;
     padding: var(--vr-space-1);
-    border-inline-end: var(--vr-border) solid var(--vr-line);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .work-month__cell[data-outside] {
-    background-color: var(--vr-bg-sunken);
+    background-color: transparent;
   }
 
   .work-month__cell[data-today] {
@@ -961,6 +963,13 @@
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Today's fill is close to the other days' in the light theme. */
+  .work-month__cell[data-today] .work-month__date {
+    font-weight: var(--vr-weight-strong);
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
   }
 
   .work-month__cell[data-outside] .work-month__date {
@@ -993,7 +1002,9 @@
   }
 
   .work-dayview__hours {
-    border-top: var(--vr-border) solid var(--vr-line);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .work-dayview__hour {
@@ -1002,7 +1013,8 @@
     gap: var(--vr-space-2);
     min-height: 2.5rem;
     padding: var(--vr-space-1) var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .work-dayview__hour[data-drop] {
@@ -1013,13 +1025,13 @@
 
   /* One lane per agent: its name in its ink over its own entries. */
 
-  .work-lane {
+  .work-doer {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-1);
   }
 
-  .work-lane__name {
+  .work-doer__name {
     margin: 0;
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
@@ -1027,35 +1039,35 @@
     color: var(--vr-fg-muted);
   }
 
-  .work-lane[data-tone="amber"] .work-lane__name {
+  .work-doer[data-tone="amber"] .work-doer__name {
     color: var(--vr-agent-amber-ink);
   }
 
-  .work-lane[data-tone="clay"] .work-lane__name {
+  .work-doer[data-tone="clay"] .work-doer__name {
     color: var(--vr-agent-clay-ink);
   }
 
-  .work-lane[data-tone="cobalt"] .work-lane__name {
+  .work-doer[data-tone="cobalt"] .work-doer__name {
     color: var(--vr-agent-cobalt-ink);
   }
 
-  .work-lane[data-tone="ink"] .work-lane__name {
+  .work-doer[data-tone="ink"] .work-doer__name {
     color: var(--vr-agent-ink-ink);
   }
 
-  .work-lane[data-tone="moss"] .work-lane__name {
+  .work-doer[data-tone="moss"] .work-doer__name {
     color: var(--vr-agent-moss-ink);
   }
 
-  .work-lane[data-tone="rose"] .work-lane__name {
+  .work-doer[data-tone="rose"] .work-doer__name {
     color: var(--vr-agent-rose-ink);
   }
 
-  .work-lane[data-tone="teal"] .work-lane__name {
+  .work-doer[data-tone="teal"] .work-doer__name {
     color: var(--vr-agent-teal-ink);
   }
 
-  .work-lane[data-tone="violet"] .work-lane__name {
+  .work-doer[data-tone="violet"] .work-doer__name {
     color: var(--vr-agent-violet-ink);
   }
 
@@ -1065,6 +1077,7 @@
     background: none;
     text-align: start;
     cursor: pointer;
+    font-family: var(--vr-font-mono);
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
     color: var(--vr-fg-muted);
@@ -1078,7 +1091,7 @@
   .work-agenda {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-5);
+    gap: var(--vr-space-3);
     max-width: 44rem;
   }
 
@@ -1086,6 +1099,9 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
+    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-4);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
   }
 
   .work-agenda__name {
@@ -1152,13 +1168,26 @@
   }
 
   .work-proposal {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-1);
     padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) dashed var(--vr-accent);
-    border-radius: var(--vr-radius-2);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  /* Something an agent left for a person to decide: an amber bar, set in from the card's edge. */
+  .work-proposal[data-open]::before,
+  .work-card-box[data-open]::before {
+    content: "";
+    position: absolute;
+    inset-block: var(--vr-space-3);
+    inset-inline-start: 0;
+    width: 3px;
+    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
+    background-color: var(--vr-decision);
   }
 
   .work-proposal p {
@@ -1213,15 +1242,11 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-1) var(--vr-space-3);
-    padding-inline-start: var(--vr-space-3);
-    border-inline-start: 2px solid var(--vr-line-control);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-history__item[data-actor="agent"] {
-    border-inline-start-style: dashed;
-    border-inline-start-color: var(--vr-accent);
   }
 
   .work-history__item p {
@@ -1334,6 +1359,21 @@
     overflow-wrap: anywhere;
   }
 
+  /* What a tab of an assignment holds, when it is not a list of cards of its own. */
+  .work-tab-card {
+    padding: var(--vr-space-4) var(--vr-space-5);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  .work-tab-card .work-facts {
+    padding: var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+    font-variant-numeric: tabular-nums;
+  }
+
   .work-scope {
     margin-block-start: var(--vr-space-4);
   }
@@ -1355,14 +1395,9 @@
     flex-direction: column;
     gap: var(--vr-space-3);
     padding: var(--vr-space-4) var(--vr-space-5);
-    border: var(--vr-border) solid var(--vr-line);
-    border-inline-start: var(--vr-space-1) solid var(--vr-accent);
-    border-radius: var(--vr-radius-2);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
-  }
-
-  .work-routine.is-paused {
-    border-inline-start-color: var(--vr-line-control);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .work-routine__head {
@@ -1399,6 +1434,9 @@
     flex-wrap: wrap;
     gap: var(--vr-space-1) var(--vr-space-4);
     margin: 0;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
@@ -1428,8 +1466,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-4);
-    padding-block-start: var(--vr-space-3);
-    border-top: var(--vr-border) solid var(--vr-line);
   }
 
   .work-section > .vr-button {
@@ -1446,7 +1482,7 @@
   .work-runs {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: var(--vr-space-1);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -1457,6 +1493,9 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-1) var(--vr-space-3);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
@@ -1533,7 +1572,6 @@
     flex-direction: column;
     gap: var(--vr-space-3);
     padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
   }
@@ -1554,7 +1592,6 @@
   .work-run__would {
     flex-basis: 100%;
     padding-inline-start: var(--vr-space-3);
-    border-inline-start: var(--vr-border) solid var(--vr-line);
   }
 
   .work-run__would-head {
@@ -1572,7 +1609,7 @@
   .work-versions {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: var(--vr-space-1);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -1583,6 +1620,9 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-1) var(--vr-space-3);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
@@ -1608,24 +1648,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) solid var(--vr-line);
-    border-inline-start: var(--vr-space-1) solid var(--vr-accent);
-    border-radius: var(--vr-radius-2);
+    padding: var(--vr-space-4) var(--vr-space-5);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
-  }
-
-  .work-assignment--proposed,
-  .work-assignment--paused {
-    border-inline-start-color: var(--vr-line-control);
-  }
-
-  .work-assignment--done {
-    border-inline-start-color: var(--vr-success-fg);
-  }
-
-  .work-assignment--canceled {
-    border-inline-start-color: var(--vr-fg-subtle);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .work-assignment__head {
@@ -1658,7 +1684,7 @@
   }
 
   .work-assignment__waiting {
-    color: var(--vr-warning-fg);
+    color: var(--vr-decision);
   }
 
   .work-panel {
@@ -1684,17 +1710,26 @@
   .work-badge {
     margin-inline-start: var(--vr-space-2);
     padding: 0 var(--vr-space-2);
-    border-radius: var(--vr-radius-3);
+    border-radius: var(--vr-radius-pill);
     background-color: var(--vr-accent);
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
     color: var(--vr-on-accent);
   }
 
+  /* A status that is not work under way, done or waiting: the badge's shape, without a tone. */
+  .work-pill {
+    min-height: 1.25rem;
+    border-color: transparent;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-bg-active);
+    font-weight: var(--vr-weight-medium);
+  }
+
   .work-plan {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-3);
+    gap: var(--vr-space-2);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -1704,24 +1739,14 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-1);
-    padding-inline-start: var(--vr-space-3);
-    border-inline-start: 2px solid var(--vr-line-control);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .work-plan__item p {
     margin: 0;
-  }
-
-  .work-plan__item--doing {
-    border-inline-start-color: var(--vr-accent);
-  }
-
-  .work-plan__item--done {
-    border-inline-start-color: var(--vr-success-fg);
-  }
-
-  .work-plan__item--blocked_on_you {
-    border-inline-start-color: var(--vr-warning-fg);
   }
 
   .work-plan__item--dropped {
@@ -1782,27 +1807,19 @@
   /* ---------- an assignment's cards ---------- */
 
   .work-card-box {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) solid var(--vr-line);
-    border-inline-start: var(--vr-space-1) solid var(--vr-warning-fg);
-    border-radius: var(--vr-radius-2);
+    padding: var(--vr-space-4) var(--vr-space-5);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
   }
 
   .work-card-box p {
     margin: 0;
-  }
-
-  .work-card-box--submission {
-    border-inline-start-color: var(--vr-success-fg);
-  }
-
-  .work-card-box--command {
-    border-inline-start-color: var(--vr-danger);
   }
 
   .work-card-box__head {
@@ -1894,21 +1911,13 @@
     .work-issue__layout {
       grid-template-columns: minmax(0, 1fr);
     }
-
-    .work-issue__side {
-      padding-inline-start: 0;
-      padding-block-start: var(--vr-space-5);
-      border-inline-start: 0;
-      border-top: var(--vr-border) solid var(--vr-line);
-    }
   }
 }
 
 /*
  * The issue's agent and how issues are organised: the delegate's limit, the session tied to the issue,
  * sub-issues and blockers, evidence and checks, triage, typed fields, the AND/OR filter, the board's peek,
- * its commands and shortcuts. The session borrows the agent's blue (accent wash) and the waiting amber;
- * everything else is the quiet parts of the page above.
+ * its commands and shortcuts. Everything here is the quiet parts of the page above.
  */
 @layer vanr.app {
   .work-actions {
@@ -1952,7 +1961,6 @@
     min-width: 0;
     margin: 0;
     padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
   }
@@ -1974,10 +1982,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-3);
-    border-inline-start: 3px solid var(--vr-accent);
-    border-radius: var(--vr-radius-1);
-    background-color: var(--vr-accent-wash);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .work-session + .work-session {
@@ -2139,7 +2147,7 @@
     flex-direction: column;
     gap: var(--vr-space-3);
     padding: var(--vr-space-3);
-    border: var(--vr-border) dashed var(--vr-line-control);
+    background-color: var(--vr-bg-sunken);
     border-radius: var(--vr-radius-2);
   }
 
@@ -2215,7 +2223,7 @@
     flex: 1 1 auto;
     min-width: 0;
     padding: var(--vr-space-3);
-    border-inline-start: 3px solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
   }
 
@@ -2303,9 +2311,9 @@
     max-height: calc(100dvh - var(--vr-space-8));
     overflow-y: auto;
     padding: var(--vr-space-4);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-float);
   }
 
   .work-detail--peek .work-issue__layout {
@@ -2314,10 +2322,15 @@
   }
 
   .work-detail--peek .work-issue__side {
-    padding-inline-start: 0;
-    padding-block-start: var(--vr-space-4);
-    border-inline-start: 0;
-    border-top: var(--vr-border) solid var(--vr-line);
+    padding: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  /* The peek is a card already: what is a card on the page is a well in it. */
+  .work-detail--peek :is(.work-session, .work-timeline__comment) {
+    background-color: var(--vr-bg-sunken);
+    box-shadow: none;
   }
 
   .work-detail__actions {
@@ -2333,13 +2346,22 @@
     gap: var(--vr-space-6);
   }
 
+  .work-sessions__list {
+    gap: 2px;
+    margin-block-start: var(--vr-space-2);
+    padding: var(--vr-space-1);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
+  }
+
   .work-sessions__list li {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2) var(--vr-space-3);
-    padding-block: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
   }
 
   .work-commands {

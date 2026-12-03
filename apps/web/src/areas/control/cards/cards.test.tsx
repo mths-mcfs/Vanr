@@ -303,6 +303,21 @@ describe("a long task of an MCP connector", () => {
     expect(within(region).getByLabelText(/Batch/).hasAttribute("disabled")).toBe(true);
   });
 
+  test.each([
+    ["input_required", true],
+    ["working", false],
+  ] as const)("only a task with a question is marked as waiting on a person (%s)", async (status, waits) => {
+    const server = newServer();
+    const task = card({ status });
+    withTask(server, task);
+    await show(ANA, server, (props) => (
+      <ConnectorTaskCardView workspaceId={WORKSPACE} card={task} agentId="agt_scout" {...props} />
+    ));
+    const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
+    // control.css draws the amber bar of a decision on this attribute.
+    expect(region.hasAttribute("data-open")).toBe(waits);
+  });
+
   test("an admin cancels a task that is still working", async () => {
     const server = newServer();
     const working = card({ status: "working", forms: [], statusMessage: "Counting shelf 3" });

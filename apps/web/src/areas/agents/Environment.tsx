@@ -36,7 +36,9 @@ import {
   RadioGroup,
   Select,
   SelectItem,
+  StatusBadge,
   Textarea,
+  type WorkStatus,
 } from "@vanr/ui";
 import { Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
@@ -48,6 +50,13 @@ import { LiveBrowser } from "./LiveBrowser.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 export const ENVIRONMENT_REFRESH_MS = 60_000;
+/** How the answer to a site the agent asked for reads in a badge. */
+const NETWORK_BADGE: Record<NetworkRequest["status"], WorkStatus> = {
+  pending: "awaiting-approval",
+  allowed: "done",
+  denied: "failed",
+  removed: "paused",
+};
 /** The choice that takes the agent off any runner. */
 const NO_RUNNER = "none";
 /** The choice that puts the agent on its cloud environment. */
@@ -328,7 +337,10 @@ function Network({ agent, workspaceId, rights }: Props) {
           {shown.map((request) => (
             <li key={request.id} className="access-rule">
               <code>{request.domain}</code>
-              <Chip>{t(`network.status.${request.status}`)}</Chip>
+              <StatusBadge
+                status={NETWORK_BADGE[request.status]}
+                label={t(`network.status.${request.status}`)}
+              />
               {rights.editLook && (
                 <span className="memory-note__actions">
                   {request.status !== "allowed" && (

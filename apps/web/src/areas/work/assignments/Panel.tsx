@@ -25,9 +25,15 @@ import { useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useChannelSubscription } from "../../../realtime/react.tsx";
 import { type Actors, useActors, useOutcome } from "../issues/shared.tsx";
-import { PartError, PartLoading } from "../parts.tsx";
+import { PartError, PartLoading, Standing } from "../parts.tsx";
 import { Files, People, Plan, Settings, Summary, Trail, Waiting } from "./PanelParts.tsx";
-import { assignmentKeys, CLOSE_NOTE_MAX, isClosedAssignment, pendingOf } from "./shared.tsx";
+import {
+  ASSIGNMENT_BADGE,
+  assignmentKeys,
+  CLOSE_NOTE_MAX,
+  isClosedAssignment,
+  pendingOf,
+} from "./shared.tsx";
 
 export function AssignmentPanel({
   workspaceId,
@@ -103,7 +109,10 @@ function PanelBody({
     <section className="work-panel" aria-label={t("asg.panel")}>
       <header className="work-panel__head">
         <div className="work-panel__chips">
-          <Chip>{t(`asg.status.${assignment.status}`)}</Chip>
+          <Standing
+            badge={ASSIGNMENT_BADGE[assignment.status]}
+            label={t(`asg.status.${assignment.status}`)}
+          />
           {assignment.role !== null && <Chip>{t(`asg.role.${assignment.role}`)}</Chip>}
           {assignment.overdue && <Chip>{t("asg.overdue")}</Chip>}
           {assignment.stale && <Chip>{t("asg.stale")}</Chip>}
