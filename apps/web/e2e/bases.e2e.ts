@@ -117,11 +117,9 @@ test("bases: a relation links projects to tasks and a rollup adds up their hours
   ).toBeVisible();
 });
 
-/** The contrast of an element's text with the color behind it, as the browser worked both out. */
-const textContrast = (element: Element) => {
+/** The lowest contrast of these elements' text with the color behind it, as the browser worked both out. */
+const lowestContrast = (elements: Element[]) => {
   const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
-  let box: Element | null = element;
-  while (box !== null && channels(getComputedStyle(box).backgroundColor)[3] === 0) box = box.parentElement;
   const light = (color: string) => {
     const [r = 0, g = 0, b = 0] = channels(color).map((each) => {
       const part = each / 255;
@@ -129,9 +127,15 @@ const textContrast = (element: Element) => {
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  const text = light(getComputedStyle(element).color);
-  const behind = light(getComputedStyle(box ?? document.body).backgroundColor);
-  return (Math.max(text, behind) + 0.05) / (Math.min(text, behind) + 0.05);
+  const contrasts = elements.map((element) => {
+    let box: Element | null = element;
+    while (box !== null && channels(getComputedStyle(box).backgroundColor)[3] === 0) box = box.parentElement;
+    const { color, fill } = getComputedStyle(element);
+    const text = light(element instanceof SVGElement ? fill : color);
+    const behind = light(getComputedStyle(box ?? document.body).backgroundColor);
+    return (Math.max(text, behind) + 0.05) / (Math.min(text, behind) + 0.05);
+  });
+  return Math.min(...contrasts);
 };
 
 test("bases: a chart adds up every row, a form adds one, and a calendar shows a busy month whole", async ({
@@ -167,6 +171,16 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
     await page.getByRole("button", { name: t("files", `view.type.${type}`), exact: true }).click();
   };
 
+  const readsInBothThemes = async (texts: string[]) => {
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      for (const text of texts) {
+        await expect(page.locator(text).first()).toBeVisible();
+        expect(await page.locator(text).evaluateAll(lowestContrast)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  };
+
   // 115 crates of pears weigh 230; 114 of figs and the last one, 232.
   await newView("chart");
   const values = page.getByRole("list", { name: t("files", "chart.values") }).getByRole("listitem");
@@ -178,6 +192,7 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   await page.keyboard.press("Escape");
   await expect(values).toHaveText(["Pears: 230", "Figs: 232"]);
   await expect(page.locator(".recharts-bar-rectangle")).toHaveCount(2);
+  await readsInBothThemes([".bases__chart tspan"]);
 
   await newView("form");
   const form = page.getByRole("form", { name: t("files", "view.type.form") });
@@ -186,7 +201,7 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   await form.getByRole("textbox", { name: "Weight" }).fill("1,5");
   await form.getByRole("button", { name: t("files", "form.send") }).click();
   await expect(form.getByRole("status")).toHaveText(t("files", "form.sent"));
-  await page.getByRole("tab", { name: t("files", "view.type.chart") }).click();
+  await page.getByRole("tab", { name: t("files", "view.type.chart"), exact: true }).click();
   await page.reload();
   await expect(values).toHaveText([/^Pears: 230$/, /^Figs: 233[.,]5$/]);
 
@@ -204,19 +219,11 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
       return Math.round(Math.abs(end.x + end.width - (day.x + day.width)) + (end.y > day.y ? 0 : 1000));
     })
     .toBeLessThan(8);
-  for (const colorScheme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme });
-    for (const text of [
-      ".fc-event-title",
-      ".fc-day-other .fc-daygrid-day-number",
-      ".fc-day-today .fc-daygrid-day-number",
-    ])
-      for (const contrast of await page.locator(text).evaluateAll((all, measure) => {
-        const read = new Function(`return (${measure})`)();
-        return all.map(read);
-      }, textContrast.toString()))
-        expect(contrast).toBeGreaterThanOrEqual(4.5);
-  }
+  await readsInBothThemes([
+    ".fc-event-title",
+    ".fc-day-other .fc-daygrid-day-number",
+    ".fc-day-today .fc-daygrid-day-number",
+  ]);
   await bar.first().click();
   const panel = page.getByRole("dialog", { name: t("files", "row.panel") });
   await expect(panel.getByRole("textbox", { name: t("files", "row.title") })).toHaveValue("Last crate");

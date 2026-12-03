@@ -394,7 +394,7 @@ export class FakeBases {
         else
           for (const row of rows) {
             const value = row.props[params.x];
-            const key = value === undefined || value === null ? null : String(value);
+            const key = value === undefined || value === null ? null : (daysOf(value)?.[0] ?? String(value));
             groups.set(key, [...(groups.get(key) ?? []), row]);
           }
         return reply(200, {

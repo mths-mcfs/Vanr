@@ -589,6 +589,11 @@
     flex: 0 1 20rem;
   }
 
+  /* A form has no search: its toolbar starts with a button. */
+  .bases .files__toolbar > button:first-child {
+    flex: none;
+  }
+
   .bases__list-row {
     grid-template-columns: minmax(10rem, 2fr) minmax(5rem, auto) repeat(3, minmax(0, 1fr));
   }
@@ -1009,7 +1014,6 @@
   }
 
   .bases__chart text {
-    fill: var(--vr-fg-muted);
     font-size: var(--vr-text-sm);
   }
 

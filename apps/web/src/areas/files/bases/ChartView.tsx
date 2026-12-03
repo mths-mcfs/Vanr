@@ -40,7 +40,10 @@ export const SLICES = [
   "var(--vr-agent-ink-ink)",
 ] as const;
 
-type Point = { key: string; label: string; value: number | null; text: string; fill: string };
+/** The color of a group in a donut, by its place in the chart. */
+const sliceOf = (index: number) => SLICES[index % SLICES.length];
+
+type Point = { key: string; label: string; value: number | null; text: string };
 
 /** A whole number of things, or an average without its endless decimals. */
 const rounded = (n: number) => (Math.abs(n) >= 1 ? Math.round(n * 100) / 100 : Number(n.toPrecision(3)));
@@ -90,14 +93,13 @@ export default function ChartView({
         return optionName(x, key);
     }
   };
-  const points = totals.data.groups.map(({ key, value }, index): Point => {
+  const points = totals.data.groups.map(({ key, value }): Point => {
     const n = typeof value === "number" ? value : null;
     return {
       key: key ?? "",
       label: groupName(key),
       value: n,
       text: n !== null ? format(n) : t(value === null ? "chart.noValue" : "chart.tooLarge"),
-      fill: SLICES[index % SLICES.length] ?? SLICES[0],
     };
   });
   const measure =
@@ -129,11 +131,11 @@ export default function ChartView({
         className={chart.kind === "donut" ? "bases__legend" : "vr-visually-hidden"}
         aria-label={t("chart.values")}
       >
-        {points.map((point) => (
+        {points.map((point, index) => (
           <li key={point.key}>
             {chart.kind === "donut" && (
               <svg className="bases__swatch" viewBox="0 0 1 1" aria-hidden="true">
-                <rect width="1" height="1" fill={point.fill} />
+                <rect width="1" height="1" fill={sliceOf(index)} />
               </svg>
             )}
             {point.label}: <strong>{point.text}</strong>
@@ -169,8 +171,15 @@ function drawing(
   );
   const line = { stroke: "var(--vr-line-control)" };
   const grid = { stroke: "var(--vr-line)" };
-  const names = { dataKey: "label", axisLine: line, tickLine: false, interval: "preserveStartEnd" } as const;
-  const values = { type: "number", axisLine: false, tickLine: false, tickFormatter: format } as const;
+  const tick = { fill: "var(--vr-fg-muted)" };
+  const names = {
+    tick,
+    dataKey: "label",
+    axisLine: line,
+    tickLine: false,
+    interval: "preserveStartEnd",
+  } as const;
+  const values = { tick, type: "number", axisLine: false, tickLine: false, tickFormatter: format } as const;
   const mark = { dataKey: "value", name: measure, isAnimationActive: false } as const;
   switch (kind) {
     case "bar":
@@ -215,7 +224,9 @@ function drawing(
           <Pie
             {...mark}
             // A slice is a share of the whole: nothing, or less than nothing, has none.
-            data={points.filter((point) => (point.value ?? 0) > 0)}
+            data={points
+              .map((point, index) => ({ ...point, fill: sliceOf(index) }))
+              .filter((point) => (point.value ?? 0) > 0)}
             nameKey="label"
             innerRadius="60%"
             outerRadius="95%"
