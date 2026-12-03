@@ -1197,7 +1197,10 @@ export class CdpBrowser implements BrowserDriver {
     return { info, site };
   }
 
-  /** The page text only if the agent may read there. Address, text and numbers are of one document. */
+  /**
+   * The page text only if the agent may read there. Address, title, text and numbers are of one document, at one
+   * address; a page that never stops changing its address is given with the last one.
+   */
   private async readable(s: Session): Promise<Read> {
     for (let i = 0; i < READ_TRIES; i++) {
       const root = await this.root(s, policyOf(s));
@@ -1205,10 +1208,26 @@ export class CdpBrowser implements BrowserDriver {
       if (site.kind === "blocked")
         return { ...info, text: blockMessage(site.reason, hostOf(info.url), site.category) };
       if (root.doc.site.kind !== "blocked") {
-        const text = await this.eval<string>(s, READ_SCRIPT, root.doc);
-        const { refs, lines } = await this.elements(s, root);
-        if (this.top(s).sessionId === root.doc.sessionId && (await this.still(s, root.doc)))
-          return { ...info, text: text + (lines.length ? `\n\nElements:\n${lines.join("\n")}` : ""), refs };
+        const read = async () => ({
+          text: await this.eval<string>(s, READ_SCRIPT, root.doc),
+          ...(await this.elements(s, root)),
+          info: (await this.here(s)).info,
+        });
+        const got = await read().catch(async (err) => {
+          // A navigation takes the document's context with it: the next try reads the new one.
+          if (err instanceof RunnerError || (await this.still(s, root.doc))) throw err;
+          return null;
+        });
+        const frame = got && (await this.still(s, root.doc));
+        const same = frame && urlOf(frame) === root.doc.url && got.info.url === info.url;
+        if (got && frame && (same || i === READ_TRIES - 1) && this.top(s).sessionId === root.doc.sessionId) {
+          const { text, refs, lines } = got;
+          return {
+            ...got.info,
+            text: text + (lines.length ? `\n\nElements:\n${lines.join("\n")}` : ""),
+            refs,
+          };
+        }
       }
       await this.settle(s);
     }

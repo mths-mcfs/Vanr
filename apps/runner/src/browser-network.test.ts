@@ -440,28 +440,79 @@ test.skipIf(!chrome)(
   async () => {
     const a = agent();
     for (const n of ["One", "Two"])
-      sites.page("site.test", `/${n}`, () => html(`${n}<button>B-${n}</button>`));
-    await open(a, sites.https("site.test", "/One"));
-    // The page moves on between its text and its controls.
-    let moved = false;
-    const t = tap(a, async (method, _code, pass) => {
-      if (method === "Accessibility.getFullAXTree" && !moved) {
-        moved = true;
-        await t.run("location.href = '/Two'");
-        while ((await t.run("location.pathname + document.readyState").catch(() => "")) !== "/Twocomplete")
+      sites.page("site.test", `/${n}`, () => html(`<title>${n}</title>${n}<button>B-${n}</button>`));
+    const two = [sites.https("site.test", "/Two"), "Two", 'Two\n\nElements:\n[1] button "B-Two"'];
+    const seen = (r: { url: string; title: string; text?: string }) => [
+      r.url,
+      r.title,
+      r.text?.replace("TwoB-Two", "Two"),
+    ];
+    // The page moves on before its text is taken (the context goes away) and between its text and its controls.
+    for (const step of ["innerText", "Accessibility.getFullAXTree"]) {
+      await open(a, sites.https("site.test", "/One"));
+      let moved = false;
+      const t = tap(a, async (method, code, pass) => {
+        if (!moved && (method === step || (code.startsWith("(() =>") && code.includes(step)))) {
+          moved = true;
+          await t.run("location.href = '/Two'");
+          while ((await t.run("location.pathname + document.readyState").catch(() => "")) !== "/Twocomplete")
+            await Bun.sleep(20);
+        }
+        return pass();
+      });
+      expect([step, ...seen(await act(a, { action: "read" }))]).toEqual([step, ...two]);
+      t.off();
+    }
+    // The same document goes to another address after its controls: once, and at every try.
+    for (const times of [1, 9]) {
+      let n = 0;
+      const t = tap(a, async (method, _code, pass) => {
+        const out = await pass();
+        if (method === "Runtime.releaseObjectGroup" && n < times)
+          await t.run(
+            `location.hash = document.title = document.querySelector("button").textContent = "v${times}${++n}"`,
+          );
+        return out;
+      });
+      const r = await act(a, { action: "read" });
+      t.off();
+      expect([times, r.url.split("#")[1], r.title]).toEqual([times, `v${times}${n}`, `v${times}${n}`]);
+      expect(r.text).toContain(times === 1 ? 'button "v11"' : "button");
+    }
+    // A page that goes to another document at every try gives no read, instead of a mix of two.
+    let n = 0;
+    const u = tap(a, async (method, _code, pass) => {
+      if (method === "Accessibility.getFullAXTree") {
+        await u.run(`location.href = "/Two?${++n}"`);
+        while ((await u.run("location.search + document.readyState").catch(() => "")) !== `?${n}complete`)
           await Bun.sleep(20);
       }
       return pass();
     });
-    const r = await act(a, { action: "read" });
+    expect(await failure(act(a, { action: "read" }))).toStartWith("page_changed:");
+    u.off();
+    // Another tab comes to the front while the runner checks the document for the last time.
+    await open(a, sites.https("site.test", "/One"));
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    await s.cdp.send("Target.createTarget", { url: sites.https("site.test", "/Two") });
+    while (s.pages.length < 2 || s.active !== 1 || (await act(a, { action: "tabs" })).title !== "Two")
+      await Bun.sleep(20);
+    await act(a, { action: "tabs", index: 0 });
+    let trees = -1;
+    const t = tap(a, async (method, _code, pass) => {
+      const out = await pass();
+      if (method === "Runtime.releaseObjectGroup" && trees < 0) trees = 0;
+      if (method === "Page.getFrameTree" && trees >= 0 && ++trees === 2) s.active = 1;
+      return out;
+    });
+    expect(seen(await act(a, { action: "read" }))).toEqual(two);
     t.off();
-    expect([r.url, r.text]).toEqual([
-      sites.https("site.test", "/Two"),
-      'Two\nB-Two\n\nElements:\n[1] button "B-Two"'.replace("\nB-", "B-"),
-    ]);
     // A read that fails, and one canceled after it numbered the page, leave [1] as the agent knows it.
     const label = async () => (await inspect(a, { action: "click", selector: "1" })).element?.label;
-    for (const how of ["fails", "canceled"]) {
+    for (const [how, why] of [
+      ["fails", "undefined: no tree"],
+      ["canceled", "canceled: Canceled"],
+    ] as const) {
       const c = new AbortController();
       const u = tap(a, async (method, _code, pass) => {
         if (method === "Accessibility.getFullAXTree" && how === "fails") throw new Error("no tree");
@@ -471,7 +522,7 @@ test.skipIf(!chrome)(
       });
       await u.run("document.body.insertAdjacentHTML('afterbegin', '<button>New</button>')");
       const read = browser.handle("browser.act", a, { action: "read", policy: policy() }, send, c.signal);
-      expect(await failure(read)).not.toBe("passed");
+      expect([await failure(read), c.signal.aborted]).toEqual([why, how === "canceled"]);
       u.off();
       expect([how, await label()]).toEqual([how, "B-Two"]);
     }

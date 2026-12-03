@@ -658,7 +658,7 @@ test.skipIf(!chrome)(
     });
     // As in a design system: the label is slotted text, and one component sits inside another.
     sites.page("site.test", "/shadow", () =>
-      html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Pagar</my-go>
+      html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Confirmar <span style="display: contents">compra<i hidden>não</i></span></my-go>
         <button aria-hidden="true">Escondido do leitor</button>
         <script>
           const define = (name, mode, body) => customElements.define(name, class extends HTMLElement {
@@ -698,7 +698,7 @@ test.skipIf(!chrome)(
     // A component by its selector: the click lands on the button inside it, through the slotted text.
     expect((await inspect(a, { action: "click", selector: "my-go" })).element).toMatchObject({
       tag: "button",
-      label: "Pagar",
+      label: "Confirmar compra",
     });
     expect(posts).toEqual([]);
     await act(a, { action: "click", selector: buy, expect: r.fingerprint });

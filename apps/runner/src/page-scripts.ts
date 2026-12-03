@@ -60,8 +60,9 @@ const SHOWN_TEXT = `const shown = (n, all) => {
     if (n.nodeType !== 1 || /^(TEXTAREA|SELECT)$/.test(n.tagName) || (all && n.isContentEditable)) return "";
     const slotted = n.tagName === "SLOT" ? n.assignedNodes() : [];
     const parts = n.shadowRoot ? n.shadowRoot.childNodes : slotted.length ? slotted : null;
-    if (!all && !parts && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
-      return n.getClientRects().length || n.tagName === "SLOT" ? n.innerText || "" : "";
+    const boxless = getComputedStyle(n).display === "contents";
+    if (!all && !parts && !boxless && !Array.from(n.querySelectorAll("*")).some((e) => e.shadowRoot || e.tagName === "SLOT"))
+      return n.getClientRects().length ? n.innerText || "" : "";
     return Array.from(parts || n.childNodes, (c) => shown(c, all)).join(" ");
   };`;
 
