@@ -144,7 +144,12 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   }, []);
 
   const agents = useApiQuery("listAgents", scope, { staleTime: AGENTS_FRESH_MS });
-  const runs = useApiQuery("listActiveRuns", scope, { staleTime: OVERVIEW_FRESH_MS });
+  // A run in a channel this browser does not follow announces itself to no one here: it is asked for.
+  const runs = useApiQuery("listActiveRuns", scope, {
+    staleTime: OVERVIEW_FRESH_MS,
+    refetchInterval: OVERVIEW_FRESH_MS,
+    refetchIntervalInBackground: false,
+  });
   const overview = useApiQuery("getOverview", scope, { staleTime: OVERVIEW_FRESH_MS });
   const notices = useApiQuery("listNotificationCounts", scope, { staleTime: OVERVIEW_FRESH_MS });
   // The client's table leaves these overview updates to the shell.

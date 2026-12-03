@@ -45,11 +45,11 @@ export function WorkspaceRealtime({ workspaceId, children }: { workspaceId: stri
         for (const listener of lostListeners.get(created) ?? []) listener(channelId);
         // What was cached about it goes, open or not; an open conversation reads again and is told.
         forgetChannelQueries(queryClient, client, workspaceId, channelId);
-        // The workspace's thread lists start over; the channel's list and direct messages read again.
+        // The workspace's thread lists start over; the lists of channels, direct messages and runs read again.
         void queryClient.resetQueries({
           queryKey: prefixKey(client, { method: "listThreads", args: { workspaceId } }),
         });
-        for (const method of ["listChannels", "getDms"] as const)
+        for (const method of ["listChannels", "getDms", "listActiveRuns"] as const)
           void queryClient.invalidateQueries({
             queryKey: prefixKey(client, { method, args: { workspaceId } }),
           });
@@ -141,6 +141,8 @@ export function forgetChannelQueries(
   for (const threadId of lostThreads)
     for (const method of ["getThread", "getThreadAssignment"] as const)
       queryClient.removeQueries({ queryKey: prefixKey(client, { method, args: { workspaceId, threadId } }) });
+  const isOf = (data: unknown) =>
+    typeof data === "object" && data !== null && "channelId" in data && data.channelId === channelId;
   // The channel list keeps the others; the lost one leaves it at once, before any refetch.
   queryClient.setQueriesData<unknown>(
     { queryKey: prefixKey(client, { method: "listChannels", args: { workspaceId } }) },
@@ -166,9 +168,15 @@ export function forgetChannelQueries(
     queryKey: [KEY_ROOT],
     predicate: (query) => {
       const data: unknown = query.state.data;
-      return typeof data === "object" && data !== null && "channelId" in data && data.channelId === channelId;
+      // A run comes with its steps beside it.
+      return isOf(data) || (typeof data === "object" && data !== null && "run" in data && isOf(data.run));
     },
   });
+  // What each run was asked for is what someone wrote in its channel.
+  queryClient.setQueriesData<unknown>(
+    { queryKey: prefixKey(client, { method: "listActiveRuns", args: { workspaceId } }) },
+    (data: unknown) => (Array.isArray(data) ? data.filter((run: unknown) => !isOf(run)) : data),
+  );
 }
 
 /** A page of threads, or pages of them, without the threads of one channel. */

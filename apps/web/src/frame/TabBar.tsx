@@ -202,7 +202,14 @@ function useTabFace(tab: Tab, heard: string | undefined): { title: string; unrea
     case "issue":
       return { title: t("tabs.issue", { number: params.issueSeq ?? "" }), unread: 0 };
     case "wikiPage":
-      return { title: pages?.find((page) => page.slug === params.pageId)?.title ?? fallback, unread: 0 };
+      // Once the list is here it alone names the page: one that left it is one the person may have lost.
+      return {
+        title:
+          pages === undefined
+            ? fallback
+            : (pages.find((page) => page.slug === params.pageId)?.title ?? lookup("route.wikiPage") ?? ""),
+        unread: 0,
+      };
     case "base":
     case "baseRow": {
       if (base === undefined) return { title: fallback, unread: 0 };

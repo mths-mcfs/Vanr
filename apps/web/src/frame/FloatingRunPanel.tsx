@@ -1,17 +1,19 @@
 // What an agent is doing, or did, beside whatever screen is open: where the run stands, its plan, its
 // steps with what each tool answered, and the memories it saved. A live run is drawn from its channel's
 // list of active runs and the events that follow; once it ends, from the steps it saved.
-import { useApiQuery } from "@vanr/client/react";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKey, useApiQuery, useRealtime, useVanrClient } from "@vanr/client/react";
 import type { Run, WorkingRun } from "@vanr/contract";
 import { AgentSigil, Button, FloatingPanel, Icon, Skeleton, StatusBadge, type WorkStatus } from "@vanr/ui";
 import { X } from "lucide-react";
+import { useEffect, useEffectEvent } from "react";
 import { AppLink } from "../app/navigation.tsx";
 import { useErrorMessage } from "../app/screens.tsx";
 import { useLiveRuns, useTicker } from "../areas/chat/hooks.ts";
 import type { LiveRun } from "../areas/chat/live.ts";
 import { useDirectory, useMe } from "../areas/control/shared.tsx";
 import { useMessages } from "../i18n/react.tsx";
-import { useChannelSubscription } from "../realtime/react.tsx";
+import { onChannelLost, useChannelSubscription } from "../realtime/react.tsx";
 import { elapsed, mayStopRun, runBadge, StopRun, useStopRun } from "./RunControls.tsx";
 import { RunPlan, RunStepsView, SavedRunSteps } from "./RunStepsView.tsx";
 
@@ -42,9 +44,30 @@ export default function FloatingRunPanel({ id, ...props }: PanelProps & { id: st
 function OpenRun(props: PanelProps) {
   const { workspaceId, runId, working } = props;
   const saved = useApiQuery("getRun", { workspaceId, runId });
-  const listed = working.find((run) => run.runId === runId);
-  const run = saved.data?.run;
+  // Refused: the run is not there for this person, whatever was read of it before.
+  const refused = saved.isError && (saved.error.status === 404 || saved.error.status === 403);
+  const listed = refused ? undefined : working.find((run) => run.runId === runId);
+  const run = refused ? undefined : saved.data?.run;
   const channelId = listed?.channelId ?? run?.channelId ?? undefined;
+  // Followed after the run ends too: losing the channel closes the panel, with all it shows of it.
+  useChannelSubscription(channelId);
+  const realtime = useRealtime();
+  const close = useEffectEvent(props.onClose);
+  useEffect(() => {
+    if (realtime === null || channelId === undefined) return;
+    return onChannelLost(realtime, (lost) => {
+      if (lost === channelId) close();
+    });
+  }, [realtime, channelId]);
+  // Refused what it had shown: the person lost it without the connection saying so.
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
+  const lost = refused && saved.data !== undefined;
+  useEffect(() => {
+    if (!lost) return;
+    close();
+    queryClient.removeQueries({ queryKey: queryKey(client, "getRun", { workspaceId, runId }) });
+  }, [lost, queryClient, client, workspaceId, runId]);
   const over = run !== undefined && run.finishedAt !== null;
   const details = { ...props, listed, run, error: saved.error, retry: () => void saved.refetch() };
   return channelId === undefined || over ? (
@@ -71,7 +94,6 @@ function Followed({
   channelId,
   ...props
 }: Omit<DetailsProps, "live" | "reading" | "check"> & { channelId: string }) {
-  useChannelSubscription(channelId);
   const { runs, active } = useLiveRuns(props.workspaceId, channelId);
   const live = runs.find((run) => run.runId === props.runId);
   return (

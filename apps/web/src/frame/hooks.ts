@@ -112,9 +112,8 @@ export function useTabs(userId: string, workspaceId: string) {
     const index = settled ? location.state.__TSR_index : undefined;
     const before = last.current;
     last.current = { id, index };
-    // The address took the place of the one before it in the history, or only added its state to it.
-    const sameTab =
-      (index !== undefined && before?.index === index) || before?.id === tabId({ ...here, search: {} });
+    // The address took the place of the one before it in the history.
+    const sameTab = index !== undefined && before?.index === index;
     save(arrive(store.read(userId, workspaceId), here, sameTab ? before?.id : undefined));
   }, [here, store, userId, workspaceId, router, save]);
   const active = here === undefined ? undefined : tabId(here);

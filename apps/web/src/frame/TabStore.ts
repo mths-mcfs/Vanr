@@ -43,7 +43,8 @@ export function tabId({ routeId, params, search }: Destination): string {
 /**
  * The tabs after the person arrived somewhere: the tab of that place, with its latest state, or a new
  * one at the end. `from` is the tab they were on when the new address only corrects or completes it
- * (a redirect, the view a base opened with): it is taken over instead.
+ * (a redirect, the view a base opened with): it is taken over instead, or closed when that place
+ * already has a tab.
  */
 export function arrive(tabs: readonly Tab[], to: Destination, from?: string): readonly Tab[] {
   const once = ONCE[to.routeId];
@@ -52,7 +53,8 @@ export function arrive(tabs: readonly Tab[], to: Destination, from?: string): re
   const id = tabId(tab);
   const known = tabs.findIndex((each) => tabId(each) === id);
   const at = known === -1 && from !== undefined ? tabs.findIndex((each) => tabId(each) === from) : known;
-  if (at !== -1) return tabs.map((each, index) => (index === at ? tab : each));
+  if (at !== -1)
+    return tabs.flatMap((each, index) => (index === at ? [tab] : tabId(each) === from ? [] : [each]));
   return [...tabs, tab].slice(-MAX_TABS);
 }
 

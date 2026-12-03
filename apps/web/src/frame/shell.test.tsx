@@ -1,6 +1,6 @@
 // What the shell adds around every screen: the open tabs, the command palette, the list's shortcut,
 // how the interface looks and the floating run panel.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type App, newServer, renderApp, setViewportWidth } from "../../test/app.tsx";
 import { APPEARANCE, readAppearance } from "../app/theme.tsx";
@@ -43,6 +43,36 @@ describe("the open tabs", () => {
     await visit(app, "/settings");
     await waitFor(() => expect(app.address()).toBe(`${HOME}/settings/general`));
     expect(names()).toEqual(["Home", "General"]);
+  });
+
+  test("from the list of bases, another view of one opens beside the view it opened with", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases.find((base) => base.title === "Tasks");
+    const view = tasks?.views[0];
+    if (tasks === undefined || view === undefined) throw new Error("the fake server has no Tasks base");
+    tasks.views = [view, { ...view, id: "view_second", name: "Second look" }];
+    const app = await open(`${HOME}/bases`, { server });
+    const main = within(await screen.findByRole("main"));
+    await app.user.click(await main.findByRole("link", { name: "Tasks" }));
+    await waitFor(() => expect(names()).toEqual(["Bases", `Tasks · ${view.name}`]));
+    await app.user.click(await main.findByRole("tab", { name: "Second look" }));
+    await waitFor(() => expect(names()).toEqual(["Bases", `Tasks · ${view.name}`, "Tasks · Second look"]));
+    // The list's link again: the base opens with its first view, which has its tab.
+    await visit(app, `/bases/${tasks.id}`);
+    await waitFor(() => expect(selected()?.title).toBe(`Tasks · ${view.name}`));
+    expect(tabs()).toHaveLength(3);
+  });
+
+  test("a wiki page the person lost leaves no name on its tab", async () => {
+    const app = await open(`${HOME}/wiki/salaries`, { signedInAs: "usr_jonas" });
+    await waitFor(() => expect(names()).toEqual(["Salaries"]));
+    await visit(app, "/issues");
+    await waitFor(() => expect(names()).toEqual(["Salaries", "Issues"]));
+    const page = app.server.wiki.pages.find((each) => each.slug === "salaries");
+    if (page === undefined) throw new Error("the fake server has no Salaries page");
+    page.access = { kind: "private", userIds: ["usr_ana"], agentIds: [] };
+    await act(async () => app.runtime.queryClient.invalidateQueries());
+    await waitFor(() => expect(names()).toEqual(["Page", "Issues"]));
   });
 
   test("they survive a reload, and sign-out takes them", async () => {
@@ -398,6 +428,65 @@ describe("the run panel", () => {
     expect(within(panel).queryByRole("button", { name: "Stop" }) === null).toBe(true);
   });
 
+  test("a run that starts in a channel never opened here shows up without a reload", async () => {
+    const every = spyOn(globalThis, "setInterval");
+    try {
+      const server = newServer();
+      for (const id of ["agt_scout", "agt_ledger"]) server.setAgentBusy(id, false);
+      const app = await open(HOME, { server });
+      await screen.findByText("No agent is at work right now.", { selector: ".at-work p" });
+      // Nothing else is on its way that would read the list again.
+      await screen.findByRole("link", { name: "print-queue" });
+      await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
+      const asked = () => server.calls.filter((call) => call.method === "listActiveRuns").length;
+      const before = asked();
+      // The server tells only who follows the channel: no event reaches this page.
+      server.chat.startRun({ workspaceId: WS, ...RUN, channelId: "ch_print", initiatedBy: "usr_iris" });
+      await act(async () => new Promise((done) => setTimeout(done, 50)));
+      expect(asked()).toBe(before);
+      await act(async () => {
+        for (const [tick, ms] of every.mock.calls) if (ms === 15_000) (tick as () => void)();
+      });
+      await working();
+    } finally {
+      every.mockRestore();
+    }
+  });
+
+  test.each(["live", "ended", "refused"] as const)(
+    "losing the private channel of a run closes its panel and forgets it: %s",
+    async (how) => {
+      const server = newServer();
+      for (const id of ["agt_scout", "agt_ledger"]) server.setAgentBusy(id, false);
+      const general = server.state.channels.find((channel) => channel.id === "ch_general");
+      if (general === undefined) throw new Error("the fake server has no general channel");
+      const board = { ...general, id: "ch_board", name: "board-room", isGeneral: false };
+      board.visibility = "private";
+      server.state.channels.push(board);
+      const run = { ...RUN, channelId: "ch_board" };
+      server.chat.startRun({ workspaceId: WS, ...run, initiatedBy: "usr_iris" });
+      const stored = server.chat.runs.find((each) => each.run.id === RUN.runId);
+      if (stored === undefined) throw new Error("the run did not start");
+      stored.run = { ...stored.run, what: "Draft the secret plan" };
+      const app = await open(`${HOME}/wiki`, { server, signedInAs: "usr_iris" });
+      const panel = await openPanel(app);
+      await within(panel).findByRole("heading", { name: "Draft the secret plan" });
+      if (how === "ended") {
+        server.chat.endRun(RUN.runId);
+        await act(async () =>
+          server.emit(WS, { type: "run.completed", ...run, messageId: null }, "ch_board"),
+        );
+        await within(panel).findByText("Done");
+      }
+      board.memberIds = ["usr_ana"];
+      if (how === "refused") await act(async () => app.runtime.queryClient.invalidateQueries());
+      else await act(async () => server.dropFromChannel("usr_iris", "ch_board"));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Run" }) === null).toBe(true));
+      const cached = app.runtime.queryClient.getQueryCache().findAll();
+      expect(JSON.stringify(cached.map((query) => query.state.data ?? null))).not.toContain("secret plan");
+    },
+  );
+
   test("the memories are the ones of this run, and without any there is no section", async () => {
     const server = serverWithRun();
     const { memories } = server.agentAccess;
@@ -455,16 +544,21 @@ describe("the run panel", () => {
   });
 
   test("one press changes to another run, and a failed read of the live steps can be retried", async () => {
-    const server = newServer();
+    const server = serverWithRun();
+    server.chat.startRun({
+      ...RUN,
+      workspaceId: WS,
+      runId: "run_books",
+      agentId: "agt_ledger",
+      initiatedBy: null,
+    });
     server.force("listChannelActiveRuns", { kind: "error", status: 403, code: "forbidden" }, 9);
     const app = await open(`${HOME}/wiki`, { server });
     await app.user.click(await screen.findByRole("button", { name: /2 working$/ }));
     const panel = await screen.findByRole("dialog", { name: "Run" });
     // The agents of the panel are the ones at work, and one press changes to another.
     await app.user.click(await within(panel).findByRole("button", { name: "Ledger" }));
-    expect(
-      await within(panel).findByRole("heading", { name: "Reconciling the October invoices" }),
-    ).toBeDefined();
+    expect(await within(panel).findByRole("heading", { name: "Ledger" })).toBeDefined();
     const failed = await within(panel).findByRole("alert");
     server.unforce("listChannelActiveRuns");
     await app.user.click(within(failed).getByRole("button", { name: "Retry" }));

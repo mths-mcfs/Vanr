@@ -41,6 +41,12 @@ describe("which address is which tab", () => {
     expect(tabs).toEqual([at("home"), at("base", { baseId: "b1" }, { view: "v1" })]);
   });
 
+  test("a correction that leads to a place with a tab already leaves only that one", () => {
+    const base = at("base", { baseId: "b1" });
+    const grid = at("base", { baseId: "b1" }, { view: "v1" });
+    expect(arrive([grid, at("wiki"), base], grid, tabId(base))).toEqual([grid, at("wiki")]);
+  });
+
   test("past the limit the oldest one closes", () => {
     let tabs: readonly Tab[] = [];
     for (let n = 0; n <= MAX_TABS; n++) tabs = arrive(tabs, at("channel", { channelId: `ch_${n}` }));
