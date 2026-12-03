@@ -26,19 +26,61 @@ type Markdown = {
   children?: Markdown[];
   position?: { start: { offset?: number }; end: { offset?: number } };
 };
-/** A piece of the page: where it is in the Markdown (`start`, `end`) and in the document (`from`, `to`). */
-type Piece = { start: number; end: number; from: number; to: number; children: Piece[] };
+/**
+ * A piece of the page: where it is in the Markdown (`start`, `end`) and in the document (`from`, `to`). One
+ * of text also has where each of its characters ends in the Markdown.
+ */
+type Piece = { start: number; end: number; from: number; to: number; children: Piece[]; ends?: number[] };
+
+/** A page's Markdown, what each entity in it says, and where the part being read ends. */
+type Source = { body: string; entities: ReadonlyMap<string, string>; limit: number };
+
+const characters = new Intl.Segmenter();
+
+/**
+ * Where each UTF-16 unit of `text` ends in the Markdown from `at` on; null when that says something else.
+ * Without `entities` the Markdown is read as it is written. The units of what reads as one character all end
+ * where it does, so no place is inside it.
+ */
+function endsOf(text: string, body: string, at: number, entities?: Source["entities"]): number[] | null {
+  const ends: number[] = [];
+  const next = entities === undefined ? /./suy : /\\[!-/:-@[-`{-~]|&#?\w+;|./suy;
+  next.lastIndex = at;
+  while (ends.length < text.length) {
+    const raw = next.exec(body)?.[0];
+    if (raw === undefined) return null;
+    const said = entities?.get(raw) ?? raw.replace(/^\\(?=.)/, "");
+    if (!text.startsWith(said, ends.length)) return null;
+    for (let unit = 0; unit < said.length; unit++) ends.push(next.lastIndex);
+  }
+  for (const { index, segment } of characters.segment(text)) {
+    const till = index + segment.length;
+    ends.fill(ends[till - 1] ?? at, index, till);
+  }
+  return ends;
+}
 
 /**
  * The pieces of a Markdown node the document has as `node` from `from` on (inline ones are in no node of
  * their own). The wiki's plugins split a text without saying where its parts are, so a part with no
- * position is looked for after `cursor`, the end of the one before it.
+ * position is the first Markdown after `cursor`, the end of the one before it, that says the same.
  */
-function pieceOf(md: Markdown, body: string, cursor: number, from: number, node: Node | null): Piece {
+function pieceOf(md: Markdown, source: Source, cursor: number, from: number, node: Node | null): Piece {
+  const { body, entities } = source;
+  const limit = md.position?.end.offset ?? source.limit;
   const raw = md.value ?? "\n";
-  const found = md.children === undefined ? body.indexOf(raw, cursor) : -1;
-  let start = md.position?.start.offset ?? (found === -1 ? cursor : found);
-  let end = md.position?.end.offset ?? (found === -1 ? cursor : found + raw.length);
+  const text = md.type === "text";
+  let start = md.position?.start.offset ?? cursor;
+  let end = md.position?.end.offset ?? cursor;
+  let ends: number[] | null = null;
+  if (text || (md.children === undefined && md.position === undefined)) {
+    for (let at = start; ends === null && at < limit; at++) {
+      if (body[at] !== raw[0] && body[at] !== "\\" && body[at] !== "&") continue;
+      // A snippet of the wiki's own has its Markdown as its value.
+      ends = (text ? null : endsOf(raw, body, at)) ?? endsOf(raw, body, at, entities);
+      if (ends !== null) [start, end] = [at, ends.at(-1) ?? at];
+    }
+  }
   // A table's cell holds its text in a paragraph the Markdown has no node for.
   const inner = md.type === "tableCell" ? (node?.firstChild ?? null) : node;
   // An item that opens with another block has an empty paragraph before it.
@@ -48,51 +90,48 @@ function pieceOf(md: Markdown, body: string, cursor: number, from: number, node:
   let [at, to] = [start, opening];
   for (const [index, child] of (md.children ?? []).entries()) {
     const block = inner === null || inner.isTextblock ? null : inner.maybeChild(index + blank);
-    const piece = pieceOf(child, body, at, to, block);
+    const piece = pieceOf(child, { body, entities, limit }, at, to, block);
     children.push(piece);
     [at, to] = [piece.end, piece.to];
   }
   if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
   if (md.type === "code" || md.type === "inlineCode") {
-    const text = body.indexOf(raw, start);
-    if (text !== -1 && text + raw.length <= end)
-      children.push({ start: text, end: text + raw.length, from: to, to: to + raw.length, children: [] });
+    const inside = body.indexOf(raw, start);
+    const till = inside + raw.length;
+    if (inside !== -1 && till <= end) {
+      const ends = endsOf(raw, body, inside) ?? undefined;
+      children.push({ start: inside, end: till, from: to, to: to + raw.length, children: [], ends });
+    }
     to += raw.length;
-  } else if (md.children === undefined && node === null) to += md.type === "text" ? raw.length : 1;
-  if (node === null) return { start, end, from, to, children };
+  } else if (md.children === undefined && node === null) to += text ? raw.length : 1;
+  if (node === null)
+    return { start, end, from, to, children, ends: text && ends !== null ? ends : undefined };
   // A node the two trees have differently is one piece.
   const alike = to + (inner === node ? 1 : 2) === from + node.nodeSize;
   return { start, end, from, to: from + node.nodeSize, children: alike ? children : [] };
 }
 
-/** How many characters of the document a text's Markdown is: an escape or an entity is one. */
-const shown = (raw: string) => raw.replace(/\\[!-/:-@[-`{-~]|&#?\w+;/g, "-").length;
-
-/** Where in a piece with no others in it a place in its Markdown is; null when it can't be divided. */
-function within({ start, end, from, to }: Piece, at: number, body: string): number | null {
-  return shown(body.slice(start, end)) === to - from ? from + shown(body.slice(start, at)) : null;
-}
-
 /** The document's position of the first thing in `piece` the Markdown from `start` to `end` takes. */
-function firstOf(piece: Piece, start: number, end: number, body: string): number {
+function firstOf(piece: Piece, start: number, end: number): number {
   if (start <= piece.start) return piece.from;
   if (start >= piece.end) return piece.to;
   const child = piece.children.find((each) => each.end > start);
-  if (child !== undefined) return firstOf(child, start, end, body);
+  if (child !== undefined) return firstOf(child, start, end);
   // Its own syntax after the rest, as a link's address: a change to it is one to the whole.
   if (piece.children.length > 0) return end > piece.end ? piece.to : piece.from;
-  return within(piece, start, body) ?? piece.from;
+  return piece.from + Math.max(piece.ends?.findIndex((each) => each > start) ?? 0, 0);
 }
 
 /** The position after the last thing in `piece` it takes. */
-function lastOf(piece: Piece, start: number, end: number, body: string): number {
+function lastOf(piece: Piece, start: number, end: number): number {
   if (end >= piece.end) return piece.to;
   if (end <= piece.start) return piece.from;
   const child = piece.children.findLast((each) => each.start < end);
-  if (child !== undefined) return lastOf(child, start, end, body);
+  if (child !== undefined) return lastOf(child, start, end);
   // Its own syntax before the rest, as a list's mark.
   if (piece.children.length > 0) return start < piece.start ? piece.from : piece.to;
-  return within(piece, end, body) ?? piece.to;
+  const till = piece.ends?.find((each) => each >= end);
+  return till === undefined ? piece.to : piece.from + (piece.ends?.lastIndexOf(till) ?? 0) + 1;
 }
 
 /**
@@ -104,6 +143,9 @@ function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) 
   let [head, tail] = [0, 0];
   while (head < least && oldStr[head] === newStr[head]) head++;
   while (tail < least && oldStr.at(-1 - tail) === newStr.at(-1 - tail)) tail++;
+  // Neither ends at half of a character that takes two units.
+  if (/[\uD800-\uDBFF]/.test(oldStr[head - 1] ?? "")) head--;
+  if (/[\uDC00-\uDFFF]/.test(oldStr.at(-tail) ?? "") && tail > 0) tail--;
   const longer = oldStr.length > newStr.length ? oldStr : newStr;
   const whole = (cut: number) => {
     const before = longer[cut - 1] ?? body[at - 1] ?? "\n";
@@ -127,19 +169,21 @@ function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) 
 function place(
   parse: (markdown: string) => Node,
   read: (markdown: string) => Markdown,
+  said: (entity: string) => string,
   proposed: Proposed,
 ): Placed {
   const { body, changes } = proposed;
   if (changes.length === 0) return null;
   const published = parse(body);
-  const page = pieceOf(read(body), body, 0, -1, published);
+  const entities = new Map([...new Set(body.match(/&#?\w+;/g))].map((each) => [each, said(each)]));
+  const page = pieceOf(read(body), { body, entities, limit: body.length }, 0, -1, published);
   if (page.children.length === 0) return { published, places: [] };
   const places = changes.flatMap((change) => {
     if (!applyEdits(body, [change]).ok) return [];
     const { start, end, inserted } = narrowed(body, body.indexOf(change.oldStr), change);
     const size = published.content.size;
-    let to = Math.min(Math.max(lastOf(page, start, end, body), 0), size);
-    let from = Math.min(Math.max(firstOf(page, start, end, body), 0), to);
+    let to = Math.min(Math.max(lastOf(page, start, end), 0), size);
+    let from = Math.min(Math.max(firstOf(page, start, end), 0), to);
     const at = (position: number) => published.resolve(position);
     if (start === end && !inserted.includes("\n")) {
       // Words put at an end of a paragraph are in it.
@@ -269,7 +313,10 @@ export const proposedChanges = (
             if (proposed === undefined && !tr.docChanged) return shown;
             const remark = ctx.get(remarkCtx);
             const read = (markdown: string) => remark.runSync(remark.parse(markdown), markdown) as Markdown;
-            const placed = proposed === undefined ? shown.placed : place(ctx.get(parserCtx), read, proposed);
+            const said = (entity: string) =>
+              (remark.parse(entity) as Markdown).children?.[0]?.children?.[0]?.value ?? entity;
+            const placed =
+              proposed === undefined ? shown.placed : place(ctx.get(parserCtx), read, said, proposed);
             return decorate(tr.doc, placed, host);
           },
         },

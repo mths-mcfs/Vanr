@@ -230,6 +230,36 @@ describe("proposed changes in the live text", () => {
     expect(await struck("a\\_b &amp; 1\\. go go", "&amp; 1\\. go", "&amp; 1\\. run")).toBe(
       "a_b & 1. <go> go",
     );
+    // A tag, a link and a line break split the text around them, which is read past its entities and escapes.
+    const dry = ["dry. Wash.", "dry. Mop."] as const;
+    for (const [page, shown] of [
+      ["Rinse &amp; dry. Wash. Wash. #tag", "Rinse & dry. <Wash>. Wash. #tag"],
+      ["#tag Rinse \\& dry. Wash. Wash. #tag", "#tag Rinse & dry. <Wash>. Wash. #tag"],
+      ["[[Sink]] &amp;amp; &nope; dry. Wash. Wash.", "Sink &amp; &nope; dry. <Wash>. Wash."],
+      ["Rinse &#x1F600; #tag dry. Wash. Wash.", "Rinse 😀 #tag dry. <Wash>. Wash."],
+      ["> Rinse &lt;\n> \\> dry. Wash. Wash. #tag", "Rinse < > dry. <Wash>. Wash. #tag"],
+      ["# \\*Rinse &ngE; dry. Wash. Wash. #tag", "*Rinse ≧̸ dry. <Wash>. Wash. #tag"],
+    ] as const)
+      expect(await struck(page, ...dry)).toBe(shown);
+    expect(await struck("Rinse &#x1F600; then Wash. Wash.", "then Wash.", "then Mop.")).toBe(
+      "Rinse 😀 then <Wash>. Wash.",
+    );
+    expect(await struck("Go &amp; go &amp; go.", "Go &amp;", "Go &lt;")).toBe("Go <&> go & go.");
+  });
+
+  test("a character is struck whole, also one written in many parts", async () => {
+    for (const [was, now] of [
+      ["🍏", "🍎"],
+      // The same first half and the same last one, so nothing would be left to strike.
+      ["😀", "🙀🈀"],
+      ["🇧🇷", "🇧🇪"],
+      ["👍🏽", "👍🏿"],
+      ["&#x1F34F;", "&#x1F34E;"],
+    ] as const) {
+      const page = `Pack ${was} and go.\n\nThe end.\n`;
+      const { struck } = await open(shared(page).mine, asksOn(page, [was, now]));
+      expect(struck()).toEqual([was.startsWith("&") ? "🍏" : was]);
+    }
   });
 
   test("a passage another person rewrites loses its marks, and the change is told its text is not the published one", async () => {

@@ -674,7 +674,7 @@ for (const colorScheme of ["light", "dark"] as const)
       'pie\n  "Rye" : 3\n  "Corn" : 1',
       'radar-beta\n  axis a["A"], b["B"], c["C"]\n  curve x["Rye"]{8,8,8}\n  curve y["Corn"]{5,5,5}',
       "xychart-beta\n  x-axis [May, June]\n  bar [5, 6]\n  line [3, 8]",
-      "journey\n  section Shift\n    Check: 5: A, B, C, D, E, F, G, H",
+      "journey\n  section Shift\n    Check: 5: A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q",
     ];
     const body = charts.map((chart) => `\`\`\`mermaid\n${chart}\n\`\`\``).join("\n\n");
     const slug = await createPage(await apiAs(owner), owner, { title: "Sales", body });
@@ -686,13 +686,26 @@ for (const colorScheme of ["light", "dark"] as const)
       ["[class^=radarCurve], [class^=radarLegendBox]", 4, "stroke"],
       ["[class^=bar-plot] rect, [class^=line-plot] path", 3, "stroke"],
       // The list of people; on a task the same dots lie over one another.
-      ["circle[class^=actor][cx='20']", 8, "fill"],
+      ["circle[class^=actor][cx='20']", 17, "fill"],
     ] as const) {
       const shapes = page.locator("figure svg").locator(drawn);
       await expect(shapes).toHaveCount(count, { timeout: 15_000 });
       for (const shape of await shapes.all())
         expect(await shape.evaluate(standsOut, by), drawn).toBeGreaterThanOrEqual(3);
     }
+    // Eight tones in turns, the same on the list of people and on the task.
+    const people = await page.locator("figure circle[class^=actor]").evaluateAll((dots) => {
+      const probe = document.body.appendChild(document.createElement("i"));
+      const tones = ["teal", "amber", "cobalt", "rose", "moss", "violet", "clay", "ink"].map((tone) => {
+        probe.style.color = `var(--vr-agent-${tone}-ink)`;
+        return getComputedStyle(probe).color;
+      });
+      probe.remove();
+      return dots.map((dot, n) => [getComputedStyle(dot).fill, tones[(n % 17) % 8]]);
+    });
+    expect(people).toHaveLength(34);
+    expect(new Set(people.map(([fill]) => fill)).size).toBe(8);
+    for (const [fill, tone] of people) expect(fill).toBe(tone);
   });
 
 test("a proposal on a passage someone rewrites shows the published text it is on, not theirs as replaced", async ({

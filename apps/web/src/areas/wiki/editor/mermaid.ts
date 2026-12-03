@@ -131,7 +131,6 @@ function configuration(): MermaidConfig {
           // A branch is a line, so it takes the ink, and its name the page's own color on it.
           [`git${n}`, ink],
           [`gitBranchLabel${n}`, canvas],
-          [`actor${n}`, ink],
         ];
       }),
     ),
@@ -147,8 +146,6 @@ function configuration(): MermaidConfig {
     theme: "base",
     fontFamily,
     themeVariables,
-    // The theme colors only the first six people of a journey: the rest take theirs from this list, in turns.
-    journey: { actorColours: inks },
     // What tells one thing from another has to read: an arrow's label, a swatch, a line over a bar, a curve.
     themeCSS: [
       `.edgeLabel rect { opacity: 1 } .legend rect { stroke: ${line} !important }`,
@@ -188,7 +185,13 @@ export async function drawDiagram(source: string): Promise<Drawing> {
     made += 1;
     const { svg } = await mermaid.render(`wiki-diagram-${made}`, source);
     const drawing = checkedDrawing(svg);
-    return drawing === null ? { kind: "outside" } : { kind: "drawn", svg: drawing };
+    if (drawing === null) return { kind: "outside" };
+    // Mermaid lets a theme color only the first six people of a journey, so each one's dots take theirs here.
+    for (const dot of drawing.querySelectorAll<SVGElement>("circle[class^=actor-]")) {
+      const tone = TONES[Number(dot.getAttribute("class")?.slice("actor-".length)) % TONES.length];
+      if (tone !== undefined) dot.style.fill = `var(--vr-agent-${tone}-ink)`;
+    }
+    return { kind: "drawn", svg: drawing };
   } catch {
     return { kind: "broken" };
   }
