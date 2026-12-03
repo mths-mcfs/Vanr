@@ -155,6 +155,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   useInvalidateOn("run.completed", { method: "getOverview", args: scope });
 
   useEffect(() => rememberWorkspace(store, workspaceId), [store, workspaceId]);
+  useEffect(() => setRun((open) => (open?.workspaceId === workspaceId ? open : null)), [workspaceId]);
   useOnNavigate(() => {
     // Opening the drawer clears this, so it only ever speaks for the drawer that is open now.
     drawerLeft.current = true;

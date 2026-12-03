@@ -436,6 +436,10 @@ describe("the run panel", () => {
     await openPanel(app);
     await act(() => app.runtime.router.navigate({ to: "/workspace/workspace_nightshift" as "/" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Run" }) === null).toBe(true));
+    // It was closed, not only out of sight: coming back does not bring it again.
+    await visit(app, "/wiki");
+    await working();
+    expect(screen.queryByRole("dialog", { name: "Run" }) === null).toBe(true);
   });
 
   test("closed after the last run ended, it leaves the focus on the screen", async () => {
