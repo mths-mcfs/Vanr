@@ -2,6 +2,7 @@
 import {
   AGENT_BODIES,
   AGENT_EXTRAS,
+  AGENT_INKS,
   AGENT_MOUTHS,
   type Agent,
   type AgentAppearance,
@@ -63,11 +64,12 @@ const listed = <T extends string>(list: readonly T[], value: unknown): T | undef
   list.find((v) => v === value);
 
 /**
- * The appearance as the API gives it. The routes write the body, the mouth and the extra only from the contract's
- * lists; a stored value outside them (or null) is left out on the way out, as if the agent had no such part.
+ * The appearance as the API gives it. The routes write the body, the ink, the mouth and the extra only from the
+ * contract's lists; a stored value outside them (or null) is left out on the way out, as if the agent had no such part.
  */
 export function toAppearance(stored: AgentAppearance): AgentAppearance {
   const body = listed(AGENT_BODIES, stored.body);
+  const ink = listed(AGENT_INKS, stored.ink);
   const mouth = listed(AGENT_MOUTHS, stored.mouth);
   const extra = listed(AGENT_EXTRAS, stored.extra);
   return {
@@ -75,6 +77,7 @@ export function toAppearance(stored: AgentAppearance): AgentAppearance {
     eyes: stored.eyes,
     adornment: stored.adornment,
     ...(body ? { body } : {}),
+    ...(ink ? { ink } : {}),
     ...(mouth ? { mouth } : {}),
     ...(extra ? { extra } : {}),
   };

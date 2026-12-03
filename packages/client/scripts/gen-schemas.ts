@@ -39,7 +39,7 @@ const SKIP = new Set(["index.ts", "permissions.ts"]);
  * Optional fields of these types read an unknown value as absent (`s.lenient`): the server may store or
  * send a value a client release doesn't know yet, and one agent's look must not break a whole list.
  */
-const LENIENT = new Set(["AgentBody", "AgentExtra", "AgentMouth"]);
+const LENIENT = new Set(["AgentBody", "AgentExtra", "AgentInk", "AgentMouth"]);
 
 function stripComments(src: string): string {
   let out = "";

@@ -1,6 +1,6 @@
 // Agents: profile, harness, models, credentials, teams, actions, inbox and reminders.
 
-import type { AgentBody, AgentExtra, AgentMouth } from "./agent-appearance.ts";
+import type { AgentBody, AgentExtra, AgentInk, AgentMouth } from "./agent-appearance.ts";
 import type { ReplyMode } from "./chat.ts";
 import type { ActorRef } from "./common.ts";
 import type { RunStatus } from "./runs.ts";
@@ -28,6 +28,8 @@ export interface AgentAppearance {
   color: string;
   extra?: AgentExtra;
   eyes: string;
+  /** Optional: an agent saved before inks existed has none, and is drawn dark. */
+  ink?: AgentInk;
   mouth?: AgentMouth;
 }
 

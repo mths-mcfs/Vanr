@@ -5,7 +5,15 @@
 // The run scenarios of the origin's file (a mention runs the agent, stop, budget...) wait for the runtime (P16) and
 // the chat routes; see the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { Agent, AgentAppearance, AgentChannel, AgentDetail, AgentInbox, Member } from "@vanr/contract";
+import {
+  type Agent,
+  type AgentAppearance,
+  type AgentChannel,
+  type AgentDetail,
+  type AgentInbox,
+  type Member,
+  OFFERED_AGENT_BODIES,
+} from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
@@ -809,7 +817,7 @@ describe("advisor", () => {
 
 describe("appearance", () => {
   test(
-    "body, mouth and extra take only the contract's lists on create and edit; nothing is saved on a 400",
+    "body, ink, mouth and extra take only the contract's lists on create and edit; nothing is saved on a 400",
     async () => {
       const { workspaceId, ana, lia } = await team();
       const base = { color: "teal", eyes: "dots", adornment: "none" };
@@ -817,6 +825,7 @@ describe("appearance", () => {
         call(ana, "POST", `${ws(workspaceId)}/agents`, { name: "Rui", handle, role: "custom", appearance });
       for (const [i, bad] of [
         { ...base, body: "triangle" },
+        { ...base, ink: "blue" },
         { ...base, mouth: "fangs" },
         { ...base, extra: "crown" },
         { ...base, body: null },
@@ -842,6 +851,25 @@ describe("appearance", () => {
   );
 
   test(
+    "an agent takes every offered body, and an edit of the ink alone is there on the next read",
+    async () => {
+      const { workspaceId, ana, lia } = await team();
+      const path = agentPath(workspaceId, lia.id);
+      const base = { color: "lavanda", eyes: "oval", adornment: "none" };
+      for (const body of OFFERED_AGENT_BODIES) {
+        const sent = call(ana, "PATCH", path, { appearance: { ...base, body } });
+        expect((await ok<Agent>(sent)).appearance).toEqual({ ...base, body });
+      }
+      const light: AgentAppearance = { ...base, body: "peek", ink: "light" };
+      await ok(call(ana, "PATCH", path, { appearance: light }));
+      expect((await ok<Agent>(call(ana, "GET", path))).appearance).toEqual(light);
+      const list = await ok<{ agents: Agent[] }>(call(ana, "GET", `${ws(workspaceId)}/agents`));
+      expect(list.agents[0]?.appearance).toEqual(light);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a stored value outside the lists (or null) is left out on read, in the list, the detail and the team",
     async () => {
       const { workspaceId, ana, lia } = await team();
@@ -849,7 +877,7 @@ describe("appearance", () => {
         .update(schema.agents)
         .set({
           appearance: JSON.parse(
-            '{"color":"teal","eyes":"dots","adornment":"none","body":"triangle","mouth":null,"extra":"tie"}',
+            '{"color":"teal","eyes":"dots","adornment":"none","body":"triangle","ink":"blue","mouth":null,"extra":"tie"}',
           ),
         })
         .where(eq(schema.agents.id, lia.id));
