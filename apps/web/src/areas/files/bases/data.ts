@@ -17,7 +17,7 @@ import { type Chart, chartReady } from "./model.ts";
 export const PAGE = 200;
 
 /** The rows a view keeps: its filter with its quick filters, and the search by title. */
-const narrowing = (table: BaseTable, view: BaseView, search: string) => ({
+export const narrowing = (table: BaseTable, view: BaseView, search: string) => ({
   viewId: view.id,
   filter: (effectiveFilter(view.config as ViewConfig, table.defs as PropDef[]) as BaseFilter | null) ?? null,
   ...(search !== "" && { search }),

@@ -144,7 +144,6 @@ describe("the calendar of a base", () => {
 
   const TEXT: [text: string, surface: string][] = [
     ["--fc-event-text-color", "--fc-event-bg-color"],
-    // Under the text of the event that has the focus.
     ["--fc-event-text-color", "--fc-event-selected-overlay-color"],
     ["--fc-button-text-color", "--fc-button-bg-color"],
     ["--fc-button-text-color", "--fc-button-hover-bg-color"],

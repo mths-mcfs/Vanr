@@ -36,7 +36,7 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
-import { downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
+import { downloadText, narrowing, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
 import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
@@ -178,7 +178,7 @@ function Loaded({
     (view.type === "chart" ? totals.data?.total : ownData ? undefined : rows.data?.pages[0]?.total) ??
     (base.kind === "linked" ? undefined : base.rowCount);
   const lists = base.views.filter((each) => each.tableId === table.id && !OWN_DATA.has(each.type));
-  const list = lists.find((each) => flatFilter(each.config.filter).conditions.length === 0) ?? lists[0];
+  const list = lists.find((each) => narrowing(table, each, "").filter === null) ?? lists[0];
   const check =
     list &&
     (() => {

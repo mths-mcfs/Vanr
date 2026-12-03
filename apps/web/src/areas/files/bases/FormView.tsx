@@ -34,8 +34,10 @@ function readKept(text: string): z.infer<typeof Kept> {
   }
 }
 
-/** The server itself said no. Any other failure may have come after it saved the row. */
-const refused = (error: unknown) => isApiError(error) && error.status >= 400 && error.status < 500;
+/** The server itself said no, also with the 401 that ends the session and cancels the call that got it. */
+const refused = (error: unknown) =>
+  isApiError(error) &&
+  (/^4/.test(`${error.status}`) || (error.cause instanceof Response && error.cause.status === 401));
 const isTyped = (def: BasePropDef) => def.type === "text" || def.type === "url" || def.type === "number";
 
 /** A field as the row stores it; null when it was left empty, undefined when it doesn't fit the property. */
@@ -133,9 +135,8 @@ export function FormView({
         if (typed.length === 0) setDraft("");
         else keep(Object.fromEntries(typed), false);
       } catch (error) {
-        // The end of the session cancels the call; after someone else's sign-in, the draft stays gone.
-        const canceled = isApiError(error) && error.code === "canceled";
-        if (canceled ? drafts.read(draftId) !== undefined : refused(error)) keep(formApi.state.values, false);
+        // Any other failure may have come after the row was saved.
+        if (refused(error)) keep(formApi.state.values, false);
       }
     },
   });
