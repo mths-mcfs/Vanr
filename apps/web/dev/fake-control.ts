@@ -508,7 +508,7 @@ export class FakeControl {
       }
       if (decision === "approved") this.carryOut(stored, scope.user.id);
       this.announce(stored, "approval.resolved");
-      return reply(200, { ...approval, decidable: false });
+      return reply(200, { ...approval, decidable: false, rememberLabel: null });
     };
     const toggle = (
       scope: Scope,

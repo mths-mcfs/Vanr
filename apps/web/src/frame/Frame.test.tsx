@@ -598,6 +598,9 @@ describe("the home of a workspace", () => {
     stored.approval.status = "rejected";
     const answer = server.delay("approveApproval");
     await pressAt(0);
+    // Another request's decision, still on its way at the end, does not keep this one's card.
+    const other = server.hold("approveApproval");
+    await pressAt(1);
     await act(async () =>
       server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
     );
@@ -607,6 +610,7 @@ describe("the home of a workspace", () => {
     await act(async () => answer.release());
     expect(await screen.findByText("Someone already decided this request.")).toBeDefined();
     await waitFor(() => expect(app.container.querySelectorAll(".home__approvals > li")).toHaveLength(1));
+    await act(async () => other.release());
   });
 
   test("a long queue shows five requests and how many more there are", async () => {
@@ -683,36 +687,82 @@ describe("the home of a workspace", () => {
   test("so does losing the private channel a delegated run was asked in, which the run does not name", () =>
     losePrivateChannel(null));
 
-  test("a delegated run waits for the channels to be read again, and goes with one joined meanwhile", async () => {
+  /** A private channel Ana joins while Home is open, with a run someone delegated from it. */
+  const joinPrivateChannel = () => {
     const server = newServer();
     const [general] = server.state.channels;
     const [run] = server.agentWork.runs;
     if (general === undefined || run === undefined) throw new Error("not seeded");
-    const asked = () => within(activity()).queryByText(/Asked in private/) !== null;
+    const { runs } = server.agentWork;
+    const join = () => {
+      server.state.channels.push({ ...general, id: "ch_joined", visibility: "private" });
+      runs.unshift({ ...run, id: "run_delegated", channelId: null, what: "Asked in private" });
+    };
+    const leave = async () => {
+      server.state.channels.pop();
+      runs.shift();
+      await act(async () => server.dropFromChannel("usr_ana", "ch_joined"));
+    };
     const ended = { type: "run.stopped", agentId: run.agentId, runId: run.id };
+    const readRuns = () => act(async () => server.emit("workspace_birchwood", ended));
+    const asked = () => within(activity()).queryByText(/Asked in private/) !== null;
+    const following = () => server.openSockets()[0]?.channels.includes("ch_joined");
+    return { server, run, runs, join, leave, readRuns, asked, following };
+  };
+
+  test("a delegated run waits for the channels to be read again, and goes with one joined meanwhile", async () => {
+    const { server, run, join, leave, readRuns, asked, following } = joinPrivateChannel();
     const app = await open(HOME, { server });
     await within(activity()).findByText(/Summarized the print queue/);
-    server.state.channels.push({ ...general, id: "ch_joined", visibility: "private" });
-    const delegated = { ...run, id: "run_delegated", channelId: null, what: "Asked in private" };
-    server.agentWork.runs.unshift(delegated);
-    const channels = server.hold("listChannels");
     const before = calls(app, "listChannels");
-    await act(async () => server.emit("workspace_birchwood", ended));
-    await waitFor(() => expect(calls(app, "listChannels")).toBe(before + 1));
-    expect(asked()).toBe(false);
-    expect(within(activity()).getAllByRole("listitem")).toHaveLength(2);
-    await act(async () => channels.release());
-    await waitFor(() => expect(asked()).toBe(true));
-    expect(server.openSockets()[0]?.channels).toContain("ch_joined");
+    // The first time the channel is lost again before it could be followed: its run never shows.
+    for (const lost of [true, false]) {
+      join();
+      const channels = server.hold("listChannels");
+      await readRuns();
+      await waitFor(() => expect(calls(app, "listChannels")).toBe(before + (lost ? 1 : 2)));
+      expect(asked()).toBe(false);
+      if (lost) await leave();
+      const reads = calls(app, "listRuns");
+      await act(async () => channels.release());
+      // Once to see whether it is still there, and once more for the list when it is not.
+      await waitFor(() => expect(calls(app, "listRuns")).toBe(reads + (lost ? 2 : 1)));
+      await waitFor(() => expect([asked(), following()]).toEqual([!lost, !lost]));
+      expect(within(activity()).getAllByRole("listitem")).toHaveLength(lost ? 2 : 3);
+    }
     // Once shown it stays through the next reads, which ask for the channels no more.
-    const shown = calls(app, "listChannels");
     run.what = "Summarized it again";
-    await act(async () => server.emit("workspace_birchwood", ended));
+    await readRuns();
     await within(activity()).findByText(/Summarized it again/);
-    expect([asked(), calls(app, "listChannels")]).toEqual([true, shown]);
-    server.agentWork.runs = server.agentWork.runs.filter((candidate) => candidate !== delegated);
-    await act(async () => server.dropFromChannel("usr_ana", "ch_joined"));
+    expect([asked(), calls(app, "listChannels")]).toEqual([true, before + 2]);
+    await leave();
     await waitFor(() => expect(asked()).toBe(false));
+  });
+
+  test("channels asked for before the run came do not let it in, however late they are answered", async () => {
+    const { server, join, asked, following } = joinPrivateChannel();
+    const runs = server.hold("listRuns");
+    const channels = server.delay("listChannels");
+    const app = await open(HOME, { server });
+    const before = calls(app, "listChannels");
+    join();
+    await act(async () => runs.release());
+    await waitFor(() => expect(calls(app, "listChannels")).toBe(before + 1));
+    await act(async () => channels.release());
+    await waitFor(() => expect([asked(), following()]).toEqual([true, true]));
+  });
+
+  test("channels that can't be read are said where only delegated runs wait for them, and can be retried", async () => {
+    const { server, runs, join, readRuns, asked } = joinPrivateChannel();
+    runs.length = 0;
+    const app = await open(HOME, { server });
+    join();
+    server.force("listChannels", { kind: "error", status: 403, code: "forbidden" });
+    await readRuns();
+    const alert = await within(activity()).findByRole("alert");
+    expect(asked()).toBe(false);
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(asked()).toBe(true));
   });
 
   test("without active agents the runs of archived ones stay listed, under the first steps", async () => {
