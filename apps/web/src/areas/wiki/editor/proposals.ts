@@ -97,7 +97,9 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   }
   if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
   if (md.type === "code" || md.type === "inlineCode") {
-    const inside = body.indexOf(raw, start);
+    // The code of a fenced block starts on the line after the fence, which may name the same.
+    const fenced = md.type === "code" && /^(```|~~~)/.test(body.slice(start, start + 3));
+    const inside = body.indexOf(raw, fenced ? Math.max(start, body.indexOf("\n", start) + 1) : start);
     const till = inside + raw.length;
     if (inside !== -1 && till <= end) {
       const ends = endsOf(raw, body, inside) ?? undefined;

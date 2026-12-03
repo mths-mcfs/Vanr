@@ -627,10 +627,13 @@ const standsOut = async (shape: SVGGeometryElement, by: "stroke" | "fill") => {
   const style = getComputedStyle(shape);
   const color = style[by];
   const painted = by === "fill" || Number.parseFloat(style.strokeWidth) > 0;
-  const solid = [style.opacity, style[`${by}Opacity`]].every((each) => Number(each) === 1);
+  const svg = shape.ownerSVGElement;
+  let solid = Number(style[`${by}Opacity`]) === 1;
+  // What a group is drawn with, all in it is.
+  for (let each: Element | null = shape; each && svg?.contains(each); each = each.parentElement)
+    solid &&= Number(getComputedStyle(each).opacity) === 1;
   // No outline, or one that can be seen through, stands out from nothing.
   if (!/^rgb\(/.test(color) || !painted || !solid) return 1;
-  const svg = shape.ownerSVGElement;
   const matrix = shape.getCTM();
   if (svg === null || matrix === null) throw new Error("the shape is in no drawing");
   let sheet: Element = svg;

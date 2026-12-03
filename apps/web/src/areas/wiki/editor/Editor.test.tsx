@@ -245,6 +245,9 @@ describe("proposed changes in the live text", () => {
       "Rinse 😀 then <Wash>. Wash.",
     );
     expect(await struck("Go &amp; go &amp; go.", "Go &amp;", "Go &lt;")).toBe("Go <&> go & go.");
+    // The language of a code block is not its code, also when it says the same.
+    expect(await struck("```banana\nana\n```", "\nana", "\naxa")).toBe("a<n>a");
+    expect(await struck("```go now\ngo now\n```", "\ngo now", "\ngo on")).toBe("go <now>");
   });
 
   test("a character is struck whole, also one written in many parts", async () => {
