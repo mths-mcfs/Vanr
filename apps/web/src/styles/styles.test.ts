@@ -2,8 +2,9 @@
 // both themes.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { accentPalettes, contrast, readStyles } from "../../../../packages/ui/test/tokens.ts";
+import { SLICES } from "../areas/files/bases/ChartView.tsx";
 
 const css = readdirSync(import.meta.dir)
   .filter((file) => file.endsWith(".css"))
@@ -111,6 +112,83 @@ describe("states the default accent can't tell apart by color", () => {
     const body = css.split(`${selector} {`)[1]?.split("}")[0] ?? "";
     expect(cues.filter((property) => !new RegExp(`(^|[;\\s])${property}:`).test(body))).toEqual([]);
   });
+});
+
+describe("the calendar of a base", () => {
+  // FullCalendar writes its sheets into the page from JavaScript, so the tests above never see them.
+  const sheets = ["@fullcalendar/core/internal.js", "@fullcalendar/daygrid/internal.js"].map((entry) => {
+    const folder = dirname(Bun.resolveSync(entry, import.meta.dir));
+    return readdirSync(folder)
+      .filter((file) => /^internal(-common)?\.js$/.test(file))
+      .map((file) => readFileSync(join(folder, file), "utf8"))
+      .join("\n");
+  });
+  const library = new Set(
+    sheets.flatMap((sheet) =>
+      [...sheet.matchAll(/[{;](--fc-[a-z-]+-color):/g)].map((match) => match[1] ?? ""),
+    ),
+  );
+  const ours = new Map(
+    declarations
+      .filter(({ property }) => property.startsWith("--fc-"))
+      .map(({ property, value }) => [property, value]),
+  );
+  const token = (name: string) => ours.get(name)?.match(/^var\(--vr-([a-z0-9-]+)\)$/)?.[1];
+
+  test("every color of FullCalendar's palette is one of Vanr's tokens", () => {
+    expect([...library].sort()).toContain("--fc-today-bg-color");
+    expect(library.size).toBeGreaterThanOrEqual(20);
+    // The overlay of a selected event hides nothing: events here are opened, never selected.
+    const clear = [...library].filter((name) => ours.get(name) === "transparent");
+    expect(clear).toEqual(["--fc-event-selected-overlay-color"]);
+    expect([...library].filter((name) => !clear.includes(name) && token(name) === undefined)).toEqual([]);
+    expect([...ours.values()].filter((value) => value.includes("decision"))).toEqual([]);
+  });
+
+  const TEXT: [text: string, surface: string][] = [
+    ["--fc-event-text-color", "--fc-event-bg-color"],
+    ["--fc-button-text-color", "--fc-button-bg-color"],
+    ["--fc-button-text-color", "--fc-button-hover-bg-color"],
+    ["--fc-button-text-color", "--fc-button-active-bg-color"],
+    ["--fc-neutral-text-color", "--fc-neutral-bg-color"],
+    ["--fc-more-link-text-color", "--fc-more-link-bg-color"],
+    ["--fc-more-link-text-color", "--fc-page-bg-color"],
+    ["--fc-more-link-text-color", "--fc-today-bg-color"],
+  ];
+  const EDGES: [edge: string, surface: string][] = [
+    ["--fc-event-border-color", "--fc-page-bg-color"],
+    ["--fc-event-border-color", "--fc-today-bg-color"],
+    ["--fc-now-indicator-color", "--fc-page-bg-color"],
+  ];
+  for (const [accent, tokens] of palettes) {
+    for (const theme of ["light", "dark"] as const) {
+      const color = (name: string) => {
+        const value = tokens.get(token(name) ?? name)?.[theme];
+        if (value === undefined) throw new Error(`${name} has no color`);
+        return value;
+      };
+      test(`${accent} ${theme}: its text reads and its edges show`, () => {
+        for (const [text, surface] of TEXT)
+          expect([text, surface, contrast(color(text), color(surface)) >= 4.5]).toEqual([
+            text,
+            surface,
+            true,
+          ]);
+        // The day's number, also of the months around.
+        for (const text of ["fg", "fg-subtle"])
+          for (const surface of ["--fc-page-bg-color", "--fc-today-bg-color"])
+            expect(contrast(color(text), color(surface))).toBeGreaterThanOrEqual(4.5);
+        for (const [edge, surface] of EDGES)
+          expect([edge, surface, contrast(color(edge), color(surface)) >= 3]).toEqual([edge, surface, true]);
+      });
+
+      test(`${accent} ${theme}: a chart's marks stand out from the page`, () => {
+        const marks = SLICES.map((slice) => slice.slice("var(--vr-".length, -1));
+        for (const mark of ["accent", ...marks])
+          expect(contrast(color(mark), color("bg-canvas"))).toBeGreaterThanOrEqual(3);
+      });
+    }
+  }
 });
 
 describe("chat's own styles", () => {

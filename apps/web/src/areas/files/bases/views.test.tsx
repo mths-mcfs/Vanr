@@ -1,0 +1,437 @@
+// The chart, the form and the calendar of a base, as a person uses them: the server's totals, a row sent
+// from a form, and a month with more rows than one answer holds.
+import { describe, expect, test } from "bun:test";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { QUERY_RETRIES } from "@vanr/client/react";
+import type { BasePropDef, BaseViewConfig, BaseViewType } from "@vanr/contract";
+import { newServer, renderApp } from "../../../../test/app.tsx";
+import { shiftDay } from "./model.ts";
+
+const W = "/workspace/workspace_birchwood";
+const ana = { type: "person", id: "usr_ana" } as const;
+
+/** The seeded Tasks base opened on a view of its own. */
+async function openView(
+  type: BaseViewType,
+  config: BaseViewConfig,
+  {
+    defs = [],
+    rows = [],
+    languages,
+    server = newServer(),
+  }: {
+    defs?: BasePropDef[];
+    rows?: Record<string, unknown>[];
+    languages?: string[];
+    server?: ReturnType<typeof newServer>;
+  } = {},
+) {
+  const tasks = server.bases.bases[0];
+  const first = tasks?.views[0];
+  if (tasks === undefined || first === undefined) throw new Error("no seeded base");
+  tasks.table.defs.push(...defs);
+  for (const { name, ...props } of rows)
+    server.bases.row(tasks, { [tasks.table.titlePropId]: name, ...props }, ana);
+  const view = { ...first, id: "dbv_mine", name: "Mine", type, config };
+  tasks.views.push(view);
+  const app = await renderApp({
+    path: `${W}/bases/${tasks.id}?view=${view.id}`,
+    signedInAs: "usr_ana",
+    server,
+    ...(languages !== undefined && { languages }),
+  });
+  const bodies = (method: string) =>
+    server.calls
+      .filter((call) => call.method === method)
+      .map((call) => call.params as Record<string, unknown>);
+  return { app, server, tasks, view, bodies };
+}
+
+const values = async (name = "Chart values") =>
+  within(await screen.findByRole("list", { name }))
+    .getAllByRole("listitem")
+    .map((item) => item.textContent);
+
+describe("a chart", () => {
+  test("a new one counts the rows by status, and its options change what it adds up", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    const app = await renderApp({ path: `${W}/bases/${tasks?.id}`, signedInAs: "usr_ana", server });
+    await screen.findByRole("table", { name: "Grid" });
+    await app.user.click(screen.getByRole("button", { name: "New view" }));
+    await app.user.click(screen.getByRole("button", { name: "Chart" }));
+    expect(await values()).toEqual(["To do: 1", "Done: 1"]);
+    await app.user.click(screen.getByRole("button", { name: "Chart options" }));
+    const dialog = await screen.findByRole("dialog", { name: "Chart options" });
+    await app.user.selectOptions(within(dialog).getByRole("combobox", { name: "Show" }), "Sum");
+    await app.user.selectOptions(within(dialog).getByRole("combobox", { name: "Draw as" }), "Donut");
+    await app.user.keyboard("{Escape}");
+    await waitFor(async () => expect(await values()).toEqual(["To do: 2", "Done: 3"]));
+    expect(screen.getByText("Sum of Hours by Status")).toBeDefined();
+    await waitFor(() =>
+      expect(tasks?.views.at(-1)?.config.chart).toEqual({
+        kind: "donut",
+        x: "status",
+        y: "hours",
+        agg: "sum",
+      }),
+    );
+  });
+
+  test("its totals come from the server, over more rows than a page holds", async () => {
+    const { bodies } = await openView(
+      "chart",
+      { chart: { kind: "column", x: "status", y: "hours", agg: "sum" } },
+      { rows: Array.from({ length: 450 }, (_, n) => ({ name: `T${n}`, status: "doing", hours: 2 })) },
+    );
+    expect(await values()).toEqual(["To do: 2", "Done: 3", "Doing: 900"]);
+    expect(bodies("createBaseTableAggregate")[0]).toMatchObject({ x: "status", y: "hours", agg: "sum" });
+    expect(bodies("createBaseTableQuery")).toEqual([]);
+  });
+
+  test.each([
+    ["column", ".recharts-bar-rectangle", 2],
+    ["bar", ".recharts-bar-rectangle", 2],
+    ["line", ".recharts-line-curve", 1],
+    ["donut", ".recharts-pie-sector", 2],
+  ] as const)("%s draws its marks", async (kind, mark, count) => {
+    // Nothing has a size without a browser, and a chart draws only inside one.
+    const size = { clientWidth: 640, clientHeight: 320 };
+    for (const [side, value] of Object.entries(size))
+      Object.defineProperty(HTMLElement.prototype, side, { configurable: true, value });
+    try {
+      await openView("chart", { chart: { kind, x: "status", y: "hours", agg: "max" } });
+      expect(await values()).toEqual(["To do: 2", "Done: 3"]);
+      const chart = screen.getByRole("region", { name: "Mine" });
+      await waitFor(() => expect(chart.querySelectorAll(mark)).toHaveLength(count));
+    } finally {
+      for (const side of Object.keys(size)) Reflect.deleteProperty(HTMLElement.prototype, side);
+    }
+  });
+
+  test.each([
+    ["count", "2", "Number of rows"],
+    ["sum", "5", "Sum of Hours"],
+    ["avg", "2.5", "Average of Hours"],
+    ["min", "2", "Smallest of Hours"],
+    ["max", "3", "Largest of Hours"],
+  ] as const)("one number shows the %s of every row", async (agg, value, measure) => {
+    const { bodies } = await openView("chart", { chart: { kind: "number", x: "status", y: "hours", agg } });
+    const chart = await screen.findByRole("region", { name: "Mine" });
+    expect(chart.textContent).toBe(`${value}${measure}`);
+    expect(bodies("createBaseTableAggregate")[0]).toMatchObject({ x: null, agg });
+  });
+
+  test("a group with no number says so, and one past what a number holds too", async () => {
+    const huge = { status: "doing", hours: Number.MAX_VALUE };
+    const rows = [{ name: "Vast" }, { name: "Big", ...huge }, { name: "Bigger", ...huge }];
+    const first = await openView(
+      "chart",
+      { chart: { kind: "column", x: "status", y: "hours", agg: "sum" } },
+      { rows },
+    );
+    expect(await values()).toContain("Doing: Too large to show");
+    first.app.unmount();
+    await openView("chart", { chart: { kind: "column", x: "status", y: "hours", agg: "max" } }, { rows });
+    expect(await values()).toContain("No Status: No value");
+  });
+
+  test("without the number it adds up, it asks for one and sends nothing", async () => {
+    const { bodies } = await openView("chart", {
+      chart: { kind: "column", x: "status", y: null, agg: "sum" },
+    });
+    await screen.findByText("This chart needs a number property. Choose one under Chart options.");
+    expect(bodies("createBaseTableAggregate")).toEqual([]);
+  });
+
+  test("a row someone else adds changes it without a reload", async () => {
+    const { app, server, tasks } = await openView("chart", { chart: { kind: "column", x: "status" } });
+    expect(await values()).toEqual(["To do: 1", "Done: 1"]);
+    await waitFor(() => expect(app.server.openSockets().length).toBe(1));
+    await act(async () => {
+      server.bases.row(tasks, { status: "todo" }, { type: "person", id: "usr_jonas" });
+      server.emit("workspace_birchwood", { type: "base.rows", baseId: tasks.id, tableId: tasks.table.id });
+    });
+    await waitFor(async () => expect(await values()).toEqual(["To do: 2", "Done: 1"]));
+  });
+
+  test("failed: says so, with a retry that works", async () => {
+    const server = newServer();
+    server.force(
+      "createBaseTableAggregate",
+      { kind: "error", status: 500, code: "internal" },
+      1 + QUERY_RETRIES,
+    );
+    const { app } = await openView("chart", { chart: { kind: "bar", x: "status" } }, { server });
+    expect(await screen.findByText("The chart could not be loaded")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await values()).toEqual(["To do: 1", "Done: 1"]);
+  });
+});
+
+describe("a form", () => {
+  test("asks for the fields it was given, in order, and sends them as a new row", async () => {
+    const { app, tasks } = await openView(
+      "form",
+      { formProps: ["hours", "db_0001_title", "gone", "due", "status"] },
+      {
+        defs: [
+          { id: "due", name: "Due", type: "date" },
+          { id: "link", name: "Link", type: "url" },
+        ],
+      },
+    );
+    const form = await screen.findByRole("form", { name: "Mine" });
+    expect([...form.querySelectorAll("label")].map((label) => label.textContent)).toEqual([
+      "Hours",
+      "Name",
+      "Due",
+      "Status",
+    ]);
+    await app.user.type(within(form).getByRole("textbox", { name: "Hours" }), "1,5");
+    await app.user.type(within(form).getByRole("textbox", { name: "Name" }), "Fold");
+    await app.user.selectOptions(within(form).getByRole("combobox", { name: "Status" }), "Doing");
+    await app.user.click(within(form).getByRole("button", { name: "Add row" }));
+    expect((await within(form).findByRole("status")).textContent).toBe("Row added.");
+    expect(tasks.rows[2]?.props).toEqual({ hours: 1.5, [tasks.table.titlePropId]: "Fold", status: "doing" });
+    // Ready for the next one.
+    expect((within(form).getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("");
+    await app.user.click(within(form).getByRole("button", { name: "Open the row" }));
+    await screen.findByRole("dialog", { name: "Row" });
+    expect(app.address()).toContain(`row=${tasks.rows[2]?.id}`);
+  });
+
+  test("a value that does not fit is named and not sent, then sent once it fits", async () => {
+    const { app, tasks } = await openView("form", {}, { defs: [{ id: "link", name: "Link", type: "url" }] });
+    const form = await screen.findByRole("form", { name: "Mine" });
+    const send = within(form).getByRole("button", { name: "Add row" });
+    await app.user.click(send);
+    expect((await within(form).findByRole("alert")).textContent).toBe("Fill in at least one field.");
+    const hours = within(form).getByRole("textbox", { name: "Hours" });
+    await app.user.type(hours, "lots");
+    await app.user.type(within(form).getByRole("textbox", { name: "Link" }), "javascript:alert(1){Enter}");
+    expect(await within(form).findByText("Type a number.")).toBeDefined();
+    expect(within(form).getByText(/Type a web address/)).toBeDefined();
+    expect(hours.getAttribute("aria-invalid")).toBe("true");
+    expect(tasks.rows).toHaveLength(2);
+    await app.user.clear(hours);
+    await app.user.type(hours, "4");
+    const link = within(form).getByRole("textbox", { name: "Link" });
+    await app.user.clear(link);
+    await app.user.type(link, "https://vanr.test/");
+    await app.user.click(send);
+    await waitFor(() => expect(tasks.rows).toHaveLength(3));
+    expect(tasks.rows[2]?.props).toEqual({ hours: 4, link: "https://vanr.test/" });
+  });
+
+  test("a refused row keeps what was typed, and sending twice adds one row", async () => {
+    const { app, server, tasks } = await openView("form", {});
+    const form = await screen.findByRole("form", { name: "Mine" });
+    const name = within(form).getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+    const send = within(form).getByRole("button", { name: "Add row" });
+    server.force("createBaseTableRow", { kind: "error", status: 409, code: "base.too_many_rows" });
+    await app.user.type(name, "Fold");
+    await app.user.click(send);
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "This base has as many rows as it can hold.",
+    );
+    expect(name.value).toBe("Fold");
+    const held = server.hold("createBaseTableRow");
+    await app.user.dblClick(send);
+    await app.user.type(name, "{Enter}");
+    held.release();
+    await within(form).findByText("Row added.");
+    expect(tasks.rows).toHaveLength(3);
+  });
+
+  test("linked rows picked in it show by name before the row exists", async () => {
+    const server = newServer();
+    const projects = server.bases.bases[1];
+    const first = projects?.views[0];
+    if (projects === undefined || first === undefined) throw new Error("no seeded base");
+    projects.views.push({ ...first, id: "dbv_form", name: "Ask", type: "form", config: {} });
+    const app = await renderApp({
+      path: `${W}/bases/${projects.id}?view=dbv_form`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const form = await screen.findByRole("form", { name: "Ask" });
+    // The rollup is worked out, never asked for.
+    expect(within(form).queryByText("Total hours")).toBeNull();
+    const tasks = within(form).getByRole("button", { name: "Tasks" });
+    await app.user.click(tasks);
+    const dialog = await screen.findByRole("dialog", { name: "Tasks" });
+    await app.user.click(await within(dialog).findByRole("checkbox", { name: "Wash" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(tasks.textContent).toBe("Wash"));
+  });
+
+  test("its fields are chosen for everyone, and with none it says so", async () => {
+    const { app, view, server } = await openView("form", { formProps: ["hours"] });
+    await screen.findByRole("textbox", { name: "Hours" });
+    expect(screen.queryByRole("searchbox", { name: "Search rows by title" })).toBeNull();
+    await app.user.click(screen.getByRole("button", { name: "Form fields" }));
+    const fields = within(await screen.findByRole("dialog", { name: "Form fields" }));
+    await app.user.click(fields.getByRole("checkbox", { name: "Status" }));
+    await app.user.click(fields.getByRole("checkbox", { name: "Hours" }));
+    await app.user.click(fields.getByRole("checkbox", { name: "Status" }));
+    await waitFor(() =>
+      expect(server.bases.bases[0]?.views.find((each) => each.id === view.id)?.config.formProps).toEqual([]),
+    );
+    expect(await screen.findByText(/This form asks for nothing yet/)).toBeDefined();
+  });
+});
+
+describe("a calendar", () => {
+  const due: BasePropDef = { id: "due", name: "Due", type: "date" };
+  const until: BasePropDef = { id: "until", name: "Until", type: "date" };
+  /** A day of the month the calendar opens on. */
+  const now = new Date();
+  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const event = (name: string | RegExp) => screen.findByRole("button", { name });
+  /** The days a row's bar covers on screen. */
+  const daysOf = (name: string) =>
+    [...document.querySelectorAll<HTMLElement>("td[data-date]")]
+      .filter((day) => [...day.querySelectorAll(".fc-event-title")].some((each) => each.textContent === name))
+      .map((day) => day.dataset.date);
+
+  test("a busy month comes whole: a row past the first answer shows, and opens beside the calendar", async () => {
+    const { app, bodies, tasks } = await openView(
+      "calendar",
+      { dateProp: "due", groupBy: { prop: "status" } },
+      {
+        defs: [due],
+        rows: [
+          ...Array.from({ length: 430 }, (_, n) => ({ name: `T${n}`, due: { start: `${month}-12` } })),
+          { name: "Last one", due: { start: `${month}-20` } },
+          { name: "Long ago", due: { start: "2001-02-03" } },
+        ],
+      },
+    );
+    await app.user.click(await event("Last one"));
+    await screen.findByRole("dialog", { name: "Row" });
+    expect(app.address()).toContain(
+      `row=${tasks.rows.find((row) => Object.values(row.props).includes("Last one"))?.id}`,
+    );
+    const asked = bodies("createBaseTableQuery");
+    expect(asked.map((body) => body.cursor)).toEqual([null, "200", "400"]);
+    // A grouped answer is cut per group, so the window is never grouped.
+    expect(asked[0]).toMatchObject({ groupBy: null, within: { prop: "due", op: "overlaps" } });
+    expect(screen.queryByText("Long ago")).toBeNull();
+  });
+
+  test("a range covers its last day, whether it ends in its own date or in another property", async () => {
+    // From a Sunday to the Monday that starts the next week: the last day is a bar of its own.
+    const monday = new Date(now.getFullYear(), now.getMonth(), 8);
+    monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7));
+    const last = `${month}-${String(monday.getDate()).padStart(2, "0")}`;
+    const sunday = shiftDay(last, -1);
+    await openView(
+      "calendar",
+      { dateProp: "due", endProp: "until" },
+      {
+        defs: [due, until],
+        rows: [
+          { name: "Own", due: { start: sunday, end: last } },
+          { name: "Other", due: { start: sunday }, until: { start: last } },
+          { name: "Day", due: { start: sunday } },
+        ],
+      },
+    );
+    await waitFor(() => expect(daysOf("Own")).toEqual([sunday, last]));
+    expect(daysOf("Other")).toEqual([sunday, last]);
+    expect(daysOf("Day")).toEqual([sunday]);
+  });
+
+  test("another month asks for its own days", async () => {
+    const before = new Date(now.getFullYear(), now.getMonth() - 2, 15);
+    const day = `${before.getFullYear()}-${String(before.getMonth() + 1).padStart(2, "0")}-15`;
+    const { app } = await openView(
+      "calendar",
+      { dateProp: "due" },
+      { defs: [due], rows: [{ name: "Earlier", due: { start: day } }] },
+    );
+    const calendar = await screen.findByRole("region", { name: "Mine" });
+    expect(screen.queryByText("Earlier")).toBeNull();
+    await app.user.click(within(calendar).getByRole("button", { name: "Previous month" }));
+    await app.user.click(within(calendar).getByRole("button", { name: "Previous month" }));
+    expect(await event("Earlier")).toBeDefined();
+    expect(daysOf("Earlier")).toEqual([day]);
+    await app.user.click(within(calendar).getByRole("button", { name: "Today" }));
+    await waitFor(() => expect(screen.queryByText("Earlier")).toBeNull());
+  });
+
+  test("a page that fails keeps what came, says so and goes on from there", async () => {
+    const server = newServer();
+    server.force(
+      "createBaseTableQuery",
+      { kind: "error", status: 500, code: "internal" },
+      1 + QUERY_RETRIES,
+      (body) => body.cursor === "200",
+    );
+    const { app } = await openView(
+      "calendar",
+      { dateProp: "due" },
+      {
+        server,
+        defs: [due],
+        rows: Array.from({ length: 201 }, (_, n) => ({
+          name: `T${n}`,
+          due: { start: `${month}-${n === 200 ? "20" : "12"}` },
+        })),
+      },
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("The rows could not be loaded");
+    expect(await event("T0")).toBeDefined();
+    expect(screen.queryByText("T200")).toBeNull();
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await event("T200")).toBeDefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a new one takes the base's date; without one it says what to add", async () => {
+    const { app, tasks } = await openView("table", {}, { defs: [due] });
+    await app.user.click(await screen.findByRole("button", { name: "New view" }));
+    await app.user.click(screen.getByRole("button", { name: "Calendar" }));
+    await waitFor(() => expect(tasks.views.at(-1)?.config).toEqual({ dateProp: "due" }));
+    expect(await screen.findByRole("button", { name: "Previous month" })).toBeDefined();
+    app.unmount();
+    await openView("calendar", {});
+    expect(await screen.findByText(/A calendar needs a date property/)).toBeDefined();
+  });
+
+  test("shiftDay crosses months and leap days", () => {
+    expect(shiftDay("2026-12-31", 1)).toBe("2027-01-01");
+    expect(shiftDay("2028-03-01", -1)).toBe("2028-02-29");
+  });
+});
+
+describe("as visões em português", () => {
+  test("gráfico, formulário e calendário falam a língua da pessoa", async () => {
+    const pt = { languages: ["pt-BR"] };
+    const chart = await openView(
+      "chart",
+      { chart: { kind: "donut", x: "status", y: "hours", agg: "avg" } },
+      pt,
+    );
+    expect(await values("Valores do gráfico")).toEqual(["To do: 2", "Done: 3"]);
+    expect(screen.getByText("Média de Hours por Status")).toBeDefined();
+    chart.app.unmount();
+    const form = await openView("form", {}, pt);
+    expect(await screen.findByRole("button", { name: "Adicionar linha" })).toBeDefined();
+    form.app.unmount();
+    await openView(
+      "calendar",
+      { dateProp: "due" },
+      { ...pt, defs: [{ id: "due", name: "Due", type: "date" }] },
+    );
+    expect(await screen.findByRole("button", { name: "Mês anterior" })).toBeDefined();
+    expect(
+      await screen.findByRole("heading", {
+        level: 2,
+        name: new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" }).format(new Date()),
+      }),
+    ).toBeDefined();
+  });
+});

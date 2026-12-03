@@ -280,6 +280,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "base.rows": {
     keys: (p, ctx) => [
       ws(ctx)("createBaseTableQuery", { tableId: p.tableId }),
+      ws(ctx)("createBaseTableAggregate", { tableId: p.tableId }),
       ws(ctx)("getBaseRow"),
       ws(ctx)("getBase"),
       ws(ctx)("listBases"),
@@ -289,6 +290,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     keys: (p, ctx) => [
       ws(ctx)("getBase", { baseId: p.baseId }),
       ws(ctx)("createBaseTableQuery", { baseId: p.baseId }),
+      ws(ctx)("createBaseTableAggregate", { baseId: p.baseId }),
     ],
   },
 };

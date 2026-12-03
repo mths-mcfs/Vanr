@@ -1,13 +1,28 @@
 // What a view shows: conditions joined by "all" or "any", up to ten sorts, one group, and which
 // properties are visible. Every choice is saved in the view, so everyone who opens it sees the same.
-import type { BaseFilterCondition, BaseSort, BaseTable, BaseViewConfig } from "@vanr/contract";
+import type {
+  BaseFilterCondition,
+  BasePropDef,
+  BaseSort,
+  BaseTable,
+  BaseViewConfig,
+  BaseViewType,
+} from "@vanr/contract";
 import { Button, Chip, Dialog, DialogContent } from "@vanr/ui";
 import { useEffect, useState } from "react";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { formatEditable, parseNumber } from "./cells.tsx";
 import {
+  type Chart,
+  calendarDates,
+  chartable,
+  chartOf,
   flatFilter,
+  formDefs,
+  isComputed,
+  isDated,
   isHidden,
+  isNumeric,
   newCondition,
   operatorsFor,
   takesNoValue,
@@ -15,7 +30,19 @@ import {
   toggleColumn,
 } from "./model.ts";
 
-export type Panel = "filter" | "sort" | "group" | "properties";
+export type Panel = "filter" | "sort" | "group" | "properties" | "chart" | "calendar" | "form";
+const ROW_PANELS: readonly Panel[] = ["filter", "sort", "group", "properties"];
+/** What each kind of view lets a person choose; the ones that show rows choose the same things. */
+export const panelsOf = (type: BaseViewType): readonly Panel[] =>
+  type === "chart"
+    ? ["filter", "chart"]
+    : type === "calendar"
+      ? ["filter", "calendar"]
+      : type === "form"
+        ? ["form"]
+        : ROW_PANELS;
+const CHART_KINDS: readonly Chart["kind"][] = ["column", "bar", "line", "donut", "number"];
+const CHART_AGGS: readonly Chart["agg"][] = ["count", "sum", "avg", "min", "max"];
 /** The operators that take several options as their value. */
 const MANY = new Set(["in", "not_in", "has_any", "has_all"]);
 const SORTS_MAX = 10;
@@ -42,6 +69,9 @@ export function ViewPanel({
         {panel === "sort" && <SortPanel table={table} config={config} onChange={onChange} />}
         {panel === "group" && <GroupPanel table={table} config={config} onChange={onChange} />}
         {panel === "properties" && <PropertiesPanel table={table} config={config} onChange={onChange} />}
+        {panel === "chart" && <ChartPanel table={table} config={config} onChange={onChange} />}
+        {panel === "calendar" && <CalendarPanel table={table} config={config} onChange={onChange} />}
+        {panel === "form" && <FormPanel table={table} config={config} onChange={onChange} />}
       </DialogContent>
     </Dialog>
   );
@@ -407,6 +437,158 @@ function PropertiesPanel({ table, config, onChange }: PanelProps) {
           </label>
         </li>
       ))}
+    </ul>
+  );
+}
+
+/** One property of the table, or none. */
+function PropSelect({
+  label,
+  none,
+  defs,
+  value,
+  onChange,
+}: {
+  label: string;
+  /** What choosing none is called; without it, one has to be chosen. */
+  none?: string;
+  defs: readonly BasePropDef[];
+  value: BasePropDef | undefined;
+  onChange: (id: string | null) => void;
+}) {
+  return (
+    <label className="bases__inline">
+      {label}
+      <select
+        className="bases__select"
+        value={value?.id ?? ""}
+        onChange={(event) => onChange(event.target.value === "" ? null : event.target.value)}
+      >
+        {none !== undefined && <option value="">{none}</option>}
+        {defs.map((def) => (
+          <option key={def.id} value={def.id}>
+            {def.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function ChartPanel({ table, config, onChange }: PanelProps) {
+  const t = useMessages("files");
+  const { kind, agg, y } = chartOf(table, config);
+  const numbers = table.defs.filter(isNumeric);
+  const x = table.defs.find((def) => def.id === config.chart?.x);
+  const write = (next: Partial<NonNullable<BaseViewConfig["chart"]>>) =>
+    onChange({ ...config, chart: { kind, agg, x: x?.id ?? null, y: y?.id ?? null, ...next } });
+  return (
+    <div className="files__stack">
+      <label className="bases__inline">
+        {t("chart.kind")}
+        <select
+          className="bases__select"
+          value={kind}
+          onChange={(event) => write({ kind: event.target.value as Chart["kind"] })}
+        >
+          {CHART_KINDS.map((each) => (
+            <option key={each} value={each}>
+              {t(`chart.kind.${each}`)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="bases__inline">
+        {t("chart.show")}
+        <select
+          className="bases__select"
+          value={agg}
+          onChange={(event) => {
+            const next = event.target.value as Chart["agg"];
+            write({ agg: next, y: next === "count" ? null : (y?.id ?? numbers[0]?.id ?? null) });
+          }}
+        >
+          {CHART_AGGS.map((each) => (
+            <option key={each} value={each} disabled={each !== "count" && numbers.length === 0}>
+              {t(`chart.agg.${each}`)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {numbers.length === 0 && <p className="page__muted">{t("chart.noNumbers")}</p>}
+      {agg !== "count" && numbers.length > 0 && (
+        <PropSelect
+          label={t("chart.of")}
+          {...(y === undefined && { none: t("cell.choose") })}
+          defs={numbers}
+          value={y}
+          onChange={(id) => write({ y: id })}
+        />
+      )}
+      {kind !== "number" && (
+        <PropSelect
+          label={t("group.by")}
+          none={t("group.none")}
+          defs={table.defs.filter(chartable)}
+          value={x}
+          onChange={(id) => write({ x: id })}
+        />
+      )}
+    </div>
+  );
+}
+
+function CalendarPanel({ table, config, onChange }: PanelProps) {
+  const t = useMessages("files");
+  const dates = calendarDates(table, config);
+  const dated = table.defs.filter(isDated);
+  if (dated.length === 0) return <p className="page__muted">{t("calendar.noDates")}</p>;
+  return (
+    <div className="files__stack">
+      <PropSelect
+        label={t("calendar.start")}
+        {...(dates === null && { none: t("cell.choose") })}
+        defs={dated}
+        value={dates?.start}
+        onChange={(id) => onChange({ ...config, dateProp: id })}
+      />
+      <PropSelect
+        label={t("calendar.end")}
+        none={t("calendar.noEnd")}
+        defs={dated.filter((def) => def.id !== dates?.start.id)}
+        value={dates?.end}
+        onChange={(id) => onChange({ ...config, endProp: id })}
+      />
+    </div>
+  );
+}
+
+function FormPanel({ table, config, onChange }: PanelProps) {
+  const t = useMessages("files");
+  const asked = formDefs(table, config).map((def) => def.id);
+  return (
+    <ul className="bases__conditions" aria-label={t("panel.form")}>
+      {table.defs
+        .filter((def) => !isComputed(def))
+        .map((def) => (
+          <li key={def.id}>
+            <label className="bases__choice">
+              <input
+                type="checkbox"
+                checked={asked.includes(def.id)}
+                onChange={(event) =>
+                  onChange({
+                    ...config,
+                    formProps: event.target.checked
+                      ? [...asked, def.id]
+                      : asked.filter((id) => id !== def.id),
+                  })
+                }
+              />
+              {def.name}
+            </label>
+          </li>
+        ))}
     </ul>
   );
 }
