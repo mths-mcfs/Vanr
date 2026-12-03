@@ -185,17 +185,21 @@ function HunkActions({ review, proposal, hunk }: { review: Review; proposal: Wik
 /**
  * A change by its passage, in the page's text: who proposes it and what the passage would become. The new
  * text is shown as it is written, so nothing it names (an image, a diagram) loads before someone accepts it.
+ * The text by it says what it replaces, unless the draft has changed there: then the card does.
  */
 export function ProposedChangeCard({
   workspaceId,
   review,
   change,
+  edited,
   editable,
 }: {
   workspaceId: string;
   review: Review;
   /** The change's key in `useProposed`. */
   change: string;
+  /** The draft no longer has the published passage here. */
+  edited: boolean;
   editable: boolean;
 }) {
   const t = useMessages("wiki");
@@ -212,11 +216,18 @@ export function ProposedChangeCard({
           <ActorFace actor={proposal.author} name={name(proposal.author)} />
           {by}
         </p>
+        {edited && (
+          <>
+            <p className="wiki-proposed__who">{t("proposals.published")}</p>
+            <del className="wiki-notes__old">{hunk.oldStr}</del>
+            {hunk.newStr !== "" && <p className="wiki-proposed__who">{t("proposals.replacement")}</p>}
+          </>
+        )}
         {hunk.newStr === "" ? (
           <p className="wiki-proposed__who">{t("proposals.removes")}</p>
         ) : (
           <ins className="wiki-notes__new">
-            <span className="vr-visually-hidden">{t("history.added")}</span>
+            {!edited && <span className="vr-visually-hidden">{t("history.added")}</span>}
             {hunk.newStr}
           </ins>
         )}

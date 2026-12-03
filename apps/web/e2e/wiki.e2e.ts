@@ -618,6 +618,95 @@ for (const colorScheme of ["light", "dark"] as const)
     expect(wrong).toEqual([]);
   });
 
+/** How far an element's outline stands out from what is behind its drawing (WCAG contrast, 1 to 21). */
+const outlineContrast = (element: Element) => {
+  const luminance = (color: string) => {
+    const [r = 0, g = 0, b = 0] = (color.match(/[\d.]+/g) ?? []).map((part) =>
+      Number(part) <= 10 ? Number(part) / 3295 : ((Number(part) / 255 + 0.055) / 1.055) ** 2.4,
+    );
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+  };
+  let behind = element;
+  while (behind.parentElement && /, 0\)$/.test(getComputedStyle(behind).backgroundColor))
+    behind = behind.parentElement;
+  const ratio =
+    luminance(getComputedStyle(element).stroke) / luminance(getComputedStyle(behind).backgroundColor);
+  return Math.max(ratio, 1 / ratio);
+};
+
+for (const colorScheme of ["light", "dark"] as const)
+  test(`what a chart draws, and the legend that names it, stand out from the page (${colorScheme})`, async ({
+    page,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const owner = await seedUser({ workspace: "Harbour Café" });
+    const charts = [
+      'pie\n  "Rye" : 3\n  "Corn" : 1',
+      'radar-beta\n  axis a["A"], b["B"], c["C"]\n  curve x["Rye"]{1,2,3}\n  curve y["Corn"]{3,1,2}',
+      "xychart-beta\n  x-axis [May, June]\n  bar [5, 6]\n  line [3, 8]",
+    ];
+    const body = charts.map((chart) => `\`\`\`mermaid\n${chart}\n\`\`\``).join("\n\n");
+    const slug = await createPage(await apiAs(owner), owner, { title: "Sales", body });
+    await page.emulateMedia({ colorScheme });
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+    for (const [drawn, count] of [
+      [".legend rect", 2],
+      ["[class^=radarCurve], [class^=radarLegendBox]", 4],
+      ["[class^=bar-plot] rect, [class^=line-plot] path", 3],
+    ] as const) {
+      const shapes = page.locator("figure svg").locator(drawn);
+      await expect(shapes).toHaveCount(count, { timeout: 15_000 });
+      for (const shape of await shapes.all())
+        expect(await shape.evaluate(outlineContrast), drawn).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+test("a proposal on a passage someone rewrites shows the published text it is on, not theirs as replaced", async ({
+  page,
+  browser,
+  server,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}, testInfo) => {
+  const owner = await seedUser({ workspace: "Harbour Café" });
+  const teammate = await seedUser({ joins: { by: owner } });
+  const title = "Closing checklist";
+  const api = await apiAs(owner);
+  const slug = await createPage(api, owner, { title, body: "Close the gate.\n\nCount the till." });
+  await propose(api, owner, slug, { oldStr: "Close the gate.", newStr: "Lock the gate." });
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+  const change = editor.getByRole("region", { name: t("wiki", "proposals.by", { who: "Scribe" }) });
+  await expect(change).toContainText("Lock the gate.");
+  await expect(change).not.toContainText("Close the gate.");
+
+  const other = await browserOf(browser, server, await apiAs(teammate), testInfo.project.use.locale);
+  const second = await other.newPage();
+  await second.goto(page.url());
+  const theirs = second.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+  await expect(theirs).toHaveAttribute("contenteditable", "true");
+  await theirs.getByText("Close the gate.").click();
+  await second.keyboard.press("Home");
+  await second.keyboard.press("Shift+End");
+  await second.keyboard.type("Water the flowers.");
+
+  await expect(editor).toContainText("Water the flowers.");
+  await expect(change).toContainText(
+    `${t("wiki", "proposals.published")}Close the gate.${t("wiki", "proposals.replacement")}Lock the gate.`,
+  );
+  await expect(editor.locator(".wiki-proposed__passage, .wiki-proposed__old")).toHaveCount(0);
+  await change.getByRole("button", { name: t("wiki", "proposals.reject") }).click();
+  await expect(change).toHaveCount(0);
+  await expect(editor).toContainText("Water the flowers.");
+  await other.close();
+});
+
 test("a table's controls and its / menu add rows and align a column, and the page keeps them", async ({
   page,
   t,
@@ -643,8 +732,12 @@ test("a table's controls and its / menu add rows and align a column, and the pag
   // The line under the last row, where a new one goes.
   const box = await price.boundingBox();
   if (box === null) throw new Error("the cell is not on screen");
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height - 3);
-  await editor.getByRole("button", { name: t("wiki", "table.add_row") }).click();
+  // The controls hide a moment after the pointer left for the buttons above, also once it is back.
+  await expect(async () => {
+    await price.hover();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height - 3);
+    await editor.getByRole("button", { name: t("wiki", "table.add_row") }).click({ timeout: 500 });
+  }).toPass();
   await expect(editor.getByRole("row")).toHaveCount(3);
   await editor.getByRole("cell").last().click();
   await page.keyboard.type("15");

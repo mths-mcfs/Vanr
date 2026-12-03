@@ -64,8 +64,9 @@ const hooks = {
   href: () => "#",
 };
 const none = (body = BODY): Proposed => ({ body, changes: [] });
-const asks = (...changes: [oldStr: string, newStr: string][]): Proposed => ({
-  body: BODY,
+const asks = (...changes: [oldStr: string, newStr: string][]) => asksOn(BODY, ...changes);
+const asksOn = (body: string, ...changes: [oldStr: string, newStr: string][]): Proposed => ({
+  body,
   changes: changes.map(([oldStr, newStr], n) => ({ key: `p/${n}`, oldStr, newStr })),
 });
 
@@ -81,7 +82,7 @@ async function open(doc: Y.Doc, proposed: Proposed) {
         pages={[]}
         hooks={hooks}
         proposed={now}
-        renderChange={(key) => <p>change {key}</p>}
+        renderChange={(key, edited) => <p data-edited={edited}>change {key}</p>}
       />
     </LocaleProvider>
   );
@@ -94,6 +95,11 @@ async function open(doc: Y.Doc, proposed: Proposed) {
     /** The text right before a change's frame. */
     before: (key: string) =>
       within(text).getByText(`change ${key}`).parentElement?.previousElementSibling?.textContent,
+    struck: () => [...text.querySelectorAll(".wiki-proposed__old")].map((each) => each.textContent),
+    /** The blocks with the rail of a passage being replaced. */
+    railed: () => [...text.querySelectorAll(".wiki-proposed__passage")].map((each) => each.textContent),
+    /** The changes by a text that is no longer the published one. */
+    edited: () => [...text.querySelectorAll("[data-edited=true]")].map((each) => each.textContent),
     shown: () =>
       within(text)
         .queryAllByText(/^change /)
@@ -101,11 +107,12 @@ async function open(doc: Y.Doc, proposed: Proposed) {
   };
 }
 
-/** The person with this document types at the start of one of its blocks. */
-function typeAtBlock(doc: Y.Doc, index: number, typed: string) {
+/** The person with this document types at the start of one of its blocks, or over all of its text. */
+function typeAtBlock(doc: Y.Doc, index: number, typed: string, over = false) {
   const block = textOf(doc).get(index);
   const text = block instanceof Y.XmlElement ? block.get(0) : undefined;
   if (!(text instanceof Y.XmlText)) throw new Error(`block ${index} holds no text`);
+  if (over) text.delete(0, text.length);
   text.insert(0, typed);
 }
 
@@ -159,6 +166,46 @@ describe("proposed changes in the live text", () => {
     expect(editor.before("p/1")).toBe("Count the till");
     expect(editor.before("p/2")).toContain("TillJonas");
     expect(editor.before("p/3")).toBe("The end.");
+  });
+
+  test("among equal paragraphs, the one the change names is marked, with the change right after it", async () => {
+    const body = "Prepare.\n\nWash.\n\nWash.\n\nPack.\n\nThe end.\n";
+    const takesOut = async (oldStr: string, newStr: string, page = body) => {
+      const { text, struck, railed } = await open(shared(page).mine, asksOn(page, [oldStr, newStr]));
+      const blocks = [...text.children];
+      const marked = blocks.flatMap((each, at) => (each.querySelector(".wiki-proposed__old") ? [at] : []));
+      const card = blocks.findIndex((each) => each.textContent === "change p/0");
+      return { struck: struck(), railed: railed(), marked, card };
+    };
+    const first = { struck: ["Wash."], railed: ["Wash."], marked: [1], card: 2 };
+    expect(await takesOut("Prepare.\n\nWash.", "Prepare.")).toEqual(first);
+    expect(await takesOut("Wash.\n\nPack.", "Pack.")).toEqual({ ...first, marked: [2], card: 3 });
+    // The next paragraph starts with the same letters, and a page has snippets of the wiki's own.
+    const alike = "> [!note] #tag Wash.\n\nWash.\n\nWater.\n\n[[Wash]] ^end\n\nThe end.\n";
+    expect(await takesOut("Wash.\n\nWater.", "Water.", alike)).toEqual(first);
+    // A new paragraph like the one after it goes before that one.
+    expect(await takesOut("Prepare.", "Prepare.\n\nWash.")).toMatchObject({ railed: [], card: 1 });
+    // Two lists become one when what is between them goes: only that is marked.
+    const lists = "- Wash.\n\nThen.\n\n- Dry.\n\nThe end.\n";
+    expect(await takesOut("Then.", "", lists)).toEqual({ ...first, struck: ["Then."], railed: ["Then."] });
+  });
+
+  test("a passage another person rewrites loses its marks, and the change is told its text is not the published one", async () => {
+    const { mine, theirs } = shared(BODY);
+    const editor = await open(
+      mine,
+      asks(["The end.", "The very end."], ["Cover the oven.", "Cover the stove."]),
+    );
+    expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
+
+    await act(async () => typeAtBlock(theirs, 4, "Water the flowers.", true));
+    expect(editor.before("p/0")).toBe("Water the flowers.");
+    expect([editor.edited(), editor.railed()]).toEqual([["change p/0"], ["Cover the oven. Then leave."]]);
+    expect(editor.struck()).toEqual(["oven"]);
+    expect(markdownOf(mine)).toBe(BODY.replace("The end.", "Water the flowers."));
+
+    await act(async () => typeAtBlock(theirs, 4, "The end.", true));
+    expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
   });
 
   test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {

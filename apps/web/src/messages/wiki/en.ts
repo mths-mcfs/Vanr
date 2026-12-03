@@ -141,6 +141,8 @@ export default {
   "proposals.reject": "Reject",
   "proposals.acceptAll": "Accept all",
   "proposals.removes": "Takes this passage out.",
+  "proposals.published": "The draft has changed here. The published text this replaces:",
+  "proposals.replacement": "The proposed text:",
   "proposals.noneLeft": "No proposals left to review",
   "proposals.decided": "Saved as version {version}.",
   "proposals.rejected": { one: "Change rejected.", other: "{count} changes rejected." },

@@ -719,11 +719,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 pages={pages}
                 hooks={hooks}
                 proposed={proposed}
-                renderChange={(change) => (
+                renderChange={(change, edited) => (
                   <ProposedChangeCard
                     workspaceId={workspaceId}
                     review={review}
                     change={change}
+                    edited={edited}
                     editable={canWrite}
                   />
                 )}

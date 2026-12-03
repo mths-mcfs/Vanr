@@ -89,6 +89,7 @@ function configuration(): MermaidConfig {
     color("bg-active"),
     color("line-control"),
   ];
+  const inks = Array.from({ length: 12 }, (_, n) => color(`agent-${TONES[n % TONES.length]}-ink`));
   const themeVariables = {
     fontFamily,
     background: canvas,
@@ -111,21 +112,28 @@ function configuration(): MermaidConfig {
     pieOuterStrokeColor: line,
     pieOpacity: "1",
     dropShadow: "none",
+    doneTaskBkgColor: sunken,
+    doneTaskBorderColor: line,
+    critBkgColor: color("danger-wash"),
+    critBorderColor: color("danger"),
+    radar: { graticuleColor: line, graticuleOpacity: 0.05 },
+    // The list is apart by commas, so each color goes without its own.
+    xyChart: { plotColorPalette: inks.map((ink) => ink.replaceAll(",", " ")).join() },
     // Mermaid counts slices from 1 and the rest from 0, up to 12 of each.
     ...Object.fromEntries(
-      Array.from({ length: 12 }, (_, n) => {
-        const tone = TONES[n % TONES.length];
-        const wash = color(`agent-${tone}-wash`);
+      inks.flatMap((ink, n) => {
+        const wash = color(`agent-${TONES[n % TONES.length]}-wash`);
         return [
           [`pie${n + 1}`, wash],
           [`cScale${n}`, wash],
           [`cScalePeer${n}`, line],
           [`cScaleLabel${n}`, text],
           // A branch is a line, so it takes the ink, and its name the page's own color on it.
-          [`git${n}`, color(`agent-${tone}-ink`)],
+          [`git${n}`, ink],
           [`gitBranchLabel${n}`, canvas],
+          [`actor${n}`, ink],
         ];
-      }).flat(),
+      }),
     ),
   };
   probe.remove();
@@ -139,8 +147,12 @@ function configuration(): MermaidConfig {
     theme: "base",
     fontFamily,
     themeVariables,
-    // The line of an arrow stays out of its label.
-    themeCSS: ".edgeLabel rect { opacity: 1 }",
+    // What tells one thing from another has to read: an arrow's label, a swatch, a line over a bar, a curve.
+    themeCSS: [
+      `.edgeLabel rect { opacity: 1 } .legend rect { stroke: ${line} !important }`,
+      "[class^=bar-plot] rect { fill-opacity: 0.3; stroke-width: 2px }",
+      ...inks.map((ink, n) => `.radarCurve-${n}, .radarLegendBox-${n} { fill: ${ink}; stroke: ${ink} }`),
+    ].join(" "),
     // What a diagram's own text may not change.
     secure: [
       "secure",

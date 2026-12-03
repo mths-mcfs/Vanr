@@ -71,8 +71,8 @@ type Props = {
   hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links">;
   /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
-  /** One of them, as the person reads and decides it. */
-  renderChange: (key: string) => ReactNode;
+  /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
+  renderChange: (key: string, edited: boolean) => ReactNode;
   /** The passage selected now, with a little of the text around it (null: nothing selected). */
   onPick?: (picked: Picked | null) => void;
   /** The editor is made and holds its document: the live one, or the published text read only. */
@@ -230,6 +230,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return made;
   }, []);
 
+  const [edited, setEdited] = useState<readonly string[]>([]);
+
   const showProposed = useCallback(() => {
     editorRef.current?.action((ctx) => {
       const view = ctx.get(editorViewCtx);
@@ -286,7 +288,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
       .use(pickPlugin(() => latest.current.onPick))
-      .use(proposedChanges(frame))
+      .use(proposedChanges(frame, setEdited))
       .use(tables)
       .use(
         diagrams(() => ({
@@ -455,7 +457,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         <Icon icon={GripVertical} />
       </div>
       <div ref={root} className="wiki-editor__root" />
-      {props.proposed.changes.map(({ key }) => createPortal(props.renderChange(key), frame(key), key))}
+      {props.proposed.changes.map(({ key }) =>
+        createPortal(props.renderChange(key, edited.includes(key)), frame(key), key),
+      )}
       {at !== null && (
         <div
           className="wiki-menu"

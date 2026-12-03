@@ -146,6 +146,8 @@ export default {
   "proposals.reject": "Recusar",
   "proposals.acceptAll": "Aceitar todas",
   "proposals.removes": "Tira este trecho.",
+  "proposals.published": "O rascunho mudou aqui. O texto publicado que esta proposta troca:",
+  "proposals.replacement": "O texto proposto:",
   "proposals.noneLeft": "Nenhuma proposta para revisar",
   "proposals.decided": "Salva como versão {version}.",
   "proposals.rejected": { one: "Mudança recusada.", other: "{count} mudanças recusadas." },
