@@ -38,6 +38,7 @@ test("a file named .html is HTML whatever it opens with, and plain text stays pl
   for (const html of [
     "<!-- export -->\n<!doctype html><html><body><p>Hours</p></body></html>",
     `<!-- ${"license ".repeat(1000)} -->`,
+    `<?xml version="1.0"?><!-- ${"license ".repeat(1000)} --><html>`,
     "\ufeff<!-- saved from url -->\n<HTML>",
     "<article><nav>Menu</nav><p>Hours</p></article>",
     "<h1>Hours</h1>",

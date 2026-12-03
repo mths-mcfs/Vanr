@@ -75,7 +75,7 @@ function markupType(b: Uint8Array): string | null {
 function htmlByName(b: Uint8Array, ext: string): boolean {
   if (!/^x?html?$/.test(ext)) return false;
   const head = new TextDecoder().decode(b).trimStart();
-  return head.startsWith("<!--") || /<(?:!doctype|\/?[a-z][a-z0-9-]*)[\s/>]/i.test(head);
+  return /^<(?:!--|\?xml\s)/.test(head) || /<(?:!doctype|\/?[a-z][a-z0-9-]*)[\s/>]/i.test(head);
 }
 
 /** An EBML number at `pos`: its first byte says how many bytes it takes. An id keeps that mark, a size doesn't. */
