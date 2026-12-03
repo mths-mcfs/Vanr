@@ -4,6 +4,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, FileKind } from "@vanr/contract";
+import { AgentSigil, Avatar } from "@vanr/ui";
 import { Code, FileDiff, FileText, type LucideIcon, Paperclip, Table2, Workflow } from "lucide-react";
 import { useCallback, useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -37,6 +38,15 @@ export function useActorName(workspaceId: string): (actor: ActorRef) => string {
     for (const agent of agents.data ?? []) names.set(`agent:${agent.id}`, agent.name);
     return (actor: ActorRef) => names.get(`${actor.type}:${actor.id}`) ?? t("actor.unknown");
   }, [members.data, agents.data, t]);
+}
+
+/** The face of a member or an agent, for beside their name: the name is what is read. */
+export function ActorFace({ actor, name }: { actor: ActorRef; name: string }) {
+  return actor.type === "agent" ? (
+    <AgentSigil agentId={actor.id} name={name} size="sm" aria-hidden="true" />
+  ) : (
+    <Avatar name={name} size="sm" aria-hidden="true" />
+  );
 }
 
 /** "1.5 MB": a size in bytes in the largest unit that keeps it above one. */

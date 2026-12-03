@@ -21,7 +21,7 @@ import {
 import { Plus, X } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
-import { FOLDER_MAX, parseList, TAG_LENGTH, TAGS_MAX, useActorName } from "../shared.tsx";
+import { ActorFace, FOLDER_MAX, parseList, TAG_LENGTH, TAGS_MAX, useActorName } from "../shared.tsx";
 
 /** The types a new property may take here. */
 const NEW_TYPES = [
@@ -350,6 +350,7 @@ export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMo
             <ul className="wiki-props__chips" aria-label={label}>
               {actors.map((actor) => (
                 <li key={`${actor.type}:${actor.id}`} className="wiki-props__chip">
+                  <ActorFace actor={actor} name={name(actor)} />
                   {name(actor)}
                   {editable && (
                     <button

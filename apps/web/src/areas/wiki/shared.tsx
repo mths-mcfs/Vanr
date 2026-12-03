@@ -5,6 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, Role, WikiPageSummary } from "@vanr/contract";
 import { resolveTarget } from "@vanr/engine/wiki/links";
+import { AgentSigil, Avatar } from "@vanr/ui";
 import { useCallback, useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useSession } from "../../session/react.tsx";
@@ -67,6 +68,23 @@ export function useActorName(workspaceId: string): (actor: ActorRef) => string {
     for (const agent of agents.data ?? []) names.set(`agent:${agent.id}`, agent.name);
     return (actor: ActorRef) => names.get(`${actor.type}:${actor.id}`) ?? t("actor.unknown");
   }, [members.data, agents.data, t]);
+}
+
+/** The face of a member or an agent, for beside their name: the name is what is read. */
+export function ActorFace({
+  actor,
+  name,
+  size = "sm",
+}: {
+  actor: ActorRef;
+  name: string;
+  size?: "sm" | "md";
+}) {
+  return actor.type === "agent" ? (
+    <AgentSigil agentId={actor.id} name={name} size={size} aria-hidden="true" />
+  ) : (
+    <Avatar name={name} size={size} aria-hidden="true" />
+  );
 }
 
 /** The page a [[target]] opens, by the same rule the server uses for its link table. */

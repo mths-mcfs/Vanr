@@ -7,6 +7,7 @@ import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { can, type WikiAnchor, type WikiPropDef } from "@vanr/contract";
 import {
+  AgentSigil,
   Avatar,
   Button,
   Callout,
@@ -19,7 +20,6 @@ import {
   useToast,
 } from "@vanr/ui";
 import {
-  Bot,
   Check,
   EyeOff,
   History,
@@ -43,7 +43,15 @@ import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { href } from "../../../routes.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
-import { linkResolver, REFRESH_MS, TITLE_MAX, useActorName, useRole, useWikiRefresh } from "../shared.tsx";
+import {
+  ActorFace,
+  linkResolver,
+  REFRESH_MS,
+  TITLE_MAX,
+  useActorName,
+  useRole,
+  useWikiRefresh,
+} from "../shared.tsx";
 import { AccessDialog, accessSummary } from "./Access.tsx";
 import { Annotations, anchorFor, inPublished } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
@@ -453,39 +461,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   return (
     <div className="page wiki wiki-page">
       <header className="wiki-page__head">
-        <div className="wiki-page__where">
-          <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
-            <AppLink route="wiki" params={{ workspaceId }}>
-              {t("index.title")}
-            </AppLink>
-            {p.folder !== "" && <span aria-hidden="true"> / </span>}
-            {p.folder !== "" && <span>{p.folder}</span>}
-          </nav>
-          <p className="wiki-page__meta">
-            {t("page.updated", { who: name(p.updatedBy), when: when(p.updatedAt), version: p.version })}
-            {p.locked && (
-              <span className="wiki-page__lock">
-                <Icon icon={Lock} /> {t("page.locked")}
-              </span>
-            )}
-            {p.restricted && (
-              <span className="wiki-page__restricted">
-                <Icon icon={EyeOff} /> {accessSummary(p, t)}
-              </span>
-            )}
-          </p>
-        </div>
+        <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
+          <AppLink route="wiki" params={{ workspaceId }}>
+            {t("index.title")}
+          </AppLink>
+          {p.folder !== "" && <span aria-hidden="true"> / </span>}
+          {p.folder !== "" && <span>{p.folder.split("/").join(" / ")}</span>}
+        </nav>
         <ul className="wiki-page__presence" aria-label={t("live.presence")}>
           {live.peers.map((peer) => (
             <li key={peer.clientId} title={peer.name}>
               {peer.kind === "agent" ? (
-                <span
-                  className="wiki-page__agent"
-                  role="img"
-                  aria-label={t("live.agent", { name: peer.name })}
-                >
-                  <Icon icon={Bot} />
-                </span>
+                <AgentSigil agentId={peer.id} name={t("live.agent", { name: peer.name })} size="sm" working />
               ) : (
                 <Avatar name={peer.name} size="sm" />
               )}
@@ -567,7 +554,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         </Menu>
       </header>
       <div className="wiki-page__body">
-        <article className="wiki-doc" data-draft={status.tone}>
+        <article className="wiki-doc">
           {canWrite ? (
             <input
               className="wiki-doc__title"
@@ -592,6 +579,20 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           ) : (
             <h1 className="wiki-doc__title">{p.title}</h1>
           )}
+          <p className="wiki-page__meta">
+            <ActorFace actor={p.updatedBy} name={name(p.updatedBy)} />
+            {t("page.updated", { who: name(p.updatedBy), when: when(p.updatedAt), version: p.version })}
+            {p.locked && (
+              <span className="wiki-page__lock">
+                <Icon icon={Lock} /> {t("page.locked")}
+              </span>
+            )}
+            {p.restricted && (
+              <span className="wiki-page__restricted">
+                <Icon icon={EyeOff} /> {accessSummary(p, t)}
+              </span>
+            )}
+          </p>
           {schema.data !== undefined && (
             <PropsBar
               workspaceId={workspaceId}

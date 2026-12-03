@@ -185,6 +185,8 @@ export default {
   "base.rename": "Rename {title}",
   "base.linkedNote": "Linked view: edits change the original rows.",
   "base.recalc": "Recalculating formulas",
+  "base.expand": "Expand table",
+  "base.showList": "Show list",
   "base.export": "Export CSV",
   "base.import": "Import CSV",
   "base.imported": "{created} rows added, {skipped} skipped.",

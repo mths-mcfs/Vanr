@@ -13,11 +13,23 @@ import type {
   BaseViewType,
 } from "@vanr/contract";
 import { Button, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
-import { Download, Plus, Upload } from "lucide-react";
+import {
+  Download,
+  FoldHorizontal,
+  LayoutGrid,
+  List,
+  type LucideIcon,
+  Plus,
+  SquareKanban,
+  Table2,
+  UnfoldHorizontal,
+  Upload,
+} from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
+import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../frame/hooks.ts";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
@@ -29,6 +41,12 @@ import { type Panel, QuickFilters, ViewPanel } from "./toolbar.tsx";
 import { BoardView, GalleryView, ListView, TableView, type ViewProps } from "./views.tsx";
 
 const VIEW_TYPES: readonly BaseViewType[] = ["table", "board", "list", "gallery"];
+/** The other types of the contract have no screen yet, and show as the grid. */
+const VIEW_ICON: Partial<Record<BaseViewType, LucideIcon>> = {
+  board: SquareKanban,
+  list: List,
+  gallery: LayoutGrid,
+};
 const BaseAddress = z.object({ view: z.string().min(1).optional(), row: z.string().min(1).optional() });
 type BaseAddress = z.infer<typeof BaseAddress>;
 const EMPTY: BaseAddress = {};
@@ -85,6 +103,8 @@ function Loaded({
   const queries = useQueryClient();
   const refetch = useRefetch();
   const go = useGo();
+  const { listCollapsed, toggleList } = useFrameLayout();
+  const listDocked = useMediaQuery(DOCKED_SIDEBAR_QUERY);
   const describe = useErrorMessage("files");
   const names = useActorName(workspaceId);
   const files = useApiQuery("listFiles", { workspaceId });
@@ -315,6 +335,16 @@ function Loaded({
           </p>
         </div>
         <div className="files__actions">
+          {/* On a narrow window the list is a drawer over the sheet: there is no room to win back. */}
+          {listDocked && (
+            <Button
+              variant="ghost"
+              icon={<Icon icon={listCollapsed ? FoldHorizontal : UnfoldHorizontal} />}
+              onClick={toggleList}
+            >
+              {t(listCollapsed ? "base.showList" : "base.expand")}
+            </Button>
+          )}
           <Button
             variant="ghost"
             icon={<Icon icon={Download} />}
@@ -384,6 +414,7 @@ function Loaded({
               className="bases__tab"
               onClick={() => open({ view: each.id })}
             >
+              <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" />
               {viewName(each, (type) => t(`view.type.${type}`))}
             </button>
           ))}

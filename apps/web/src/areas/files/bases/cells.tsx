@@ -7,7 +7,9 @@ import type { ActorRef, BaseLinkedRow, BasePropDef, BaseRelationTarget, BaseRow 
 import { Button, Callout, Dialog, DialogContent, Input } from "@vanr/ui";
 import { useEffect, useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { ActorFace } from "../shared.tsx";
 import {
+  actorsOf,
   type CellContext,
   cellText,
   computedError,
@@ -33,7 +35,7 @@ export type CellProps = {
   onSave: (value: unknown) => void;
 };
 
-/** A cell as text, with the options drawn as colored marks and a formula's error named. */
+/** A cell as text, with options as colored marks, people and agents with their faces, and a formula's error named. */
 export function CellValue({ def, row, context }: Pick<CellProps, "def" | "row" | "context">) {
   const t = useMessages("files");
   const value = rawCell(def, row);
@@ -56,6 +58,21 @@ export function CellValue({ def, row, context }: Pick<CellProps, "def" | "row" |
       <a className="app-link" href={value} target="_blank" rel="noreferrer noopener">
         {value}
       </a>
+    );
+  }
+  const actors = actorsOf(def, row);
+  if (actors.length > 0) {
+    return (
+      <span className="bases__actors">
+        {actors.map((actor, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: a rollup can name the same one twice.
+          <span key={index} className="bases__actor">
+            <ActorFace actor={actor} name={context.names(actor)} />
+            <span className="bases__actor-name">{context.names(actor)}</span>
+            {index < actors.length - 1 && <span className="vr-visually-hidden">, </span>}
+          </span>
+        ))}
+      </span>
     );
   }
   return <span>{cellText(def, row, context)}</span>;
@@ -99,6 +116,7 @@ export function CellEditor(props: CellProps) {
         <select
           className="bases__select"
           data-cell-editor="clearable"
+          data-color={typeof value === "string" && value !== "" ? optionColor(def, value) : undefined}
           aria-label={label}
           value={typeof value === "string" ? value : ""}
           onChange={(event) => onSave(event.target.value === "" ? null : event.target.value)}
@@ -267,7 +285,11 @@ function PickCell(props: CellProps & { label: string }) {
         aria-label={label}
         onClick={() => setOpen(true)}
       >
-        {def.type === "multi_select" ? <CellValue def={def} row={row} context={props.context} /> : text}
+        {def.type === "multi_select" || def.type === "person" ? (
+          <CellValue def={def} row={row} context={props.context} />
+        ) : (
+          text
+        )}
         {text === "" && <span className="bases__placeholder">{t("cell.choose")}</span>}
       </button>
       {open && (

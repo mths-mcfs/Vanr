@@ -188,6 +188,8 @@ export default {
   "base.rename": "Renomear {title}",
   "base.linkedNote": "Visão ligada: as edições mudam as linhas originais.",
   "base.recalc": "Recalculando fórmulas",
+  "base.expand": "Expandir tabela",
+  "base.showList": "Mostrar lista",
   "base.export": "Exportar CSV",
   "base.import": "Importar CSV",
   "base.imported": "{created} linhas adicionadas, {skipped} ignoradas.",
