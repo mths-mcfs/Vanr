@@ -114,8 +114,8 @@ export async function startFakeMail(
     namespace?: string;
     refuse?: string;
     startTls?: boolean;
-    /** Announces IMAP4rev2 alone, whose base has MOVE. */
-    rev2?: boolean;
+    /** Announces these instead of what the other options add up to. */
+    capabilities?: string;
     /** Stops supporting UIDPLUS once a message is copied. */
     losesUidPlus?: boolean;
   } = {},
@@ -160,8 +160,8 @@ export async function startFakeMail(
         cmd = `UID ${(args[0] ?? "").toUpperCase()}`;
         args = args.slice(1);
       }
-      if (cmd === "CAPABILITY" && options.rev2) {
-        send("* CAPABILITY IMAP4rev2");
+      if (cmd === "CAPABILITY" && options.capabilities) {
+        send(`* CAPABILITY ${options.capabilities}`);
         return send(`${tag} OK capabilities`);
       }
       if (cmd === "CAPABILITY") {

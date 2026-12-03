@@ -312,22 +312,20 @@ async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments
     return { text: "", attachments: [] };
   }
   const bodies: { plain?: MimePart; html?: MimePart; other?: MimePart } = {};
-  const attachments: string[] = [];
+  const files: MimePart[] = [];
   for (const part of leaves((parser as unknown as { root: MimePart }).root)) {
     const type = part.contentType.parsed.value;
     const kind = type === "text/plain" ? "plain" : type === "text/html" ? "html" : "other";
-    const name = fileName(part);
-    if (part.contentDisposition.parsed.value === "attachment" || (name && kind === "other"))
-      attachments.push(attachmentName(name));
-    else if (type.startsWith("text")) bodies[kind] ??= part;
+    const attached = part.contentDisposition.parsed.value === "attachment";
+    if (!attached && type.startsWith("text")) bodies[kind] ??= part;
+    if (attached || (kind === "other" && fileName(part))) files.push(part);
   }
   const { plain, html, other } = bodies;
-  const text =
-    plain?.getTextContent().trim() ||
-    (html && htmlToText(html.getTextContent())) ||
-    other?.getTextContent().trim() ||
-    "";
-  return { text, attachments };
+  const main = plain?.getTextContent().trim() || (html && htmlToText(html.getTextContent()));
+  const text = main || other?.getTextContent().trim() || "";
+  // A named part shown inline (`invite.ics`) is a file only when it isn't the text.
+  const attachments = files.filter((part) => part !== other || main || !text);
+  return { text, attachments: attachments.map((part) => attachmentName(fileName(part))) };
 }
 
 /** `raw` as bytes when it comes from a server: each part decodes in its own charset. */

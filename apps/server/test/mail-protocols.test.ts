@@ -402,6 +402,23 @@ describe("MIME: what postal-mime would accept and the sender check doesn't", () 
     expect((await parseMail(csv)).text).toBe("Café");
   });
 
+  test("a named invitation shown inline is the text; as an attachment, or next to a text, it is a file", async () => {
+    const event = "BEGIN:VCALENDAR\nSUMMARY:Project review";
+    const ics = (disposition: string) =>
+      `Content-Type: text/calendar; method=REQUEST; name="invite.ics"\r\n${disposition}\r\n${event}`;
+    const inline = ics('Content-Disposition: inline; filename="invite.ics"\r\n');
+    const attached = ics('Content-Disposition: attachment; filename="invite.ics"\r\n');
+    const read = async (mail: Promise<{ text: string; attachments: string[] }>) => {
+      const { text, attachments } = await mail;
+      return [text, attachments];
+    };
+    expect(await read(parseMail(inline))).toEqual([event, []]);
+    expect(await read(parseMail(ics("")))).toEqual([event, []]);
+    expect(await read(parseMail(attached))).toEqual(["", ["invite.ics"]]);
+    expect(await read(mixed("\r\nCome", inline))).toEqual(["Come", ["invite.ics"]]);
+    expect(await read(mixed(attached, inline))).toEqual([event, ["invite.ics"]]);
+  });
+
   test("a body line that looks like a header stays as it was written", async () => {
     const line = "Content-Type: C:\\docs\\file.txt";
     expect((await parseMail(`From: x@y.test\r\n\r\n${line}`)).text).toBe(line);
@@ -469,16 +486,29 @@ test("IMAP: a move never expunges the folder, even when the server stops announc
     ]);
   }));
 
-test("IMAP: a server that announces only IMAP4rev2 moves with MOVE, which is part of it", () =>
-  withFake({ rev2: true }, async (server) => {
+test.each([
+  ["IMAP4rev2", {}, ["UID MOVE 1 Archive"]],
+  // Both versions: the session is in rev1 until an ENABLE, and MOVE is refused there.
+  [
+    "IMAP4rev1 IMAP4rev2 ENABLE UIDPLUS",
+    { move: false, uidPlus: true },
+    ["UID COPY 1 Archive", "UID EXPUNGE 1"],
+  ],
+])("IMAP: a server that announces %s without MOVE still moves", (capabilities, options, expected) =>
+  withFake({ capabilities, ...options }, async (server) => {
     const client = await ImapClient.open({ ...imapOpts(), port: server.imapPort });
     server.deliver("INBOX", "one");
+    server.deliver("INBOX", "two");
     await client.open("INBOX", false);
+    await client.addFlag(2, "\\Deleted");
     await client.move(1, "Archive");
     await client.close();
     expect(server.folders.get("Archive")?.messages).toHaveLength(1);
-    expect(server.folders.get("INBOX")?.messages).toEqual([]);
-  }));
+    expect(server.folders.get("INBOX")?.messages.map((m) => m.uid)).toEqual([2]);
+    const commands = server.imapLines.map((l) => l.replace(/^\S+ /, ""));
+    expect(commands.filter((c) => /MOVE|COPY|EXPUNGE/.test(c))).toEqual(expected);
+  }),
+);
 
 test.each([true, false])("mail response timeout closes the socket (IMAP=%s)", async (imap) => {
   let peer: Socket | undefined;

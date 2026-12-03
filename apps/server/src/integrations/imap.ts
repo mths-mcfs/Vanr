@@ -5,7 +5,7 @@ import { connect as netConnect } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { PRODUCT } from "@vanr/product";
 import { ImapFlow, type ImapFlowError, type SearchObject } from "imapflow";
-import { decodePath, encodePath } from "imapflow/lib/tools.js";
+import { decodePath, encodePath, hasCapability } from "imapflow/lib/tools.js";
 import { type NetPolicy, socketAddress } from "./net";
 
 export class ImapError extends Error {
@@ -262,14 +262,14 @@ export class ImapClient {
   }
 
   /**
-   * Moves with MOVE (part of IMAP4rev2, which may not announce it apart); without it, copies and expunges that UID
-   * alone, which needs UIDPLUS. With neither, refuses. Needs the folder opened with SELECT.
+   * Moves with MOVE, which an IMAP4rev2 session has even unannounced (a server that also speaks IMAP4rev1 is in
+   * rev1 here: nothing enables rev2). Without it, copies and expunges that UID alone, which needs UIDPLUS. With
+   * neither, refuses. Needs the folder opened with SELECT.
    */
   async move(uid: number, to: string): Promise<void> {
     this.path(to);
-    const { capabilities } = this.flow;
-    if (capabilities.has("MOVE") || capabilities.has("IMAP4rev2")) return this.onMessage("UID MOVE", uid, to);
-    if (!capabilities.has("UIDPLUS"))
+    if (hasCapability(this.flow, "MOVE")) return this.onMessage("UID MOVE", uid, to);
+    if (!this.flow.capabilities.has("UIDPLUS"))
       throw new ImapError("Moving safely requires MOVE or UIDPLUS", "protocol");
     await this.onMessage("UID COPY", uid, to);
     await this.addFlag(uid, "\\Deleted");
