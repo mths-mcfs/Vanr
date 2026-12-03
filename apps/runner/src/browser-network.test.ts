@@ -499,6 +499,20 @@ test.skipIf(!chrome)(
       await Bun.sleep(20);
     await act(a, { action: "tabs", index: 0 });
     let trees = -1;
+    // A tab that comes to the front and leaves again, at every try, lends the read neither its address nor its title.
+    const v = tap(a, async (method, _code, pass) => {
+      const out = await pass();
+      if (method === "Runtime.releaseObjectGroup") {
+        await v.run("location.hash += 1");
+        s.active = 1;
+        trees = 0;
+      } else if (method === "Page.getFrameTree" && ++trees === 2) s.active = 0;
+      return out;
+    });
+    const own = await act(a, { action: "read" });
+    expect([own.url.split("#")[0], own.title]).toEqual([sites.https("site.test", "/One"), "One"]);
+    v.off();
+    trees = -1;
     const t = tap(a, async (method, _code, pass) => {
       const out = await pass();
       if (method === "Runtime.releaseObjectGroup" && trees < 0) trees = 0;

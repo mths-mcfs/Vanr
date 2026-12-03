@@ -80,6 +80,7 @@ const FRAME_TIMEOUT_MS = 2000;
 const FRAMES_TIMEOUT_MS = 5000;
 const FRAME_SCROLL_TRIES = 10;
 const READ_TRIES = 3;
+const ADDRESS = "({ url: location.href, title: document.title })";
 
 interface Page {
   targetId: string;
@@ -1179,10 +1180,10 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   private async info(s: Session): Promise<BrowserActResult> {
-    const r = await this.eval<{ url: string; title: string }>(
-      s,
-      "({ url: location.href, title: document.title })",
-    ).catch(() => ({ url: this.page(s).url, title: this.page(s).title }));
+    const r = await this.eval<{ url: string; title: string }>(s, ADDRESS).catch(() => ({
+      url: this.page(s).url,
+      title: this.page(s).title,
+    }));
     const p = this.page(s);
     p.url = r.url;
     p.title = r.title;
@@ -1211,7 +1212,8 @@ export class CdpBrowser implements BrowserDriver {
         const read = async () => ({
           text: await this.eval<string>(s, READ_SCRIPT, root.doc),
           ...(await this.elements(s, root)),
-          info: (await this.here(s)).info,
+          // From the document itself: another tab may be the active one by now.
+          info: { ...info, ...(await this.eval<{ url: string; title: string }>(s, ADDRESS, root.doc)) },
         });
         const got = await read().catch(async (err) => {
           // A navigation takes the document's context with it: the next try reads the new one.
