@@ -258,6 +258,9 @@ describe("proposed changes in the live text", () => {
         ["> > ~~~\n> >  ana\n> > tail\n> > ~~~", "\n> > tail", "\n> > tall", " ana\nta<i>l"],
         ["- ```ana\n  ana\n    tail\n  ```", "\n  ana", "\n  axa", "a<n>a\n  tail"],
         [">     ana\n>     tail", "tail", "tall", "ana\nta<i>l"],
+        // Nor in a code among words, which may go on in the next line.
+        ["Run `go on\nana now` and ana.", "\nana", "\naxa", "Run go on\na<n>a now and ana."],
+        ["> Run `go on\n> ana now` and ana.", "\n> ana", "\n> axa", "Run go on\na<n>a now and ana."],
       ] as const)
         expect([page, await struck(page, oldStr, newStr, edited)]).toEqual([page, shown]);
   });

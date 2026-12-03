@@ -96,31 +96,24 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
     [at, to] = [piece.end, piece.to];
   }
   if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
-  if (md.type === "code") {
-    // Each line of it ends one of the Markdown, after what a quote, an item or an indent puts before it. The
-    // first is the one after the fence, which may name the same.
-    const fenced = /^(```|~~~)/.test(body.slice(start, start + 3));
+  if (md.type === "code" || md.type === "inlineCode") {
+    // Each of its lines comes after what a quote, an item or an indent puts before it, and one of a block ends
+    // the Markdown's. A block's first is the one after the fence, which may name the same.
+    const block = md.type === "code";
+    const fenced = block && /^(```|~~~)/.test(body.slice(start, start + 3));
     let [till, place] = [Math.max(fenced ? body.indexOf("\n", start) : -1, start - 1), to];
     for (const [n, line] of raw.split("\n").entries()) {
       if (n > 0) children.push({ start: till, end: till + 1, from: place, to: ++place, children: [] });
       const next = body.indexOf("\n", till + 1);
-      till = next === -1 ? body.length : next;
-      const ends = endsOf(line, body, till - line.length);
-      if (ends === null) {
+      const inside = block ? (next === -1 ? body.length : next) - line.length : body.indexOf(line, till + 1);
+      const ends = inside === -1 ? null : endsOf(line, body, inside);
+      till = inside + line.length;
+      if (ends === null || till > end) {
         children.length = 0;
         break;
       }
-      const piece = { start: till - line.length, end: till, from: place, to: place + line.length };
-      children.push({ ...piece, children: [], ends });
-      place = piece.to;
-    }
-    to += raw.length;
-  } else if (md.type === "inlineCode") {
-    const inside = body.indexOf(raw, start);
-    const till = inside + raw.length;
-    if (inside !== -1 && till <= end) {
-      const ends = endsOf(raw, body, inside) ?? undefined;
-      children.push({ start: inside, end: till, from: to, to: to + raw.length, children: [], ends });
+      children.push({ start: inside, end: till, from: place, to: place + line.length, children: [], ends });
+      place += line.length;
     }
     to += raw.length;
   } else if (md.children === undefined && node === null) to += text ? raw.length : 1;

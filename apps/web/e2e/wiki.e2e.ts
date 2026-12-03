@@ -626,7 +626,8 @@ for (const colorScheme of ["light", "dark"] as const)
 const standsOut = async (shape: SVGGeometryElement, by: "stroke" | "fill") => {
   const style = getComputedStyle(shape);
   const color = style[by];
-  const painted = by === "fill" || Number.parseFloat(style.strokeWidth) > 0;
+  const drawn = by === "fill" || Number.parseFloat(style.strokeWidth) > 0;
+  const painted = drawn && style.visibility === "visible";
   const svg = shape.ownerSVGElement;
   let solid = Number(style[`${by}Opacity`]) === 1;
   // What a group is drawn with, all in it is.
@@ -751,8 +752,10 @@ test("a proposal on a passage someone rewrites is by the page alone, never by an
     ["Pack.", "Backspace", "Prepare.", ["Pack.", "Note.", "Wash. Use cold water.", "Prepare.", "The end."]],
   ] as const) {
     const paragraph = theirs.locator(":scope > p").filter({ hasText: new RegExp(`^${block}$`) });
-    await paragraph.last().click({ clickCount: key === "Backspace" ? 3 : 1 });
-    if (key === "Enter") await second.keyboard.press("End");
+    await paragraph.last().click();
+    await second.keyboard.press("End");
+    // All of its text, and not the start of the next one, as three clicks may take.
+    if (key === "Backspace") await second.keyboard.press("Shift+Home");
     await second.keyboard.press(key);
     await second.keyboard.type(typed);
     for (const [n, text] of all.entries())
@@ -866,7 +869,9 @@ for (const { what, blocks, oldStr, newStr, opens, steps } of [
       if (key === "Backspace")
         for (const each of does) {
           // All of its text, and then the empty block.
-          await named(each).click({ clickCount: 3 });
+          await named(each).click();
+          await second.keyboard.press("End");
+          await second.keyboard.press("Shift+Home");
           await second.keyboard.press(key);
           await second.keyboard.press(key);
         }
