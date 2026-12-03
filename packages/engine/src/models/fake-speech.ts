@@ -50,6 +50,7 @@ const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, det
   read_debate: ["read the debate", "Read the debate"],
   post_in_debate: ["write in the debate", "Wrote in the debate", "body"],
   execute_code: ["run the command", "Ran the command", "="],
+  code_eval: ["evaluate the code", "Evaluated the code", "="],
   read_file: ["read the file", "Read the file", "path"],
   write_file: ["write the file", "Wrote the file", "path"],
   list_files: ["list the folder", "Listed the folder", "path"],

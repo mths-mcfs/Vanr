@@ -19,6 +19,8 @@ export const RUNNER_PROTOCOL = 2;
 export const BROWSER_GUARD_FEATURE = "browser.guard.1";
 /** Runner that turns a job's `deny` into Claude Code's disallowed tools. One without it gets no job with `deny`. */
 export const JOB_DENY_FEATURE = "job.deny.1";
+/** Runner with the isolated JavaScript evaluator (`code.eval`). One without it gets no `code.eval`. */
+export const CODE_EVAL_FEATURE = "code.eval.1";
 export const HEARTBEAT_MS = 25_000;
 /** Cap on in-flight requests per runner; the rest waits for a slot on the server. */
 export const MAX_INFLIGHT = 8;
@@ -344,6 +346,11 @@ export const opArgs = {
       .object({ cols: z.number().int().min(20).max(400), rows: z.number().int().min(5).max(200) })
       .optional(),
   }),
+  /** JavaScript with no access to the environment, under the `commands` tool. */
+  "code.eval": z.object({
+    code: z.string().min(1).max(100_000),
+    timeoutSeconds: z.number().int().min(1).max(30).default(10),
+  }),
   read: z.object({
     path: z.string().min(1).max(1024),
     maxBytes: z.number().int().min(1).max(5_000_000).optional(),
@@ -489,6 +496,17 @@ export interface ExecResult {
   durationMs: number;
   /** Hosts the sandbox proxy blocked during the command. */
   blocked: string[];
+}
+
+export interface CodeEvalResult {
+  /** What the code wrote to the console. */
+  output: string;
+  /** Value of the last expression (of the promise, when it is one); null when the code failed or was stopped. */
+  result: string | null;
+  error: string | null;
+  truncated: boolean;
+  timedOut: boolean;
+  durationMs: number;
 }
 
 export interface ReadResult {

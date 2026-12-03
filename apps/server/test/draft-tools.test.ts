@@ -142,6 +142,8 @@ describe("runner tools in a private draft", () => {
       expect(
         await server.deps.db.select().from(networkRequests).where(eq(networkRequests.agentId, t.lia.id)),
       ).toEqual([]);
+      // Caio's draft stays off Ana's computer: the code alone would carry what he wrote.
+      expect((await t.ask("code_eval", { code: "'Carla leaves'" }, draft)).result).toBe(DRAFT_REFUSAL);
       expect([...secret.cards, ...turn.cards, ...blocked.cards]).toEqual([]);
 
       // Outside a draft the same blocked command opens a request with its card.

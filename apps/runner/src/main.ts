@@ -2,6 +2,7 @@
 // Runner CLI. It becomes a single file (`bun build --target=node`) that runs on Node 22+ or on Bun.
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { isMainThread } from "node:worker_threads";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 import { rejectedFolder } from "./access";
@@ -245,7 +246,8 @@ export async function main(argv: string[]): Promise<number> {
   }
 }
 
-if (import.meta.main || process.argv[1]?.endsWith(".mjs")) {
+// In the bundle, the worker of `code.eval` loads this file too.
+if (isMainThread && (import.meta.main || process.argv[1]?.endsWith(".mjs"))) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (err) => {
