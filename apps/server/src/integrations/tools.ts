@@ -180,8 +180,8 @@ function toolDescription(conn: Pick<ConnectionRow, "label">, tool: ConnectionRow
   const text = `[${conn.label}] ${tool.description || tool.label || tool.name}`;
   // A stop between them: two names in a row aren't a sentence.
   const read = [text, ...schemaTexts(tool.inputSchema)].join(" .\n");
-  const notice = injectionNotice("tool description", read) || (read.length > SCAN_MAX ? PARTLY_CHECKED : "");
-  return (notice ? `${notice} ${text}` : text).slice(0, 1024);
+  const notices = [injectionNotice("tool description", read), read.length > SCAN_MAX && PARTLY_CHECKED];
+  return [...notices, text].filter(Boolean).join(" ").slice(0, 1024);
 }
 
 /** The connection's credential as the audit and the card show it (seam 7). */
