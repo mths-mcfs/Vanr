@@ -100,7 +100,7 @@ export interface CompleteInput {
   sourceChannelId?: string | null;
   /** The call's time limit (default 15 min). */
   timeoutMs?: number;
-  /** Another model than the agent's (the approvals reviewer uses Haiku). */
+  /** Claude model of a product call, in place of the agent's; another provider answers it with its utility model. */
   model?: string;
   /** The channel the spend belongs to: it goes into the ledger and into the channel's cap. */
   channelId?: string | null;

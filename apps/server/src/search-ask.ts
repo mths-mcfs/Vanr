@@ -3,6 +3,7 @@
 // tool at all: retrieved text is data and has no way out of here (EchoLeak). The cost goes into the ledger
 // as `search`, paid by the workspace's key or the platform's, on the workspace's month budget.
 import type { AskAnswer, AskSource } from "@vanr/contract";
+import { utilityModel } from "@vanr/engine/models/catalog";
 import type { ModelContent, ModelProvider, Usage } from "@vanr/engine/models/types";
 import { emptyUsage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
@@ -68,6 +69,7 @@ export async function askSources(deps: AppDeps, me: WorkspaceMember, q: string):
   const test = (await deps.testModelFor(me.workspaceId))({ credentialId: null, harnessKind: "model" });
   if (!hits.length) return { blocks: [], sources, testModel: test };
   const provider = providerOrFail(lookup);
+  const model = utilityModel(provider.kind, ASK_MODEL);
 
   const content: ModelContent[] = [
     ...hits.map((h) => ({
@@ -85,7 +87,8 @@ export async function askSources(deps: AppDeps, me: WorkspaceMember, q: string):
       workspaceId: me.workspaceId,
       userId: me.userId,
       source: "search",
-      model: ASK_MODEL,
+      model,
+      provider,
       promptBytes: utf8Bytes(SYSTEM) + utf8Bytes(JSON.stringify(content)),
       maxTokens: ASK_MAX_TOKENS,
       test,
@@ -95,7 +98,7 @@ export async function askSources(deps: AppDeps, me: WorkspaceMember, q: string):
       let value: ModelContent[] = [];
       const signal = AbortSignal.timeout(60_000);
       for await (const ev of provider.stream({
-        model: ASK_MODEL,
+        model,
         system: SYSTEM,
         messages: [{ role: "user", content }],
         tools: [],

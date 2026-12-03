@@ -1,7 +1,8 @@
 // The agent's browser on the environment's Chrome/Chromium, through the DevTools protocol (CDP).
 // Each agent has its own headless Chrome, with a persistent profile in the runner folder (the login
-// the person did through the browser request keeps working). The page elements get numbers in
-// `read`; the actions take that number or a CSS selector.
+// the person did through the browser request keeps working). The elements get numbers in `read`: the page's,
+// with its open shadow roots, and those of the iframes the agent may read. The actions take that number or a
+// CSS selector of the page.
 import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
 import {
@@ -32,12 +33,16 @@ import { FrameGate } from "./frame-gate";
 import { type NetBlock, type NetGuard, startNetGuard } from "./net-guard";
 import { readableFile } from "./ops";
 import {
+  CONTROL_ROLES,
   DESCRIBE_FN,
   FRAME_TAGS,
   fingerprintOf,
+  GETS_CLICK_FN,
   KEYS,
+  LINK_FN,
+  LIST_FN,
   READ_SCRIPT,
-  selectorOf,
+  SLOTTED_FN,
   TYPE_SECRET_FN,
   WORLD,
 } from "./page-scripts";
@@ -69,6 +74,14 @@ const virtualKey = (key: string): number | undefined =>
 /** An action that does not come back (a page in a loop, a dialog nobody answered) releases the browser after this. */
 const OP_TIMEOUT_MS = 55_000;
 const LAUNCH_TIMEOUT_MS = 20_000;
+const SETTLE_TRY_MS = 1000;
+const ELEMENTS_MAX = 300;
+/** A frame of another process that does not answer is left out, instead of holding the page's read or click. */
+const FRAME_TIMEOUT_MS = 2000;
+const FRAMES_TIMEOUT_MS = 5000;
+const FRAME_SCROLL_TRIES = 10;
+const READ_TRIES = 3;
+const ADDRESS = "({ url: location.href, title: document.title })";
 
 interface Page {
   targetId: string;
@@ -84,6 +97,90 @@ interface Frame {
   targetId: string;
   /** Tab: the main frame has the target id. Iframe: everything in it is a subframe. */
   kind: "page" | "iframe";
+}
+
+interface FrameTree {
+  frame: { id: string; parentId?: string; loaderId: string; url: string; urlFragment?: string };
+  childFrames?: FrameTree[];
+}
+
+const urlOf = ({ url, urlFragment = "" }: FrameTree["frame"]) => url + urlFragment;
+
+/** Chrome's answer about a tab or a frame that closed, or moved on, with the command on the way. */
+const ifClosed = (err: unknown) => {
+  const gone = /^(Session with given id not found|Inspected target navigated or closed)/;
+  if (err instanceof Error && gone.test(err.message)) return null;
+  throw err;
+};
+
+/** A document, by its frame and the CDP session that reaches it. */
+interface At {
+  sessionId: string;
+  frameId: string;
+}
+
+/** A document of the active tab the agent may read: the page or, with `parent`, an iframe under its own origin's rule. */
+interface Doc extends At {
+  loaderId: string;
+  /** Where the frame is; `url` is whose rule applies, with the frame's own fragment (a srcdoc has its parent's). */
+  address: string;
+  url: string;
+  site: SiteVerdict;
+  parent: Doc | null;
+}
+
+/**
+ * An element the last `read` numbered. Chrome repeats node ids from one process to another, so the id only holds
+ * with the document it came from.
+ */
+interface Ref extends At {
+  loaderId: string;
+  backendNodeId: number;
+}
+
+/** A result with the numbers it gives; they only count once the agent gets the result. */
+type Read = BrowserActResult & { refs?: Ref[] };
+
+/** The element of an action, in the runner's isolated world of its document. */
+interface Target {
+  doc: Doc;
+  objectId: string;
+}
+
+/** The tab's own document, around an iframe's. */
+const rootOf = (doc: Doc): Doc => (doc.parent ? rootOf(doc.parent) : doc);
+
+/** How many documents up a srcdoc or blank iframe inherits its address from, all of its own origin. */
+const inherits = (doc?: Doc): number =>
+  doc?.parent && /^about:/i.test(doc.address) ? 1 + inherits(doc.parent) : 0;
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+/** A click point: in the element's document, in the viewport its session draws, and in the tab, where the mouse goes. */
+interface Spot {
+  own: Point;
+  drawn: Point;
+  tab: Point;
+  /** The frames of other processes the mouse goes through: each must be what is at the point, in its parent. */
+  through: { doc: Doc; point: Point; owner: number }[];
+}
+
+interface Root {
+  doc: Doc;
+  tree: FrameTree;
+}
+
+interface AxNode {
+  nodeId: string;
+  ignored: boolean;
+  ignoredReasons?: { name: string }[];
+  role?: { value?: unknown };
+  properties?: { name: string; value: { value?: unknown } }[];
+  childIds?: string[];
+  backendDOMNodeId?: number;
 }
 
 interface StreamFrame {
@@ -109,6 +206,7 @@ interface PendingDialog {
 }
 
 let dialogSeq = 0;
+let readSeq = 0;
 
 interface Session {
   agent: AgentRef;
@@ -131,6 +229,8 @@ interface Session {
   op: BrowserPolicy | null;
   guard: NetGuard;
   frames: Map<string, Frame>;
+  /** What the last `read` numbered, in order: element 1 is the first. */
+  refs: Ref[];
   /** What was blocked since the last answer to the agent (including between one action and the next). */
   blocked: BlockedLoad[];
   /** Dialogs the page opened since the last answer to the agent. */
@@ -160,6 +260,7 @@ const ACTING = new Set([
   "Runtime.evaluate",
   "Runtime.callFunctionOn",
   "Target.activateTarget",
+  "Page.bringToFront",
   "Target.createTarget",
 ]);
 
@@ -317,6 +418,25 @@ const hostOf = (url: string) => {
 };
 
 type InspectAction = OpArgs<"browser.inspect">["action"];
+type Action = OpArgs<"browser.act">["action"];
+
+/** Actions on an element; the others act on the page or on the focus. */
+const ON_ELEMENT: ReadonlySet<Action> = new Set([
+  "click",
+  "fill",
+  "type_secret",
+  "select",
+  "check",
+  "upload",
+]);
+/** What the agent does inside an iframe. Text, files and secrets only go to the page itself. */
+const IN_FRAME: ReadonlySet<Action> = new Set(["click", "select", "check"]);
+const FRAME_LIMIT =
+  "Inside an embedded frame you can only click, check and select. Open the frame's page with browser_navigate to do the rest.";
+const REF = /^@?(\d+)$/;
+
+const missing = (selector: string | undefined) =>
+  new RunnerError("not_found", `No element ${selector} on the page; call browser_read again`);
 
 const targetInfo = z.object({ targetId: z.string(), type: z.string(), url: z.string(), title: z.string() });
 const maybeString = z.string().optional().catch(undefined);
@@ -472,14 +592,16 @@ export class CdpBrowser implements BrowserDriver {
               s.op = null;
             }
           };
-          const r = await underSignal(
+          const { refs, ...r } = await underSignal<Read>(
             s,
             signal,
             this.page(s).sessionId,
             work,
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
-          return await this.forAgent(s, await this.withEvidence(s, r));
+          const out = await this.forAgent(s, await this.withEvidence(s, r));
+          if (refs && !signal?.aborted) s.refs = refs;
+          return out;
         });
         s.lock = run.catch(() => {});
         return run;
@@ -654,6 +776,7 @@ export class CdpBrowser implements BrowserDriver {
         op: null,
         guard,
         frames: new Map(),
+        refs: [],
         blocked: [],
         dialogs: [],
         asking: [],
@@ -777,8 +900,8 @@ export class CdpBrowser implements BrowserDriver {
     const main = frame?.kind === "page" && params.frameId === frame.targetId;
     const shown = main && s.pages.some((p) => p.sessionId === sessionId && p.shown);
     const site = siteAccess(policyOf(s), url);
-    // An iframe of a site outside the list loads (the agent does not act inside it); sensitive, private network and
-    // an odd scheme, not even in an iframe.
+    // An iframe of a site outside the list loads (the agent neither reads it nor acts inside it); sensitive,
+    // private network and an odd scheme, not even in an iframe.
     const block = site.kind === "blocked" && (main || site.reason !== "not_allowed");
     if (block)
       this.noteBlocked(s, { url, reason: site.reason, ...(site.category ? { detail: site.category } : {}) });
@@ -966,9 +1089,12 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  private page(s: Session): Page {
+  /** The active tab; with a session, it must still be that one. */
+  private page(s: Session, sessionId?: string): Page {
     const p = s.pages[s.active] ?? s.pages[0];
     if (!p) throw new RunnerError("browser_not_running", "The browser has no page open");
+    if (sessionId && p.sessionId !== sessionId)
+      throw new RunnerError("page_changed", "Another tab came to the front; nothing more was done");
     return p;
   }
 
@@ -1004,30 +1130,30 @@ export class CdpBrowser implements BrowserDriver {
 
   // ---- page ----
 
+  /** The active tab's own document. */
+  private top(s: Session, page = this.page(s)): At {
+    return { sessionId: page.sessionId, frameId: page.targetId };
+  }
+
   /**
-   * Context of the isolated world in the tab's current document. The runner's scripts run there: the page does not
+   * Context of the isolated world in the frame's current document. The runner's scripts run there: the page does not
    * swap `querySelector` or `getBoundingClientRect` to divert a click, nor read what goes through there.
    */
-  private async world(s: Session, page = this.page(s)): Promise<number> {
+  private async world(s: Session, at: At = this.top(s)): Promise<number> {
     const { executionContextId } = await s.cdp.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld",
-      { frameId: page.targetId, worldName: WORLD },
-      page.sessionId,
+      { frameId: at.frameId, worldName: WORLD },
+      at.sessionId,
     );
     return executionContextId;
   }
 
-  private async eval<T>(s: Session, expression: string): Promise<T> {
-    const page = this.page(s);
-    const contextId = await this.world(s, page);
+  private async eval<T>(s: Session, expression: string, at: At = this.top(s)): Promise<T> {
+    const contextId = await this.world(s, at);
     const r = await s.cdp.send<{
       result: { value?: unknown };
       exceptionDetails?: { text: string; exception?: { description?: string } };
-    }>(
-      "Runtime.evaluate",
-      { expression, contextId, returnByValue: true, awaitPromise: true },
-      page.sessionId,
-    );
+    }>("Runtime.evaluate", { expression, contextId, returnByValue: true, awaitPromise: true }, at.sessionId);
     if (r.exceptionDetails)
       throw new RunnerError(
         "bad_request",
@@ -1036,19 +1162,26 @@ export class CdpBrowser implements BrowserDriver {
     return r.result.value as T;
   }
 
-  /** A function with arguments by value: what goes in the arguments does not enter the script text. */
-  private async call<T>(s: Session, fn: string, args: unknown[]): Promise<T> {
-    const page = this.page(s);
-    const executionContextId = await this.world(s, page);
+  /**
+   * A function on an element (`on`) or on the document, with arguments by value or by object: what goes in the
+   * arguments does not enter the script text.
+   */
+  private async call<T>(
+    s: Session,
+    at: At,
+    on: string | null,
+    fn: string,
+    args: ({ value: unknown } | { objectId: string })[] = [],
+  ): Promise<T> {
     const r = await s.cdp.send<{ result: { value?: unknown }; exceptionDetails?: { text: string } }>(
       "Runtime.callFunctionOn",
       {
         functionDeclaration: fn,
-        executionContextId,
-        arguments: args.map((value) => ({ value })),
+        ...(on ? { objectId: on } : { executionContextId: await this.world(s, at) }),
+        arguments: args,
         returnByValue: true,
       },
-      page.sessionId,
+      at.sessionId,
     );
     if (r.exceptionDetails) throw new RunnerError("bad_request", "The page did not accept the action");
     return r.result.value as T;
@@ -1057,18 +1190,17 @@ export class CdpBrowser implements BrowserDriver {
   private async settle(s: Session, ms = 10_000) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
-      const state = await this.eval<string>(s, "document.readyState").catch(() => "loading");
+      // Chrome loses the answer now and then while the page's iframes change process: ask again.
+      const state = await within(this.eval<string>(s, "document.readyState"), SETTLE_TRY_MS).catch(
+        () => null,
+      );
       if (state === "complete") return;
       await sleep(100);
     }
   }
 
-  private async info(s: Session): Promise<BrowserActResult> {
-    const r = await this.eval<{ url: string; title: string }>(
-      s,
-      "({ url: location.href, title: document.title })",
-    ).catch(() => ({ url: this.page(s).url, title: this.page(s).title }));
-    const p = this.page(s);
+  private async info(s: Session, p = this.page(s)): Promise<BrowserActResult> {
+    const r = await this.eval<{ url: string; title: string }>(s, ADDRESS, this.top(s, p)).catch(() => p);
     p.url = r.url;
     p.title = r.title;
     return { ok: true, url: r.url, title: r.title };
@@ -1082,15 +1214,281 @@ export class CdpBrowser implements BrowserDriver {
     return { info, site };
   }
 
-  /** The page text only if the agent may read there. */
-  private async readable(s: Session): Promise<BrowserActResult> {
-    const { info, site } = await this.here(s);
-    if (site.kind === "blocked")
-      return { ...info, text: blockMessage(site.reason, hostOf(info.url), site.category) };
-    return { ...info, text: await this.eval<string>(s, READ_SCRIPT) };
+  /**
+   * The page text only if the agent may read there. Address, title, text and numbers are of one document, at one
+   * address; a page that never stops changing its address is given with the last one.
+   */
+  private async readable(s: Session): Promise<Read> {
+    for (let i = 0; i < READ_TRIES; i++) {
+      const root = await this.root(s, policyOf(s)).catch(ifClosed);
+      const { info, site } = await this.here(s);
+      if (site.kind === "blocked")
+        return { ...info, text: blockMessage(site.reason, hostOf(info.url), site.category) };
+      if (root && root.doc.site.kind !== "blocked") {
+        const read = async () => ({
+          text: await this.eval<string>(s, READ_SCRIPT, root.doc),
+          ...(await this.elements(s, root)),
+          // From the document itself: another tab may be the active one by now.
+          info: { ...info, ...(await this.eval<{ url: string; title: string }>(s, ADDRESS, root.doc)) },
+        });
+        const got = await read().catch(async (err) => {
+          // A navigation takes the document's context with it: the next try reads the new one.
+          if (err instanceof RunnerError || (await this.still(s, root.doc))) throw err;
+          return null;
+        });
+        const frame = got && (await this.still(s, root.doc));
+        const same = frame && urlOf(frame) === root.doc.url && got.info.url === info.url;
+        if (got && frame && (same || i === READ_TRIES - 1) && this.top(s).sessionId === root.doc.sessionId) {
+          const { text, refs, lines } = got;
+          return {
+            ...got.info,
+            text: text + (lines.length ? `\n\nElements:\n${lines.join("\n")}` : ""),
+            refs,
+          };
+        }
+      }
+      await this.settle(s);
+    }
+    throw new RunnerError(
+      "page_changed",
+      "The page kept changing while it was read; call browser_read again",
+    );
   }
 
-  private async open(s: Session, url: string): Promise<BrowserActResult> {
+  // ---- documents and elements ----
+
+  /**
+   * The documents the agent may read in the active tab: the page first, then the iframes, each under its own
+   * origin's rule and only inside a document that passed. An iframe the rule blocks, one whose origin is not
+   * known (a data: URL, a sandboxed frame, an error page) and everything inside them stay out of what the
+   * agent sees and of what it acts on.
+   */
+  private async *docs(s: Session, policy: BrowserPolicy, root: Root, end: number): AsyncGenerator<Doc> {
+    if (root.doc.site.kind === "blocked") return;
+    yield root.doc;
+    const left = () => Math.min(FRAME_TIMEOUT_MS, end - Date.now());
+    const remote = (
+      await Promise.all(
+        [...s.frames]
+          .filter(([, f]) => f.kind === "iframe")
+          .map(([sessionId]) =>
+            within(
+              this.tree(s, sessionId).then((t) => ({ sessionId, tree: t })),
+              left(),
+            ).catch(() => undefined),
+          ),
+      )
+    ).filter((r) => r !== undefined);
+    const queue = [root];
+    for (const { doc: parent, tree } of queue)
+      for (const kid of [
+        ...(tree.childFrames ?? []).map((t) => ({ sessionId: parent.sessionId, tree: t })),
+        ...remote.filter((r) => r.tree.frame.parentId === parent.frameId),
+      ]) {
+        if (Date.now() >= end) return;
+        const { id: frameId, loaderId } = kid.tree.frame;
+        const at = { sessionId: kid.sessionId, frameId };
+        const address = urlOf(kid.tree.frame);
+        const url = await within(this.originUrl(s, at, address, parent), left()).catch(() => undefined);
+        const site = url ? siteAccess(policy, url) : null;
+        if (!url || !site || site.kind === "blocked") continue;
+        const doc: Doc = { ...at, loaderId, address, url, site, parent };
+        yield doc;
+        queue.push({ doc, tree: kid.tree });
+      }
+  }
+
+  /** The active tab's own document, with its frames. */
+  private async root(s: Session, policy: BrowserPolicy): Promise<Root> {
+    const top = this.top(s);
+    const tree = await this.tree(s, top.sessionId);
+    const url = urlOf(tree.frame);
+    const { loaderId } = tree.frame;
+    return {
+      doc: { ...top, loaderId, address: url, url, site: siteAccess(policy, url), parent: null },
+      tree,
+    };
+  }
+
+  private async tree(s: Session, sessionId: string): Promise<FrameTree> {
+    return (await s.cdp.send<{ frameTree: FrameTree }>("Page.getFrameTree", {}, sessionId)).frameTree;
+  }
+
+  /** The frame still shows the document the rule was checked on: what was taken from it since is that document's. */
+  private async still(s: Session, doc: Doc): Promise<FrameTree["frame"] | null> {
+    const tree = await this.tree(s, doc.sessionId).catch(ifClosed);
+    const frames = tree ? [tree] : [];
+    for (const { frame, childFrames } of frames) {
+      if (frame.id === doc.frameId) return frame.loaderId === doc.loaderId ? frame : null;
+      frames.push(...(childFrames ?? []));
+    }
+    return null;
+  }
+
+  /** The element is still in the document it was taken from; in a frame, its `url` still holds too. */
+  private async alive(s: Session, t: Target): Promise<boolean> {
+    const here = "function () { return this.isConnected && this.ownerDocument === document; }";
+    if (!(await this.call<boolean>(s, t.doc, t.objectId, here).catch(() => false))) return false;
+    for (let doc: Doc | null = t.doc; doc; doc = /^about:/i.test(doc.address) ? doc.parent : null) {
+      const frame = await this.still(s, doc);
+      if (!frame || (t.doc.parent && urlOf(frame) !== doc.address)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * The URL whose rule applies to an iframe: its own or, for a srcdoc or blank one of the same origin, the parent's
+   * with the iframe's fragment after it.
+   */
+  private async originUrl(s: Session, at: At, url: string, parent: Doc): Promise<string | undefined> {
+    const http = /^https?:/i.test(url);
+    if (!http && !/^about:(srcdoc|blank)/i.test(url)) return undefined;
+    const origin = await this.eval<string>(s, "self.origin", at);
+    if (http) return origin === new URL(url).origin ? url : undefined;
+    return origin !== "null" && origin === (await this.eval<string>(s, "self.origin", parent))
+      ? parent.url + url.replace(/^[^#]*/, "")
+      : undefined;
+  }
+
+  /** Numbers what the agent can use, document by document, and keeps where each number is. */
+  private async elements(s: Session, root: Root): Promise<{ refs: Ref[]; lines: string[] }> {
+    const refs: Ref[] = [];
+    const lines: string[] = [];
+    const end = Date.now() + FRAMES_TIMEOUT_MS;
+    for await (const doc of this.docs(s, policyOf(s), root, end)) {
+      const left = ELEMENTS_MAX - refs.length;
+      if (left <= 0 || (doc.parent && Date.now() >= end)) break;
+      const found = doc.parent
+        ? await within(this.controls(s, doc, left), Math.min(FRAME_TIMEOUT_MS, end - Date.now())).catch(
+            () => [],
+          )
+        : await this.controls(s, doc, left);
+      if (!found?.length) continue;
+      if (doc.parent) lines.push(`In the embedded frame ${new URL(doc.url).origin}:`);
+      for (const { backendNodeId, line } of found) {
+        const { sessionId, frameId, loaderId } = doc;
+        refs.push({ sessionId, frameId, loaderId, backendNodeId });
+        lines.push(`[${refs.length}] ${line}`);
+      }
+    }
+    return { refs, lines };
+  }
+
+  /**
+   * The controls of one document, in page order, from the accessibility tree: it goes through shadow roots and knows
+   * the role of what is not a native control. Only the role and the node come from it (`LIST_FN` says why).
+   */
+  private async controls(
+    s: Session,
+    doc: Doc,
+    max: number,
+  ): Promise<{ backendNodeId: number; line: string }[]> {
+    const { nodes } = await s.cdp.send<{ nodes: AxNode[] }>(
+      "Accessibility.getFullAXTree",
+      { frameId: doc.frameId },
+      doc.sessionId,
+    );
+    const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+    const candidates: { backendNodeId: number; role: string }[] = [];
+    const stack = nodes.slice(0, 1);
+    for (let n = stack.pop(); n; n = stack.pop()) {
+      for (const id of (n.childIds ?? []).toReversed()) {
+        const child = byId.get(id);
+        if (child) stack.push(child);
+      }
+      const role = String(n.role?.value ?? "");
+      const control = !n.ignored && CONTROL_ROLES.has(role);
+      // A page that hides from screen readers what it shows still shows it.
+      const maybe =
+        n.properties?.some((p) => p.name === "focusable" && p.value.value === true) ||
+        n.ignoredReasons?.some((r) => r.name.startsWith("ariaHidden"));
+      if (n.backendDOMNodeId && (control || maybe))
+        candidates.push({ backendNodeId: n.backendDOMNodeId, role: control ? role : "" });
+    }
+    const out: { backendNodeId: number; line: string }[] = [];
+    const executionContextId = await this.world(s, doc);
+    // Its own: a frame that ran out of time still releases its group, while another frame uses the next one.
+    const objectGroup = `vanr-read-${++readSeq}`;
+    try {
+      for (let i = 0; i < candidates.length && out.length < max; i += ELEMENTS_MAX) {
+        const batch = (
+          await Promise.all(
+            candidates.slice(i, i + ELEMENTS_MAX).map(async (c) => {
+              const objectId = await this.resolve(s, doc, c.backendNodeId, {
+                executionContextId,
+                objectGroup,
+              });
+              return objectId ? { ...c, objectId } : null;
+            }),
+          )
+        ).filter((c) => c !== null);
+        const lines = await this.call<(string | null)[]>(s, doc, null, LIST_FN, [
+          { value: batch.map((c) => c.role) },
+          ...batch.map((c) => ({ objectId: c.objectId })),
+        ]);
+        for (const [j, { backendNodeId }] of batch.entries()) {
+          const line = lines[j];
+          if (line && out.length < max) out.push({ backendNodeId, line });
+        }
+      }
+    } finally {
+      await s.cdp.send("Runtime.releaseObjectGroup", { objectGroup }, doc.sessionId).catch(() => {});
+    }
+    return (await this.still(s, doc)) ? out : [];
+  }
+
+  /** The node in the document's isolated world; none if it left the document or is of another one. */
+  private async resolve(
+    s: Session,
+    at: At,
+    backendNodeId: number,
+    how: { executionContextId: number; objectGroup?: string },
+  ): Promise<string | undefined> {
+    const r = await s.cdp
+      .send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, ...how }, at.sessionId)
+      .catch(() => null);
+    return r?.object.objectId;
+  }
+
+  /**
+   * The element the agent named: a number of the last `read`, in the same document as then and only while the rule
+   * still lets the agent read it, or a CSS selector of the page.
+   */
+  private async locate(s: Session, selector: string, policy = policyOf(s)): Promise<Target | null> {
+    const root = await this.root(s, policy);
+    const ref = REF.exec(selector.trim());
+    if (ref) {
+      const at = s.refs[Number(ref[1]) - 1];
+      if (!at) return null;
+      for await (const doc of this.docs(s, policy, root, Date.now() + FRAMES_TIMEOUT_MS)) {
+        if (doc.frameId !== at.frameId) continue;
+        if (doc.sessionId !== at.sessionId || doc.loaderId !== at.loaderId) return null;
+        const executionContextId = await this.world(s, doc);
+        const objectId = await this.resolve(s, doc, at.backendNodeId, { executionContextId });
+        return objectId && (await this.alive(s, { doc, objectId })) ? { doc, objectId } : null;
+      }
+      return null;
+    }
+    const r = await s.cdp.send<{
+      result: { objectId?: string };
+      exceptionDetails?: { text: string; exception?: { description?: string } };
+    }>(
+      "Runtime.evaluate",
+      {
+        expression: `document.querySelector(${JSON.stringify(selector)})`,
+        contextId: await this.world(s, root.doc),
+      },
+      root.doc.sessionId,
+    );
+    if (r.exceptionDetails)
+      throw new RunnerError(
+        "bad_request",
+        r.exceptionDetails.exception?.description ?? r.exceptionDetails.text,
+      );
+    return r.result.objectId ? { doc: root.doc, objectId: r.result.objectId } : null;
+  }
+
+  private async open(s: Session, url: string): Promise<Read> {
     if (!/^https?:\/\//i.test(url)) throw new RunnerError("bad_request", "Only http and https pages");
     const site = siteAccess(policyOf(s), url);
     if (site.kind === "blocked")
@@ -1132,57 +1530,100 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  private async center(s: Session, selector: string): Promise<{ x: number; y: number }> {
-    const sel = JSON.stringify(selectorOf(selector));
-    const pos = await this.eval<{ x: number; y: number; frame?: boolean } | null>(
+  /** Scrolls to the element and says where its center is, in its document. */
+  private async center(s: Session, t: Target): Promise<Point> {
+    const pos = await this.call<Point & { frame: boolean }>(
       s,
-      `(() => { const el = document.querySelector(${sel}); if (!el) return null;
-        el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect();
+      t.doc,
+      t.objectId,
+      `function () {
+        this.scrollIntoView({ block: 'center', inline: 'center' }); const r = this.getBoundingClientRect();
         const x = r.left + r.width / 2, y = r.top + r.height / 2;
-        const hit = document.elementFromPoint(x, y);
-        const frame = ${FRAME_TAGS}.test(el.tagName) || (!!hit && hit !== el && !el.contains(hit) && ${FRAME_TAGS}.test(hit.tagName));
-        return { x, y, frame }; })()`,
+        const hit = this.getRootNode().elementFromPoint(x, y);
+        const frame = ${FRAME_TAGS}.test(this.tagName) || (!!hit && hit !== this && !this.contains(hit) && ${FRAME_TAGS}.test(hit.tagName));
+        return { x, y, frame }; }`,
     );
-    if (!pos)
-      throw new RunnerError("not_found", `No element ${selector} on the page; call browser_read again`);
     if (pos.frame)
       throw new RunnerError(
         "not_allowed",
-        "That spot is inside an embedded frame from another page; you can only act on the page itself. Open the frame's page with browser_navigate if you need it.",
+        "That spot is inside an embedded frame; act on the numbered elements browser_read lists for it, or open the frame's page with browser_navigate.",
       );
-    return pos;
+    return { x: pos.x, y: pos.y };
   }
 
-  private async click(s: Session, selector: string, action: OpArgs<"browser.act">) {
+  /** Where the iframe's document starts in the viewport its parent's session draws, and the iframe element. */
+  private async inset(s: Session, doc: Doc, parent: Doc): Promise<Point & { owner: number }> {
+    const { backendNodeId: owner } = await s.cdp.send<{ backendNodeId: number }>(
+      "DOM.getFrameOwner",
+      { frameId: doc.frameId },
+      parent.sessionId,
+    );
+    const { model } = await s.cdp.send<{ model: { content: number[] } }>(
+      "DOM.getBoxModel",
+      { backendNodeId: owner },
+      parent.sessionId,
+    );
+    const size = await this.eval<{ w: number; h: number }>(s, "({ w: innerWidth, h: innerHeight })", doc);
+    const [x = 0, y = 0] = model.content;
+    const plain = [x, y, x + size.w, y, x + size.w, y + size.h, x, y + size.h];
+    // Scaled or turned, a point of the document is somewhere else on the screen: the click would hit another element.
+    if (!plain.every((v, i) => Math.abs(v - (model.content[i] ?? Number.NaN)) <= 1))
+      throw new RunnerError(
+        "not_allowed",
+        "That embedded frame is scaled or rotated; you cannot click in it.",
+      );
+    return { x, y, owner };
+  }
+
+  /**
+   * The element's click point, when it stands still: scrolling a frame of another process into view also scrolls its
+   * parent, a moment later.
+   */
+  private async spot(s: Session, t: Target): Promise<Spot> {
+    let spot = await this.measure(s, t);
+    for (let i = 0; spot.through.length; i++) {
+      if (i === FRAME_SCROLL_TRIES)
+        throw new RunnerError("page_changed", "The embedded frame keeps moving; nothing was clicked");
+      await sleep(50);
+      const next = await this.measure(s, t);
+      if (next.tab.x === spot.tab.x && next.tab.y === spot.tab.y) break;
+      spot = next;
+    }
+    return spot;
+  }
+
+  /** The element's click point now, through the frames around it. */
+  private async measure(s: Session, t: Target): Promise<Spot> {
+    const own = await this.center(s, t);
+    const spot: Spot = { own, drawn: own, tab: own, through: [] };
+    // A session places everything it draws in one viewport: after the element's own iframe, the point only moves
+    // again when it enters the viewport of another session.
+    for (let doc = t.doc; doc.parent; doc = doc.parent) {
+      const remote = doc.parent.sessionId !== doc.sessionId;
+      if (!remote && doc !== t.doc) continue;
+      const { x, y, owner } = await this.inset(s, doc, doc.parent);
+      spot.tab = { x: spot.tab.x + x, y: spot.tab.y + y };
+      if (remote) spot.through.push({ doc: doc.parent, point: spot.tab, owner });
+      else spot.drawn = spot.tab;
+    }
+    return spot;
+  }
+
+  private async click(s: Session, t: Target, action: OpArgs<"browser.act">) {
     const kind = action.action === "check" ? "check" : "click";
-    const expect = action.expect ?? (await this.describe(s, kind, selector)).fingerprint;
-    const { x, y } = await this.center(s, selector);
-    const sid = this.page(s).sessionId;
+    const expect = action.expect ?? (await this.describe(s, kind, t)).fingerprint;
+    const spot = await this.spot(s, t);
+    const { x, y } = spot.tab;
+    const sid = this.page(s, rootOf(t.doc).sessionId).sessionId;
     await s.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sid);
-    const objectId = await this.hit(s, { x, y });
-    const hit = objectId
-      ? await s.cdp.send<{ result: { value?: boolean } }>(
-          "Runtime.callFunctionOn",
-          {
-            objectId,
-            functionDeclaration: `function(selector, check) {
-          const el = document.querySelector(selector);
-          if (!el || (check && (!(el instanceof HTMLInputElement) || !/^(checkbox|radio)$/i.test(el.type)))) return false;
-          let target = this;
-          if (!check) while (target && target !== el && !el.contains(target)) target = target.getRootNode().host;
-          return this === el || el.contains(this) || (check
-            ? this.closest('label')?.control === el && !this.closest('button,a,input,select,textarea,[role=button]')
-            : target === el || this.contains(el));
-        }`,
-            arguments: [{ value: selectorOf(selector) }, { value: action.action === "check" }],
-            returnByValue: true,
-          },
-          sid,
-        )
-      : null;
-    if (!hit?.result.value)
-      throw new RunnerError("page_changed", "The control is covered or missing; nothing was clicked");
-    await this.expectSame(s, { ...action, expect }, kind);
+    const { hit, control } = await this.aimed(s, t, spot, kind);
+    await this.expectSame(s, { ...action, expect }, kind, t, hit);
+    // Once more, now that the check took its time: the mouse is about to press the same control, with the same facts.
+    const last = await this.aimed(s, t, spot, kind, control);
+    const { fingerprint } = await this.facts(s, t, t.doc, kind === "check" ? t.objectId : last.hit);
+    if (fingerprint !== expect)
+      throw new RunnerError("page_changed", "The control changed since it was checked; nothing was clicked");
+    this.page(s, sid);
     await s.cdp.send(
       "Input.dispatchMouseEvent",
       { type: "mousePressed", x, y, button: "left", clickCount: 1 },
@@ -1195,33 +1636,66 @@ export class CdpBrowser implements BrowserDriver {
     );
   }
 
-  /** Keys and text go to the focus: if the page moved the focus into an iframe, they do not go. */
-  private async focusInPage(s: Session) {
-    const sid = this.page(s).sessionId;
+  /**
+   * The node at the click point and its control, with the page as it is now; it must give the click to the element.
+   * An element that moved a little (a button that lifts under the mouse) is still at the point; one that left it gets
+   * no click. With `was`, the control that was there before, it must still be that one.
+   */
+  private async aimed(
+    s: Session,
+    t: Target,
+    { tab }: Spot,
+    kind: "click" | "check",
+    was?: string,
+  ): Promise<{ hit: string; control: string }> {
+    const now = await this.measure(s, t);
+    const at = ({ x, y }: Point) => ({ x: x + tab.x - now.tab.x, y: y + tab.y - now.tab.y });
+    const hit = await this.hit(s, t, {
+      own: at(now.own),
+      drawn: at(now.drawn),
+      tab,
+      through: now.through.map((f) => ({ ...f, point: at(f.point) })),
+    });
+    const args = [{ objectId: t.objectId }, { value: kind === "check" }, ...(was ? [{ objectId: was }] : [])];
+    const control = hit && (await this.nodeOf(s, t.doc, hit, GETS_CLICK_FN, args));
+    if (!hit || !control)
+      throw new RunnerError("page_changed", "The control is covered or missing; nothing was clicked");
+    return { hit, control };
+  }
+
+  /**
+   * The node with the focus, inside open and closed components too. Keys and text go to it: if the page moved the
+   * focus into an iframe, they do not go.
+   */
+  private async focusInPage(s: Session, at: At = this.top(s)): Promise<string | undefined> {
+    const sid = at.sessionId;
     let focused = await s.cdp.send<{ result: { objectId?: string } }>(
       "Runtime.evaluate",
       {
         expression: "document.activeElement",
-        contextId: await this.world(s),
+        contextId: await this.world(s, at),
       },
       sid,
     );
-    let inFrame = false;
+    let deepest: string | undefined;
     while (focused.result.objectId) {
+      deepest = focused.result.objectId;
       const { node } = await s.cdp.send<{
-        node: { nodeName: string; shadowRoots?: { backendNodeId: number }[] };
-      }>("DOM.describeNode", { objectId: focused.result.objectId, depth: 1, pierce: true }, sid);
-      if (/^(IFRAME|FRAME|FENCEDFRAME)$/.test(node.nodeName)) {
-        inFrame = true;
-        break;
-      }
-      const root = node.shadowRoots?.[0];
+        node: { nodeName: string; shadowRoots?: { backendNodeId: number; shadowRootType: string }[] };
+      }>("DOM.describeNode", { objectId: deepest, depth: 1, pierce: true }, sid);
+      if (/^(IFRAME|FRAME|FENCEDFRAME)$/.test(node.nodeName))
+        throw new RunnerError(
+          "not_allowed",
+          "The focus is inside an embedded frame from another page; typing there is not allowed.",
+        );
+      // What Chrome draws inside a field of its own is that field.
+      const root = node.shadowRoots?.find((r) => r.shadowRootType !== "user-agent");
       if (!root) break;
       const { object } = await s.cdp.send<{ object: { objectId: string } }>(
         "DOM.resolveNode",
         {
           backendNodeId: root.backendNodeId,
-          executionContextId: await this.world(s),
+          executionContextId: await this.world(s, at),
         },
         sid,
       );
@@ -1234,26 +1708,93 @@ export class CdpBrowser implements BrowserDriver {
         sid,
       );
     }
-    if (inFrame)
-      throw new RunnerError(
-        "not_allowed",
-        "The focus is inside an embedded frame from another page; typing there is not allowed.",
-      );
+    return deepest;
   }
 
-  private async focusAndClear(s: Session, selector: string) {
-    const sel = JSON.stringify(selectorOf(selector));
-    const ok = await this.eval<boolean>(
+  /**
+   * Whether a component inside an editor shows the element in its slot: by the document it is of that editor, by what
+   * is drawn of the component, and Chrome mixes the two. The page's scripts do not see the slot of a closed component.
+   */
+  private async slottedInEditor(s: Session, t: Target): Promise<boolean> {
+    for (let at = t.objectId; ; ) {
+      const up = await this.nodeOf(
+        s,
+        t.doc,
+        at,
+        `function () {
+          const p = this.isContentEditable && !this.matches('input, textarea, select') && this.parentElement;
+          return p && p.isContentEditable ? p : null; }`,
+        [],
+      );
+      if (!up) return false;
+      const { node } = await s.cdp.send<{ node: { assignedSlot?: object } }>(
+        "DOM.describeNode",
+        { objectId: at },
+        t.doc.sessionId,
+      );
+      if (node.assignedSlot) return true;
+      at = up;
+    }
+  }
+
+  private async fill(s: Session, t: Target, text: string | undefined) {
+    const sid = this.page(s, t.doc.sessionId).sessionId;
+    // A page without the focus only hears of `focus()` when the text comes, and may then move it elsewhere.
+    await s.cdp.send("Page.bringToFront", {}, sid);
+    this.page(s, sid);
+    await this.call(
       s,
-      `(() => { const el = document.querySelector(${sel}); if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus();
-        if (el.isContentEditable) { document.execCommand('selectAll'); document.execCommand('delete'); return true; }
-        const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
-        if (d && d.set) d.set.call(el, ''); else el.value = '';
-        el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`,
+      t.doc,
+      t.objectId,
+      "function () { this.scrollIntoView({ block: 'center' }); this.focus(); }",
     );
-    if (!ok)
-      throw new RunnerError("not_found", `No element ${selector} on the page; call browser_read again`);
-    await this.focusInPage(s);
+    // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
+    // Another editor around that one ends where something not editable, or a shadow root, stands between them; a field
+    // inside an editor is its own. Chrome may give an editor the focus that was on something in it when the tab comes to
+    // the front: an inert part still takes no text. `run` goes in the same call, if the focus is still on that node.
+    const focused = async (run = "") => {
+      const focus = await this.focusInPage(s, t.doc);
+      if (!focus) return false;
+      for (const objectId of [t.objectId, focus])
+        if (await this.slottedInEditor(s, { doc: t.doc, objectId })) return false;
+      this.page(s, sid);
+      return this.call<boolean>(
+        s,
+        t.doc,
+        t.objectId,
+        `function (focus) {
+          if (this.closest('[inert]')) return false;
+          for (let e = focus; e; e = e.getRootNode().host) if (e.getRootNode().activeElement !== e) return false;
+          const editor = (e) => {
+            while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable)
+              e = e.parentElement;
+            return e; };
+          const own = editor(this);
+          let a = focus;
+          if (!this.isContentEditable) while (a && a !== this) a = a.parentElement || a.getRootNode().host;
+          if (!a || (this.isContentEditable && !(a.isContentEditable && editor(a) === own))) return false;
+          ${run}
+          return true; }`,
+        [{ objectId: focus }],
+      );
+    };
+    // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
+    const cleared = await focused(`if (this.isContentEditable) {
+            if (own.select) own.select(); else getSelection().selectAllChildren(own);
+            document.execCommand('delete'); return true; }
+          const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
+          if (d && d.set) d.set.call(this, ''); else this.value = '';
+          this.dispatchEvent(new Event('input', { bubbles: true }));`);
+    if (!cleared)
+      throw new RunnerError(
+        "page_changed",
+        "The field did not take the focus, or is in a component inside another editor; nothing was cleared or typed",
+      );
+    if (!text) return;
+    if (!(await focused()))
+      throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
+    this.page(s, sid);
+    await s.cdp.send("Input.insertText", { text }, sid);
   }
 
   private async press(s: Session, key: string) {
@@ -1287,17 +1828,12 @@ export class CdpBrowser implements BrowserDriver {
     await s.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base }, sid);
   }
 
-  /** The element's http(s) link (or that of the surrounding `<a>`), to follow without clicking on a read-only origin. */
-  private async linkOf(s: Session, selector: string): Promise<string | null> {
-    const sel = JSON.stringify(selectorOf(selector));
-    return this.eval<string | null>(
-      s,
-      `(() => { const el = document.querySelector(${sel}); const a = el && el.closest('a[href]');
-        return a && /^https?:/i.test(a.href) ? a.href : null; })()`,
-    );
+  /** The link to follow without clicking on a read-only origin, when no check came with the action. */
+  private async linkOf(s: Session, t: Target): Promise<string | null> {
+    return this.call<string | null>(s, t.doc, t.objectId, LINK_FN);
   }
 
-  private async typeSecret(s: Session, name: string, selector: string) {
+  private async typeSecret(s: Session, name: string, t: Target | null, selector: string) {
     const found = (await this.opts.secrets.values(s.agent)).find((v) => v.name === name);
     if (!found)
       throw new RunnerError("not_found", `You have no secret named ${name}; ask for it with request_secret`);
@@ -1307,15 +1843,16 @@ export class CdpBrowser implements BrowserDriver {
         `${name} is not bound to any site, so it cannot be typed in the browser. Ask for it again with request_secret and the sites where it is used.`,
       );
     const { sites, field } = found.browser;
-    const r = await this.call<{ ok?: true; err?: string; host?: string; kind?: string }>(s, TYPE_SECRET_FN, [
-      selectorOf(selector),
-      found.value,
-      sites,
-      field,
-    ]);
+    if (!t) throw missing(selector);
+    const r = await this.call<{ ok?: true; err?: string; host?: string; kind?: string }>(
+      s,
+      t.doc,
+      t.objectId,
+      TYPE_SECRET_FN,
+      [{ value: found.value }, { value: sites }, { value: field }],
+    );
     if (r.ok) return;
-    if (r.err === "not_found")
-      throw new RunnerError("not_found", `No element ${selector} on the page; call browser_read again`);
+    if (r.err === "not_found") throw missing(selector);
     if (r.err === "scheme") throw new RunnerError("not_allowed", "Secrets are only typed on https pages.");
     if (r.err === "domain")
       throw new RunnerError(
@@ -1328,66 +1865,97 @@ export class CdpBrowser implements BrowserDriver {
     );
   }
 
-  /** The page and the element the action will hit now, with the fingerprint of both. */
+  /**
+   * The page and the element the action will hit now, with the fingerprint of both. `url` is that of the element's
+   * document: what happens inside an iframe happens on its site.
+   */
   private async describe(
     s: Session,
     action: InspectAction,
-    selector: string | undefined,
+    t: Target | null,
+    hit?: string,
   ): Promise<{ url: string; element: ElementFacts | null; fingerprint: string }> {
-    const { url } = await this.info(s);
-    const element =
-      action === "click" && selector
-        ? await this.describeHit(s, selector)
-        : await this.call<ElementFacts | null>(s, DESCRIBE_FN, [
-            selector ? selectorOf(selector) : null,
-            action === "press",
-          ]);
-    return { url, element, fingerprint: fingerprintOf(url, element) };
+    const tab = this.page(s, t ? rootOf(t.doc).sessionId : undefined);
+    const { url } = await this.info(s, tab);
+    // On a read-only page no mouse goes out: the link itself is followed, whatever is drawn at its center.
+    const pressed = t && action === "click" && ![rootOf(t.doc), t.doc].some((d) => d.site.kind === "read");
+    const on = pressed ? (hit ?? (await this.hitNow(s, t))) : t?.objectId;
+    const seen =
+      on || action === "press"
+        ? await this.facts(s, t, t?.doc ?? this.top(s, tab), on, action === "click" && !pressed)
+        : { url, element: null, fingerprint: fingerprintOf([url], null) };
+    this.page(s, tab.sessionId);
+    return t?.doc.parent ? { ...seen, url: t.doc.url } : seen;
+  }
+
+  /**
+   * What a node (without one, the focus) is and its document's addresses at that moment, with their fingerprint. For
+   * a link to `follow`, the address is the node's own: a label's field may be inside a link the label is not in.
+   */
+  private async facts(s: Session, t: Target | null, at: At, on = "", follow = false) {
+    const fn = `function (focus, up, follow) {
+      const route = [];
+      for (let w = window; up--; ) route.push((w = w.parent).location.href);
+      const element = (${DESCRIBE_FN}).call(this, focus);
+      if (element && follow) element.href = (${LINK_FN}).call(this);
+      return { url: location.href, route, element }; }`;
+    type Seen = { url: string; route: string[]; element: ElementFacts | null };
+    const args = [{ value: !on }, { value: inherits(t?.doc) }, { value: follow }];
+    const { url, route, element } = await this.call<Seen>(s, at, on || null, fn, args).catch(async (err) => {
+      if (!t || (await this.alive(s, t))) throw err;
+      throw new RunnerError("page_changed", "The element's document went away; nothing more was done");
+    });
+    return { url, element, fingerprint: fingerprintOf([url, ...route], element) };
   }
 
   /**
    * What really gets the click: the node at the element's center (where `click` presses), taken by
    * Chrome, which sees inside a shadow root (`querySelector` stops at the component host) and skips what
-   * has `pointer-events: none`, like the click. The click point is the window's; Chrome's, the
-   * page's, so it adds the scroll. Without the node, no click is approved.
+   * has `pointer-events: none`, like the click. Without the node, no click is approved.
    */
-  private async describeHit(s: Session, selector: string): Promise<ElementFacts | null> {
-    const pos = await this.center(s, selector).catch(() => null);
-    if (!pos) return null;
-    const objectId = await this.hit(s, pos);
-    if (!objectId) return null;
-    const page = this.page(s);
-    const r = await s.cdp.send<{ result: { value?: unknown }; exceptionDetails?: unknown }>(
-      "Runtime.callFunctionOn",
-      {
-        functionDeclaration: DESCRIBE_FN,
-        objectId,
-        arguments: [{ value: null }, { value: false }],
-        returnByValue: true,
-      },
-      page.sessionId,
-    );
-    if (r.exceptionDetails) throw new RunnerError("bad_request", "The page did not accept the action");
-    return (r.result.value ?? null) as ElementFacts | null;
+  private async hitNow(s: Session, t: Target): Promise<string | undefined> {
+    const spot = await this.spot(s, t).catch(() => null);
+    return spot ? this.hit(s, t, spot).catch(() => undefined) : undefined;
   }
 
-  private async hit(s: Session, pos: { x: number; y: number }): Promise<string | undefined> {
-    const page = this.page(s);
-    const scroll = await this.eval<{ x: number; y: number }>(s, "({ x: scrollX, y: scrollY })");
-    const hit = await s.cdp
-      .send<{ backendNodeId: number }>(
+  /** The node of the element's document at the point, if nothing on the way covers its frames. */
+  private async hit(s: Session, t: Target, spot: Spot): Promise<string | undefined> {
+    for (const { doc, point, owner } of spot.through)
+      if ((await this.nodeAt(s, doc, point))?.backendNodeId !== owner) return undefined;
+    const node = await this.nodeAt(s, t.doc, spot.drawn);
+    if (node?.frameId !== t.doc.frameId) return undefined;
+    const executionContextId = await this.world(s, t.doc);
+    const objectId = await this.resolve(s, t.doc, node.backendNodeId, { executionContextId });
+    if (!objectId) return undefined;
+    return this.nodeOf(s, t.doc, objectId, SLOTTED_FN, [{ value: spot.own.x }, { value: spot.own.y }]);
+  }
+
+  /** The node a function on another one gives. */
+  private async nodeOf(s: Session, at: At, objectId: string, functionDeclaration: string, args: object[]) {
+    const r = await s.cdp.send<{ result: { objectId?: string }; exceptionDetails?: object }>(
+      "Runtime.callFunctionOn",
+      { objectId, functionDeclaration, arguments: args },
+      at.sessionId,
+    );
+    return r.exceptionDetails ? undefined : r.result.objectId;
+  }
+
+  /** The node at a point of the viewport the document's session draws. Chrome takes the point of its root document. */
+  private async nodeAt(
+    s: Session,
+    doc: Doc,
+    { x, y }: Point,
+  ): Promise<{ backendNodeId: number; frameId: string } | null> {
+    let root = doc;
+    while (root.parent?.sessionId === doc.sessionId) root = root.parent;
+    const scroll = await this.eval<Point>(s, "({ x: scrollX, y: scrollY })", root);
+    return s.cdp
+      .send<{ backendNodeId: number; frameId: string }>(
         "DOM.getNodeForLocation",
-        { x: Math.round(pos.x + scroll.x), y: Math.round(pos.y + scroll.y) },
-        page.sessionId,
+        { x: Math.round(x + scroll.x), y: Math.round(y + scroll.y) },
+        doc.sessionId,
       )
       .catch(() => null);
-    if (!hit) return undefined;
-    const node = await s.cdp.send<{ object: { objectId?: string } }>(
-      "DOM.resolveNode",
-      { backendNodeId: hit.backendNodeId, executionContextId: await this.world(s, page) },
-      page.sessionId,
-    );
-    return node.object.objectId;
   }
 
   /**
@@ -1397,15 +1965,18 @@ export class CdpBrowser implements BrowserDriver {
    */
   private async inspect(s: Session, a: OpArgs<"browser.inspect">): Promise<BrowserInspectResult> {
     const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
-    const d = await this.describe(s, a.action, a.selector);
-    const site = siteAccess(policy, d.url);
+    const t = a.selector && a.action !== "press" ? await this.locate(s, a.selector, policy) : null;
+    const d = await this.describe(s, a.action, t);
+    const site = t?.doc.parent ? rootOf(t.doc).site : siteAccess(policy, d.url);
     const readable = actionAllowed(site, "read").ok;
     const mask = browserMasker(await this.opts.secrets.values(s.agent).catch(() => []));
     const url = (u: string) => mask.url(forModel(u));
     const el = readable ? d.element : null;
     return {
       url: url(d.url),
-      allowed: actionAllowed(site, a.action).ok,
+      allowed:
+        actionAllowed(site, a.action).ok &&
+        (!t?.doc.parent || (IN_FRAME.has(a.action) && actionAllowed(t.doc.site, a.action).ok)),
       element: el && {
         ...el,
         label: mask.text(el.label),
@@ -1416,19 +1987,28 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  /** Click, key and upload only happen on the element the server checked (`expect`). */
-  private async expectSame(s: Session, a: OpArgs<"browser.act">, action: InspectAction) {
-    if (a.expect === undefined) return;
-    if (
-      (await this.describe(s, action, action === "press" ? undefined : a.selector)).fingerprint !== a.expect
-    )
+  /**
+   * Click, key and upload only happen on the element the server checked (`expect`): the one the action holds. It
+   * returns what was compared; without `expect`, nothing was.
+   */
+  private async expectSame(
+    s: Session,
+    a: OpArgs<"browser.act">,
+    action: InspectAction,
+    t: Target | null,
+    hit?: string,
+  ) {
+    if (a.expect === undefined) return null;
+    const seen = t && !(await this.alive(s, t)) ? null : await this.describe(s, action, t, hit);
+    if (seen?.fingerprint !== a.expect)
       throw new RunnerError(
         "page_changed",
         "The page or the element changed since it was checked; nothing was done. Call browser_read and try again.",
       );
+    return seen;
   }
 
-  private async act(s: Session, a: OpArgs<"browser.act">): Promise<BrowserActResult> {
+  private async act(s: Session, a: OpArgs<"browser.act">): Promise<Read> {
     const need = (v: string | undefined, what: string) => {
       if (!v) throw new RunnerError("bad_request", `${a.action} needs ${what}`);
       return v;
@@ -1443,21 +2023,40 @@ export class CdpBrowser implements BrowserDriver {
           ).path
         : null;
     const sid = this.page(s).sessionId;
+    let t: Target | null = null;
     if (ACTION_NEEDS[a.action] !== "none") {
       const { info, site } = await this.here(s);
-      const verdict = actionAllowed(site, a.action);
+      let verdict = actionAllowed(site, a.action);
+      let where = info.url;
+      if (ON_ELEMENT.has(a.action) && (verdict.ok || verdict.reason === "read_only"))
+        t = await this.locate(s, need(a.selector, "an element"));
+      if (t) {
+        // The rules of the page it was found in, which may be another tab's by now, and of its frame.
+        const root = rootOf(t.doc);
+        verdict = actionAllowed(root.site, a.action);
+        where = root.url;
+        if (verdict.ok && t.doc.parent) {
+          if (!IN_FRAME.has(a.action)) throw new RunnerError("not_allowed", FRAME_LIMIT);
+          verdict = actionAllowed(t.doc.site, a.action);
+          where = t.doc.url;
+        }
+      }
       if (!verdict.ok) {
         // A read-only origin: a link becomes a navigation (the rule checks the target), without a click event.
-        if (verdict.reason === "read_only" && a.action === "click") {
-          const href = await this.linkOf(s, need(a.selector, "an element"));
+        if (verdict.reason === "read_only" && a.action === "click" && t) {
+          // The address that was checked, not a second look at the link: it may have changed in between.
+          const seen = await this.expectSame(s, a, "click", t);
+          const href = seen ? seen.element?.href : await this.linkOf(s, t);
+          this.page(s, rootOf(t.doc).sessionId);
           if (href) return this.open(s, href);
         }
-        throw new RunnerError(
-          "not_allowed",
-          blockMessage(verdict.reason, hostOf(info.url), verdict.category),
-        );
+        throw new RunnerError("not_allowed", blockMessage(verdict.reason, hostOf(where), verdict.category));
       }
     }
+    const target = () => {
+      if (!t) throw missing(a.selector);
+      return t;
+    };
     switch (a.action) {
       case "read":
         return this.readable(s);
@@ -1479,56 +2078,54 @@ export class CdpBrowser implements BrowserDriver {
         };
       }
       case "click":
-        need(a.selector, "an element");
-        await this.expectSame(s, a, "click");
-        await this.click(s, need(a.selector, "an element"), a);
+        await this.expectSame(s, a, "click", t);
+        await this.click(s, target(), a);
         await sleep(300);
         await this.settle(s, 5000);
         return (await this.here(s)).info;
       case "fill":
-        await this.focusAndClear(s, need(a.selector, "an element"));
-        if (a.text) await s.cdp.send("Input.insertText", { text: a.text }, sid);
+        await this.fill(s, target(), a.text);
         return this.info(s);
       case "type_secret":
-        await this.typeSecret(s, need(a.name, "a secret name"), need(a.selector, "an element"));
+        await this.typeSecret(s, need(a.name, "a secret name"), t, need(a.selector, "an element"));
         return this.info(s);
       case "select": {
-        const sel = JSON.stringify(selectorOf(need(a.selector, "an element")));
-        await this.expectSame(s, a, "select");
-        const want = JSON.stringify(need(a.text, "an option"));
-        const ok = await this.eval<boolean>(
+        await this.expectSame(s, a, "select", t);
+        const { doc, objectId } = target();
+        const ok = await this.call<boolean>(
           s,
-          `(() => { const el = document.querySelector(${sel}); if (!el || !el.options) return false;
-            const i = Array.from(el.options).findIndex((o) => o.text.trim() === ${want} || o.value === ${want});
-            if (i < 0) return false; el.selectedIndex = i;
-            el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`,
+          doc,
+          objectId,
+          `function (want) { if (!this.options) return false;
+            const i = Array.from(this.options).findIndex((o) => o.text.trim() === want || o.value === want);
+            if (i < 0) return false; this.selectedIndex = i;
+            this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return true; }`,
+          [{ value: need(a.text, "an option") }],
         );
         if (!ok) throw new RunnerError("not_found", `No option ${a.text} in ${a.selector}`);
         return this.info(s);
       }
       case "check": {
-        const selector = need(a.selector, "an element");
-        const sel = JSON.stringify(selectorOf(selector));
-        await this.expectSame(s, a, "check");
+        await this.expectSame(s, a, "check", t);
+        const { doc, objectId } = target();
         // Only a checkbox and a radio: on another element the click here would bypass the click
         // check (a purchase button marked as a "checkbox").
-        const checked = await this.eval<boolean | "other" | null>(
+        const checked = await this.call<boolean | null>(
           s,
-          `(() => { const el = document.querySelector(${sel}); if (!el) return null;
-            if (!(el instanceof HTMLInputElement) || !/^(checkbox|radio)$/i.test(el.type)) return "other";
-            return el.checked; })()`,
+          doc,
+          objectId,
+          `function () { return this instanceof HTMLInputElement && /^(checkbox|radio)$/i.test(this.type) ? this.checked : null; }`,
         );
-        if (checked === null) throw new RunnerError("not_found", `No element ${selector} on the page`);
-        if (checked === "other")
+        if (checked === null)
           throw new RunnerError(
             "bad_request",
-            `${selector} is not a checkbox or radio button; use browser_click for other elements`,
+            `${a.selector} is not a checkbox or radio button; use browser_click for other elements`,
           );
-        if (checked !== (a.text !== "false")) await this.click(s, selector, a);
+        if (checked !== (a.text !== "false")) await this.click(s, target(), a);
         return this.info(s);
       }
       case "press":
-        await this.expectSame(s, a, "press");
+        await this.expectSame(s, a, "press", null);
         await this.press(s, need(a.key, "a key"));
         await sleep(200);
         await this.settle(s, 5000);
@@ -1566,16 +2163,8 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "upload": {
         const path = need(upload ?? undefined, "a file path");
-        need(a.selector, "an element");
-        await this.expectSame(s, a, "upload");
-        const sel = JSON.stringify(selectorOf(need(a.selector, "an element")));
-        const r = await s.cdp.send<{ result: { objectId?: string } }>(
-          "Runtime.evaluate",
-          { expression: `document.querySelector(${sel})`, contextId: await this.world(s) },
-          sid,
-        );
-        if (!r.result.objectId) throw new RunnerError("not_found", `No element ${a.selector} on the page`);
-        await s.cdp.send("DOM.setFileInputFiles", { files: [path], objectId: r.result.objectId }, sid);
+        await this.expectSame(s, a, "upload", t);
+        await s.cdp.send("DOM.setFileInputFiles", { files: [path], objectId: target().objectId }, sid);
         return this.info(s);
       }
     }

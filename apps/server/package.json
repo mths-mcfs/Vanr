@@ -45,6 +45,7 @@
     "start": "bun src/index.ts"
   },
   "devDependencies": {
-    "@hocuspocus/provider": "4.7.1"
+    "@hocuspocus/provider": "4.7.1",
+    "@vanr/client": "workspace:*"
   }
 }

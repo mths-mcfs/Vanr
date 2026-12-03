@@ -1,4 +1,4 @@
-import type { AgentAppearance } from "@vanr/contract";
+import { type AgentAppearance, CREDENTIAL_PROVIDERS } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -74,7 +74,7 @@ export const credentials = pgTable(
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     label: text("label").notNull(),
-    provider: text("provider", { enum: ["anthropic", "openai"] }).notNull(),
+    provider: text("provider", { enum: CREDENTIAL_PROVIDERS }).notNull(),
     /** Encrypted key (AES-256-GCM with a key derived from the server secret). */
     secret: text("secret").notNull(),
     keyPreview: text("key_preview").notNull(),

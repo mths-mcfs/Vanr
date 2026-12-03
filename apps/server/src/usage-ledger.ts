@@ -47,8 +47,8 @@ function assertUsd(name: string, value: number) {
 }
 
 /** The call's lines, rejected when a count or a cost is negative, non-finite, fractional or absurd. */
-function checkedLines(book: PriceBook, call: ModelCall) {
-  const out = usageLines(book, call);
+function checkedLines(book: PriceBook, call: ModelCall, ceilingUsd?: number) {
+  const out = usageLines(book, call, ceilingUsd);
   for (const line of out) {
     for (const field of TOKEN_FIELDS) {
       const n = line[field];
@@ -166,9 +166,9 @@ async function writeLines(
   tx: Tx,
   book: PriceBook,
   call: ModelCall,
-  reservationId: string | null,
+  reservation: Reservation | null,
 ): Promise<number> {
-  const out = checkedLines(book, call);
+  const out = checkedLines(book, call, reservation?.estimateUsd);
   if (out.length === 0) return 0;
   const inserted = await tx
     .insert(lines)
@@ -181,7 +181,7 @@ async function writeLines(
         channelId: l.channelId ?? null,
         assignmentId: l.assignmentId ?? null,
         runId: l.runId,
-        reservationId,
+        reservationId: reservation?.id ?? null,
         seq: l.seq,
         source: l.source,
         iteration: l.iteration,
@@ -272,7 +272,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
     },
 
     async settle(reservation, call) {
-      checkedLines(book, call);
+      const out = checkedLines(book, call, reservation.estimateUsd);
       return db.transaction(async (tx) => {
         const [claimed] = await tx
           .update(usageReservations)
@@ -280,11 +280,11 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           .where(and(eq(usageReservations.id, reservation.id), eq(usageReservations.status, "open")))
           .returning({ id: usageReservations.id });
         // What the lines hold (each rounded to the micro), so the run's total matches the ledger's.
-        const cost = usageLines(book, call).reduce((sum, l) => sum + toMicros(l.costUsd), 0) / 1_000_000;
+        const cost = out.reduce((sum, l) => sum + toMicros(l.costUsd), 0) / 1_000_000;
         // Already recorded (or released): repeating does not record again.
         if (!claimed) return { costUsd: cost };
         await lockCounters(tx, reservation.workspaceId, reservation.scopes, call.at);
-        const micros = await writeLines(tx, book, call, reservation.id);
+        const micros = await writeLines(tx, book, call, reservation);
         await addSpent(tx, reservation.workspaceId, reservation.scopes, call.at, micros);
         return { costUsd: cost };
       });

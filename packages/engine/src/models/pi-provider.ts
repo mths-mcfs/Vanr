@@ -1,0 +1,276 @@
+// OpenAI, Google and OpenRouter through `pi-ai`, each on the workspace's own key. Anthropic has its own provider
+// (anthropic.ts): prompt caching, the advisor, the API's memory and computer tools and the native citations are only
+// there. Here a tool goes with its whole definition and a search result goes as text.
+
+import type {
+  Api,
+  AssistantMessage,
+  ImageContent,
+  Message,
+  Model,
+  Usage as PiUsage,
+  ProviderStreams,
+  TextContent,
+} from "@earendil-works/pi-ai";
+import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
+import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import type { CredentialProvider } from "@vanr/contract";
+import { z } from "zod";
+import { findModel } from "./catalog";
+import { PRICES } from "./prices";
+import {
+  type ModelContent,
+  ModelError,
+  type ModelErrorCode,
+  type ModelEvent,
+  type ModelMessage,
+  type ModelProvider,
+  type ModelRequest,
+  type SearchResultBlock,
+  type StopReason,
+  type Usage,
+} from "./types";
+
+export type PiProviderKind = Exclude<CredentialProvider, "anthropic">;
+
+const APIS: Record<PiProviderKind, { api: ProviderStreams; models: Readonly<Record<string, Model<Api>>> }> = {
+  openai: { api: openAIResponsesApi(), models: OPENAI_MODELS },
+  google: { api: googleGenerativeAIApi(), models: GOOGLE_MODELS },
+  openrouter: { api: openAICompletionsApi(), models: OPENROUTER_MODELS },
+};
+
+const RETRIES = 2;
+/** The Responses API refuses a smaller `max_output_tokens`. */
+const OPENAI_MIN_OUTPUT = 16;
+
+/** The assistant's message as it goes back in the next turns, and its tool ids by the ones the runtime got. */
+class PiTurn {
+  constructor(
+    readonly message: AssistantMessage,
+    readonly callIds: Readonly<Record<string, string>>,
+  ) {}
+}
+
+const NO_USAGE: PiUsage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const text = (value: string): TextContent => ({ type: "text", text: value });
+
+function messagesOf(messages: readonly ModelMessage[]): Message[] {
+  const out: Message[] = [];
+  const callIds = new Map<string, { id: string; name: string }>();
+  let results = 0;
+  const searchText = (r: SearchResultBlock) =>
+    text(`[${++results}] ${r.title} (${r.source})\n${r.texts.join("\n")}`);
+  const timestamp = Date.now();
+  for (const m of messages) {
+    if (m.role === "assistant") {
+      const turn = m.raw instanceof PiTurn ? m.raw : null;
+      for (const c of m.content)
+        if (c.type === "tool_use") callIds.set(c.id, { id: turn?.callIds[c.id] ?? c.id, name: c.name });
+      out.push(
+        turn?.message ?? {
+          role: "assistant",
+          content: m.content.flatMap((c): AssistantMessage["content"] => {
+            if (c.type === "text") return [text(c.text)];
+            if (c.type !== "tool_use") return [];
+            return [{ type: "toolCall", id: c.id, name: c.name, arguments: Object(c.input) }];
+          }),
+          // Not written by this model: nothing of it is replayed as the model's own.
+          api: "",
+          provider: "",
+          model: "",
+          usage: NO_USAGE,
+          stopReason: "stop",
+          timestamp,
+        },
+      );
+      continue;
+    }
+    const said: (TextContent | ImageContent)[] = [];
+    for (const c of m.content) {
+      if (c.type === "tool_result") {
+        const call = callIds.get(c.toolUseId);
+        out.push({
+          role: "toolResult",
+          toolCallId: call?.id ?? c.toolUseId,
+          toolName: call?.name ?? "",
+          content: [
+            text(c.content),
+            ...(c.searchResults ?? []).map(searchText),
+            ...(c.images ?? []).map(
+              (i): ImageContent => ({ type: "image", mimeType: i.mediaType, data: i.data }),
+            ),
+          ],
+          isError: c.isError,
+          timestamp,
+        });
+      } else if (c.type === "search_result") said.push(searchText(c));
+      else if (c.type === "image") said.push({ type: "image", mimeType: c.mediaType, data: c.data });
+      else if (c.type === "text") said.push(text(c.text));
+    }
+    if (said.length) out.push({ role: "user", content: said, timestamp });
+  }
+  return out;
+}
+
+/** A token count: a non-negative integer. A negative one would turn a call into credit. */
+const tokenCount = z.number().int().nonnegative();
+const Counts = z
+  .object({ input: tokenCount, output: tokenCount, cacheRead: tokenCount, cacheWrite: tokenCount })
+  // A finished answer always read a prompt: without its count, the call would be recorded as free.
+  .refine((u) => u.input + u.cacheRead + u.cacheWrite > 0, "no prompt tokens");
+
+/** Undefined when the response has no valid count: nothing to charge by. */
+function usageOf(raw: PiUsage): Usage | undefined {
+  const u = Counts.safeParse(raw);
+  if (!u.success) return undefined;
+  const billed = raw.cost.totalFromProvider ? z.number().nonnegative().safeParse(raw.cost.total) : null;
+  return {
+    inputTokens: u.data.input,
+    cachedTokens: u.data.cacheRead,
+    cacheWriteTokens: u.data.cacheWrite,
+    outputTokens: u.data.output,
+    ...(billed?.success ? { reportedCostUsd: billed.data } : {}),
+  };
+}
+
+function turnOf(message: AssistantMessage): Extract<ModelEvent, { type: "turn" }> {
+  const usage = usageOf(message.usage);
+  if (!usage) throw new ModelError("invalid_response", "Invalid usage in the response");
+  const callIds: Record<string, string> = {};
+  const content: ModelContent[] = [];
+  for (const block of message.content) {
+    if (block.type === "text") content.push({ type: "text", text: block.text });
+    else if (block.type === "toolCall") {
+      if (message.stopReason === "length")
+        throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens", usage);
+      if (block.argumentsError) throw new ModelError("invalid_tool_input", block.argumentsError, usage);
+      // pi-ai joins OpenAI's two ids as `call|item`; without the first, the result could not name its call.
+      if (!block.id.split("|")[0]?.trim())
+        throw new ModelError("invalid_response", `A call to ${block.name} came without an id`, usage);
+      // Some models number their calls from zero in every turn; the runtime needs ids that never repeat.
+      const id = `call_${crypto.randomUUID()}`;
+      callIds[id] = block.id;
+      content.push({ type: "tool_use", id, name: block.name, input: block.arguments });
+    }
+  }
+  const stops: Partial<Record<AssistantMessage["stopReason"], StopReason>> = {
+    stop: "end_turn",
+    toolUse: "tool_use",
+    length: "max_tokens",
+  };
+  const stop = stops[message.stopReason] ?? "other";
+  return { type: "turn", content, raw: new PiTurn(message, callIds), stop, usage };
+}
+
+/** `status`: of the last response; none when the last request got no answer. */
+function errorCode(status: number | null): ModelErrorCode {
+  if (status === null) return "network";
+  if (status === 401 || status === 403) return "auth";
+  if (status === 429) return "rate_limit";
+  if (status === 503 || status === 529) return "overloaded";
+  if (status >= 500) return "network";
+  return status >= 400 ? "bad_request" : "invalid_response";
+}
+
+/** `baseUrl` only in tests: a local server in place of the provider's API. */
+export function piProvider(
+  kind: PiProviderKind,
+  apiKey: string,
+  opts: { baseUrl?: string } = {},
+): ModelProvider {
+  const key = apiKey.trim();
+  // Without a key of its own, pi-ai and the SDKs under it would look for one in the server's environment.
+  if (!key) throw new ModelError("auth", `The ${kind} credential has no key`);
+  const { api, models } = APIS[kind];
+  return {
+    kind,
+    async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
+      const listed = models[req.model];
+      const price = PRICES.at(req.model, new Date());
+      if (findModel(req.model)?.provider !== kind || !listed || !price)
+        throw new ModelError("bad_request", `The model ${req.model} does not run on a ${kind} credential`);
+      const model: Model<Api> = {
+        ...listed,
+        ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+        // OpenRouter picks among hosts with prices of their own: only the ones within the price the ledger charges.
+        ...(kind === "openrouter"
+          ? {
+              compat: {
+                ...listed.compat,
+                openRouterRouting: { max_price: { prompt: price.input, completion: price.output } },
+              },
+            }
+          : {}),
+      };
+      // A builtin is a tool of Anthropic's API.
+      const common = req.tools.filter((t) => !t.builtin);
+      let status: number | null = null;
+      // The SDKs add what they find in the server's environment (OPENAI_ORG_ID, OPENAI_CUSTOM_HEADERS): the request
+      // goes out with the workspace's key and nothing else.
+      const send = async (url: string | URL | Request, init?: RequestInit) => {
+        status = null;
+        const headers = new Headers({ accept: "*/*", "content-type": "application/json" });
+        if (kind === "google") headers.set("x-goog-api-key", key);
+        else headers.set("authorization", `Bearer ${key}`);
+        const res = await fetch(url, { ...init, headers });
+        status = res.status;
+        return res;
+      };
+      const events = api.streamSimple(
+        model,
+        normalizeContext({
+          systemPrompt: req.system,
+          messages: messagesOf(req.messages),
+          tools: common.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.inputSchema,
+          })),
+        }),
+        {
+          apiKey: key,
+          fetch: send as typeof fetch,
+          signal: req.signal,
+          maxTokens: req.maxTokens,
+          maxRetries: req.retries ?? RETRIES,
+          // The reasoning comes out of `maxTokens`, and the product's short calls leave little of it.
+          reasoning: "low",
+          cacheRetention: "short",
+          ...(kind === "openai"
+            ? {
+                // The standard tier whatever the project's default is, since it is the one the ledger charges; and the
+                // output cap always, which pi-ai leaves out for a key that doesn't start with `sk-`.
+                onPayload: (payload: unknown) => ({
+                  max_output_tokens: Math.max(req.maxTokens, OPENAI_MIN_OUTPUT),
+                  ...(payload as object),
+                  service_tier: "default",
+                }),
+              }
+            : {}),
+        },
+      );
+      for await (const event of events) {
+        if (event.type === "text_delta") yield { type: "text", text: event.delta };
+        else if (event.type === "thinking_start") yield { type: "thinking" };
+        else if (event.type === "done") yield turnOf(event.message);
+        else if (event.type === "error") {
+          const { errorMessage, usage } = event.error;
+          throw new ModelError(errorCode(status), errorMessage ?? `The ${kind} call failed`, usageOf(usage));
+        }
+      }
+    },
+  };
+}

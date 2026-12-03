@@ -4,7 +4,7 @@
 // costs nothing and skips the ledger.
 
 import { PRICES } from "@vanr/engine/models/prices";
-import type { Usage } from "@vanr/engine/models/types";
+import { billedUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { estimateUsd, type UsageSource } from "@vanr/engine/usage";
 import { workspaceBudgetScope } from "./agents";
 import type { AppDeps } from "./context";
@@ -18,6 +18,8 @@ export interface WorkspaceCall {
   userId: string | null;
   source: UsageSource;
   model: string;
+  /** Who answers: its key pays. */
+  provider: ModelProvider;
   /** What the prompt weighs (system and messages), for the reservation's ceiling. */
   promptBytes: number;
   maxTokens: number;
@@ -27,7 +29,7 @@ export interface WorkspaceCall {
 
 /**
  * Runs one model call on the workspace's budget: reserve, call, settle at the real cost (a failed call frees its
- * reservation). Out of budget, the call never goes out and this throws `workspaceOutOfBudget`.
+ * reservation, unless the provider billed it). Out of budget, it never goes out and this throws `workspaceOutOfBudget`.
  */
 export async function onWorkspaceBudget<T>(
   deps: AppDeps,
@@ -48,13 +50,12 @@ export async function onWorkspaceBudget<T>(
     at,
   });
   if (!held.ok) throw workspaceOutOfBudget();
-  let done: { value: T; usage: Usage };
-  try {
-    done = await run();
-  } catch (err) {
+  const done = await run().catch(async (err: unknown) => {
+    const usage = billedUsage(err);
+    if (usage) return { err, usage };
     await deps.ledger.release(held.reservation);
     throw err;
-  }
+  });
   await deps.ledger.settle(held.reservation, {
     workspaceId: call.workspaceId,
     agentId: null,
@@ -63,7 +64,9 @@ export async function onWorkspaceBudget<T>(
     source: call.source,
     model: call.model,
     usage: done.usage,
+    keySource: call.provider.keySource,
     at: deps.now(),
   });
+  if ("err" in done) throw done.err;
   return done.value;
 }

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { diskBlobs, memoryBlobs } from "@vanr/engine/blobs";
 import { openDb, schema } from "@vanr/engine/db";
+import type { PiProviderKind } from "@vanr/engine/models/pi-provider";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { createSealer } from "@vanr/engine/seal";
@@ -90,6 +91,8 @@ interface StartOptions {
   runtime?: (port: RuntimePort) => RuntimePort;
   /** Tests: every agent uses this provider (scripted or simulated) in place of the lookup's. */
   modelProvider?: ModelProvider;
+  /** Tests: a local server in place of a provider's API, for the workspaces' OpenAI, Google and OpenRouter keys. */
+  modelBaseUrls?: Partial<Record<PiProviderKind, string>>;
   /** Tests: a fake cloud machine (the real one, E2B, is locked off until #180). */
   cloud?: ComputerProvider;
   /** The runtime's sweep (waits, notifications, routines, the send queue, reminders); 0 turns the timer off. */
@@ -393,7 +396,10 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     ),
     ...(opts.assignmentVerifier ? { assignmentVerifier: opts.assignmentVerifier } : {}),
   };
-  const lookup = createProviderLookup(deps, { forceFake: opts.forceFakeModels });
+  const lookup = createProviderLookup(deps, {
+    forceFake: opts.forceFakeModels,
+    baseUrls: opts.modelBaseUrls,
+  });
   const injected = opts.modelProvider;
   const providerFor: typeof lookup = injected ? async () => injected : lookup;
   await revalidateBrowsers(deps);

@@ -204,7 +204,12 @@ const agent = (id: string, workspaceId: string, name: string, ownerUserId: strin
   audience: { mode: "everyone", userIds: [] },
   busy: false,
   createdAt: SAMPLE_TIME,
-  harness: { environment: null, kind: "model", model: "claude-haiku-5-5" },
+  harness: {
+    environment: null,
+    kind: "model",
+    model: "claude-haiku-5-5",
+    modelLabel: "Claude Haiku 5.5",
+  },
   instructions: "",
   model: "claude-haiku-5-5",
   ownerUserId,

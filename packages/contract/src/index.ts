@@ -32,6 +32,7 @@ export type {
   AgentInbox,
   AgentRole,
   Credential,
+  CredentialProvider,
   HarnessKind,
   HarnessOption,
   HarnessUnavailableReason,
@@ -42,6 +43,7 @@ export type {
   TeamAgent,
   UndoAllResult,
 } from "./agents.ts";
+export { CREDENTIAL_PROVIDERS } from "./agents.ts";
 export type {
   AcceptProposalInput,
   AgentQuestion,

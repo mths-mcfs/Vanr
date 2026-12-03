@@ -164,6 +164,22 @@ test.each([
   expect(sent).toEqual([...keys]);
 });
 
+test("a page that settles does not wait for an answer Chrome lost", async () => {
+  const { b, session } = browserWithOneSession();
+  let asked = 0;
+  Object.assign(session.cdp, {
+    send: (method: string) => {
+      if (method === "Page.createIsolatedWorld")
+        return ++asked === 1 ? new Promise(() => {}) : Promise.resolve({ executionContextId: 1 });
+      return Promise.resolve({ result: { value: "complete" } });
+    },
+  });
+  const settle = Reflect.get(b, "settle");
+  if (typeof settle !== "function") throw new Error("missing settle");
+  await settle.call(b, session);
+  expect(asked).toBe(2);
+});
+
 test("a dialog Chrome reports while it closes doesn't go out after the stream's end", async () => {
   const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   const agent = { id: "agt_0000000012345678", handle: "lia" };

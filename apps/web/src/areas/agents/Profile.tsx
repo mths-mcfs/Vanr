@@ -201,12 +201,11 @@ function PrivateDrafts({ workspaceId, agentId }: { workspaceId: string; agentId:
 
 function HarnessLabel({ agent }: { agent: AgentDetail }) {
   const t = useMessages("agents");
-  const models = useApiQuery("listModels", {});
-  const label = models.data?.models.find((model) => model.id === agent.harness.model)?.label;
+  const label = agent.harness.modelLabel;
   return (
     <span>
       {t(`harness.kind.${agent.harness.kind}`)}
-      {label !== undefined && ` · ${label}`}
+      {label !== null && ` · ${label}`}
     </span>
   );
 }

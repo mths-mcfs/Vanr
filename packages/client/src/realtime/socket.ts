@@ -122,8 +122,11 @@ function browserSocket(url: string): SocketLike {
   return adapter;
 }
 
+/** Empty outside a browser. */
+const pageOrigin = () => (globalThis as { location?: { origin: string } }).location?.origin ?? "";
+
 export function realtimeUrl(baseUrl: string, workspaceId: string): string {
-  const origin = baseUrl || (typeof location === "undefined" ? "" : location.origin);
+  const origin = baseUrl || pageOrigin();
   const ws = origin.replace(/^http/, "ws");
   return `${ws}/api/v1/realtime?workspaceId=${encodeURIComponent(workspaceId)}`;
 }
@@ -133,7 +136,7 @@ export function realtimeUrl(baseUrl: string, workspaceId: string): string {
  * document in sync over it with the server's Hocuspocus. The session cookie signs it in.
  */
 export function wikiCollabUrl(baseUrl: string, workspaceId: string): string {
-  const origin = baseUrl || (typeof location === "undefined" ? "" : location.origin);
+  const origin = baseUrl || pageOrigin();
   const ws = origin.replace(/^http/, "ws");
   return `${ws}/api/v1/wiki/collab?workspaceId=${encodeURIComponent(workspaceId)}`;
 }

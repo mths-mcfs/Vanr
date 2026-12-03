@@ -7,6 +7,7 @@ import {
   AGENT_MOUTHS,
   type AgentAppearance,
   type AgentInbox,
+  CREDENTIAL_PROVIDERS,
   type Credential,
   can,
   type InstructionVersion,
@@ -27,7 +28,9 @@ import {
   DEFAULT_MODEL,
   findModel,
   MODELS,
+  utilityModel,
 } from "@vanr/engine/models/catalog";
+import { PRICES } from "@vanr/engine/models/prices";
 import { ANSWER_MODES } from "@vanr/engine/reply-rule";
 import { keyPreview } from "@vanr/engine/seal";
 import { HANDLE_RE } from "@vanr/engine/text";
@@ -60,7 +63,7 @@ import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, 
 import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
-import { platformKeyAvailable } from "../models";
+import { credentialProvidersOf, defaultModelOf, modelProviderOf, platformKeyAvailable } from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
 import { type Executor, executorModelOk, harnessView, withPlanOwner, withPlanOwners } from "../runners/plans";
@@ -135,6 +138,27 @@ function advisorColumns(
     });
   return { advisorModel: asked.model, advisorMaxUses: asked.maxUses };
 }
+
+/** A credential only runs its own provider's models: the pair is refused here, before a run fails on it. */
+async function requireModelRuns(
+  deps: AppDeps,
+  payer: Pick<AgentRow, "workspaceId" | "credentialId">,
+  model: string,
+) {
+  const provider = await modelProviderOf(deps, payer);
+  if (provider && findModel(model)?.provider !== provider)
+    throw badRequest("The agent's credential does not run this model", { field: "model", provider });
+}
+
+/** The agent, if its model, credential and advisor are still the ones that were checked: another edit may have landed. */
+const samePair = (row: AgentRow) =>
+  and(
+    eq(agents.id, row.id),
+    eq(agents.model, row.model),
+    sql`${agents.credentialId} is not distinct from ${row.credentialId}`,
+    sql`${agents.advisorModel} is not distinct from ${row.advisorModel}`,
+  );
+const pairChanged = () => conflict("agent.changed", "Someone else just changed this agent. Try again.");
 
 const agentFields = {
   name: z.string().trim().min(1).max(60),
@@ -317,18 +341,25 @@ const firstSentence = (text: string) => {
 };
 
 export function registerAgents(app: Hono<AppEnv>) {
-  app.get("/api/v1/models", (c) => {
-    requireUser(c);
-    const models: Model[] = MODELS.map((m) => ({
-      id: m.id,
-      label: m.label,
-      provider: "anthropic",
-      inputPricePerMillion: m.price.input,
-      outputPricePerMillion: m.price.output,
-      advisors: [...(ADVISOR_PAIRS[m.id] ?? [])],
-      available: true,
-    }));
-    return c.json({ models, defaultModel: DEFAULT_MODEL });
+  app.get("/api/v1/models", async (c) => {
+    const user = requireUser(c);
+    const { db, now } = c.get("deps");
+    // Another provider's models only show to whoever sets agents up in a workspace with its key.
+    const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
+    const models: Model[] = MODELS.flatMap((m) => {
+      const price = PRICES.at(m.id, now());
+      if (!price || !providers.has(m.provider)) return [];
+      return {
+        id: m.id,
+        label: m.label,
+        provider: m.provider,
+        inputPricePerMillion: price.input,
+        outputPricePerMillion: price.output,
+        advisors: [...(ADVISOR_PAIRS[m.id] ?? [])],
+        available: true,
+      };
+    });
+    return c.json({ models, defaultModel: await defaultModelOf(db, user.id) });
   });
 
   app.get(`${WORKSPACE}/agents`, async (c) => {
@@ -357,7 +388,12 @@ export function registerAgents(app: Hono<AppEnv>) {
     await requireMemberIds(db, me.workspaceId, [ownerUserId, ...(input.audience?.userIds ?? [])]);
     await requireCredential(db, me.workspaceId, input.credentialId);
     const channelIds = await workspaceChannelIds(db, me.workspaceId, [...new Set(input.channelIds ?? [])]);
-    const advised = advisorColumns(input.model ?? DEFAULT_MODEL, input.advisor, null);
+    const payer = { workspaceId: me.workspaceId, credentialId: input.credentialId ?? null };
+    const model =
+      input.model ??
+      utilityModel((await modelProviderOf(c.get("deps"), payer)) ?? "anthropic", DEFAULT_MODEL);
+    await requireModelRuns(c.get("deps"), payer, model);
+    const advised = advisorColumns(model, input.advisor, null);
     const id = newId("agt");
     let row: AgentRow | undefined;
     try {
@@ -371,7 +407,7 @@ export function registerAgents(app: Hono<AppEnv>) {
             handle: input.handle,
             role: input.role,
             instructions: input.instructions ?? "",
-            model: input.model ?? DEFAULT_MODEL,
+            model,
             ownerUserId,
             visibilityMode: input.audience?.mode ?? "everyone",
             audienceUserIds: input.audience?.userIds ?? [],
@@ -458,37 +494,45 @@ export function registerAgents(app: Hono<AppEnv>) {
       ...(input.audience?.userIds ?? []),
     ]);
     await requireCredential(db, me.workspaceId, input.credentialId);
-    const advised = advisorColumns(input.model ?? row.model, input.advisor, row);
-    // Instructions only change through the versioned writer (author, reason, undo).
-    if (input.instructions !== undefined)
-      await writeInstructions(db, now(), {
-        agentId: row.id,
-        text: input.instructions,
-        author: { type: "person", id: me.userId },
-        reason: input.instructionsReason ?? "",
-        source: "edit",
-      });
-    const [updated] = await db
-      .update(agents)
-      .set({
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.role !== undefined ? { role: input.role } : {}),
-        ...(input.model !== undefined ? { model: input.model } : {}),
-        ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
-        ...(input.audience !== undefined
-          ? { visibilityMode: input.audience.mode, audienceUserIds: input.audience.userIds }
-          : {}),
-        ...(input.credentialId !== undefined ? { credentialId: input.credentialId } : {}),
-        ...(input.budgetPerMonthUsd !== undefined
-          ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
-          : {}),
-        ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
-        ...advised,
-        updatedAt: now(),
-      })
-      .where(eq(agents.id, row.id))
-      .returning();
-    if (!updated) throw notFound("Agent not found");
+    const model = input.model ?? row.model;
+    const credentialId = input.credentialId === undefined ? row.credentialId : input.credentialId;
+    if (model !== row.model || credentialId !== row.credentialId)
+      await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model);
+    const advised = advisorColumns(model, input.advisor, row);
+    const binds =
+      input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined;
+    // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
+    const updated = await db.transaction(async (tx) => {
+      // Instructions only change through the versioned writer (author, reason, undo).
+      if (input.instructions !== undefined)
+        await writeInstructions(tx, now(), {
+          agentId: row.id,
+          text: input.instructions,
+          author: { type: "person", id: me.userId },
+          reason: input.instructionsReason ?? "",
+          source: "edit",
+        });
+      const [saved] = await tx
+        .update(agents)
+        .set({
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.role !== undefined ? { role: input.role } : {}),
+          ...(binds ? { model, credentialId, ...advised } : {}),
+          ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
+          ...(input.audience !== undefined
+            ? { visibilityMode: input.audience.mode, audienceUserIds: input.audience.userIds }
+            : {}),
+          ...(input.budgetPerMonthUsd !== undefined
+            ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
+            : {}),
+          ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
+          updatedAt: now(),
+        })
+        .where(binds ? samePair(row) : eq(agents.id, row.id))
+        .returning();
+      if (!saved) throw binds ? pairChanged() : notFound("Agent not found");
+      return saved;
+    });
     // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
     if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
     if (input.ownerUserId !== undefined && input.ownerUserId !== row.ownerUserId)
@@ -653,6 +697,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (input.model !== undefined) {
       const ok = remote ? executorModelOk(input.harness as Executor, input.model) : !!findModel(input.model);
       if (!ok) throw badRequest("Unknown model", { field: "model" });
+      if (!remote && input.model !== row.model) await requireModelRuns(deps, row, input.model);
     }
     const fallback = input.fallback !== undefined ? { harnessFallback: input.fallback } : {};
     const [updated] = await db
@@ -678,9 +723,9 @@ export function registerAgents(app: Hono<AppEnv>) {
             }
           : { ...fallback, updatedAt: now() },
       )
-      .where(eq(agents.id, row.id))
+      .where(remote || input.model === undefined ? eq(agents.id, row.id) : samePair(row))
       .returning();
-    if (!updated) throw notFound("Agent not found");
+    if (!updated) throw pairChanged();
     return c.json(await harnessView(deps, updated, me.userId));
   });
 
@@ -711,7 +756,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       z
         .object({
           label: z.string().trim().min(1).max(60),
-          provider: z.enum(["anthropic", "openai"]),
+          provider: z.enum(CREDENTIAL_PROVIDERS),
           apiKey,
           providerAccount: z.string().max(100).optional(),
           providerProject: z.string().max(100).optional(),

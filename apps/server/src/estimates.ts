@@ -11,7 +11,6 @@
 // the latest executions really cost, measured in the ledger.
 import type { RoutineEstimate } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
@@ -38,21 +37,22 @@ const GOAL_CHARS = 4000;
 /** How many of the routine's executions go into the average. */
 const RECENT_RUNS = 10;
 
-/** A model without a row in the price table is billed as the default (the runtime's same rule). */
-const billedModel = (model: string, at: Date) => (PRICES.at(model, at) ? model : DEFAULT_MODEL);
-
 const callUsd = (model: string, promptBytes: number, at: Date) =>
-  estimateUsd(PRICES, { model: billedModel(model, at), promptBytes, maxTokens: COMPLETE_MAX_TOKENS, at });
+  estimateUsd(PRICES, { model, promptBytes, maxTokens: COMPLETE_MAX_TOKENS, at });
+
+/** Without a price there is no ceiling to show: the runtime refuses the call. */
+const priced = (speakers: readonly AgentRow[], at: Date) => speakers.every((a) => PRICES.at(a.model, at));
 
 /**
  * The ceiling of opening a debate: every turn of the agents in every round, plus the synthesis. The title and the
- * goal at the route's maximum, unless the text is already known (the routine that opens the debate).
+ * goal at the route's maximum, unless the text is already known (the routine that opens the debate). No ceiling when
+ * a speaker's model has no price.
  */
 export function debateEstimate(
   speakers: readonly AgentRow[],
   input: { roundLimit: number; format?: "decision" | "plan"; titleChars?: number; goalChars?: number },
   at: Date,
-): { calls: number; upToUsd: number } {
+): { calls: number; upToUsd: number | null } {
   // `roundLimit` counts the challenge rounds after the blind round 0: each agent speaks roundLimit + 1 times.
   const roundLimit = Math.min(Math.max(0, input.roundLimit), MAX_ROUNDS);
   const turns = roundLimit + 1;
@@ -61,15 +61,17 @@ export function debateEstimate(
     BYTES_PER_CHAR * ((input.titleChars ?? TITLE_CHARS) + (input.goalChars ?? GOAL_CHARS) + TRANSCRIPT_CHARS);
   const debateBytes = (parts: { system: string; prompt: string }) =>
     utf8Bytes(parts.system) + utf8Bytes(parts.prompt) + open;
+  const lead = speakers[0];
+  const calls = speakers.length * turns + (lead ? 1 : 0);
+  if (!priced(speakers, at)) return { calls, upToUsd: null };
   let upToUsd = 0;
   // The longest turn: outside the blind round, with options and positions at the ceiling (TURN_EXTRA_CHARS).
   const turn = { pseudonym: "", blind: false, options: "", context: "" };
   const extra = BYTES_PER_CHAR * TURN_EXTRA_CHARS;
   for (const agent of speakers)
     upToUsd += turns * callUsd(agent.model, debateBytes(turnPrompt(agent, debate, turn)) + extra, at);
-  const lead = speakers[0];
   if (lead) upToUsd += callUsd(lead.model, debateBytes(synthesisPrompt(lead, debate, "")), at);
-  return { calls: speakers.length * turns + (lead ? 1 : 0), upToUsd };
+  return { calls, upToUsd };
 }
 
 /** The workspace's agents, in the order asked (a repeated one counts once; an archived or outside one, none). */
@@ -134,10 +136,10 @@ export async function estimateRoutine(
 ): Promise<RoutineEstimate> {
   const target = targetOf(row);
   const extra = contextChars(triggersOf(row));
-  let bound: { upToUsd: number; calls: number } | null = null;
+  let bound: { upToUsd: number | null; calls: number } | null = null;
   if (target.kind === "file") {
     const [agent] = await speakerAgents(db, workspaceId, [row.agentId]);
-    if (agent)
+    if (agent && priced([agent], at))
       bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
   } else if (target.kind === "debate")
     bound = debateEstimate(
