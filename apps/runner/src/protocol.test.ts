@@ -178,6 +178,7 @@ test("every frame the runner sends passes the engine schema, and the runner acce
     await next((f) => f.type === "pong");
 
     await ok("exec", { command: "echo hi" }, true);
+    await ok("code.eval", { code: "6 * 7" });
     await ok("write", { path: "a.txt", content: "x" });
     await ok("read", { path: "a.txt" });
     await ok("list", { path: "." });

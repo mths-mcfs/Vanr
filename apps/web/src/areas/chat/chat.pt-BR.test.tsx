@@ -47,6 +47,7 @@ describe("conversa em português", () => {
     const field = screen.getByRole("textbox", { name: "Escreva em #general" });
     await app.user.type(field, "@scout oi");
     expect(screen.getByText("Scout vai responder")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Formatação" }));
     expect(screen.getByRole("toolbar", { name: "Formatação" })).toBeDefined();
   });
 

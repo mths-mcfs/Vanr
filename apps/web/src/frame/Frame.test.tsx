@@ -420,48 +420,109 @@ describe("the sidebar on a wide screen", () => {
 });
 
 describe("the home of a workspace", () => {
-  test("a budget event refreshes the percentage shown on home", async () => {
+  const cards = async () =>
+    within(await screen.findByRole("list", { name: "Where things stand" }))
+      .getAllByRole("listitem")
+      .map((card) => card.textContent);
+  /** A server whose overview answers what `change` makes of it. */
+  const withOverview = (change: (overview: Record<string, unknown>) => Record<string, unknown>) => {
     const server = newServer();
-    let budgetSpentPct = 38;
     const fetch = server.fetch.bind(server);
     server.fetch = (jar) => {
       const send = fetch(jar);
       return async (url, init) => {
         const response = await send(url, init);
         return url.endsWith("/overview") && response.ok
-          ? Response.json({ ...(await response.json()), budgetSpentPct })
+          ? Response.json(change(await response.json()))
           : response;
       };
     };
+    return server;
+  };
+
+  test("a budget event refreshes the share on the budget card", async () => {
+    let budgetSpentPct = 38;
+    const server = withOverview((overview) => ({ ...overview, budgetSpentPct }));
     const app = await open(HOME, { server });
-    await screen.findByText(/38% of this month's agent budget/);
-    budgetSpentPct = 95;
+    expect((await cards())[0]).toContain("38%");
+    budgetSpentPct = 112.4;
     await act(async () =>
       app.server.emit("workspace_birchwood", {
         type: "budget.threshold_reached",
         agentId: "agt_scout",
-        spentUsd: 95,
+        spentUsd: 112.4,
         budgetUsd: 100,
       }),
     );
-    await screen.findByText(/95% of this month's agent budget/);
+    await waitFor(async () => expect((await cards())[0]).toContain("112%"));
   });
 
-  test("says who works here, who is working and what waits, in sentences", async () => {
+  test("says who works here and what waits, with a card for the budget, the decisions and the runs", async () => {
     await open();
     expect(
       await screen.findByText(
-        "4 people and 3 agents work here. Scout and Ledger are at work. 2 approvals are waiting for you. 38% of this month's agent budget is spent.",
+        "4 people and 3 agents work here. Scout and Ledger are at work. 2 approvals are waiting for you.",
       ),
     ).toBeDefined();
-    expect(screen.queryByRole("heading", { level: 2, name: "First steps" })).toBeNull();
+    expect(await cards()).toEqual([
+      "Agent budget38% of this month's budget spentSee usage",
+      "Waiting for your decision2 requestsSee approvals",
+      "Running now2 runs",
+    ]);
+    expect(screen.queryByRole("heading", { level: 2, name: "First steps" }) === null).toBe(true);
   });
 
-  test("a member without the right to see usage is not told the budget", async () => {
-    await open(HOME, { signedInAs: "usr_iris" });
+  test("a member without the right to see usage has no budget card, whatever the server answers", async () => {
+    const server = withOverview((overview) => ({ ...overview, budgetSpentPct: 38 }));
+    const app = await open(HOME, { server, signedInAs: "usr_iris" });
     expect(
       await screen.findByText("4 people and 3 agents work here. Scout and Ledger are at work."),
     ).toBeDefined();
+    expect(await cards()).toEqual([
+      "Waiting for your decision0 requestsNothing to decide",
+      "Running now2 runs",
+    ]);
+    expect(screen.getByRole("main").textContent).not.toContain("38%");
+    expect(calls(app, "getUsage")).toBe(0);
+  });
+
+  test("a budget nobody has spent from yet has no card", async () => {
+    await open(HOME, { server: withOverview((overview) => ({ ...overview, budgetSpentPct: 0 })) });
+    expect((await cards()).map((card) => card?.slice(0, 7))).toEqual(["Waiting", "Running"]);
+  });
+
+  test("the decisions card has the amber dot and the way to the approvals only while some wait", async () => {
+    let myApprovalQueue = 1;
+    const app = await open(HOME, { server: withOverview((overview) => ({ ...overview, myApprovalQueue })) });
+    const card = async () => {
+      const label = await screen.findByText("Waiting for your decision");
+      return label.closest("li") as HTMLElement;
+    };
+    const dot = async () => (await card()).querySelector(".side__decision") !== null;
+    const link = within(await card()).getByRole("link", { name: "See approvals" });
+    expect([await dot(), link.getAttribute("href")]).toEqual([true, `${HOME}/approvals`]);
+    myApprovalQueue = 0;
+    await act(async () =>
+      app.server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
+    );
+    await within(await card()).findByText("Nothing to decide");
+    expect([await dot(), within(await card()).queryByRole("link") === null]).toEqual([false, true]);
+  });
+
+  test.each([
+    ["one person", { people: 1 }, true],
+    ["no agent", { agents: 0 }, true],
+    ["people and agents", {}, false],
+  ])("a workspace with %s: the first steps show only while someone is missing", async (_, change, shown) => {
+    await open(HOME, { server: withOverview((overview) => ({ ...overview, ...change })) });
+    await cards();
+    const steps = screen.queryByRole("region", { name: "First steps" });
+    expect(steps !== null).toBe(shown);
+    if (steps === null) return;
+    const hrefs = within(steps)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    expect(hrefs).toEqual([`${HOME}/agents/new`, `${HOME}/settings/members`]);
   });
 
   test("a failure to load says so and can be retried", async () => {

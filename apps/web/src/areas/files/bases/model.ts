@@ -210,6 +210,11 @@ export function cellText(def: BasePropDef, row: BaseRow, context: CellContext): 
   }
 }
 
+export const titleOf = (table: BaseTable, row: BaseRow) => {
+  const value = row.props[table.titlePropId];
+  return typeof value === "string" ? value : "";
+};
+
 /** The view's columns: the title first, then the saved order, then the ones added since. Hidden ones out. */
 export function viewColumns(table: BaseTable, config: BaseViewConfig): BasePropDef[] {
   const saved = config.columns ?? [];
@@ -415,3 +420,118 @@ export function groupRows(
 /** The properties a board can group by: the ones a card can be dragged across. */
 export const groupable = (def: BasePropDef) =>
   def.type === "select" || def.type === "status" || def.type === "checkbox" || def.type === "person";
+
+/** What a chart can group by, as the server's grouping takes it: a row never falls in two groups. */
+export const chartable = (def: BasePropDef) => {
+  const kind = filterKind(def as PropDef);
+  return kind !== "multi" && kind !== "file";
+};
+export const isNumeric = (def: BasePropDef) => filterKind(def as PropDef) === "number";
+export const isDated = (def: BasePropDef) => filterKind(def as PropDef) === "date";
+
+type ChartConfig = NonNullable<BaseViewConfig["chart"]>;
+export type Chart = {
+  kind: ChartConfig["kind"];
+  agg: NonNullable<ChartConfig["agg"]>;
+  x: BasePropDef | undefined;
+  y: BasePropDef | undefined;
+};
+
+/** A view's chart, without the properties that no longer fit it. A single number has no groups. */
+export function chartOf(table: BaseTable, config: BaseViewConfig): Chart {
+  const { kind = "column", agg = "count", x, y } = config.chart ?? {};
+  return {
+    kind,
+    agg,
+    x: kind === "number" ? undefined : table.defs.find((def) => def.id === x && chartable(def)),
+    y: agg === "count" ? undefined : table.defs.find((def) => def.id === y && isNumeric(def)),
+  };
+}
+
+export const chartReady = ({ agg, y }: Chart) => agg === "count" || y !== undefined;
+
+/** The properties a form asks for, in its order; one that never chose asks for all that can be filled. */
+export function formDefs(table: BaseTable, config: BaseViewConfig): BasePropDef[] {
+  const fillable = table.defs.filter((def) => !isComputed(def));
+  return config.formProps?.flatMap((id) => fillable.find((def) => def.id === id) ?? []) ?? fillable;
+}
+
+export type CalendarDates = { start: BasePropDef; end: BasePropDef | undefined };
+
+/** The dates a calendar places rows by, or null when it has no date property. */
+export function calendarDates(table: BaseTable, config: BaseViewConfig): CalendarDates | null {
+  const dated = (id: string | null | undefined) => table.defs.find((def) => def.id === id && isDated(def));
+  const start = dated(config.dateProp);
+  return start === undefined ? null : { start, end: dated(config.endProp) };
+}
+
+const DAY_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The day so many days after a day. */
+export function shiftDay(day: string, days: number): string {
+  const at = new Date(`${day}T00:00:00Z`);
+  at.setUTCDate(at.getUTCDate() + days);
+  return at.toISOString().slice(0, 10);
+}
+
+const localDay = (at: Date) =>
+  `${String(at.getFullYear()).padStart(4, "0")}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+
+/**
+ * The rows that touch the days from `from` up to (not including) `to`. The server reads an instant by its
+ * UTC day, up to a day away from the person's, so the window is a day wider on each side.
+ */
+export function calendarWindow({ start, end }: CalendarDates, from: Date, to: Date): BaseFilter {
+  const first = shiftDay(localDay(from), -1);
+  const last = localDay(to);
+  const own: BaseFilter = { prop: start.id, op: "overlaps", value: [first, last] };
+  if (end === undefined) return own;
+  return {
+    or: [
+      own,
+      {
+        and: [
+          { prop: start.id, op: "on_or_before", value: last },
+          { prop: end.id, op: "on_or_after", value: first },
+        ],
+      },
+    ],
+  };
+}
+
+export type CalendarSpan = { start: string; end: string | undefined; allDay: boolean };
+
+/**
+ * When a row happens, as a calendar takes it: `end` is the first moment after it, so the last day of a
+ * range (which the row includes) ends at the start of the next one. Null when the row has no date.
+ */
+export function calendarSpan({ start, end }: CalendarDates, row: BaseRow): CalendarSpan | null {
+  const own = rangeOf(rawCell(start, row));
+  if (own === null) return null;
+  const ends = [own.end, end === undefined ? undefined : rangeOf(rawCell(end, row))?.start].filter(
+    (each) => each !== undefined,
+  );
+  if (DAY_ONLY.test(own.start)) {
+    const last = ends
+      .map((each) => (DAY_ONLY.test(each) ? each : localDay(new Date(each))))
+      .reduce((a, b) => (b > a ? b : a), own.start);
+    return { start: own.start, end: shiftDay(last, 1), allDay: true };
+  }
+  const after = ends
+    .map((each) => new Date(DAY_ONLY.test(each) ? `${shiftDay(each, 1)}T00:00:00` : each).getTime())
+    .filter((at) => at > new Date(own.start).getTime());
+  return {
+    start: own.start,
+    end: after.length === 0 ? undefined : new Date(Math.max(...after)).toISOString(),
+    allDay: false,
+  };
+}
+
+/** A date cell's own start and end: a range, or the instant a row was made or changed. */
+function rangeOf(value: unknown): { start: string; end: string | undefined } | null {
+  if (typeof value === "string" && value !== "") return { start: value, end: undefined };
+  if (typeof value !== "object" || value === null) return null;
+  const { start, end } = value as { start?: unknown; end?: unknown };
+  if (typeof start !== "string" || start === "") return null;
+  return { start, end: typeof end === "string" && end !== "" ? end : undefined };
+}

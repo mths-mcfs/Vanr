@@ -10,6 +10,7 @@ import {
   Button,
   Chip,
   EmptyState,
+  Icon,
   Menu,
   MenuContent,
   MenuItem,
@@ -87,7 +88,7 @@ export function InboxScreen() {
           )}
         </div>
         <AppLink className="app-link inbox__prefs" route="notificationSettings" params={{ workspaceId }}>
-          <SlidersHorizontal aria-hidden="true" size={16} />
+          <Icon icon={SlidersHorizontal} />
           {t("preferences")}
         </AppLink>
       </header>
@@ -308,7 +309,7 @@ function NoticeList({ workspaceId, filter }: { workspaceId: string; filter: Noti
       <div className="inbox__tools">
         <Button
           size="sm"
-          icon={<CheckCheck aria-hidden="true" />}
+          icon={<Icon icon={CheckCheck} size="sm" />}
           disabled={!unreadHere}
           loading={readAll.isPending}
           onClick={() =>
@@ -463,7 +464,7 @@ function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspace
           <Button
             size="sm"
             variant="ghost"
-            icon={<Check aria-hidden="true" />}
+            icon={<Icon icon={Check} size="sm" />}
             loading={complete.isPending}
             onClick={() => complete.mutate({ ...ids, body: { done: true } }, { onError: outcome.failed })}
           >
@@ -473,7 +474,7 @@ function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspace
         <Button
           size="sm"
           variant="ghost"
-          icon={<Pin aria-hidden="true" />}
+          icon={<Icon icon={Pin} size="sm" />}
           aria-label={t("save")}
           aria-pressed={notice.savedAt !== null}
           loading={save.isPending}
@@ -494,7 +495,7 @@ function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspace
             <Button
               size="sm"
               variant="ghost"
-              icon={<AlarmClock aria-hidden="true" />}
+              icon={<Icon icon={AlarmClock} size="sm" />}
               aria-label={t("snooze")}
               loading={snooze.isPending}
             />
@@ -525,7 +526,7 @@ function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspace
             <Button
               size="sm"
               variant="ghost"
-              icon={<BellRing aria-hidden="true" />}
+              icon={<Icon icon={BellRing} size="sm" />}
               aria-label={t("remind")}
               aria-pressed={notice.remindAt !== null}
               loading={remind.isPending}

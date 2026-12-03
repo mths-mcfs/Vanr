@@ -10,6 +10,8 @@ export interface BaseQueryBody {
   filter?: T.BaseFilter | null;
   sorts?: T.BaseSort[];
   groupBy?: { prop: string; hideEmpty?: boolean } | null;
+  /** A narrowing ANDed to the filter, checked on its own: the calendar's window. */
+  within?: T.BaseFilter | null;
   search?: string;
   limit?: number;
   cursor?: string | null;
@@ -55,6 +57,11 @@ export const bases = {
     "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/query",
     BaseQueryResult,
   ).body<BaseQueryBody>(),
+  createBaseTableAggregate: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/aggregate",
+    C.BaseAggregateResult,
+  ).body<T.BaseAggregateInput>(),
   createBaseTableRow: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/rows",

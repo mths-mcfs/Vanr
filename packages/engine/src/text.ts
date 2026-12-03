@@ -76,3 +76,8 @@ export function parseMentions(body: string): string[] {
   }
   return [...found];
 }
+
+/** The start of the text, up to `max` UTF-16 units and never ending in half a surrogate pair. */
+export function cutText(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") : text;
+}

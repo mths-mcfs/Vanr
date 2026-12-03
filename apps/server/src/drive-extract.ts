@@ -1,22 +1,28 @@
-// The Drive's extraction queue: each version of a file with text (PDF, Office, large text) or an image
-// goes in as `pending`; the tick claims with SKIP LOCKED (two servers don't take the same one), extracts
-// in a Worker with a deadline, saves the markdown per page and the thumbnail, and reindexes the file in
-// the search. A claim that stalled (the server went down in the middle) goes back to the queue after
+// The Drive's extraction queue: each version of a file with text (PDF, Office, HTML, large text, audio when there
+// is a Whisper server) or an image goes in as `pending`; the tick claims with SKIP LOCKED (two servers don't take
+// the same one), extracts in a Worker with a deadline, saves the markdown per page and the thumbnail, and reindexes
+// the file in the search. A claim that stalled (the server went down in the middle) goes back to the queue after
 // 10 min; after 3 attempts it gives up with an error.
 import { schema } from "@vanr/engine/db";
-import { isLegacyOffice, isOffice, isTextual, SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
+import {
+  isLegacyOffice,
+  isOffice,
+  isTextual,
+  isZipDocument,
+  SNIFF_BYTES,
+  sniffType,
+} from "@vanr/engine/file-type";
 import { randomId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "./context";
-import type { Page } from "./drive-extract-core";
+import { DEFAULT_LIMITS, EXTRACT_TIMEOUT_MS, type Page } from "./drive-extract-core";
 import { confirmBlobs, DestinationChanged, discardBlob, StorageUnavailable } from "./integrations/storage";
 import { log } from "./logger";
 import { reindex } from "./search-index";
 
 const { files, fileVersions } = schema;
 
-export const EXTRACT_TIMEOUT_MS = 60_000;
 /** A file larger than this is not read to extract (it stays without text and without a thumbnail). */
 export const MAX_EXTRACT_BYTES = 100 * 1024 * 1024;
 const STALE_MS = 10 * 60_000;
@@ -48,19 +54,31 @@ function outageOf(reason: string | null): { since: number; waits: number } | nul
 /** An image with more pixels than this doesn't become a thumbnail (decompression bomb). */
 const MAX_THUMB_PIXELS = 40_000_000;
 const THUMB_TYPES = /^image\/(png|jpeg|gif|webp|avif)$/;
+const AUDIO_TYPES = /^audio\/(mpeg|wav|ogg|mp4|webm)$/;
+export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+/** With 4 versions per pass, the last one still starts before its claim goes stale. */
+const WHISPER_TIMEOUT_MS = 2 * 60_000;
+
+/** The types the extraction Worker reads. */
+const hasText = (type: string) =>
+  type === "application/pdf" || type === "text/html" || isTextual(type) || isZipDocument(type);
 
 /** Does this version have something to extract (text or a thumbnail)? */
-export function extractable(type: string): boolean {
+export function extractable(type: string, drive: AppDeps["config"]["drive"]): boolean {
   return (
-    type === "application/pdf" ||
-    isTextual(type) ||
-    isOffice(type) ||
+    hasText(type) ||
     isLegacyOffice(type) ||
-    THUMB_TYPES.test(type)
+    THUMB_TYPES.test(type) ||
+    (drive.whisperUrl !== null && AUDIO_TYPES.test(type))
   );
 }
 
-/** Extracts in a Worker; past the deadline the Worker is terminated (a PDF that hangs doesn't hold the server). */
+type WorkerMessage = { child: number | null } | { ok: true; pages: Page[] } | { ok: false; error: string };
+
+/**
+ * Extracts in a Worker; past the deadline the Worker is terminated (a PDF that hangs doesn't hold the server), and
+ * so is the process it started, which wouldn't end with it.
+ */
 export function extractInWorker(
   bytes: Uint8Array,
   type: string,
@@ -68,18 +86,28 @@ export function extractInWorker(
 ): Promise<Page[]> {
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url).href);
   return new Promise<Page[]>((resolve, reject) => {
+    let child: number | null = null;
     const timer = setTimeout(() => {
       worker.terminate();
+      try {
+        if (child !== null) process.kill(child, "SIGKILL");
+      } catch {
+        // It ended by itself just before.
+      }
       reject(new Error("extraction timed out"));
     }, timeoutMs);
     const done = () => {
       clearTimeout(timer);
       worker.terminate();
     };
-    worker.onmessage = (e: MessageEvent<{ ok: boolean; pages?: Page[]; error?: string }>) => {
+    worker.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
+      if ("child" in data) {
+        child = data.child;
+        return;
+      }
       done();
-      if (e.data.ok) resolve(e.data.pages ?? []);
-      else reject(new Error(e.data.error ?? "extraction failed"));
+      if (data.ok) resolve(data.pages);
+      else reject(new Error(data.error));
     };
     worker.onerror = (e) => {
       done();
@@ -112,6 +140,25 @@ async function officeToPdf(url: string, bytes: Uint8Array, fileName: string): Pr
   if (sniffType(pdf.subarray(0, SNIFF_BYTES), "x.pdf") !== "application/pdf")
     throw new Error("gotenberg: not a PDF");
   return pdf;
+}
+
+/** Speech to text through a whisper.cpp server. Only with WHISPER_URL. */
+async function transcribe(url: string, bytes: Uint8Array, fileName: string): Promise<Page[]> {
+  if (bytes.length > MAX_AUDIO_BYTES) throw new Error("audio is too large to transcribe");
+  const form = new FormData();
+  form.set("file", new Blob([bytes]), fileName);
+  form.set("language", "auto");
+  form.set("response_format", "json");
+  const res = await fetch(`${url}/inference`, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(WHISPER_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`whisper ${res.status}`);
+  const { text } = (await res.json()) as { text?: unknown };
+  if (typeof text !== "string") throw new Error("whisper: no text in the answer");
+  const markdown = text.trim().slice(0, DEFAULT_LIMITS.textChars);
+  return markdown ? [{ page: 1, markdown }] : [];
 }
 
 type VersionRow = typeof fileVersions.$inferSelect;
@@ -260,7 +307,10 @@ async function extractOne(deps: AppDeps, v: VersionRow, timeoutMs: number): Prom
         sourceType = "application/pdf";
       }
     }
-    if (sourceType === "application/pdf" || isTextual(sourceType) || isOffice(sourceType)) {
+    const whisper = deps.config.drive.whisperUrl;
+    if (whisper && AUDIO_TYPES.test(type)) {
+      set.pages = await transcribe(whisper, bytes, v.fileName ?? "audio");
+    } else if (hasText(sourceType)) {
       // The Worker keeps the bytes (transferred): send a copy if the thumbnail still uses them.
       set.pages = await extractInWorker(source === bytes ? bytes.slice() : source, sourceType, timeoutMs);
     }

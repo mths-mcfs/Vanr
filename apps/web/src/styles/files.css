@@ -589,6 +589,11 @@
     flex: 0 1 20rem;
   }
 
+  /* A form has no search: its toolbar starts with a button. */
+  .bases .files__toolbar > button:first-child {
+    flex: none;
+  }
+
   .bases__list-row {
     grid-template-columns: minmax(10rem, 2fr) minmax(5rem, auto) repeat(3, minmax(0, 1fr));
   }
@@ -998,6 +1003,129 @@
     color: var(--vr-fg);
   }
 
+  /* Chart: one ink for every mark; only a donut's slices tell groups apart by color, and its legend names each. */
+  .bases__chart,
+  .bases__month,
+  .bases__form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+  }
+
+  .bases__chart text {
+    font-size: var(--vr-text-sm);
+  }
+
+  .bases__chart :focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: var(--vr-ring);
+  }
+
+  .bases__figure {
+    margin: 0;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-2xl);
+    line-height: var(--vr-text-2xl-lh);
+    font-weight: var(--vr-weight-strong);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bases__legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2) var(--vr-space-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bases__legend li {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .bases__swatch {
+    width: var(--vr-space-3);
+    height: var(--vr-space-3);
+    border-radius: var(--vr-radius-1);
+  }
+
+  /* Form: one column of fields, every control with its edge showing. */
+  .bases__form {
+    max-width: 32rem;
+    gap: var(--vr-space-4);
+  }
+
+  .bases__form .bases__select,
+  .bases__form .bases__input,
+  .bases__form .bases__pick {
+    min-height: var(--vr-control-md);
+    background: var(--vr-bg-raised);
+    border-color: var(--vr-line-control);
+  }
+
+  .bases__form .bases__check {
+    align-self: flex-start;
+  }
+
+  .bases__month-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .bases__month-title {
+    flex: 1;
+    margin: 0;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  /*
+   * FullCalendar writes its own sheet into the page, with a palette on :root. Every variable of it is set
+   * again here, nearer to the calendar (styles.test.ts reads the library's list). The popover of a busy
+   * day has a layer of its own, kept under the row's panel.
+   */
+  .bases__calendar {
+    isolation: isolate;
+    min-width: 0;
+    color: var(--vr-fg);
+    --fc-page-bg-color: var(--vr-bg-raised);
+    --fc-neutral-bg-color: var(--vr-bg-sunken);
+    --fc-neutral-text-color: var(--vr-fg-muted);
+    --fc-border-color: var(--vr-line);
+    --fc-button-text-color: var(--vr-on-accent);
+    --fc-button-bg-color: var(--vr-accent);
+    --fc-button-border-color: var(--vr-accent);
+    --fc-button-hover-bg-color: var(--vr-accent-hover);
+    --fc-button-hover-border-color: var(--vr-accent-hover);
+    --fc-button-active-bg-color: var(--vr-accent-hover);
+    --fc-button-active-border-color: var(--vr-accent-hover);
+    --fc-event-bg-color: var(--vr-accent-wash);
+    --fc-event-border-color: var(--vr-line-control);
+    --fc-event-text-color: var(--vr-fg);
+    --fc-event-selected-overlay-color: var(--vr-bg-active);
+    --fc-event-resizer-thickness: var(--vr-space-2);
+    --fc-event-resizer-dot-total-width: var(--vr-space-2);
+    --fc-event-resizer-dot-border-width: var(--vr-border);
+    --fc-daygrid-event-dot-width: var(--vr-space-2);
+    --fc-small-font-size: var(--vr-text-sm);
+    --fc-more-link-bg-color: var(--vr-bg-sunken);
+    --fc-more-link-text-color: var(--vr-fg-muted);
+    --fc-non-business-color: var(--vr-bg-sunken);
+    --fc-bg-event-color: var(--vr-bg-active);
+    --fc-bg-event-opacity: var(--vr-opacity-solid);
+    --fc-highlight-color: var(--vr-bg-active);
+    --fc-today-bg-color: var(--vr-bg-active);
+    --fc-now-indicator-color: var(--vr-accent);
+  }
+
   .bases__group,
   .bases__group-head {
     display: flex;
@@ -1213,4 +1341,54 @@
       grid-template-columns: minmax(0, 1fr);
     }
   }
+}
+
+/* Outside the layer: what FullCalendar's own sheet, which has none, sets on the element itself. */
+.bases__calendar .fc .fc-scrollgrid {
+  background: var(--vr-bg-raised);
+}
+
+.bases__calendar .fc .fc-col-header-cell {
+  padding: var(--vr-space-1);
+  color: var(--vr-fg-muted);
+  font-size: var(--vr-text-sm);
+  font-weight: var(--vr-weight-medium);
+}
+
+.bases__calendar .fc .fc-day-other .fc-daygrid-day-top,
+.bases__calendar .fc .fc-popover-close {
+  opacity: 1;
+}
+
+.bases__calendar .fc .fc-day-other .fc-daygrid-day-number {
+  color: var(--vr-fg-subtle);
+}
+
+.bases__calendar .fc .fc-day-today .fc-daygrid-day-number {
+  font-weight: var(--vr-weight-strong);
+  text-decoration: underline;
+}
+
+.bases__calendar .fc .fc-daygrid-event .fc-event-time,
+.bases__calendar .fc .fc-daygrid-event .fc-event-title {
+  padding: var(--vr-border) var(--vr-space-1);
+  font-weight: var(--vr-weight-medium);
+}
+
+.bases__calendar .fc .fc-daygrid-event {
+  cursor: pointer;
+}
+
+.bases__calendar .fc .fc-daygrid-more-link {
+  color: var(--vr-fg-muted);
+}
+
+.bases__calendar .fc .fc-daygrid-more-link:hover {
+  background: var(--vr-bg-hover);
+}
+
+.bases__calendar .fc .fc-daygrid-event:focus-visible,
+.bases__calendar .fc .fc-daygrid-more-link:focus-visible {
+  outline: var(--vr-ring) solid var(--vr-focus);
+  outline-offset: var(--vr-border);
 }

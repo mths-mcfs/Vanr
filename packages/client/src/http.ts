@@ -310,7 +310,7 @@ export function createTransport(options: TransportOptions = {}): Transport {
       if (!res.ok) {
         const text = await res.text();
         // Why the call ended outranks what was read: an abort while reading the body is still an abort.
-        if (reason) throw failure(null);
+        if (reason) throw failure(res);
         throw errorFromBody(res.status, res.statusText, text);
       }
       if (endpoint.reply.kind === "download") {
@@ -356,7 +356,7 @@ export function createTransport(options: TransportOptions = {}): Transport {
       }
       return r.value;
     } catch (err) {
-      if (reason) throw err instanceof ApiError && err.code === reason ? err : failure(err);
+      if (reason) throw err instanceof ApiError && err.code === reason ? err : failure(res);
       if (err instanceof ApiError) throw err;
       throw failure(err);
     } finally {

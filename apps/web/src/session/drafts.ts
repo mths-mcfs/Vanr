@@ -22,9 +22,14 @@ export type DraftStore = {
 };
 
 export function createDraftStore(store: KeyValueStore): DraftStore {
+  // The page's own copy: a full storage refuses a write and goes on answering with an older text.
+  let current: StoredDrafts | undefined;
   const load = (): StoredDrafts =>
-    readStored(store, STORAGE_KEYS.drafts, StoredDrafts) ?? { owner: null, values: {} };
-  const save = (drafts: StoredDrafts) => writeStored(store, STORAGE_KEYS.drafts, drafts);
+    current ?? readStored(store, STORAGE_KEYS.drafts, StoredDrafts) ?? { owner: null, values: {} };
+  const save = (drafts: StoredDrafts) => {
+    current = drafts;
+    writeStored(store, STORAGE_KEYS.drafts, drafts);
+  };
   return {
     read: (id) => load().values[id],
     write(id, text) {
