@@ -137,7 +137,7 @@ test("the agent's browser: a page giving it orders waits for a person, who watch
 
     // The owner sees what it asks, watches the browser, takes it over and opens a page through the address bar.
     await page.goto(`/workspace/${owner.workspace.id}/agents/${agentId}?tab=environment`);
-    await expect(page.getByText(asks)).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole("main").getByText(asks)).toBeVisible({ timeout: 60_000 });
     const live = page.getByRole("region", { name: t("agents", "live.label", { agent: "Glaze" }) });
     await expect(live.getByRole("img", { name: t("agents", "live.label", { agent: "Glaze" }) })).toBeVisible({
       timeout: 60_000,

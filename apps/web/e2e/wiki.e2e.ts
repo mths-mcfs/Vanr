@@ -515,6 +515,46 @@ test("accept a proposal: an agent's change lands on the page as a new version", 
   );
 });
 
+test("a wide table beside a proposal scrolls in the text column: no cell lies under the proposal", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const owner = await seedUser({ workspace: "Harbour Café" });
+  const title = "Orders";
+  const api = await apiAs(owner);
+  const row = (word: string) => `| ${Array.from({ length: 9 }, (_, i) => `${word}${i}`).join(" | ")} |`;
+  const rows = Array.from({ length: 12 }, () => row("Warehouse"));
+  const body = [row("Department"), `|${" --- |".repeat(9)}`, ...rows, "", "Count the boxes."].join("\n");
+  const slug = await createPage(api, owner, { title, body });
+  await propose(api, owner, slug, { oldStr: "Count the boxes.", newStr: "Count the boxes twice." });
+
+  // Narrow enough to squeeze the text, wide enough to keep the proposal beside it.
+  await page.setViewportSize({ width: 820, height: 900 });
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  const proposals = page.getByRole("region", { name: t("wiki", "proposals.title", { count: 1 }) });
+  const accept = proposals.getByRole("button", { name: t("wiki", "proposals.accept") });
+  const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+  const table = editor.getByRole("table");
+  await expect(editor).toHaveAttribute("contenteditable", "true");
+  await expect(accept).toBeVisible();
+  const [text, notes] = [await table.boundingBox(), await proposals.boundingBox()];
+  if (text === null || notes === null) throw new Error("the table or the proposal is not on screen");
+  expect(notes.y).toBeLessThan(text.y + text.height);
+  expect(text.x + text.width).toBeLessThanOrEqual(notes.x);
+
+  // The last column is reached by scrolling the table, and still takes typing.
+  const last = table.getByRole("cell", { name: "Warehouse8" }).first();
+  await last.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" north");
+  await expect(table.getByRole("cell", { name: "Warehouse8 north" })).toBeInViewport();
+  await expect(accept).toBeVisible();
+});
+
 test("accept a proposal that no longer applies: the person is told, and nothing is saved", async ({
   page,
   t,

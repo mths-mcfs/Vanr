@@ -473,7 +473,14 @@
     overflow-x: auto;
   }
 
+  /* The table scrolls in the text column, never under the notes beside it; its body lays the cells out. */
   .wiki-prose table {
+    display: block;
+    overflow-x: auto;
+  }
+
+  .wiki-prose tbody {
+    display: table;
     min-width: 100%;
     border-collapse: separate;
     border-spacing: 0 2px;
