@@ -40,12 +40,16 @@ async function openGrid(
   count: number,
   config: BaseViewConfig = {},
   stage = (n: number): string => (n % 2 === 0 ? "todo" : "done"),
+  options?: string[],
 ) {
   const server = newServer();
   const tasks = server.bases.bases[0];
   const view = tasks?.views[0];
   if (tasks === undefined || view === undefined) throw new Error("no seeded base");
   view.config = config;
+  const status = tasks.table.defs.find((def) => def.id === "status");
+  if (status !== undefined && options !== undefined)
+    status.options = options.map((name) => ({ id: name, name }));
   tasks.rows = [];
   for (let n = 0; n < count; n++)
     server.bases.row(tasks, { [tasks.table.titlePropId]: `Row ${n}`, status: stage(n), hours: n }, ana);
@@ -155,6 +159,18 @@ describe("a long grid", () => {
     // After the header, To do with its 160 rows (100 came) and Doing, which is empty.
     expect(title(99)?.closest("tr")?.getAttribute("aria-rowindex")).toBe("102");
     expect(head("Done 40")?.closest("tr")?.getAttribute("aria-rowindex")).toBe("164");
+  });
+
+  test("with empty groups hidden, one that has rows stays, also when none of them came", async () => {
+    const stages = Array.from({ length: 22 }, (_, n) => `Stage ${n}`);
+    const config = { groupBy: { prop: "status", hideEmpty: true } };
+    // 100 rows in each of the first 21: the server sends 2,000, none of them of the 21st.
+    const { grid, scroll } = await openGrid(2100, config, (n) => `Stage ${Math.floor(n / 100)}`, stages);
+    expect(grid.getAttribute("aria-rowcount")).toBe("2122");
+    await scroll(2100 * (ROW + 2));
+    const last = await within(grid).findByRole("heading", { name: "Stage 20 100" });
+    expect(last.closest("tr")?.getAttribute("aria-rowindex")).toBe("2022");
+    expect(within(grid).queryByRole("heading", { name: /^Stage 21/ })).toBeNull();
   });
 
   test("options that were removed are one group, with one line of its own", async () => {

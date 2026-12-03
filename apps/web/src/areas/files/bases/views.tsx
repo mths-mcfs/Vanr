@@ -100,9 +100,7 @@ function groupsOf(
       newProps: value === undefined || value === null ? undefined : { [def.id]: value },
     };
   });
-  const groups = every.filter(
-    (group) => props.view.config.groupBy?.hideEmpty !== true || group.rows.length > 0,
-  );
+  const groups = every.filter((group) => props.view.config.groupBy?.hideEmpty !== true || group.total > 0);
   return { def, groups, every };
 }
 

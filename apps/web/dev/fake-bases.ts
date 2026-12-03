@@ -409,8 +409,8 @@ export class FakeBases {
         const groups = by === undefined ? undefined : [...this.grouped(base, rows, by)];
         const from = Number(params.cursor ?? 0);
         const to = from + (typeof params.limit === "number" ? params.limit : 200);
-        // A grouped answer is one page, with the first rows of each group.
-        const page = groups?.flatMap(([, each]) => each.slice(0, 100)) ?? rows.slice(from, to);
+        // A grouped answer is one page, with the first rows of each group, and no more than 2,000 in all.
+        const page = groups?.flatMap(([, each]) => each.slice(0, 100)).slice(0, 2000) ?? rows.slice(from, to);
         return reply(200, {
           rows: page.map((row) => this.shown(base, row)),
           total: rows.length,
