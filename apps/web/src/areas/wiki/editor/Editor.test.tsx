@@ -488,6 +488,18 @@ describe("proposed changes in the live text", () => {
     expect(editor.before("p/0")).toBe("Wash.");
   }, 20_000);
 
+  test("a passage of many equal blocks keeps its card by the one with no equal that is left of it", async () => {
+    const body = `Prepare.\n\n${"Wash.\n\n".repeat(700)}Pack.\n\nStop.\n\nThe end.\n`;
+    const { mine, theirs } = shared(body);
+    const editor = await open(mine, asksOn(body, [body.slice(10, body.indexOf("\n\nStop.")), "Go."]));
+    await act(async () => {
+      typeAtBlock(theirs, 0, "Ready. ");
+      typeAtBlock(theirs, 702, "Now. ");
+      textOf(theirs).delete(1, 1);
+    });
+    expect([editor.before("p/0"), editor.edited(), editor.struck()]).toEqual(["Pack.", ["change p/0"], []]);
+  }, 20_000);
+
   test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {
     const editor = await open(shared(BODY).mine, asks(["Not here.", "Here."], ["the", "a"]));
     expect(editor.shown()).toEqual([]);

@@ -260,6 +260,13 @@ function finder(published: Node, live: Node) {
     return (each = "") => places.get(each) ?? [];
   };
   const [inWas, inNow] = [placesIn(was), placesIn(now)];
+  // Which of its equals each block was, counted from the top.
+  const counted = new Map<string, number>();
+  const orders = was.map((each) => {
+    const order = counted.get(each) ?? 0;
+    counted.set(each, order + 1);
+    return order;
+  });
   const single = (each?: string) => inWas(each).length === 1 && inNow(each).length === 1;
   return (first: number, last: number, target: number) => {
     const passage = was.slice(first + 1, last + 2);
@@ -273,10 +280,10 @@ function finder(published: Node, live: Node) {
     let pairs = 0;
     for (const [n, each] of passage.entries()) {
       const [before, after] = [inWas(each), inNow(each)];
-      pairs += after.length;
-      // Its first blocks tell the place well enough.
-      if (pairs > MOST_PAIRS) break;
-      const order = before.indexOf(first + 1 + n);
+      if (after.length > 1) pairs += after.length;
+      // The first of its equal blocks tell the place well enough, with all that have no equal.
+      if (after.length > 1 && pairs > MOST_PAIRS) continue;
+      const order = orders[first + 1 + n];
       for (const [index, at] of after.entries()) {
         const part = left.get(at - n) ?? { kept: [], known: false, same: false };
         left.set(at - n, part);
