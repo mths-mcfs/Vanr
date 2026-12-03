@@ -69,6 +69,23 @@ test.describe("threads", () => {
     await expect(page).toHaveURL(new RegExp(`/threads/${root.id}$`));
     const whole = page.getByRole("region", { name: t("chat", "thread.label") });
     await expect(whole.getByRole("article").filter({ hasText: /Got the request/ })).toBeVisible();
+
+    // Whoever is at the end stays there as an answer streams, until they scroll up.
+    const history = whole.locator(".chat-thread__scroll");
+    const below = () => history.evaluate((box) => box.scrollHeight - box.scrollTop - box.clientHeight);
+    const reply = whole.getByRole("textbox", { name: t("chat", "thread.hint") });
+    await reply.fill(`@${handle} [[slow:700]] ${"warp ".repeat(30)}${"\n\nweft".repeat(24)}`);
+    await reply.press("Enter");
+    const words = whole.getByTestId("run-text");
+    await expect(words).toContainText(/warp/, { timeout: 30_000 });
+    await expect.poll(below).toBeLessThan(2);
+    await history.hover();
+    await page.mouse.wheel(0, -200);
+    await expect.poll(below).toBeGreaterThan(150);
+    await expect(words).toContainText(/(warp\W+){12}/);
+    expect(await below()).toBeGreaterThan(150);
+    await expect(words).toHaveCount(0, { timeout: 30_000 });
+
     await whole.getByRole("button", { name: t("chat", "thread.shut") }).click();
     await expect(whole.getByText(t("chat", "thread.state.closed"))).toBeVisible();
     await page.goto(`/workspace/${owner.workspace.id}/threads`);

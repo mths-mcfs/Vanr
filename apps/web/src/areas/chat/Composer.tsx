@@ -408,7 +408,8 @@ export function Composer({
           </button>
         </div>
       )}
-      {starters.length > 0 && (
+      {/* Only into an empty field: one never lands in, or over, what the person wrote. */}
+      {text.trim() === "" && starters.length > 0 && (
         <ul className="chat-starters" aria-label={t("composer.starters")}>
           {starters.map((starter) => (
             <li key={starter}>

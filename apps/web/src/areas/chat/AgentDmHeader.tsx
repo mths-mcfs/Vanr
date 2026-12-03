@@ -7,7 +7,7 @@ import { AgentSigil, Button } from "@vanr/ui";
 import { useFrameLayout } from "../../frame/hooks.ts";
 import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
-import { useLiveRuns } from "./hooks.ts";
+import { PAGE, useLiveRuns } from "./hooks.ts";
 
 /** The areas an agent reads that are told by name; the rest are counted. */
 const AREAS_NAMED = 3;
@@ -65,7 +65,19 @@ export function AgentDmHeader({ agentId }: { agentId: string }) {
   // The run going on here, else the last one of this conversation, else the agent's last the person may see.
   const going = useLiveRuns(workspaceId, channelId).runs.find((run) => run.endedAt === null);
   const past = useApiQuery("listRuns", { workspaceId, query: { agentId } }).data;
-  const runId = going?.runId ?? (past?.find((run) => run.channelId === channelId) ?? past?.[0])?.id;
+  // The list has the agent's newest runs anywhere, so a busy agent's run here may be missing from it: the
+  // messages it wrote here name theirs. They are the page the history reads, so nothing more is asked.
+  const messages = useApiQuery("listChannelMessages", {
+    workspaceId,
+    channelId,
+    query: { limit: PAGE },
+  }).data;
+  const wrote = messages?.findLast(({ author, runId }) => author.id === agentId && runId !== null);
+  const runId =
+    going?.runId ??
+    past?.find((run) => run.channelId === channelId)?.id ??
+    wrote?.runId ??
+    (messages && past?.[0]?.id);
 
   const owner = directory.agentOwner(agentId);
   const facts: string[] = [];

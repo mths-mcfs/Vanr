@@ -94,6 +94,43 @@ test.describe("chat", () => {
     await expect(log.getByText(/note this/)).toBeVisible();
   });
 
+  test("a run opens where it was pressed, and small windows keep every control in reach", async ({
+    page,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const owner = await seedUser({ workspace: "Small Windows" });
+    const api = await apiAs(owner);
+    const { general } = await channelsOf(api, owner);
+    const agent = await agentIn(api, owner, "Kiln", [general]);
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
+    const field = page.getByRole("textbox", { name: t("chat", "composer.hintDm") });
+    const steps = ["done", "done", "in_progress", "pending"].map((status) => ({ text: "Fire it", status }));
+    await field.fill(
+      `[[slow:1000]] ${"a line\n".repeat(16)} [[tool:update_plan ${JSON.stringify({ steps })}]] [[tool:remember ${JSON.stringify({ text: "hot ".repeat(45) })}]]`,
+    );
+    await field.press("Enter");
+    const run = page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });
+    const row = run.getByRole("button", { name: /Kiln/ });
+    await expect(row).toContainText("▪▪▫▫", { timeout: 60_000 });
+    const place = (await row.boundingBox())?.y ?? 0;
+    await row.click();
+    await expect(run.getByRole("button", { name: t("chat", "run.details") })).toBeAttached();
+    expect(Math.abs(((await row.boundingBox())?.y ?? 0) - place)).toBeLessThan(40);
+
+    await page.setViewportSize({ width: 390, height: 430 });
+    const clock = run.locator(".chat-message__time");
+    const right = async (part: typeof row) =>
+      ((box) => (box?.x ?? 0) + (box?.width ?? 0))(await part.boundingBox());
+    expect(await right(row.locator("svg").last())).toBeLessThanOrEqual((await clock.boundingBox())?.x ?? 0);
+    await field.fill("a line\n".repeat(8));
+    await expect(page.getByRole("button", { name: t("chat", "composer.go") })).toBeInViewport({ ratio: 1 });
+    expect((await page.locator(".chat__scroll").boundingBox())?.height).toBeGreaterThan(70);
+  });
+
   test("approve an agent's post from the card in the conversation, then withdraw it from its receipt", async ({
     page,
     t,

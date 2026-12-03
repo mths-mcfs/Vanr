@@ -22,6 +22,7 @@ import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { Drafts } from "./Drafts.tsx";
 import {
+  useFollowEnd,
   useForgetChannel,
   useHistory,
   useLiveRuns,
@@ -33,7 +34,7 @@ import {
 import { LiveRuns } from "./LiveRuns.tsx";
 import { LANDING_MS, type LiveRun, showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
-import { dayKey, MessageLog, NEAR_END_PX } from "./MessageLog.tsx";
+import { dayKey, MessageLog } from "./MessageLog.tsx";
 import { AgentNotices } from "./Notices.tsx";
 import { RecapButton } from "./Recap.tsx";
 import { ThreadPanel } from "./Thread.tsx";
@@ -174,11 +175,8 @@ function History({
   const status = useRealtimeStatus();
   const [quoting, setQuoting] = useState<Message | null>(null);
   const starters = useStarters(workspaceId, target.kind === "agent" ? target.agentId : undefined);
-  const scroller = useRef<HTMLDivElement>(null);
-  const column = useRef<HTMLDivElement>(null);
+  const { scroller, content, atEnd, onScroll } = useFollowEnd(history.latest.isSuccess, true);
   const root = useRef<HTMLDivElement>(null);
-  const atBottom = useRef(true);
-  const lastTop = useRef(0);
   // Older messages are on their way in at the start: the list keeps the place from its end.
   const prepending = useRef(false);
   const [unread] = useState(unreadAtOpen);
@@ -201,19 +199,6 @@ function History({
     root.current?.querySelector(".chat-live")?.scrollIntoView({ block: "nearest" });
   }, []);
 
-  // While the person is at the end they stay there: as an answer streams, and as what stands around the
-  // history (the composer, the notices over it) takes room or gives it back.
-  const loaded = history.latest.isSuccess;
-  useEffect(() => {
-    const [box, content] = [scroller.current, column.current];
-    if (!loaded || box === null || content === null) return;
-    const follow = new ResizeObserver(() => {
-      if (atBottom.current) box.scrollTop = box.scrollHeight;
-    });
-    follow.observe(box);
-    follow.observe(content);
-    return () => follow.disconnect();
-  }, [loaded]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: once the first message changed, the older ones are in.
   useLayoutEffect(() => {
     prepending.current = false;
@@ -249,18 +234,8 @@ function History({
 
   return (
     <div className="chat__body" ref={root}>
-      <div
-        className="chat__scroll"
-        ref={scroller}
-        onScroll={(event) => {
-          const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
-          // Only going up leaves the end: something new below, not followed yet, does not.
-          if (scrollHeight - scrollTop - clientHeight < NEAR_END_PX) atBottom.current = true;
-          else if (scrollTop < lastTop.current) atBottom.current = false;
-          lastTop.current = scrollTop;
-        }}
-      >
-        <div className="chat__column" ref={column}>
+      <div className="chat__scroll" ref={scroller} onScroll={onScroll}>
+        <div className="chat__column" ref={content}>
           {history.canLoadOlder && (
             <div className="chat__older">
               <Button size="sm" variant="ghost" loading={history.loadingOlder} onClick={loadOlder}>
@@ -284,7 +259,7 @@ function History({
               messages={messages}
               unreadAtOpen={unread}
               scroller={scroller}
-              atEnd={atBottom}
+              atEnd={atEnd}
               prepending={prepending}
               focus={focus}
               label={t("history.label")}

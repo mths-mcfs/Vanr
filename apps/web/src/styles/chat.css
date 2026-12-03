@@ -112,6 +112,7 @@
   .chat__head {
     display: flex;
     flex-shrink: 0;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
     padding: var(--vr-space-2) var(--vr-space-4);
@@ -593,6 +594,7 @@
   .chat-live__toggle {
     display: flex;
     flex: 1;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
     min-width: 0;
@@ -611,7 +613,7 @@
     background-color: var(--vr-bg-hover);
   }
 
-  .chat-live__toggle > :not(.chat-live__now, .chat-message__author) {
+  .chat-live__toggle > :not(.chat-live__now, .chat-live__progress, .chat-message__author) {
     flex-shrink: 0;
   }
 
@@ -630,8 +632,11 @@
 
   .chat-live__progress {
     display: inline-flex;
-    gap: var(--vr-space-2);
+    flex-wrap: wrap;
+    gap: 0 var(--vr-space-2);
+    min-width: 0;
     font-family: var(--vr-font-mono);
+    overflow-wrap: anywhere;
   }
 
   .chat-live__toggle[aria-expanded="true"] .chat-step__chevron {
@@ -931,7 +936,8 @@
     display: block;
     flex: 1;
     min-width: 0;
-    max-height: 14rem;
+    /* On a short screen it leaves room for the history and what stands above it. */
+    max-height: clamp(3.5rem, 100dvh - 22rem, 14rem);
     min-height: var(--vr-control-md);
     padding: calc(var(--vr-space-3) / 2) var(--vr-space-2);
     border: 0;
@@ -1235,8 +1241,9 @@
 
   .chat__tools {
     display: flex;
-    flex-shrink: 0;
+    flex-wrap: wrap;
     gap: var(--vr-space-1);
+    min-width: 0;
     margin-inline-start: auto;
   }
 
@@ -1339,17 +1346,12 @@
     }
 
     /* The tools go under the topic; they and the messages to begin with scroll in one line. */
-    .chat__head {
-      flex-wrap: wrap;
-    }
-
     .chat__topic {
       flex-basis: 80%;
     }
 
     .chat__tools {
-      flex-shrink: 1;
-      min-width: 0;
+      flex-wrap: nowrap;
       margin-inline-start: 0;
       padding: var(--vr-space-1);
       overflow-x: auto;
@@ -1382,6 +1384,19 @@
     .chat[data-thread] > .chat-thread {
       flex-basis: 100%;
       border-inline-start: 0;
+    }
+  }
+
+  /* Short screens: what is told of an agent takes one line, which scrolls. */
+  @media (max-height: 36rem) {
+    .chat-agent {
+      padding-block: var(--vr-space-2) 0;
+    }
+
+    .chat-agent__facts {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      white-space: nowrap;
     }
   }
 

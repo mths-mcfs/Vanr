@@ -11,10 +11,11 @@ import {
   useVanrClient,
 } from "@vanr/client/react";
 import type { FileRef, Message } from "@vanr/contract";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type UIEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useClock } from "../../platform/clock.tsx";
 import { forgetChannelQueries } from "../../realtime/react.tsx";
 import type { LiveRun } from "./live.ts";
+import { NEAR_END_PX } from "./MessageLog.tsx";
 import { channelRuns, forgetChannelRuns } from "./runs-store.ts";
 
 /** One page of history, as the server sends it at most. */
@@ -35,6 +36,50 @@ export function useTicker(on: boolean, ms: number): number {
     return () => cancel();
   }, [on, ms, clock]);
   return on ? now : clock.now();
+}
+
+/**
+ * Keeps a person who is at the end of a history there: as an answer streams, and as what stands around the
+ * history takes room or gives it back. Scrolling up leaves the end, and so does opening something in the
+ * history that doesn't fit: it stays where it was pressed. Scrolling back down follows again.
+ */
+export function useFollowEnd(loaded: boolean, opensAtEnd: boolean) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(opensAtEnd);
+  const lastTop = useRef(0);
+  useEffect(() => {
+    const [box, inner] = [scroller.current, content.current];
+    if (!loaded || box === null || inner === null) return;
+    const below = () => box.scrollHeight - box.scrollTop - box.clientHeight;
+    if (!opensAtEnd) atEnd.current = below() < NEAR_END_PX;
+    const follow = new ResizeObserver(() => {
+      if (atEnd.current) box.scrollTop = box.scrollHeight;
+    });
+    follow.observe(box);
+    follow.observe(inner);
+    const onClick = (event: MouseEvent) => {
+      if (!(event.target instanceof Element) || event.target.closest("[aria-expanded]") === null) return;
+      atEnd.current = false;
+      // Drawn by then, and not followed yet: what opened (or closed) may leave the end in sight.
+      requestAnimationFrame(() => {
+        if (below() <= 1) atEnd.current = true;
+      });
+    };
+    box.addEventListener("click", onClick);
+    return () => {
+      follow.disconnect();
+      box.removeEventListener("click", onClick);
+    };
+  }, [loaded, opensAtEnd]);
+  const onScroll = useCallback((event: UIEvent<HTMLElement>) => {
+    const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+    // Only going up leaves the end: something new below, not followed yet, does not.
+    if (scrollHeight - scrollTop - clientHeight < NEAR_END_PX) atEnd.current = true;
+    else if (scrollTop < lastTop.current) atEnd.current = false;
+    lastTop.current = scrollTop;
+  }, []);
+  return { scroller, content, atEnd, onScroll };
 }
 
 const newClientId = () =>

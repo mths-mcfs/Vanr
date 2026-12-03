@@ -49,6 +49,28 @@ describe.each(["/dm/agent/agt_scout", "/channel/dm_scout"])(
       expect(field.value).toBe("What can you help me with?");
       expect(document.activeElement === field).toBe(true);
       expect(server.calls.some((call) => call.method === "createChannelMessage")).toBe(false);
+
+      // With something written there is nothing to press that would land in it, or over it.
+      const offered = () => within(main).queryByRole("list", { name: "Messages to begin with" }) !== null;
+      expect(offered()).toBe(false);
+      await app.user.clear(field);
+      expect(offered()).toBe(true);
+    });
+
+    test("leads to this conversation's last run, however many newer ones the agent has elsewhere", async () => {
+      const server = serverWithDm();
+      const [run] = server.agentWork.runs;
+      const [sample] = server.state.messages;
+      if (run === undefined || sample === undefined) throw new Error("nothing seeded");
+      // The server lists the 50 newest: the run of this conversation is not among them.
+      server.agentWork.runs = Array.from({ length: 50 }, (_, i) => ({ ...run, id: `run_elsewhere_${i}` }));
+      const author = { type: "agent" as const, id: "agt_scout" };
+      for (const runId of ["run_dm_first", "run_dm_last"])
+        server.state.messages.push({ ...sample, id: `msg_${runId}`, channelId: "dm_scout", author, runId });
+      const app = await open(path, server);
+      await app.user.click(await screen.findByRole("button", { name: "View run" }));
+      await waitFor(() => expect(server.calls.some((call) => call.method === "getRun")).toBe(true));
+      expect(server.calls.find((call) => call.method === "getRun")?.params.runId).toBe("run_dm_last");
     });
 
     test("leads to the run going on here", async () => {
