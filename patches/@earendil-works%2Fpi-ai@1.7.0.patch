@@ -11,3 +11,34 @@ index 47af0d3639901242edf46d10be52e4d817126892..38c0c6d8a123ca2849d723959a820f9c
  }
  function buildParams(model, context, options = {}) {
      const contents = convertMessages(model, context);
+diff --git a/dist/api/openai-responses-shared.js b/dist/api/openai-responses-shared.js
+index 7b58756cfedf129d62d479dc894492b45824ca10..4162423cfba0bc7464cde0c6dc0c2f7dabb4859a 100644
+--- a/dist/api/openai-responses-shared.js
++++ b/dist/api/openai-responses-shared.js
+@@ -445,7 +445,7 @@ export async function processResponsesStream(openaiStream, output, stream, model
+             const args = new ToolCallArgumentsStream();
+             const block = {
+                 type: "toolCall",
+-                id: `${item.call_id}|${item.id}`,
++                id: `${item.call_id ?? ""}|${item.id}`,
+                 name: item.name,
+                 arguments: item.arguments ? args.append(item.arguments) : {},
+                 ...(item.namespace !== undefined ? { namespace: item.namespace } : {}),
+@@ -467,7 +467,7 @@ export async function processResponsesStream(openaiStream, output, stream, model
+             const input = item.input || "";
+             const block = {
+                 type: "toolCall",
+-                id: `${item.call_id}|${item.id}`,
++                id: `${item.call_id ?? ""}|${item.id}`,
+                 name: item.name,
+                 arguments: { [inputProperty]: input },
+                 ...(item.namespace !== undefined ? { namespace: item.namespace } : {}),
+@@ -716,6 +716,8 @@ export async function processResponsesStream(openaiStream, output, stream, model
+         }
+         else if (event.type === "response.failed") {
+             sawTerminalResponseEvent = true;
++            if (event.response?.usage)
++                finalizeResponse(event.response);
+             output.rawStopReason = event.response?.status;
+             const error = event.response?.error;
+             const details = event.response?.incomplete_details;

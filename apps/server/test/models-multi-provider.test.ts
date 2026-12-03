@@ -339,6 +339,28 @@ test(
 );
 
 test(
+  "a response OpenAI failed after billing it settles its reservation once, at what it cost",
+  async () => {
+    const { workspaceId, key, post, support } = await team();
+    const { db } = server.deps;
+    await support("sol", { model: "gpt-6.2-sol", credentialId: (await key("openai")).id });
+    const error = { code: "server_error", message: "boom" };
+    script = [[{ type: "response.failed", response: { ...ended.response, status: "failed", error } }]];
+    const run = await post("@sol hi");
+    expect([run?.status, run?.costUsd, run?.outputTokens]).toEqual(["failed", 0.00105, 50]);
+    expect(sent).toHaveLength(1);
+    const lines = await db.select().from(usageLines).where(eq(usageLines.workspaceId, workspaceId));
+    expect(lines.map((l) => [l.runId, l.costMicros])).toEqual([[`${run?.id}`, 1050]]);
+    const held = await db
+      .select()
+      .from(usageReservations)
+      .where(eq(usageReservations.workspaceId, workspaceId));
+    expect(new Set(held.map((h) => h.status))).toEqual(new Set(["settled"]));
+  },
+  SERVER_TEST_MS,
+);
+
+test(
   "two edits at once don't save a model and a credential that were never checked together",
   async () => {
     const { client, workspaceId, key, support } = await team();
@@ -561,6 +583,60 @@ describe("the product's own calls", () => {
           });
         }),
       ).toEqual([["gpt-6-luna", "review"]]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an agent with a key of its own chats on it, and these calls go on the workspace's primary one",
+    async () => {
+      const { client, workspaceId, key, post, support } = await team();
+      const { db } = server.deps;
+      const agent = await support("sol", { model: "gpt-6.2-sol", credentialId: (await key("openai")).id });
+      const own = ["Bearer sk-workspace-openai", "gpt-6-luna"];
+      const primary = ["Bearer sk-workspace-openrouter", "openai/gpt-6-luna"];
+      const during = async (work: () => Promise<unknown>) => {
+        sent.length = 0;
+        await work();
+        return sent.map((s) => [s.key, s.body.model]);
+      };
+      const replyMode = (mode: "auto" | "mention") =>
+        db
+          .update(schema.channelMemberships)
+          .set({ replyMode: mode })
+          .where(eq(schema.channelMemberships.memberId, agent.id));
+      const triage = async (answer: unknown[]) => {
+        await replyMode("auto");
+        script = [answer];
+        expect(await post("good morning")).toBeUndefined();
+        await replyMode("mention");
+      };
+      const build = async (answer: (text: string) => unknown[]) => {
+        script = [answer('{"instructions":"Help.","model":"gpt-6-luna"}')];
+        const body = { description: "helps" };
+        const { draft } = await client.createAgentBuilder({ workspaceId, agentId: agent.id, body });
+        // The drafted model is one the agent's own key runs: saving it works.
+        expect(draft.model).toBe("gpt-6-luna");
+        await client.updateAgent({ workspaceId, agentId: agent.id, body: { model: draft.model } });
+      };
+      const viaRouter = (content: string) => [
+        { id: "g", choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] },
+        routed("stop")[1],
+      ];
+      // No primary key yet: the agent's, never the installation's.
+      expect(await during(() => triage(says("SKIP")))).toEqual([own]);
+      expect(await during(() => build(says))).toEqual([own]);
+      const primaryCredentialId = (await key("openrouter")).id;
+      await client.updateSettings({ workspaceId, body: { primaryCredentialId } });
+      expect(await during(() => triage(viaRouter("SKIP")))).toEqual([primary]);
+      expect(await during(() => build(viaRouter))).toEqual([primary]);
+      expect(JSON.stringify(sent[0]?.body.messages)).toContain("- gpt-6-luna:");
+      expect(
+        await during(async () => {
+          script = [says("Hi.")];
+          expect((await post("@sol hi"))?.status).toBe("done");
+        }),
+      ).toEqual([own]);
     },
     SERVER_TEST_MS,
   );

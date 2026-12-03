@@ -36,6 +36,21 @@ async function credentialOf(db: Db, payer: Payer) {
   return credential;
 }
 
+/**
+ * Who pays for the product's own calls about an agent, without its chat model: the workspace's primary credential.
+ * With no primary one, the agent's own comes before the platform key.
+ */
+export async function utilityPayer(
+  db: Db,
+  { workspaceId, credentialId, harnessKind }: AgentRow,
+): Promise<Payer & Pick<AgentRow, "harnessKind">> {
+  const [workspace] = await db
+    .select({ id: workspaces.primaryCredentialId })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId));
+  return { workspaceId, credentialId: workspace?.id ?? credentialId, harnessKind };
+}
+
 /** `baseUrls`: tests only, a local server in place of a provider's API. */
 export function createProviderLookup(
   deps: Pick<AppDeps, "config" | "db" | "sealer">,

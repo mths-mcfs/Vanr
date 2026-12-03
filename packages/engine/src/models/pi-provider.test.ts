@@ -66,6 +66,8 @@ const openaiUsage = {
   output_tokens_details: { reasoning_tokens: 20 },
   total_tokens: 1250,
 };
+/** The same, as the runtime counts it. */
+const openaiBilled = { inputTokens: 100, cachedTokens: 1000, cacheWriteTokens: 100, outputTokens: 50 };
 const openaiText = (text: string) => {
   const item = { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text }] };
   return [
@@ -338,6 +340,27 @@ describe("failures", () => {
     answers = [() => sse(routed({ tool_calls: [call] }, "tool_calls"))];
     const unnamed = await failure("openrouter", request("x-ai/grok-4.7"));
     expect([unnamed.code, unnamed.usage?.outputTokens]).toEqual(["invalid_response", 100]);
+  });
+
+  test("OpenAI: a failed response keeps what it cost", async () => {
+    const error = { code: "server_error", message: "boom" };
+    const failed = (more: object) => [
+      { type: "response.failed", response: { id: "resp_1", status: "failed", error, ...more } },
+    ];
+    answers = [() => sse(failed({ usage: openaiUsage })), () => sse(failed({ usage: null }))];
+    const billed = await failure("openai", request("gpt-6-luna"));
+    expect([billed.code, billed.usage]).toEqual(["invalid_response", openaiBilled]);
+    expect(billed.message).toContain("server_error: boom");
+    expect((await failure("openai", request("gpt-6-luna"))).usage).toBeUndefined();
+  });
+
+  test("OpenAI: a tool call with its item's id and no call_id doesn't run, and keeps what it cost", async () => {
+    for (const call_id of [undefined, null, ""]) {
+      const events = openaiCall("{}").map((e) => ("item" in e ? { ...e, item: { ...e.item, call_id } } : e));
+      answers = [() => sse(events)];
+      const unnamed = await failure("openai", request("gpt-6-luna"));
+      expect([unnamed.code, unnamed.usage]).toEqual(["invalid_response", openaiBilled]);
+    }
   });
 
   test("a canceled run stops the call", async () => {

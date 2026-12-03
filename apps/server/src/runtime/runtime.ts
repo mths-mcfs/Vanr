@@ -95,6 +95,7 @@ import {
   resumeUnsettledAgentPosts,
   shownBody,
 } from "../messages";
+import { utilityPayer } from "../models";
 import { closeNotifications, notificationTick } from "../notifications";
 import { deliverDue } from "../outbox";
 import { drainQueues, dueRoutines } from "../routines";
@@ -216,9 +217,6 @@ export interface RuntimeOptions {
   /** The sweep's interval; 0 turns the timer off (the tests call tick()). */
   tickEveryMs?: number;
 }
-
-/** Only who pays for the agent, without its chat model. */
-const payerOf = ({ workspaceId, credentialId }: AgentRow) => ({ workspaceId, credentialId });
 
 /** The whole answer. A failure the provider billed comes back in `failed`, to be thrown once its usage is settled. */
 async function ask(provider: ModelProvider, req: ModelRequest) {
@@ -679,8 +677,8 @@ export class AgentRuntime implements RuntimePort {
       return { ok: false, code: "personal_plan", error: `${agent.name} ${PERSONAL_PLAN_TEXT}` };
     const at = this.deps.now();
     const maxTokens = input.maxTokens ?? 4000;
-    // A product call runs on the credential's fast model, whatever model the agent chats on.
-    const provider = await this.opts.providerFor(input.model ? payerOf(agent) : agent);
+    // A product call runs on the workspace's key and its fast model, whatever the agent chats on.
+    const provider = await this.opts.providerFor(input.model ? await utilityPayer(db, agent) : agent);
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
     const model = input.model ? utilityModel(provider.kind, input.model) : agent.model;
     const channelId = input.channelId ?? null;
@@ -1535,7 +1533,7 @@ export class AgentRuntime implements RuntimePort {
     for (let attempt = 1; ; attempt++) {
       const prompt = await this.triageInput(agent, row, channel);
       if (prompt === null) return true;
-      const provider = await this.opts.providerFor(payerOf(agent));
+      const provider = await this.opts.providerFor(await utilityPayer(this.deps.db, agent));
       if ("error" in provider) return true;
       const held = await this.reserveCall({
         agent,

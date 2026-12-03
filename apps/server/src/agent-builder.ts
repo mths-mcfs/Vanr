@@ -19,7 +19,7 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { proposalsView, proposalTrail, publishProposal } from "./control";
 import { forbidden, HttpError } from "./http";
 import { takenHandles } from "./members";
-import { modelProviderOf } from "./models";
+import { modelProviderOf, utilityPayer } from "./models";
 import { onWorkspaceBudget } from "./workspace-spend";
 
 const { skills, proposals } = schema;
@@ -279,7 +279,7 @@ export async function proposeFromDescription(
     throw forbidden("Only the agent's owner changes it");
   takeDraftSlot(me.userId, deps.now());
   const workspaceSkills = await workspaceSkillsOf(deps, me.workspaceId);
-  // The provider that answers the call below, not the one of the agent's saved model. None: the test model, or no key.
+  // The drafted model has to run on the agent's own key, not on the workspace's, which pays for the call below.
   const kind = (await modelProviderOf(deps, agent)) ?? findModel(agent.model)?.provider ?? "anthropic";
   const res = await deps.runtime.complete({
     agent,
@@ -296,7 +296,7 @@ export async function proposeFromDescription(
     const status = res.code === "failed" ? 502 : 402;
     throw new HttpError(status, `agent_draft.${res.code}`, res.error);
   }
-  const viaTest = (await deps.testModelFor(me.workspaceId))(agent);
+  const viaTest = (await deps.testModelFor(me.workspaceId))(await utilityPayer(deps.db, agent));
   const { raw, testModel } = parsed(res.text, viaTest, description, agent);
   const draft = toDraft(raw, { workspaceSkills, taken: new Set(), current: agent, testModel, kind });
   if (draft.instructions === agent.instructions) return { draft, proposal: null };
