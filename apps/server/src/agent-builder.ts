@@ -19,6 +19,7 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { proposalsView, proposalTrail, publishProposal } from "./control";
 import { forbidden, HttpError } from "./http";
 import { takenHandles } from "./members";
+import { modelProviderOf } from "./models";
 import { onWorkspaceBudget } from "./workspace-spend";
 
 const { skills, proposals } = schema;
@@ -225,6 +226,7 @@ export async function draftNewAgent(
         userId: me.userId,
         source: "other",
         model,
+        provider,
         promptBytes: utf8Bytes(system) + utf8Bytes(description),
         maxTokens: BUILDER_MAX_TOKENS,
         test: viaTest,
@@ -277,8 +279,8 @@ export async function proposeFromDescription(
     throw forbidden("Only the agent's owner changes it");
   takeDraftSlot(me.userId, deps.now());
   const workspaceSkills = await workspaceSkillsOf(deps, me.workspaceId);
-  // The agent's credential runs its model's provider, or the call below doesn't go out.
-  const kind = findModel(agent.model)?.provider ?? "anthropic";
+  // The provider that answers the call below, not the one of the agent's saved model. None: the test model, or no key.
+  const kind = (await modelProviderOf(deps, agent)) ?? findModel(agent.model)?.provider ?? "anthropic";
   const res = await deps.runtime.complete({
     agent,
     initiatedBy: me.userId,

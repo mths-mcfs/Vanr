@@ -52,6 +52,18 @@ const says = (text: string) => [
   },
   ended,
 ];
+/** Failed, and billed all the same. */
+const cut = { status: "incomplete", incomplete_details: { reason: "content_filter" } };
+const filtered = [{ type: "response.incomplete", response: { ...ended.response, ...cut } }];
+/** An OpenRouter answer on a host at half the list price. */
+const routed = (finish: string) => [
+  { id: "gen", choices: [{ index: 0, delta: { content: "Ok." }, finish_reason: finish }] },
+  {
+    id: "g",
+    choices: [],
+    usage: { prompt_tokens: 1000, completion_tokens: 100, is_byok: false, cost: 0.0013 },
+  },
+];
 const calls = (name: string, args: object) => {
   const item = { type: "function_call", id: "fc", call_id: "call_0", name, arguments: JSON.stringify(args) };
   return [
@@ -79,7 +91,7 @@ beforeAll(async () => {
   server = await startTestServer({
     realModels: true,
     env: { ANTHROPIC_API_KEY: "sk-ant-installation" },
-    modelBaseUrls: { openai: api.url.origin },
+    modelBaseUrls: { openai: api.url.origin, openrouter: api.url.origin },
   });
 }, SERVER_TEST_MS);
 afterAll(async () => {
@@ -116,7 +128,12 @@ async function team() {
     const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, message.id));
     return run;
   };
-  return { ana, client, workspaceId, general, key, post };
+  const support = (handle: string, more: { model?: string; credentialId?: string }) =>
+    client.createAgent({
+      workspaceId,
+      body: { name: handle, handle, role: "support", channelIds: [general], ...more },
+    });
+  return { ana, client, workspaceId, general, key, post, support };
 }
 
 const refusal = async (call: Promise<unknown>) => {
@@ -215,7 +232,7 @@ describe("an agent on an OpenAI key", () => {
       const body = JSON.stringify(sent[0]?.body);
       expect(body).toContain('"name":"react"');
       expect(body).toContain('"name":"use_skill"');
-      expect(body).not.toContain("defer_loading");
+      expect(body).not.toMatch(/"name":"memory"|memory_20250818|defer_loading/);
 
       // 100 at 2 + 1000 at 0.10 + 100 at 2.50 + 50 at 10, per million: 1050 micros a call.
       const lines = await db.select().from(usageLines).where(eq(usageLines.agentId, agent.id));
@@ -285,17 +302,64 @@ describe("an agent on an OpenAI key", () => {
   );
 });
 
+test(
+  "OpenRouter's own bill is what a run costs, also when the answer failed",
+  async () => {
+    const { key, post, support } = await team();
+    const { db } = server.deps;
+    await support("grok", { model: "x-ai/grok-4.7", credentialId: (await key("openrouter")).id });
+    for (const [finish, status] of [
+      ["stop", "done"],
+      ["content_filter", "failed"],
+    ] as const) {
+      script = [routed(finish)];
+      const run = await post("@grok hi");
+      expect([run?.status, run?.costUsd, run?.outputTokens]).toEqual([status, 0.0013, 100]);
+      const lines = await db
+        .select()
+        .from(usageLines)
+        .where(eq(usageLines.runId, `${run?.id}`));
+      expect(lines.map((l) => [l.costMicros, l.priceVersion])).toEqual([[1300, "x-ai/grok-4.7@provider"]]);
+    }
+  },
+  SERVER_TEST_MS,
+);
+
+test(
+  "two edits at once don't save a model and a credential that were never checked together",
+  async () => {
+    const { client, workspaceId, key, support } = await team();
+    const credentialId = (await key("google")).id;
+    const { id: agentId } = await support("sol", { credentialId: (await key("openai")).id });
+    const { deps } = server;
+    const { testModelFor } = deps;
+    // The other edit lands between the first one's check and its write.
+    deps.testModelFor = async (id) => {
+      deps.testModelFor = testModelFor;
+      await client.updateAgent({ workspaceId, agentId, body: { model: "gemini-4-neon", credentialId } });
+      return testModelFor(id);
+    };
+    const body = { model: "gpt-6.2-sol", instructions: "New." };
+    expect((await refusal(client.updateAgent({ workspaceId, agentId, body })))[0]).toBe(409);
+    const [row] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
+    expect([row?.model, row?.credentialId, row?.instructions]).toEqual(["gemini-4-neon", credentialId, ""]);
+  },
+  SERVER_TEST_MS,
+);
+
 describe("the product's own calls", () => {
   test(
     "on an OpenAI primary key they run its fast model, never the installation's Anthropic key",
     async () => {
-      const { ana, client, workspaceId, general, key, post } = await team();
+      const { ana, client, workspaceId, general, key, post, support } = await team();
+      // From before the workspace moved to OpenAI: it stays on Claude, and these calls don't depend on it.
+      const agent = await support("lia", { model: (await client.listModels()).defaultModel });
+      expect(agent.model).toBe("claude-haiku-5-5");
       await client.updateSettings({ workspaceId, body: { primaryCredentialId: (await key("openai")).id } });
+      // As the new agent's form does: the list's default goes in the request.
+      const { defaultModel: model } = await client.listModels();
+      expect((await support("bea", { model })).model).toBe("gpt-6-luna");
       const { db } = server.deps;
-      const agent = await client.createAgent({
-        workspaceId,
-        body: { name: "Sol", handle: "sol", role: "support", model: "gpt-6.2-sol", channelIds: [general] },
-      });
       /** The models asked while `work` ran, and the sources it left in the ledger. */
       const during = async (work: () => Promise<unknown>) => {
         sent.length = 0;
@@ -304,7 +368,7 @@ describe("the product's own calls", () => {
         expect(sent.every((s) => s.key === "Bearer sk-workspace-openai")).toBe(true);
         const lines = await db.select().from(usageLines).where(eq(usageLines.workspaceId, workspaceId));
         expect(lines.map((l) => l.model)).toEqual(sent.map((s) => s.body.model));
-        expect(lines.every((l) => l.costMicros > 0)).toBe(true);
+        expect(lines.every((l) => l.costMicros > 0 && l.keySource === "workspace")).toBe(true);
         return sent.map((s, i) => [s.body.model, lines[i]?.source]);
       };
 
@@ -322,11 +386,13 @@ describe("the product's own calls", () => {
 
       expect(
         await during(async () => {
-          script = [says("- Ana said good morning [1]")];
-          const recap = await client.recapChannel({ workspaceId, channelId: general, body: {} });
+          script = [filtered, says("- Ana said good morning [1]")];
+          const ask = () => client.recapChannel({ workspaceId, channelId: general, body: {} });
+          expect((await refusal(ask()))[0]).toBe(502);
+          const recap = await ask();
           expect(recap.points).toEqual([{ text: "Ana said good morning", sources: [1] }]);
         }),
-      ).toEqual([["gpt-6-luna", "recap"]]);
+      ).toEqual(Array(2).fill(["gpt-6-luna", "recap"]));
 
       await client.createWikiPage({
         workspaceId,
@@ -351,13 +417,24 @@ describe("the product's own calls", () => {
       // A new agent's draft, on a model its key can run.
       expect(
         await during(async () => {
-          const draft = { name: "Bea", handle: "bea", instructions: "Help.", model: "claude-opus-5-5" };
+          const draft = { name: "Eva", handle: "eva", instructions: "Help.", model: "claude-opus-5-5" };
           script = [says(JSON.stringify(draft))];
           expect((await client.createAgentDraft({ workspaceId, body: { description: "helps" } })).model).toBe(
             "gpt-6-luna",
           );
         }),
       ).toEqual([["gpt-6-luna", "other"]]);
+
+      // An agent's.
+      expect(
+        await during(async () => {
+          script = [filtered, says('{"instructions":"Help.","model":"gpt-6.2-sol"}')];
+          const build = () =>
+            client.createAgentBuilder({ workspaceId, agentId: agent.id, body: { description: "helps" } });
+          expect((await refusal(build()))[0]).toBe(502);
+          expect((await build()).draft.model).toBe("gpt-6.2-sol");
+        }),
+      ).toEqual(Array(2).fill(["gpt-6-luna", "other"]));
 
       const { runtime } = server;
       const [row] = await db.select().from(agents).where(eq(agents.id, agent.id));

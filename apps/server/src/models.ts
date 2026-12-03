@@ -5,7 +5,7 @@
 import type { CredentialProvider } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { anthropicProvider } from "@vanr/engine/models/anthropic";
-import { findModel } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, findModel, utilityModel } from "@vanr/engine/models/catalog";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { type PiProviderKind, piProvider } from "@vanr/engine/models/pi-provider";
 import type { ModelProvider } from "@vanr/engine/models/types";
@@ -68,7 +68,7 @@ export function createProviderLookup(
             : piProvider(cred.provider, key, { baseUrl: opts.baseUrls?.[cred.provider] });
         byCredential.set(cacheKey, provider);
       }
-      return provider;
+      return { ...provider, keySource: "workspace" };
     }
     if (platform) return runs("anthropic") ? platform : { error: "unsupported_provider" };
     if (config.model.provider === "fake") return fake;
@@ -85,6 +85,18 @@ export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<Cred
   const cred = await credentialOf(deps.db, payer);
   if (cred) return cred.revokedAt ? null : cred.provider;
   return platformKeyAvailable(deps) ? "anthropic" : null;
+}
+
+/** The model a new agent starts on in all of the person's workspaces; empty when they differ, and the person picks. */
+export async function defaultModelOf(db: Db, userId: string): Promise<string> {
+  const rows = await db
+    .selectDistinct({ provider: credentials.provider })
+    .from(members)
+    .innerJoin(workspaces, eq(workspaces.id, members.workspaceId))
+    .leftJoin(credentials, eq(credentials.id, workspaces.primaryCredentialId))
+    .where(eq(members.userId, userId));
+  const [kind = "anthropic", ...others] = new Set(rows.map((r) => r.provider ?? "anthropic"));
+  return others.length ? "" : utilityModel(kind, DEFAULT_MODEL);
 }
 
 /** Providers with a live credential in some workspace of the person. */

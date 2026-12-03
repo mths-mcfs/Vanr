@@ -1,0 +1,13 @@
+diff --git a/dist/api/google-generative-ai.js b/dist/api/google-generative-ai.js
+index 47af0d3639901242edf46d10be52e4d817126892..38c0c6d8a123ca2849d723959a820f9c4cf862fc 100644
+--- a/dist/api/google-generative-ai.js
++++ b/dist/api/google-generative-ai.js
+@@ -279,7 +279,7 @@ function createClient(model, apiKey, optionsHeaders, identity, fetch) {
+     if (headers) {
+         httpOptions.headers = headers;
+     }
+-    return new GoogleGenAI({ apiKey, httpOptions });
++    return new GoogleGenAI({ apiKey, httpOptions, vertexai: false });
+ }
+ function buildParams(model, context, options = {}) {
+     const contents = convertMessages(model, context);

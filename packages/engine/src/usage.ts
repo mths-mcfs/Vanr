@@ -67,7 +67,7 @@ export interface UsageLine extends Omit<ModelCall, "usage"> {
   inferenceGeo: string | null;
   serviceTier: string | null;
   costUsd: number;
-  /** Price version used (`model@date`); null when the model has no price on that date (see `usageLines`). */
+  /** Price used: `model@date`, or `model@provider` for its own bill; null when nobody priced it (see `usageLines`). */
   priceVersion: string | null;
 }
 
@@ -207,17 +207,18 @@ function multiplier(price: Price, call: Pick<ModelCall, "usage" | "batch">): num
  * top-level `usage` covers only the executor.
  *
  * A model with no price throws, so a call on it never gets a reservation. `ceilingUsd` is for a call that already
- * happened (the reservation's estimate): a line on a model nobody priced costs all of it, never nothing.
+ * happened (the reservation's estimate): what the priced lines leave of it goes once to the lines nobody priced.
  */
 export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number): UsageLine[] {
   const { usage, ...rest } = call;
   const parts: (UsageIteration & { model: string })[] = usage.iterations?.length
     ? usage.iterations.map((it) => ({ ...it, model: it.model ?? call.model }))
     : [{ ...usage, type: "message", model: call.model }];
-  return parts.map((part, seq) => {
+  const free = call.keySource === "plan";
+  const reported = usage.iterations?.length ? undefined : usage.reportedCostUsd;
+  const lines = parts.map((part, seq): UsageLine => {
     const detail = { ...usage, ...part };
     const price = book.at(part.model, call.at);
-    const free = call.keySource === "plan";
     if (!price && !free && ceilingUsd === undefined)
       throw new ModelError("bad_request", `No price for the model ${part.model}`);
     return {
@@ -237,12 +238,15 @@ export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number
       serviceTier: detail.serviceTier ?? null,
       costUsd: free
         ? 0
-        : price
-          ? tokenCost(price, part, multiplier(price, { usage: detail, batch: call.batch }))
-          : (ceilingUsd ?? 0),
-      priceVersion: price?.version ?? null,
+        : (reported ??
+          (price ? tokenCost(price, part, multiplier(price, { usage: detail, batch: call.batch })) : 0)),
+      priceVersion: reported === undefined ? (price?.version ?? null) : `${part.model}@provider`,
     };
   });
+  const unpriced = free ? undefined : lines.find((l) => l.priceVersion === null);
+  if (unpriced)
+    unpriced.costUsd = Math.max(0, (ceilingUsd ?? 0) - lines.reduce((sum, l) => sum + l.costUsd, 0));
+  return lines;
 }
 
 /** A call's cost at the price in force on its date (the sum of its lines). */

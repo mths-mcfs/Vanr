@@ -123,7 +123,7 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
       expect(await ledger.spent(agent, at)).toBeCloseTo(0.2);
     });
 
-    test("a part of the answer on a model nobody priced costs the whole reservation, never nothing", async () => {
+    test("the parts on models nobody priced cost, once, what the priced ones leave of the reservation", async () => {
       const ledger = await make();
       const r = await ledger.reserve({ workspaceId: "o1", scopes: [agent], estimateUsd: 0.4, at });
       if (!r.ok) throw new Error("reservation rejected");
@@ -135,11 +135,12 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
           iterations: [
             { type: "message", ...tokens },
             { type: "advisor_message", model: "unpriced", ...tokens },
+            { type: "advisor_message", model: "unpriced", ...tokens },
           ],
         },
       };
-      expect((await ledger.settle(r.reservation, unpriced)).costUsd).toBeCloseTo(0.5);
-      expect(await ledger.spent(agent, at)).toBeCloseTo(0.5);
+      expect((await ledger.settle(r.reservation, unpriced)).costUsd).toBeCloseTo(0.4);
+      expect(await ledger.spent(agent, at)).toBeCloseTo(0.4);
     });
 
     test("an expired reservation (the process died between reserve and write) does not hold the cap", async () => {

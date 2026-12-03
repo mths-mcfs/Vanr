@@ -132,23 +132,23 @@ const Counts = z
   // A finished answer always read a prompt: without its count, the call would be recorded as free.
   .refine((u) => u.input + u.cacheRead + u.cacheWrite > 0, "no prompt tokens");
 
-function usageOf(raw: PiUsage): Usage {
+/** Undefined when the response has no valid count: nothing to charge by. */
+function usageOf(raw: PiUsage): Usage | undefined {
   const u = Counts.safeParse(raw);
-  if (!u.success)
-    throw new ModelError(
-      "invalid_response",
-      `Invalid usage in the response: ${u.error.issues[0]?.path.join(".")} ${u.error.issues[0]?.message}`,
-    );
+  if (!u.success) return undefined;
+  const billed = raw.cost.totalFromProvider ? z.number().nonnegative().safeParse(raw.cost.total) : null;
   return {
     inputTokens: u.data.input,
     cachedTokens: u.data.cacheRead,
     cacheWriteTokens: u.data.cacheWrite,
     outputTokens: u.data.output,
+    ...(billed?.success ? { reportedCostUsd: billed.data } : {}),
   };
 }
 
 function turnOf(message: AssistantMessage): Extract<ModelEvent, { type: "turn" }> {
   const usage = usageOf(message.usage);
+  if (!usage) throw new ModelError("invalid_response", "Invalid usage in the response");
   const callIds: Record<string, string> = {};
   const content: ModelContent[] = [];
   for (const block of message.content) {
@@ -157,6 +157,9 @@ function turnOf(message: AssistantMessage): Extract<ModelEvent, { type: "turn" }
       if (message.stopReason === "length")
         throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens", usage);
       if (block.argumentsError) throw new ModelError("invalid_tool_input", block.argumentsError, usage);
+      // pi-ai joins OpenAI's two ids as `call|item`; without the first, the result could not name its call.
+      if (!block.id.split("|")[0]?.trim())
+        throw new ModelError("invalid_response", `A call to ${block.name} came without an id`, usage);
       // Some models number their calls from zero in every turn; the runtime needs ids that never repeat.
       const id = `call_${crypto.randomUUID()}`;
       callIds[id] = block.id;
@@ -212,6 +215,8 @@ export function piProvider(
             }
           : {}),
       };
+      // A builtin is a tool of Anthropic's API.
+      const common = req.tools.filter((t) => !t.builtin);
       let status: number | null = null;
       // The SDKs add what they find in the server's environment (OPENAI_ORG_ID, OPENAI_CUSTOM_HEADERS): the request
       // goes out with the workspace's key and nothing else.
@@ -229,7 +234,7 @@ export function piProvider(
         normalizeContext({
           systemPrompt: req.system,
           messages: messagesOf(req.messages),
-          tools: req.tools.map((t) => ({
+          tools: common.map((t) => ({
             name: t.name,
             description: t.description,
             parameters: t.inputSchema,
@@ -261,8 +266,10 @@ export function piProvider(
         if (event.type === "text_delta") yield { type: "text", text: event.delta };
         else if (event.type === "thinking_start") yield { type: "thinking" };
         else if (event.type === "done") yield turnOf(event.message);
-        else if (event.type === "error")
-          throw new ModelError(errorCode(status), event.error.errorMessage ?? `The ${kind} call failed`);
+        else if (event.type === "error") {
+          const { errorMessage, usage } = event.error;
+          throw new ModelError(errorCode(status), errorMessage ?? `The ${kind} call failed`, usageOf(usage));
+        }
       }
     },
   };

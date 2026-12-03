@@ -63,7 +63,7 @@ import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, 
 import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
-import { credentialProvidersOf, modelProviderOf, platformKeyAvailable } from "../models";
+import { credentialProvidersOf, defaultModelOf, modelProviderOf, platformKeyAvailable } from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
 import { type Executor, executorModelOk, harnessView, withPlanOwner, withPlanOwners } from "../runners/plans";
@@ -149,6 +149,15 @@ async function requireModelRuns(
   if (provider && findModel(model)?.provider !== provider)
     throw badRequest("The agent's credential does not run this model", { field: "model", provider });
 }
+
+/** The agent, if its model and credential are still the ones that were checked: another edit may have landed since. */
+const samePair = (row: AgentRow) =>
+  and(
+    eq(agents.id, row.id),
+    eq(agents.model, row.model),
+    sql`${agents.credentialId} is not distinct from ${row.credentialId}`,
+  );
+const pairChanged = () => conflict("agent.changed", "Someone else just changed this agent. Try again.");
 
 const agentFields = {
   name: z.string().trim().min(1).max(60),
@@ -349,7 +358,7 @@ export function registerAgents(app: Hono<AppEnv>) {
         available: true,
       };
     });
-    return c.json({ models, defaultModel: DEFAULT_MODEL });
+    return c.json({ models, defaultModel: await defaultModelOf(db, user.id) });
   });
 
   app.get(`${WORKSPACE}/agents`, async (c) => {
@@ -489,6 +498,10 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (model !== row.model || credentialId !== row.credentialId)
       await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model);
     const advised = advisorColumns(model, input.advisor, row);
+    if (input.model !== undefined || input.credentialId !== undefined) {
+      const write = db.update(agents).set({ model, credentialId, ...advised });
+      if (!(await write.where(samePair(row)).returning()).length) throw pairChanged();
+    }
     // Instructions only change through the versioned writer (author, reason, undo).
     if (input.instructions !== undefined)
       await writeInstructions(db, now(), {
@@ -503,12 +516,10 @@ export function registerAgents(app: Hono<AppEnv>) {
       .set({
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.role !== undefined ? { role: input.role } : {}),
-        ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
         ...(input.audience !== undefined
           ? { visibilityMode: input.audience.mode, audienceUserIds: input.audience.userIds }
           : {}),
-        ...(input.credentialId !== undefined ? { credentialId: input.credentialId } : {}),
         ...(input.budgetPerMonthUsd !== undefined
           ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
           : {}),
@@ -709,9 +720,9 @@ export function registerAgents(app: Hono<AppEnv>) {
             }
           : { ...fallback, updatedAt: now() },
       )
-      .where(eq(agents.id, row.id))
+      .where(remote || input.model === undefined ? eq(agents.id, row.id) : samePair(row))
       .returning();
-    if (!updated) throw notFound("Agent not found");
+    if (!updated) throw pairChanged();
     return c.json(await harnessView(deps, updated, me.userId));
   });
 

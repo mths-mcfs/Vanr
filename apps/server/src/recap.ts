@@ -189,6 +189,7 @@ export async function recapConversation(
         userId: me.userId,
         source: "recap",
         model,
+        provider,
         promptBytes: utf8Bytes(RECAP_SYSTEM) + utf8Bytes(prompt),
         maxTokens: RECAP_MAX_TOKENS,
         test: false,

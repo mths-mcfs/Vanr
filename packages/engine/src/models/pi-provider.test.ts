@@ -36,6 +36,7 @@ const SERVER_ENV = {
   GEMINI_API_KEY: "gem-server",
   GOOGLE_API_KEY: "goog-server",
   OPENROUTER_API_KEY: "sk-or-server",
+  GOOGLE_GENAI_USE_VERTEXAI: "true",
 };
 const before: Record<string, string | undefined> = {};
 beforeEach(() => {
@@ -99,11 +100,24 @@ const openaiCall = (args: string, status = "completed") => {
   ];
 };
 
+/** An OpenRouter answer on a host cheaper than the list: 1000 in and 100 out, billed at 0.0013. */
+const routed = (delta: object, finish: string) => [
+  { id: "g", choices: [{ index: 0, delta, finish_reason: finish }] },
+  {
+    id: "g",
+    choices: [],
+    usage: { prompt_tokens: 1000, completion_tokens: 100, is_byok: false, cost: 0.0013 },
+  },
+];
+
 const request = (model: string, more: Partial<ModelRequest> = {}): ModelRequest => ({
   model,
   system: "Be brief.",
   messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-  tools: [{ name: "search", description: "Searches.", inputSchema: { type: "object", properties: {} } }],
+  tools: [
+    { name: "search", description: "Searches.", inputSchema: { type: "object", properties: {} } },
+    { name: "memory", description: "Anthropic's.", inputSchema: {}, builtin: "memory_20250818" },
+  ],
   maxTokens: 900,
   signal: new AbortController().signal,
   retries: 0,
@@ -155,6 +169,8 @@ describe("the key", () => {
       "Bearer sk-or-workspace",
     ]);
     expect(JSON.stringify(sent)).not.toMatch(/server/i);
+    // The Gemini API's path, not Vertex's (`/publishers/google/models/...`).
+    expect(sent[1]?.path).toBe("/models/gemini-3.8-flash:streamGenerateContent");
   });
 });
 
@@ -177,6 +193,7 @@ describe("a turn", () => {
       max_output_tokens: 900,
     });
     expect(JSON.stringify(sent[0]?.body)).toContain('"name":"search"');
+    expect(JSON.stringify(sent[0]?.body)).not.toContain("memory");
   });
 
   test("a tool call and its result go back under the provider's own id, with the model's reasoning", async () => {
@@ -188,7 +205,7 @@ describe("a turn", () => {
     expect(turn.stop).toBe("tool_use");
     expect(call).toMatchObject({ name: "search", input: { q: "rent" } });
     // The API's id may repeat in another turn: the runtime never sees it.
-    expect(call.id).not.toContain("call_0");
+    expect(call.id).toMatch(/^call_[0-9a-f-]{36}$/);
     await run("openai", {
       ...first,
       messages: [
@@ -308,6 +325,19 @@ describe("failures", () => {
       const err = await failure("openai", request("gpt-6-luna"));
       expect([err.code, err.usage?.outputTokens]).toEqual(["invalid_tool_input", 50]);
     }
+  });
+
+  test("a failure the provider billed keeps its usage, and one it didn't has none", async () => {
+    answers = [() => sse(routed({}, "content_filter")), () => new Response("{}", { status: 401 })];
+    const err = await failure("openrouter", request("x-ai/grok-4.7"));
+    expect([err.code, err.message]).toEqual(["invalid_response", "Provider finish_reason: content_filter"]);
+    expect(err.usage).toMatchObject({ inputTokens: 1000, outputTokens: 100, reportedCostUsd: 0.0013 });
+    expect((await failure("openrouter", request("x-ai/grok-4.7"))).usage).toBeUndefined();
+    // A tool call without the provider's id doesn't run.
+    const call = { index: 0, type: "function", function: { name: "search", arguments: "{}" } };
+    answers = [() => sse(routed({ tool_calls: [call] }, "tool_calls"))];
+    const unnamed = await failure("openrouter", request("x-ai/grok-4.7"));
+    expect([unnamed.code, unnamed.usage?.outputTokens]).toEqual(["invalid_response", 100]);
   });
 
   test("a canceled run stops the call", async () => {

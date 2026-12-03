@@ -99,6 +99,7 @@ async function askPair(
         userId: null,
         source: "wiki",
         model: modelId,
+        provider: model.provider,
         promptBytes: utf8Bytes(CHECK_SYSTEM) + utf8Bytes(prompt),
         maxTokens: PAIR_MAX_TOKENS,
         test: model.test,

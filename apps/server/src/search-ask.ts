@@ -88,6 +88,7 @@ export async function askSources(deps: AppDeps, me: WorkspaceMember, q: string):
       userId: me.userId,
       source: "search",
       model,
+      provider,
       promptBytes: utf8Bytes(SYSTEM) + utf8Bytes(JSON.stringify(content)),
       maxTokens: ASK_MAX_TOKENS,
       test,

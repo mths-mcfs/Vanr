@@ -130,9 +130,11 @@ export interface Usage {
    * `usage` covers only the executor; the ledger writes one line per iteration.
    */
   iterations?: UsageIteration[];
+  /** What the provider says it billed for the whole call (OpenRouter): the ledger charges it, not the list price. */
+  reportedCostUsd?: number;
 }
 
-export interface UsageIteration extends Omit<Usage, "iterations"> {
+export interface UsageIteration extends Omit<Usage, "iterations" | "reportedCostUsd"> {
   /** `message` (executor), `advisor_message` (advisor), `compaction`, `fallback_message`... */
   type: string;
   /** Model of this iteration; without it, the call's model. */
@@ -150,6 +152,8 @@ export type ModelEvent =
 
 export interface ModelProvider {
   readonly kind: "fake" | CredentialProvider;
+  /** Whose key pays for its calls; absent, the platform's. */
+  readonly keySource?: "platform" | "workspace";
   stream(req: ModelRequest): AsyncIterable<ModelEvent>;
 }
 
@@ -176,6 +180,9 @@ export class ModelError extends Error {
     this.name = "ModelError";
   }
 }
+
+/** What a failed call cost all the same; undefined when the provider billed nothing. */
+export const billedUsage = (err: unknown) => (err instanceof ModelError ? err.usage : undefined);
 
 export const emptyUsage = (): Usage => ({
   inputTokens: 0,
