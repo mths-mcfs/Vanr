@@ -1,12 +1,8 @@
 export { AgentLookProvider, AgentSigil, type AgentSigilProps, sigilPath } from "./components/AgentSigil.tsx";
 export { Avatar, type AvatarProps, type AvatarSize, initials } from "./components/Avatar.tsx";
 export {
-  AGENT_ADORNMENTS,
-  AGENT_BODIES,
   AGENT_COLORS,
-  AGENT_EXTRAS,
   AGENT_EYES,
-  AGENT_MOUTHS,
   type AgentLook,
   LOOK_PARTS,
   type LookPart,

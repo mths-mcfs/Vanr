@@ -1,3 +1,4 @@
+import type { AgentAppearance } from "@vanr/contract";
 import {
   type AgentLook,
   AgentSigil,
@@ -665,13 +666,12 @@ function IdentitySection({ t }: { t: Copy }) {
 }
 
 /** The face each option is swapped into: plain enough that the option is what you see. */
-const BASE_LOOK: AgentLook = {
-  color: "cobalt",
-  body: "box",
-  eyes: "dots",
-  mouth: "smile",
+const BASE_LOOK: AgentLook & AgentAppearance = {
+  color: "lavanda",
+  body: "cat",
+  eyes: "oval",
+  ink: "dark",
   adornment: "none",
-  extra: "none",
 };
 const FACE_SIZES = [
   ["sm", 20],
@@ -704,17 +704,43 @@ function FacesSection({ t }: { t: Copy }) {
         </div>
       ))}
       <div className="g-row">
-        {(["teal", "rose", "ink"] as const).map((color) => (
+        {(["menta", "rosa", "noite"] as const).map((color) => (
           <AgentSigil
             key={color}
             agentId={color}
             name={t.frameParts.workingName(color)}
-            appearance={{ ...BASE_LOOK, color, adornment: "crown", extra: "tie" }}
+            appearance={{ ...BASE_LOOK, color }}
             size="lg"
             working
           />
         ))}
         <span className="g-caption">{t.frameParts.workingCaption}</span>
+      </div>
+      <div className="g-row">
+        {(["ghost", "bear", "rabbit"] as const).map((body) => (
+          <AgentSigil
+            key={body}
+            agentId={body}
+            name={body}
+            appearance={{ ...BASE_LOOK, body, ink: "light" }}
+            size="xl"
+            followPointer
+          />
+        ))}
+        <span className="g-caption">{t.followCaption}</span>
+      </div>
+      <div className="g-row">
+        {LOOK_PARTS.color.map((color) => (
+          <AgentSigil
+            key={color}
+            agentId={color}
+            name={PEOPLE[0] ?? ""}
+            appearance={{ ...BASE_LOOK, color }}
+            size="lg"
+            face="initials"
+          />
+        ))}
+        <span className="g-caption">{t.initialsCaption}</span>
       </div>
     </Section>
   );

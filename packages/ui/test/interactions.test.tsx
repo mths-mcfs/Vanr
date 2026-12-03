@@ -21,7 +21,7 @@ if (process.env.VANR_DOM_TEST !== "1") {
   Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
   const { createRoot } = await import("react-dom/client");
   const { App } = await import("../gallery/App.tsx");
-  const { Button, ConfirmDialog } = await import("../src/index.ts");
+  const { AgentSigil, Button, ConfirmDialog } = await import("../src/index.ts");
   const { useState } = await import("react");
   const tokens = parseColorTokens(readStyles("tokens.css"));
   const style = document.createElement("style");
@@ -207,5 +207,89 @@ if (process.env.VANR_DOM_TEST !== "1") {
     expect(confirm?.getAttribute("aria-busy")).toBe("true");
     await act(() => confirm?.click());
     expect(confirmed).toBe(1);
+  });
+
+  test("a face's eyes turn to the pointer, go back when it leaves, and stay still for reduced motion", async () => {
+    const look = { color: "lavanda", eyes: "oval", adornment: "none" };
+    let reduced = false;
+    const matchMedia = window.matchMedia;
+    window.matchMedia = () => ({ matches: reduced }) as MediaQueryList;
+    const point = async (type: string, clientX = 0, clientY = 0) => {
+      const target = type === "pointerleave" ? document.documentElement : window;
+      target.dispatchEvent(new PointerEvent(type, { clientX, clientY }));
+      await new Promise((done) => requestAnimationFrame(done));
+    };
+    const draw = (following: boolean) =>
+      act(async () =>
+        root.render(
+          <>
+            <AgentSigil agentId="a" name="Scout" appearance={look} followPointer={following} />
+            <AgentSigil agentId="b" name="Tally" appearance={look} />
+          </>,
+        ),
+      );
+    await draw(true);
+    const [scout, tally] = container.querySelectorAll<SVGGElement>(".vr-sigil__eyes");
+    if (scout === undefined || tally === undefined) throw new Error("both faces have eyes");
+    // Happy DOM has no layout: the tile is where the test says it is.
+    const tile = scout.ownerSVGElement;
+    if (tile === null) throw new Error("the eyes are in a tile");
+    tile.getBoundingClientRect = () => new DOMRect(100, 100, 40, 40);
+
+    await point("pointermove", 1120, 120);
+    expect(scout.style.translate).toBe("3.40px 0.00px");
+    expect(tally.style.translate).toBe("");
+    await point("pointerleave");
+    expect(scout.style.translate).toBe("");
+
+    reduced = true;
+    await point("pointermove", 1120, 120);
+    expect(scout.style.translate).toBe("");
+    reduced = false;
+    await point("pointermove", 120, 1120);
+    expect(scout.style.translate).toBe("0.00px 3.40px");
+    // Turned off, the eyes go back to rest and the pointer moves nothing.
+    await draw(false);
+    await point("pointermove", 1120, 120);
+    expect(scout.style.translate).toBe("");
+    window.matchMedia = matchMedia;
+  });
+
+  test("one face blinks at a time, none for reduced motion, and nothing runs once the faces are gone", async () => {
+    const look = { color: "lavanda", eyes: "oval", adornment: "none" };
+    let reduced = false;
+    const real = {
+      matchMedia: window.matchMedia,
+      set: globalThis.setInterval,
+      clear: globalThis.clearInterval,
+    };
+    window.matchMedia = () => ({ matches: reduced }) as MediaQueryList;
+    const timers = new Map<number, () => void>();
+    Object.assign(globalThis, {
+      setInterval: (run: () => void) => timers.set(timers.size + 1, run).size,
+      clearInterval: (id: number) => timers.delete(id),
+    });
+    try {
+      await act(async () =>
+        root.render(
+          ["a", "b", "c"].map((id) => <AgentSigil key={id} agentId={id} name={id} appearance={look} />),
+        ),
+      );
+      let blinks = 0;
+      for (const eyes of container.querySelectorAll<SVGGElement>(".vr-sigil__eyes"))
+        Object.assign(eyes, { animate: () => blinks++ });
+      expect(timers.size).toBe(1);
+      const tick = () => [...timers.values()][0]?.();
+      tick();
+      expect(blinks).toBe(1);
+      reduced = true;
+      tick();
+      expect(blinks).toBe(1);
+      await act(async () => root.render(null));
+      expect(timers.size).toBe(0);
+    } finally {
+      window.matchMedia = real.matchMedia;
+      Object.assign(globalThis, { setInterval: real.set, clearInterval: real.clear });
+    }
   });
 }

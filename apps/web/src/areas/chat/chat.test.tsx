@@ -326,7 +326,9 @@ describe("a channel", () => {
     await open("/channel/ch_general", "usr_tomas", server);
     const post = (await screen.findByText("Price list is up")).closest("article, li");
     await waitFor(() =>
-      expect(post !== null && post.querySelector('.vr-sigil[data-tone="clay"]') !== null).toBe(true),
+      expect(
+        post !== null && post.querySelector('.vr-sigil[data-tone="coral"][data-body="pebble"]') !== null,
+      ).toBe(true),
     );
   });
 

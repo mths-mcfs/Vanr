@@ -1,89 +1,83 @@
 // An agent's look: the options this package draws, and a lenient reading of what an agent has stored.
-// Colour, eyes and adornment are free text at the API; body, mouth and extra are the contract's closed
-// lists. Every list starts with the value a missing or unknown part reads as.
-import {
-  AGENT_BODIES,
-  AGENT_EXTRAS,
-  AGENT_MOUTHS,
-  type AgentAppearance,
-  type AgentBody,
-  type AgentExtra,
-  type AgentMouth,
-} from "@vanr/contract";
+// Colour and eyes are free text at the API; body and ink are the contract's closed lists. Every list starts
+// with the value a missing or unknown part reads as. Agents saved before these options existed keep what they
+// have stored, and each of their parts is drawn as the closest option of today.
+import { AGENT_INKS, type AgentAppearance, type AgentInk, OFFERED_AGENT_BODIES } from "@vanr/contract";
 
-export const AGENT_COLORS = ["teal", "cobalt", "amber", "rose", "violet", "moss", "clay", "ink"] as const;
-export const AGENT_EYES = ["dots", "round", "sleepy", "wink", "happy", "focused", "spark", "visor"] as const;
-/** What sits on the head. The face and neck take the `extra`. */
-export const AGENT_ADORNMENTS = [
-  "none",
-  "antenna",
-  "halo",
-  "leaf",
-  "crown",
-  "party",
-  "cap",
-  "beanie",
-  "bow",
-  "flower",
-  "headphones",
-  "ears",
-  "propeller",
-  "mortarboard",
-  "beret",
-  "detective",
-  "hardhat",
-  "horns",
-  "sprout",
-  "wizard",
+/** The gradient of the tile behind the body. */
+export const AGENT_COLORS = [
+  "lavanda",
+  "violeta",
+  "rosa",
+  "coral",
+  "ambar",
+  "lima",
+  "menta",
+  "ceu",
+  "pessego",
+  "neve",
+  "noite",
 ] as const;
-export { AGENT_BODIES, AGENT_EXTRAS, AGENT_MOUTHS };
+export const AGENT_EYES = ["oval", "bean", "sleepy", "dot"] as const;
 
 export type AgentColor = (typeof AGENT_COLORS)[number];
 export type AgentEyes = (typeof AGENT_EYES)[number];
-export type AgentAdornment = (typeof AGENT_ADORNMENTS)[number];
+export type DrawnBody = (typeof OFFERED_AGENT_BODIES)[number];
 
 /** A look with every part known: what the sigil draws. */
 export interface AgentLook {
-  adornment: AgentAdornment;
-  body: AgentBody;
+  body: DrawnBody;
   color: AgentColor;
-  extra: AgentExtra;
   eyes: AgentEyes;
-  mouth: AgentMouth;
+  ink: AgentInk;
 }
 
 /** The parts of a look, in the order the picker offers them. */
 export const LOOK_PARTS = {
-  body: AGENT_BODIES,
+  body: OFFERED_AGENT_BODIES,
   color: AGENT_COLORS,
   eyes: AGENT_EYES,
-  mouth: AGENT_MOUTHS,
-  adornment: AGENT_ADORNMENTS,
-  extra: AGENT_EXTRAS,
+  ink: AGENT_INKS,
 } as const satisfies { [K in keyof AgentLook]: readonly AgentLook[K][] };
 
 export type LookPart = keyof typeof LOOK_PARTS;
 
-const listed = <T extends string>(list: readonly T[], value: unknown): T =>
-  list.find((v) => v === value) ?? (list[0] as T);
+const EARLIER_BODIES = new Map<unknown, DrawnBody>([
+  ["bubble", "cat"],
+  ["box", "jelly"],
+  ["round", "pebble"],
+]);
+const EARLIER_COLORS = new Map<unknown, AgentColor>([
+  ["teal", "menta"],
+  ["cobalt", "ceu"],
+  ["amber", "ambar"],
+  ["rose", "rosa"],
+  ["violet", "violeta"],
+  ["moss", "lima"],
+  ["clay", "coral"],
+  ["ink", "noite"],
+]);
+const EARLIER_EYES = new Map<unknown, AgentEyes>([
+  ["dots", "dot"],
+  ["round", "oval"],
+  ["wink", "bean"],
+  ["happy", "bean"],
+  ["focused", "oval"],
+  ["spark", "oval"],
+  ["visor", "sleepy"],
+]);
 
-const field = (value: object, key: string): unknown => (value as Record<string, unknown>)[key];
+const listed = <T extends string>(list: readonly T[], value: unknown, earlier?: Map<unknown, T>): T =>
+  list.find((v) => v === value) ?? earlier?.get(value) ?? (list[0] as T);
 
-/**
- * Reads anything stored as a look, part by part. The scarf used to be a head adornment and is now an
- * extra, so an old `{ adornment: "scarf" }` reads as the scarf with nothing on the head.
- */
+/** Reads anything stored as a look, part by part. */
 export function normalizeLook(value: unknown): AgentLook {
-  const v = typeof value === "object" && value !== null ? value : {};
-  const oldScarf = field(v, "adornment") === "scarf";
-  const extra = listed(AGENT_EXTRAS, field(v, "extra"));
+  const v: { [K in LookPart]?: unknown } = typeof value === "object" && value !== null ? value : {};
   return {
-    color: listed(AGENT_COLORS, field(v, "color")),
-    body: listed(AGENT_BODIES, field(v, "body")),
-    eyes: listed(AGENT_EYES, field(v, "eyes")),
-    mouth: listed(AGENT_MOUTHS, field(v, "mouth")),
-    adornment: listed(AGENT_ADORNMENTS, field(v, "adornment")),
-    extra: oldScarf && extra === "none" ? "scarf" : extra,
+    body: listed(OFFERED_AGENT_BODIES, v.body, EARLIER_BODIES),
+    color: listed(AGENT_COLORS, v.color, EARLIER_COLORS),
+    eyes: listed(AGENT_EYES, v.eyes, EARLIER_EYES),
+    ink: listed(AGENT_INKS, v.ink),
   };
 }
 
@@ -94,17 +88,14 @@ export function sameLook(a: unknown, b: unknown): boolean {
   return (Object.keys(LOOK_PARTS) as LookPart[]).every((part) => x[part] === y[part]);
 }
 
-/**
- * A look for "Shuffle". Half the time nothing on the face and a third of the time no mouth: with every
- * part at once the agent looks crowded.
- */
+/** A look for "Shuffle". */
 export function randomLook(random: () => number = Math.random): AgentLook & AgentAppearance {
   const at = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length) % list.length] as T;
-  const color = at(AGENT_COLORS);
-  const body = at(AGENT_BODIES);
-  const eyes = at(AGENT_EYES);
-  const mouth = random() < 1 / 3 ? "none" : at(AGENT_MOUTHS.slice(1));
-  const adornment = at(AGENT_ADORNMENTS);
-  const extra = random() < 0.5 ? "none" : at(AGENT_EXTRAS.slice(1));
-  return { color, body, eyes, mouth, adornment, extra };
+  return {
+    body: at(OFFERED_AGENT_BODIES),
+    color: at(AGENT_COLORS),
+    eyes: at(AGENT_EYES),
+    ink: at(AGENT_INKS),
+    adornment: "none",
+  };
 }
