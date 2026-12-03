@@ -368,6 +368,8 @@ export default {
   "formula.noSample": "Ainda não há linha para testar.",
   "formula.properties": "Propriedades",
   "formula.functions": "Funções",
+  "formula.property": "Propriedade",
+  "formula.function": "Função",
   "formula.type.number": "número",
   "formula.type.text": "texto",
   "formula.type.boolean": "sim ou não",
@@ -432,6 +434,22 @@ export default {
   "board.checked": "Marcada",
   "board.unchecked": "Desmarcada",
   "board.move": "Mover {title} para",
+  "board.grip": "Reordenar {title}",
+  "board.help":
+    "Aperte Espaço para pegar o cartão, as setas para movê-lo na coluna ou para a coluna ao lado, Espaço para soltar e Esc para devolver.",
+  "board.helpWithin":
+    "Aperte Espaço para pegar o cartão, as setas para cima e para baixo para movê-lo, Espaço para soltar e Esc para devolver.",
+  "board.helpSorted":
+    "Aperte Espaço para pegar o cartão, as setas para os lados para trocar de coluna, Espaço para soltar e Esc para devolver.",
+  "board.held": "{title} saiu de {group}, {n} de {total}.",
+  "board.heldSorted": "{title} saiu de {group}.",
+  "board.at": "{title}: {group}, {n} de {total}.",
+  "board.atSorted": "{title}: {group}.",
+  "board.dropped": "{title} ficou em {group}, {n} de {total}.",
+  "board.droppedSorted": "{title} ficou em {group}.",
+  "board.putBack": "{title} voltou para onde estava.",
+  "board.sorted":
+    "Esta visão tem ordenação, e é ela que define o lugar dos cartões em cada coluna. Arrastar um cartão só muda {prop}.",
 
   "chart.kind": "Desenhar como",
   "chart.kind.column": "Colunas",

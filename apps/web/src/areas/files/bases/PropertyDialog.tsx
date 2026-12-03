@@ -12,14 +12,14 @@ import type {
   BaseRow,
   BaseTable,
 } from "@vanr/contract";
-import { FUNCTION_NAMES } from "@vanr/engine/formula/functions";
 import { ROLLUP_FNS } from "@vanr/engine/props";
-import { Button, Dialog, DialogContent, Field, Input, Textarea } from "@vanr/ui";
-import { type ComponentPropsWithoutRef, useDeferredValue, useId, useMemo, useState } from "react";
-import { useErrorMessage } from "../../../app/screens.tsx";
-import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
-import { useClock } from "../../../platform/clock.tsx";
-import { formulaByName, type Names, OPTION_COLORS, previewOf, typeKey } from "./model.ts";
+import { Button, Dialog, DialogContent, Field, Input } from "@vanr/ui";
+import { type ComponentPropsWithoutRef, lazy, Suspense, useId, useState } from "react";
+import { ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
+import { useMessages } from "../../../i18n/react.tsx";
+import { formulaByName, type Names, OPTION_COLORS } from "./model.ts";
+
+const FormulaEditor = lazy(() => import("./FormulaEditor.tsx"));
 
 export const PROPERTY_TYPES: readonly BasePropType[] = [
   "text",
@@ -44,8 +44,6 @@ const WITH_OPTIONS = new Set<BasePropType>(["select", "multi_select", "status"])
 const FORMATS = ["plain", "percent", "currency_brl", "currency_usd"] as const;
 const GROUPS = ["todo", "inProgress", "done"] as const;
 export const NAME_MAX = 100;
-const FORMULA_MAX = 10_000;
-const SHOWN_ERRORS = 3;
 
 let sequence = 0;
 const newId = (prefix: string) => {
@@ -269,14 +267,16 @@ export function PropertyDialog({
             />
           )}
           {type === "formula" && (
-            <FormulaEditor
-              value={expression}
-              onChange={setExpression}
-              table={table}
-              {...(def !== null && { selfId: def.id })}
-              sample={sample}
-              names={names}
-            />
+            <Suspense fallback={<ScreenLoading />}>
+              <FormulaEditor
+                value={expression}
+                onChange={setExpression}
+                table={table}
+                {...(def !== null && { selfId: def.id })}
+                sample={sample}
+                names={names}
+              />
+            </Suspense>
           )}
           {error !== null && (
             <p className="bases__error" role="alert">
@@ -486,123 +486,6 @@ function RollupEditor({
           </option>
         ))}
       </SelectField>
-    </div>
-  );
-}
-
-function MarkedAt({ source, at }: { source: string; at: [number, number] }) {
-  const start = Math.max(0, Math.min(at[0], source.length));
-  const end = Math.max(start + 1, Math.min(at[1], source.length));
-  return (
-    <code className="bases__formula-mark">
-      {source.slice(0, start)}
-      <mark>{source.slice(start, end) || " "}</mark>
-      {source.slice(end)}
-    </code>
-  );
-}
-
-export function FormulaEditor({
-  value,
-  onChange,
-  table,
-  selfId,
-  sample,
-  names,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  table: BaseTable;
-  selfId?: string;
-  sample: BaseRow | null;
-  names: Names;
-}) {
-  const t = useMessages("files");
-  const lookup = useLookup("files");
-  const { locale } = useLocale();
-  const clock = useClock();
-  const deferred = useDeferredValue(value);
-  const preview = useMemo(
-    () =>
-      previewOf(deferred, table.defs, sample, {
-        now: clock.now(),
-        names,
-        locale,
-        ...(selfId !== undefined && { selfId }),
-      }),
-    [deferred, table.defs, sample, names, locale, selfId, clock],
-  );
-  const insert = (snippet: string) =>
-    onChange(value === "" ? snippet : `${value}${value.endsWith(" ") ? "" : " "}${snippet}`);
-  const typeLabel = (type: string) => lookup(`formula.type.${typeKey(type)}`) ?? type;
-  const id = useId();
-  return (
-    <div className="files__stack">
-      <Field label={t("formula.label")} hint={t("formula.help")}>
-        <Textarea
-          className="bases__formula"
-          value={value}
-          spellCheck={false}
-          rows={4}
-          maxLength={FORMULA_MAX}
-          aria-describedby={id}
-          onChange={(event) => onChange(event.target.value)}
-        />
-      </Field>
-      <output id={id} className="bases__preview" aria-live="polite">
-        {preview.kind === "errors" ? (
-          <ul className="bases__formula-errors">
-            {preview.errors.slice(0, SHOWN_ERRORS).map((each) => (
-              <li key={`${each.code}:${each.at[0]}`}>
-                <strong>
-                  {lookup(`formula.error.${each.code}`, { name: String(each.detail?.name ?? "") }) ??
-                    t("formula.error.other", { code: each.code })}
-                </strong>
-                <MarkedAt source={deferred} at={each.at} />
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <>
-            <span>{t("formula.result", { type: typeLabel(preview.type) })}</span>
-            <span>
-              {preview.kind === "runtime"
-                ? (lookup(`formula.runtime.${preview.code}`) ??
-                  t("formula.error.other", { code: preview.code }))
-                : sample === null
-                  ? t("formula.noSample")
-                  : t("formula.preview", { value: preview.text === "" ? "—" : preview.text })}
-            </span>
-          </>
-        )}
-      </output>
-      <details className="bases__refs">
-        <summary>{t("formula.properties")}</summary>
-        <div className="bases__chips">
-          {table.defs
-            .filter((def) => def.id !== selfId)
-            .map((def) => (
-              <button
-                key={def.id}
-                type="button"
-                className="files__operator"
-                onClick={() => insert(`prop("${def.name}")`)}
-              >
-                {def.name}
-              </button>
-            ))}
-        </div>
-      </details>
-      <details className="bases__refs">
-        <summary>{t("formula.functions")}</summary>
-        <div className="bases__chips">
-          {FUNCTION_NAMES.map((fn) => (
-            <button key={fn} type="button" className="files__operator" onClick={() => insert(`${fn}(`)}>
-              {fn}
-            </button>
-          ))}
-        </div>
-      </details>
     </div>
   );
 }

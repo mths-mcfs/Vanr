@@ -119,19 +119,27 @@ export function useReplaceRow(workspaceId: string) {
  * second edit made while the first is on its way waits for it and goes with the version it produced,
  * so two quick edits of one row never conflict with each other.
  */
-type Saves = { pending: Map<string, Promise<unknown>>; newest: Map<string, BaseRow> };
+type Saves = {
+  pending: Map<string, Promise<unknown>>;
+  /** The last move in each table: a move names a neighbor, which has to be where the person saw it. */
+  moves: Map<string, Promise<unknown>>;
+  newest: Map<string, BaseRow>;
+};
 const savesByClient = new WeakMap<object, Saves>();
 /** Kept per client, so another sign-in (a new client) starts with nothing. */
 function savesOf(client: object): Saves {
   let saves = savesByClient.get(client);
   if (saves === undefined) {
-    saves = { pending: new Map(), newest: new Map() };
+    saves = { pending: new Map(), moves: new Map(), newest: new Map() };
     savesByClient.set(client, saves);
   }
   return saves;
 }
 
-/** Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why. */
+/**
+ * Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why.
+ * A row that moves shows at `position` until the server says where it is.
+ */
 export function useSaveRow(workspaceId: string, baseId: string) {
   const client = useVanrClient();
   const queries = useQueryClient();
@@ -140,8 +148,8 @@ export function useSaveRow(workspaceId: string, baseId: string) {
   const t = useMessages("files");
   const describe = useErrorMessage("files");
   return useCallback(
-    (row: BaseRow, patch: BaseRowBody): Promise<BaseRow | null> => {
-      const { pending, newest } = savesOf(client);
+    (row: BaseRow, patch: BaseRowBody, position?: string): Promise<BaseRow | null> => {
+      const { pending, moves, newest } = savesOf(client);
       const refetch = () => {
         void queries.invalidateQueries({
           queryKey: prefixKey(client, {
@@ -158,8 +166,12 @@ export function useSaveRow(workspaceId: string, baseId: string) {
         return known !== undefined && known.version >= row.version ? known : row;
       };
       const before = latest();
-      if (patch.props !== undefined)
-        replace(row.tableId, { ...before, props: { ...before.props, ...patch.props } });
+      if (patch.props !== undefined || position !== undefined)
+        replace(row.tableId, {
+          ...before,
+          props: { ...before.props, ...patch.props },
+          position: position ?? before.position,
+        });
       const send = async (): Promise<BaseRow | null> => {
         const current = latest();
         try {
@@ -181,10 +193,13 @@ export function useSaveRow(workspaceId: string, baseId: string) {
           return null;
         }
       };
-      const next = (pending.get(row.id) ?? Promise.resolve()).then(send, send);
+      const moved = patch.afterId != null || patch.beforeId != null;
+      const next = Promise.all([pending.get(row.id), moved && moves.get(row.tableId)]).then(send);
       pending.set(row.id, next);
+      if (moved) moves.set(row.tableId, next);
       void next.finally(() => {
         if (pending.get(row.id) === next) pending.delete(row.id);
+        if (moves.get(row.tableId) === next) moves.delete(row.tableId);
       });
       return next;
     },
