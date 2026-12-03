@@ -419,6 +419,33 @@ describe("MIME: what postal-mime would accept and the sender check doesn't", () 
     expect(await read(mixed(attached, inline))).toEqual([event, ["invite.ics"]]);
   });
 
+  const vevent = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Team review\nEND:VEVENT\nEND:VCALENDAR";
+  const inlineFile = (type: string, name: string, body: string) =>
+    `Content-Type: ${type}\r\nContent-Disposition: inline; filename="${name}"\r\n\r\n${body}`;
+  const html = "Content-Type: text/html\r\n\r\n<p>Meeting summary</p>";
+  const plain = "Content-Type: text/plain\r\n\r\nMeeting summary";
+  const calendar = `Content-Type: text/calendar\r\n\r\n${vevent}`;
+  const agendaTxt = inlineFile("text/plain", "agenda.txt", "Agenda items");
+  const agendaHtml = inlineFile("text/html", "agenda.html", "<p>Agenda items</p>");
+  const emptyCsv = inlineFile("text/csv", "empty.csv", "");
+  test.each<[string, string[], string, string[]]>([
+    ["agenda.txt after HTML", [html, agendaTxt], "Meeting summary", ["agenda.txt"]],
+    ["agenda.txt before HTML", [agendaTxt, html], "Meeting summary", ["agenda.txt"]],
+    ["agenda.html after plain", [plain, agendaHtml], "Meeting summary", ["agenda.html"]],
+    ["agenda.html before plain", [agendaHtml, plain], "Meeting summary", ["agenda.html"]],
+    ["agenda.txt before an invitation", [agendaTxt, calendar], vevent, ["agenda.txt"]],
+    ["an invitation before HTML", [calendar, html], "Meeting summary", []],
+    ["an empty file before an invitation", [emptyCsv, calendar], vevent, ["empty.csv"]],
+    ["only files", [agendaHtml, emptyCsv, agendaTxt], "Agenda items", ["agenda.html", "empty.csv"]],
+    ["only an empty file", [emptyCsv], "", ["empty.csv"]],
+  ])(
+    "a named text shown inline is a file unless it is the only text: %s",
+    async (_name, parts, text, files) => {
+      const mail = await mixed(...parts);
+      expect([mail.text, mail.attachments]).toEqual([text, files]);
+    },
+  );
+
   test("a body line that looks like a header stays as it was written", async () => {
     const line = "Content-Type: C:\\docs\\file.txt";
     expect((await parseMail(`From: x@y.test\r\n\r\n${line}`)).text).toBe(line);

@@ -299,10 +299,11 @@ function fileName(part: MimePart): string | undefined {
 }
 
 /**
- * The readable text and the attachments' names. The text is the first plain part; without one, the first HTML
- * one; without both, another kind of text (an invitation may be nothing but text/calendar). A message past
- * postal-mime's limits (thousands of parts, deep nesting) has neither: it comes from outside, and one that can't
- * be read must not stop the ones after it.
+ * The readable text and the attachments' names. The text is the first part that has any, in this order: plain,
+ * HTML, another kind of text (an invitation may be nothing but text/calendar), then the same three among the named
+ * parts shown inline (`invite.ics`). Every other named part is a file. A message past postal-mime's limits
+ * (thousands of parts, deep nesting) has neither: it comes from outside, and one that can't be read must not stop
+ * the ones after it.
  */
 async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments: string[] }> {
   const parser = new PostalMime({ forceRfc822Attachments: true });
@@ -311,21 +312,25 @@ async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments
   } catch {
     return { text: "", attachments: [] };
   }
-  const bodies: { plain?: MimePart; html?: MimePart; other?: MimePart } = {};
-  const files: MimePart[] = [];
-  for (const part of leaves((parser as unknown as { root: MimePart }).root)) {
+  const parts = leaves((parser as unknown as { root: MimePart }).root).map((part) => {
     const type = part.contentType.parsed.value;
-    const kind = type === "text/plain" ? "plain" : type === "text/html" ? "html" : "other";
-    const attached = part.contentDisposition.parsed.value === "attachment";
-    if (!attached && type.startsWith("text")) bodies[kind] ??= part;
-    if (attached || (kind === "other" && fileName(part))) files.push(part);
+    const name = fileName(part);
+    const rank = (name ? 3 : 0) + (type === "text/plain" ? 0 : type === "text/html" ? 1 : 2);
+    return { part, type, name, rank, attached: part.contentDisposition.parsed.value === "attachment" };
+  });
+  const candidates = parts.filter(({ type, attached }) => !attached && type.startsWith("text"));
+  let text = "";
+  let body: (typeof parts)[number] | undefined;
+  for (const candidate of candidates.sort((a, b) => a.rank - b.rank)) {
+    const content = candidate.part.getTextContent();
+    text = candidate.type === "text/html" ? htmlToText(content) : content.trim();
+    if (text) {
+      body = candidate;
+      break;
+    }
   }
-  const { plain, html, other } = bodies;
-  const main = plain?.getTextContent().trim() || (html && htmlToText(html.getTextContent()));
-  const text = main || other?.getTextContent().trim() || "";
-  // A named part shown inline (`invite.ics`) is a file only when it isn't the text.
-  const attachments = files.filter((part) => part !== other || main || !text);
-  return { text, attachments: attachments.map((part) => attachmentName(fileName(part))) };
+  const files = parts.filter((part) => part !== body && (part.attached || part.name));
+  return { text, attachments: files.map(({ name }) => attachmentName(name)) };
 }
 
 /** `raw` as bytes when it comes from a server: each part decodes in its own charset. */
