@@ -18,15 +18,7 @@ import { useOutcome } from "../control/shared.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { Drafts } from "./Drafts.tsx";
-import {
-  PAGE,
-  useFollowEnd,
-  useForgetChannel,
-  useHistory,
-  useLiveRuns,
-  useTicker,
-  useTypingSignal,
-} from "./hooks.ts";
+import { PAGE, useForgetChannel, useHistory, useLiveRuns, useTicker, useTypingSignal } from "./hooks.ts";
 import { LiveRuns } from "./LiveRuns.tsx";
 import { showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
@@ -196,14 +188,6 @@ export function ThreadPanel({
     if (lost) onLost?.();
   }, [lost, onLost]);
   const root = messages.find((message) => message.id === rootId);
-  // A long thread opens at what started it, not at its end: where it stands is read once, with its first page
-  // drawn. An event may bring the root alone before that, and a page that can't be read again hides them all.
-  const drawn = useRef(false);
-  drawn.current ||=
-    root !== undefined &&
-    history.latest.isSuccess &&
-    history.latest.data?.every(({ id }) => messages.some((message) => message.id === id)) === true;
-  const { scroller, content, onScroll } = useFollowEnd(drawn.current && history.latest.isSuccess, false);
   // The panel holds the latest page of replies; live ones push the oldest out (no paging up yet).
   const known = messages.filter((message) => message.id !== rootId);
   const replies = known.slice(-PAGE);
@@ -288,62 +272,53 @@ export function ThreadPanel({
           </button>
         </p>
       )}
-      <div className="chat-thread__scroll" ref={scroller} onScroll={onScroll}>
-        <div ref={content}>
-          {history.latest.isPending ? (
-            <div aria-busy="true">
-              <span className="vr-visually-hidden" role="status">
-                {common("state.loading")}
-              </span>
-              <Skeleton shape="block" />
-              <Skeleton />
-            </div>
-          ) : history.latest.isError ? (
-            <p className="chat-note chat-note--danger" role="alert">
-              {t("thread.failed", { error: describe(history.latest.error) })}{" "}
-              <button type="button" className="app-link-button" onClick={() => void history.latest.refetch()}>
-                {common("action.retry")}
-              </button>
-            </p>
-          ) : root === undefined ? (
-            <p className="chat-note">{t("thread.missing")}</p>
-          ) : (
-            <div className="chat__log" role="log" aria-label={t("thread.log")}>
-              <MessageItem message={root} continued={false} onQuote={setQuoting} onRetry={history.retry} />
-              <p className="chat-thread__count">{counted}</p>
-              {replies.map((message, index) => {
-                const previous = replies[index - 1];
-                // Grouped as in the channel: same author, same day, within a few minutes.
-                const continued =
-                  previous !== undefined &&
-                  previous.author.id === message.author.id &&
-                  previous.author.type === message.author.type &&
-                  previous.meta.retracted === undefined &&
-                  new Date(previous.createdAt).toDateString() ===
-                    new Date(message.createdAt).toDateString() &&
-                  Date.parse(message.createdAt) - Date.parse(previous.createdAt) < RUN_OF_MESSAGES_MS;
-                return (
-                  <Fragment key={message.id}>
-                    <MessageItem
-                      message={message}
-                      continued={continued}
-                      onQuote={setQuoting}
-                      onRetry={history.retry}
-                    />
-                  </Fragment>
-                );
-              })}
-            </div>
-          )}
-          <LiveRuns
-            runs={live}
-            now={now}
-            onCheck={() => void active.refetch()}
-            scope={scope}
-            thread={rootId}
-          />
-          <Drafts threadId={rootId} />
-        </div>
+      <div className="chat-thread__scroll">
+        {history.latest.isPending ? (
+          <div aria-busy="true">
+            <span className="vr-visually-hidden" role="status">
+              {common("state.loading")}
+            </span>
+            <Skeleton shape="block" />
+            <Skeleton />
+          </div>
+        ) : history.latest.isError ? (
+          <p className="chat-note chat-note--danger" role="alert">
+            {t("thread.failed", { error: describe(history.latest.error) })}{" "}
+            <button type="button" className="app-link-button" onClick={() => void history.latest.refetch()}>
+              {common("action.retry")}
+            </button>
+          </p>
+        ) : root === undefined ? (
+          <p className="chat-note">{t("thread.missing")}</p>
+        ) : (
+          <div className="chat__log" role="log" aria-label={t("thread.log")}>
+            <MessageItem message={root} continued={false} onQuote={setQuoting} onRetry={history.retry} />
+            <p className="chat-thread__count">{counted}</p>
+            {replies.map((message, index) => {
+              const previous = replies[index - 1];
+              // Grouped as in the channel: same author, same day, within a few minutes.
+              const continued =
+                previous !== undefined &&
+                previous.author.id === message.author.id &&
+                previous.author.type === message.author.type &&
+                previous.meta.retracted === undefined &&
+                new Date(previous.createdAt).toDateString() === new Date(message.createdAt).toDateString() &&
+                Date.parse(message.createdAt) - Date.parse(previous.createdAt) < RUN_OF_MESSAGES_MS;
+              return (
+                <Fragment key={message.id}>
+                  <MessageItem
+                    message={message}
+                    continued={continued}
+                    onQuote={setQuoting}
+                    onRetry={history.retry}
+                  />
+                </Fragment>
+              );
+            })}
+          </div>
+        )}
+        <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={scope} thread={rootId} />
+        <Drafts threadId={rootId} />
       </div>
       <AgentNotices thread={rootId} />
       {root !== undefined && member && state !== "archived" && (

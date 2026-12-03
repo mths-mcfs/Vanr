@@ -45,33 +45,33 @@ export function useTicker(on: boolean, ms: number): number {
  * whether the messages are drawn now: what stands in their place (loading, an error) says nothing of where
  * the person is.
  */
-export function useFollowEnd(loaded: boolean, opensAtEnd: boolean) {
+export function useFollowEnd(loaded: boolean) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(opensAtEnd);
+  const atEnd = useRef(true);
   const lastTop = useRef(0);
-  const placed = useRef(opensAtEnd);
   useEffect(() => {
     const [box, inner] = [scroller.current, content.current];
     if (!loaded || box === null || inner === null) return;
     const below = () => box.scrollHeight - box.scrollTop - box.clientHeight;
-    if (!placed.current) atEnd.current = below() < NEAR_END_PX;
-    placed.current = true;
     const follow = new ResizeObserver(() => {
       if (atEnd.current) box.scrollTop = box.scrollHeight;
     });
     follow.observe(box);
     follow.observe(inner);
+    let frame = 0;
     const onClick = (event: MouseEvent) => {
       if (!(event.target instanceof Element) || event.target.closest("[aria-expanded]") === null) return;
       atEnd.current = false;
       // Drawn by then, and not followed yet: what opened (or closed) may leave the end in sight.
-      requestAnimationFrame(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
         if (below() <= 1) atEnd.current = true;
       });
     };
     box.addEventListener("click", onClick);
     return () => {
+      cancelAnimationFrame(frame);
       follow.disconnect();
       box.removeEventListener("click", onClick);
     };

@@ -175,7 +175,7 @@ function History({
   const status = useRealtimeStatus();
   const [quoting, setQuoting] = useState<Message | null>(null);
   const starters = useStarters(workspaceId, target.kind === "agent" ? target.agentId : undefined);
-  const { scroller, content, atEnd, onScroll } = useFollowEnd(history.latest.isSuccess, true);
+  const { scroller, content, atEnd, onScroll } = useFollowEnd(history.latest.isSuccess);
   const root = useRef<HTMLDivElement>(null);
   // Older messages are on their way in at the start: the list keeps the place from its end.
   const prepending = useRef(false);
