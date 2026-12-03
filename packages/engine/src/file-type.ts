@@ -68,6 +68,16 @@ function markupType(b: Uint8Array): string | null {
   return null;
 }
 
+/**
+ * A file named as HTML that opens with a comment, an XML declaration or any element, or has a tag further on. Only the
+ * name makes it HTML: a Markdown file may open with a comment too.
+ */
+function htmlByName(b: Uint8Array, ext: string): boolean {
+  if (!/^x?html?$/.test(ext)) return false;
+  const head = new TextDecoder().decode(b).trimStart();
+  return head.startsWith("<!--") || /<(?:!doctype|\/?[a-z][a-z0-9-]*)[\s/>]/i.test(head);
+}
+
 /** An EBML number at `pos`: its first byte says how many bytes it takes. An id keeps that mark, a size doesn't. */
 function ebmlNumber(b: Uint8Array, pos: number, kind: "id" | "size"): { value: number; next: number } | null {
   const first = b[pos] ?? 0;
@@ -147,7 +157,11 @@ export function sniffType(head: Uint8Array, fileName: string): string | null {
   if (bytesAt(b, 0, [0x1f, 0x8b])) return "application/gzip";
   if (ascii(b, 0, "BM") && e === "bmp") return "image/bmp";
   if (b.length === 0) return "text/plain";
-  if (looksLikeText(b)) return markupType(b) ?? TEXT_BY_EXT[e] ?? "text/plain";
+  if (looksLikeText(b)) {
+    const markup = markupType(b);
+    if (markup !== "image/svg+xml" && htmlByName(b, e)) return "text/html";
+    return markup ?? TEXT_BY_EXT[e] ?? "text/plain";
+  }
   return null;
 }
 

@@ -347,6 +347,18 @@ describe("hostile file: limits without a test in the origin", () => {
   });
 });
 
+test("XLSX: the empty cells between distant values aren't written, and the values keep their column", async () => {
+  const gap = Array.from({ length: 498 }, () => []);
+  const last = [...Array(25).fill(""), "YearEnd"];
+  const [page] = await extractPages(
+    makeXlsx([{ name: "Sparse", rows: [["Item"], ["Pen", "", "3"], ["a|"], ...gap.slice(1), last] }]),
+    XLSX,
+  );
+  const lines = page?.markdown.split("\n") ?? [];
+  expect(lines.slice(4)).toEqual(["| Pen |  | 3 |", "| a\\| |", `|${"  |".repeat(25)} YearEnd |`]);
+  expect(page?.markdown.length).toBeLessThan(500);
+});
+
 test("XLSX: a cell in the last corner of the sheet doesn't allocate the gap before it", async () => {
   const bytes = makeXlsx([{ name: "First", rows: [["Start"]] }]);
   const parts = Object.fromEntries(readZip(bytes, () => true));

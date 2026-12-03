@@ -30,6 +30,23 @@ const config: ExtractionConfig = {
   },
 };
 
+/**
+ * Xberg fills the sheet's whole rectangle: two distant cells are thousands of empty ones. Under the table's header,
+ * the empty rows go away and so do the empty cells after the last value of a row; the other cells keep their column.
+ */
+function withoutEmptyCells(sheet: string): string {
+  let inBody = false;
+  const lines: string[] = [];
+  for (const line of sheet.split("\n")) {
+    let end = line.length;
+    // An empty cell is two spaces between bars; `\|` is a bar of the text.
+    if (inBody) while (line.endsWith("|  |", end) && line[end - 5] !== "\\") end -= 3;
+    if (line.startsWith("| ---")) inBody = true;
+    if (!inBody || line.slice(0, end) !== "|") lines.push(line.slice(0, end));
+  }
+  return lines.join("\n");
+}
+
 async function read(): Promise<Page[]> {
   const input = { kind: "bytes", bytes: await Bun.stdin.bytes(), mimeType: type } as ExtractInput;
   const { results, errors } = await extract(input, config);
@@ -37,7 +54,10 @@ async function read(): Promise<Page[]> {
   if (!doc) throw new Error(errors?.[0]?.message ?? "nothing was read");
   // Formats without pages of their own (OpenDocument text, EPUB) only have the whole text.
   const pages = doc.pages?.length
-    ? doc.pages.map((p) => ({ page: p.pageNumber, markdown: p.content.trim() }))
+    ? doc.pages.map((p) => ({
+        page: p.pageNumber,
+        markdown: (p.sheetName === undefined ? p.content : withoutEmptyCells(p.content)).trim(),
+      }))
     : [{ page: 1, markdown: doc.content?.trim() ?? "" }];
   return capped(
     pages.filter((p) => p.markdown),

@@ -34,6 +34,26 @@ test("signatures of the formats the Drive shows", () => {
   expect(sniffType(b(0, 1, 2, 3, 0xfe), "x.bin")).toBeNull();
 });
 
+test("a file named .html is HTML whatever it opens with, and plain text stays plain", () => {
+  for (const html of [
+    "<!-- export -->\n<!doctype html><html><body><p>Hours</p></body></html>",
+    `<!-- ${"license ".repeat(1000)} -->`,
+    "\ufeff<!-- saved from url -->\n<HTML>",
+    "<article><nav>Menu</nav><p>Hours</p></article>",
+    "<h1>Hours</h1>",
+    '<p class="intro">Hours</p>',
+    '<?xml version="1.0"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml">',
+    "Hours: <b>9 to 5</b>",
+  ]) {
+    expect(sniffType(b(html), "guide.html")).toBe("text/html");
+    expect(sniffType(b(html), "GUIDE.HTM")).toBe("text/html");
+  }
+  expect(sniffType(b("Notes: a < b and b > c, mail <ana@example.com>"), "notes.html")).toBe("text/plain");
+  expect(sniffType(b("<!-- note -->\n# Title"), "notes.md")).toBe("text/markdown");
+  expect(sniffType(b("<article> is an HTML element"), "notes.txt")).toBe("text/plain");
+  expect(sniffType(b("<svg onload='alert(1)'/>"), "logo.html")).toBe("image/svg+xml");
+});
+
 test("EPUB by its name, like the Office formats, and a phone's .m4a with a generic brand", () => {
   expect(sniffType(b("PK", 3, 4, 20), "book.epub")).toBe("application/epub+zip");
   expect(sniffType(b(0, 0, 0, 0x20, "ftypmp42"), "memo.m4a")).toBe("audio/mp4");

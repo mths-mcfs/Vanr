@@ -15,7 +15,7 @@ import { extractPending, MAX_AUDIO_BYTES } from "../src/drive-extract";
 import { expireUploads, PART_SIZE, uploadFolder } from "../src/routes/drive-upload";
 import type { RunningServer } from "../src/server";
 import { makeDocx, makeOdt, makePdf, makePng, makePptx, makeXlsx } from "./files";
-import { Browser, body, signedIn, startTestServer, waitFor } from "./harness";
+import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
@@ -23,8 +23,8 @@ let server: RunningServer;
 let skew = 0;
 beforeAll(async () => {
   server = await startTestServer({ now: () => new Date(Date.now() + skew) });
-});
-afterAll(() => server.stop());
+}, SERVER_TEST_MS);
+afterAll(() => server.stop(), SERVER_TEST_MS);
 
 let n = 0;
 const email = (who: string) => `${who}${++n}@drive-routes.test`;
@@ -794,10 +794,26 @@ describe("extraction, preview and search in the content", () => {
     );
     expect(html.content).toMatchObject({ detectedType: "text/html", extract: "pending", text: null });
     expect(await read(html.id)).toContain("still being read");
+    const opening = async (name: string, before: string, word: string) => {
+      const file = await uploaded(
+        ana,
+        workspaceId,
+        `${before}<nav>Menu entry</nav><p>Open in ${word}.</p>`,
+        name,
+      );
+      expect(file.content).toMatchObject({ detectedType: "text/html", extract: "pending", text: null });
+      const served = await ana.browser.fetch(blobUrl(workspaceId, file.id));
+      expect(served.headers.get("content-security-policy")).toContain("sandbox");
+      return [file, `Open in ${word}.`, word] as const;
+    };
+    const commented = await opening("export.html", "<!-- export -->\n<!doctype html><html><body>", "Evora");
+    const fragment = await opening("fragment.htm", "<article>", "Faro");
     await drain();
     for (const [file, markdown, word] of [
       [odt, "# Contract\n\nRenewal in Coimbra", "Coimbra"],
       [html, "# Handbook\n\nHolidays in Braga.", "Braga"],
+      commented,
+      fragment,
     ] as const) {
       const text = await body(await ana.browser.fetch(`${W(workspaceId)}/files/${file.id}/text`));
       expect(text).toEqual({ version: 1, status: "ready", pages: [{ page: 1, markdown }] });
@@ -814,7 +830,11 @@ describe("extraction, preview and search in the content", () => {
     const { call } = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
     const pdf = await uploaded(ana, workspaceId, makePdf(["First clause", "Second clause"]), "two.pdf");
     const long = await uploaded(ana, workspaceId, makeOdt("Long", ["word ".repeat(10_000)]), "long.odt");
+    const rows = [["Item"], ...Array(498).fill([]), [...Array(25).fill(""), "YearEnd"]];
+    const sparse = await uploaded(ana, workspaceId, makeXlsx([{ name: "Sparse", rows }]), "sparse.xlsx");
     await drain();
+    const ends = (await call("read_drive_file", { fileId: sparse.id })).content;
+    expect(ends).toMatch(/\| Item \|[\s\S]* YearEnd \|$/);
     expect((await call("read_drive_file", { fileId: pdf.id })).content).toEndWith(
       "[Page 1]\nFirst clause\n\n[Page 2]\nSecond clause",
     );
@@ -921,83 +941,87 @@ describe("audio", () => {
     expect(await extractPending(server.deps)).toBe(0);
   });
 
-  test("with WHISPER_URL the audio is transcribed, for the preview, the search and the agent; a failure says why", async () => {
-    const asked: Record<string, unknown>[] = [];
-    let answer = () => Response.json({ text: " Reunião sobre o telhado.\n" });
-    const whisper = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(req) {
-        const form = await req.formData();
-        const file = form.get("file") as File;
-        asked.push({
-          call: `${req.method} ${new URL(req.url).pathname}`,
-          file: [file.name, file.size],
-          language: form.get("language"),
-          format: form.get("response_format"),
-        });
-        return answer();
-      },
-    });
-    const heard = await startTestServer({
-      // The operator's own address: it works without opening the integrations to plain text or private networks.
-      env: {
-        WHISPER_URL: whisper.url.href,
-        ALLOW_PLAINTEXT_INTEGRATIONS: "false",
-        ALLOW_PRIVATE_NETWORKS: "false",
-      },
-    });
-    try {
-      const ana = await signedIn(heard, "Ana", email("ana"));
-      const { workspaceId, general } = await seedWorkspace(heard, ana, "Audio");
-      const lia = await seedAgent(heard, workspaceId, ana, { channels: [general] });
-      const { call } = await toolRun(heard, { workspaceId, agent: lia, channelId: general, asker: ana });
-      const content = async (id: string) =>
-        (await body(await ana.browser.fetch(`${W(workspaceId)}/files/${id}`))).content;
-      const memo = await uploaded(ana, workspaceId, wav(), "memo.wav");
-      expect(memo.content).toMatchObject({ extract: "pending" });
-      await extractPending(heard.deps);
-      expect(asked).toEqual([
-        {
-          call: "POST /inference",
-          file: ["memo.wav", 64],
-          language: "auto",
-          format: "json",
+  test(
+    "with WHISPER_URL the audio is transcribed; a failure says why",
+    async () => {
+      const asked: Record<string, unknown>[] = [];
+      let answer = () => Response.json({ text: " Reunião sobre o telhado.\n" });
+      const whisper = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          const form = await req.formData();
+          const file = form.get("file") as File;
+          asked.push({
+            call: `${req.method} ${new URL(req.url).pathname}`,
+            file: [file.name, file.size],
+            language: form.get("language"),
+            format: form.get("response_format"),
+          });
+          return answer();
         },
-      ]);
-      const { pages } = await body(await ana.browser.fetch(`${W(workspaceId)}/files/${memo.id}/text`));
-      expect(pages).toEqual([{ page: 1, markdown: "Reunião sobre o telhado." }]);
-      const { hits } = await body(await ana.browser.fetch(`${W(workspaceId)}/search?q=telhado&kinds=file`));
-      expect(hits[0]).toMatchObject({ sourceId: memo.id });
-      expect((await call("read_drive_file", { fileId: memo.id })).content).toContain("sobre o telhado");
-
-      const silence = await uploaded(ana, workspaceId, wav(), "silence.wav");
-      answer = () => Response.json({ text: " \n" });
-      await extractPending(heard.deps);
-      expect(await content(silence.id)).toMatchObject({ extract: "ready", totalPages: 0 });
-
-      for (const [reply, reason] of [
-        [() => new Response("busy", { status: 503 }), "whisper 503"],
-        [() => Response.json({ error: "failed to read audio" }), "whisper: no text in the answer"],
-      ] as const) {
-        answer = reply;
-        const broken = await uploaded(ana, workspaceId, wav(), "broken.wav");
-        await extractPending(heard.deps);
-        expect(await content(broken.id)).toMatchObject({ extract: "failed", extractError: reason });
-      }
-      const calls = asked.length;
-      const large = await uploaded(ana, workspaceId, wav(MAX_AUDIO_BYTES + 1), "large.wav");
-      await extractPending(heard.deps);
-      expect(await content(large.id)).toMatchObject({
-        extract: "failed",
-        extractError: "audio is too large to transcribe",
       });
-      expect(asked.length).toBe(calls);
-    } finally {
-      await heard.stop();
-      await whisper.stop(true);
-    }
-  });
+      const heard = await startTestServer({
+        // The operator's own address: it works without opening the integrations to plain text or private networks.
+        env: {
+          WHISPER_URL: whisper.url.href,
+          ALLOW_PLAINTEXT_INTEGRATIONS: "false",
+          ALLOW_PRIVATE_NETWORKS: "false",
+        },
+      });
+      try {
+        const ana = await signedIn(heard, "Ana", email("ana"));
+        const { workspaceId, general } = await seedWorkspace(heard, ana, "Audio");
+        const lia = await seedAgent(heard, workspaceId, ana, { channels: [general] });
+        const { call } = await toolRun(heard, { workspaceId, agent: lia, channelId: general, asker: ana });
+        const content = async (id: string) =>
+          (await body(await ana.browser.fetch(`${W(workspaceId)}/files/${id}`))).content;
+        const memo = await uploaded(ana, workspaceId, wav(), "memo.wav");
+        expect(memo.content).toMatchObject({ extract: "pending" });
+        await extractPending(heard.deps);
+        expect(asked).toEqual([
+          {
+            call: "POST /inference",
+            file: ["memo.wav", 64],
+            language: "auto",
+            format: "json",
+          },
+        ]);
+        const { pages } = await body(await ana.browser.fetch(`${W(workspaceId)}/files/${memo.id}/text`));
+        expect(pages).toEqual([{ page: 1, markdown: "Reunião sobre o telhado." }]);
+        const { hits } = await body(await ana.browser.fetch(`${W(workspaceId)}/search?q=telhado&kinds=file`));
+        expect(hits[0]).toMatchObject({ sourceId: memo.id });
+        expect((await call("read_drive_file", { fileId: memo.id })).content).toContain("sobre o telhado");
+
+        const silence = await uploaded(ana, workspaceId, wav(), "silence.wav");
+        answer = () => Response.json({ text: " \n" });
+        await extractPending(heard.deps);
+        expect(await content(silence.id)).toMatchObject({ extract: "ready", totalPages: 0 });
+
+        for (const [reply, reason] of [
+          [() => new Response("busy", { status: 503 }), "whisper 503"],
+          [() => Response.json({ error: "failed to read audio" }), "whisper: no text in the answer"],
+        ] as const) {
+          answer = reply;
+          const broken = await uploaded(ana, workspaceId, wav(), "broken.wav");
+          await extractPending(heard.deps);
+          expect(await content(broken.id)).toMatchObject({ extract: "failed", extractError: reason });
+        }
+        const calls = asked.length;
+        const large = await uploaded(ana, workspaceId, wav(MAX_AUDIO_BYTES + 1), "large.wav");
+        await extractPending(heard.deps);
+        expect(await content(large.id)).toMatchObject({
+          extract: "failed",
+          extractError: "audio is too large to transcribe",
+        });
+        expect(asked.length).toBe(calls);
+      } finally {
+        await heard.stop();
+        await whisper.stop(true);
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 test("the running server extracts uploaded PDFs for search", async () => {
