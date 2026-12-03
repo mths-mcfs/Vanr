@@ -1,6 +1,21 @@
 // OAuth 2.1 with PKCE for connectors: discovery of a remote MCP server's authorization server
 // (RFC 9728 + RFC 8414), dynamic client registration (RFC 7591) and the exchange of the code for the token.
-import { createHash, randomBytes } from "node:crypto";
+// oauth4webapi writes the requests and the PKCE pair. Every request goes out through the caller's guarded fetch
+// (never the global one), and plain http only when the installation allows it. What comes back is read by the
+// schemas here: the library's own readers refuse servers that work today (a 200 to a registration, a token
+// response without `token_type`).
+import {
+  allowInsecureRequests,
+  ClientSecretPost,
+  calculatePKCECodeChallenge,
+  customFetch,
+  discoveryRequest,
+  dynamicClientRegistrationRequest,
+  generateRandomCodeVerifier,
+  genericTokenEndpointRequest,
+  None,
+  resourceDiscoveryRequest,
+} from "oauth4webapi";
 import { z } from "zod";
 import { type NetPolicy, parseServerUrl } from "./net";
 
@@ -68,50 +83,68 @@ export interface OAuthTokens {
   resource?: string | null;
 }
 
-async function getJson(fetchFn: typeof fetch, url: string): Promise<unknown | null> {
-  try {
-    const res = await fetchFn(url, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
+/**
+ * The options of every oauth4webapi request. The library asks for `redirect: "manual"`, which a token request
+ * keeps; discovery and registration follow redirects (the guarded fetch checks each hop), since servers do move
+ * their metadata. `at` replaces the address the library built, for the ones it doesn't know.
+ */
+const http = (fetchFn: typeof fetch, net: NetPolicy, opts: { follow?: boolean; at?: string } = {}) => ({
+  [customFetch]: (url: string, init: RequestInit) =>
+    fetchFn(opts.at ?? url, opts.follow ? { ...init, redirect: "follow" } : init),
+  [allowInsecureRequests]: net.allowPlaintext,
+  signal: AbortSignal.timeout(10_000),
+});
+
+/** The JSON a metadata address answers with, or null when there is none. */
+async function metadata(pending: Promise<Response>): Promise<unknown | null> {
+  const res = await pending.catch(() => null);
+  return res?.ok ? res.json().catch(() => null) : null;
 }
 
 const noSlash = (path: string) => path.replace(/\/+$/, "");
 
 /**
- * Where to look for the resource metadata (RFC 9728 §3.1): the challenge's `resource_metadata` when it came;
- * otherwise the `.well-known` with the MCP server's path and then the root one.
+ * The resource metadata (RFC 9728 §3.1): at the challenge's `resource_metadata` when it came; otherwise at the
+ * `.well-known` with the MCP server's path and then the root one. Each comes with the resource it has to name.
  */
-function resourceMetadataUrls(resourceUrl: string, fromChallenge: string | null): string[] {
-  if (fromChallenge) return [fromChallenge];
-  const url = new URL(resourceUrl);
-  const path = noSlash(url.pathname);
-  const root = `${url.origin}/.well-known/oauth-protected-resource`;
-  return path ? [`${root}${path}`, root] : [root];
+async function resourceMetadata(
+  fetchFn: typeof fetch,
+  resourceUrl: string,
+  fromChallenge: string | null,
+  net: NetPolicy,
+): Promise<{ document: unknown; expected: string } | null> {
+  const { origin, pathname } = new URL(resourceUrl);
+  const at = fromChallenge ? safeUrl(fromChallenge, net) : undefined;
+  for (const expected of at ? [resourceUrl] : new Set([`${origin}${noSlash(pathname)}`, origin])) {
+    const pending = resourceDiscoveryRequest(new URL(expected), http(fetchFn, net, { follow: true, at }));
+    const document = await metadata(pending);
+    if (document !== null) return { document, expected };
+  }
+  return null;
 }
 
 /**
- * Where to look for the authorization server metadata (RFC 8414 §3.1 and OIDC Discovery): with a path in the
- * issuer, the `.well-known` goes between the origin and the path; OIDC also at the end.
+ * The authorization server metadata (RFC 8414 §3.1 and OIDC Discovery): with a path in the issuer, the
+ * `.well-known` goes between the origin and the path; OIDC also at the end.
  */
-function authServerMetadataUrls(issuer: string): string[] {
-  const url = new URL(issuer);
-  const path = noSlash(url.pathname);
-  if (!path)
-    return [
-      `${url.origin}/.well-known/oauth-authorization-server`,
-      `${url.origin}/.well-known/openid-configuration`,
-    ];
-  return [
-    `${url.origin}/.well-known/oauth-authorization-server${path}`,
-    `${url.origin}/.well-known/openid-configuration${path}`,
-    `${url.origin}${path}/.well-known/openid-configuration`,
-  ];
+async function authServerMetadata(
+  fetchFn: typeof fetch,
+  issuer: string,
+  net: NetPolicy,
+): Promise<AuthServerMetadata | null> {
+  const { origin, pathname } = new URL(issuer);
+  const path = noSlash(pathname);
+  const attempts: ["oauth2" | "oidc", at?: string][] = [["oauth2"], ["oidc"]];
+  if (path) attempts.splice(1, 0, ["oidc", `${origin}/.well-known/openid-configuration${path}`]);
+  for (const [algorithm, at] of attempts) {
+    const pending = discoveryRequest(new URL(`${origin}${path}`), {
+      algorithm,
+      ...http(fetchFn, net, { follow: true, at }),
+    });
+    const parsed = serverMetadata.safeParse(await metadata(pending));
+    if (parsed.success) return parsed.data;
+  }
+  return null;
 }
 
 /**
@@ -127,35 +160,27 @@ export async function discoverAuthServer(
   challengeScope: string | null = null,
 ): Promise<AuthServer> {
   let prm: z.infer<typeof protectedResource> | null = null;
-  for (const url of resourceMetadataUrls(resourceUrl, resourceMetadataUrl)) {
-    const document = await getJson(fetchFn, safeUrl(url, net));
-    if (document === null) continue;
-    const parsed = protectedResource.safeParse(document);
-    const expected = resourceMetadataUrl
-      ? resourceUrl
-      : url.replace("/.well-known/oauth-protected-resource", "");
-    if (!parsed.success || parsed.data.resource !== expected)
+  const found = await resourceMetadata(fetchFn, resourceUrl, resourceMetadataUrl, net);
+  if (found) {
+    const parsed = protectedResource.safeParse(found.document);
+    if (!parsed.success || parsed.data.resource !== found.expected)
       throw new OAuthError("The protected resource metadata does not match the resource");
     prm = parsed.data;
-    break;
   }
   // Old servers don't publish the resource: the domain itself plays the authorization server.
   const issuer = prm?.authorization_servers[0] ?? new URL(resourceUrl).origin;
   safeUrl(issuer, net);
-  for (const url of authServerMetadataUrls(issuer)) {
-    const meta = serverMetadata.safeParse(await getJson(fetchFn, url));
-    if (!meta.success) continue;
-    if (meta.data.issuer !== issuer) throw new OAuthError("The authorization server issuer does not match");
-    const safe = safeEndpoints(meta.data, net);
-    const supported = prm?.scopes_supported?.length ? prm.scopes_supported.join(" ") : null;
-    return {
-      ...safe,
-      issuer,
-      issParameterSupported: safe.authorization_response_iss_parameter_supported === true,
-      scope: challengeScope?.trim() || supported,
-    };
-  }
-  throw new OAuthError("The server does not publish OAuth metadata");
+  const meta = await authServerMetadata(fetchFn, issuer, net);
+  if (!meta) throw new OAuthError("The server does not publish OAuth metadata");
+  if (meta.issuer !== issuer) throw new OAuthError("The authorization server issuer does not match");
+  const safe = safeEndpoints(meta, net);
+  const supported = prm?.scopes_supported?.length ? prm.scopes_supported.join(" ") : null;
+  return {
+    ...safe,
+    issuer,
+    issParameterSupported: safe.authorization_response_iss_parameter_supported === true,
+    scope: challengeScope?.trim() || supported,
+  };
 }
 
 function safeUrl(raw: string, net: NetPolicy): string {
@@ -238,11 +263,11 @@ export async function registerClient(
   registrationEndpoint: string,
   redirectUri: string,
   clientName: string,
+  net: NetPolicy,
 ): Promise<{ clientId: string; clientSecret: string | null }> {
-  const res = await fetchFn(registrationEndpoint, {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({
+  const res = await dynamicClientRegistrationRequest(
+    { issuer: registrationEndpoint, registration_endpoint: registrationEndpoint },
+    {
       client_name: clientName,
       // Required in the 2026-07-28 registration: the redirect goes to a server of ours, not localhost.
       application_type: "web",
@@ -250,9 +275,9 @@ export async function registerClient(
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
-    }),
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => null);
+    },
+    http(fetchFn, net, { follow: true }),
+  ).catch(() => null);
   if (!res?.ok) throw new OAuthError("Client registration failed");
   const parsed = z
     .object({ client_id: z.string().min(1), client_secret: z.string().optional() })
@@ -261,10 +286,9 @@ export async function registerClient(
   return { clientId: parsed.data.client_id, clientSecret: parsed.data.client_secret ?? null };
 }
 
-export function pkcePair(): { verifier: string; challenge: string } {
-  const verifier = randomBytes(32).toString("base64url");
-  const challenge = createHash("sha256").update(verifier).digest("base64url");
-  return { verifier, challenge };
+export async function pkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const verifier = generateRandomCodeVerifier();
+  return { verifier, challenge: await calculatePKCECodeChallenge(verifier) };
 }
 
 export function consentUrl(input: {
@@ -291,8 +315,10 @@ export function consentUrl(input: {
 async function tokenRequest(
   fetchFn: typeof fetch,
   endpoint: string,
+  grantType: "authorization_code" | "refresh_token",
   form: Record<string, string>,
   now: Date,
+  net: NetPolicy,
   client: { clientId: string; clientSecret: string | null },
   previous: {
     refreshToken: string | null;
@@ -301,19 +327,16 @@ async function tokenRequest(
     resource: string | null;
   },
 ): Promise<OAuthTokens> {
-  const res = await fetchFn(endpoint, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-    body: new URLSearchParams({
-      ...form,
-      client_id: client.clientId,
-      ...(client.clientSecret ? { client_secret: client.clientSecret } : {}),
-    }),
-    // The form holds the code, the verifier and the secrets: a redirect would carry it elsewhere (a 307 or
-    // 308 resends the body), so a redirect is a failed exchange.
-    redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => null);
+  // The form holds the code, the verifier and the secrets: a redirect would carry it elsewhere (a 307 or 308
+  // resends the body), so a redirect is a failed exchange.
+  const res = await genericTokenEndpointRequest(
+    { issuer: previous.issuer ?? endpoint, token_endpoint: endpoint },
+    { client_id: client.clientId },
+    client.clientSecret ? ClientSecretPost(client.clientSecret) : None(),
+    grantType,
+    form,
+    http(fetchFn, net),
+  ).catch(() => null);
   if (!res?.ok) throw new OAuthError("Token exchange failed");
   const parsed = tokenResponse.safeParse(await res.json().catch(() => null));
   if (!parsed.success) throw new OAuthError("Token response has no access_token");
@@ -346,18 +369,20 @@ export function exchangeCode(
     scope?: string | null;
   },
   now: Date,
+  net: NetPolicy,
 ): Promise<OAuthTokens> {
   return tokenRequest(
     fetchFn,
     input.tokenEndpoint,
+    "authorization_code",
     {
-      grant_type: "authorization_code",
       code: input.code,
       code_verifier: input.verifier,
       redirect_uri: input.redirectUri,
       ...(input.resource ? { resource: input.resource } : {}),
     },
     now,
+    net,
     input,
     {
       refreshToken: null,
@@ -384,17 +409,19 @@ export async function freshTokens(
   fetchFn: typeof fetch,
   tokens: OAuthTokens,
   now: Date,
+  net: NetPolicy,
 ): Promise<OAuthTokens> {
   if (!needsRefresh(tokens, now) || !tokens.refreshToken) return tokens;
   return tokenRequest(
     fetchFn,
     tokens.tokenEndpoint,
+    "refresh_token",
     {
-      grant_type: "refresh_token",
       refresh_token: tokens.refreshToken,
       ...(tokens.resource ? { resource: tokens.resource } : {}),
     },
     now,
+    net,
     tokens,
     {
       refreshToken: tokens.refreshToken,

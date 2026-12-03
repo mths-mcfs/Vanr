@@ -1,5 +1,8 @@
 // Reading and building email messages (RFC 5322 + MIME): enough for the agent to read the text of a
-// message and reply. HTML becomes plain text; attachments only show up by name.
+// message and reply. HTML becomes plain text; attachments only show up by name. postal-mime decodes the parts and
+// their charsets; who sent the message and what a file is called are read here, from the raw header, because they
+// fail closed and postal-mime doesn't.
+import PostalMime, { type Attachment, decodeWords } from "postal-mime";
 import { HttpError } from "../http";
 
 export interface ParsedMail {
@@ -18,42 +21,10 @@ export interface ParsedMail {
   attachments: string[];
 }
 
-/** Decodes in the message's charset; TextDecoder itself rejects an unknown label (falls back to UTF-8). */
-function decode(bytes: Uint8Array, charset: string): string {
-  const label = charset.trim().toLowerCase() === "utf8" ? "utf-8" : charset.trim().toLowerCase() || "utf-8";
-  try {
-    return new TextDecoder(label as "utf-8").decode(bytes);
-  } catch {
-    return Buffer.from(bytes).toString("utf8");
-  }
-}
-
-function decodeWords(value: string): string {
-  return value
-    .replace(/\?=\s+=\?/g, "?==?")
-    .replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (_, charset: string, enc: string, data: string) => {
-      try {
-        const bytes =
-          enc.toUpperCase() === "B"
-            ? Buffer.from(data, "base64")
-            : Buffer.from(
-                data
-                  .replace(/_/g, " ")
-                  .replace(/=([0-9A-Fa-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16))),
-                "latin1",
-              );
-        return decode(bytes, charset);
-      } catch {
-        return data;
-      }
-    });
-}
-
-function splitHead(raw: string): { headers: Map<string, string>; body: string } {
+function headersOf(raw: string): Map<string, string> {
   const norm = raw.replace(/\r\n/g, "\n");
   const at = norm.indexOf("\n\n");
   const head = at === -1 ? norm : norm.slice(0, at);
-  const body = at === -1 ? "" : norm.slice(at + 2);
   const headers = new Map<string, string>();
   let last = "";
   for (const line of head.split("\n")) {
@@ -75,7 +46,7 @@ function splitHead(raw: string): { headers: Map<string, string>; body: string } 
     last = name;
     headers.set(name, line.slice(colon + 1).trim());
   }
-  return { headers, body };
+  return headers;
 }
 
 /** The values of every header named `name` (unfolded), in order: how many From headers a message has. */
@@ -211,31 +182,6 @@ export function senderOf(raw: string): string | null {
   return addrSpec(inner);
 }
 
-function param(value: string, name: string): string | null {
-  const m = new RegExp(`${name}\\*?=("([^"]*)"|[^;\\s]+)`, "i").exec(value);
-  return m ? (m[2] ?? m[1] ?? "").replace(/^"|"$/g, "") : null;
-}
-
-function decodeBody(body: string, encoding: string, charset: string): string {
-  const enc = encoding.toLowerCase();
-  let bytes: Buffer;
-  if (enc === "base64") bytes = Buffer.from(body.replace(/\s+/g, ""), "base64");
-  else if (enc === "quoted-printable") {
-    const soft = body.replace(/=\r?\n/g, "");
-    const out: number[] = [];
-    for (let i = 0; i < soft.length; i++) {
-      const ch = soft[i];
-      const hex = soft.slice(i + 1, i + 3);
-      if (ch === "=" && /^[0-9A-Fa-f]{2}$/.test(hex)) {
-        out.push(parseInt(hex, 16));
-        i += 2;
-      } else out.push(...Buffer.from(ch ?? "", "utf8"));
-    }
-    bytes = Buffer.from(out);
-  } else bytes = Buffer.from(body, "utf8");
-  return decode(bytes, charset);
-}
-
 /** A tag that becomes a new line: a line break or a block's end. */
 const BREAK = /^(br\s*\/?|\/(p|div|li|tr|h\d))$/i;
 const RAW = ["script", "style"] as const;
@@ -292,41 +238,6 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
-/** Text of the part (recursive in multipart): prefers text/plain, falls back to converted HTML. */
-function textOf(
-  raw: string,
-  attachments: string[],
-  depth = 0,
-): { plain: string | null; html: string | null } {
-  const { headers, body } = splitHead(raw);
-  const type = headers.get("content-type") ?? "text/plain";
-  const encoding = headers.get("content-transfer-encoding") ?? "7bit";
-  const disposition = headers.get("content-disposition") ?? "";
-  const filename = param(disposition, "filename") ?? param(type, "name");
-  if (/^multipart\//i.test(type) && depth < 5) {
-    const boundary = param(type, "boundary");
-    if (!boundary) return { plain: body, html: null };
-    let plain: string | null = null;
-    let html: string | null = null;
-    for (const part of body.split(`--${boundary}`).slice(1)) {
-      if (part.startsWith("--")) break;
-      const got = textOf(part.replace(/^\n/, ""), attachments, depth + 1);
-      plain ??= got.plain;
-      html ??= got.html;
-    }
-    return { plain, html };
-  }
-  if (/attachment/i.test(disposition) || (filename && !/^text\//i.test(type))) {
-    attachments.push(attachmentName(filename));
-    return { plain: null, html: null };
-  }
-  const charset = param(type, "charset") ?? "utf-8";
-  const decoded = decodeBody(body, encoding, charset);
-  if (/^text\/html/i.test(type)) return { plain: null, html: decoded };
-  if (/^text\//i.test(type)) return { plain: decoded, html: null };
-  return { plain: null, html: null };
-}
-
 /**
  * An attachment's name as the sender wrote it, reduced to its last path part: the name comes from outside, and
  * whoever saves the file uses it (`../../etc/passwd` becomes `passwd`). Control characters go away.
@@ -357,23 +268,56 @@ export function addresses(value: string | undefined): string[] {
   return out;
 }
 
-export function parseMail(raw: string): ParsedMail {
-  const { headers } = splitHead(raw);
-  const attachments: string[] = [];
-  const { plain, html } = textOf(raw, attachments);
+/**
+ * Doubles the lone backslashes of a part's quoted name. Senders write a Windows path as it is, and postal-mime
+ * reads `\` as an escape: `..\win.ini` would reach `attachmentName` as `..win.ini`, its folders glued to the name.
+ */
+const keepBackslashes = (raw: string | Uint8Array): Buffer =>
+  Buffer.from(
+    Buffer.from(raw as Uint8Array)
+      .toString("latin1")
+      .replace(/^content-(?:type|disposition):.*(?:\r?\n[ \t].*)*/gim, (header) =>
+        header.replace(/\\(.)/g, (pair, next) => (next === '"' || next === "\\" ? pair : `\\\\${next}`)),
+      ),
+    "latin1",
+  );
+
+/**
+ * The readable text and the attachments' names. A message past postal-mime's limits (thousands of parts, deep
+ * nesting) has neither: it comes from outside, and one that can't be read must not stop the ones after it.
+ */
+async function bodyOf(raw: string | Uint8Array): Promise<{ text: string; attachments: string[] }> {
+  const mail = await PostalMime.parse(keepBackslashes(raw), { rfc822Attachments: true }).catch(() => null);
+  if (!mail) return { text: "", attachments: [] };
+  const isFile = (a: Attachment) => a.disposition === "attachment" || a.filename !== null;
+  let text = mail.text ?? (mail.html === undefined ? undefined : htmlToText(mail.html));
+  // Only text/plain and text/html are a body for postal-mime: an invitation may be nothing but text/calendar.
+  if (text === undefined) {
+    const other = mail.attachments.find((a) => !isFile(a) && a.mimeType.startsWith("text"));
+    text = other ? Buffer.from(other.content as ArrayBuffer).toString("utf8") : "";
+  }
+  return {
+    text: text.trim(),
+    attachments: mail.attachments.filter(isFile).map((a) => attachmentName(a.filename)),
+  };
+}
+
+/** `raw` as bytes when it comes from a server: each part decodes in its own charset. */
+export async function parseMail(raw: string | Uint8Array): Promise<ParsedMail> {
+  const source = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+  const headers = headersOf(source);
   return {
     messageId: headers.get("message-id") ?? null,
     from: decodeWords(headers.get("from") ?? ""),
     // From the raw header: a display name in encoded words decodes to anything, an allowed address included.
-    fromAddress: senderOf(raw),
+    fromAddress: senderOf(source),
     to: addresses(headers.get("to")),
     cc: addresses(headers.get("cc")),
     subject: decodeWords(headers.get("subject") ?? ""),
     date: headers.get("date") ?? null,
     inReplyTo: headers.get("in-reply-to") ?? null,
     references: headers.get("references") ?? null,
-    text: (plain ?? (html ? htmlToText(html) : "")).trim(),
-    attachments,
+    ...(await bodyOf(raw)),
   };
 }
 
