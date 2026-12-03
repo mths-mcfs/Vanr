@@ -1,18 +1,20 @@
-// The frame of a workspace: sidebar, header, the connection banner and the open area's screen.
-// It owns the one real-time connection and the data the sidebar shows; areas render inside it.
+// The frame of a workspace, in three planes: the desk with the rail, the window with the list column
+// and the tabs, and the sheet with the open area's screen. It owns the one real-time connection and
+// the data the first two show; areas render inside the sheet and reach the frame by `useFrameLayout`.
 
 import { Outlet, useParams } from "@tanstack/react-router";
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
-import { AgentLookProvider, AgentSigil, Banner, Button, Drawer, DrawerContent, Icon, Kbd } from "@vanr/ui";
-import { Menu, PanelLeft, Search } from "lucide-react";
-import { type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AgentLookProvider, Banner, Button, Drawer, DrawerContent, Icon } from "@vanr/ui";
+import { Menu, PanelLeft, Plus } from "lucide-react";
+import { lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../app/context.tsx";
-import { AppLink, useGo } from "../app/navigation.tsx";
+import { AppLink } from "../app/navigation.tsx";
 import { StandalonePage } from "../app/Standalone.tsx";
 import { ScreenLoading, TitleScopeProvider } from "../app/screens.tsx";
-import { useLookup, useMessages } from "../i18n/react.tsx";
+import { useAppearance } from "../app/theme.tsx";
+import { useMessages } from "../i18n/react.tsx";
 import { readStored, STORAGE_KEYS, writeStored } from "../platform/storage.ts";
 import {
   useInvalidateOn,
@@ -22,21 +24,27 @@ import {
 } from "../realtime/react.tsx";
 import { useSession } from "../session/react.tsx";
 import { rememberWorkspace } from "../session/session.ts";
+import { AtWork } from "./AtWork.tsx";
 import { agentsAtWork } from "./at-work.ts";
+import { CommandPalette } from "./CommandPalette.tsx";
 import {
   DOCKED_SIDEBAR_QUERY,
+  FrameLayoutContext,
   useCommandKey,
-  useCurrentRouteId,
+  useListKey,
   useMediaQuery,
   useOnNavigate,
+  useTabs,
 } from "./hooks.ts";
 import { Sidebar } from "./Sidebar.tsx";
+import { TabBar } from "./TabBar.tsx";
+
+const FloatingRunPanel = lazy(() => import("./FloatingRunPanel.tsx"));
 
 /** How long the frame's own answers are reused before asking again. */
 const AGENTS_FRESH_MS = 30_000;
 const OVERVIEW_FRESH_MS = 15_000;
-/** How many lit sigils fit in the header before the count takes over. */
-const HEADER_SIGILS = 3;
+const RUN_PANEL = "run-panel";
 
 const SidebarChoice = z.enum(["shown", "hidden"]);
 
@@ -57,14 +65,23 @@ export function Frame() {
   );
 }
 
-/** Every sigil in the workspace draws an agent's stored look from the agent list the frame keeps. */
+/** Every sigil in the workspace draws an agent's stored look, as the person chose to see agents. */
 function AgentLooks({ workspaceId, children }: { workspaceId: string; children: ReactNode }) {
   const agents = useApiQuery("listAgents", { workspaceId }, { staleTime: AGENTS_FRESH_MS });
   const agentOf = useMemo(() => {
     const byId = new Map((agents.data ?? []).map((agent) => [agent.id, agent]));
     return (agentId: string) => byId.get(agentId);
   }, [agents.data]);
-  return <AgentLookProvider agentOf={agentOf}>{children}</AgentLookProvider>;
+  const { appearance } = useAppearance();
+  return (
+    <AgentLookProvider
+      agentOf={agentOf}
+      face={appearance.faces}
+      followPointer={appearance.followCursor === "on"}
+    >
+      {children}
+    </AgentLookProvider>
+  );
 }
 
 function NoAccess() {
@@ -101,9 +118,7 @@ function ConnectionBanner() {
 
 function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   const t = useMessages("shell");
-  const titles = useLookup("shell");
   const { store } = useRuntime();
-  const go = useGo();
   const workspaceId = workspace.id;
   const scope = { workspaceId };
 
@@ -112,11 +127,21 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     () => readStored(store, STORAGE_KEYS.sidebar, SidebarChoice) === "hidden",
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [run, setRun] = useState<{ workspaceId: string; runId: string } | null>(null);
+  const runId = run?.workspaceId === workspaceId ? run.runId : undefined;
   const content = useRef<HTMLElement>(null);
-  // What opened the drawer, and whether a navigation is what closed it: where focus goes after.
-  const drawerOpener = useRef<HTMLElement | null>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  // What opened the drawer or the palette, and whether a navigation is what closed the drawer: where
+  // focus goes after.
+  const opener = useRef<Element | null>(null);
   const drawerLeft = useRef(false);
   const focusContent = useCallback(() => content.current?.focus(), []);
+  const focusOpener = useCallback(() => {
+    const from = opener.current;
+    if (from instanceof HTMLElement && from.isConnected && from !== document.body) from.focus();
+    else toggle.current?.focus();
+  }, []);
 
   const agents = useApiQuery("listAgents", scope, { staleTime: AGENTS_FRESH_MS });
   const runs = useApiQuery("listActiveRuns", scope, { staleTime: OVERVIEW_FRESH_MS });
@@ -135,10 +160,57 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     drawerLeft.current = true;
     setDrawerOpen(false);
   });
-  useCommandKey(useCallback(() => void go("search", { workspaceId }), [go, workspaceId]));
 
-  const routeId = useCurrentRouteId();
-  const title = routeId === undefined ? undefined : titles(`route.${routeId}`);
+  const tabs = useTabs(me.user.id, workspaceId);
+  const [heard, setHeard] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const { active } = tabs;
+  const onTitle = useCallback(
+    (title: string) => {
+      if (active === undefined) return;
+      setHeard((known) => (known.get(active) === title ? known : new Map(known).set(active, title)));
+    },
+    [active],
+  );
+  // A channel that left the list may be one the person lost: nothing heard from a thread or an
+  // assignment of it stays on a tab. The open screen says again what it is called.
+  const channels = useApiQuery("listChannels", scope).data;
+  const listed = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    if (channels === undefined) return;
+    const now = new Set(channels.map((channel) => channel.id));
+    const left = [...listed.current].some((id) => !now.has(id));
+    listed.current = now;
+    if (left) setHeard((known) => new Map([...known].filter(([id]) => id === active)));
+  }, [channels, active]);
+
+  const listCollapsed = docked ? hidden : !drawerOpen;
+  const toggleList = useCallback(() => {
+    if (docked) {
+      writeStored(store, STORAGE_KEYS.sidebar, hidden ? "shown" : "hidden");
+      setHidden(!hidden);
+      return;
+    }
+    if (!drawerOpen) {
+      opener.current = document.activeElement;
+      drawerLeft.current = false;
+    }
+    setDrawerOpen(!drawerOpen);
+  }, [docked, hidden, drawerOpen, store]);
+  const togglePalette = useCallback(() => {
+    // Opened from the drawer, it takes its place: closed, focus goes to what had opened the drawer.
+    if (!paletteOpen && !drawerOpen) opener.current = document.activeElement;
+    setDrawerOpen(false);
+    setPaletteOpen(!paletteOpen);
+  }, [paletteOpen, drawerOpen]);
+  useCommandKey(togglePalette);
+  useListKey(toggleList);
+
+  const openRunPanel = useCallback((next: string) => setRun({ workspaceId, runId: next }), [workspaceId]);
+  const closeRunPanel = useCallback(() => setRun(null), []);
+  const layout = useMemo(
+    () => ({ listCollapsed, toggleList, openRunPanel, closeRunPanel }),
+    [listCollapsed, toggleList, openRunPanel, closeRunPanel],
+  );
 
   const working =
     agents.isPending || runs.isPending
@@ -162,106 +234,116 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
         void notices.refetch();
         void overview.refetch();
       }}
-      working={working}
-      onRetryWorking={() => {
-        void agents.refetch();
-        void runs.refetch();
-      }}
+      collapsed={docked && hidden}
+      onSearch={togglePalette}
       focusContent={focusContent}
     />
   );
-  const sidebarOutOfSight = !docked || hidden;
-  const toggleSidebar = (opener: HTMLElement) => {
-    if (!docked) {
-      drawerOpener.current = opener;
-      drawerLeft.current = false;
-      setDrawerOpen(true);
-      return;
-    }
-    writeStored(store, STORAGE_KEYS.sidebar, hidden ? "shown" : "hidden");
-    setHidden(!hidden);
-  };
 
   return (
-    <div className="frame" data-sidebar={docked ? (hidden ? "hidden" : "docked") : "drawer"}>
-      <button type="button" className="app-skip" onClick={() => content.current?.focus()}>
-        {t("skip")}
-      </button>
-      {docked && !hidden && (
-        <aside className="frame__sidebar" aria-label={t("sidebar.label")}>
-          {sidebar}
-        </aside>
-      )}
-      {!docked && (
-        <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
-          <DrawerContent
-            title={t("sidebar.label")}
-            onCloseAutoFocus={(event) => {
-              // Dismissed (Escape, a press outside): back to what opened it. Closed by going
-              // somewhere: to the content of where the person went. Never left on the page itself.
-              event.preventDefault();
-              (drawerLeft.current ? content.current : drawerOpener.current)?.focus();
-              drawerLeft.current = false;
-            }}
-          >
+    <FrameLayoutContext.Provider value={layout}>
+      <div className="frame" data-sidebar={docked ? (hidden ? "hidden" : "docked") : "drawer"}>
+        <button type="button" className="app-skip" onClick={focusContent}>
+          {t("skip")}
+        </button>
+        <div className="frame__window" aria-hidden="true" />
+        {docked ? (
+          <aside className="frame__sidebar" aria-label={t("sidebar.label")}>
             {sidebar}
-          </DrawerContent>
-        </Drawer>
-      )}
-      <div className="frame__main">
-        <header className="frame__header">
-          <Button
-            variant="ghost"
-            icon={<Icon icon={docked ? PanelLeft : Menu} />}
-            aria-label={docked ? t(hidden ? "sidebar.show" : "sidebar.hide") : t("sidebar.open")}
-            aria-expanded={docked ? !hidden : drawerOpen}
-            onClick={(event) => toggleSidebar(event.currentTarget)}
-          />
-          <p className="frame__title">{title ?? workspace.name}</p>
-          {sidebarOutOfSight && Array.isArray(working) && working.length > 0 && (
-            <button
-              type="button"
-              className="frame__working"
-              aria-label={t("working.open", { count: working.length })}
-              onClick={(event) => toggleSidebar(event.currentTarget)}
+          </aside>
+        ) : (
+          <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
+            <DrawerContent
+              title={t("sidebar.label")}
+              onCloseAutoFocus={(event) => {
+                // Dismissed (Escape, a press outside): back to what opened it. Closed by going
+                // somewhere: to the content of where the person went. Never left on the page itself.
+                event.preventDefault();
+                if (paletteOpen) return;
+                if (drawerLeft.current) focusContent();
+                else focusOpener();
+                drawerLeft.current = false;
+              }}
             >
-              {working.slice(0, HEADER_SIGILS).map((agent) => (
-                <AgentSigil
-                  key={agent.id}
-                  agentId={agent.id}
-                  name={agent.name}
-                  size="sm"
-                  working
-                  aria-hidden="true"
+              {/* What the list still has to load never takes the screen behind it away. */}
+              <Suspense fallback={null}>{sidebar}</Suspense>
+            </DrawerContent>
+          </Drawer>
+        )}
+        <div className="frame__main">
+          <header className="frame__header">
+            <Button
+              ref={toggle}
+              variant="ghost"
+              icon={<Icon icon={docked ? PanelLeft : Menu} />}
+              aria-label={docked ? t(hidden ? "sidebar.show" : "sidebar.hide") : t("sidebar.open")}
+              aria-expanded={!listCollapsed}
+              onClick={toggleList}
+            />
+            <TabBar tabs={tabs.tabs} active={active} heard={heard} onClose={tabs.close} />
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={Plus} size="sm" />}
+              aria-label={t("tabs.new")}
+              onClick={togglePalette}
+            />
+            <AtWork
+              agents={working}
+              open={runId !== undefined}
+              panelId={RUN_PANEL}
+              onToggle={() => {
+                const first = runs.data?.find(
+                  (each) => each.agentId === (Array.isArray(working) && working[0]?.id),
+                );
+                if (runId !== undefined) closeRunPanel();
+                else if (first !== undefined) openRunPanel(first.runId);
+              }}
+              onRetry={() => {
+                void agents.refetch();
+                void runs.refetch();
+              }}
+            />
+          </header>
+          <div className="frame__sheet">
+            <ConnectionBanner />
+            <main className="frame__content" id="content" tabIndex={-1} ref={content}>
+              <TitleScopeProvider scope={workspace.name} onTitle={onTitle}>
+                <Suspense fallback={<ScreenLoading />}>
+                  <Outlet />
+                </Suspense>
+              </TitleScopeProvider>
+            </main>
+            {runId !== undefined && (
+              <Suspense fallback={null}>
+                <FloatingRunPanel
+                  id={RUN_PANEL}
+                  workspaceId={workspaceId}
+                  runId={runId}
+                  working={runs.data ?? []}
+                  onOpen={openRunPanel}
+                  onClose={() => {
+                    closeRunPanel();
+                    // The last run ended with the panel open: the button that opened it is gone.
+                    requestAnimationFrame(() => {
+                      if (document.activeElement === document.body) focusContent();
+                    });
+                  }}
                 />
-              ))}
-              <span className="frame__working-count" aria-hidden="true">
-                {working.length}
-              </span>
-            </button>
-          )}
-          <AppLink
-            className="frame__search"
-            route="search"
-            params={{ workspaceId }}
-            aria-label={t("search.open")}
-          >
-            <Icon icon={Search} size="sm" />
-            <span>{t("search.open")}</span>
-            <span aria-hidden="true">
-              <Kbd>Ctrl</Kbd> <Kbd>K</Kbd>
-            </span>
-          </AppLink>
-        </header>
-        <ConnectionBanner />
-        <main className="frame__content" id="content" tabIndex={-1} ref={content}>
-          <TitleScopeProvider scope={workspace.name}>
-            <Suspense fallback={<ScreenLoading />}>
-              <Outlet />
-            </Suspense>
-          </TitleScopeProvider>
-        </main>
+              </Suspense>
+            )}
+          </div>
+        </div>
+        <CommandPalette
+          workspaceId={workspaceId}
+          open={paletteOpen}
+          onOpenChange={setPaletteOpen}
+          listCollapsed={listCollapsed}
+          onToggleList={toggleList}
+          focusContent={focusContent}
+          focusOpener={focusOpener}
+        />
       </div>
-    </div>
+    </FrameLayoutContext.Provider>
   );
 }

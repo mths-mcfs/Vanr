@@ -12,19 +12,26 @@ export const DialogClose = DialogPrimitive.Close;
 export type DialogContentProps = Omit<ComponentPropsWithRef<typeof DialogPrimitive.Content>, "title"> & {
   title: ReactNode;
   description?: ReactNode;
-  /** Accessible name of the close button, in the interface language. */
-  closeLabel: string;
   /** Buttons at the bottom, usually a cancel and a primary action. */
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
-};
+} & (
+    | {
+        /** Accessible name of the close button, in the interface language. */
+        closeLabel: string;
+        bare?: false;
+      }
+    /** No header: the title is for assistive tech only. For a dialog that is one field and its list. */
+    | { bare: true; closeLabel?: never }
+  );
 
 export function DialogContent({
   title,
   description,
-  closeLabel,
+  closeLabel = "",
   footer,
   size = "md",
+  bare = false,
   children,
   className,
   ...props
@@ -37,12 +44,16 @@ export function DialogContent({
         {...(description === undefined && { "aria-describedby": undefined })}
         className={cx("vr-dialog", `vr-dialog--${size}`, className)}
       >
-        <header className="vr-dialog__header">
-          <DialogPrimitive.Title className="vr-dialog__title">{title}</DialogPrimitive.Title>
-          <DialogPrimitive.Close asChild>
-            <Button variant="ghost" size="sm" icon={<Icon icon={X} />} aria-label={closeLabel} />
-          </DialogPrimitive.Close>
-        </header>
+        {bare ? (
+          <DialogPrimitive.Title className="vr-visually-hidden">{title}</DialogPrimitive.Title>
+        ) : (
+          <header className="vr-dialog__header">
+            <DialogPrimitive.Title className="vr-dialog__title">{title}</DialogPrimitive.Title>
+            <DialogPrimitive.Close asChild>
+              <Button variant="ghost" size="sm" icon={<Icon icon={X} />} aria-label={closeLabel} />
+            </DialogPrimitive.Close>
+          </header>
+        )}
         {description !== undefined && (
           <DialogPrimitive.Description className="vr-dialog__description">
             {description}

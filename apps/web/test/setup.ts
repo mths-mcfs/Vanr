@@ -19,6 +19,14 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   sessionStorage.clear();
-  document.documentElement.removeAttribute("data-theme");
-  document.documentElement.removeAttribute("lang");
+  for (const name of [
+    "lang",
+    "data-theme",
+    "data-accent",
+    "data-depth",
+    "data-grain",
+    "data-shape",
+    "data-motion",
+  ])
+    document.documentElement.removeAttribute(name);
 });

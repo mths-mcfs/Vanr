@@ -14,7 +14,9 @@ let blinking: ReturnType<typeof setInterval> | undefined;
 let frame: number | undefined;
 let pointer: { x: number; y: number } | null = null;
 
-const still = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const still = () =>
+  document.documentElement.dataset.motion === "off" ||
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function blink() {
   if (document.hidden || still()) return;

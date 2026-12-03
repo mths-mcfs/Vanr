@@ -168,24 +168,37 @@
     }
   }
 
-  /* ---------- Frame ---------- */
+  /* ---------- Frame: the desk, the window on it, and the sheet inside the window ---------- */
 
   .frame {
+    --_gap: var(--vr-space-2);
+    --_rail: 3.5rem;
+    position: relative;
+    isolation: isolate;
     display: grid;
-    grid-template-columns: 16.5rem minmax(0, 1fr);
+    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     height: 100%;
-    background-color: var(--vr-bg-canvas);
+    padding: var(--_gap) var(--_gap) var(--_gap) 0;
+    background-color: var(--vr-bg-desk);
+    background-image: var(--vr-grain-desk);
   }
 
-  .frame[data-sidebar="hidden"],
-  .frame[data-sidebar="drawer"] {
-    grid-template-columns: minmax(0, 1fr);
+  /* Everything but the rail is on it: the list column, the tabs and the sheet. */
+  .frame__window {
+    position: absolute;
+    inset: var(--_gap) var(--_gap) var(--_gap) var(--_rail);
+    z-index: -1;
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
+    background-image: var(--vr-grain-chrome);
+    box-shadow:
+      0 0 0 var(--vr-border) var(--vr-line),
+      var(--vr-shadow-card);
   }
 
   .frame__sidebar {
     min-height: 0;
-    border-right: var(--vr-border) solid var(--vr-line);
-    background-color: var(--vr-bg-sunken);
   }
 
   .frame__main {
@@ -199,65 +212,35 @@
     display: flex;
     flex-shrink: 0;
     align-items: center;
-    gap: var(--vr-space-2);
-    height: var(--vr-space-12);
-    padding-inline: var(--vr-space-3) var(--vr-space-4);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-  }
-
-  .frame__title {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* The way to search: reads as a field, works as a link. */
-  .frame__search {
-    display: inline-flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-6);
-    height: var(--vr-control-md);
-    padding-inline: var(--vr-space-3) var(--vr-space-2);
-    border: var(--vr-border) solid var(--vr-line-control);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-    color: var(--vr-fg-muted);
-    text-decoration: none;
-  }
-
-  .frame__search:hover {
-    background-color: var(--vr-bg-hover);
-    color: var(--vr-fg);
-  }
-
-  /* Working agents in the header, when the sidebar is out of sight. */
-  .frame__working {
-    display: inline-flex;
-    align-items: center;
     gap: var(--vr-space-1);
-    height: var(--vr-control-md);
-    padding-inline: var(--vr-space-2);
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    background: none;
-    color: var(--vr-fg);
-    cursor: pointer;
+    height: 2.75rem;
+    padding: var(--vr-space-1) var(--vr-space-2) 0;
   }
 
-  .frame__working:hover {
-    background-color: var(--vr-bg-hover);
+  /* The open tab and the sheet are one surface: the same color, the same grain laid out from the same
+     corner, and no line between them. */
+  .frame__sheet,
+  .tab[data-selected] {
+    background-color: var(--vr-bg-canvas);
+    background-image: var(--vr-grain-sheet);
+    background-attachment: fixed;
   }
 
-  .frame__working-count {
-    margin-inline-start: var(--vr-space-1);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
+  .frame__sheet {
+    position: relative;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    border-radius: var(--vr-radius-3);
+    border-top-right-radius: 0;
+    border-bottom-left-radius: 0;
+  }
+
+  .frame[data-sidebar="hidden"] .frame__sheet {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: var(--vr-radius-3);
   }
 
   .frame__content {
@@ -270,56 +253,385 @@
     outline: none;
   }
 
-  /* ---------- Sidebar: three ruled bands. The only shapes in it are people and agents. ---------- */
+  /* On a narrow window the window is all there is: the rail and the list are in the drawer. */
+  .frame[data-sidebar="drawer"] {
+    --_gap: 0px;
+    --_rail: 0px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .frame[data-sidebar="drawer"] .frame__window,
+  .frame[data-sidebar="drawer"] .frame__sheet {
+    border-radius: 0;
+  }
+
+  /* ---------- Tabs ---------- */
+
+  .tabs {
+    display: flex;
+    flex: 0 1 auto;
+    align-self: stretch;
+    align-items: flex-end;
+    min-width: 0;
+    padding-inline: var(--vr-space-2);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tab {
+    position: relative;
+    display: flex;
+    flex: 0 1 auto;
+    align-items: center;
+    min-width: 7.5rem;
+    max-width: 13rem;
+    height: 2.25rem;
+    border-radius: var(--vr-radius-3) var(--vr-radius-3) 0 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .tab:hover {
+    color: var(--vr-fg);
+  }
+
+  .tab[data-selected] {
+    flex-shrink: 0;
+    color: var(--vr-fg);
+  }
+
+  /* The sheet flows up into the open tab: a curve at each foot of it. */
+  .tab[data-selected]::before,
+  .tab[data-selected]::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    background: inherit;
+    pointer-events: none;
+  }
+
+  .tab[data-selected]::before {
+    right: 100%;
+    mask: radial-gradient(
+      circle at 0 0,
+      transparent var(--vr-space-2),
+      black calc(var(--vr-space-2) + 0.5px)
+    );
+  }
+
+  .tab[data-selected]::after {
+    left: 100%;
+    mask: radial-gradient(
+      circle at 100% 0,
+      transparent var(--vr-space-2),
+      black calc(var(--vr-space-2) + 0.5px)
+    );
+  }
+
+  .tab__link {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    height: 100%;
+    padding-inline: var(--vr-space-3) var(--vr-space-6);
+    border-radius: inherit;
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .tab__link:focus-visible {
+    outline-offset: calc(var(--vr-ring) * -1);
+  }
+
+  .tab__link > .vr-icon {
+    flex-shrink: 0;
+  }
+
+  .tab__sigil {
+    --_size: 1rem;
+    flex-shrink: 0;
+  }
+
+  .tab__title {
+    min-width: 0;
+    overflow: hidden;
+    font-weight: var(--vr-weight-medium);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tab[data-selected] .tab__title {
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .tab__unread {
+    flex-shrink: 0;
+    width: 0.375rem;
+    height: 0.375rem;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-fg-muted);
+  }
+
+  .tab__close {
+    position: absolute;
+    right: var(--vr-space-1);
+    display: grid;
+    place-items: center;
+    width: 1.25rem;
+    height: 1.25rem;
+    padding: 0;
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background: none;
+    color: var(--vr-fg-muted);
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .tab:hover .tab__close,
+  .tab[data-selected] .tab__close {
+    opacity: 1;
+  }
+
+  .tab__close:hover {
+    background-color: var(--vr-bg-active);
+    color: var(--vr-fg);
+  }
+
+  /* ---------- Who is at work ---------- */
+
+  .at-work {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    margin-inline-start: auto;
+  }
+
+  .at-work__button {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    height: 1.875rem;
+    padding-inline: var(--vr-space-1) var(--vr-space-3);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+    cursor: pointer;
+  }
+
+  .at-work__button:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .at-work__button[aria-expanded="true"] {
+    background-color: var(--vr-bg-active);
+  }
+
+  .at-work__faces {
+    display: flex;
+  }
+
+  .at-work__faces > * + * {
+    margin-inline-start: calc(var(--vr-space-1) * -1);
+  }
+
+  .at-work__count {
+    white-space: nowrap;
+  }
+
+  .at-work__loading {
+    width: 4rem;
+  }
+
+  .at-work__failed {
+    max-width: 18rem;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  @media (max-width: 600px) {
+    /* The faces say it; the words stay for assistive tech. */
+    .at-work__count,
+    .at-work__failed > span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .at-work__button {
+      padding-inline-end: var(--vr-space-2);
+    }
+  }
+
+  /* ---------- Rail ---------- */
 
   .side {
     display: flex;
-    flex-direction: column;
     height: 100%;
     min-height: 0;
     color: var(--vr-fg);
   }
 
-  .side__workspace {
+  .rail {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    align-items: center;
+    gap: var(--vr-space-5);
+    width: 3.5rem;
+    padding-block: var(--vr-space-1);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .vr-drawer .rail {
+    padding-block: var(--vr-space-3);
+    background-color: var(--vr-bg-desk);
+    background-image: var(--vr-grain-desk);
+  }
+
+  .rail__workspace {
+    display: grid;
+    flex-shrink: 0;
+    place-items: center;
+    width: 2.125rem;
+    height: 2.125rem;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    background-color: var(--vr-bg-inverse);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg-inverse);
+    font-size: var(--vr-text-md);
+    font-weight: var(--vr-weight-strong);
+    cursor: pointer;
+  }
+
+  .rail__places {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .rail__place {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    background: none;
+    color: var(--vr-fg-muted);
+    cursor: pointer;
+  }
+
+  .rail__place:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .rail__place[aria-current],
+  .rail__place[data-state="open"][aria-haspopup] {
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+  }
+
+  .rail__dot {
+    position: absolute;
+    top: var(--vr-space-1);
+    right: var(--vr-space-1);
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-fg-muted);
+  }
+
+  .rail__dot[data-decision] {
+    background-color: var(--vr-decision);
+  }
+
+  .rail__foot {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-top: auto;
+  }
+
+  .rail__person {
+    display: grid;
+    padding: 0;
+    border: 0;
+    border-radius: var(--vr-radius-pill);
+    background: none;
+    cursor: pointer;
+  }
+
+  /* ---------- The list column: where to go, and who to talk to ---------- */
+
+  .side__list {
+    display: flex;
+    flex-direction: column;
+    width: 15.875rem;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .vr-drawer .side__list {
+    flex: 1;
+    width: auto;
+  }
+
+  .side__head {
     display: flex;
     flex-shrink: 0;
     align-items: center;
-    height: var(--vr-space-12);
-    padding-inline: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-1) var(--vr-space-3);
   }
 
-  .side__button {
+  /* The way to anything: reads as a field, opens the palette. */
+  .side__search {
     display: flex;
+    flex: 1;
     align-items: center;
     gap: var(--vr-space-2);
-    width: 100%;
     min-width: 0;
-    padding-inline: var(--vr-space-2);
+    height: var(--vr-control-md);
+    padding-inline: var(--vr-space-3) var(--vr-space-2);
     border: 0;
     border-radius: var(--vr-radius-2);
-    background: none;
-    color: var(--vr-fg);
+    background-color: var(--vr-bg-active);
+    box-shadow: var(--vr-shadow-well);
+    color: var(--vr-fg-muted);
     text-align: start;
     cursor: pointer;
   }
 
-  .side__button:hover,
-  .side__button[data-state="open"] {
-    background-color: var(--vr-bg-hover);
+  .side__search:hover {
+    color: var(--vr-fg);
   }
 
-  .side__button--workspace {
-    justify-content: space-between;
-    height: var(--vr-control-md);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .side__button--person {
-    height: var(--vr-control-lg);
-  }
-
-  .side__name {
+  .side__search > span:not(.side__shortcut) {
     flex: 1;
     min-width: 0;
     overflow: hidden;
@@ -327,22 +639,20 @@
     white-space: nowrap;
   }
 
-  .side__chevron {
+  .side__shortcut {
     flex-shrink: 0;
-    color: var(--vr-fg-muted);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-xs);
   }
 
   .side__scroll {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-  }
-
-  .side__nav {
     display: flex;
+    flex: 1;
     flex-direction: column;
     gap: var(--vr-space-4);
-    padding: var(--vr-space-3) var(--vr-space-2);
+    min-height: 0;
+    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-3);
+    overflow-y: auto;
   }
 
   .side__group {
@@ -354,8 +664,14 @@
     list-style: none;
   }
 
+  .side__group--pairs {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    font-size: var(--vr-text-sm);
+    white-space: nowrap;
+  }
+
   .side__link {
-    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -373,19 +689,10 @@
   }
 
   .side__link[aria-current="page"] {
-    background-color: var(--vr-bg-active);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
     color: var(--vr-fg);
     font-weight: var(--vr-weight-strong);
-  }
-
-  .side__link[aria-current="page"]::before {
-    content: "";
-    position: absolute;
-    top: var(--vr-space-1);
-    bottom: var(--vr-space-1);
-    left: 0;
-    width: var(--vr-ring);
-    background-color: var(--vr-accent);
   }
 
   .side__count {
@@ -395,15 +702,7 @@
     color: var(--vr-fg-muted);
   }
 
-  .side__band {
-    padding: var(--vr-space-3) var(--vr-space-2);
-    border-top: var(--vr-border) solid var(--vr-line);
-  }
-
   .side__band-title {
-    display: flex;
-    justify-content: space-between;
-    gap: var(--vr-space-2);
     margin-bottom: var(--vr-space-1);
     padding-inline: var(--vr-space-3) var(--vr-space-2);
     font-size: var(--vr-text-sm);
@@ -419,23 +718,375 @@
     color: var(--vr-fg-subtle);
   }
 
-  .side__agents {
-    display: flex;
-    flex-direction: column;
-    margin: 0;
-    padding: 0;
-    list-style: none;
+  .side__waiting {
+    justify-content: flex-start;
+    min-height: 2.75rem;
   }
 
-  .side__link--agent {
-    justify-content: flex-start;
+  /* Being where a request is answered does not make it the open conversation. */
+  .side__waiting[aria-current="page"]:not(:hover) {
+    background: none;
+    box-shadow: none;
+  }
+
+  .side__waiting[aria-current="page"] {
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .side__waiting > :first-child {
+    flex-shrink: 0;
+  }
+
+  .side__waiting-text {
+    display: grid;
+    min-width: 0;
+  }
+
+  .side__waiting-who {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .side__waiting-what {
+    overflow: hidden;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .side__decision {
+    flex-shrink: 0;
+    width: 0.375rem;
+    height: 0.375rem;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-decision);
+  }
+
+  /* ---------- Personalize ---------- */
+
+  .look {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .look__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .look__head h2 {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .look__choice {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .look__choice legend {
+    margin-bottom: var(--vr-space-1);
+    padding: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .look__options {
+    display: flex;
+    padding: 3px;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-active);
+    box-shadow: var(--vr-shadow-well);
+  }
+
+  .look__options label {
+    display: grid;
+    flex: 1;
+    place-items: center;
+    min-height: 1.5rem;
+    border-radius: 6px;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    cursor: pointer;
+  }
+
+  .look__options label:hover {
     color: var(--vr-fg);
   }
 
-  .side__person {
+  .look__options label:has(:checked) {
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .look__swatches {
+    display: flex;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-1);
+  }
+
+  .look__swatches label {
+    width: 1.25rem;
+    height: 1.25rem;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-accent);
+    cursor: pointer;
+  }
+
+  .look__swatches [data-accent="mono"] {
+    background-color: var(--vr-fg-subtle);
+  }
+
+  .look__swatches label:has(:checked) {
+    outline: var(--vr-ring) solid var(--vr-fg);
+    outline-offset: 2px;
+  }
+
+  .look__choice label:has(:focus-visible) {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 4px;
+  }
+
+  .look__options label:has(:focus-visible) {
+    outline-offset: 1px;
+  }
+
+  .look__switch {
+    flex-direction: row-reverse;
+    justify-content: space-between;
+  }
+
+  /* ---------- Command palette ---------- */
+
+  .palette {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .palette > .vr-dialog__body {
+    gap: 0;
+    min-height: 0;
+  }
+
+  .palette__field {
+    display: flex;
     flex-shrink: 0;
+    align-items: center;
+    gap: var(--vr-space-3);
+    padding-inline: var(--vr-space-4);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+    color: var(--vr-fg-muted);
+  }
+
+  .palette__field input {
+    flex: 1;
+    min-width: 0;
+    height: 3rem;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: none;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-lg);
+  }
+
+  .palette__field input::placeholder {
+    color: var(--vr-fg-subtle);
+  }
+
+  .palette__list {
+    max-height: min(26rem, 60vh);
     padding: var(--vr-space-2);
+    overflow-y: auto;
+  }
+
+  .palette__group {
+    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-1);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-subtle);
+  }
+
+  .palette__none {
+    padding: var(--vr-space-3) var(--vr-space-2);
+    color: var(--vr-fg-muted);
+  }
+
+  .palette__item {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-3);
+    min-height: 2rem;
+    padding-inline: var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    color: var(--vr-fg);
+    cursor: pointer;
+  }
+
+  .palette__item > :first-child {
+    flex-shrink: 0;
+    width: 1.25rem;
+  }
+
+  .palette__item > span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .palette__item[aria-selected="true"] {
+    background-color: var(--vr-bg-active);
+  }
+
+  .palette__search {
+    margin-top: var(--vr-space-2);
+    padding-top: var(--vr-space-2);
     border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  /* ---------- The run panel ---------- */
+
+  .run-panel {
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-4);
+    overflow: hidden;
+  }
+
+  .run-panel__head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-3);
+  }
+
+  .run-panel__head > * {
+    flex-shrink: 0;
+  }
+
+  .run-panel__who {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .run-panel__title {
+    display: -webkit-box;
+    overflow: hidden;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .run-panel__time {
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .run-panel__runs {
+    display: flex;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    max-height: 6rem;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    border: 0;
+  }
+
+  .run-panel__run {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    height: 1.75rem;
+    padding-inline: var(--vr-space-1) var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-active);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    cursor: pointer;
+  }
+
+  .run-panel__run:hover {
+    color: var(--vr-fg);
+  }
+
+  .run-panel__run[aria-pressed="true"] {
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .run-panel__body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--vr-space-4);
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .run-panel__status {
+    align-self: flex-start;
+  }
+
+  .run-panel__part {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .run-panel__label {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-muted);
+  }
+
+  .run-panel__progress {
+    font-family: var(--vr-font-mono);
+  }
+
+  .run-panel__memories {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-active);
+    list-style: none;
+    overflow-wrap: anywhere;
+  }
+
+  .run-panel__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
   }
 
   /* ---------- A page inside the frame ---------- */

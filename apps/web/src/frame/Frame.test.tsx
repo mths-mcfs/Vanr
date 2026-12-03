@@ -5,50 +5,86 @@ import { AppProviders } from "../app/context.tsx";
 import { ReservedScreen } from "../app/screens.tsx";
 import { STORAGE_KEYS } from "../platform/storage.ts";
 import { ROUTE_IDS, ROUTES } from "../routes.ts";
-import { NAVIGATION } from "./Sidebar.tsx";
+import { AREA_ROUTES, SECTIONS } from "./sections.ts";
 
 const HOME = "/workspace/workspace_birchwood";
 const open = (path = HOME, options: Partial<Parameters<typeof renderApp>[0]> = {}) =>
   renderApp({ path, signedInAs: "usr_ana", ...options });
-const areas = () => screen.getByRole("navigation", { name: "Areas" });
+const rail = () => screen.getByRole("navigation", { name: "Areas" });
+const sidebar = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
 const working = () => screen.getByRole("region", { name: "At work" });
 const calls = (app: App, method: string) => app.server.calls.filter((call) => call.method === method).length;
 
 afterEach(() => setViewportWidth(1024));
 
 describe("navigation", () => {
-  test("every area is a link to its route, and the open one is marked", async () => {
+  test("the rail leads to the six places, and says which one the open screen is in", async () => {
     await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
-    const links = within(areas()).getAllByRole("link");
-    expect(links.map((link) => link.getAttribute("href"))).toEqual(
-      NAVIGATION.flat().map((id) => ROUTES[id].path.replace("$workspaceId", "workspace_birchwood")),
-    );
+    const links = within(rail()).getAllByRole("link");
+    expect(links.map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual([
+      "Home",
+      "Chat",
+      "Agents",
+      "Work",
+      "Knowledge",
+      "Control",
+    ]);
     expect(
-      links.filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.textContent),
-    ).toEqual(["Wiki"]);
+      links
+        .filter((link) => link.hasAttribute("aria-current"))
+        .map((link) => link.getAttribute("aria-label")),
+    ).toEqual(["Knowledge"]);
+    // Chat opens the conversation everyone is in.
+    const chat = within(rail()).getByRole("link", { name: /^Chat/ });
+    await waitFor(() => expect(chat.getAttribute("href")).toBe(`${HOME}/channel/ch_general`));
+  });
+
+  test("every area is one link in the sidebar, whatever place is open", async () => {
+    const app = await open();
+    for (const { id, route } of SECTIONS) {
+      await act(() =>
+        app.runtime.router.navigate({ to: `${HOME}${ROUTES[route].path.split("$workspaceId")[1]}` }),
+      );
+      const links = within(sidebar())
+        .getAllByRole("navigation")
+        .flatMap((nav) => within(nav).getAllByRole("link"));
+      for (const area of AREA_ROUTES) {
+        const href = ROUTES[area].path.replace("$workspaceId", "workspace_birchwood");
+        const listed = links.filter(
+          (link) => link.getAttribute("href") === href && !rail().contains(link),
+        ).length;
+        const onRail = links.some((link) => link.getAttribute("href") === href && rail().contains(link));
+        // Home and Agents are places themselves: the rail has them, and the list does not repeat them.
+        expect(listed, `${area} in ${id}`).toBe(area === "home" || area === "agents" ? 0 : 1);
+        if (area === "home" || area === "agents") expect(onRail).toBe(true);
+      }
+    }
   });
 
   test("Home is not marked as open on the screens under it", async () => {
     await open(`${HOME}/issues`);
     await screen.findByRole("heading", { level: 1, name: "Issues" });
-    expect(within(areas()).getByRole("link", { name: "Home" }).getAttribute("aria-current")).toBeNull();
+    expect(within(rail()).getByRole("link", { name: /^Home/ }).getAttribute("aria-current")).toBeNull();
   });
 
-  test("what waits for the person is counted beside the area, with a spoken name", async () => {
+  test("what waits for the person is counted beside the area and on its place, with a spoken name", async () => {
     await open();
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
-    expect(await within(areas()).findByRole("link", { name: "Inbox, 3 waiting" })).toBeDefined();
-    expect(within(areas()).getByRole("link", { name: "Approvals, 2 waiting" }).textContent).toBe(
+    expect(await within(sidebar()).findByRole("link", { name: "Inbox, 3 waiting" })).toBeDefined();
+    expect(within(sidebar()).getByRole("link", { name: "Approvals, 2 waiting" }).textContent).toBe(
       "Approvals2",
     );
-    expect(within(areas()).getByRole("link", { name: "Threads" }).textContent).toBe("Threads");
+    expect(within(sidebar()).getByRole("link", { name: "Threads" }).textContent).toBe("Threads");
+    expect(within(rail()).getByRole("link", { name: "Home, 3 waiting" })).toBeDefined();
+    expect(within(rail()).getByRole("link", { name: "Control, 2 waiting" })).toBeDefined();
+    expect(within(rail()).getByRole("link", { name: "Work" })).toBeDefined();
   });
 
   test("failed counter refreshes hide cached badges and can be retried", async () => {
     const app = await open(`${HOME}/wiki`);
-    await within(areas()).findByRole("link", { name: "Inbox, 3 waiting" });
-    await within(areas()).findByRole("link", { name: "Approvals, 2 waiting" });
+    await within(sidebar()).findByRole("link", { name: "Inbox, 3 waiting" });
+    await within(sidebar()).findByRole("link", { name: "Approvals, 2 waiting" });
     const counts = await app.runtime.api.client.api.listNotificationCounts({
       workspaceId: "workspace_birchwood",
     });
@@ -65,25 +101,12 @@ describe("navigation", () => {
         counts,
       });
     });
-    const error = await within(areas()).findByRole("alert");
-    expect(within(areas()).queryByRole("link", { name: "Inbox, 3 waiting" })).toBeNull();
-    expect(within(areas()).queryByRole("link", { name: "Approvals, 2 waiting" })).toBeNull();
+    const error = await within(sidebar()).findByRole("alert");
+    expect(within(sidebar()).queryByRole("link", { name: "Inbox, 3 waiting" })).toBeNull();
+    expect(within(sidebar()).queryByRole("link", { name: "Approvals, 2 waiting" })).toBeNull();
     await app.user.click(within(error).getByRole("button", { name: "Retry" }));
-    await within(areas()).findByRole("link", { name: "Inbox, 3 waiting" });
-    await within(areas()).findByRole("link", { name: "Approvals, 2 waiting" });
-  });
-
-  test("the navigation has no icons: the only images in the sidebar are agents and the person", async () => {
-    await open();
-    await within(working()).findByRole("img", { name: "Scout, at work" });
-    const sidebar = screen.getByRole("complementary", { name: "Workspace sidebar" });
-    expect(within(areas()).queryAllByRole("img")).toEqual([]);
-    expect(areas().querySelectorAll("svg")).toHaveLength(0);
-    expect(
-      within(sidebar)
-        .getAllByRole("img")
-        .map((image) => image.getAttribute("aria-label")),
-    ).toEqual(["Scout, at work", "Ledger, at work", "Ana Beatriz Souza"]);
+    await within(sidebar()).findByRole("link", { name: "Inbox, 3 waiting" });
+    await within(sidebar()).findByRole("link", { name: "Approvals, 2 waiting" });
   });
 
   test("every workspace route opens inside the frame, built or not, with its own title", async () => {
@@ -123,14 +146,6 @@ describe("navigation", () => {
     ).toBeDefined();
     expect(screen.getByText("This area is not part of this build yet.")).toBeDefined();
     expect(screen.queryByText(/soon/i) === null).toBe(true);
-  });
-
-  test("Ctrl+K opens the search route", async () => {
-    const app = await open();
-    await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
-    await app.user.keyboard("{Control>}k{/Control}");
-    await screen.findByRole("heading", { level: 1, name: "Search" });
-    expect(app.address()).toBe(`${HOME}/search`);
   });
 
   test("the skip link moves focus to the content", async () => {
@@ -201,8 +216,12 @@ describe("the account menu", () => {
     const app = await open();
     await menu(app);
     await app.user.click(await screen.findByRole("menuitemradio", { name: "Português (Brasil)" }));
-    const translated = await screen.findByRole("navigation", { name: "Áreas" });
-    expect(within(translated).getByRole("link", { name: "Caixa de entrada, 3 esperando" })).toBeDefined();
+    await screen.findByRole("navigation", { name: "Áreas" });
+    expect(
+      within(screen.getByRole("complementary", { name: "Barra do espaço de trabalho" })).getByRole("link", {
+        name: "Caixa de entrada, 3 esperando",
+      }),
+    ).toBeDefined();
     expect(screen.getByText(/2 aprovações esperam por você\./)).toBeDefined();
     expect(document.documentElement.lang).toBe("pt-BR");
     app.unmount();
@@ -263,11 +282,7 @@ describe("agents at work", () => {
       ["Scout, at work", true],
       ["Ledger, at work", true],
     ]);
-    expect(
-      within(working())
-        .getAllByRole("link")
-        .map((link) => link.getAttribute("href")),
-    ).toEqual([`${HOME}/agents/agt_scout`, `${HOME}/agents/agt_ledger`]);
+    expect(within(working()).getByRole("button").textContent).toContain("2 working");
   });
 
   test("follows the workspace in real time, without a reload", async () => {
@@ -284,9 +299,10 @@ describe("agents at work", () => {
 
   test("a failure to load the agents says so and can be retried", async () => {
     const server = newServer();
-    server.force("listAgents", { kind: "error", status: 403, code: "forbidden" });
+    server.force("listAgents", { kind: "error", status: 403, code: "forbidden" }, 50);
     const app = await open(`${HOME}/wiki`, { server });
     expect(await within(working()).findByText("The agents could not be loaded.")).toBeDefined();
+    server.unforce("listAgents");
     await app.user.click(within(working()).getByRole("button", { name: "Retry" }));
     await within(working()).findByRole("img", { name: "Scout, at work" });
   });
@@ -332,7 +348,7 @@ describe("a lost connection", () => {
     const app = await open(`${HOME}/agents`);
     await screen.findByRole("list", { name: "Delegations today" });
     expect(app.server.openSockets()).toHaveLength(1);
-    await app.user.click(within(areas()).getByRole("link", { name: "Wiki" }));
+    await app.user.click(within(sidebar()).getByRole("link", { name: "Wiki" }));
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
     expect(app.server.openSockets()).toHaveLength(1);
   });
@@ -342,13 +358,13 @@ describe("the sidebar on a small screen", () => {
   test("it is a drawer: closed at first, with the working agents kept in the header", async () => {
     await setViewportWidth(390);
     const app = await open();
-    const count = await screen.findByRole("button", { name: "2 agents at work. Open navigation." });
+    expect(await within(working()).findByText("2 working")).toBeDefined();
     expect(screen.queryByRole("navigation", { name: "Areas" })).toBeNull();
     expect(screen.queryByRole("complementary")).toBeNull();
-    await app.user.click(count);
+    await app.user.click(screen.getByRole("button", { name: "Open navigation" }));
     const drawer = await screen.findByRole("dialog", { name: "Workspace sidebar" });
     expect(within(drawer).getByRole("navigation", { name: "Areas" })).toBeDefined();
-    expect(within(drawer).getByRole("region", { name: "At work" })).toBeDefined();
+    expect(within(drawer).getByRole("region", { name: "Channels" })).toBeDefined();
     expect(within(drawer).getByRole("button", { name: "Ana Beatriz Souza, account menu" })).toBeDefined();
   });
 
@@ -370,26 +386,28 @@ describe("the sidebar on a small screen", () => {
     await setViewportWidth(390);
     await open("/workspace/workspace_nightshift");
     await screen.findByRole("heading", { level: 1, name: "Night Shift" });
-    expect(screen.queryByRole("button", { name: /at work\. Open navigation\.$/ })).toBeNull();
+    expect(await within(working()).findByText("No agent is at work right now.")).toBeDefined();
+    expect(within(working()).queryByRole("button")).toBeNull();
   });
 });
 
 describe("the sidebar on a wide screen", () => {
-  test("it can be hidden, the choice is remembered, and the working agents move to the header", async () => {
+  test("the list collapses to the rail, and the choice is remembered", async () => {
     const app = await open();
-    await within(working()).findByRole("img", { name: "Scout, at work" });
+    await screen.findByRole("region", { name: "Channels" });
     await app.user.click(screen.getByRole("button", { name: "Hide navigation" }));
-    expect(screen.queryByRole("complementary")).toBeNull();
-    expect(screen.getByRole("button", { name: "2 agents at work. Open navigation." })).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Channels" })).toBeNull();
+    expect(within(sidebar()).getByRole("navigation", { name: "Areas" })).toBeDefined();
+    expect(await within(working()).findByText("2 working")).toBeDefined();
     expect(screen.getByRole("button", { name: "Show navigation" }).getAttribute("aria-expanded")).toBe(
       "false",
     );
     app.unmount();
     const again = await open(HOME, { server: app.server, store: app.runtime.store });
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Channels" })).toBeNull();
     await again.user.click(screen.getByRole("button", { name: "Show navigation" }));
-    expect(screen.getByRole("complementary", { name: "Workspace sidebar" })).toBeDefined();
+    expect(screen.getByRole("region", { name: "Channels" })).toBeDefined();
   });
 
   test("a stored choice that is not one leaves the sidebar shown", async () => {
@@ -397,7 +415,7 @@ describe("the sidebar on a wide screen", () => {
     app.unmount();
     app.runtime.store.setItem(STORAGE_KEYS.sidebar, '{"hidden":true}');
     await open(HOME, { server: app.server, store: app.runtime.store });
-    expect(await screen.findByRole("complementary", { name: "Workspace sidebar" })).toBeDefined();
+    expect(await screen.findByRole("region", { name: "Channels" })).toBeDefined();
   });
 });
 
@@ -459,8 +477,8 @@ describe("the home of a workspace", () => {
 });
 
 describe("where focus goes when the drawer or a menu closes", () => {
-  const openDrawer = async (app: App, name = "Open navigation") => {
-    const opener = await screen.findByRole("button", { name });
+  const openDrawer = async (app: App) => {
+    const opener = await screen.findByRole("button", { name: "Open navigation" });
     await app.user.click(opener);
     return { opener, drawer: await screen.findByRole("dialog", { name: "Workspace sidebar" }) };
   };
@@ -477,15 +495,6 @@ describe("where focus goes when the drawer or a menu closes", () => {
     const app = await open();
     const { opener, drawer } = await openDrawer(app);
     expect(drawer.contains(document.activeElement)).toBe(true);
-    await app.user.keyboard("{Escape}");
-    await closed();
-    expect(focused()).toBe(opener.getAttribute("aria-label") ?? "");
-  });
-
-  test("the same when the count of working agents is what opened it", async () => {
-    await setViewportWidth(390);
-    const app = await open();
-    const { opener } = await openDrawer(app, "2 agents at work. Open navigation.");
     await app.user.keyboard("{Escape}");
     await closed();
     expect(focused()).toBe(opener.getAttribute("aria-label") ?? "");

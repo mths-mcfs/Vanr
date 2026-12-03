@@ -5,12 +5,12 @@ import { type ReactNode, useEffect, useRef } from "react";
 import { LOCALES } from "../i18n/locales.ts";
 import { useLocale, useMessages } from "../i18n/react.tsx";
 import { useDocumentTitle } from "./screens.tsx";
-import { isTheme, THEMES, useTheme } from "./theme.tsx";
+import { APPEARANCE, choiceOf, useAppearance } from "./theme.tsx";
 
 function Controls() {
   const t = useMessages("common");
   const { locale, setLocale } = useLocale();
-  const { theme, setTheme } = useTheme();
+  const { appearance, change } = useAppearance();
   return (
     <div className="acct__controls">
       <Select
@@ -31,12 +31,13 @@ function Controls() {
       <Select
         size="sm"
         aria-label={t("theme.label")}
-        value={theme}
+        value={appearance.theme}
         onValueChange={(value) => {
-          if (isTheme(value)) setTheme(value);
+          const next = choiceOf("theme", value);
+          if (next !== undefined) change("theme", next);
         }}
       >
-        {THEMES.map((candidate) => (
+        {APPEARANCE.theme.map((candidate) => (
           <SelectItem key={candidate} value={candidate}>
             {t(`theme.${candidate}`)}
           </SelectItem>

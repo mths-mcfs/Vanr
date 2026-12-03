@@ -8,9 +8,13 @@ export type KeyValueStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 export const STORAGE_KEYS = {
   locale: "vanr.locale",
   theme: "vanr.theme",
+  /** How the interface looks beyond the theme: accent, depth, grain, faces, shape, motion. */
+  appearance: "vanr.appearance",
   sidebar: "vanr.sidebar",
   lastWorkspace: "vanr.lastWorkspace",
   drafts: "vanr.drafts",
+  /** The open tabs of each workspace, of the person signed in. */
+  tabs: "vanr.tabs",
   /** Files: grid or list. */
   filesView: "vanr.files.view",
   /** Files: the upload session of each file being sent, so a reload can go on from where it stopped. */

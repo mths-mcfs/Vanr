@@ -1960,6 +1960,11 @@ export class FakeServer {
       const runs: T.WorkingRun[] = this.runs
         .filter((candidate) => candidate.workspaceId === scope.workspaceId)
         .map(({ workspaceId: _workspace, ...rest }) => rest);
+      for (const { active, workspaceId } of this.chat.runs) {
+        if (active === null || workspaceId !== scope.workspaceId) continue;
+        const { agentId, channelId, runId, startedAt, status, threadId } = active;
+        runs.push({ agentId, channelId, runId, startedAt, status, threadId, what: "" });
+      }
       return reply(200, { runs });
     },
   };

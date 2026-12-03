@@ -194,8 +194,9 @@ export interface Paint {
   eyes: Hex;
   /** The outline of the tile. */
   rim: number;
-  /** The colour initials take in place of the body. */
+  /** The colour initials take in place of the body, and the tile they read on. */
   initials: Hex;
+  initialsTile: readonly [top: Hex, bottom: Hex];
   shadow: { blur: number; color: Hex; dy: number; opacity: number };
   /** The light on the tile's top corner. */
   shine: number;
@@ -212,11 +213,14 @@ export function paintOf({ color, ink }: AgentLook): Paint {
   const night = color === "noite";
   const tint = snow ? "#8e95a6" : bottom;
   const shade = snow ? "#1b1f2a" : mix(bottom, BLACK, 0.55);
+  // Violeta's own bottom is too dark for dark letters.
+  const initialsTile: Paint["initialsTile"] = color === "violeta" ? [top, "#8270f2"] : tile;
   const common = {
     tile,
     shine: snow ? 0 : 0.26,
     rim: snow ? 0.95 : 0.26,
     initials: night ? WHITE : "#16121e",
+    initialsTile,
   } as const;
   if (ink === "dark") {
     return {

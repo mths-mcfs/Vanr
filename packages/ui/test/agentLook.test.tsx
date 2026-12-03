@@ -209,18 +209,31 @@ describe("initials", () => {
     expect(html).toContain("vr-sigil__eyes");
   });
 
-  test("they stand out from the stretch of the gradient behind them, on every tile", () => {
+  test("they read on the stretch of the gradient behind them, on every tile", () => {
     for (const color of AGENT_COLORS) {
-      const { tile, initials } = paintOf({ ...DEFAULT, color });
+      const { initialsTile, initials } = paintOf({ ...DEFAULT, color });
       for (const at of [0.4, 0.6, 0.8]) {
+        // The gloss over the tile darkens it towards the bottom, up to 8%.
+        const gloss = 1 - (0.08 * (at - 0.3)) / 0.7;
         const behind = [1, 3, 5].map((i) => {
-          const [top, bottom] = tile.map((hex) => Number.parseInt(hex.slice(i, i + 2), 16));
-          const mixed = Math.round((top ?? 0) * (1 - at) + (bottom ?? 0) * at);
+          const [top, bottom] = initialsTile.map((hex) => Number.parseInt(hex.slice(i, i + 2), 16));
+          const mixed = Math.round(((top ?? 0) * (1 - at) + (bottom ?? 0) * at) * gloss);
           return mixed.toString(16).padStart(2, "0");
         });
-        expect(contrast(initials, `#${behind.join("")}`)).toBeGreaterThanOrEqual(3);
+        expect(contrast(initials, `#${behind.join("")}`), `${color} at ${at}`).toBeGreaterThanOrEqual(4.5);
       }
     }
+  });
+
+  test("a working agent is ringed with motion allowed, where a bot's eyes scan", () => {
+    const css = readStyles("components/display.css").replace(/\/\*[\s\S]*?\*\//g, "");
+    const [always = ""] = css.split("@media");
+    const ring = always.match(/([^{}]*)\{\s*outline: var\(--vr-ring\) solid var\(--vr-accent\);\s*\}/)?.[1];
+    expect(ring?.split(",").map((selector) => selector.trim())).toContain(".vr-sigil--letters[data-working]");
+    const sigil = (face: "bot" | "initials") =>
+      renderToString(<AgentSigil agentId="agt_1" name="Scout" face={face} appearance={appearance} working />);
+    expect(sigil("initials")).toContain("vr-sigil--letters");
+    expect(sigil("bot").includes("vr-sigil--letters")).toBe(false);
   });
 });
 
