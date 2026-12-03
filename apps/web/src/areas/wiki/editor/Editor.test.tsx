@@ -1,0 +1,235 @@
+// The editor on a live document shared by two people: what it shows around the text (the changes agents
+// proposed, a table's controls, a diagram) never changes the document, and never keeps the other's out.
+import { beforeAll, describe, expect, test } from "bun:test";
+import { Editor as Milkdown, parserCtx, serializerCtx } from "@milkdown/kit/core";
+import type { Node } from "@milkdown/kit/prose/model";
+import { act, render, waitFor, within } from "@testing-library/react";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
+import * as Y from "yjs";
+import { LocaleProvider } from "../../../i18n/react.tsx";
+import { memoryStore } from "../../../platform/storage.ts";
+import type { Live } from "../page/collab.ts";
+import { Editor } from "./Editor.tsx";
+import type { Proposed } from "./proposals.ts";
+
+const BODY = `# Closing
+
+Cover the oven. Then leave.
+
+- Count the till
+- Feed the cat
+
+| Task | Who   |
+| ---- | ----- |
+| Till | Jonas |
+
+The end.
+`;
+
+let parse: (markdown: string) => Node;
+let serialize: (doc: Node) => string;
+beforeAll(async () => {
+  const editor = await Milkdown.make().config(configureWikiMarkdown).use(wikiMarkdownPlugins).create();
+  parse = editor.action((ctx) => ctx.get(parserCtx));
+  serialize = editor.action((ctx) => ctx.get(serializerCtx));
+});
+
+const textOf = (doc: Y.Doc) => doc.getXmlFragment("prosemirror");
+const markdownOf = (doc: Y.Doc) =>
+  serialize(yXmlFragmentToProseMirrorRootNode(textOf(doc), parse("").type.schema));
+
+/** A page's live document with this text, and the same one on another person's machine. */
+function shared(body: string): { mine: Y.Doc; theirs: Y.Doc } {
+  const mine = new Y.Doc();
+  prosemirrorToYXmlFragment(parse(body), textOf(mine));
+  const theirs = new Y.Doc();
+  Y.applyUpdate(theirs, Y.encodeStateAsUpdate(mine));
+  for (const [from, to] of [
+    [mine, theirs],
+    [theirs, mine],
+  ] as const)
+    from.on("update", (update: Uint8Array, origin: unknown) => {
+      if (origin !== "wire") Y.applyUpdate(to, update, "wire");
+    });
+  return { mine, theirs };
+}
+
+const hooks = {
+  resolve: () => ({ kind: "missing" as const }),
+  open: () => {},
+  create: () => {},
+  openFile: () => {},
+  imageUrl: async () => "",
+  href: () => "#",
+};
+const none = (body = BODY): Proposed => ({ body, changes: [] });
+const asks = (...changes: [oldStr: string, newStr: string][]): Proposed => ({
+  body: BODY,
+  changes: changes.map(([oldStr, newStr], n) => ({ key: `p/${n}`, oldStr, newStr })),
+});
+
+/** One person's editor, with the changes proposed to the page. */
+async function open(doc: Y.Doc, proposed: Proposed) {
+  const source = { kind: "live" as const, live: { doc, provider: { awareness: null } } as unknown as Live };
+  const screenOf = (now: Proposed) => (
+    <LocaleProvider initial="en" store={memoryStore()}>
+      <Editor
+        source={source}
+        editable
+        label="Text"
+        pages={[]}
+        hooks={hooks}
+        proposed={now}
+        renderChange={(key) => <p>change {key}</p>}
+      />
+    </LocaleProvider>
+  );
+  const view = await act(async () => render(screenOf(proposed)));
+  const text = await within(view.container).findByRole("textbox", { name: "Text" });
+  await waitFor(() => expect(text.textContent).toContain("The end."));
+  return {
+    text,
+    show: (now: Proposed) => act(async () => view.rerender(screenOf(now))),
+    /** The text right before a change's frame. */
+    before: (key: string) =>
+      within(text).getByText(`change ${key}`).parentElement?.previousElementSibling?.textContent,
+    shown: () =>
+      within(text)
+        .queryAllByText(/^change /)
+        .map((each) => each.textContent),
+  };
+}
+
+/** The person with this document types at the start of one of its blocks. */
+function typeAtBlock(doc: Y.Doc, index: number, typed: string) {
+  const block = textOf(doc).get(index);
+  const text = block instanceof Y.XmlElement ? block.get(0) : undefined;
+  if (!(text instanceof Y.XmlText)) throw new Error(`block ${index} holds no text`);
+  text.insert(0, typed);
+}
+
+describe("proposed changes in the live text", () => {
+  test("another person's edits arrive while a proposal is in view, also in its passage, and stay after it goes", async () => {
+    const { mine, theirs } = shared(BODY);
+    const editor = await open(mine, asks(["Cover the oven.", "Cover the oven twice."]));
+    const peer = await open(theirs, none());
+    expect(editor.shown()).toEqual(["change p/0"]);
+
+    await act(async () => typeAtBlock(theirs, 1, "First, "));
+    await act(async () => typeAtBlock(theirs, 4, "Really. "));
+    for (const { text } of [editor, peer]) {
+      expect(text.textContent).toContain("First, Cover the oven. Then leave.");
+      expect(text.textContent).toContain("Really. The end.");
+    }
+    // The change keeps its place by the paragraph being edited.
+    expect(editor.before("p/0")).toBe("First, Cover the oven. Then leave.");
+
+    await editor.show(none());
+    expect(editor.shown()).toEqual([]);
+    const expected = BODY.replace("Cover", "First, Cover").replace("The end", "Really. The end");
+    expect(markdownOf(mine)).toBe(expected);
+    expect(markdownOf(theirs)).toBe(expected);
+  });
+
+  test("opening and closing proposals, tables and diagrams writes nothing to the document", async () => {
+    const body = `${BODY}\n\`\`\`mermaid\ngraph LR; A-->B\n\`\`\`\n`;
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (update: Uint8Array) => written.push(update));
+    const editor = await open(mine, { ...asks(["The end.", ""]), body });
+    expect(editor.shown()).toHaveLength(1);
+    await editor.show(none(body));
+    expect(written).toEqual([]);
+    expect(markdownOf(mine)).toBe(body);
+  });
+
+  test("each change stands by its passage: a paragraph, an item of a list, a whole table, a new block", async () => {
+    const editor = await open(
+      shared(BODY).mine,
+      asks(
+        ["Cover the oven.", "Cover the stove."],
+        ["- Count the till", "- Count the till twice"],
+        ["| Till | Jonas |", "| Till | Ana |"],
+        ["The end.", "The end.\n\nGood night."],
+      ),
+    );
+    expect(editor.shown()).toHaveLength(4);
+    expect(editor.before("p/0")).toBe("Cover the oven. Then leave.");
+    expect(editor.before("p/1")).toBe("Count the till");
+    expect(editor.before("p/2")).toContain("TillJonas");
+    expect(editor.before("p/3")).toBe("The end.");
+  });
+
+  test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {
+    const editor = await open(shared(BODY).mine, asks(["Not here.", "Here."], ["the", "a"]));
+    expect(editor.shown()).toEqual([]);
+  });
+
+  test("a change follows its block when others come and go, and leaves with it", async () => {
+    const { mine, theirs } = shared(BODY);
+    const editor = await open(mine, asks(["The end.", "The very end."]));
+    const added = new Y.XmlElement("paragraph");
+    added.insert(0, [new Y.XmlText("New first line.")]);
+    await act(async () => textOf(theirs).insert(0, [added]));
+    expect(editor.text.textContent).toContain("New first line.");
+    expect(editor.before("p/0")).toBe("The end.");
+    await act(async () => textOf(theirs).delete(5, 1));
+    expect(editor.shown()).toEqual([]);
+  });
+
+  test("a proposal with any Markdown keeps the editor working, and shows nothing of it", async () => {
+    const odd = [
+      "[^1]: note",
+      "[^1]",
+      "<img src=x onerror=alert(1)>",
+      "![x](https://attacker.example/p)",
+      "| a |\n| - |",
+      "```",
+      "[x]: http://a",
+      "![a][b]",
+      "~~~mermaid\ngraph",
+      "***",
+      "- [ ] ",
+      "1.",
+      "&#0;",
+      "<br>\n\n<br>",
+      "$$\nx",
+      "%%",
+      "[[",
+      "> > >",
+      "|",
+      "***a** b*",
+      "a\\\nb",
+      "<!-- x",
+      "\t\tcode",
+      "- a\n\n      b",
+      "[](<>)",
+    ];
+    const editor = await open(
+      shared(BODY).mine,
+      asks(...odd.map((text): [string, string] => ["The end.", text]), ["The end.", ""]),
+    );
+    expect(editor.shown()).toHaveLength(odd.length + 1);
+    expect(editor.text.querySelector("img")).toBe(null);
+  });
+});
+
+describe("a table", () => {
+  test("its controls say what they do, and its Markdown comes out as it was", async () => {
+    const aligned = "| A  |  B | C |\n| :- | -: | - |\n| 1  |  2 | 3 |\n\nThe end.\n";
+    const { mine } = shared(aligned);
+    const { text } = await open(mine, none(aligned));
+    for (const name of [
+      "Add a row here",
+      "Add a column here",
+      "Delete the row",
+      "Delete the column",
+      "Align the column left",
+      "Center the column",
+      "Align the column right",
+    ])
+      expect(within(text).getByRole("button", { name, hidden: true })).toBeDefined();
+    expect(markdownOf(mine)).toBe(aligned);
+  });
+});

@@ -58,8 +58,9 @@ function blocksIn(published: Node, live: Node): (index: number) => number | null
     for (let at = head; at < live.childCount - tail; at++)
       if (live.child(at).eq(published.child(index))) same.push(at);
     if (same.length === 1) return same[0] ?? null;
-    // A block being edited keeps its turn while none was added or taken away.
-    return shift === 0 ? index : null;
+    // While no block came or went, one being edited keeps its turn, unless another one took it.
+    const turn = shift === 0 ? live.child(index) : null;
+    return turn === null || published.content.content.some((each) => each.eq(turn)) ? null : index;
   };
 }
 

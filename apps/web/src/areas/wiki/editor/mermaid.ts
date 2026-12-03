@@ -10,7 +10,7 @@ import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
 import { $view } from "@milkdown/kit/utils";
 import type { MermaidConfig } from "mermaid";
 
-/** The text as Mermaid's parsers may come to read it: with its YAML, JSON and CSS escapes undone. */
+/** The text with its YAML, JSON and CSS escapes undone. */
 const unescaped = (text: string) =>
   text
     .replace(/\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|u\{([0-9a-f]{1,6})\}|U([0-9a-f]{8}))/gi, (all, ...codes) =>
@@ -38,9 +38,14 @@ const LOADS = [
   /"icon"\s*:/i,
 ];
 
-/** Whether a diagram's text asks for anything outside it. */
+/**
+ * Whether a diagram's text asks for anything outside it, read as each of Mermaid's parsers may read it: as
+ * written, with its escapes undone, and with a backslash before any letter dropped.
+ */
 export const loadsOutside = (source: string) =>
-  [source, unescaped(source)].some((text) => LOADS.some((each) => each.test(text)));
+  [source, unescaped(source), source.replaceAll("\\", "")].some((text) =>
+    LOADS.some((each) => each.test(text)),
+  );
 
 /** What Mermaid made, as elements that load nothing yet; null when putting it on the page would. */
 export function checkedDrawing(svg: string): SVGElement | null {
@@ -61,6 +66,9 @@ export function checkedDrawing(svg: string): SVGElement | null {
   return drawing;
 }
 
+/** The agents' tones tell apart the slices, branches and sections of a diagram; text reads on every wash. */
+const TONES = ["teal", "amber", "cobalt", "rose", "moss", "violet", "clay", "ink"] as const;
+
 /** Mermaid's configuration in the colors of the page now. */
 function configuration(): MermaidConfig {
   const probe = document.createElement("span");
@@ -71,7 +79,8 @@ function configuration(): MermaidConfig {
   };
   probe.style.fontFamily = "var(--vr-font-sans)";
   const { fontFamily } = getComputedStyle(probe);
-  const [text, muted, card, sunken, active, line] = [
+  const [canvas, text, muted, card, sunken, active, line] = [
+    color("bg-canvas"),
     color("fg"),
     color("fg-muted"),
     color("bg-raised"),
@@ -81,7 +90,7 @@ function configuration(): MermaidConfig {
   ];
   const themeVariables = {
     fontFamily,
-    background: color("bg-canvas"),
+    background: canvas,
     textColor: text,
     lineColor: muted,
     primaryColor: card,
@@ -93,10 +102,30 @@ function configuration(): MermaidConfig {
     tertiaryColor: active,
     tertiaryTextColor: text,
     tertiaryBorderColor: line,
-    edgeLabelBackground: color("bg-canvas"),
+    edgeLabelBackground: canvas,
     noteBkgColor: color("info-wash"),
     noteTextColor: text,
     noteBorderColor: line,
+    pieStrokeColor: line,
+    pieOuterStrokeColor: line,
+    pieOpacity: "1",
+    dropShadow: "none",
+    // Mermaid counts slices from 1 and the rest from 0, up to 12 of each.
+    ...Object.fromEntries(
+      Array.from({ length: 12 }, (_, n) => {
+        const tone = TONES[n % TONES.length];
+        const wash = color(`agent-${tone}-wash`);
+        return [
+          [`pie${n + 1}`, wash],
+          [`cScale${n}`, wash],
+          [`cScalePeer${n}`, line],
+          [`cScaleLabel${n}`, text],
+          // A branch is a line, so it takes the ink, and its name the page's own color on it.
+          [`git${n}`, color(`agent-${tone}-ink`)],
+          [`gitBranchLabel${n}`, canvas],
+        ];
+      }).flat(),
+    ),
   };
   probe.remove();
   return {
@@ -105,9 +134,12 @@ function configuration(): MermaidConfig {
     suppressErrorRendering: true,
     htmlLabels: false,
     layout: "dagre",
+    look: "classic",
     theme: "base",
     fontFamily,
     themeVariables,
+    // The line of an arrow stays out of its label.
+    themeCSS: ".edgeLabel rect { opacity: 1 }",
     // What a diagram's own text may not change.
     secure: [
       "secure",
@@ -122,6 +154,7 @@ function configuration(): MermaidConfig {
       "themeVariables",
       "fontFamily",
       "altFontFamily",
+      "look",
     ],
   };
 }

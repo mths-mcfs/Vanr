@@ -126,7 +126,13 @@ export function useReview(
       annotationId: proposal.id,
       body: { decisions: hunks.map((hunk) => ({ hunkId: hunk.id, accept })) },
     });
-  return { notes, refetch, failure, setFailure, stale, decide, deciding: decision.isPending };
+  /** Why the last decision failed, for the change it was on. */
+  const failed = (proposal: WikiProposal, hunk: WikiHunk): unknown =>
+    decision.variables?.annotationId === proposal.id &&
+    decision.variables.body.decisions.some((each) => each.hunkId === hunk.id)
+      ? decision.error
+      : null;
+  return { notes, refetch, failure, setFailure, stale, decide, deciding: decision.isPending, failed };
 }
 
 export type Review = ReturnType<typeof useReview>;
@@ -193,11 +199,13 @@ export function ProposedChangeCard({
   editable: boolean;
 }) {
   const t = useMessages("wiki");
+  const describe = useErrorMessage("wiki");
   const name = useActorName(workspaceId);
   for (const proposal of review.notes.data?.proposals ?? []) {
     const hunk = proposal.hunks.find((each) => keyOf(proposal, each) === change);
     if (hunk === undefined) continue;
     const by = t("proposals.by", { who: name(proposal.author) });
+    const failure = review.failed(proposal, hunk);
     return (
       <section className="wiki-proposed" aria-label={by}>
         <p className="wiki-proposed__who">
@@ -212,6 +220,8 @@ export function ProposedChangeCard({
             {hunk.newStr}
           </ins>
         )}
+        {/* Announced beside the page, where every failed write is said; here it is read by its change. */}
+        {failure !== null && <Callout tone="danger">{describe(failure)}</Callout>}
         {editable && <HunkActions review={review} proposal={proposal} hunk={hunk} />}
       </section>
     );
