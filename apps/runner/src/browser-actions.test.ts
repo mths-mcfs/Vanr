@@ -815,6 +815,7 @@ test.skipIf(!chrome)(
       [`<div contenteditable="false">${slot}</div>`, true, "open"],
       [`<div contenteditable="false">${slot}</div>`, true, "closed"],
       [slot, true, "open", "section"],
+      [slot, true, "closed", "section"],
       [`<div contenteditable="true">${slot}</div>`, true, "open"],
       [slot, false, "open"],
       [slot, false, "closed"],
@@ -823,13 +824,15 @@ test.skipIf(!chrome)(
         sites.page("site.test", "/slotted", () =>
           html(`<my-doc></my-doc><script>
             const doc = document.querySelector("my-doc").attachShadow({ mode: "open" });
-            doc.innerHTML = '<div id="outer" tabindex="0" contenteditable="${outer}"><p>Draft</p><${tag}><div id="cap" tabindex="0" contenteditable="true">Caption</div></${tag}><p>End</p></div>';
+            doc.innerHTML = '<div id="outer" tabindex="0" contenteditable="${outer}"><p>Draft</p><${tag}><div><div id="cap" tabindex="0" contenteditable="true">Caption</div></div></${tag}><p>End</p></div>';
             doc.querySelector("${tag}").attachShadow({ mode: "${mode}" }).innerHTML = ${JSON.stringify(around)};</script>`),
         );
         const page = await open(a, sites.https("site.test", "/slotted"));
         const cap = /\[(\d+)\] \S+ "Caption"$/.exec(page.text ?? "")?.[1] ?? "none";
         const t = tap(a, (_method, _code, pass) => pass());
-        await t.run(`doc.getElementById("outer").focus(); doc.getElementById("cap").inert = ${inert}`);
+        await t.run(
+          `doc.getElementById("cap").inert = ${inert}; doc.getElementById("${inert ? "outer" : "cap"}").focus()`,
+        );
         const r = await failure(act(a, { action: "fill", selector: cap, text: "new" }));
         const texts = `[doc.activeElement.id, ...Array.from(doc.querySelectorAll("p, #cap"), (e) => e.textContent)].join()`;
         const fills = !outer && !inert;
@@ -839,6 +842,18 @@ test.skipIf(!chrome)(
         ]);
         t.off();
       }
+    // Nor is the focus on such a field taken for the focus on the editor, when a part of that one is filled.
+    sites.page("site.test", "/part", () =>
+      html(`<div id="o" contenteditable="true"><p id="p">Draft</p><section id="h"><b id="c" tabindex="0">Cap</b></section></div>
+        <script>h.attachShadow({ mode: "open" }).innerHTML = "${slot}"</script>`),
+    );
+    await open(a, sites.https("site.test", "/part"));
+    const t = tap(a, (_method, _code, pass) => pass());
+    await t.run("c.focus()");
+    expect(await failure(act(a, { action: "fill", selector: "#p", text: "new" }))).toStartWith(
+      "page_changed:",
+    );
+    expect(await t.run("[document.activeElement.id, o.textContent].join()")).toBe("c,DraftCap");
   },
   60_000,
 );

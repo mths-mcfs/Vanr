@@ -1717,12 +1717,29 @@ export class CdpBrowser implements BrowserDriver {
     // The editor an element is part of. Another one around it ends where something not editable, or a shadow root,
     // stands between them; a field inside an editor is its own. None for what a component inside an editor shows in
     // its slot: by the document it is of that editor, by what is drawn of the component, and Chrome mixes the two.
-    // A closed component does not tell its slot, so its name is enough.
+    // The slot of a closed component is only known outside the page's scripts.
     const editor = `(e) => {
       while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable) {
-        if (e.assignedSlot || e.parentElement.localName.includes('-')) return null;
+        if (e.assignedSlot) return null;
         e = e.parentElement; }
       return e; }`;
+    const around = `function () {
+      const p = this.isContentEditable && !this.matches('input, textarea, select') && this.parentElement;
+      return p && p.isContentEditable ? p : null; }`;
+    for (let at: string | undefined = t.objectId; at; ) {
+      const up: string | undefined = await this.nodeOf(s, t.doc, at, around, []);
+      const { node } = await s.cdp.send<{ node: { assignedSlot?: object } }>(
+        "DOM.describeNode",
+        { objectId: at },
+        sid,
+      );
+      if (up && node.assignedSlot)
+        throw new RunnerError(
+          "page_changed",
+          "The field is in a component inside another editor; nothing was cleared or typed",
+        );
+      at = up;
+    }
     // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
     const focused = `function () {
       let a = document.activeElement;
