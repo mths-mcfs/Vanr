@@ -21,7 +21,7 @@ export type FileVersionRow = typeof fileVersions.$inferSelect;
 export const TRASH_DAYS = 30;
 /** Sent in one form (the whole file goes through memory). Larger than this, a chunked upload. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-/** A text file up to this size keeps its text with it (search, preview and the agent's reading). */
+/** A plain text file up to this size keeps its text with it (search, preview and the agent's reading). */
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 
 export const fileContentSchema = z.discriminatedUnion("kind", [
@@ -83,6 +83,13 @@ export function contentOf(v: FileVersionRow): FileContent {
   }
   const parsed = fileContentSchema.safeParse(v.content);
   return parsed.success ? parsed.data : { kind: "document", markdown: "" };
+}
+
+/** The text of an uploaded file: the extracted pages, each under its number, or the text kept with it. */
+export function textOf(v: FileVersionRow): string | null {
+  if (!v.pages?.length) return v.text;
+  if (v.pages.length === 1) return v.pages[0]?.markdown ?? null;
+  return v.pages.map((p) => `[Page ${p.page}]\n${p.markdown}`).join("\n\n");
 }
 
 export function toFileDetail(row: FileRow, v: FileVersionRow, me: WorkspaceMember | null): FileDetail {
@@ -228,8 +235,7 @@ export async function prepareFile(file: FilePayload): Promise<PreparedFile> {
       : (file.sha256 ?? (await sha256Of(file.blob)));
   const detectedType = sniffType(head, file.fileName);
   // Small text stays with it (search, preview and the agent's reading at once); the rest goes to the queue.
-  const inlineText =
-    detectedType && (isTextual(detectedType) || detectedType === "text/html") && size <= MAX_TEXT_BYTES;
+  const inlineText = detectedType && isTextual(detectedType) && size <= MAX_TEXT_BYTES;
   const text = inlineText
     ? new TextDecoder("utf-8", { fatal: false }).decode(
         "bytes" in file ? file.bytes : await file.blob.bytes(),
@@ -333,7 +339,7 @@ export async function createFile(
           author: input.author,
           note: input.note ?? null,
           createdAt: at,
-          ...versionData(input, file, key),
+          ...versionData(deps, input, file, key),
         })
         .returning();
       if (!row || !version) throw new Error("file insert failed");
@@ -348,6 +354,7 @@ export async function createFile(
 }
 
 function versionData(
+  deps: AppDeps,
   input: { content: StructuredContent } | { file: FilePayload },
   file: PreparedFile | null,
   key: string | null,
@@ -361,7 +368,10 @@ function versionData(
     sha256: file.sha256,
     detectedType: file.detectedType,
     text: file.text,
-    extractStatus: !file.text && file.detectedType && extractable(file.detectedType) ? "pending" : "none",
+    extractStatus:
+      !file.text && file.detectedType && extractable(file.detectedType, deps.config.drive)
+        ? "pending"
+        : "none",
   };
 }
 
@@ -419,7 +429,7 @@ export async function addVersion(
           author: input.author,
           note: input.note ?? null,
           createdAt: at,
-          ...versionData(input, file, key),
+          ...versionData(deps, input, file, key),
         })
         .returning();
       if (!version) throw new Error("version insert failed");
