@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import type { AgentAppearance } from "@vanr/contract";
 import { type App, chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
@@ -225,12 +225,18 @@ describe("the harness and the model", () => {
     expect(screen.getByRole("radio", { name: /^Model/ }).hasAttribute("disabled")).toBe(true);
   });
 
-  test("a member reads the name of a model that their own list leaves out", async () => {
+  test("only the models its key runs are offered, and a saved one the key no longer runs still shows", async () => {
     const server = newServer();
     for (const agent of server.agents) agent.model = "gpt-6.2-sol";
-    await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_iris", server });
+    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
     const model = await screen.findByRole("combobox", { name: "Model" });
-    await waitFor(() => expect(model.textContent).toBe("GPT-6.2 Sol"));
+    expect(model.textContent).toBe("GPT-6.2 Sol");
+    await app.user.click(model);
+    expect((await screen.findAllByRole("option")).map((each) => each.textContent)).toEqual(["GPT-6.2 Sol"]);
+    agentIn(app, "agt_scout").model = "gpt-old";
+    cleanup();
+    await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_iris", server });
+    expect((await screen.findByRole("combobox", { name: "Model" })).textContent).toBe("gpt-old");
   });
 });
 

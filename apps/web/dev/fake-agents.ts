@@ -287,6 +287,7 @@ export class FakeAgents {
       defaultModel: "",
       models: [],
     });
+    const provider = FAKE_MODELS.find((model) => model.id === agent.model)?.provider ?? "anthropic";
     return {
       harness: agent.harness.kind,
       environment: agent.harness.environment,
@@ -298,7 +299,10 @@ export class FakeAgents {
           available: true,
           reason: null,
           defaultModel: "claude-haiku-5-5",
-          models: FAKE_MODELS.map((model) => ({ label: model.label, value: model.id })),
+          models: FAKE_MODELS.filter((model) => model.provider === provider).map((model) => ({
+            label: model.label,
+            value: model.id,
+          })),
         },
         remote("claude_code"),
         remote("codex"),
@@ -368,12 +372,7 @@ export class FakeAgents {
       within((scope, params) => (can(scope.role, "manage_agents") ? handler(scope, params) : forbidden()));
 
     return {
-      // Nobody here sets agents up in a workspace with another provider's key.
-      listModels: () =>
-        reply(200, {
-          models: FAKE_MODELS.filter((model) => model.provider === "anthropic"),
-          defaultModel: "claude-haiku-5-5",
-        }),
+      listModels: () => reply(200, { models: FAKE_MODELS, defaultModel: "claude-haiku-5-5" }),
 
       getTeam: within((scope) => {
         const agents = this.host

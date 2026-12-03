@@ -17,20 +17,17 @@ export function Harness({ agent, workspaceId, rights }: Props) {
   const t = useMessages("agents");
   const args = { workspaceId, agentId: agent.id };
   const runtime = useApiQuery("getAgentRuntime", args);
-  const models = useApiQuery("listModels", {});
   let body: ReactNode;
-  if (runtime.isPending || models.isPending) body = <PartLoading />;
-  else if (runtime.isError || models.isError) {
-    const failed = runtime.isError ? runtime : models;
+  if (runtime.isPending) body = <PartLoading />;
+  else if (runtime.isError)
     body = (
-      <PartError title={t("harness.failed")} error={failed.error} onRetry={() => void failed.refetch()} />
+      <PartError title={t("harness.failed")} error={runtime.error} onRetry={() => void runtime.refetch()} />
     );
-  } else
+  else
     body = (
       <Choices
         key={`${runtime.data.harness}:${runtime.data.resolvedModel}`}
         runtime={runtime.data}
-        models={models.data.models}
         agent={agent}
         workspaceId={workspaceId}
         rights={rights}
@@ -43,13 +40,7 @@ export function Harness({ agent, workspaceId, rights }: Props) {
   );
 }
 
-function Choices({
-  runtime,
-  models,
-  agent,
-  workspaceId,
-  rights,
-}: Props & { runtime: AgentHarness; models: { id: string; label: string; available: boolean }[] }) {
+function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: AgentHarness }) {
   const t = useMessages("agents");
   const outcome = useOutcome();
   const args = { workspaceId, agentId: agent.id };
@@ -63,10 +54,9 @@ function Choices({
   const option = (kind: HarnessKind) => runtime.options.find((candidate) => candidate.kind === kind);
   const current = option(runtime.harness);
   const remote = runtime.harness !== "model";
-  // The list leaves out other providers' models for who doesn't set agents up; the agent's own still has its name.
-  const own = models.some((model) => model.id === agent.model)
-    ? undefined
-    : option("model")?.models.find((model) => model.value === agent.model);
+  // What the agent's key runs. The saved model may have stayed behind when the key changed: it still shows.
+  const runs = option("model")?.models ?? [];
+  const stale = !runs.some((model) => model.value === agent.model);
   const send = (body: {
     harness: HarnessKind;
     model?: string;
@@ -143,9 +133,13 @@ function Choices({
             disabled={!rights.editAll || save.isPending}
             onValueChange={(model) => send({ harness: "model", model })}
           >
-            {own !== undefined && <SelectItem value={own.value}>{own.label}</SelectItem>}
-            {models.map((model) => (
-              <SelectItem key={model.id} value={model.id} disabled={!model.available}>
+            {stale && (
+              <SelectItem value={agent.model} disabled>
+                {agent.model}
+              </SelectItem>
+            )}
+            {runs.map((model) => (
+              <SelectItem key={model.value} value={model.value}>
                 {model.label}
               </SelectItem>
             ))}
