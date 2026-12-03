@@ -391,12 +391,16 @@ export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
     case "number":
       return typeof value === "number" ? String(value) : null;
     default:
-      return typeof value === "string" ? value : null;
+      // An empty text is no value, as the server groups it.
+      return typeof value === "string" && value !== "" ? value : null;
   }
 }
 
-/** The value that puts a row in a group (dragging on a board); undefined when the row can't move there. */
-export function valueForGroup(def: BasePropDef, key: string | null): unknown {
+/**
+ * The value that puts a row in a group (dragging on a board); undefined when the row can't move there. Only
+ * the first person decides the group, so moving to a person trades that one and keeps the others.
+ */
+export function valueForGroup(def: BasePropDef, key: string | null, current?: unknown): unknown {
   switch (def.type) {
     case "select":
     case "status":
@@ -406,7 +410,10 @@ export function valueForGroup(def: BasePropDef, key: string | null): unknown {
     case "person": {
       if (key === null) return null;
       const [type, id] = key.split(":");
-      return [{ type: type === "agent" ? "agent" : "person", id }];
+      const others = (Array.isArray(current) ? current.slice(1) : []).filter(
+        (each) => isActor(each) && `${each.type}:${each.id}` !== key,
+      );
+      return [{ type: type === "agent" ? "agent" : "person", id }, ...others];
     }
     default:
       return undefined;
@@ -471,24 +478,41 @@ export function stepCard(
 export const viewName = (view: BaseView, typeName: (type: BaseView["type"]) => string) =>
   view.name.trim() === "" ? typeName(view.type) : view.name;
 
-/** The groups of a view: each key in order (a choice's options first, then "none"), with its rows. */
+export type GroupCount = { key: string | null; count: number };
+/** The rows that came of a group, and how many it has. */
+export type RowGroup = { key: string | null; rows: BaseRow[]; total: number };
+
+/**
+ * The groups of a view: each key in order (a choice's options first, then "none"), with its rows. `counts` is
+ * what the server counted in each, when it sent only the first rows of some.
+ */
 export function groupRows(
   def: BasePropDef,
   rows: readonly BaseRow[],
-): { key: string | null; rows: BaseRow[] }[] {
-  const keys: (string | null)[] =
-    def.type === "select" || def.type === "status"
-      ? [...(def.options ?? []).map((option) => option.id), null]
-      : def.type === "checkbox"
-        ? ["true", "false"]
-        : [...new Set(rows.map((row) => groupKeyOf(def, row)))];
+  counts: readonly GroupCount[] = [],
+): RowGroup[] {
+  const options = def.type === "select" || def.type === "status";
+  const fixed = options
+    ? [...(def.options ?? []).map((option) => option.id), null]
+    : def.type === "checkbox"
+      ? ["true", "false"]
+      : [];
+  const groups = new Map(fixed.map((key): [string | null, RowGroup] => [key, { key, rows: [], total: 0 }]));
   // A value whose option was removed has no group of its own: the row shows under "none", not nowhere.
-  const known = new Set(keys);
-  const keyOf = (row: BaseRow) => {
+  const groupOf = (key: string | null) => groups.get(key) ?? (options ? groups.get(null) : undefined);
+  for (const row of rows) {
     const key = groupKeyOf(def, row);
-    return known.has(key) ? key : null;
-  };
-  return keys.map((key) => ({ key, rows: rows.filter((row) => keyOf(row) === key) }));
+    const group = groupOf(key);
+    if (group === undefined) groups.set(key, { key, rows: [row], total: 0 });
+    else group.rows.push(row);
+  }
+  for (const { key, count } of counts) {
+    // The database keeps the zeros a number was written with: 1.50 is the group 1.5.
+    const group = groupOf(key !== null && isNumeric(def) ? String(Number(key)) : key);
+    if (group !== undefined) group.total += count;
+  }
+  for (const group of groups.values()) group.total = Math.max(group.total, group.rows.length);
+  return [...groups.values()];
 }
 
 /** The properties a board can group by: the ones a card can be dragged across. */

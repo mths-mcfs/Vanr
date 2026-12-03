@@ -1,7 +1,7 @@
 // A board whose cards are moved from the keyboard: within a column, to the one beside it (also an empty
 // one), put back, refused by the server, and on boards where only one of the two can change.
-import { describe, expect, spyOn, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { placeCard, stepCard } from "./model.ts";
@@ -14,15 +14,9 @@ async function openBoard(
   config: BaseViewConfig = { groupBy: { prop: "status" } },
   {
     defs = [],
-    notes = {},
-    type = "board",
+    cells = {},
     languages,
-  }: {
-    defs?: BasePropDef[];
-    notes?: Record<string, string>;
-    type?: "board" | "table";
-    languages?: string[];
-  } = {},
+  }: { defs?: BasePropDef[]; cells?: Record<string, Record<string, unknown>>; languages?: string[] } = {},
 ) {
   const server = newServer();
   const tasks = server.bases.bases[0];
@@ -30,22 +24,14 @@ async function openBoard(
   if (tasks === undefined || first === undefined) throw new Error("no seeded base");
   tasks.table.defs.push(...defs);
   for (const name of ["Fold", "Iron"])
-    server.bases.row(
-      tasks,
-      {
-        [tasks.table.titlePropId]: name,
-        status: "todo",
-        hours: 1,
-        ...(name in notes && { notes: notes[name] }),
-      },
-      ana,
-    );
-  tasks.views.push({ ...first, id: "dbv_board", name: "Mine", type, config });
+    server.bases.row(tasks, { [tasks.table.titlePropId]: name, status: "todo", hours: 1 }, ana);
+  for (const { props } of tasks.rows) Object.assign(props, cells[String(props[tasks.table.titlePropId])]);
+  tasks.views.push({ ...first, id: "dbv_board", name: "Mine", type: "board", config });
   const path = `${W}/bases/${tasks.id}?view=dbv_board`;
   const open = () =>
     renderApp({ path, signedInAs: "usr_ana", server, ...(languages !== undefined && { languages }) });
   const app = await open();
-  await screen.findByRole(type === "board" ? "region" : "table", { name: "Mine" });
+  await screen.findByRole("region", { name: "Mine" });
   const cards = (region: HTMLElement) =>
     within(region)
       .queryAllByRole("listitem")
@@ -233,29 +219,63 @@ describe("a board that can't keep both", () => {
     expect(board.updates()[0]?.props).toBeUndefined();
   });
 
-  test.each(["board", "table"] as const)("an empty text and no text are two groups of a %s", async (type) => {
-    // React names the groups that share an identity, which is also the one a card is dropped on.
-    const errors = spyOn(console, "error");
+  test("an empty text is no value, as the server groups it: one column", async () => {
     const board = await openBoard(
       { groupBy: { prop: "notes" } },
-      { type, defs: [{ id: "notes", name: "Notes", type: "text" }], notes: { Fold: "", Iron: "" } },
+      { defs: [{ id: "notes", name: "Notes", type: "text" }], cells: { Fold: { notes: "" } } },
     );
-    if (type === "board") {
-      await board.keys("Fold", " {ArrowDown} ");
-      await waitFor(() => expect(board.updates()).toMatchObject([{ afterId: board.id("Iron") }]));
-      expect(board.columns()).toEqual([
-        ["Wash", "Dry"],
-        ["Iron", "Fold"],
-      ]);
-    }
-    const said = errors.mock.calls.map((call) => String(call[0]));
-    errors.mockRestore();
-    expect(said.filter((each) => each.includes("same key"))).toEqual([]);
+    expect(board.columns()).toEqual([["Wash", "Dry", "Fold", "Iron"]]);
   });
 
   test("grouped so and sorted, cards stay where they are: nothing to pick them up by", async () => {
     await openBoard({ groupBy: { prop: "hours" }, sorts: [{ prop: "hours", dir: "asc" }] });
     expect(screen.queryByRole("button", { name: /^Reorder/ }) === null).toBe(true);
+  });
+});
+
+test.each(["keyboard", "list"])("moved to a person from the %s, a card keeps its others", async (from) => {
+  const [bruno, scribe] = ["usr_bruno", "usr_scribe"].map((id) => ({ type: "person", id }));
+  const board = await openBoard(
+    { groupBy: { prop: "people" } },
+    {
+      defs: [{ id: "people", name: "People", type: "person" }],
+      cells: { Wash: { people: [ana, scribe] }, Dry: { people: [bruno] } },
+    },
+  );
+  if (from === "keyboard") await board.keys("Wash", " {ArrowRight} ");
+  else await board.app.user.selectOptions(screen.getByLabelText("Move Wash to"), "person:usr_bruno");
+  await waitFor(() => expect(board.updates()).toMatchObject([{ props: { people: [bruno, scribe] } }]));
+});
+
+describe("a card dragged by the pointer", () => {
+  // What a browser's layout answers, and the test's document doesn't.
+  const { elementsFromPoint, getAnimations } = document;
+  beforeEach(() => void Object.assign(document, { getAnimations: () => [] }));
+  afterEach(() => void Object.assign(document, { elementsFromPoint, getAnimations }));
+
+  /** Drags a card to a point over `onto`, a column's name, or over nothing of the board. */
+  async function drag(board: Awaited<ReturnType<typeof openBoard>>, name: string, onto: string | null) {
+    const pointer = { button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
+    const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
+    document.elementsFromPoint = () => (onto === null ? [] : [screen.getByRole("region", { name: onto })]);
+    const card = screen.getByRole("button", { name }).closest("li") as HTMLElement;
+    await act(async () => void fireEvent.pointerDown(card, at(5, 5)));
+    for (const y of [20, 60]) await act(async () => void fireEvent.pointerMove(document, at(50, y)));
+    await act(() => Bun.sleep(50));
+    const during = board.columns();
+    await act(async () => void fireEvent.pointerUp(document, at(50, 60)));
+    await act(() => Bun.sleep(50));
+    return during;
+  }
+
+  test("let go over a column, it goes there; anywhere else, it is back and nothing is saved", async () => {
+    const board = await openBoard();
+    const before = board.columns();
+    expect(await drag(board, "Iron", null)).toEqual(before);
+    expect(board.columns()).toEqual(before);
+    expect(board.updates()).toEqual([]);
+    expect((await drag(board, "Iron", "Doing"))[1]).toEqual(["Iron"]);
+    await waitFor(() => expect(board.updates()).toMatchObject([{ props: { status: "doing" } }]));
   });
 });
 

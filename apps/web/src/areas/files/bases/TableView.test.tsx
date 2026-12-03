@@ -36,7 +36,7 @@ afterAll(() => {
 });
 
 /** Tasks with `count` rows ("Row 0"…), opened on its grid. */
-async function openGrid(count: number, config: BaseViewConfig = {}) {
+async function openGrid(count: number, config: BaseViewConfig = {}, todo = (n: number) => n % 2 === 0) {
   const server = newServer();
   const tasks = server.bases.bases[0];
   const view = tasks?.views[0];
@@ -46,7 +46,7 @@ async function openGrid(count: number, config: BaseViewConfig = {}) {
   for (let n = 0; n < count; n++)
     server.bases.row(
       tasks,
-      { [tasks.table.titlePropId]: `Row ${n}`, status: n % 2 === 0 ? "todo" : "done", hours: n },
+      { [tasks.table.titlePropId]: `Row ${n}`, status: todo(n) ? "todo" : "done", hours: n },
       ana,
     );
   const path = `/workspace/workspace_birchwood/bases/${tasks.id}`;
@@ -141,5 +141,17 @@ describe("a long grid", () => {
     await waitFor(() => expect(groups()).toEqual(["To do", "Done"]));
     expect(typing.isConnected && typing.value === "Row 2!").toBe(true);
     expect(mounted()).toBeLessThan(80);
+  });
+
+  test("a group the server cut short says its real size, and the lines after it keep their real place", async () => {
+    const { grid, scroll, title } = await openGrid(200, { groupBy: { prop: "status" } }, (n) => n < 160);
+    const head = (name: string) => within(grid).queryByRole("heading", { name });
+    expect(head("To do 160")).not.toBeNull();
+    expect(grid.getAttribute("aria-rowcount")).toBe("205");
+    await scroll(100 * (ROW + 2));
+    await waitFor(() => expect(head("Done 40")).not.toBeNull());
+    // After the header, To do with its 160 rows (100 came) and Doing, which is empty.
+    expect(title(99)?.closest("tr")?.getAttribute("aria-rowindex")).toBe("102");
+    expect(head("Done 40")?.closest("tr")?.getAttribute("aria-rowindex")).toBe("164");
   });
 });

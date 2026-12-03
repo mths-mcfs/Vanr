@@ -302,6 +302,18 @@ export class FakeBases {
     return { ...row.props, ...this.computed(base, row), ...Object.fromEntries(own) };
   }
 
+  private grouped(base: FakeBase, rows: FakeRow[], prop: string): Map<string | null, FakeRow[]> {
+    const groups = new Map<string | null, FakeRow[]>();
+    for (const row of rows) {
+      const cell = this.cells(base, row)[prop];
+      const value = Array.isArray(cell) ? cell.map((each: T.ActorRef) => `${each.type}:${each.id}`)[0] : cell;
+      const none = value === undefined || value === null || value === "";
+      const key = none ? null : (daysOf(value)?.[0] ?? String(value));
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    return groups;
+  }
+
   /** The rows a query or a chart keeps. */
   private kept(base: FakeBase, params: Record<string, unknown>): FakeRow[] {
     const search = text(params.search)?.toLowerCase();
@@ -392,13 +404,17 @@ export class FakeBases {
       }),
       createBaseTableQuery: inBase((base, params) => {
         const rows = this.kept(base, params);
+        const by = (params.groupBy as { prop: string } | null | undefined)?.prop;
+        const groups = by === undefined ? undefined : [...this.grouped(base, rows, by)];
         const from = Number(params.cursor ?? 0);
         const to = from + (typeof params.limit === "number" ? params.limit : 200);
-        const page = rows.slice(from, to);
+        // A grouped answer is one page, with the first rows of each group.
+        const page = groups?.flatMap(([, each]) => each.slice(0, 100)) ?? rows.slice(from, to);
         return reply(200, {
           rows: page.map((row) => this.shown(base, row)),
           total: rows.length,
-          nextCursor: rows.length > to ? String(to) : null,
+          nextCursor: groups === undefined && rows.length > to ? String(to) : null,
+          ...(groups && { groups: groups.map(([key, each]) => ({ key, count: each.length })) }),
           linked: this.linked(page, base),
         });
       }),
@@ -418,17 +434,8 @@ export class FakeBases {
           if (params.agg === "avg") return sum / values.length;
           return params.agg === "min" ? Math.min(...values) : Math.max(...values);
         };
-        const groups = new Map<string | null, FakeRow[]>();
-        if (typeof params.x !== "string") groups.set(null, rows);
-        else
-          for (const row of rows) {
-            const cell = this.cells(base, row)[params.x];
-            const value = Array.isArray(cell)
-              ? cell.map((each: T.ActorRef) => `${each.type}:${each.id}`)[0]
-              : cell;
-            const key = value === undefined || value === null ? null : (daysOf(value)?.[0] ?? String(value));
-            groups.set(key, [...(groups.get(key) ?? []), row]);
-          }
+        const groups =
+          typeof params.x === "string" ? this.grouped(base, rows, params.x) : new Map([[null, rows]]);
         return reply(200, {
           groups: [...groups].map(([key, each]) => {
             const value = total(each);

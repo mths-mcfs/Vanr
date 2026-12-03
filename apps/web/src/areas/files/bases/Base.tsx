@@ -325,12 +325,14 @@ function Loaded({
     });
   };
 
+  const first = rows.data?.pages[0];
   const viewProps: ViewProps = {
     workspaceId,
     table,
     view,
     rows: all,
-    total: Math.max(rows.data?.pages[0]?.total ?? 0, all.length),
+    total: Math.max(first?.total ?? 0, all.length),
+    counts: first !== undefined && first.total > all.length ? first.groups : undefined,
     context,
     relationTargets: base.relationTargets,
     onOpen: (row) => open({ view: view.id, row: row.id }),

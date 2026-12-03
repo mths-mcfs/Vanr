@@ -356,6 +356,17 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
   }
   await expect(cards("Waiting")).toHaveText(["Proof"]);
 
+  // Let go on the page's title, away from every column, a card is back too, and nothing is sent.
+  const writes: string[] = [];
+  page.on("request", (request) => request.method() === "PATCH" && writes.push(request.url()));
+  await page.getByRole("button", { name: "Order", exact: true }).hover();
+  await page.mouse.down();
+  await page.getByRole("button", { name: "Cool", exact: true }).hover();
+  await page.getByRole("heading", { level: 1 }).hover();
+  await page.mouse.up();
+  await expect(cards("Ready")).toHaveText(["Mix", "Cool", "Bake", "Order"]);
+  expect(writes).toEqual([]);
+
   const grip = (title: string) => page.getByRole("button", { name: t("files", "board.grip", { title }) });
   const putDown = async (title: string, keys: string[]) => {
     await grip(title).focus();

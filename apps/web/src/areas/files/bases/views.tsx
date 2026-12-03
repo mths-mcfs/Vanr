@@ -22,6 +22,7 @@ import {
   type CellContext,
   cellText,
   columnWidth,
+  type GroupCount,
   groupable,
   groupRows,
   isComputed,
@@ -29,6 +30,7 @@ import {
   type Move,
   optionColor,
   optionName,
+  type RowGroup,
   titleOf,
   valueForGroup,
   viewColumns,
@@ -41,6 +43,8 @@ export type ViewProps = {
   rows: BaseRow[];
   /** How many rows the view has, also the ones not loaded yet. */
   total: number;
+  /** How many rows each group has, when the server sent only the first of them. */
+  counts: readonly GroupCount[] | undefined;
   context: CellContext;
   relationTargets: readonly BaseRelationTarget[];
   onOpen: (row: BaseRow) => void;
@@ -53,27 +57,28 @@ export type ViewProps = {
   name: string;
 };
 
-export type Group = {
-  key: string | null;
+export type Group = RowGroup & {
   label: string;
-  rows: BaseRow[];
   color: string | undefined;
   newProps: Record<string, unknown> | undefined;
 };
 
-/** A group among the others: no value and an empty text are two groups. */
+/** A group among the others: no value is not the text "none". */
 export const groupId = (group: Group) => JSON.stringify(group.key);
 
 /** The view's groups, or one group of every row when it has none. */
-export function useGroups(props: ViewProps): {
+function groupsOf(
+  props: Pick<ViewProps, "table" | "view" | "rows" | "counts" | "context">,
+  t: ReturnType<typeof useMessages<"files">>,
+): {
   def: BasePropDef | undefined;
   groups: Group[];
   every: Group[];
 } {
-  const t = useMessages("files");
   const def = props.table.defs.find((each) => each.id === props.view.config.groupBy?.prop);
   if (def === undefined) {
-    const all = [{ key: null, label: "", rows: props.rows, color: undefined, newProps: undefined }];
+    const { rows } = props;
+    const all = [{ key: null, label: "", rows, total: rows.length, color: undefined, newProps: undefined }];
     return { def, groups: all, every: all };
   }
   const label = (key: string | null, rows: BaseRow[]) => {
@@ -83,7 +88,7 @@ export function useGroups(props: ViewProps): {
     const sample = rows[0];
     return sample === undefined ? key : cellText(def, sample, props.context);
   };
-  const every = groupRows(def, props.rows).map((group) => {
+  const every = groupRows(def, props.rows, props.counts).map((group) => {
     const value = groupable(def) ? valueForGroup(def, group.key) : undefined;
     return {
       ...group,
@@ -101,13 +106,22 @@ export function useGroups(props: ViewProps): {
   return { def, groups, every };
 }
 
+/** The same, kept while the rows are: a grid asks for them on every turn of the wheel. */
+export function useGroups({ table, view, rows, counts, context }: ViewProps) {
+  const t = useMessages("files");
+  return useMemo(
+    () => groupsOf({ table, view, rows, counts, context }, t),
+    [table, view, rows, counts, context, t],
+  );
+}
+
 /** A group's heading: its name, how many rows, and a new row that starts in it. */
 function GroupHead({ group, onNewRow }: { group: Group; onNewRow: ViewProps["onNewRow"] }) {
   const t = useMessages("files");
   return (
     <div className="bases__group-head" data-color={group.color}>
       <h3 className="bases__column-title">
-        {group.label} <span className="files__meta">{group.rows.length}</span>
+        {group.label} <span className="files__meta">{group.total}</span>
       </h3>
       <Button
         size="sm"
@@ -194,7 +208,8 @@ const OVERSCAN = 8;
 /** What scrolls a base: the page itself. */
 const scroller = () => document.getElementById("content");
 
-type Line = { key: string; group: Group; row: BaseRow | null };
+/** A line of the grid, and its place among all the view's lines, the ones not loaded included. */
+type Line = { key: string; group: Group; row: BaseRow | null; at: number };
 
 /**
  * The lines of the grid that are mounted: the ones near the screen, and the one being edited (with its
@@ -252,20 +267,28 @@ export function TableView(props: ViewProps) {
   );
   const table = useTable({ features, columns, data: rows, getRowId: (row) => row.id, meta: props });
   const { def: grouped, groups } = useGroups(props);
-  const lines = groups.flatMap((group): Line[] => [
-    ...(grouped === undefined ? [] : [{ key: `group:${groupId(group)}`, group, row: null }]),
-    ...group.rows.map((row) => ({ key: row.id, group, row })),
-  ]);
+  const { lines, count } = useMemo(() => {
+    const lines: Line[] = [];
+    let at = 2; // The header is the first.
+    for (const group of groups) {
+      if (grouped !== undefined) lines.push({ key: `group:${groupId(group)}`, group, row: null, at: at++ });
+      for (const [index, row] of group.rows.entries())
+        lines.push({ key: row.id, group, row, at: at + index });
+      at += group.total;
+    }
+    // Also the groups and rows the server only counted.
+    return { lines, count: Math.max(at - 1, 1 + props.total + (props.counts?.length ?? 0)) };
+  }, [grouped, groups, props.total, props.counts]);
   const { head, mounted, skipped, measure, focused } = useMountedLines(lines);
 
   const line = (index: number) => {
-    const { key, group, row } = lines[index] as Line;
+    const { key, group, row, at } = lines[index] as Line;
     return (
       <tr
         key={key}
         ref={measure}
         data-index={index}
-        aria-rowindex={index + 2}
+        aria-rowindex={at}
         onFocus={() => {
           focused.current = key;
         }}
@@ -306,8 +329,6 @@ export function TableView(props: ViewProps) {
   }
   if (next < lines.length) bodies.at(-1)?.children.push(gap(next, lines.length));
 
-  // The header, the groups' own lines, and every row of the view, loaded or not.
-  const count = 1 + (lines.length - rows.length) + props.total;
   return (
     <div className="bases__scroll">
       <table className="bases__grid" aria-label={props.name} aria-rowcount={count}>

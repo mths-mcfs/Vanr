@@ -15,7 +15,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import type { BasePropDef, BaseRow, BaseTable } from "@vanr/contract";
 import { FUNCTION_NAMES } from "@vanr/engine/formula/functions";
-import { FormulaSyntaxError, type Span, tokenize } from "@vanr/engine/formula/syntax";
+import { FORMULA_LIMITS, FormulaSyntaxError, type Span, tokenize } from "@vanr/engine/formula/syntax";
 import { Field, useFieldControl } from "@vanr/ui";
 import { type RefObject, useDeferredValue, useEffect, useId, useMemo, useRef } from "react";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
@@ -38,6 +38,7 @@ export const FORMULA_THEME = {
     padding: "0",
     caretColor: "var(--vr-fg)",
   },
+  ".cm-content ::selection": { backgroundColor: "var(--vr-accent)", color: "var(--vr-on-accent)" },
   ".cm-line": { padding: "0" },
   ".cm-lintRange-error": {
     backgroundImage: "none",
@@ -72,6 +73,8 @@ export const FORMULA_THEME = {
   ".cm-tooltip-autocomplete ul li[aria-selected]": {
     background: "var(--vr-bg-active)",
     color: "var(--vr-fg)",
+    outline: "var(--vr-ring) solid var(--vr-focus)",
+    outlineOffset: "calc(-1 * var(--vr-ring))",
   },
   ".cm-completionDetail": {
     color: "var(--vr-fg-muted)",
@@ -129,6 +132,17 @@ function restOfRef(after: string, quote: string): number {
   return /^\s*\)/.exec(after)?.[0].length ?? 0;
 }
 
+/** Writes a completion over what was there, and leaves the cursor `past` characters after it. */
+const write = (view: EditorView, from: number, to: number, insert: string, past = 0) =>
+  view.dispatch({
+    changes: { from, to, insert },
+    selection: { anchor: from + insert.length + past },
+    userEvent: "input.complete",
+  });
+
+/** How much of a name is written after a cursor in the middle of it. */
+const restOfWord = (after: string) => /^[\p{L}\p{N}_]*/u.exec(after)?.[0].length ?? 0;
+
 /** What completes at the cursor: the properties inside `prop("…")`, and them and the functions elsewhere. */
 export function completeFormula(
   context: CompletionContext,
@@ -152,13 +166,8 @@ export function completeFormula(
         // The text may have changed since it was asked: only the editor's own is read here.
         const doc = view.state.doc.toString();
         const start = inText ? doc.lastIndexOf("prop", from - 1) : from;
-        const end = inText ? to + restOfRef(doc.slice(to), doc[from - 1] ?? "") : to;
-        const insert = propRef(name);
-        view.dispatch({
-          changes: { from: start, to: end, insert },
-          selection: { anchor: start + insert.length },
-          userEvent: "input.complete",
-        });
+        const end = to + (inText ? restOfRef(doc.slice(to), doc[from - 1] ?? "") : restOfWord(doc.slice(to)));
+        write(view, start, end, propRef(name));
       },
     }),
   );
@@ -168,7 +177,18 @@ export function completeFormula(
   if (word === null && !context.explicit) return null;
   const from = word?.from ?? pos;
   const functions = FUNCTION_NAMES.map(
-    (name): Completion => ({ label: name, detail: labels.function, type: "function", apply: `${name}(` }),
+    (name): Completion => ({
+      label: name,
+      detail: labels.function,
+      type: "function",
+      apply: (view, _completion, from, to) => {
+        // A call that is already open keeps its parenthesis, and the cursor goes inside it.
+        const after = view.state.sliceDoc(to);
+        const word = restOfWord(after);
+        const open = /^\s*\(/.exec(after.slice(word))?.[0] ?? "";
+        write(view, from, to + word, open === "" ? `${name}(` : name, open.length);
+      },
+    }),
   );
   // After a dot only a function can come: `x.round()`.
   const dotted = /\.\s*$/.test(before.slice(0, from));
@@ -204,6 +224,11 @@ function FormulaText({
           history(),
           keymap.of([...defaultKeymap, ...historyKeymap]),
           autocompletion({ override: [(context) => latest.current.complete(context)], icons: false }),
+          // No longer than the engine takes; a formula that already is can still be cut.
+          EditorState.changeFilter.of(
+            ({ newDoc, startState }) =>
+              newDoc.length <= Math.max(FORMULA_LIMITS.maxLength, startState.doc.length),
+          ),
           EditorView.lineWrapping,
           EditorView.theme(FORMULA_THEME),
           EditorView.contentAttributes.of({

@@ -6,7 +6,8 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { BasePropDef } from "@vanr/contract";
-import { readStyles } from "../../../../../../packages/ui/test/tokens.ts";
+import { FORMULA_LIMITS } from "@vanr/engine/formula/syntax";
+import { accentPalettes, contrast, readStyles } from "../../../../../../packages/ui/test/tokens.ts";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { formulaView, writeFormula } from "../../../../test/formula.ts";
 import { completeFormula, diagnosticsOf, FORMULA_THEME } from "./FormulaEditor.tsx";
@@ -51,6 +52,13 @@ describe("completion", () => {
     expect(names("ro|")).toEqual(expect.arrayContaining(["Hours", 'The "big" one', "round", "if"]));
     expect(taken("ro|", "round")).toBe("round(|");
     expect(taken("1 + Ho|", "Hours")).toBe('1 + prop("Hours")|');
+    expect(taken("1 + Ho|urs", "Hours")).toBe('1 + prop("Hours")|');
+  });
+
+  test("a function taken in a call that is open keeps its parenthesis", () => {
+    expect(taken("rou|(2.5)", "round")).toBe("round(|2.5)");
+    expect(taken("ro|u (2.5)", "round")).toBe("round (|2.5)");
+    expect(taken("rou| + (2)", "round")).toBe("round(| + (2)");
   });
 
   test('inside prop("…") only the properties, and the reference is written whole', () => {
@@ -164,6 +172,16 @@ describe("in the property's dialog", () => {
     );
   });
 
+  test("a formula is no longer than the engine takes", async () => {
+    const { formula } = await openFormula();
+    const view = formulaView(formula);
+    await writeFormula(formula, "1".repeat(FORMULA_LIMITS.maxLength));
+    act(() => view.dispatch({ changes: { from: 0, insert: "2" } }));
+    expect(view.state.doc.length).toBe(FORMULA_LIMITS.maxLength);
+    act(() => view.dispatch({ changes: { from: 0, to: 1 } }));
+    expect(view.state.doc.length).toBe(FORMULA_LIMITS.maxLength - 1);
+  });
+
   test("Escape closes the completions first, and the dialog after", async () => {
     const { app, formula } = await openFormula();
     const view = formulaView(formula);
@@ -177,6 +195,31 @@ describe("in the property's dialog", () => {
     await app.user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
   });
+});
+
+test("what is selected, in the text and in the list, stands out in every accent and theme", () => {
+  const text = FORMULA_THEME[".cm-content ::selection"];
+  const option = FORMULA_THEME[".cm-tooltip-autocomplete ul li[aria-selected]"];
+  const pairs: [string, string, number][] = [
+    [text.backgroundColor, "var(--vr-bg-raised)", 3],
+    [text.backgroundColor, FORMULA_THEME[".cm-lintRange-error"].backgroundColor, 3],
+    [text.color, text.backgroundColor, 4.5],
+    [option.outline, option.background, 3],
+    [option.outline, FORMULA_THEME[".cm-tooltip"].backgroundColor, 3],
+    [option.color, option.background, 4.5],
+    [FORMULA_THEME[".cm-completionDetail"].color, option.background, 4.5],
+  ];
+  const token = (value: string) =>
+    value
+      .match(/--vr-[a-z-]+/g)
+      ?.at(-1)
+      ?.slice("--vr-".length) ?? "";
+  for (const [accent, tokens] of accentPalettes(readStyles("tokens.css")))
+    for (const theme of ["light", "dark"] as const)
+      for (const [a, b, least] of pairs) {
+        const [first = "", second = ""] = [a, b].map((each) => tokens.get(token(each))?.[theme]);
+        expect([accent, theme, a, b, contrast(first, second) >= least]).toEqual([accent, theme, a, b, true]);
+      }
 });
 
 test("the sheet CodeMirror gets names only tokens", () => {

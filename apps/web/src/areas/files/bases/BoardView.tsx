@@ -25,6 +25,7 @@ import {
   moveBetween,
   type Places,
   placeCard,
+  rawCell,
   stepCard,
   titleOf,
   valueForGroup,
@@ -179,7 +180,7 @@ function Board({
     if (row === undefined || group === undefined || (!crossed && (!within || saved[from]?.[index] === id)))
       return setMoving(null);
     props.onMove(row, {
-      ...(crossed && { props: { [def.id]: valueForGroup(def, group.key) } }),
+      ...(crossed && { props: { [def.id]: valueForGroup(def, group.key, rawCell(def, row)) } }),
       ...(within && moveBetween(rows.get(ids[index - 1] ?? ""), rows.get(ids[index + 1] ?? ""))),
     });
     // The saved order reaches the screen in a timer of its own: the moved one holds until then.
@@ -235,12 +236,13 @@ function Board({
 
   // ---------- Pointer ----------
 
-  /** The place under the pointer: a column, and how many of its other cards have their middle above. */
-  const under = (id: string, target: string | number | undefined, y: number) => {
-    const from = places.findIndex((ids) => ids.includes(id));
-    const over = groups.findIndex((group) => columnId(group) === target);
-    const column = over < 0 ? from : over;
-    if (column === from && !within) return places;
+  // The place under the pointer: a column that takes the card, and how many of its other cards have their
+  // middle above. Anywhere else there is none, and the card is where it was.
+  const under = (id: string, { x, y }: { x: number; y: number }) => {
+    const hit = document.elementsFromPoint(x, y).find((each) => each.parentElement === board.current);
+    const column = hit === undefined ? -1 : [...(board.current?.children ?? [])].indexOf(hit);
+    const home = saved.findIndex((ids) => ids.includes(id));
+    if (column < 0 || (column !== home && !across) || (column === home && !within)) return saved;
     const above = (places[column] ?? []).filter((each) => {
       if (each === id) return false;
       const box = board.current?.querySelector(`[data-card="${CSS.escape(each)}"]`)?.getBoundingClientRect();
@@ -248,9 +250,9 @@ function Board({
     });
     return placeCard(places, id, column, above.length);
   };
-  const follow = ({ source, target }: DragMoveEvent["operation"], y: number) => {
+  const follow = ({ source }: DragMoveEvent["operation"], at: { x: number; y: number }) => {
     if (typeof source?.id !== "string") return null;
-    const next = under(source.id, target?.id, y);
+    const next = under(source.id, at);
     if (next !== places) setMoving(next);
     return { id: source.id, next };
   };
@@ -291,7 +293,7 @@ function Board({
             value={group.key ?? ""}
             onChange={(event) => {
               const key = event.target.value === "" ? null : event.target.value;
-              const value = valueForGroup(def, key);
+              const value = valueForGroup(def, key, rawCell(def, row));
               if (value !== undefined && groupKeyOf(def, row) !== key) props.onSave(row, def.id, value);
             }}
           >
@@ -319,10 +321,10 @@ function Board({
         sensors={SENSORS}
         plugins={PLUGINS}
         onDragStart={() => setMoving(saved)}
-        onDragMove={({ operation, to }) => void follow(operation, to?.y ?? operation.position.current.y)}
-        onDragOver={({ operation }) => void follow(operation, operation.position.current.y)}
+        onDragMove={({ operation, to }) => void follow(operation, to ?? operation.position.current)}
+        onDragOver={({ operation }) => void follow(operation, operation.position.current)}
         onDragEnd={({ operation, canceled }) => {
-          const last = canceled ? null : follow(operation, operation.position.current.y);
+          const last = canceled ? null : follow(operation, operation.position.current);
           if (last === null) setMoving(null);
           else putDown(last.id, last.next);
         }}
