@@ -424,8 +424,6 @@ describe("the home of a workspace", () => {
     within(await screen.findByRole("list", { name: "Where things stand" }))
       .getAllByRole("listitem")
       .map((card) => card.textContent);
-  const approvals = () => screen.getByRole("region", { name: "Pending approvals" });
-  const activity = () => screen.getByRole("region", { name: "Recent activity" });
   /** A server whose overview answers what `change` makes of it. */
   const withOverview = (change: (overview: Record<string, unknown>) => Record<string, unknown>) => {
     const server = newServer();
@@ -488,236 +486,43 @@ describe("the home of a workspace", () => {
     expect(calls(app, "getUsage")).toBe(0);
   });
 
-  test("only the requests this person decides are listed, not the ones they may read", async () => {
-    const app = await open(HOME, { signedInAs: "usr_iris" });
-    await within(await screen.findByRole("main")).findByText("Nothing is waiting for your approval.");
-    expect(screen.queryByRole("article") === null).toBe(true);
-    // The server did answer some.
-    const answered = await app.runtime.api.client.api.listApprovals({
-      workspaceId: "workspace_birchwood",
-      query: { status: "pending" },
-    });
-    expect(answered.map((approval) => approval.decidable)).toEqual([false, false]);
+  test("a budget nobody has spent from yet has no card", async () => {
+    await open(HOME, { server: withOverview((overview) => ({ ...overview, budgetSpentPct: 0 })) });
+    expect((await cards()).map((card) => card?.slice(0, 7))).toEqual(["Waiting", "Running"]);
   });
 
-  /** Both of the fake server's requests are Ana's to decide; the invoices run out first. */
-  const openTwoRequests = async (agents = 3) => {
-    const server = withOverview((overview) => ({
-      ...overview,
-      agents,
-      myApprovalQueue: server.control.approvals.filter(({ approval }) => approval.status === "pending")
-        .length,
-    }));
-    for (const { approval } of server.control.approvals) approval.agentId = "agt_scout";
-    const app = await open(HOME, { server });
-    const listed = () => within(approvals()).getAllByRole("article");
-    await waitFor(() => expect(listed()).toHaveLength(2));
-    /** Presses what approves in the card at a place of the list, whichever request that is by now. */
-    const pressAt = async (place: number) => {
-      const button = within(listed()[place] as HTMLElement).queryByRole("button", { name: /^(Let it|Send)/ });
-      if (button !== null) await app.user.click(button);
+  test("the decisions card has the amber dot and the way to the approvals only while some wait", async () => {
+    let myApprovalQueue = 1;
+    const app = await open(HOME, { server: withOverview((overview) => ({ ...overview, myApprovalQueue })) });
+    const card = async () => {
+      const label = await screen.findByText("Waiting for your decision");
+      return label.closest("li") as HTMLElement;
     };
-    const names = () => listed().map((card) => card.getAttribute("aria-label"));
-    return { app, server, names, pressAt, first: listed()[0] as HTMLElement };
-  };
-  const BOTH = ["Email the October invoices", "Post in #print-queue"];
-
-  test("an approved request stays in its place with its receipt and Undo, and leaves the count", async () => {
-    const { app, names, pressAt, first } = await openTwoRequests();
-    expect(names()).toEqual(BOTH);
-    await pressAt(0);
-    const receipt = await within(first).findByRole("region", { name: "What the agent changed" });
-    expect(within(receipt).getByRole("button", { name: "Undo" })).toBeDefined();
-    expect(names()).toEqual(BOTH);
-    // Decided ones never take a pending one's place among those the server answers.
-    const unfiltered = (call: (typeof app.server.calls)[number]) => call.params.status !== "pending";
-    expect(app.server.calls.filter((call) => call.method === "listApprovals").some(unfiltered)).toBe(false);
-    await waitFor(async () => expect((await cards())[1]).toContain("1 request"));
-    expect(within(sidebar()).getByRole("link", { name: "Approvals, 1 waiting" })).toBeDefined();
-    expect(document.activeElement?.textContent).toBe("Pending approvals");
-  });
-
-  test("a decided request goes with the right to read it, and what is pending stays", async () => {
-    const { server, names, pressAt, first } = await openTwoRequests();
-    const receipt = { name: "What the agent changed" };
-    await pressAt(0);
-    await within(first).findByRole("region", receipt);
-    await act(async () => server.dropFromChannel("usr_ana", "ch_print"));
-    await waitFor(() => expect(names()).toEqual(["Post in #print-queue"]));
-    await pressAt(0);
-    await within(approvals()).findByRole("region", receipt);
-    server.force("getApproval", { kind: "error", status: 404, code: "not_found" });
-    const resolved = { type: "approval.resolved", approvalId: "apr_post" };
-    await act(async () => server.emit("workspace_birchwood", resolved));
-    await within(approvals()).findByText("Nothing is waiting for your approval.");
-  });
-
-  test("a double-click on an approval decides only that request", async () => {
-    const { app, server, pressAt } = await openTwoRequests();
-    await pressAt(0);
-    await waitFor(async () => expect((await cards())[1]).toContain("1 request"));
-    await pressAt(0);
-    expect(calls(app, "approveApproval")).toBe(1);
-    const other = server.control.approvals.find(({ approval }) => approval.id === "apr_post");
-    expect(other?.approval.status).toBe("pending");
-  });
-
-  test("the last request decided keeps its receipt in a workspace whose agents are all archived", async () => {
-    const { names, pressAt } = await openTwoRequests(0);
-    await pressAt(0);
-    await pressAt(1);
-    await waitFor(async () => expect((await cards())[1]).toContain("0 requests"));
-    expect(names()).toEqual(BOTH);
-  });
-
-  test("a decision someone else took first is said, even when the list is read before the answer", async () => {
-    const { app, server, pressAt, first } = await openTwoRequests();
-    const stored = server.control.approvals.find(({ approval }) => approval.id === "apr_invoices");
-    if (stored === undefined) throw new Error("the fake server has no invoices request");
-    stored.approval.status = "rejected";
-    const answer = server.delay("approveApproval");
-    await pressAt(0);
+    const dot = async () => (await card()).querySelector(".side__decision") !== null;
+    const link = within(await card()).getByRole("link", { name: "See approvals" });
+    expect([await dot(), link.getAttribute("href")]).toEqual([true, `${HOME}/approvals`]);
+    myApprovalQueue = 0;
     await act(async () =>
-      server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
+      app.server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
     );
-    await waitFor(() => expect(first.dataset.status).toBe("rejected"));
-    await act(async () => answer.release());
-    expect(await screen.findByText("Someone already decided this request.")).toBeDefined();
-    expect(calls(app, "approveApproval")).toBe(1);
+    await within(await card()).findByText("Nothing to decide");
+    expect([await dot(), within(await card()).queryByRole("link") === null]).toEqual([false, true]);
   });
 
-  test("so it is to an admin who decided for an owner who left, once the request is no longer theirs to read", async () => {
-    const { app, server, names, pressAt } = await openTwoRequests();
-    const stored = server.control.approvals.find(({ approval }) => approval.id === "apr_invoices");
-    const scout = server.agents.find((agent) => agent.id === "agt_scout");
-    const [general] = server.state.channels;
-    if (stored === undefined || scout === undefined || general === undefined) throw new Error("not seeded");
-    scout.ownerUserId = stored.approval.ownerUserId = "usr_left";
-    server.state.channels.push({ ...general, id: "ch_secret", visibility: "private", memberIds: [] });
-    stored.approval.channelId = "ch_secret";
-    stored.approval.status = "rejected";
-    const answer = server.delay("approveApproval");
-    await pressAt(0);
-    // Another request's decision, still on its way at the end, does not keep this one's card.
-    const other = server.hold("approveApproval");
-    await pressAt(1);
-    await act(async () =>
-      server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
-    );
-    await waitFor(() => expect(names()).toEqual(["Post in #print-queue"]));
-    // Whatever leaves the page with it has left before the answer comes.
-    await app.advance(0);
-    await act(async () => answer.release());
-    expect(await screen.findByText("Someone already decided this request.")).toBeDefined();
-    await waitFor(() => expect(app.container.querySelectorAll(".home__approvals > li")).toHaveLength(1));
-    await act(async () => other.release());
-  });
-
-  test("a long queue shows five requests and how many more there are", async () => {
-    const server = newServer();
-    const [first] = server.control.approvals;
-    if (first === undefined) throw new Error("the fake server has no approval");
-    server.control.approvals = Array.from({ length: 7 }, (_, index) => ({
-      ...first,
-      approval: { ...first.approval, id: `apr_${index}` },
-    }));
-    await open(HOME, { server });
-    await waitFor(() => expect(within(approvals()).getAllByRole("article")).toHaveLength(5));
-    expect(within(approvals()).getByRole("link", { name: "2 more approvals" }).getAttribute("href")).toBe(
-      `${HOME}/approvals`,
-    );
-  });
-
-  test("the latest runs are listed, and one opens in the run panel", async () => {
-    const app = await open();
-    const rows = await within(await screen.findByRole("region", { name: "Recent activity" })).findAllByRole(
-      "button",
-    );
-    expect(rows.map((row) => row.textContent)).toEqual([
-      expect.stringContaining("Scout Summarized the print queueDone"),
-      expect.stringContaining("Scout Checked the paper stockFailed"),
-    ]);
-    expect(app.server.calls.find((call) => call.method === "listRuns")?.params.limit).toBe("8");
-    await app.user.click(rows[0] as HTMLElement);
-    expect(await screen.findByRole("dialog", { name: "Run" })).toBeDefined();
-    expect(app.server.calls.find((call) => call.method === "getRun")?.params.runId).toBe("run_scout_1");
-  });
-
-  test("losing a channel drops what its runs were asked for at once", async () => {
-    const app = await open();
-    await within(activity()).findByText(/Summarized the print queue/);
-    await waitFor(() => expect(app.server.openSockets()[0]?.channels).toContain("ch_general"));
-    const late = app.server.delay("listRuns");
-    await act(async () => app.server.dropFromChannel("usr_ana", "ch_general"));
-    await waitFor(() =>
-      expect(within(activity()).queryByText(/Summarized the print queue/) === null).toBe(true),
-    );
-    await act(async () => late.release());
-  });
-
-  test("losing a private channel only a run is in drops its text, and a read on its way can't bring it back", async () => {
-    const server = newServer();
-    const [run] = server.agentWork.runs;
-    if (run === undefined) throw new Error("the fake server has no run");
-    run.channelId = "ch_private";
-    const app = await open(HOME, { server });
-    await within(activity()).findByText(/Summarized the print queue/);
-    await waitFor(() => expect(server.openSockets()[0]?.channels).toContain("ch_private"));
-    const late = server.delay("listRuns");
-    const before = calls(app, "listRuns");
-    const ended = { type: "run.stopped", agentId: run.agentId, runId: run.id };
-    await act(async () => server.emit("workspace_birchwood", ended));
-    await waitFor(() => expect(calls(app, "listRuns")).toBe(before + 1));
-    server.agentWork.runs = server.agentWork.runs.filter((candidate) => candidate !== run);
-    await act(async () => server.dropFromChannel("usr_ana", "ch_private"));
-    const gone = () => expect(screen.queryByText(/Summarized the print queue/) === null).toBe(true);
-    await waitFor(gone);
-    await act(async () => late.release());
-    await within(activity()).findByText(/Checked the paper stock/);
-    gone();
-  });
-
-  test("a run one agent delegated to another, which has no channel, is not listed", async () => {
-    const server = newServer();
-    const [run] = server.agentWork.runs;
-    if (run === undefined) throw new Error("the fake server has no run");
-    run.channelId = null;
-    await open(HOME, { server });
-    await within(activity()).findByText(/Checked the paper stock/);
-    expect(within(activity()).getAllByRole("listitem")).toHaveLength(1);
-    expect(within(activity()).queryByText(/Summarized the print queue/) === null).toBe(true);
-  });
-
-  test("without active agents, delegated runs alone leave no activity section", async () => {
-    const server = withOverview((overview) => ({ ...overview, agents: 0, myApprovalQueue: 0 }));
-    for (const run of server.agentWork.runs) run.channelId = null;
-    const app = await open(HOME, { server });
-    await screen.findByRole("heading", { level: 2, name: "First steps" });
-    const query = { workspaceId: "workspace_birchwood", query: { limit: 8 } };
-    expect(await app.runtime.api.client.api.listRuns(query)).not.toEqual([]);
-    await app.advance(0);
-    expect(screen.queryByRole("region", { name: "Recent activity" }) === null).toBe(true);
-  });
-
-  test("without active agents the runs of archived ones stay listed, under the first steps", async () => {
-    await open(HOME, {
-      server: withOverview((overview) => ({ ...overview, agents: 0, myApprovalQueue: 0 })),
-    });
-    expect(await screen.findByRole("heading", { level: 2, name: "First steps" })).toBeDefined();
-    await waitFor(() => expect(within(activity()).getAllByRole("button")).toHaveLength(2));
-  });
-
-  test("a failure in the approvals or the activity leaves the rest of the page", async () => {
-    const server = newServer();
-    server.force("listApprovals", { kind: "error", status: 403, code: "forbidden" });
-    server.force("listRuns", { kind: "error", status: 403, code: "forbidden" });
-    const app = await open(HOME, { server });
-    for (const part of [approvals, activity]) {
-      const alert = await within(part()).findByRole("alert");
-      await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    }
-    expect(await within(approvals()).findAllByRole("article")).toHaveLength(1);
-    expect(await within(activity()).findAllByRole("listitem")).toHaveLength(2);
+  test.each([
+    ["one person", { people: 1 }, true],
+    ["no agent", { agents: 0 }, true],
+    ["people and agents", {}, false],
+  ])("a workspace with %s: the first steps show only while someone is missing", async (_, change, shown) => {
+    await open(HOME, { server: withOverview((overview) => ({ ...overview, ...change })) });
+    await cards();
+    const steps = screen.queryByRole("region", { name: "First steps" });
+    expect(steps !== null).toBe(shown);
+    if (steps === null) return;
+    const hrefs = within(steps)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    expect(hrefs).toEqual([`${HOME}/agents/new`, `${HOME}/settings/members`]);
   });
 
   test("a failure to load says so and can be retried", async () => {

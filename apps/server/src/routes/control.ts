@@ -30,7 +30,6 @@ import {
   applyUndo,
   approvalInWorkspace,
   approvalsView,
-  approvalsWaitingFor,
   canDecideFor,
   canUndo,
   decidesProposal,
@@ -153,7 +152,7 @@ export function registerControl(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const { db } = c.get("deps");
     const { status } = readQuery(c, z.object({ status: z.enum(["pending", "decided"]).optional() }));
-    const newest = await db
+    const rows = await db
       .select()
       .from(approvals)
       .where(
@@ -165,11 +164,6 @@ export function registerControl(app: Hono<AppEnv>) {
       )
       .orderBy(desc(approvals.createdAt))
       .limit(300);
-    // What waits for this person is never cut by the limit, however many newer requests others decide.
-    const waiting = status === "pending" ? await approvalsWaitingFor(db, me) : [];
-    const rows = [...new Map([...newest, ...waiting].map((row) => [row.id, row])).values()].sort(
-      (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
-    );
     return c.json({
       approvals: await visibleApprovals(db, me, await approvalsView(db, me, rows)),
     } satisfies ApprovalList);

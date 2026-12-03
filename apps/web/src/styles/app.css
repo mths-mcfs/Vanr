@@ -1161,7 +1161,7 @@
     max-width: 30rem;
   }
 
-  /* ---------- Home: where things stand, what waits, what was done ---------- */
+  /* ---------- Home: where things stand ---------- */
 
   .home__head {
     display: flex;
@@ -1264,81 +1264,6 @@
 
   .home__steps span {
     color: var(--vr-fg-muted);
-  }
-
-  .home__section-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--vr-space-2);
-  }
-
-  .home__approvals {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .home__activity {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin: 0;
-    padding: var(--vr-space-1);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-    list-style: none;
-  }
-
-  .home__run {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    width: 100%;
-    min-height: 2.25rem;
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    background: none;
-    color: var(--vr-fg);
-    font: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .home__run:hover {
-    background-color: var(--vr-bg-hover);
-  }
-
-  .home__run > :first-child {
-    flex-shrink: 0;
-  }
-
-  .home__run-text {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    color: var(--vr-fg-muted);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .home__run-text strong {
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .home__run time {
-    flex-shrink: 0;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    color: var(--vr-fg-subtle);
   }
 
   /* Rows of people or agents: shape, name, then what is known about them. */
@@ -1895,14 +1820,6 @@
 
     .page {
       padding: var(--vr-space-6) var(--vr-space-4);
-    }
-
-    .home__run {
-      flex-wrap: wrap;
-    }
-
-    .home__run-text {
-      flex-basis: 70%;
     }
 
     .invite-form,

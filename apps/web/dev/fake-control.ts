@@ -66,8 +66,7 @@ export class FakeControl {
   }
 
   private view(scope: Scope, stored: Stored): T.Approval | undefined {
-    const decides = this.decides(scope, stored.approval.agentId);
-    const approval = { ...stored.approval, decidable: decides && stored.approval.status === "pending" };
+    const approval = { ...stored.approval, decidable: this.decides(scope, stored.approval.agentId) };
     const sees =
       approval.ownerUserId === scope.user.id ||
       approval.decidable ||
@@ -450,9 +449,9 @@ export class FakeControl {
       edit?: Record<string, unknown>,
     ): FilesReply => {
       const stored = approvalOf(scope, params.approvalId);
-      if (stored === undefined) return fail(404, "not_found", "Approval not found");
-      if (!this.decides(scope, stored.approval.agentId))
-        return fail(403, "forbidden", "Only the agent's owner decides");
+      const view = stored === undefined ? undefined : this.view(scope, stored);
+      if (stored === undefined || view === undefined) return fail(404, "not_found", "Approval not found");
+      if (!view.decidable) return fail(403, "forbidden", "Only the agent's owner decides");
       if (stored.approval.status !== "pending")
         return fail(409, "approval.already_resolved", "Already decided");
       const approval = stored.approval;
@@ -508,7 +507,7 @@ export class FakeControl {
       }
       if (decision === "approved") this.carryOut(stored, scope.user.id);
       this.announce(stored, "approval.resolved");
-      return reply(200, { ...approval, decidable: false, rememberLabel: null });
+      return reply(200, this.view(scope, stored));
     };
     const toggle = (
       scope: Scope,
