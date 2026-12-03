@@ -1,6 +1,7 @@
 // The controls of a table in the wiki editor, shown as the pointer goes over it: a line between two rows
 // or columns adds one there, and the handle of a row or a column drags it, aligns it or deletes it. The
-// table is still the engine's node, so its Markdown is the same.
+// keyboard has the same in the `/` menu of a cell (slash.ts). The table is still the engine's node, so its
+// Markdown is the same.
 import { type RenderType, TableNodeView, tableBlockConfig } from "@milkdown/kit/component/table-block";
 import type { Ctx } from "@milkdown/kit/ctx";
 import { tableSchema } from "@milkdown/kit/preset/gfm";
@@ -28,6 +29,16 @@ export const configureTables = (name: (control: RenderType) => string) => (ctx: 
   });
 
 class Table extends TableNodeView {
+  constructor(...made: ConstructorParameters<typeof TableNodeView>) {
+    super(...made);
+    // The component's buttons to align and delete answer only to a pointer going down: a press by the
+    // keyboard or a screen reader is a click with no pointer (`detail` 0).
+    this.dom.addEventListener("click", (event) => {
+      if (event.detail !== 0 || !(event.target instanceof Element)) return;
+      event.target.closest(".button-group button")?.dispatchEvent(new PointerEvent("pointerdown"));
+    });
+  }
+
   // The component makes the table again when only its marks change (someone's cursor moves in it, a
   // change is proposed), which loses how far a wide one was scrolled and the controls in use.
   override update(node: Node): boolean {

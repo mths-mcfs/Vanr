@@ -245,4 +245,12 @@ describe("a table", () => {
     expect(text.querySelector(".wiki-proposed__old") === null).toBe(true);
     expect(table() === first).toBe(true);
   });
+
+  test("its buttons also answer a press with no pointer, by the keyboard or a screen reader", async () => {
+    const { mine } = shared(BODY);
+    const { text } = await open(mine, none());
+    await act(async () => text.querySelector<HTMLElement>('[data-role="col-drag-handle"]')?.click());
+    await act(async () => within(text).getByRole("button", { name: "Align the column right" }).click());
+    expect(markdownOf(mine)).toContain("| ---: | ----- |");
+  });
 });

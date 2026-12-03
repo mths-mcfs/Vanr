@@ -4,11 +4,13 @@
 // where to go, how to open a menu) comes in through `hooks`.
 
 import { InputRule } from "@milkdown/kit/prose/inputrules";
+import type { ResolvedPos } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
 import { parseLinkInner } from "@vanr/engine/wiki/links";
 import { linkLabel, wikiLinkNode } from "@vanr/engine/wiki/milkdown";
+import type { SlashPlace } from "./slash.ts";
 
 export type Trigger = {
   kind: "slash" | "link";
@@ -17,6 +19,7 @@ export type Trigger = {
   to: number;
   query: string;
   embed: boolean;
+  place: SlashPlace;
 };
 
 export type ResolvedLink =
@@ -50,6 +53,15 @@ const LINK = /(!?)\[\[([^\]\n]{0,120})$/;
 
 const triggerKey = new PluginKey<{ dismissed: number | null }>("wiki-trigger");
 
+function placeOf($from: ResolvedPos): SlashPlace {
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const name = $from.node(depth).type.name;
+    if (name === "table_header_row") return "tableHead";
+    if (name === "table_row") return "tableBody";
+  }
+  return "text";
+}
+
 function currentTrigger(view: EditorView): Trigger | null {
   const { selection } = view.state;
   if (!selection.empty) return null;
@@ -57,6 +69,7 @@ function currentTrigger(view: EditorView): Trigger | null {
   // No menu inside a code block.
   if (!$from.parent.isTextblock || $from.parent.type.spec.code === true) return null;
   const before = $from.parent.textBetween(0, $from.parentOffset, undefined, "￼");
+  const place = placeOf($from);
   const link = LINK.exec(before);
   if (link) {
     return {
@@ -65,12 +78,20 @@ function currentTrigger(view: EditorView): Trigger | null {
       to: $from.pos,
       query: link[2] ?? "",
       embed: link[1] === "!",
+      place,
     };
   }
   const slash = SLASH.exec(before);
   if (slash) {
     const length = (slash[1] ?? "").length + 1;
-    return { kind: "slash", from: $from.pos - length, to: $from.pos, query: slash[1] ?? "", embed: false };
+    return {
+      kind: "slash",
+      from: $from.pos - length,
+      to: $from.pos,
+      query: slash[1] ?? "",
+      embed: false,
+      place,
+    };
   }
   return null;
 }

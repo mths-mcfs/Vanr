@@ -558,16 +558,19 @@ for (const colorScheme of ["light", "dark"] as const)
     await expect(page.getByText(t("wiki", "proposals.decided", { version: 2 })).first()).toBeVisible();
     await expect(change).toHaveCount(0);
     await expect(editor).toContainText("Lock the door. Twice.");
+    // Accepting publishes the proposal alone: what was typed beside it is still a draft.
+    const accepted = (await (
+      await api.get(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${slug}`)
+    ).json()) as { version: number; body: string };
+    expect(accepted.version).toBe(2);
+    expect(accepted.body).toContain("Cover the oven and switch it off.");
+    expect(accepted.body).not.toContain("Twice.");
     await page.reload();
     await expect(editor).toContainText("Cover the oven and switch it off.");
+    await expect(editor).toContainText("Lock the door. Twice.");
     // A diagram that loads something from outside stays as its code, also once it is the page's.
     await expect(editor.getByText(t("wiki", "diagram.outside"))).toBeVisible();
     expect(asked.filter((url) => url.includes("/shape"))).toEqual([]);
-    const now = (await (
-      await api.get(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${slug}`)
-    ).json()) as { version: number; body: string };
-    expect(now.version).toBe(2);
-    expect(now.body).toContain("Cover the oven and switch it off.");
   });
 
 for (const colorScheme of ["light", "dark"] as const)
@@ -615,7 +618,7 @@ for (const colorScheme of ["light", "dark"] as const)
     expect(wrong).toEqual([]);
   });
 
-test("a table's controls add a row and align a column, and the page keeps both", async ({
+test("a table's controls and its / menu add rows and align a column, and the page keeps them", async ({
   page,
   t,
   seedUser,
@@ -645,6 +648,17 @@ test("a table's controls add a row and align a column, and the page keeps both",
   await expect(editor.getByRole("row")).toHaveCount(3);
   await editor.getByRole("cell").last().click();
   await page.keyboard.type("15");
+  // The same by the keyboard alone, from the menu of the cell: the arrows move in it, not in the table.
+  await page.keyboard.type(" /");
+  const menu = page.getByRole("listbox", { name: t("wiki", "slash.table.label") });
+  const item = (id: "rowBelow" | "colRight") => menu.getByRole("option", { name: t("wiki", `slash.${id}`) });
+  await page.keyboard.press("ArrowDown");
+  await expect(item("colRight")).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowUp");
+  await expect(item("rowBelow")).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Enter");
+  await expect(editor.getByRole("row")).toHaveCount(4);
+  await page.keyboard.type("each");
 
   await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
   await expect(
@@ -653,7 +667,9 @@ test("a table's controls add a row and align a column, and the page keeps both",
   const saved = (await (
     await api.get(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${slug}`)
   ).json()) as { body: string };
-  expect(saved.body).toMatch(/^\| Item \| +Price \|\n\| -+ \| -+: \|\n\| Rye +\| +12 \|\n\| +\| +15 \|\n/);
+  expect(saved.body).toMatch(
+    /^\| Item \| +Price \|\n\| -+ \| -+: \|\n\| Rye +\| +12 \|\n\| +\| +15 each \|\n\| +\| +\|\n/,
+  );
 });
 
 test("a wide table beside a proposal scrolls in the text column: no cell lies under the proposal", async ({

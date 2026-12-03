@@ -276,12 +276,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           },
         });
       })
+      // First, so an open menu has the arrows before a table moves the cursor with them.
+      .use(triggerPlugin(hooks))
       .use(wikiMarkdownPlugins)
       .use(clipboard)
       .use(cursor)
       .use(indent)
       .use(block)
-      .use(triggerPlugin(hooks))
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
       .use(pickPlugin(() => latest.current.onPick))
@@ -384,7 +385,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (trigger === null) return [];
     const slashLabel = (item: SlashItem) => t(`slash.${item.id}`);
     if (trigger.kind === "slash") {
-      return filterSlash(trigger.query, slashLabel).map((item) => ({
+      return filterSlash(trigger.query, slashLabel, trigger.place).map((item) => ({
         kind: "slash",
         item,
         label: slashLabel(item),
@@ -459,7 +460,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         <div
           className="wiki-menu"
           role="listbox"
-          aria-label={trigger?.kind === "slash" ? t("slash.label") : t("link.label")}
+          aria-label={
+            trigger?.kind !== "slash"
+              ? t("link.label")
+              : t(trigger.place === "text" ? "slash.label" : "slash.table.label")
+          }
           style={at}
         >
           {items.map((item, index) => (

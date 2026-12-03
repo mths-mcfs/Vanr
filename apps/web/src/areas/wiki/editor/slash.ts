@@ -1,6 +1,7 @@
 // The items of the editor's `/` menu: turn the block into a paragraph, a heading, a list, a task, a
-// quote, a callout, code, a diagram, a table or a divider. The search reads the label and keywords in English
-// and Portuguese, without accents.
+// quote, a callout, code, a diagram, a table or a divider. In a table, where none of those fit, they change
+// the cursor's row and column: what the table's own controls do for the pointer. The search reads the label
+// and keywords in English and Portuguese, without accents.
 import { type CmdKey, commandsCtx, editorViewCtx } from "@milkdown/kit/core";
 import type { Ctx } from "@milkdown/kit/ctx";
 import {
@@ -12,9 +13,22 @@ import {
   wrapInHeadingCommand,
   wrapInOrderedListCommand,
 } from "@milkdown/kit/preset/commonmark";
-import { insertTableCommand } from "@milkdown/kit/preset/gfm";
+import {
+  addColAfterCommand,
+  addRowAfterCommand,
+  insertTableCommand,
+  selectColCommand,
+  setAlignCommand,
+} from "@milkdown/kit/preset/gfm";
+import { TextSelection } from "@milkdown/kit/prose/state";
+import { deleteColumn, deleteRow, deleteTable, selectedRect } from "@milkdown/kit/prose/tables";
 import { wikiRawNode } from "@vanr/engine/wiki/milkdown";
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  BetweenHorizontalStart,
+  BetweenVerticalStart,
   Code,
   Heading1,
   Heading2,
@@ -28,6 +42,7 @@ import {
   Pilcrow,
   Quote,
   Table,
+  Trash2,
   Workflow,
 } from "lucide-react";
 
@@ -44,7 +59,17 @@ export type SlashId =
   | "code"
   | "diagram"
   | "table"
-  | "divider";
+  | "divider"
+  | "rowBelow"
+  | "colRight"
+  | "alignLeft"
+  | "alignCenter"
+  | "alignRight"
+  | "deleteRow"
+  | "deleteCol";
+
+/** Where the cursor is: in a table, its first row can't be deleted, since Markdown has no table without it. */
+export type SlashPlace = "text" | "tableHead" | "tableBody";
 
 export type SlashItem = {
   id: SlashId;
@@ -84,7 +109,68 @@ function callout(ctx: Ctx) {
   );
 }
 
-export const SLASH_ITEMS: readonly SlashItem[] = [
+/** Aligns the cursor's whole column, as Markdown keeps it, and leaves the cursor where it was. */
+const align = (to: "left" | "center" | "right") => (ctx: Ctx) => {
+  const view = ctx.get(editorViewCtx);
+  const { from } = view.state.selection;
+  call(ctx, selectColCommand.key, { index: selectedRect(view.state).left });
+  call(ctx, setAlignCommand.key, to);
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from)));
+};
+
+const TABLE_ITEMS: readonly SlashItem[] = [
+  {
+    id: "rowBelow",
+    icon: BetweenHorizontalStart,
+    keywords: ["row", "add", "linha", "adicionar"],
+    run: (ctx) => call(ctx, addRowAfterCommand.key),
+  },
+  {
+    id: "colRight",
+    icon: BetweenVerticalStart,
+    keywords: ["column", "add", "coluna", "adicionar"],
+    run: (ctx) => call(ctx, addColAfterCommand.key),
+  },
+  {
+    id: "alignLeft",
+    icon: AlignLeft,
+    keywords: ["align", "left", "alinhar", "esquerda"],
+    run: align("left"),
+  },
+  {
+    id: "alignCenter",
+    icon: AlignCenter,
+    keywords: ["align", "center", "alinhar", "centralizar"],
+    run: align("center"),
+  },
+  {
+    id: "alignRight",
+    icon: AlignRight,
+    keywords: ["align", "right", "alinhar", "direita"],
+    run: align("right"),
+  },
+  {
+    id: "deleteRow",
+    icon: Trash2,
+    keywords: ["delete", "row", "apagar", "linha"],
+    run: (ctx) => {
+      const view = ctx.get(editorViewCtx);
+      deleteRow(view.state, view.dispatch);
+    },
+  },
+  {
+    id: "deleteCol",
+    icon: Trash2,
+    keywords: ["delete", "column", "apagar", "coluna"],
+    run: (ctx) => {
+      const view = ctx.get(editorViewCtx);
+      // Its only column is the whole table.
+      if (!deleteColumn(view.state, view.dispatch)) deleteTable(view.state, view.dispatch);
+    },
+  },
+];
+
+const TEXT_ITEMS: readonly SlashItem[] = [
   {
     id: "text",
     icon: Pilcrow,
@@ -161,10 +247,20 @@ export const fold = (text: string) =>
     .replace(/\p{Diacritic}/gu, "")
     .toLowerCase();
 
-/** The items whose label or keywords hold the query. */
-export function filterSlash(query: string, label: (item: SlashItem) => string): SlashItem[] {
+const itemsAt: Record<SlashPlace, readonly SlashItem[]> = {
+  text: TEXT_ITEMS,
+  tableHead: TABLE_ITEMS.filter((item) => item.id !== "deleteRow"),
+  tableBody: TABLE_ITEMS,
+};
+
+/** The items for where the cursor is whose label or keywords hold the query. */
+export function filterSlash(
+  query: string,
+  label: (item: SlashItem) => string,
+  place: SlashPlace = "text",
+): SlashItem[] {
   const wanted = fold(query.trim());
-  return SLASH_ITEMS.filter((item) =>
+  return itemsAt[place].filter((item) =>
     [label(item), ...item.keywords].some((word) => fold(word).includes(wanted)),
   );
 }
