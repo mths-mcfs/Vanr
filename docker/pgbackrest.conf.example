@@ -37,8 +37,8 @@
 #      mkdir -m 700 "/var/tmp/$drill"
 #      pgbackrest --stanza=vanr --pg1-path="/var/tmp/$drill" --archive-mode=off \
 #        --type=name --target="$drill" --target-action=promote restore
-#      pg_ctl -D "/var/tmp/$drill" -o '-p 5433 -c listen_addresses=127.0.0.1' -w start &&
-#        timeout 600 sh -c 'until [ "$(psql -p 5433 -Atc "select pg_is_in_recovery()")" = f ]; do sleep 1; done' &&
+#      pg_ctl -D "/var/tmp/$drill" -o '-p 5433 -c listen_addresses=127.0.0.1' -w -t 600 start &&
+#        timeout 600 sh -c 'until [ "$(psql -X -p 5433 -Atc "select pg_is_in_recovery()")" = f ]; do sleep 1; done' &&
 #        psql -p 5433 -d vanr -c 'select count(*) from workspaces'
 #      pg_ctl -D "/var/tmp/$drill" stop
 #

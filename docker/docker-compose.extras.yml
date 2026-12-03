@@ -1,6 +1,6 @@
 # Optional services for a self-hosted Vanr. Nothing here starts without its profile.
 #
-#   cp docker/.env.extras.example docker/.env
+#   cp -n docker/.env.extras.example docker/.env    # -n keeps the secrets of an .env you already have
 #   docker compose -f docker/docker-compose.extras.yml --profile whisper up -d --wait
 #   docker compose -f docker/docker-compose.extras.yml --profile connectors up -d --wait
 #
