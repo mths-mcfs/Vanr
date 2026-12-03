@@ -678,8 +678,8 @@
     font-family: var(--vr-font-mono);
   }
 
-  /* The step's own terminal, once open, has it all. */
-  .chat-run-preview:has(.chat-terminal-box) .chat-run-preview__tail {
+  /* The running step's own terminal, once open, has it all; an earlier step's does not. */
+  .chat-run-preview:has(.chat-step:last-child .chat-terminal-box) .chat-run-preview__tail {
     display: none;
   }
 

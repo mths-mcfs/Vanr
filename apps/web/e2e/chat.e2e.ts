@@ -51,7 +51,8 @@ test.describe("chat", () => {
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     await expect(page.getByRole("heading", { name: "Kiln" })).toBeVisible();
     const field = page.getByRole("textbox", { name: t("chat", "composer.hintDm") });
-    await field.fill('[[slow:500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
+    // Each piece stays longer than the second between two looks of an assertion, or the words below are missed.
+    await field.fill('[[slow:1500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
     await expect(page.getByText(t("chat", "composer.answering", { count: 1, agents: "Kiln" }))).toBeVisible();
     await field.press("Enter");
     await expect(field).toHaveValue("");
