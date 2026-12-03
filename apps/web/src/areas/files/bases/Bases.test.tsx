@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
+import { writeFormula } from "../../../../test/formula.ts";
 
 const W = "/workspace/workspace_birchwood";
 const ids = (server: ReturnType<typeof newServer>) => {
@@ -125,13 +126,11 @@ describe("a base", () => {
     await app.user.click(screen.getByRole("button", { name: "New property" }));
     const dialog = await screen.findByRole("dialog", { name: "New property" });
     await app.user.selectOptions(within(dialog).getByRole("combobox", { name: "Type" }), "Formula");
-    const formula = within(dialog).getByRole("textbox", { name: /Formula/ });
-    await app.user.click(formula);
-    await app.user.paste('prop("Hours") * 2');
+    const formula = await within(dialog).findByRole("textbox", { name: "Formula" });
+    await writeFormula(formula, 'prop("Hours") * 2');
     expect(await within(dialog).findByText("On the first row: 4")).toBeDefined();
     expect(within(dialog).getByText("Result: number")).toBeDefined();
-    await app.user.clear(formula);
-    await app.user.paste('prop("Nope")');
+    await writeFormula(formula, 'prop("Nope")');
     expect(await within(dialog).findByText("There is no property named Nope.")).toBeDefined();
   });
 

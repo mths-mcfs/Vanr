@@ -12,6 +12,7 @@ import {
   cellText,
   flatFilter,
   groupKeyOf,
+  groupRows,
   newCondition,
   toFilter,
   toggleColumn,
@@ -128,8 +129,29 @@ describe("filters and groups", () => {
     ).toBe("agent:agt_1");
     expect(groupKeyOf(def("date"), row({ p: { start: "2026-11-01T10:00:00Z" } }))).toBe("2026-11-01");
     expect(valueForGroup(people, "person:usr_2")).toEqual([{ type: "person", id: "usr_2" }]);
+    const [a, b, c] = ["a", "b", "c"].map((id) => ({ type: "person", id }));
+    expect(valueForGroup(people, "person:c", [a, b])).toEqual([c, b]);
+    expect(valueForGroup(people, "person:b", [a, b, c])).toEqual([b, c]);
+    expect(valueForGroup(people, null, [a, b])).toBeNull();
     expect(valueForGroup(def("checkbox"), "true")).toBe(true);
     expect(valueForGroup(def("multi_select"), "x")).toBeUndefined();
+  });
+
+  test("groups keep their order, take the server's counts, and cost one pass over the rows", () => {
+    const status = def("status", { options: ["a", "b"].map((id) => ({ id, name: id })) });
+    const shape = (...args: Parameters<typeof groupRows>) =>
+      groupRows(...args).map(({ key, rows, total }) => `${key}: ${rows.length} of ${total}`);
+    // "gone" is an option that was removed: its rows are under none.
+    const rows = ["b", "gone", "b"].map((p) => row({ p }));
+    expect(shape(status, rows)).toEqual(["a: 0 of 0", "b: 2 of 2", "null: 1 of 1"]);
+    const counts = Object.entries({ gone: 4, b: 1 }).map(([key, count]) => ({ key, count }));
+    expect(shape(status, rows, counts)).toEqual(["a: 0 of 0", "b: 2 of 2", "null: 1 of 4"]);
+    expect(shape(def("number"), [row({ p: 1.5 })], [{ key: "1.50", count: 9 }])).toEqual(["1.5: 1 of 9"]);
+    let reads = 0;
+    const read = { get: (_: object, key: string) => (key === "p" ? ++reads : undefined) };
+    const many = Array.from({ length: 1800 }, () => row(new Proxy({}, read)));
+    expect(groupRows(def("number"), many)).toHaveLength(1800);
+    expect(reads).toBe(1800);
   });
 });
 

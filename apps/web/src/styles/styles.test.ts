@@ -78,6 +78,9 @@ describe("the web's own styles", () => {
     ["success-fg", "success-wash", "a green option"],
     ["danger-fg", "danger-wash", "a red option"],
     ["fg", "danger-wash", "the part of a formula an error points at"],
+    ["fg", "bg-active", "the completion of a formula that Enter takes"],
+    ["fg-muted", "bg-raised", "the grip of a board's card"],
+    ["fg-muted", "bg-hover", "the grip of a hovered card"],
   ];
   for (const [accent, tokens] of palettes) {
     for (const theme of ["light", "dark"] as const) {
@@ -98,6 +101,9 @@ describe("the web's own styles", () => {
         for (const dot of ["fg-muted", "decision"])
           for (const surface of ["bg-desk", "bg-sunken", "bg-raised"])
             expect(ratio(dot, surface)).toBeGreaterThanOrEqual(3);
+        // The line under a formula's error, and the outline of a card that is picked up.
+        expect(ratio("danger-fg", "danger-wash")).toBeGreaterThanOrEqual(3);
+        expect(ratio("focus", "bg-sunken")).toBeGreaterThanOrEqual(3);
       });
     }
   }

@@ -703,9 +703,26 @@
     overflow-x: auto;
   }
 
+  /* The widths are the columns' own (columnWidth), never the content's: only some rows are mounted. */
+  .bases__grid {
+    width: 100%;
+    table-layout: fixed;
+  }
+
+  .bases__grid th {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .bases__grid td {
-    min-width: 8rem;
     padding: var(--vr-space-1) var(--vr-space-2);
+    overflow-wrap: anywhere;
+  }
+
+  /* The room of the rows that are not mounted. */
+  .bases__grid .bases__gap td {
+    padding: 0;
+    background: none;
   }
 
   .bases__grid tr:hover td {
@@ -740,7 +757,6 @@
     display: flex;
     align-items: center;
     gap: var(--vr-space-1);
-    min-width: 16rem;
     font-weight: var(--vr-weight-medium);
   }
 
@@ -942,7 +958,16 @@
   }
 
   .bases__formula {
-    font-family: var(--vr-font-mono);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    background: var(--vr-bg-raised);
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+    box-shadow: var(--vr-shadow-well);
+  }
+
+  .bases__formula:focus-within {
+    border-color: var(--vr-focus);
+    outline: var(--vr-border) solid var(--vr-focus);
   }
 
   .bases__preview {
@@ -959,17 +984,6 @@
     margin: 0;
     padding-left: var(--vr-space-4);
     color: var(--vr-danger-fg);
-  }
-
-  .bases__formula-mark {
-    display: block;
-    color: var(--vr-fg);
-    white-space: pre-wrap;
-  }
-
-  .bases__formula-mark mark {
-    background: var(--vr-danger-wash);
-    color: var(--vr-fg);
   }
 
   .bases__refs summary {
@@ -1211,8 +1225,47 @@
     background: var(--vr-bg-hover);
   }
 
-  .bases__card[draggable="true"] {
+  /* On a board a card keeps its corner for the grip, and lifts off the column while it moves. */
+  .bases__card[data-card] {
+    position: relative;
+    padding-right: var(--vr-space-8);
+  }
+
+  .bases__card[data-movable] {
     cursor: grab;
+  }
+
+  .bases__card[data-dnd-dragging] {
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .bases__card[data-held] {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .bases__grip {
+    position: absolute;
+    top: var(--vr-space-2);
+    right: var(--vr-space-1);
+    display: grid;
+    place-items: center;
+    width: var(--vr-control-sm);
+    height: var(--vr-control-sm);
+    padding: 0;
+    background: none;
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    color: var(--vr-fg-muted);
+    cursor: inherit;
+  }
+
+  .bases__grip:hover {
+    color: var(--vr-fg);
+  }
+
+  .bases__grip:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
   }
 
   .bases__card-title {
