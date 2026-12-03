@@ -108,7 +108,13 @@ function matches(msg: FakeMessage, criteria: string[]): boolean {
 }
 
 export async function startFakeMail(
-  options: { move?: boolean; uidPlus?: boolean; namespace?: string; refuse?: string } = {},
+  options: {
+    move?: boolean;
+    uidPlus?: boolean;
+    namespace?: string;
+    refuse?: string;
+    startTls?: boolean;
+  } = {},
 ): Promise<FakeMailServer> {
   const user = "lia@workshop.test";
   const password = "app-password";
@@ -314,6 +320,7 @@ export async function startFakeMail(
         const upper = line.toUpperCase();
         if (upper.startsWith("EHLO")) {
           send("250-fake");
+          if (options.startTls) send("250-STARTTLS");
           send("250 AUTH PLAIN");
         } else if (upper.startsWith("AUTH PLAIN ")) {
           const [, u, p] = Buffer.from(line.slice(11), "base64").toString("utf8").split("\u0000");

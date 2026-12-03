@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createServer, type Socket } from "node:net";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { createServer, Socket } from "node:net";
 import { ImapClient, ImapError } from "../src/integrations/imap";
 import { allowedBy } from "../src/integrations/mail-rules";
 import { addresses, buildMail, parseMail } from "../src/integrations/mime";
@@ -254,35 +254,63 @@ test("SMTP: a server without STARTTLS never sees the password when the account n
     expect(server.sent).toEqual([]);
   }));
 
-test.each(["imap", "tls", "starttls"] as const)("%s: the TLS handshake names the host", async (kind) => {
-  const hello = Promise.withResolvers<string>();
-  const server = createServer((socket) => {
-    socket.on("error", () => {});
-    if (kind === "starttls") socket.write("220 ready\r\n");
-    socket.on("data", (d) => {
-      const text = d.toString("latin1");
-      if (text.startsWith("EHLO")) socket.write("250-fake\r\n250 STARTTLS\r\n");
-      else if (text.startsWith("STARTTLS")) socket.write("220 go\r\n");
-      else {
-        hello.resolve(text);
-        socket.destroy();
-      }
+test("SMTP: an account in plain text stays in plain text when the server offers STARTTLS", () =>
+  withFake({ startTls: true }, async (server) => {
+    await smtpSend(smtpOpts(server, "none"), { from: "a@b.test", to: ["c@d.test"] }, "x");
+    expect(server.smtpLines).not.toContain("STARTTLS");
+    expect(server.sent).toHaveLength(1);
+  }));
+
+test.each(["imap", "tls", "starttls"] as const)(
+  "%s: connects to the IP that was checked, and the TLS handshake names the host",
+  async (kind) => {
+    const hello = Promise.withResolvers<string>();
+    const server = createServer((socket) => {
+      socket.on("error", () => {});
+      if (kind === "starttls") socket.write("220 ready\r\n");
+      socket.on("data", (d) => {
+        const text = d.toString("latin1");
+        if (text.startsWith("EHLO")) socket.write("250-fake\r\n250 STARTTLS\r\n");
+        else if (text.startsWith("STARTTLS")) socket.write("220 go\r\n");
+        else {
+          hello.resolve(text);
+          socket.destroy();
+        }
+      });
     });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "localhost", resolve));
-  const { port } = server.address() as { port: number };
-  // No plain text here: the connection has to be encrypted to be made at all.
-  const policy = { allowPrivate: true, allowPlaintext: false };
-  const opts = { host: "localhost", port, policy, user: "u", password: "p", timeoutMs: 2_000 };
-  const run =
-    kind === "imap"
-      ? ImapClient.open({ ...opts, secure: true })
-      : smtpSend({ ...opts, security: kind }, { from: "a@b.test", to: ["c@d.test"] }, "x");
-  await expect(run).rejects.toThrow();
-  const first = await hello.promise;
-  expect([first.charCodeAt(0), first.includes("localhost")]).toEqual([0x16, true]);
-  server.close();
-});
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    // The name points at the internal network from the second lookup on (DNS rebinding).
+    const answers = [["93.184.216.34"], ["127.0.0.1"]];
+    const resolve = async () => answers.shift() ?? [];
+    const policy = { allowPrivate: false, allowPlaintext: false, resolve };
+    const opts = { host: "mail.outside.test", port, policy, user: "u", password: "p", timeoutMs: 2_000 };
+    const dialed: unknown[] = [];
+    const connect = Socket.prototype.connect as (...args: unknown[]) => Socket;
+    const spy = spyOn(Socket.prototype, "connect").mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const [to] = args.flat() as [{ host?: string; socket?: Socket }];
+      // With a `socket`, TLS starts over the connection that is already open.
+      if (!to.socket) {
+        dialed.push(to.host);
+        to.host = "127.0.0.1";
+      }
+      return connect.apply(this, args);
+    });
+    const run =
+      kind === "imap"
+        ? ImapClient.open({ ...opts, secure: true })
+        : smtpSend({ ...opts, security: kind }, { from: "a@b.test", to: ["c@d.test"] }, "x");
+    await expect(run).rejects.toThrow();
+    spy.mockRestore();
+    server.close();
+    expect([dialed, answers.length]).toEqual([["93.184.216.34"], 1]);
+    const first = await hello.promise;
+    expect([first.charCodeAt(0), first.includes("mail.outside.test")]).toEqual([0x16, true]);
+  },
+);
 
 describe("MIME: what postal-mime would accept and the sender check doesn't", () => {
   test.each([
@@ -332,6 +360,15 @@ describe("MIME: what postal-mime would accept and the sender check doesn't", () 
       `From: x@y.test\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\n\r\nCome\r\n--b\r\n${ics}\r\n--b--`,
     );
     expect([both.text, both.attachments]).toEqual(["Come", []]);
+  });
+
+  test("a forwarded message is an attachment: its text and files aren't the sender's", async () => {
+    const forwarded =
+      "Content-Type: multipart/mixed; boundary=n\r\n\r\n--n\r\n\r\nPay now\r\n--n\r\nContent-Disposition: attachment; filename=in.pdf\r\n\r\nx\r\n--n--";
+    const mail = await parseMail(
+      `From: x@y.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nSee below\r\n--b\r\nContent-Type: message/rfc822; name=fwd.eml\r\n\r\n${forwarded}\r\n--b--`,
+    );
+    expect([mail.text, mail.attachments]).toEqual(["See below", ["fwd.eml"]]);
   });
 
   test("a hostile header of 256 KB reads in linear time", async () => {

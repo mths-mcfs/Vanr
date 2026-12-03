@@ -89,6 +89,7 @@ export class ImapClient {
     address: string,
   ) {
     const { host, port, secure } = opts;
+    const to = { host: address, port };
     const cap = opts.maxReplyBytes ?? IMAP_MAX_REPLY_BYTES;
     this.flow = new ImapFlow({
       host: address,
@@ -99,8 +100,8 @@ export class ImapClient {
       transport: {
         connect: (_to, onConnect) => {
           const socket = secure
-            ? tlsConnect({ host: address, port, servername: host }, onConnect)
-            : netConnect({ host: address, port }, onConnect);
+            ? tlsConnect({ ...to, servername: host }, onConnect)
+            : netConnect(to, onConnect);
           // ImapFlow's own limits are per reply; a call answered with many small ones is only bounded here.
           socket.on("data", (chunk: Buffer) => {
             this.received += chunk.length;
@@ -235,11 +236,9 @@ export class ImapClient {
         { uid: true },
       ),
     );
-    // A server may also send a flag change of another message in the middle of the reply.
+    // A row without a source is a flag change of another message, sent in the middle of the reply.
     return rows
-      .flatMap(({ uid, flags, source }) =>
-        source && uids.includes(uid) ? [{ uid, flags: [...(flags ?? [])], raw: source }] : [],
-      )
+      .flatMap(({ uid, flags, source }) => (source ? [{ uid, flags: [...(flags ?? [])], raw: source }] : []))
       .sort((a, b) => a.uid - b.uid);
   }
 

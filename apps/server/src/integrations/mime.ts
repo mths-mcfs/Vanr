@@ -272,9 +272,9 @@ export function addresses(value: string | undefined): string[] {
  * Doubles the lone backslashes of a part's quoted name. Senders write a Windows path as it is, and postal-mime
  * reads `\` as an escape: `..\win.ini` would reach `attachmentName` as `..win.ini`, its folders glued to the name.
  */
-const keepBackslashes = (raw: string | Uint8Array): Buffer =>
+const keepBackslashes = (raw: Buffer): Buffer =>
   Buffer.from(
-    Buffer.from(raw as Uint8Array)
+    raw
       .toString("latin1")
       .replace(/^content-(?:type|disposition):.*(?:\r?\n[ \t].*)*/gim, (header) =>
         header.replace(/\\(.)/g, (pair, next) => (next === '"' || next === "\\" ? pair : `\\\\${next}`)),
@@ -286,7 +286,7 @@ const keepBackslashes = (raw: string | Uint8Array): Buffer =>
  * The readable text and the attachments' names. A message past postal-mime's limits (thousands of parts, deep
  * nesting) has neither: it comes from outside, and one that can't be read must not stop the ones after it.
  */
-async function bodyOf(raw: string | Uint8Array): Promise<{ text: string; attachments: string[] }> {
+async function bodyOf(raw: Buffer): Promise<{ text: string; attachments: string[] }> {
   const mail = await PostalMime.parse(keepBackslashes(raw), { rfc822Attachments: true }).catch(() => null);
   if (!mail) return { text: "", attachments: [] };
   const isFile = (a: Attachment) => a.disposition === "attachment" || a.filename !== null;
@@ -303,8 +303,8 @@ async function bodyOf(raw: string | Uint8Array): Promise<{ text: string; attachm
 }
 
 /** `raw` as bytes when it comes from a server: each part decodes in its own charset. */
-export async function parseMail(raw: string | Uint8Array): Promise<ParsedMail> {
-  const source = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+export async function parseMail(raw: string | Buffer): Promise<ParsedMail> {
+  const source = raw.toString();
   const headers = headersOf(source);
   return {
     messageId: headers.get("message-id") ?? null,
@@ -317,7 +317,7 @@ export async function parseMail(raw: string | Uint8Array): Promise<ParsedMail> {
     date: headers.get("date") ?? null,
     inReplyTo: headers.get("in-reply-to") ?? null,
     references: headers.get("references") ?? null,
-    ...(await bodyOf(raw)),
+    ...(await bodyOf(typeof raw === "string" ? Buffer.from(raw) : raw)),
   };
 }
 
