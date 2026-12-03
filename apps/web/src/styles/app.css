@@ -903,6 +903,8 @@
   }
 
   .notice__actions [aria-pressed="true"] {
+    border-color: var(--vr-accent);
+    background-color: var(--vr-accent-wash);
     color: var(--vr-accent);
   }
 

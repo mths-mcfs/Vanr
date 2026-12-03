@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { grainTiles, TILE_SIZE } from "../scripts/generate-grain.ts";
 import { computedColors, derivePairs, SURFACES } from "./colorPairs.ts";
 import { accentPalettes, contrast, parseColorBlocks, readStyles, type Theme } from "./tokens.ts";
 
@@ -10,13 +11,52 @@ const palettes = accentPalettes(readStyles("tokens.css"));
 const THEMES: Theme[] = ["light", "dark"];
 const ACCENT_TOKENS = ["accent", "accent-fg", "accent-hover", "accent-wash", "focus", "on-accent"];
 
+function color(name: string, theme: Theme, accent: string): string {
+  const token = palettes.get(accent)?.get(name);
+  if (token === undefined) throw new Error(`token --vr-${name} is not defined in tokens.css`);
+  return token[theme];
+}
+
+/** The grain tile each surface can carry. */
+const GRAIN = new Map([
+  ["bg-desk", "desk"],
+  ["bg-sunken", "chrome"],
+  ["bg-canvas", "sheet"],
+  ["bg-raised", "float"],
+  ["bg-overlay", "float"],
+]);
+
+/** Every color the pixels of a surface take once its tile is painted over it. */
+function grainPixels(plane: string, base: string, theme: Theme): string[] {
+  const rows = grainTiles().get(`${plane}-${theme}.png`);
+  if (rows === undefined) throw new Error(`no ${theme} tile for ${plane}`);
+  const under = [1, 3, 5].map((at) => Number.parseInt(base.slice(at, at + 2), 16));
+  const pixels = new Set<string>();
+  for (let y = 0; y < TILE_SIZE; y++) {
+    const row = rows.subarray(y * (1 + TILE_SIZE * 4) + 1, (y + 1) * (1 + TILE_SIZE * 4));
+    for (let x = 0; x < row.length; x += 4) {
+      const alpha = (row[x + 3] ?? 0) / 255;
+      const mixed = under.map((c, i) => Math.round(c + ((row[x + i] ?? 0) - c) * alpha));
+      pixels.add(`#${mixed.map((c) => c.toString(16).padStart(2, "0")).join("")}`);
+    }
+  }
+  return [...pixels];
+}
+
+const grained = new Map(
+  THEMES.flatMap((theme) =>
+    [...GRAIN].map(([bg, plane]) => [
+      `${bg} ${theme}`,
+      grainPixels(plane, color(bg, theme, "default"), theme),
+    ]),
+  ),
+);
+
+/** The contrast at the worst pixel of `bg`: the flat color, and each grain pixel where it has a tile. */
 function ratio(fg: string, bg: string, theme: Theme, accent: string): number {
-  const color = (name: string) => {
-    const token = palettes.get(accent)?.get(name);
-    if (token === undefined) throw new Error(`token --vr-${name} is not defined in tokens.css`);
-    return token[theme];
-  };
-  return Number(contrast(color(fg), color(bg)).toFixed(2));
+  const ink = color(fg, theme, accent);
+  const under = [color(bg, theme, accent), ...(grained.get(`${bg} ${theme}`) ?? [])];
+  return Math.min(...under.map((pixel) => contrast(ink, pixel)));
 }
 
 const has = (fg: string, bg: string) => pairs.some((p) => p.fg === fg && p.bg === bg);
@@ -64,6 +104,14 @@ describe("color blocks", () => {
 });
 
 describe("token contrast", () => {
+  test("is measured on the grain: every tile has pixels that read worse than the flat surface", () => {
+    for (const theme of THEMES)
+      for (const bg of GRAIN.keys())
+        expect(ratio("fg", bg, theme, "default")).toBeLessThan(
+          contrast(color("fg", theme, "default"), color(bg, theme, "default")),
+        );
+  });
+
   for (const accent of palettes.keys()) {
     // A variant changes only the accent family: the other pairs are the default's.
     const own = pairs.filter(

@@ -30,16 +30,17 @@
     /* Behind a dialog: always darkens the page, in both themes. */
     --vr-scrim: light-dark(#1b1c18, #000000);
 
-    /* Text: all four read (4.5:1) on every surface above and on every wash below. */
+    /* Text: all four read (4.5:1) on every surface above, its darkest and lightest grain included, and
+       on every wash below. */
     --vr-fg: light-dark(#1b1c18, #f0f0f0);
     --vr-fg-muted: light-dark(#45463e, #b8b8b8);
-    --vr-fg-subtle: light-dark(#515249, #a6a6a6);
-    --vr-fg-disabled: light-dark(#56574d, #9d9d9d);
+    --vr-fg-subtle: light-dark(#4b4b43, #a6a6a6);
+    --vr-fg-disabled: light-dark(#505047, #9d9d9d);
     --vr-fg-inverse: light-dark(#f5f3eb, #111111);
 
     /* Lines: `line` separates and may fade; `line-control` is the edge of a control and reads (3:1). */
     --vr-line: light-dark(#d2cfc2, #2d2d2d);
-    --vr-line-control: light-dark(#72736a, #858585);
+    --vr-line-control: light-dark(#696a62, #858585);
     --vr-focus: light-dark(#1e201b, #ededed);
 
     /* Accent: ink by default, so the agents own the color. The variants are at the end. */
@@ -50,7 +51,7 @@
     --vr-accent-wash: light-dark(#d9d6ca, #2c2c2c);
 
     /* Waiting on a person's decision: an approval, a question. Other warnings use the warning tone. */
-    --vr-decision: light-dark(#8a4a00, #eda33c);
+    --vr-decision: light-dark(#7a4100, #eda33c);
     --vr-decision-wash: light-dark(#f3e0bf, #3a2a12);
 
     /* Destructive fill */
@@ -65,7 +66,7 @@
     --vr-success-wash: light-dark(#dbe9dc, #1d3123);
     --vr-warning-fg: light-dark(#7f4d00, #e8b04e);
     --vr-warning-wash: light-dark(#f2e4c9, #382c16);
-    --vr-danger-fg: light-dark(#a8221a, #f2867b);
+    --vr-danger-fg: light-dark(#9b1f18, #f2867b);
     --vr-danger-wash: light-dark(#f4dcd7, #3c1f1b);
     --vr-neutral-fg: light-dark(#45463e, #b8b8b8);
     --vr-neutral-wash: light-dark(#e1ded0, #111111);
@@ -207,29 +208,29 @@
   }
 
   [data-accent="violet"] {
-    --vr-focus: light-dark(#5140bd, #b0a5fa);
-    --vr-accent: light-dark(#5140bd, #9d90f8);
+    --vr-focus: light-dark(#4c3cb2, #b0a5fa);
+    --vr-accent: light-dark(#4c3cb2, #9d90f8);
     --vr-accent-hover: light-dark(#4433a6, #b3a8fb);
     --vr-on-accent: light-dark(#ffffff, #120f2b);
-    --vr-accent-fg: light-dark(#5140bd, #b0a5fa);
+    --vr-accent-fg: light-dark(#4c3cb2, #b0a5fa);
     --vr-accent-wash: light-dark(#ddd8e6, #2b2940);
   }
 
   [data-accent="amber"] {
-    --vr-focus: light-dark(#7d4a00, #e8b04e);
-    --vr-accent: light-dark(#7d4a00, #e2a03f);
+    --vr-focus: light-dark(#754500, #e8b04e);
+    --vr-accent: light-dark(#754500, #e2a03f);
     --vr-accent-hover: light-dark(#693e00, #eeb45c);
     --vr-on-accent: light-dark(#ffffff, #161108);
-    --vr-accent-fg: light-dark(#7d4a00, #e8b04e);
+    --vr-accent-fg: light-dark(#754500, #e8b04e);
     --vr-accent-wash: light-dark(#ecdcc0, #35291a);
   }
 
   [data-accent="sage"] {
-    --vr-focus: light-dark(#1c6139, #6cc796);
-    --vr-accent: light-dark(#1c6139, #4bb57d);
+    --vr-focus: light-dark(#1a5b36, #6cc796);
+    --vr-accent: light-dark(#1a5b36, #4bb57d);
     --vr-accent-hover: light-dark(#154d2c, #66c893);
     --vr-on-accent: light-dark(#ffffff, #071910);
-    --vr-accent-fg: light-dark(#1c6139, #6cc796);
+    --vr-accent-fg: light-dark(#1a5b36, #6cc796);
     --vr-accent-wash: light-dark(#d3e1d1, #1d3026);
   }
 

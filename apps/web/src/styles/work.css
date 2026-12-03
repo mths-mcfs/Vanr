@@ -1098,6 +1098,9 @@
 
   .work-agenda__day[data-today] .work-agenda__name {
     color: var(--vr-accent);
+    font-weight: var(--vr-weight-strong);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
   }
 
   .work-agenda .work-day__agents {
