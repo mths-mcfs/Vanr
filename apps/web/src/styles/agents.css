@@ -130,6 +130,18 @@
     line-height: var(--vr-text-sm-lh);
   }
 
+  /* A long label takes a second line instead of leaving the card. */
+  .team-agent__now .vr-status {
+    max-width: 100%;
+    border-radius: var(--vr-radius-3);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .team-agent__now .vr-status__icon {
+    flex-shrink: 0;
+  }
+
   .team-agent__idle {
     min-height: 1.25rem;
   }

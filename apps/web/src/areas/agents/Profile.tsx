@@ -94,7 +94,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
             <span className="agent-cover__handle">@{a.handle}</span>
             <span>{t(`role.${a.role}`)}</span>
             <HarnessLabel agent={a} />
-            {a.busy && <StatusBadge status="running" label={t("team.working")} />}
+            {a.busy && <Chip>{t("team.working")}</Chip>}
             {a.testModel && <Chip>{t("profile.testModel")}</Chip>}
           </p>
         </div>
