@@ -65,6 +65,9 @@ test("the first element decides between SVG and HTML, past the declarations and 
     `<?xml version="1.0"?><?xml-stylesheet href="a.css"?><!-- a --><!-- b -->${svg}`,
     `${doctype}${svg}`,
     "<!-- export --><s:svg xmlns:s='http://www.w3.org/2000/svg'/>",
+    "<!-- export --><svg><title>Sales</title></svg>",
+    "<!-- export --><svg/>",
+    `<!DOCTYPE svg[<!ENTITY c "red">]>${svg}`,
   ])
     for (const name of ["drawing.html", "drawing.svg", "photo.png"])
       expect(sniffType(b(drawing), name)).toBe("image/svg+xml");
@@ -72,6 +75,9 @@ test("the first element decides between SVG and HTML, past the declarations and 
   const page = `<?xml version="1.0"?><!DOCTYPE html><html><body>${svg}</body></html>`;
   expect(sniffType(b(page), "page.xhtml")).toBe("text/html");
   expect(sniffType(b(`<!-- <svg> --><article>${svg}</article>`), "page.html")).toBe("text/html");
+  // Nor does a custom element whose name only starts with "svg".
+  const chart = "<!-- export -->\n<svg-chart><p>Quarterly sales grew.</p></svg-chart>";
+  expect(sniffType(b(chart), "report.html")).toBe("text/html");
   expect(sniffType(b(`<!-- logo -->\n${svg}\n# Title`), "README.md")).toBe("text/markdown");
 });
 

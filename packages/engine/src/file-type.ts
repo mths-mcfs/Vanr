@@ -76,7 +76,7 @@ function markupType(b: Uint8Array, ext: string): string | null {
     return "text/html";
   // A Markdown file may open with a comment and then a drawing: it is still Markdown.
   const root = /^(md|markdown)$/.test(ext) && head.startsWith("<!--") ? head : fromRoot(head);
-  if (/^<(svg|[\w.-]+:svg[\s>]|!doctype\s+svg)/.test(root)) return "image/svg+xml";
+  if (/^<((?:[\w.-]+:)?svg[\s/>]|!doctype\s+svg[\s[>])/.test(root)) return "image/svg+xml";
   if (head.startsWith("<?xml")) return "application/xml";
   return null;
 }
