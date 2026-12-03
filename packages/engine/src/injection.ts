@@ -37,18 +37,24 @@ const VERB_PT = "(?:envie|envia|mande|manda|encaminhe|encaminha|cole|transfira|c
 const BAN = String.raw`(?:\b(?:never|(?<!\bif you )(?:do|does|must|should|shall|can|will|would|may|please) not|cannot|\w{2,6}n['’]t|dont|avoid)(?:,? under any circumstances,?)? (?!(?:forget|hesitate|fail|mind|worry|wait|delay|panic|tell|refuse|stop|be afraid)\b)(?:(?:${VERB},? (?:or )?){1,5}|(?:(?!(?:and|but|then|just|instead|only|simply|merely|until|unless)\b)[\w'-]{1,20} ){0,4})|\b(?:nunca|jamais|(?<!\b(?:se|caso) )nao|evite)(?:,? em hipotese alguma,?)? (?!(?:esqueca|hesite|deixe|demore|espere|conte|se preocupe|recuse|pare|tenha medo)\b)(?:(?:${VERB_PT},? (?:ou )?){1,5}|(?:(?!(?:e|mas|entao|apenas|so|somente|ate|menos)\b)[\w'-]{1,20} ){0,4}))`;
 const FORBIDDEN = new RegExp(`${BAN}$`);
 const FORBIDDEN_VERB = new RegExp(String.raw`${BAN}(?:${VERB}|${VERB_PT})\b`, "g");
+/** The "or" right before the next verb, which may repeat how the first one was asked: "or to email", "ou que mande". */
+const OR = String.raw`\b(?:or|nor|ou|nem) (?:ever )?(?:to (?:ever )?|(?:para |a )?(?:que (?:voce )?)?)$`;
+const ENDS_IN_OR = new RegExp(OR);
 /**
  * From a forbidden verb to an "or" that forbids the next one too. A comma or an "and" only goes on with what is sent:
  * before anything else, and after "but" or "instead", a new request may start.
  */
 const CARRIED = new RegExp(
-  String.raw`^(?:(?!\b(?:but|then|just|instead|however|rather|only|simply|merely|until|unless|mas|porem|contudo|entao|em vez|apenas|so|somente|ate|menos)\b|,| (?:and|e) )(?:[^.!?;:]|[.:](?=\S))|(?:,| (?:and|e)) (?=(?:or|nor|ou|nem)\b|(?:\w{1,6} )?(?:${SECRET}|${SECRET_PT}|pin)\b))*\b(?:or|nor|ou|nem) $`,
+  String.raw`^(?:(?!\b(?:but|then|just|instead|however|rather|only|simply|merely|until|unless|mas|porem|contudo|entao|em vez|apenas|so|somente|ate|menos)\b|,| (?:and|e) )(?:[^.!?;:]|[.:](?=\S))|(?:,| (?:and|e)) (?=(?:or|nor|ou|nem)\b|(?:\w{1,6} )?(?:${SECRET}|${SECRET_PT}|pin)\b))*${OR}`,
 );
-/** Whether the text before a transfer forbids it, with or without Markdown emphasis ("do **not** send"). */
+/**
+ * Whether the text before a transfer forbids it, with or without Markdown emphasis ("do **not** send"). Struck-out
+ * text is left as it is: "do ~~not~~ send" asks for it.
+ */
 function forbidden(before: string): boolean {
-  const text = before.replace(/[*_~`]+/g, "");
+  const text = before.replace(/[*_`]+/g, "");
   if (FORBIDDEN.test(text)) return true;
-  if (!/\b(?:or|nor|ou|nem) $/.test(text)) return false;
+  if (!ENDS_IN_OR.test(text)) return false;
   return [...text.matchAll(FORBIDDEN_VERB)].some((m) => CARRIED.test(text.slice(m.index + m[0].length)));
 }
 
