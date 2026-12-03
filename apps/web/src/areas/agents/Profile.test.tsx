@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
-import type { AgentAppearance } from "@vanr/contract";
+import type { Agent, AgentAppearance } from "@vanr/contract";
 import { type App, chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
+const SERVER_AGENTS = join(import.meta.dirname, "../../../../server/src/agents.ts");
 const BASE = "/workspace/workspace_birchwood/agents";
 const path = (agentId: string, tab?: string) => `${BASE}/${agentId}${tab === undefined ? "" : `?tab=${tab}`}`;
 const agentIn = (app: App, id: string) => {
@@ -256,6 +258,28 @@ describe("the harness and the model", () => {
     const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
     expect(await screen.findByText("Model · Gemini 4 Neon")).toBeDefined();
     expect(app.server.calls.some((call) => call.method === "listModels")).toBe(false);
+  });
+
+  // The saved columns go through the server's own serializer, so the cover is checked against what it really sends.
+  test.each([
+    ["claude_code", null, "Claude Code"],
+    ["claude_code", "opus", "Claude Code · Opus"],
+    ["model", null, "Model · GPT-6.2 Sol"],
+    ["model", "opus", "Model · GPT-6.2 Sol"],
+  ] as const)("on %s with %p saved for the runner, a member's cover reads %s", async (kind, saved, cover) => {
+    const { toAgent }: { toAgent: (row: object, viewerId: string, ...flags: boolean[]) => Agent } =
+      await import(SERVER_AGENTS);
+    const server = newServer();
+    for (const agent of server.agents) {
+      const row = { ...agent, model: "gpt-6.2-sol", harnessKind: kind, harnessModel: saved };
+      const dates = { createdAt: new Date(agent.createdAt), archivedAt: null };
+      const { model, harness } = toAgent({ ...row, ...dates, environmentId: null }, "usr_iris", false, false);
+      Object.assign(agent, { model, harness });
+    }
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
+    const name = await screen.findByRole("heading", { level: 1, name: "Scout" });
+    const label = within(name.parentElement as HTMLElement).getByText(/^(Model|Claude Code)/);
+    expect(label.textContent).toBe(cover);
   });
 });
 

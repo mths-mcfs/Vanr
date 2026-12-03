@@ -43,8 +43,9 @@ export type HarnessKind = "claude_code" | "codex" | "model";
 export interface AgentHarnessRef {
   environment: string | null;
   kind: HarnessKind;
+  /** The model of this harness; empty when Claude Code or Codex picks its own. */
   model: string;
-  /** The model's name, whoever is looking; null when the catalog doesn't have it. */
+  /** The model's name, whoever is looking; null when the harness picks it or it has no known name. */
   modelLabel: string | null;
 }
 

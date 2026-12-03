@@ -4,8 +4,9 @@
 // and OpenAI keys all along: no call may use them.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
-import type { CredentialProvider } from "@vanr/contract";
+import type { CredentialProvider, HarnessKind } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { PRICE_LIST } from "@vanr/engine/models/prices";
 import { and, eq } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
@@ -14,7 +15,7 @@ import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
-const { agents, credentials, members, messages, runs, usageLines, usageReservations } = schema;
+const { agents, credentials, members, messages, runners, runs, usageLines, usageReservations } = schema;
 
 interface Sent {
   key: string | null;
@@ -272,6 +273,53 @@ test(
     }
     const { model, harness } = await client.getAgent({ workspaceId, agentId });
     expect([model, harness.modelLabel]).toEqual(["gpt-6.2-sol", "GPT-6.2 Sol"]);
+  },
+  SERVER_TEST_MS,
+);
+
+test(
+  "the agent names the model of the harness that answers, not the one another harness keeps",
+  async () => {
+    const { ana, client, workspaceId, key, support } = await team();
+    const credential = await key("openai");
+    const { id: agentId } = await support("switcher", { model: "gpt-6.2-sol", credentialId: credential.id });
+    const { db } = server.deps;
+    const environment = newId("run");
+    await db.insert(runners).values({
+      id: environment,
+      workspaceId,
+      name: "ana-laptop",
+      tokenHash: newId("h"),
+      storeKey: "k",
+      pairedByUserId: ana.user.id,
+      executors: ["claude_code"],
+      access: { folders: [], tools: { claude: true, codex: false, commands: false, browser: false } },
+      cli: { claude_code: { login: "subscription", plan: null, version: "1" } },
+    });
+    await db.update(agents).set({ environmentId: environment }).where(eq(agents.id, agentId));
+    const bia = await memberOf(server, workspaceId, "Bia", `bia${n}@providers.test`);
+    /** The model the runtime resolves, then what a plain member reads in the agent and in the list. */
+    const after = async (body: { harness: HarnessKind; model?: string; agreeToPlanTerms?: boolean }) => {
+      const { resolvedModel } = await client.setAgentRuntime({ workspaceId, agentId, body });
+      const { harness } = await clientOf(bia).getAgent({ workspaceId, agentId });
+      const listed = await clientOf(bia).listAgents({ workspaceId });
+      return [resolvedModel, harness, listed.find((a) => a.id === agentId)?.harness];
+    };
+    const reads = (kind: HarnessKind, model: string, modelLabel: string | null) => {
+      const harness = { kind, model, modelLabel, environment };
+      return [model, harness, harness];
+    };
+    const byDefault = await after({ harness: "claude_code", agreeToPlanTerms: true });
+    const onOpus = await after({ harness: "claude_code", model: "opus" });
+    const direct = await after({ harness: "model", model: "gpt-6.2-sol" });
+    expect({ byDefault, onOpus, direct }).toEqual({
+      byDefault: reads("claude_code", "", null),
+      onOpus: reads("claude_code", "opus", "Opus"),
+      direct: reads("model", "gpt-6.2-sol", "GPT-6.2 Sol"),
+    });
+    // The runner's choice stays saved, and no longer says anything about who answers.
+    const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(row?.harnessModel).toBe("opus");
   },
   SERVER_TEST_MS,
 );
