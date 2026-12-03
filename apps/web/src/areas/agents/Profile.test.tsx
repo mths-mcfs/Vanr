@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
+import type { AgentAppearance } from "@vanr/contract";
 import { type App, chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
 const BASE = "/workspace/workspace_birchwood/agents";
@@ -340,70 +341,67 @@ describe("the agent's settings", () => {
     const part = async (name: string) => within(await screen.findByRole("group", { name }));
     const pressed = async (group: string, option: string) =>
       (await part(group)).getByRole("button", { name: option }).getAttribute("aria-pressed");
-    const preview = () => screen.getByRole("img", { name: "How the agent looks" });
-    const cover = () => document.querySelector(".agent-cover .vr-sigil");
+    const look = (sigil: Element | null) =>
+      ["tone", "body", "eyes", "ink"].map((part) => sigil?.getAttribute(`data-${part}`));
+    const preview = () => look(screen.getByRole("img", { name: "How the agent looks" }));
+    const cover = () => look(document.querySelector(".agent-cover .vr-sigil"));
     const unsaved = () => screen.queryByText("Unsaved changes") !== null;
 
-    // Vanr's earlier values read as themselves, and nothing is waiting to be saved.
-    expect(await pressed("Color", "Moss")).toBe("true");
+    // Each saved value shows as the option it is drawn as, and nothing is waiting to be saved.
+    expect(await pressed("Tile color", "Lime")).toBe("true");
     expect(await pressed("Eyes", "Sleepy")).toBe("true");
-    expect(await pressed("Head", "Leaf")).toBe("true");
-    expect(await pressed("Body", "Speech bubble")).toBe("true");
+    expect(await pressed("Body", "Cat")).toBe("true");
+    expect(await pressed("Ink", "Dark")).toBe("true");
     expect(unsaved()).toBe(false);
-    const before = preview().innerHTML;
-    expect(cover()?.innerHTML).toBe(before);
+    expect(preview()).toEqual(["lima", "cat", "sleepy", "dark"]);
+    expect(cover()).toEqual(preview());
 
-    // Picking another mouth and going back leaves nothing to save.
-    await app.user.click((await part("Mouth")).getByRole("button", { name: "Grin" }));
+    // Picking another ink and going back leaves nothing to save.
+    await app.user.click((await part("Ink")).getByRole("button", { name: "Light" }));
     expect(unsaved()).toBe(true);
-    await app.user.click((await part("Mouth")).getByRole("button", { name: "None" }));
+    await app.user.click((await part("Ink")).getByRole("button", { name: "Dark" }));
     expect(unsaved()).toBe(false);
 
-    await app.user.click((await part("Body")).getByRole("button", { name: "Thought" }));
-    await app.user.click((await part("Mouth")).getByRole("button", { name: "Grin" }));
-    await app.user.click((await part("Face and neck")).getByRole("button", { name: "Glasses" }));
-    expect(preview().innerHTML === before).toBe(false);
+    await app.user.click((await part("Body")).getByRole("button", { name: "Ghost" }));
+    await app.user.click((await part("Ink")).getByRole("button", { name: "Light" }));
+    expect(preview()).toEqual(["lima", "ghost", "sleepy", "light"]);
+    expect(cover()).toEqual(["lima", "cat", "sleepy", "dark"]);
     await app.user.click(screen.getByRole("button", { name: "Save settings" }));
     expect(await screen.findByText("Settings saved")).toBeDefined();
-    expect(agentIn(app, "agt_tally").appearance).toMatchObject({
+    // What was not picked stays as it was saved.
+    expect(agentIn(app, "agt_tally").appearance).toEqual({
       color: "moss",
       eyes: "sleepy",
       adornment: "leaf",
-      body: "cloud",
-      mouth: "grin",
-      extra: "glasses",
+      body: "ghost",
+      ink: "light",
     });
-    await waitFor(() => expect(cover()?.innerHTML).toBe(preview().innerHTML));
+    await waitFor(() => expect(cover()).toEqual(preview()));
     expect(unsaved()).toBe(false);
   });
 
-  test("the eyes and mouth thumbnails leave out the sunglasses and mustache that would cover them", async () => {
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
-    const part = async (name: string) => within(await screen.findByRole("group", { name }));
-    const paths = (element: Element) => [...element.querySelectorAll("path")].map((p) => p.getAttribute("d"));
-    const preview = () => screen.getByRole("img", { name: "How the agent looks" });
-    const bare = new Set(paths(await screen.findByRole("img", { name: "How the agent looks" })));
-    const face = await part("Face and neck");
-    await app.user.click(face.getByRole("button", { name: "Sunglasses" }));
-    const shades = paths(preview()).filter((d) => !bare.has(d));
-    await app.user.click(face.getByRole("button", { name: "Mustache" }));
-    const mustache = paths(preview()).filter((d) => !bare.has(d));
-    expect(shades.length > 0 && mustache.length > 0).toBe(true);
-    for (const row of ["Eyes", "Mouth"]) {
-      for (const button of (await part(row)).getAllByRole("button")) {
-        expect(paths(button).some((d) => shades.includes(d) || mustache.includes(d))).toBe(false);
-      }
-    }
-  });
-
-  test("Shuffle gives the agent another look", async () => {
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
+  test("Shuffle gives the agent another look, and saving it keeps the parts that are no longer drawn", async () => {
+    const server = newServer();
+    const earlier = { adornment: "leaf", mouth: "grin", extra: "tie" } as const;
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) tally.appearance = { ...earlier, color: "moss", eyes: "sleepy" };
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
     const preview = await screen.findByRole("img", { name: "How the agent looks" });
-    const before = preview.innerHTML;
-    // One shuffle in tens of thousands lands on the look it had; a second try rules that out.
-    await app.user.click(screen.getByRole("button", { name: "Shuffle" }));
-    if (preview.innerHTML === before) await app.user.click(screen.getByRole("button", { name: "Shuffle" }));
-    expect(screen.getByRole("img", { name: "How the agent looks" }).innerHTML === before).toBe(false);
+    const look = () => JSON.stringify({ ...preview.dataset });
+    const before = look();
+    // One shuffle in a thousand lands on the look it had; a few more tries rule that out.
+    for (let i = 0; i < 4 && look() === before; i++)
+      await app.user.click(screen.getByRole("button", { name: "Shuffle" }));
+    expect(look() === before).toBe(false);
+    await app.user.click(screen.getByRole("button", { name: "Save settings" }));
+    expect(await screen.findByText("Settings saved")).toBeDefined();
+    expect(agentIn(app, "agt_tally").appearance).toEqual({
+      ...earlier,
+      body: preview.dataset.body,
+      color: preview.dataset.tone,
+      eyes: preview.dataset.eyes,
+      ink: preview.dataset.ink,
+    } as AgentAppearance);
   });
 
   test("Enter in a read-only settings form sends nothing", async () => {

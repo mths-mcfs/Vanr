@@ -60,11 +60,11 @@ export function Frame() {
 /** Every sigil in the workspace draws an agent's stored look from the agent list the frame keeps. */
 function AgentLooks({ workspaceId, children }: { workspaceId: string; children: ReactNode }) {
   const agents = useApiQuery("listAgents", { workspaceId }, { staleTime: AGENTS_FRESH_MS });
-  const lookOf = useMemo(() => {
-    const looks = new Map((agents.data ?? []).map((agent) => [agent.id, agent.appearance]));
-    return (agentId: string) => looks.get(agentId);
+  const agentOf = useMemo(() => {
+    const byId = new Map((agents.data ?? []).map((agent) => [agent.id, agent]));
+    return (agentId: string) => byId.get(agentId);
   }, [agents.data]);
-  return <AgentLookProvider lookOf={lookOf}>{children}</AgentLookProvider>;
+  return <AgentLookProvider agentOf={agentOf}>{children}</AgentLookProvider>;
 }
 
 function NoAccess() {

@@ -53,7 +53,7 @@ export const en: Copy = {
     },
     identity: {
       title: "People and agents",
-      note: "People are round. Agents carry a sigil drawn from their id.",
+      note: "People are round. Agents have a face; one whose look is unknown carries a rune drawn from its id.",
     },
     faces: {
       title: "Agent faces",
@@ -236,15 +236,15 @@ export const en: Copy = {
   },
   faceParts: {
     body: "Body",
-    color: "Color",
+    color: "Tile color",
     eyes: "Eyes",
-    mouth: "Mouth",
-    adornment: "Head",
-    extra: "Face and neck",
+    ink: "Ink",
   },
+  followCaption: "Eyes that follow the pointer.",
+  initialsCaption: "Initials in place of the body.",
   frameParts: {
     workingName: (agent) => `${agent}, working`,
-    workingCaption: "A lit sigil is an agent in the middle of a run.",
+    workingCaption: "Moving eyes or a lit tile: an agent in the middle of a run.",
     failedHeading: "The agents could not be loaded",
     failedExplanation: "Vanr could not be reached. Check your connection and try again.",
     retryButton: "Try again",

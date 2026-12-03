@@ -310,6 +310,10 @@ describe("views, who, and moving things", () => {
 
   test("each agent has its own lane in the day, under its name", async () => {
     const server = newServer();
+    const colors = { agt_scout: "lavanda", agt_ledger: "moss" };
+    for (const agent of server.agents)
+      if (agent.id === "agt_scout" || agent.id === "agt_ledger")
+        agent.appearance = { ...agent.appearance, color: colors[agent.id] };
     for (const [id, title, agent, hour] of [
       ["evt_scout", "Supplier sync", "agt_scout", 16],
       ["evt_ledger", "Invoice run", "agt_ledger", 17],
@@ -336,6 +340,12 @@ describe("views, who, and moving things", () => {
     expect(ledger.getAllByRole("button").map((button) => button.textContent)).toEqual([
       expect.stringContaining("Invoice run"),
     ]);
+    // Each lane is in its agent's hue, whether its tile color is one of today's or an earlier one.
+    await waitFor(() =>
+      expect(
+        ["Scout", "Ledger"].map((name) => thursday.getByRole("region", { name }).getAttribute("data-tone")),
+      ).toEqual(["violet", "moss"]),
+    );
   });
 
   test("a run is skipped from its dialog and shows struck through; who can't change the routine can't skip", async () => {

@@ -3,6 +3,7 @@
 import {
   AGENT_BODIES,
   AGENT_EXTRAS,
+  AGENT_INKS,
   AGENT_MOUTHS,
   type AgentAppearance,
   type AgentInbox,
@@ -86,13 +87,14 @@ function toInstructionVersion(v: InstructionVersionRow): InstructionVersion {
 }
 
 const part = z.string().trim().min(1).max(32);
-/** The free parts stay free text; the body, the mouth and the extra take only the contract's lists. */
+/** The free parts stay free text; the body, the ink, the mouth and the extra take only the contract's lists. */
 const appearance = z
   .object({
     color: part,
     eyes: part,
     adornment: part,
     body: z.enum(AGENT_BODIES).optional(),
+    ink: z.enum(AGENT_INKS).optional(),
     mouth: z.enum(AGENT_MOUTHS).optional(),
     extra: z.enum(AGENT_EXTRAS).optional(),
   })

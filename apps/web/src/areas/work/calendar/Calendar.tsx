@@ -8,7 +8,7 @@
 // change pushed to the page, and every minute.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
-import { Button, useToast } from "@vanr/ui";
+import { type AgentLook, Button, normalizeLook, useToast } from "@vanr/ui";
 import { CalendarPlus, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
@@ -248,11 +248,28 @@ function Choice<T extends string>({
   );
 }
 
-/** Each agent's color, as its appearance has it. */
+/** The calendar's tone for each tile color: the tiles of one hue share it. */
+const TONES: Record<AgentLook["color"], string> = {
+  lavanda: "violet",
+  violeta: "violet",
+  rosa: "rose",
+  coral: "clay",
+  ambar: "amber",
+  lima: "moss",
+  menta: "teal",
+  ceu: "cobalt",
+  pessego: "clay",
+  neve: "ink",
+  noite: "ink",
+};
+
+/** Each agent's color, as its face has it. */
 function useTones(workspaceId: string): Tones {
   const agents = useApiQuery("listAgents", { workspaceId });
   return useMemo(() => {
-    const byId = new Map((agents.data ?? []).map((agent) => [agent.id, agent.appearance.color]));
+    const byId = new Map(
+      (agents.data ?? []).map((agent) => [agent.id, TONES[normalizeLook(agent.appearance).color]]),
+    );
     return (agentId) => byId.get(agentId);
   }, [agents.data]);
 }

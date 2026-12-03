@@ -1,4 +1,4 @@
-// An agent's appearance read from the server: an optional part (body, mouth, extra) holding a value this
+// An agent's appearance read from the server: an optional part (body, ink, mouth, extra) holding a value this
 // client doesn't know reads as absent, so a newer server or an old row never breaks a whole agent list.
 import { expect, test } from "bun:test";
 import { createClient } from "../src/client.ts";
@@ -24,10 +24,10 @@ const agent = (id: string, appearance: Record<string, unknown>) => ({
 
 const look = { adornment: "none", color: "blue", eyes: "dot" };
 
-test("an unknown body, mouth or extra drops that part only, and the list still loads", async () => {
+test("an unknown body, ink, mouth or extra drops that part only, and the list still loads", async () => {
   const agents = [
-    agent("ok", { ...look, body: "cloud", mouth: "grin", extra: "tie" }),
-    agent("newer", { ...look, body: "blob", mouth: "grin", extra: 7 }),
+    agent("ok", { ...look, body: "cat", ink: "light", mouth: "grin", extra: "tie" }),
+    agent("newer", { ...look, body: "blob", ink: "sepia", mouth: "grin", extra: 7 }),
     agent("old", look),
   ];
   const client = createClient({
@@ -37,7 +37,7 @@ test("an unknown body, mouth or extra drops that part only, and the list still l
   });
   const list = await client.api.listAgents({ workspaceId: "ws_1" });
   expect(list.map((a) => a.appearance)).toEqual([
-    { ...look, body: "cloud", mouth: "grin", extra: "tie" },
+    { ...look, body: "cat", ink: "light", mouth: "grin", extra: "tie" },
     { ...look, mouth: "grin" },
     look,
   ]);

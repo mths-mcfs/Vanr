@@ -1,6 +1,6 @@
 // Agents end to end, against the real server and its runtime with the fake model: create an agent,
 // test new instructions in the lab, turn one of its runs into a workspace skill, and give it a new look.
-import type { APIRequestContext } from "@playwright/test";
+import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 
 /** An agent made through the API, in the workspace's #general. */
@@ -194,74 +194,89 @@ test("an owner gives an agent a new look, and the same face shows in the list an
   const settings = `/workspace/${workspaceId}/agents/${agentId}?tab=settings`;
   const option = (part: string, name: string) =>
     page.getByRole("group", { name: part, exact: true }).getByRole("button", { name, exact: true });
+  const picked = async (looks: [part: string, name: string][]) => {
+    for (const [part, name] of looks)
+      await expect(option(part, name)).toHaveAttribute("aria-pressed", "true");
+  };
   const unsaved = page.getByText(t("agents", "settings.unsaved"));
+  const save = page.getByRole("button", { name: t("agents", "settings.save") });
   const preview = page.getByRole("img", { name: t("agents", "appearance.preview") });
+  const draws = async (sigil: Locator, [tone, body, eyes, ink]: [string, string, string, string]) => {
+    await expect(sigil).toHaveAttribute("data-tone", tone);
+    await expect(sigil).toHaveAttribute("data-body", body);
+    await expect(sigil).toHaveAttribute("data-eyes", eyes);
+    await expect(sigil).toHaveAttribute("data-ink", ink);
+  };
+  /** Every id on the page is unique, and each drawing's fills, clips and filters are its own. */
+  const ownDefs = async () =>
+    expect(
+      await page.evaluate(() => {
+        const ids = [...document.querySelectorAll("[id]")].map((node) => node.id);
+        const faces = [...document.querySelectorAll(".vr-sigil--face svg")];
+        const strays = faces.flatMap((face) =>
+          [...face.outerHTML.matchAll(/url\(#([^)]+)\)/g)].filter(
+            ([, id]) => id === undefined || !face.contains(document.getElementById(id)),
+          ),
+        );
+        return { faces: faces.length > 0, repeated: ids.length - new Set(ids).size, strays: strays.length };
+      }),
+    ).toEqual({ faces: true, repeated: 0, strays: 0 });
 
-  // The agent saved before keeps its look: its own colour, eyes and adornment, nothing waiting to save.
+  // The agent saved before shows as the options it is drawn as, with nothing waiting to save.
   await page.goto(settings);
-  await expect(option(t("agents", "appearance.color"), t("agents", "appearance.color.moss"))).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(option(t("agents", "appearance.eyes"), t("agents", "appearance.eyes.sleepy"))).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(
-    option(t("agents", "appearance.adornment"), t("agents", "appearance.adornment.leaf")),
-  ).toHaveAttribute("aria-pressed", "true");
-  await expect(option(t("agents", "appearance.body"), t("agents", "appearance.body.bubble"))).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(preview).toHaveAttribute("data-tone", "moss");
+  await picked([
+    [t("agents", "appearance.color"), t("agents", "appearance.color.lima")],
+    [t("agents", "appearance.eyes"), t("agents", "appearance.eyes.sleepy")],
+    [t("agents", "appearance.body"), t("agents", "appearance.body.cat")],
+    [t("agents", "appearance.ink"), t("agents", "appearance.ink.dark")],
+  ]);
+  await draws(preview, ["lima", "cat", "sleepy", "dark"]);
   await expect(unsaved).toBeHidden();
-  const before = await preview.innerHTML();
 
-  await option(t("agents", "appearance.body"), t("agents", "appearance.body.cloud")).click();
-  await option(t("agents", "appearance.mouth"), t("agents", "appearance.mouth.grin")).click();
-  await option(t("agents", "appearance.extra"), t("agents", "appearance.extra.glasses")).click();
+  await option(t("agents", "appearance.body"), t("agents", "appearance.body.ghost")).click();
+  await option(t("agents", "appearance.color"), t("agents", "appearance.color.lavanda")).click();
+  await option(t("agents", "appearance.eyes"), t("agents", "appearance.eyes.bean")).click();
   await expect(unsaved).toBeVisible();
-  expect(await preview.innerHTML()).not.toBe(before);
-  await page.getByRole("button", { name: t("agents", "settings.save") }).click();
+  await save.click();
   // The hint clears only once the saved agent comes back with the same look.
   await expect(unsaved).toBeHidden();
 
   // The look survives a reload, and the database's key order leaves nothing unsaved.
   await page.reload();
-  await expect(option(t("agents", "appearance.body"), t("agents", "appearance.body.cloud"))).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(option(t("agents", "appearance.mouth"), t("agents", "appearance.mouth.grin"))).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(
-    option(t("agents", "appearance.extra"), t("agents", "appearance.extra.glasses")),
-  ).toHaveAttribute("aria-pressed", "true");
-  await expect(option(t("agents", "appearance.color"), t("agents", "appearance.color.moss"))).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  await draws(preview, ["lavanda", "ghost", "bean", "dark"]);
   await expect(unsaved).toBeHidden();
-  const face = await preview.innerHTML();
-  expect(face).not.toBe(before);
+
+  // So does an edit of the ink alone.
+  await option(t("agents", "appearance.ink"), t("agents", "appearance.ink.light")).click();
+  await expect(unsaved).toBeVisible();
+  await save.click();
+  await expect(unsaved).toBeHidden();
+  await page.reload();
+  await picked([
+    [t("agents", "appearance.color"), t("agents", "appearance.color.lavanda")],
+    [t("agents", "appearance.eyes"), t("agents", "appearance.eyes.bean")],
+    [t("agents", "appearance.body"), t("agents", "appearance.body.ghost")],
+    [t("agents", "appearance.ink"), t("agents", "appearance.ink.light")],
+  ]);
+  const look: [string, string, string, string] = ["lavanda", "ghost", "bean", "light"];
+  await draws(preview, look);
+  await expect(unsaved).toBeHidden();
+  await ownDefs();
 
   // The same face in the agent list and in the chat's list of agent conversations.
   await page.goto(`/workspace/${workspaceId}/agents`);
-  const row = page
-    .getByRole("main")
-    .getByRole("listitem")
-    .filter({ hasText: "Pier Scout" })
-    .locator(".vr-sigil");
-  await expect(row).toHaveAttribute("data-tone", "moss");
-  expect(await row.innerHTML()).toBe(face);
+  await draws(
+    page.getByRole("main").getByRole("listitem").filter({ hasText: "Pier Scout" }).locator(".vr-sigil"),
+    look,
+  );
+  await ownDefs();
   await page.goto(`/workspace/${workspaceId}/channel/${generalId}`);
-  const chat = page
-    .getByRole("complementary")
-    .getByRole("link", { name: "Pier Scout", exact: true })
-    .locator(".vr-sigil");
-  await expect(chat).toHaveAttribute("data-tone", "moss");
-  expect(await chat.innerHTML()).toBe(face);
+  await draws(
+    page
+      .getByRole("complementary")
+      .getByRole("link", { name: "Pier Scout", exact: true })
+      .locator(".vr-sigil"),
+    look,
+  );
+  await ownDefs();
 });

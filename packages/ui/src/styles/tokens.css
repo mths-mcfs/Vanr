@@ -71,7 +71,7 @@
     --vr-neutral-fg: light-dark(#45463e, #b8b8b8);
     --vr-neutral-wash: light-dark(#e1ded0, #111111);
 
-    /* Agent tones: the wash a face is filled with and the ink it is drawn in */
+    /* Agent tones: the wash and the ink of what belongs to an agent in the calendar */
     --vr-agent-teal-wash: light-dark(#d3ebe7, #173430);
     --vr-agent-teal-ink: light-dark(#12665f, #6fd0c3);
     --vr-agent-cobalt-wash: light-dark(#dde2f6, #252b47);

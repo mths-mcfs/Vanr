@@ -12,7 +12,7 @@ const OPEN_STATES = ["active", "pending", "awaiting_input"] as const;
 type Open = (typeof OPEN_STATES)[number];
 const OPEN: ReadonlySet<string> = new Set(OPEN_STATES);
 
-/** An agent's color (its appearance's tone), when it is known. */
+/** The tone an agent's entries are drawn in, when the agent is known. */
 export type Tones = (agentId: string) => string | undefined;
 
 export function DayEntry({

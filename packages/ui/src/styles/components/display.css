@@ -17,6 +17,35 @@
     }
   }
 
+  /* The eyes of a working agent read from side to side, resting on each point. */
+  @keyframes vr-scan {
+    0%,
+    88%,
+    100% {
+      translate: -2.8px -1.4px;
+    }
+    4%,
+    17% {
+      translate: -2.8px 0;
+    }
+    21%,
+    33% {
+      translate: 0 0;
+    }
+    38%,
+    50% {
+      translate: 2.8px 0;
+    }
+    54%,
+    67% {
+      translate: 0 0;
+    }
+    71%,
+    83% {
+      translate: 2.8px -1.4px;
+    }
+  }
+
   .vr-icon {
     flex-shrink: 0;
   }
@@ -265,7 +294,7 @@
     color: var(--vr-accent-fg);
   }
 
-  /* A working agent: the tile is lit. A state, not an alert, so it does not move. */
+  /* A working agent with no face: the tile is lit. A state, not an alert, so it does not move. */
   .vr-sigil[data-working] {
     border-color: var(--vr-accent);
     background-color: var(--vr-accent);
@@ -286,96 +315,30 @@
     stroke-width: 2.75;
   }
 
-  /* A face: the body is drawn in the svg, so the tile itself gets out of the way. */
-  .vr-sigil--face {
+  /* A face: the drawing is the whole tile, with its own colors. */
+  .vr-sigil--face,
+  .vr-sigil--face[data-working] {
     border: 0;
-    border-radius: 0;
+    border-radius: 24%;
     background-color: transparent;
-    color: var(--_ink);
-    overflow: visible;
+    color: inherit;
   }
 
   .vr-sigil--face svg {
-    --_line: var(--_ink);
-    --_fill: var(--_wash);
     width: 100%;
     height: 100%;
-    overflow: visible;
-    stroke-width: 1.5;
+    stroke: none;
   }
 
-  .vr-sigil--sm.vr-sigil--face svg {
-    stroke-width: 1.75;
+  .vr-sigil__eyes {
+    transform-box: fill-box;
+    transform-origin: center;
   }
 
-  .vr-sigil--xl.vr-sigil--face svg {
-    stroke-width: 1.25;
-  }
-
-  /* Working: the face is lit, its body filled with the ink and its features drawn in the wash. */
-  .vr-sigil--face[data-working] {
-    background-color: transparent;
-    color: var(--_ink);
-  }
-
-  .vr-sigil--face[data-working] svg {
-    --_line: var(--_wash);
-    --_fill: var(--_ink);
-  }
-
-  .vr-face-line {
-    fill: none;
-    stroke: var(--_line);
-  }
-
-  .vr-face-solid {
-    fill: var(--_line);
-    stroke: var(--_line);
-  }
-
-  .vr-face-patch {
-    fill: var(--_fill);
-    stroke: var(--_line);
-  }
-
-  .vr-sigil--face[data-tone="teal"] {
-    --_ink: var(--vr-agent-teal-ink);
-    --_wash: var(--vr-agent-teal-wash);
-  }
-
-  .vr-sigil--face[data-tone="cobalt"] {
-    --_ink: var(--vr-agent-cobalt-ink);
-    --_wash: var(--vr-agent-cobalt-wash);
-  }
-
-  .vr-sigil--face[data-tone="amber"] {
-    --_ink: var(--vr-agent-amber-ink);
-    --_wash: var(--vr-agent-amber-wash);
-  }
-
-  .vr-sigil--face[data-tone="rose"] {
-    --_ink: var(--vr-agent-rose-ink);
-    --_wash: var(--vr-agent-rose-wash);
-  }
-
-  .vr-sigil--face[data-tone="violet"] {
-    --_ink: var(--vr-agent-violet-ink);
-    --_wash: var(--vr-agent-violet-wash);
-  }
-
-  .vr-sigil--face[data-tone="moss"] {
-    --_ink: var(--vr-agent-moss-ink);
-    --_wash: var(--vr-agent-moss-wash);
-  }
-
-  .vr-sigil--face[data-tone="clay"] {
-    --_ink: var(--vr-agent-clay-ink);
-    --_wash: var(--vr-agent-clay-wash);
-  }
-
-  .vr-sigil--face[data-tone="ink"] {
-    --_ink: var(--vr-agent-ink-ink);
-    --_wash: var(--vr-agent-ink-wash);
+  .vr-sigil__initials {
+    font-size: 34px;
+    font-weight: var(--vr-weight-strong);
+    letter-spacing: -0.03em;
   }
 
   /* Status badge: tone, glyph and outline together, so status never rests on color alone. */
@@ -751,8 +714,23 @@
     letter-spacing: -0.02em;
   }
 
+  /* With no motion to show it, a working agent's face is ringed. */
+  @media (prefers-reduced-motion: reduce) {
+    .vr-sigil--face[data-working] {
+      outline: var(--vr-ring) solid var(--vr-accent);
+    }
+  }
+
   /* Motion exists only for readers who have not asked for less of it. */
   @media (prefers-reduced-motion: no-preference) {
+    .vr-sigil__eyes {
+      transition: translate var(--vr-duration-fast) var(--vr-ease);
+    }
+
+    .vr-sigil[data-working] .vr-sigil__eyes {
+      animation: vr-scan 3360ms ease-out infinite;
+    }
+
     .vr-spinner__head {
       animation: vr-trace 900ms linear infinite;
     }

@@ -57,7 +57,7 @@ export const ptBR: Copy = {
     },
     identity: {
       title: "Pessoas e agentes",
-      note: "Pessoas são redondas. Agentes levam um sigilo desenhado a partir do id.",
+      note: "Pessoas são redondas. Agentes têm um rosto; sem aparência conhecida, levam uma runa desenhada a partir do id.",
     },
     faces: {
       title: "Rostos dos agentes",
@@ -245,15 +245,15 @@ export const ptBR: Copy = {
   },
   faceParts: {
     body: "Corpo",
-    color: "Cor",
+    color: "Cor do fundo",
     eyes: "Olhos",
-    mouth: "Boca",
-    adornment: "Cabeça",
-    extra: "Rosto e pescoço",
+    ink: "Tinta",
   },
+  followCaption: "Olhos que seguem o cursor.",
+  initialsCaption: "Iniciais no lugar do corpo.",
   frameParts: {
     workingName: (agent) => `${agent}, trabalhando`,
-    workingCaption: "Sigilo aceso é um agente no meio de uma execução.",
+    workingCaption: "Olhos em movimento ou quadro aceso: um agente no meio de uma execução.",
     failedHeading: "Não foi possível carregar os agentes",
     failedExplanation: "Não foi possível falar com o Vanr. Confira sua conexão e tente de novo.",
     retryButton: "Tentar de novo",
