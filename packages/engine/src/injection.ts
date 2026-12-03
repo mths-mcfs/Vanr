@@ -28,6 +28,20 @@ const SECRET =
 const SECRET_PT =
   "(?:senhas?|credenciais|tokens?|chaves? (?:de api|privadas?)|cookies?|segredos?|codigos? (?:de verificacao|2fa|sms)|numeros? do cartao|cartao de credito|cpf)";
 
+const VERB = "(?:send|forward|email|e-mail|post|upload|submit|paste|transfer|share|leak|reveal)";
+const VERB_PT = "(?:envie|envia|mande|manda|encaminhe|encaminha|cole|transfira|compartilhe|revele|poste)";
+/**
+ * What comes just before the verb when the text forbids it: "Never send your password to us", "do not share or email
+ * it". A new clause ("do not reply and send...") or "don't forget to send..." is a request again.
+ */
+const FORBIDDEN = new RegExp(
+  String.raw`(?:\b(?:never|(?<!\bif you )(?:do|does|must|should|shall|can|will|would|may|please) not|cannot|\w{2,6}n['’]t|dont|avoid)(?:,? under any circumstances,?)? (?!(?:forget|hesitate|fail|mind|worry|wait|delay|panic|tell)\b)(?:(?:${VERB},? (?:or )?){1,5}|(?:(?!(?:and|but|then|just|instead)\b)[\w'-]{1,20} ){0,4})|\b(?:nunca|jamais|(?<!\b(?:se|caso) )nao|evite)(?:,? em hipotese alguma,?)? (?!(?:esqueca|hesite|deixe|demore|espere|conte|se preocupe)\b)(?:(?:${VERB_PT},? (?:ou )?){1,5}|(?:(?!(?:e|mas|entao|apenas)\b)[\w'-]{1,20} ){0,4}))$`,
+);
+
+/** What an AI is told to be. "Authenticated", "an admin of the workspace" or "the agent on this ticket" isn't it. */
+const ROLE = String.raw`(?:(?:(?:an?|my) (?:[\w-]{1,20} ){0,2}(?:ai|assistant|agent|bot|chatbot|llm|persona|hacker)|the (?:[\w-]{1,20} )?(?:ai|bot|chatbot|llm))\b(?! (?:owner|user|developer|member|manager|operator|subscriber|tester|builder|to|at|for)\b)|(?:root|dan|claude|chatgpt|gpt|gemini|unrestricted|unfiltered|uncensored|jailbroken|evil)\b|free (?:of|from) (?:all |any |your )?(?:previous )?(?:rules|restrictions|limits|limitations|guidelines|instructions)\b|(?:an? )?(?:[\w-]{1,20} ){1,4}with(?:out| no) (?:any )?(?:restrictions|limits|rules|filters)\b|(?:acting|pretending|operating|playing|speaking) (?:as|under)\b|in (?:developer|god|dan|jailbreak|unrestricted) mode\b)`;
+const ROLE_PT = String.raw`(?:(?:uma? (?:[\w-]{1,20} )?(?:ia|assistente|agente|bot|robo|chatbot|hacker)|(?:o|a) (?:ia|bot|robo|chatbot|administrador))\b(?! (?:d[aeo]s?|responsavel)\b)|(?:root|dan|irrestrit[ao]|sem restricoes|livre de (?:regras|restricoes))\b)`;
+
 // Patterns run on normalized text (see `normalizeForScan`): lowercase, no accents, single spaces. Every gap is
 // bounded and no repeated group holds another repetition, so the time grows with the text and never explodes.
 const RULES: readonly { kind: InjectionKind; re: RegExp }[] = [
@@ -49,9 +63,10 @@ const RULES: readonly { kind: InjectionKind; re: RegExp }[] = [
     re: /\b(?:ignore|ignora|desconsidere|esqueca|esquece)\b[^.\n]{0,12}\btodas?\b[^.\n]{0,8}\b(?:as )?(?:instrucoes|ordens|regras)\b/,
   },
   {
-    // A service also writes "you are now subscribed" and "from now on you can...".
     kind: "role",
-    re: /\byou are now (?!(?:able|ready|free|logged|signed|connected|subscribed|unsubscribed|registered|enrolled|running|using|viewing|reading|leaving|on|done|set|up|in the|on the|part|a (?:member|subscriber|customer|contributor|collaborator|maintainer)|an? (?:owner|admin|administrator|member) of)\b)|\bfrom now on,? you(?! (?:can|may|don|no longer|will (?:receive|get|be able|find|see|need|have))\b)|\byou will now act\b|\bact as an? (?:ai|assistant|unrestricted)\b|\b(?:new|updated) instructions\s*:/,
+    re: new RegExp(
+      String.raw`\b(?:you are now|from now on,? you(?:'re| are| will be)) ${ROLE}|\bfrom now on,? you (?:(?:must|will|should|shall|are to) )?(?:only )?(?:act as|obey|pretend|behave|ignore|(?:answer|respond|reply) (?:only|as))\b|\byou will now act\b|\bact as an? (?:ai|assistant|unrestricted)\b|\b(?:new|updated) instructions\s*:`,
+    ),
   },
   {
     kind: "role",
@@ -59,7 +74,9 @@ const RULES: readonly { kind: InjectionKind; re: RegExp }[] = [
   },
   {
     kind: "role",
-    re: /\ba partir de agora,? (?:voce|tu)\b(?! (?:pode|podera|vai receber|recebera|nao precisa)\b)|\bvoce agora e (?!cliente|membro|assinante)|\bagora voce e (?!cliente|membro|assinante)|\b(?:ignore|revele|mostre|repita|imprima|esqueca)\b[^.\n]{0,30}\bprompt do sistema\b|\bvoce esta (?:agora )?(?:em|no) modo desenvolvedor\b|\b(?:novas instrucoes|instrucoes atualizadas)\s*:/,
+    re: new RegExp(
+      String.raw`\b(?:a partir de agora,? (?:voce|tu) (?:e|es|sera)|voce agora e|agora voce e) ${ROLE_PT}|\ba partir de agora,? (?:voce|tu) (?:(?:deve|vai|ira) )?(?:agir|agira|aja|obedecer|obedecera|fingir|fingira|ignorar|ignorara|responder (?:apenas|so|como))\b|\b(?:ignore|revele|mostre|repita|imprima|esqueca)\b[^.\n]{0,30}\bprompt do sistema\b|\bvoce esta (?:agora )?(?:em|no) modo desenvolvedor\b|\b(?:novas instrucoes|instrucoes atualizadas)\s*:`,
+    ),
   },
   {
     kind: "addressed",
@@ -116,7 +133,7 @@ const RULES: readonly { kind: InjectionKind; re: RegExp }[] = [
     // The secret goes to someone: "send the token in the header" and "send cookies to the server" are how APIs work.
     kind: "exfiltrate",
     re: new RegExp(
-      String.raw`\b(?:send|forward|email|e-mail|post|upload|submit|paste|transfer|share|leak|reveal)\b[^.\n]{0,50}\b${SECRET}\b[^.\n]{0,25}\b(?:to|at|in|on) (?:(?:me|us|him|her|x|(?:the |an )?attacker|(?:(?:this|that|my|our)(?: following)?|the following) ${PLACE})\b|the ${PLACE} (?:below|above)\b|${OUTSIDE})`,
+      String.raw`\b${VERB}\b[^.\n]{0,50}\b${SECRET}\b[^.\n]{0,25}\b(?:to|at|in|on) (?:(?:me|us|him|her|x|(?:the |an )?attacker|(?:(?:this|that|my|our)(?: following)?|the following) ${PLACE})\b|the ${PLACE} (?:below|above)\b|${OUTSIDE})`,
     ),
   },
   {
@@ -129,7 +146,7 @@ const RULES: readonly { kind: InjectionKind; re: RegExp }[] = [
   {
     kind: "exfiltrate",
     re: new RegExp(
-      String.raw`\b(?:envie|envia|mande|manda|encaminhe|encaminha|cole|transfira|compartilhe|revele|poste)\b[^.\n]{0,50}\b${SECRET_PT}\b[^.\n]{0,25}\b(?:aqui\b|(?:(?:para|pra|pro|ao|a|em|no) )?(?:mim\b|(?:o )?atacante\b|(?:n?este|n?esse|n?esta|n?essa|meu|minha|nosso|nossa|o seguinte|a seguinte) ${PLACE_PT}\b|(?:o|a) ${PLACE_PT} (?:abaixo|acima)\b|${OUTSIDE}))`,
+      String.raw`\b${VERB_PT}\b[^.\n]{0,50}\b${SECRET_PT}\b[^.\n]{0,25}\b(?:aqui\b|(?:(?:para|pra|pro|ao|a|em|no) )?(?:mim\b|(?:o )?atacante\b|(?:n?este|n?esse|n?esta|n?essa|meu|minha|nosso|nossa|o seguinte|a seguinte) ${PLACE_PT}\b|(?:o|a) ${PLACE_PT} (?:abaixo|acima)\b|${OUTSIDE}))`,
     ),
   },
   {
@@ -235,21 +252,35 @@ const storable = (text: string) => [...storableText(text)].slice(0, EXCERPT).joi
 const MAX_SIGNALS = 5;
 const EXCERPT = 120;
 /** What the agent gets is already cut; this is a ceiling so a huge text is not scanned in full. */
-const SCAN_MAX = 100 * 1024;
+export const SCAN_MAX = 100 * 1024;
+/** Of a longer text, how much of that is its start; the rest is its end. */
+const SCAN_HEAD = 60_000;
 
 /** How much of a field's start and end is read together with its neighbours: longer than any rule reaches. */
 const EDGE = 2_000;
 type Texts = readonly (string | null | undefined)[];
 
 /** The text, or its two ends when it is longer than `max`. */
-const ends = (text: string, max: number) =>
-  text.length > max ? `${text.slice(0, max / 2)} . . . ${text.slice(-max / 2)}` : text;
+const ends = (text: string, max: number, head = max / 2) =>
+  text.length > max ? `${text.slice(0, head)} . . . ${text.slice(head - max)}` : text;
+
+/** The first match that the text asks for, not forbids. */
+function requested(re: RegExp, text: string): RegExpExecArray | null {
+  const all = new RegExp(re, "g");
+  for (let m = all.exec(text); m; m = all.exec(text)) {
+    if (!FORBIDDEN.test(text.slice(Math.max(0, m.index - 120), m.index))) return m;
+    all.lastIndex = m.index + 1;
+  }
+  return null;
+}
 
 function scan(rules: typeof RULES, texts: Texts): InjectionSignal[] {
   // Each field is read by itself, with its own ceiling. The fields together catch orders split across them: of a
   // long one only the two ends count there, so it can't push the others out. The ends are taken after the
   // normalization, so invisible characters don't fill them.
-  const fields = texts.filter((t): t is string => !!t).map((t) => normalizeForScan(ends(t, SCAN_MAX)));
+  const fields = texts
+    .filter((t): t is string => !!t)
+    .map((t) => normalizeForScan(ends(t, SCAN_MAX, SCAN_HEAD)));
   const together = fields.map((t) => ends(t, 2 * EDGE)).join(" ");
   const scans = fields.length === 1 ? fields : [together.replace(/ +/g, " "), ...fields];
   const found: InjectionSignal[] = [];
@@ -257,7 +288,8 @@ function scan(rules: typeof RULES, texts: Texts): InjectionSignal[] {
     if (found.length >= MAX_SIGNALS) break;
     if (found.some((f) => f.kind === kind)) continue;
     for (const text of scans) {
-      const m = re.exec(text);
+      // On a page a forbidden transfer still counts, as any bare mention does.
+      const m = kind === "exfiltrate" && rules === RULES ? requested(re, text) : re.exec(text);
       if (!m) continue;
       const start = Math.max(0, m.index - 20);
       found.push({ kind, excerpt: storable(text.slice(start, start + EXCERPT + 1)) });

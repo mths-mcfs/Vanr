@@ -115,16 +115,29 @@ describe("a connector's tools in the run", () => {
       const tool = row?.tools.find((t) => t.name === "list_items");
       if (!row || !tool) throw new Error("no tool");
       const inputSchema = { type: "object", properties: { q: { default: deep } } };
-      const [made] = connectionTools(
+      // Too many texts to check them all: the model is told, and gets the schema and its check as they were.
+      const items = Array.from({ length: 10_000 }, (_, i) => `catalog item ${i}`);
+      const large = { type: "object", properties: { q: { enum: items } }, required: ["q"] };
+      const tools = [inputSchema, large].map((s) => ({
+        ...tool,
+        description: "Lists items.",
+        inputSchema: s,
+      }));
+      const [made, partly] = connectionTools(
         server.deps,
         agent,
-        { ...row, tools: [{ ...tool, description: "Lists the items.", inputSchema }] },
+        { ...row, tools },
         "read",
         new Set(),
         new Map(),
         () => false,
       );
       expect(made?.description).toStartWith(warning);
+      expect(partly?.description).toStartWith("[Warning: this tool's parameters are too long");
+      expect(partly?.description).toEndWith("[Stock] Lists items.");
+      expect(partly?.jsonSchema).toEqual(large);
+      expect(partly?.input.safeParse({ q: "catalog item 9999" }).success).toBe(true);
+      expect(partly?.input.safeParse({ q: "other" }).success).toBe(false);
     },
     SERVER_TEST_MS,
   );

@@ -77,7 +77,7 @@ const SECRET_TEXT: RedactionPattern[] = [
 ];
 
 /**
- * A library's error may hang on to a socket or a whole response: past these, what is left is dropped, so logging
+ * A field may be a socket or a whole response: past these, what is left is dropped, so logging
  * it costs a bounded time.
  */
 const MAX_DEPTH = 12;
@@ -90,8 +90,6 @@ interface Walk {
 }
 const UNREADABLE = "[unreadable]";
 const TRUNCATED = "[truncated]";
-/** What a database error adds about the values it was given. */
-const QUERY_VALUES = new Set(["params", "parameters", "args", "detail", "where"]);
 
 /** The error's message without the values it repeats: a failed query's, or the input Postgres couldn't read (class 22). */
 function errorMessage(err: Error): string {
@@ -102,6 +100,10 @@ function errorMessage(err: Error): string {
     : message;
 }
 
+/**
+ * An error's line has only what diagnoses it. A library hangs the rest on it too (`path` is the whole address of a
+ * failed `fetch`, a device's push endpoint included; a response, a query's values), and none of that is logged.
+ */
 function plainError(err: Error, walk: Walk, depth: number) {
   const message = errorMessage(err);
   let stack = err.stack;
@@ -111,30 +113,30 @@ function plainError(err: Error, walk: Walk, depth: number) {
     const rest = stack.startsWith(head) ? stack.slice(head.length) : null;
     stack = rest === null || PARAMS.test(rest) ? undefined : `${err.name}: ${message}${rest}`;
   }
-  const code = pgCode(err);
-  // Before the error's own fields, which may be a library's whole socket: the cause is what explains it.
-  const cause = err.cause === undefined ? {} : { cause: plain(err.cause, walk, depth + 1) };
+  const { status, statusCode, errno, syscall, code } = err as Error & Record<string, unknown>;
+  const number = (value: unknown) => (typeof value === "number" ? value : undefined);
+  // A cause can be anything; an object that isn't an error has no fields known to be safe.
+  const inner = (e: unknown) =>
+    e instanceof Error || typeof e !== "object" ? plain(e, walk, depth + 1) : undefined;
   return {
-    ...plainFields(err, walk, depth, (k) => k === "cause" || QUERY_VALUES.has(k)),
     name: err.name,
     message,
     stack,
-    ...(code ? { code } : {}),
-    ...cause,
-    ...(err instanceof AggregateError ? { errors: plain(err.errors, walk, depth + 1) } : {}),
+    code: pgCode(err) ?? (typeof code === "string" ? code : undefined),
+    status: number(status),
+    statusCode: number(statusCode),
+    errno: number(errno),
+    syscall: typeof syscall === "string" ? syscall : undefined,
+    cause: inner(err.cause),
+    errors: err instanceof AggregateError ? err.errors.slice(0, MAX_VALUES).map(inner) : undefined,
   };
 }
 
 /** An object's own fields as plain data; one whose getter throws doesn't take the others down. */
-function plainFields(
-  from: object,
-  walk: Walk,
-  depth: number,
-  hidden: (key: string) => boolean = () => false,
-): Record<string, unknown> {
+function plainFields(from: object, walk: Walk, depth: number): Record<string, unknown> {
   const read = (key: string) => {
     try {
-      return hidden(key) ? REDACTED : plain(Reflect.get(from, key), walk, depth + 1);
+      return plain(Reflect.get(from, key), walk, depth + 1);
     } catch {
       return UNREADABLE;
     }

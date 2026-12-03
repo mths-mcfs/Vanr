@@ -1,15 +1,27 @@
 // The log (src/logger.ts): one JSON line on stderr, with the credentials cut wherever they come in: a field's
 // name, the middle of a text, a nested object, an error, its cause or the values of a failed query.
-import { describe, expect, test } from "bun:test";
+import { test as bunTest, describe, expect } from "bun:test";
 import { join } from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";
+import { log } from "../src/logger";
 
-// The level is read when the module loads: these tests need every line, whatever the shell that runs them asks for.
-const level = process.env.LOG_LEVEL;
-process.env.LOG_LEVEL = "info";
-const { log } = await import("../src/logger");
-if (level === undefined) delete process.env.LOG_LEVEL;
-else process.env.LOG_LEVEL = level;
+/**
+ * The level is read once, when the first test file of the process loads the logger. So each test here runs again in
+ * a process of its own, with the level it needs, whatever the shell asks for and whoever loaded the logger before.
+ */
+const test = (name: string, run: () => void | Promise<void>) =>
+  bunTest(name, async () => {
+    if (process.env.VANR_LOGGER_TEST) return run();
+    const only = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const proc = Bun.spawn([process.execPath, "test", import.meta.path, "-t", only], {
+      env: { ...process.env, LOG_LEVEL: "info", VANR_LOGGER_TEST: "1" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const err = await new Response(proc.stderr).text();
+    expect(await proc.exited, err).toBe(0);
+    expect(err).toContain(" 1 pass");
+  });
 
 /** What one call writes to stderr: the line as it goes out and what it says. */
 function logged(run: () => void) {
@@ -149,12 +161,12 @@ describe("log", () => {
     );
     expect(raw).not.toContain("hunter2");
     const message = `Failed query: ${query}\nparams: ${R}`;
-    expect(line.err).toMatchObject({ name: "Error", message, code: "22P02", params: R });
+    expect(line.err).toMatchObject({ name: "Error", message, code: "22P02" });
+    expect(Object.keys(line.err).sort()).toEqual(["cause", "code", "message", "name", "stack"]);
     expect(line.err.stack).toStartWith(`Error: ${message}\n`);
     expect(line.err.stack).toContain("logger.test.ts");
     expect(line.err.cause).toMatchObject({
       message: `invalid input syntax for type uuid: "${R}"`,
-      detail: R,
     });
     expect(line.wrapped.cause.message).toBe(message);
     expect(line.text).toBe(`Error: ${message}`);
@@ -166,20 +178,23 @@ describe("log", () => {
     expect(logged(() => log.error("x", { err: edited })).raw).not.toContain("hunter2");
   });
 
-  test("an error's message, stack, cause, own fields and inner errors are redacted like the rest", () => {
-    const inner = Object.assign(new Error("Bearer hunter2 refused"), {
-      response: { status: 401, headers: { Cookie: "s=hunter2" } },
-    });
+  test("an error keeps what diagnoses it, redacted, and none of what a library hangs on it", () => {
+    const device = "https://push.example/sub/secret-device";
+    const known = { code: "ECONN", status: 503, statusCode: 503, errno: -111, syscall: "connect" };
+    const rest = { path: device, url: device, body: device, detail: device, response: { url: device } };
+    const inner = Object.assign(new Error("Bearer hunter2 refused"), known, rest);
     const err = new AggregateError([inner], "all failed with sk-ant-hunter2", { cause: inner });
     const { raw, line } = logged(() => log.error("provider", { err }));
     expect(raw).not.toContain("hunter2");
     expect(line.err).toMatchObject({ name: "AggregateError", message: `all failed with ${R}` });
-    const shown = {
-      message: `Bearer ${R} refused`,
-      response: { status: 401, headers: { Cookie: R } },
-    };
-    expect(line.err.cause).toMatchObject(shown);
-    expect(line.err.errors[0]).toMatchObject(shown);
+    expect(raw).not.toContain("secret-device");
+    const { stack, ...shown } = line.err.cause;
+    expect(stack).toContain("logger.test.ts");
+    expect(shown).toEqual({ name: "Error", message: `Bearer ${R} refused`, ...known });
+    expect(line.err.errors).toEqual([line.err.cause]);
+    // A cause that isn't an error, and a field that isn't what its name says.
+    const odd = Object.assign(new Error("x", { cause: { url: device } }), { code: [device], status: device });
+    expect(logged(() => log.error("odd", { err: odd })).raw).not.toContain("secret-device");
   });
 
   test("a loop, a huge depth or a value that can't be read doesn't break the line or who is logging", () => {
@@ -245,7 +260,7 @@ describe("log", () => {
     expect(list(5_000).at(-1)).toBe("[truncated]");
   });
 
-  test("an error that hangs on to a web of objects (a socket, a response) is cut, not walked to the end", () => {
+  test("a web of objects (a socket, a response) is cut, not walked to the end, and an error goes without it", () => {
     // Each one points to all the others: the paths through them are more than anyone could walk.
     const web: Record<string, unknown>[] = Array.from({ length: 30 }, (_, i) => ({ i }));
     for (const a of web) for (const [i, b] of web.entries()) a[`to${i}`] = b;
@@ -253,7 +268,8 @@ describe("log", () => {
       socket: web[0],
       chunks: Array(100_000).fill("x"),
     });
-    const { raw, line } = logged(() => log.error("mail", { err, after: 1 }));
+    expect(logged(() => log.error("mail", { err })).raw).not.toContain("to1");
+    const { raw, line } = logged(() => log.error("mail", { err, socket: web[0] }));
     expect(line.err).toMatchObject({ message: "socket closed", cause: { message: "ECONNRESET" } });
     expect(raw).toContain("[truncated]");
     expect(raw.length).toBeLessThan(200_000);
