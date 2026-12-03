@@ -66,7 +66,8 @@ export class FakeControl {
   }
 
   private view(scope: Scope, stored: Stored): T.Approval | undefined {
-    const approval = { ...stored.approval, decidable: this.decides(scope, stored.approval.agentId) };
+    const decides = this.decides(scope, stored.approval.agentId);
+    const approval = { ...stored.approval, decidable: decides && stored.approval.status === "pending" };
     const sees =
       approval.ownerUserId === scope.user.id ||
       approval.decidable ||
@@ -451,7 +452,8 @@ export class FakeControl {
       const stored = approvalOf(scope, params.approvalId);
       const view = stored === undefined ? undefined : this.view(scope, stored);
       if (stored === undefined || view === undefined) return fail(404, "not_found", "Approval not found");
-      if (!view.decidable) return fail(403, "forbidden", "Only the agent's owner decides");
+      if (!this.decides(scope, stored.approval.agentId))
+        return fail(403, "forbidden", "Only the agent's owner decides");
       if (stored.approval.status !== "pending")
         return fail(409, "approval.already_resolved", "Already decided");
       const approval = stored.approval;

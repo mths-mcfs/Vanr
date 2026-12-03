@@ -523,15 +523,33 @@ describe("the home of a workspace", () => {
   const BOTH = ["Email the October invoices", "Post in #print-queue"];
 
   test("an approved request stays in its place with its receipt and Undo, and leaves the count", async () => {
-    const { names, pressAt, first } = await openTwoRequests();
+    const { app, names, pressAt, first } = await openTwoRequests();
     expect(names()).toEqual(BOTH);
     await pressAt(0);
     const receipt = await within(first).findByRole("region", { name: "What the agent changed" });
     expect(within(receipt).getByRole("button", { name: "Undo" })).toBeDefined();
     expect(names()).toEqual(BOTH);
+    // Decided ones never take a pending one's place among those the server answers.
+    const unfiltered = (call: (typeof app.server.calls)[number]) => call.params.status !== "pending";
+    expect(app.server.calls.filter((call) => call.method === "listApprovals").some(unfiltered)).toBe(false);
     await waitFor(async () => expect((await cards())[1]).toContain("1 request"));
     expect(within(sidebar()).getByRole("link", { name: "Approvals, 1 waiting" })).toBeDefined();
     expect(document.activeElement?.textContent).toBe("Pending approvals");
+  });
+
+  test("a decided request goes with the right to read it, and what is pending stays", async () => {
+    const { server, names, pressAt, first } = await openTwoRequests();
+    const receipt = { name: "What the agent changed" };
+    await pressAt(0);
+    await within(first).findByRole("region", receipt);
+    await act(async () => server.dropFromChannel("usr_ana", "ch_print"));
+    await waitFor(() => expect(names()).toEqual(["Post in #print-queue"]));
+    await pressAt(0);
+    await within(approvals()).findByRole("region", receipt);
+    server.force("getApproval", { kind: "error", status: 404, code: "not_found" });
+    const resolved = { type: "approval.resolved", approvalId: "apr_post" };
+    await act(async () => server.emit("workspace_birchwood", resolved));
+    await within(approvals()).findByText("Nothing is waiting for your approval.");
   });
 
   test("a double-click on an approval decides only that request", async () => {
@@ -610,17 +628,21 @@ describe("the home of a workspace", () => {
     await act(async () => late.release());
   });
 
-  test("losing a private channel only a run is in drops its text, and a read on its way can't bring it back", async () => {
+  const losePrivateChannel = async (channelId: string | null) => {
     const server = newServer();
+    const [general] = server.state.channels;
+    if (general === undefined) throw new Error("the fake server has no channel");
+    if (channelId === null)
+      server.state.channels.push({ ...general, id: "ch_private", visibility: "private" });
     const [run] = server.agentWork.runs;
     if (run === undefined) throw new Error("the fake server has no run");
-    run.channelId = "ch_private";
+    run.channelId = channelId;
     const app = await open(HOME, { server });
     await within(activity()).findByText(/Summarized the print queue/);
     await waitFor(() => expect(server.openSockets()[0]?.channels).toContain("ch_private"));
     const late = server.delay("listRuns");
     const before = calls(app, "listRuns");
-    const ended = { type: "run.stopped", agentId: run.agentId, channelId: run.channelId, runId: run.id };
+    const ended = { type: "run.stopped", agentId: run.agentId, runId: run.id };
     await act(async () => server.emit("workspace_birchwood", ended));
     await waitFor(() => expect(calls(app, "listRuns")).toBe(before + 1));
     server.agentWork.runs = server.agentWork.runs.filter((candidate) => candidate !== run);
@@ -630,7 +652,13 @@ describe("the home of a workspace", () => {
     await act(async () => late.release());
     await within(activity()).findByText(/Checked the paper stock/);
     gone();
-  });
+  };
+
+  test("losing a private channel only a run is in drops its text, and a read on its way can't bring it back", () =>
+    losePrivateChannel("ch_private"));
+
+  test("so does losing the private channel a delegated run was asked in, which the run does not name", () =>
+    losePrivateChannel(null));
 
   test("without active agents the runs of archived ones stay listed, under the first steps", async () => {
     await open(HOME, {

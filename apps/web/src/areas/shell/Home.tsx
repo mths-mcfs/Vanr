@@ -2,10 +2,26 @@
 // running agents come to, the requests only this person can settle, and what the agents did lately. A
 // workspace that is still just its creator also gets the first steps.
 import { useQueryClient } from "@tanstack/react-query";
+import { isApiError } from "@vanr/client";
 import { prefixKey, useApiQuery, useRealtime, useVanrClient } from "@vanr/client/react";
-import { type Agent, can, type RunStatus, type WorkingRun, type WorkspaceOverview } from "@vanr/contract";
+import {
+  type Agent,
+  type Approval,
+  can,
+  type RunStatus,
+  type WorkingRun,
+  type WorkspaceOverview,
+} from "@vanr/contract";
 import { AgentSigil, StatusBadge, Surface, type WorkStatus } from "@vanr/ui";
-import { type ReactNode, useEffect, useMemo, useRef } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { agentsAtWork } from "../../frame/at-work.ts";
@@ -192,44 +208,92 @@ function StatusCard({
 }
 
 /**
- * The requests the server lets this person decide. The list also answers others they may only read. One decided
- * while the page is open stays in its place, as on the approvals page: its card says how it went and offers Undo,
- * and the next request never slides under the pointer.
+ * The cards after a new read of what is pending: each one on the page keeps its place, decided or not, and the
+ * requests that run out first fill what is left of the five still to decide.
  */
+function nextCards(cards: readonly Approval[], pending: readonly Approval[]): readonly Approval[] {
+  // The list also answers requests this person may only read.
+  const mine = pending.filter((approval) => approval.decidable);
+  const kept = cards
+    .map((card) => pending.find((approval) => approval.id === card.id) ?? card)
+    .filter((card) => card.decidable);
+  const others = mine
+    .filter((approval) => !kept.includes(approval))
+    .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  const undecided = mine.length - others.length;
+  return [...kept, ...others.slice(0, Math.max(0, APPROVALS_SHOWN - undecided))];
+}
+
+/**
+ * One request of the list. Once it is no longer pending it is read by itself and its card stays mounted: it says
+ * how it went, offers Undo, and keeps the next request from sliding under the pointer.
+ */
+function HomeApproval({
+  approval,
+  settled,
+  onGone,
+  onChange,
+  ...card
+}: ComponentProps<typeof ApprovalCard> & {
+  /** It left the pending requests: `approval` is how it was then. */
+  settled: boolean;
+  onGone: (approvalId: string) => void;
+  onChange: () => void;
+}) {
+  const { id, channelId } = approval;
+  const realtime = useRealtime();
+  // Asked for only when something changes it: until then the list has it.
+  const { data, error, refetch } = useApiQuery(
+    "getApproval",
+    { workspaceId: card.workspaceId, approvalId: id },
+    { initialData: approval, staleTime: Number.POSITIVE_INFINITY },
+  );
+  const current = settled && data !== undefined ? data : approval;
+  const unread = settled && current.status === "pending";
+  useEffect(() => {
+    if (unread) void refetch({ cancelRefetch: false });
+  }, [unread, refetch]);
+  // What a decided request says goes with the right to read it.
+  const refused = settled && isApiError(error) && (error.status === 403 || error.status === 404);
+  useEffect(() => {
+    if (refused) onGone(id);
+    if (!settled || realtime === null) return;
+    return onChannelLost(realtime, (lost) => lost === channelId && onGone(id));
+  }, [refused, settled, realtime, channelId, id, onGone]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the status changing is what may take the focus away.
+  useEffect(onChange, [current.status]);
+  return <ApprovalCard {...card} approval={current} />;
+}
+
+/** The requests this person decides. One decided while the page is open stays until they leave. */
 function WaitingApprovals({ workspaceId, hideEmpty }: { workspaceId: string; hideEmpty: boolean }) {
   const t = useMessages("shell");
   const me = useMe(workspaceId);
   const directory = useDirectory(workspaceId);
-  const approvals = useApiQuery("listApprovals", { workspaceId });
+  const approvals = useApiQuery("listApprovals", { workspaceId, query: { status: "pending" } });
   const channels = useApiQuery("listChannels", { workspaceId });
   const readable = useMemo(
     () => new Set((channels.data ?? []).map((channel) => channel.id)),
     [channels.data],
   );
-  const onScreen = useRef<readonly string[]>([]);
-  const { shown, more } = useMemo(() => {
-    const mine = (approvals.data ?? []).filter((approval) => approval.decidable);
-    const kept = onScreen.current.flatMap((id) => mine.find((approval) => approval.id === id) ?? []);
-    // The one that runs out first comes first; those already on screen keep their place above it.
-    const others = mine
-      .filter((approval) => approval.status === "pending" && !kept.includes(approval))
-      .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
-    const undecided = kept.filter((approval) => approval.status === "pending").length;
-    const next = others.slice(0, Math.max(0, APPROVALS_SHOWN - undecided));
-    return { shown: [...kept, ...next], more: others.length - next.length };
-  }, [approvals.data]);
-  useEffect(() => {
-    onScreen.current = shown.map((approval) => approval.id);
-  }, [shown]);
+  const [read, setRead] = useState<readonly Approval[]>([]);
+  const [shown, setShown] = useState<readonly Approval[]>([]);
+  if (approvals.data !== undefined && approvals.data !== read) {
+    setRead(approvals.data);
+    setShown(nextCards(shown, approvals.data));
+  }
+  const drop = useCallback((id: string) => setShown((cards) => cards.filter((card) => card.id !== id)), []);
+  const more = read.filter((approval) => approval.decidable && !shown.includes(approval)).length;
 
   // A decided request's card loses the button that was pressed: the focus goes to the list's heading.
   const heading = useRef<HTMLHeadingElement>(null);
   const focused = useRef<Element | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the list changing is what may take the focus away.
-  useEffect(() => {
+  const keepFocus = useCallback(() => {
     if (focused.current?.isConnected === false && document.activeElement === document.body)
       heading.current?.focus({ preventScroll: true });
-  }, [shown]);
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the list changing is what may take the focus away.
+  useEffect(keepFocus, [shown]);
 
   if (hideEmpty && !approvals.isError && shown.length === 0) return null;
 
@@ -265,9 +329,12 @@ function WaitingApprovals({ workspaceId, hideEmpty }: { workspaceId: string; hid
         <ul className="home__approvals" aria-labelledby="home-approvals">
           {shown.map((approval) => (
             <li key={approval.id}>
-              <ApprovalCard
+              <HomeApproval
                 workspaceId={workspaceId}
                 approval={approval}
+                settled={!read.includes(approval)}
+                onGone={drop}
+                onChange={keepFocus}
                 me={me}
                 directory={directory}
                 readableChannels={readable}
@@ -280,9 +347,9 @@ function WaitingApprovals({ workspaceId, hideEmpty }: { workspaceId: string; hid
   );
 }
 
-/** The server only tells who follows a channel that they lost it: a listed run's channel is followed. */
-function FollowedChannel({ channelId }: { channelId: string | null }) {
-  useChannelSubscription(channelId ?? undefined);
+/** The server only tells who follows a channel that they lost it. */
+function FollowedChannel({ channelId }: { channelId: string }) {
+  useChannelSubscription(channelId);
   return null;
 }
 
@@ -299,6 +366,12 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
     // What a run was asked for is what someone wrote in its channel: none of it outlives the page.
     { refetchInterval: RUNS_REFRESH_MS, gcTime: 0 },
   );
+  const channels = useApiQuery("listChannels", { workspaceId });
+  // A delegated run has no channel, only the question someone asked in one: any private channel may be it.
+  const followed = new Set([
+    ...(channels.data ?? []).flatMap((channel) => (channel.visibility === "private" ? channel.id : [])),
+    ...(runs.data ?? []).flatMap((run) => run.channelId ?? []),
+  ]);
   const realtime = useRealtime();
   const queryClient = useQueryClient();
   const client = useVanrClient();
@@ -317,6 +390,9 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
       <h2 className="page__heading" id="home-activity">
         {t("home.activity.title")}
       </h2>
+      {[...followed].map((channelId) => (
+        <FollowedChannel key={channelId} channelId={channelId} />
+      ))}
       {runs.isPending ? (
         <SectionLoading />
       ) : runs.isError ? (
@@ -331,7 +407,6 @@ function RecentActivity({ workspaceId, hideEmpty }: { workspaceId: string; hideE
         <ul className="home__activity" aria-labelledby="home-activity">
           {runs.data.map((run) => (
             <li key={run.id}>
-              <FollowedChannel channelId={run.channelId} />
               <button type="button" className="home__run" onClick={() => openRunPanel(run.id)}>
                 <AgentSigil agentId={run.agentId} name="" aria-hidden="true" size="sm" />
                 <span className="home__run-text">
