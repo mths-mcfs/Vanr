@@ -4,6 +4,7 @@
 import { type RenderType, TableNodeView, tableBlockConfig } from "@milkdown/kit/component/table-block";
 import type { Ctx } from "@milkdown/kit/ctx";
 import { tableSchema } from "@milkdown/kit/preset/gfm";
+import type { Node } from "@milkdown/kit/prose/model";
 import { $view } from "@milkdown/kit/utils";
 
 /** Paths of the same icons as the rest of the app, on its 24 by 24 grid. */
@@ -27,6 +28,14 @@ export const configureTables = (name: (control: RenderType) => string) => (ctx: 
   });
 
 class Table extends TableNodeView {
+  // The component makes the table again when only its marks change (someone's cursor moves in it, a
+  // change is proposed), which loses how far a wide one was scrolled and the controls in use.
+  override update(node: Node): boolean {
+    if (!node.eq(this.node)) return super.update(node);
+    this.node = node;
+    return true;
+  }
+
   // The component's own click selects the cell's whole text, so typing would replace it: here a click
   // puts the cursor where it lands, as in the rest of the page.
   override stopEvent(event: Event): boolean {

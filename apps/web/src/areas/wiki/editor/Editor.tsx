@@ -2,8 +2,8 @@
 // server reads and writes, bound to the page's live Y.Doc. `/` changes the block, `[[` links a page,
 // a handle drags a block, and the cursors of the others on the page show where they are; the block an
 // agent just changed is lit for a few seconds. The changes agents proposed stand by their passage
-// (proposals.ts), a table has its controls (tables.ts) and a diagram is drawn (mermaid.ts). Without a live document (it is still connecting, or the
-// server refused it), the published text is shown read only.
+// (proposals.ts), a table has its controls (tables.ts) and a diagram is drawn (mermaid.ts). Without a live
+// document (it is still connecting, or the server refused it), the published text is shown read only.
 import {
   defaultValueCtx,
   editorViewCtx,
@@ -230,6 +230,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return made;
   }, []);
 
+  const showProposed = useCallback(() => {
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setMeta(proposedKey, latest.current.proposed));
+    });
+  }, []);
+
   const source = props.source;
   // The editor is made once per document; everything else reaches it through the refs, since making it
   // again would lose the cursor and the undo history.
@@ -278,7 +285,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
       .use(pickPlugin(() => latest.current.onPick))
-      .use(proposedChanges(() => latest.current.proposed, frame))
+      .use(proposedChanges(frame))
       .use(tables)
       .use(
         diagrams(() => ({
@@ -296,6 +303,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         return;
       }
       editorRef.current = editor;
+      showProposed();
       if (live === null) {
         latest.current.onReady?.("static");
         return;
@@ -317,14 +325,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame]);
+  }, [source, frame, showProposed]);
 
-  useEffect(() => {
-    editorRef.current?.action((ctx) => {
-      const view = ctx.get(editorViewCtx);
-      view.dispatch(view.state.tr.setMeta(proposedKey, props.proposed));
-    });
-  }, [props.proposed]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
+  useEffect(() => showProposed(), [props.proposed, showProposed]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the label is read through `latest`; a new one asks the view to apply it.
   useEffect(() => {

@@ -232,4 +232,17 @@ describe("a table", () => {
       expect(within(text).getByRole("button", { name, hidden: true })).toBeDefined();
     expect(markdownOf(mine)).toBe(aligned);
   });
+
+  test("stays the same one on screen, scrolled as it was, when a change is proposed in it and when that goes", async () => {
+    const { text, show, shown } = await open(shared(BODY).mine, none());
+    const table = () => text.querySelector(".milkdown-table-block");
+    const first = table();
+    await show(asks(["| Till | Jonas |", "| Till | Ana |"]));
+    expect(shown()).toHaveLength(1);
+    expect(text.querySelector("td .wiki-proposed__old")?.textContent).toBe("Jonas");
+    expect(table() === first).toBe(true);
+    await show(none());
+    expect(text.querySelector(".wiki-proposed__old") === null).toBe(true);
+    expect(table() === first).toBe(true);
+  });
 });

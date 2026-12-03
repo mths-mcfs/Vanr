@@ -16,7 +16,9 @@ export type Proposed = { body: string; changes: readonly ProposedChange[] };
 type Place = { key: string; from: number; to: number };
 type Placed = { published: Node; places: readonly Place[] } | null;
 
-export const proposedKey = new PluginKey<{ placed: Placed; marks: DecorationSet }>("wiki-proposed");
+type Shown = { placed: Placed; marks: DecorationSet };
+
+export const proposedKey = new PluginKey<Shown>("wiki-proposed");
 
 /**
  * The part of the published document each change replaces: where the page as it is and the page with the
@@ -126,27 +128,23 @@ function decorate(live: Node, placed: Placed, host: (key: string) => HTMLElement
 }
 
 /**
- * Shows the proposed changes. `first` is what to show when the editor opens; later ones arrive as a
- * transaction's `proposedKey` meta. `host` gives the element a change is drawn in, always the same one.
+ * Shows the changes a transaction carries as its `proposedKey` meta, until another one does. `host` gives
+ * the element a change is drawn in, always the same one.
  */
-export const proposedChanges = (first: () => Proposed, host: (key: string) => HTMLElement) =>
-  $prose((ctx) => {
-    const show = (doc: Node, proposed: Proposed) => {
-      const placed = place(ctx.get(parserCtx), proposed);
-      return { placed, marks: decorate(doc, placed, host) };
-    };
-    return new Plugin({
-      key: proposedKey,
-      state: {
-        init: (_, state) => show(state.doc, first()),
-        apply(tr, shown) {
-          const proposed: Proposed | undefined = tr.getMeta(proposedKey);
-          if (proposed !== undefined) return show(tr.doc, proposed);
-          return tr.docChanged
-            ? { placed: shown.placed, marks: decorate(tr.doc, shown.placed, host) }
-            : shown;
+export const proposedChanges = (host: (key: string) => HTMLElement) =>
+  $prose(
+    (ctx) =>
+      new Plugin<Shown>({
+        key: proposedKey,
+        state: {
+          init: () => ({ placed: null, marks: DecorationSet.empty }),
+          apply(tr, shown) {
+            const proposed: Proposed | undefined = tr.getMeta(proposedKey);
+            if (proposed === undefined && !tr.docChanged) return shown;
+            const placed = proposed === undefined ? shown.placed : place(ctx.get(parserCtx), proposed);
+            return { placed, marks: decorate(tr.doc, placed, host) };
+          },
         },
-      },
-      props: { decorations: (state) => proposedKey.getState(state)?.marks },
-    });
-  });
+        props: { decorations: (state) => proposedKey.getState(state)?.marks },
+      }),
+  );

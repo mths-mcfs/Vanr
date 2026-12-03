@@ -10,6 +10,11 @@ import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
 import { $view } from "@milkdown/kit/utils";
 import type { MermaidConfig } from "mermaid";
 
+const character = (code: string | undefined, otherwise: string) => {
+  const point = Number.parseInt(code ?? "", 16);
+  return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : otherwise;
+};
+
 /** The text with its YAML, JSON and CSS escapes undone. */
 const unescaped = (text: string) =>
   text
@@ -21,10 +26,6 @@ const unescaped = (text: string) =>
     )
     .replace(/\\([0-9a-f]{1,6})\s?/gi, (all, code) => character(code, all))
     .replace(/\\/g, "");
-const character = (code: string | undefined, otherwise: string) => {
-  const point = Number.parseInt(code ?? "", 16);
-  return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : otherwise;
-};
 
 /** CSS that loads: an import, or an image that is not a part of the same drawing. */
 const CSS_LOADS = /@import|image-set\s*\(|cross-fade\s*\(|url\s*\(\s*["']?\s*(?!["'#\s])/i;
