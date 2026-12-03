@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { memoryStore, STORAGE_KEYS } from "../platform/storage.ts";
 import type { RouteId } from "../routes.ts";
-import { arrive, createTabStore, MAX_TABS, type Tab, tabId } from "./TabStore.ts";
+import { arrive, createTabStore, isOnItsWay, MAX_TABS, type Tab, tabId } from "./TabStore.ts";
 
 const WS = "workspace_a";
 const at = (
@@ -26,66 +26,51 @@ describe("which address is which tab", () => {
       at("base", { baseId: "b1" }, { view: "v1" }),
       at("base", { baseId: "b1" }, { view: "v2" }),
     ];
-    const tabs = places.reduce<readonly Tab[]>((open, place) => arrive(open, place).tabs, []);
+    const tabs = places.reduce<readonly Tab[]>((open, place) => arrive(open, place), []);
     expect(new Set(ids(tabs)).size).toBe(6);
   });
 
   test("another state of the same screen keeps its tab, with the latest state", () => {
-    const { tabs } = arrive([at("issues"), at("wiki")], at("issues", {}, { q: "kiln" }));
+    const tabs = arrive([at("issues"), at("wiki")], at("issues", {}, { q: "kiln" }));
     expect(tabs).toEqual([at("issues", {}, { q: "kiln" }), at("wiki")]);
   });
 
   test("a correction of the address takes the tab over instead of opening one", () => {
-    const base = at("base", { baseId: "b1" });
-    const { tabs } = arrive([at("home"), base], at("base", { baseId: "b1" }, { view: "v1" }), tabId(base));
-    expect(tabs).toEqual([at("home"), at("base", { baseId: "b1" }, { view: "v1" })]);
+    const old = at("wikiPage", { pageId: "kiln" });
+    const renamed = at("wikiPage", { pageId: "kiln-care" });
+    expect(arrive([at("home"), old], renamed, tabId(old))).toEqual([at("home"), renamed]);
+    // It has a tab already: only that one stays.
+    expect(arrive([renamed, at("wiki"), old], renamed, tabId(old))).toEqual([renamed, at("wiki")]);
   });
 
-  test("a correction that leads to a place with a tab already leaves only that one", () => {
-    const base = at("base", { baseId: "b1" });
-    const grid = at("base", { baseId: "b1" }, { view: "v1" });
-    expect(arrive([grid, at("wiki"), base], grid, tabId(base)).tabs).toEqual([grid, at("wiki")]);
+  test("an address its screen still completes or leads elsewhere is not a place yet", () => {
+    const onTheirWay = [
+      at("base", { baseId: "b1" }),
+      at("base", { baseId: "b1" }, { row: "r1" }),
+      at("settings", { section: "toString" }),
+      at("settings", { section: "connectors" }, { mail_connected: "m1" }),
+    ];
+    expect(onTheirWay.filter((each) => !isOnItsWay(each))).toEqual([]);
+    const places = [
+      at("base", { baseId: "b1" }, { view: "v1" }),
+      at("baseRow", { baseId: "b1", rowId: "r1" }),
+      at("settings", { section: "connectors" }, { connected: "github" }),
+      at("settings", { section: "data-sources" }, { mail_connected: "m1" }),
+      at("home"),
+    ];
+    expect(places.filter(isOnItsWay)).toEqual([]);
   });
 
   test("past the limit the oldest one closes", () => {
     let tabs: readonly Tab[] = [];
-    for (let n = 0; n <= MAX_TABS; n++) tabs = arrive(tabs, at("channel", { channelId: `ch_${n}` })).tabs;
+    for (let n = 0; n <= MAX_TABS; n++) tabs = arrive(tabs, at("channel", { channelId: `ch_${n}` }));
     expect(tabs).toHaveLength(MAX_TABS);
     expect(tabs[0]?.params.channelId).toBe("ch_1");
     expect(tabs.at(-1)?.params.channelId).toBe(`ch_${MAX_TABS}`);
   });
 
-  describe("at the limit, when the address opened is then completed", () => {
-    const channels = (count: number) =>
-      Array.from({ length: count }, (_, n) => at("channel", { channelId: `ch_${n}` }));
-    const base = at("base", { baseId: "b1" });
-    const grid = at("base", { baseId: "b1" }, { view: "v1" });
-    const reopened = (open: readonly Tab[], between = (tabs: readonly Tab[]) => tabs) => {
-      const first = arrive(open, base);
-      return arrive(between(first.tabs), grid, tabId(base), first.closed).tabs;
-    };
-
-    test("a place with a tab already closes no other, not even when its own was the oldest", () => {
-      const last = [...channels(MAX_TABS - 1), grid];
-      expect(reopened(last)).toEqual(last);
-      const oldest = [grid, ...channels(MAX_TABS - 1)];
-      expect(reopened(oldest)).toEqual(oldest);
-    });
-
-    test("a new place closes the oldest, once", () => {
-      const open = channels(MAX_TABS);
-      expect(reopened(open)).toEqual([...open.slice(1), grid]);
-    });
-
-    test("a tab closed in between does not bring the oldest back", () => {
-      const open = channels(MAX_TABS);
-      const without = (tabs: readonly Tab[]) => tabs.filter((tab) => tab.params.channelId !== "ch_5");
-      expect(reopened(open, without)).toEqual([...without(open.slice(1)), grid]);
-    });
-  });
-
   test("what an address does once is not repeated when its tab is opened again", () => {
-    expect(arrive([], at("notifications", {}, { open: "ntf_1", filter: "waiting" })).tabs).toEqual([
+    expect(arrive([], at("notifications", {}, { open: "ntf_1", filter: "waiting" }))).toEqual([
       at("notifications", {}, { filter: "waiting" }),
     ]);
   });

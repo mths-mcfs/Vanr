@@ -84,6 +84,75 @@ describe("the open tabs", () => {
     await waitFor(() => expect(names()).toEqual(before));
   });
 
+  test("with every tab taken, leaving a base before it opened closes none and adds none", async () => {
+    const app = await open();
+    await waitFor(() => expect(names()).toEqual(["Home"]));
+    const tasks = app.server.bases.bases.find((base) => base.title === "Tasks");
+    if (tasks === undefined) throw new Error("the fake server has no Tasks base");
+    const places = ["issues", "wiki", "files", "calendar", "agents", "bases", "channel/ch_general"];
+    for (const place of [...places, "channel/ch_print", "settings/members", "settings", `bases/${tasks.id}`])
+      await visit(app, `/${place}`);
+    await waitFor(() => expect(app.address()).toContain("view="));
+    await waitFor(() => expect(tabs()).toHaveLength(12));
+    const before = names();
+    const stored = app.runtime.store.getItem(STORAGE_KEYS.tabs);
+    expect(before[0]).toBe("Home");
+    app.unmount();
+    const late = app.server.delay("getBase");
+    const again = await open(`${HOME}/bases`, { server: app.server, store: app.runtime.store });
+    await again.user.click(
+      await within(await screen.findByRole("main")).findByRole("link", { name: "Tasks" }),
+    );
+    await waitFor(() => expect(again.address()).toBe(`${HOME}/bases/${tasks.id}`));
+    await waitFor(() => expect(selected()?.title).toBeUndefined());
+    // With no tab open yet, the strip is still one stop for the keyboard.
+    expect(tabs().filter((tab) => tab.tabIndex === 0)).toHaveLength(1);
+    await again.user.click(within(screen.getByRole("tablist", { name: "Open tabs" })).getByTitle("Issues"));
+    await waitFor(() => expect(selected()?.title).toBe("Issues"));
+    await act(async () => late.release());
+    await waitFor(() => expect(names()).toEqual(before));
+    expect(again.address()).toBe(`${HOME}/issues`);
+    expect(again.runtime.store.getItem(STORAGE_KEYS.tabs)).toBe(stored);
+  });
+
+  test("a base that did not open has no tab, and the place opened after it takes no other's", async () => {
+    const server = newServer();
+    const [base, empty] = server.bases.bases;
+    if (base === undefined || empty === undefined) throw new Error("the fake server has no two bases");
+    empty.views = [];
+    const app = await open(HOME, { server });
+    const late = server.delay("getBase");
+    await visit(app, `/bases/${base.id}`);
+    await visit(app, "/issues");
+    await waitFor(() => expect(names()).toEqual(["Home", "Issues"]));
+    await act(async () => app.runtime.router.history.back());
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/bases/${base.id}`));
+    await waitFor(() => expect(selected()?.title).toBeUndefined());
+    // Wiki takes the place of Issues in the history, not its tab.
+    await visit(app, "/wiki");
+    await waitFor(() => expect(names()).toEqual(["Home", "Issues", "Wiki"]));
+    await act(async () => late.release());
+    await visit(app, `/bases/${empty.id}`);
+    await screen.findByText("This base has no table to show.");
+    expect(names()).toEqual(["Home", "Issues", "Wiki"]);
+  });
+
+  test("with every tab taken, an address of the settings that leads to another section closes none", async () => {
+    const app = await open();
+    const places = ["issues", "wiki", "files", "calendar", "agents", "bases", "channel/ch_general"];
+    for (const place of [...places, "channel/ch_print", "settings/data-sources", "settings", "approvals"])
+      await visit(app, `/${place}`);
+    await waitFor(() => expect(tabs()).toHaveLength(12));
+    const before = names();
+    expect(before[0]).toBe("Home");
+    await visit(app, "/settings/no-such-section");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/settings/general`));
+    expect(names()).toEqual(before);
+    await visit(app, "/settings/connectors?mail_error=denied");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/settings/data-sources`));
+    expect(names()).toEqual(before);
+  });
+
   test("a wiki page the person lost leaves no name on its tab", async () => {
     const app = await open(`${HOME}/wiki/salaries`, { signedInAs: "usr_jonas" });
     await waitFor(() => expect(names()).toEqual(["Salaries"]));

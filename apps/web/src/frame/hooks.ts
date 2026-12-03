@@ -14,7 +14,7 @@ import {
 import { useRuntime } from "../app/context.tsx";
 import { useGoToAddress } from "../app/navigation.tsx";
 import { fillPath, href, paramNames, ROUTE_IDS, ROUTES, type RouteId } from "../routes.ts";
-import { arrive, type Destination, type Tab, tabId } from "./TabStore.ts";
+import { arrive, type Destination, isOnItsWay, type Tab, tabId } from "./TabStore.ts";
 
 /** What a screen may ask of the frame around it. */
 export type FrameLayout = {
@@ -94,7 +94,7 @@ export function useTabs(userId: string, workspaceId: string) {
   const goToAddress = useGoToAddress();
   const here = useDestination();
   const [tabs, setTabs] = useState(() => store.read(userId, workspaceId));
-  const last = useRef<{ id: string; index: number | undefined; closed: Tab | undefined } | null>(null);
+  const last = useRef<{ id: string; index: number | undefined } | null>(null);
   const save = useCallback(
     (next: readonly Tab[]) => {
       store.write(userId, workspaceId, next);
@@ -102,9 +102,14 @@ export function useTabs(userId: string, workspaceId: string) {
     },
     [store, userId, workspaceId],
   );
+  const onItsWay = here !== undefined && isOnItsWay(here);
   // Before the paint, so a tab never shows up a frame after its screen.
   useLayoutEffect(() => {
     if (here === undefined || here.params.workspaceId !== workspaceId) return;
+    if (onItsWay) {
+      last.current = null;
+      return;
+    }
     const id = tabId(here);
     const { location } = router.state;
     // The place in the history is this screen's only while the router is not on its way to another.
@@ -112,12 +117,11 @@ export function useTabs(userId: string, workspaceId: string) {
     const index = settled ? location.state.__TSR_index : undefined;
     const before = last.current;
     // The address took the place of the one before it in the history.
-    const from = index !== undefined && before?.index === index ? before : undefined;
-    const next = arrive(store.read(userId, workspaceId), here, from?.id, from?.closed);
-    last.current = { id, index, closed: next.closed };
-    save(next.tabs);
-  }, [here, store, userId, workspaceId, router, save]);
-  const active = here === undefined ? undefined : tabId(here);
+    const from = index !== undefined && before?.index === index ? before.id : undefined;
+    last.current = { id, index };
+    save(arrive(store.read(userId, workspaceId), here, from));
+  }, [here, onItsWay, store, userId, workspaceId, router, save]);
+  const active = here === undefined || onItsWay ? undefined : tabId(here);
   const close = useCallback(
     (id: string) => {
       // Read again: another window of the same person may have opened some since.

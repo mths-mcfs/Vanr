@@ -2,7 +2,7 @@
 // person, as drafts do: gone when they sign out and when someone else signs in on the same browser.
 import { z } from "zod";
 import { type KeyValueStore, readStored, STORAGE_KEYS, writeStored } from "../platform/storage.ts";
-import { fillPath, paramNames, ROUTE_IDS, ROUTES, type RouteId } from "../routes.ts";
+import { fillPath, paramNames, ROUTE_IDS, ROUTES, type RouteId, SETTINGS_SECTIONS } from "../routes.ts";
 
 export type Destination = {
   routeId: RouteId;
@@ -41,30 +41,34 @@ export function tabId({ routeId, params, search }: Destination): string {
 }
 
 /**
- * The tabs after the person arrived somewhere: the tab of that place, with its latest state, or a new
- * one at the end. `from` is the tab they were on when the new address only corrects or completes it
- * (a redirect, the view a base opened with): it is taken over instead, or closed when that place
- * already has a tab. `closed` is the tab that opening `from` closed for lack of room: the limit is
- * then decided again with it, unless another one closed since.
+ * An address that is not a place yet: its screen completes it, or leads to another one, as soon as it
+ * can. The person may leave before that, so it opens no tab and closes none.
  */
-export function arrive(
-  open: readonly Tab[],
-  to: Destination,
-  from?: string,
-  closed?: Tab,
-): { tabs: readonly Tab[]; closed: Tab | undefined } {
-  const tabs = closed !== undefined && open.length === MAX_TABS ? [closed, ...open] : open;
+export function isOnItsWay({ routeId, params, search }: Destination): boolean {
+  if (routeId === "settings") {
+    const { section = "" } = params;
+    // A hosted mail sign-in comes back to the connectors and goes on to the data sources.
+    const mail = search.mail_connected ?? search.mail_error;
+    return !Object.hasOwn(SETTINGS_SECTIONS, section) || (section === "connectors" && mail !== undefined);
+  }
+  const key = PLACE[routeId];
+  return key !== undefined && search[key] === undefined;
+}
+
+/**
+ * The tabs after the person arrived somewhere: the tab of that place, with its latest state, or a new
+ * one at the end. `from` is the tab they were on when the new address only corrects it (a wiki page
+ * that changed its name): it is taken over instead, or closed when that place already has a tab.
+ */
+export function arrive(tabs: readonly Tab[], to: Destination, from?: string): readonly Tab[] {
   const once = ONCE[to.routeId];
   const { [once ?? ""]: _done, ...search } = to.search;
   const tab: Tab = { ...to, search };
   const id = tabId(tab);
   const known = tabs.findIndex((each) => tabId(each) === id);
   const at = known === -1 && from !== undefined ? tabs.findIndex((each) => tabId(each) === from) : known;
-  const next =
-    at === -1
-      ? [...tabs, tab]
-      : tabs.flatMap((each, index) => (index === at ? [tab] : tabId(each) === from ? [] : [each]));
-  return { tabs: next.slice(-MAX_TABS), closed: next.length > MAX_TABS ? next[0] : undefined };
+  if (at === -1) return [...tabs, tab].slice(-MAX_TABS);
+  return tabs.flatMap((each, index) => (index === at ? [tab] : tabId(each) === from ? [] : [each]));
 }
 
 export type TabStore = {
