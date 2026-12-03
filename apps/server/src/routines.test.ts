@@ -884,7 +884,7 @@ describe("a fall while a time comes due", () => {
         trigger: { kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } },
         nextFireAt: at,
       });
-      const reg = await registerFire(server.deps, pausedByPerson.id, {
+      const reg = await registerFire(observed(at).deps, pausedByPerson.id, {
         trigger: "schedule",
         scheduledFor: at,
       });
