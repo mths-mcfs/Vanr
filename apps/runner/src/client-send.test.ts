@@ -100,6 +100,18 @@ test("a command's streamed output goes through one flow per stream, the tail bef
   expect(sent.at(-1)?.type).toBe("result");
 });
 
+test("an evaluation is cut after masking every secret the runner knows, not only the agent's", async () => {
+  const { sent, call } = fakeClient({
+    access: { requireTool: () => {} },
+    secrets: { masks: async () => [] },
+    maskState: { kind: "known", byAgent: new Map([["agt_other", MASKS]]), all: MASKS },
+  });
+  const code = `const s = "x".repeat(199_995) + "ABCD-" + "SECRET" + "y"; console.log(s); s`;
+  await call("onRequest", { id: "req_1", op: "code.eval", agent, args: { code } });
+  const kept = "x".repeat(199_995);
+  expect(sent.at(-1)).toMatchObject({ ok: true, data: { result: kept, output: kept, truncated: true } });
+});
+
 test("a frame of no agent (cli.changed) is masked with the secrets of every agent known since the welcome", async () => {
   const cli = {
     states: () => ({ claude_code: { version: SECRET, login: "subscription", plan: SECRET } }),
