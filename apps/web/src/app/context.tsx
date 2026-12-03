@@ -7,7 +7,7 @@ import { ApiProvider } from "../api/index.ts";
 import { LocaleProvider, useMessages } from "../i18n/react.tsx";
 import { ClockProvider } from "../platform/clock.tsx";
 import type { AppRuntime } from "./runtime.ts";
-import { ThemeProvider } from "./theme.tsx";
+import { AppearanceProvider } from "./theme.tsx";
 
 const RuntimeContext = createContext<AppRuntime | null>(null);
 
@@ -32,7 +32,7 @@ export function AppProviders({ runtime, children }: { runtime: AppRuntime; child
       <QueryClientProvider client={runtime.queryClient}>
         <ApiProvider api={runtime.api}>
           <ClockProvider clock={runtime.clock}>
-            <ThemeProvider store={runtime.store}>
+            <AppearanceProvider store={runtime.store}>
               <LocaleProvider
                 initial={runtime.language.current}
                 store={runtime.store}
@@ -44,7 +44,7 @@ export function AppProviders({ runtime, children }: { runtime: AppRuntime; child
                   <Toasts>{children}</Toasts>
                 </Suspense>
               </LocaleProvider>
-            </ThemeProvider>
+            </AppearanceProvider>
           </ClockProvider>
         </ApiProvider>
       </QueryClientProvider>

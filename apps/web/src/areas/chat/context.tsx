@@ -2,8 +2,9 @@
 // names of the people and agents in it, the channels this person can read (a card links only to
 // those), and whether they are a member. The server decides every action; these only hide controls.
 import { useApiQuery } from "@vanr/client/react";
-import { can, type DirectoryMember } from "@vanr/contract";
+import type { DirectoryMember } from "@vanr/contract";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
+import { mayStopRun } from "../../frame/RunControls.tsx";
 import { useDirectory, useMe } from "../control/cards.ts";
 import type { Directory, Me } from "../control/shared.tsx";
 import type { MentionLookup } from "./body.tsx";
@@ -70,9 +71,7 @@ export function ConversationProvider({
         return found === undefined ? undefined : { name: found.name, kind: found.type };
       },
       mayStop: (agentId, initiatedBy) =>
-        can(me.role, "manage_agents") ||
-        directory.agentOwner(agentId) === me.userId ||
-        (initiatedBy !== null && initiatedBy === me.userId),
+        mayStopRun(me, { ownerUserId: directory.agentOwner(agentId), initiatedBy }),
     };
   }, [workspaceId, channelId, me, directory, people, channelList, member]);
   return <ConversationContext.Provider value={value}>{children}</ConversationContext.Provider>;

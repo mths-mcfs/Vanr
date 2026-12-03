@@ -23,6 +23,11 @@ export function Spinner({ size = "md", label, className, ...props }: SpinnerProp
   );
 }
 
+/** One character that turns while a run is going: for a line that already says so in words. */
+export function Ticker({ className, ...props }: Omit<ComponentPropsWithRef<"span">, "children">) {
+  return <span {...props} aria-hidden="true" className={cx("vr-ticker", className)} />;
+}
+
 export type SkeletonProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
   shape?: "line" | "block" | "circle";
 };

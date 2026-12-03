@@ -60,8 +60,11 @@ describe("the web's own styles", () => {
     ["fg-subtle", "bg-sunken", "sidebar band titles and quiet lines"],
     ["accent-fg", "bg-sunken", "the retry link in the sidebar"],
     ["fg", "bg-hover", "a hovered sidebar link"],
-    ["fg", "bg-active", "the open sidebar link"],
-    ["fg-muted", "bg-raised", "the search field"],
+    ["fg-muted", "bg-active", "the field that opens the palette, a choice not picked in Personalize"],
+    ["fg", "bg-raised", "the open sidebar link, the agents at work"],
+    ["fg-muted", "bg-overlay", "the run panel's labels"],
+    ["fg-subtle", "bg-overlay", "the palette's groups"],
+    ["fg-inverse", "bg-inverse", "the workspace's letter on the rail"],
     ["fg", "bg-overlay", "the skip link"],
     ["fg", "bg-raised", "a file's card, the answer to a question"],
     ["fg", "bg-active", "the open version of a file"],
@@ -89,9 +92,11 @@ describe("the web's own styles", () => {
         });
       }
 
-      test(`${accent} ${theme}: the open link's marker and the lit sigil stand out from the sidebar`, () => {
-        expect(ratio("accent", "bg-active")).toBeGreaterThanOrEqual(3);
+      test(`${accent} ${theme}: the lit sigil and the dots stand out from what they are on`, () => {
         expect(ratio("accent", "bg-sunken")).toBeGreaterThanOrEqual(3);
+        for (const dot of ["fg-muted", "decision"])
+          for (const surface of ["bg-desk", "bg-sunken", "bg-raised"])
+            expect(ratio(dot, surface)).toBeGreaterThanOrEqual(3);
       });
     }
   }

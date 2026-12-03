@@ -155,7 +155,7 @@ describe("the session gate", () => {
     const drafts = createDraftStore(memoryStore());
     let ended = 0;
     let renewed = 0;
-    const gate = createSessionGate({ drafts, onEnded: () => ended++, renew: () => renewed++ });
+    const gate = createSessionGate({ belongings: [drafts], onEnded: () => ended++, renew: () => renewed++ });
     return { drafts, gate, ended: () => ended, renewed: () => renewed };
   };
 

@@ -26,7 +26,8 @@ describe("the list of bases", () => {
     ).toEqual(["Tasks2 rowsAn", "Projects1 row"]);
     await app.user.click(within(list).getByRole("link", { name: "Tasks" }));
     await screen.findByRole("button", { name: "Rename Tasks" });
-    expect(app.address()).toBe(`${W}/bases/${ids(server).tasks.id}`);
+    const { tasks } = ids(server);
+    await waitFor(() => expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`));
     expect(document.title).toBe("Tasks | Birchwood Labs | Vanr");
   });
 

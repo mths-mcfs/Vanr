@@ -1,6 +1,13 @@
 // The one place that decides a session is over. The API layer reports a 401 here, real time
 // reports its 4401 close here, and nothing else in the web handles either.
-import type { DraftStore } from "./drafts.ts";
+
+/** What the page keeps for one person: kept when the session ends, dropped for anyone else. */
+export type Belongings = {
+  /** Drops everything and forgets the owner: an explicit sign-out. */
+  clear: () => void;
+  /** Someone signed in. What belongs to anyone else is dropped. */
+  claim: (userId: string) => void;
+};
 
 export type SessionGate = {
   /** A session was confirmed for this person (the server answered who they are). */
@@ -14,7 +21,8 @@ export type SessionGate = {
 };
 
 export function createSessionGate(deps: {
-  drafts: DraftStore;
+  /** Drafts, open tabs. */
+  belongings: readonly Belongings[];
   /** Sends the person to sign in, keeping where they were. */
   onEnded: () => void;
   /**
@@ -27,8 +35,8 @@ export function createSessionGate(deps: {
   return {
     established(userId) {
       const replaced = current !== null && current !== userId;
-      // Whatever the last person was typing is not this person's to see.
-      deps.drafts.claim(userId);
+      // What the last person was typing, or had open, is not this person's to see.
+      for (const each of deps.belongings) each.claim(userId);
       current = userId;
       // Someone else signed in while this page was open (in another tab, for one).
       if (replaced) deps.renew();
@@ -42,7 +50,7 @@ export function createSessionGate(deps: {
     },
     leftOnPurpose() {
       current = null;
-      deps.drafts.clear();
+      for (const each of deps.belongings) each.clear();
       deps.renew();
     },
     userId: () => current,

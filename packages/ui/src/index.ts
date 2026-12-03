@@ -38,6 +38,8 @@ export {
   DrawerContent,
   type DrawerContentProps,
   DrawerTrigger,
+  FloatingPanel,
+  type FloatingPanelProps,
 } from "./components/Drawer.tsx";
 export { Field, type FieldControlProps, type FieldProps, useFieldControl } from "./components/Field.tsx";
 export { Icon, type IconProps, type IconSize } from "./components/Icon.tsx";
@@ -73,8 +75,15 @@ export {
   Kbd,
   type KbdProps,
 } from "./components/Misc.tsx";
+export {
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  type PopoverContentProps,
+  PopoverTrigger,
+} from "./components/Popover.tsx";
 export { Select, SelectItem, type SelectItemProps, type SelectProps } from "./components/Select.tsx";
-export { Skeleton, type SkeletonProps, Spinner, type SpinnerProps } from "./components/Spinner.tsx";
+export { Skeleton, type SkeletonProps, Spinner, type SpinnerProps, Ticker } from "./components/Spinner.tsx";
 export {
   StatusBadge,
   type StatusBadgeProps,

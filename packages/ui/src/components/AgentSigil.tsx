@@ -207,7 +207,9 @@ export function AgentSigil({
   const known = faces.agentOf(agentId);
   const stored = appearance ?? known?.appearance;
   const look = stored === undefined ? null : normalizeLook(stored);
-  const letters = known?.name ?? name;
+  const named = known?.name ?? name;
+  const letters =
+    look !== null && (face ?? faces.face) === "initials" && named.trim() !== "" ? initials(named) : null;
   return (
     <span
       {...props}
@@ -218,18 +220,20 @@ export function AgentSigil({
       data-body={look?.body}
       data-eyes={look?.eyes}
       data-ink={look?.ink}
-      className={cx("vr-sigil", `vr-sigil--${size}`, look !== null && "vr-sigil--face", className)}
+      className={cx(
+        "vr-sigil",
+        `vr-sigil--${size}`,
+        look !== null && "vr-sigil--face",
+        letters !== null && "vr-sigil--letters",
+        className,
+      )}
     >
       {look === null ? (
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <path d={sigilPath(agentId)} />
         </svg>
       ) : (
-        <Face
-          look={look}
-          letters={(face ?? faces.face) === "initials" && letters.trim() !== "" ? initials(letters) : null}
-          followPointer={followPointer ?? faces.followPointer}
-        />
+        <Face look={look} letters={letters} followPointer={followPointer ?? faces.followPointer} />
       )}
     </span>
   );
@@ -248,13 +252,14 @@ function Face({
   const id = useId();
   const paint = paintOf(look);
   const body = BODIES[look.body];
+  const [top, bottom] = letters === null ? paint.tile : paint.initialsTile;
   const tile = { width: 100, height: 100, rx: 24 };
   return (
     <svg viewBox="0 0 100 100" aria-hidden="true" focusable="false">
       <defs>
         <linearGradient id={`${id}tile`} x1="0" y1="0" x2="0.3" y2="1">
-          <stop offset="0" stopColor={paint.tile[0]} />
-          <stop offset="1" stopColor={paint.tile[1]} />
+          <stop offset="0" stopColor={top} />
+          <stop offset="1" stopColor={bottom} />
         </linearGradient>
         <radialGradient id={`${id}shine`} cx="0.28" cy="0.1" r="0.8">
           <stop offset="0" stopColor="#fff" stopOpacity={paint.shine} />

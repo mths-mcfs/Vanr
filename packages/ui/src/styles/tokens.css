@@ -6,10 +6,12 @@
  * Portalled overlays (dialog, menu, tooltip, select, toast) live in <body>, so they inherit the
  * scheme from the document root.
  *
- * Three more attributes on <html> restyle the same tokens:
+ * More attributes on <html> restyle the same tokens:
  *   data-accent="violet|amber|sage"  trades the monochrome accent for a color
  *   data-depth="flat|rich"           takes the shadows off, or makes them deeper
  *   data-grain="off"                 makes every surface smooth
+ *   data-motion="off"                stills everything, as prefers-reduced-motion does (base.css)
+ *   data-shape="round|square"        draws agents and people in one shape (components/display.css)
  *
  * The contrast test (test/contrast.test.ts) parses this file: keep color values as literal hex.
  */

@@ -69,6 +69,15 @@
     transform-origin: var(--radix-popper-transform-origin);
   }
 
+  .vr-popover--panel {
+    width: 18rem;
+    padding: var(--vr-space-4);
+  }
+
+  .vr-popover--panel:focus-visible {
+    outline: none;
+  }
+
   .vr-select__content {
     min-width: var(--radix-select-trigger-width);
     max-height: var(--radix-select-content-available-height, 24rem);
@@ -237,6 +246,13 @@
   .vr-drawer--floating[data-side="right"] {
     --_from: 1.5rem;
     right: var(--_gap);
+  }
+
+  /* On its parent, not on the window, and under anything that opens over the page. */
+  .vr-drawer--inline {
+    position: absolute;
+    z-index: var(--vr-z-raised);
+    width: min(22.5rem, calc(100% - 2 * var(--_gap)));
   }
 
   .vr-drawer:focus-visible {

@@ -2,6 +2,7 @@
 // properties), its rows in the view's shape and the row open beside it (`?row=`). A change to a view
 // shows at once and is then saved for everyone; a change to the properties saves the table's schema.
 import { useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "@tanstack/react-router";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   Base as BaseData,
@@ -13,11 +14,12 @@ import type {
 } from "@vanr/contract";
 import { Button, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
 import { Download, Plus, Upload } from "lucide-react";
-import { useDeferredValue, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
 import { downloadText, useRows, useSaveRow } from "./data.ts";
 import { type CellContext, flatFilter, viewName } from "./model.ts";
@@ -107,6 +109,17 @@ function Loaded({
   const rowsPrefix = { method: "createBaseTableQuery" as const, args: { workspaceId, tableId: table.id } };
   const open = (next: BaseAddress) =>
     void go("base", { workspaceId, baseId: base.id }, { search: { view: next.view, row: next.row } });
+
+  // The address says which view is open, also for the one a base opens with: another view is then
+  // another place, with a tab of its own.
+  // On the way to another screen the address is already that one's, and is left alone.
+  const here = href("base", { workspaceId, baseId: base.id });
+  const settled = useLocation({ select: (location) => location.pathname === here });
+  useEffect(() => {
+    if (!settled || address.view !== undefined) return;
+    const search = { view: view.id, row: address.row };
+    void go("base", { workspaceId, baseId: base.id }, { search, replace: true });
+  }, [settled, address.view, address.row, view.id, go, workspaceId, base.id]);
 
   const all = rows.data?.pages.flatMap((page) => page.rows) ?? [];
   const first = rows.data?.pages[0];

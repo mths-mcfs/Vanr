@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ActiveRun } from "@vanr/contract";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
+import { stepsOf } from "../../frame/RunStepsView.tsx";
 import {
   applyRunEvent,
   isQuiet,
@@ -11,7 +12,6 @@ import {
   reconcile,
   showing,
 } from "./live.ts";
-import { stepsOf } from "./Steps.tsx";
 
 const base = { runId: "run_1", agentId: "agt_scout", threadId: null };
 const play = (events: Parameters<typeof applyRunEvent>[2][], start: readonly LiveRun[] = [], now = 1000) =>

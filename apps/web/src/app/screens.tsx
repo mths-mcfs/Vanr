@@ -3,23 +3,35 @@
 
 import { isApiError } from "@vanr/client";
 import { Button, ErrorState, Skeleton } from "@vanr/ui";
-import { createContext, type ReactNode, useContext, useEffect } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useMemo } from "react";
 import type { Namespace } from "../i18n/catalogs.ts";
 import { useLookup, useMessages } from "../i18n/react.tsx";
 import { ROUTES, type RouteId } from "../routes.ts";
 
 const PRODUCT = "Vanr";
 
-const TitleScope = createContext<string | undefined>(undefined);
+type TitleScope = { scope?: string; onTitle?: (title: string) => void };
+const TitleScopeContext = createContext<TitleScope>({});
 
-/** Everything under it is titled "<screen> | <scope> | Vanr": the frame scopes its screens to the workspace. */
-export function TitleScopeProvider({ scope, children }: { scope: string; children: ReactNode }) {
-  return <TitleScope.Provider value={scope}>{children}</TitleScope.Provider>;
+/**
+ * Everything under it is titled "<screen> | <scope> | Vanr": the frame scopes its screens to the workspace.
+ * `onTitle` hears what the open screen calls itself, for its tab.
+ */
+export function TitleScopeProvider({
+  scope,
+  onTitle,
+  children,
+}: Required<TitleScope> & { children: ReactNode }) {
+  const value = useMemo(() => ({ scope, onTitle }), [scope, onTitle]);
+  return <TitleScopeContext.Provider value={value}>{children}</TitleScopeContext.Provider>;
 }
 
 /** Names the browser tab after the screen. The screen is the only one that sets it. */
 export function useDocumentTitle(title: string | undefined): void {
-  const scope = useContext(TitleScope);
+  const { scope, onTitle } = useContext(TitleScopeContext);
+  useEffect(() => {
+    if (title !== undefined && title !== "") onTitle?.(title);
+  }, [title, onTitle]);
   useEffect(() => {
     const parts = [title, scope, PRODUCT].filter((part) => part !== undefined && part !== "");
     document.title = parts.join(" | ");

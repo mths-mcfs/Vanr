@@ -121,7 +121,13 @@ describe("the inbox", () => {
 
   test("failed: what could not be loaded and a retry that works", async () => {
     const server = newServer();
-    server.force("listNotifications", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);
+    // The inbox's own reads, not the sidebar's of what waits.
+    server.force(
+      "listNotifications",
+      { kind: "error", status: 500, code: "internal" },
+      1 + QUERY_RETRIES,
+      (params) => String(params.limit) !== "4",
+    );
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The inbox could not be loaded");

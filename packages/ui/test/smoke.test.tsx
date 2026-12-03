@@ -24,6 +24,7 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  FloatingPanel,
   Icon,
   Input,
   Kbd,
@@ -35,6 +36,9 @@ import {
   MenuRadioItem,
   MenuSeparator,
   MenuTrigger,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Radio,
   RadioGroup,
   Select,
@@ -49,6 +53,7 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
+  Ticker,
   ToastProvider,
   Tooltip,
   WORK_STATUSES,
@@ -336,6 +341,22 @@ for (const side of ["left", "right"] as const) {
     );
   }
 }
+add(
+  "FloatingPanel",
+  <FloatingPanel label="Run details" onClose={() => {}}>
+    content
+  </FloatingPanel>,
+);
+add(
+  "Popover",
+  <Popover>
+    <PopoverTrigger asChild>
+      <Button>Personalize</Button>
+    </PopoverTrigger>
+    <PopoverContent aria-label="Personalize">content</PopoverContent>
+  </Popover>,
+);
+add("Ticker", <Ticker />);
 add(
   "Menu with a radio group",
   <Menu>

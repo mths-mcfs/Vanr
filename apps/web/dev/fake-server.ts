@@ -1960,7 +1960,17 @@ export class FakeServer {
       const runs: T.WorkingRun[] = this.runs
         .filter((candidate) => candidate.workspaceId === scope.workspaceId)
         .map(({ workspaceId: _workspace, ...rest }) => rest);
-      return reply(200, { runs });
+      for (const { active, workspaceId } of this.chat.runs) {
+        if (active === null || workspaceId !== scope.workspaceId) continue;
+        const { agentId, channelId, runId, startedAt, status, threadId } = active;
+        runs.push({ agentId, channelId, runId, startedAt, status, threadId, what: "" });
+      }
+      // As the server: only the runs of conversations the person can read.
+      const hidden = this.state.channels.filter(
+        (channel) => channel.visibility === "private" && !channel.memberIds.includes(scope.user.id),
+      );
+      const shown = runs.filter((run) => !hidden.some((channel) => channel.id === run.channelId));
+      return reply(200, { runs: shown });
     },
   };
 }

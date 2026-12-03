@@ -54,6 +54,18 @@
     color: var(--vr-fg);
   }
 
+  /* Stilled by the person, on top of what the system asks for. */
+  @media (prefers-reduced-motion: no-preference) {
+    :root[data-motion="off"] *,
+    :root[data-motion="off"] *::before,
+    :root[data-motion="off"] *::after {
+      /* biome-ignore lint/complexity/noImportantStyles: it has to win over the layers after this one. */
+      animation: none !important;
+      /* biome-ignore lint/complexity/noImportantStyles: the same. */
+      transition: none !important;
+    }
+  }
+
   .vr-visually-hidden {
     position: absolute;
     width: 1px;

@@ -17,6 +17,27 @@
     }
   }
 
+  @keyframes vr-tick {
+    0% {
+      content: "⠋";
+    }
+    17% {
+      content: "⠙";
+    }
+    34% {
+      content: "⠸";
+    }
+    50% {
+      content: "⠴";
+    }
+    67% {
+      content: "⠦";
+    }
+    84% {
+      content: "⠇";
+    }
+  }
+
   /* The eyes of a working agent read from side to side, resting on each point. */
   @keyframes vr-scan {
     0%,
@@ -339,6 +360,34 @@
     font-size: 34px;
     font-weight: var(--vr-weight-strong);
     letter-spacing: -0.03em;
+  }
+
+  /* A working agent whose eyes don't scan is ringed: initials have no eyes, and motion can be off. */
+  .vr-sigil--letters[data-working],
+  :root[data-motion="off"] .vr-sigil--face[data-working] {
+    outline: var(--vr-ring) solid var(--vr-accent);
+  }
+
+  /* <html data-shape>: agents are squares and people are round unless the person wants one shape. */
+  :root[data-shape="round"] .vr-sigil--face {
+    border-radius: 50%;
+  }
+
+  :root[data-shape="round"] .vr-sigil--face rect {
+    rx: 50px;
+  }
+
+  :root[data-shape="square"] .vr-avatar {
+    border-radius: 24%;
+  }
+
+  /* A run in progress, as one character. */
+  .vr-ticker {
+    font-family: var(--vr-font-mono);
+  }
+
+  .vr-ticker::before {
+    content: "⠋";
   }
 
   /* Status badge: tone, glyph and outline together, so status never rests on color alone. */
@@ -729,6 +778,10 @@
 
     .vr-sigil[data-working] .vr-sigil__eyes {
       animation: vr-scan 3360ms ease-out infinite;
+    }
+
+    .vr-ticker::before {
+      animation: vr-tick 960ms linear infinite;
     }
 
     .vr-spinner__head {

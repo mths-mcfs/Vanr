@@ -1,5 +1,5 @@
 import { Dialog as DialogPrimitive } from "radix-ui";
-import type { ComponentPropsWithRef, ReactNode } from "react";
+import { type ComponentPropsWithRef, type ReactNode, useEffect, useRef } from "react";
 import { cx } from "../internal/cx.ts";
 
 export const Drawer = DialogPrimitive.Root;
@@ -39,5 +39,58 @@ export function DrawerContent({
         {children}
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>
+  );
+}
+
+export type FloatingPanelProps = {
+  /** Names the panel for assistive tech; not shown. */
+  label: string;
+  /** Escape inside the panel. */
+  onClose: () => void;
+  children: ReactNode;
+  className?: string;
+  id?: string;
+};
+
+/**
+ * The floating drawer without the page taken over: it stands on the right of its positioned parent, what is
+ * behind stays in use, and only Escape inside it closes it. It takes the focus and gives it back.
+ */
+export function FloatingPanel({ label, onClose, children, className, id }: FloatingPanelProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  const opener = useRef<Element | null>(null);
+  useEffect(() => {
+    const panel = ref.current;
+    // React may run the effect again with the panel already focused: that is not what opened it.
+    if (panel?.contains(document.activeElement) !== true) opener.current = document.activeElement;
+    panel?.focus();
+    return () => {
+      const at = document.activeElement;
+      const from = opener.current;
+      // The focus is given back only from here: wherever else the person went, it stays.
+      if (!(from instanceof HTMLElement) || !(at === document.body || panel?.contains(at))) return;
+      queueMicrotask(() => {
+        if (panel?.isConnected !== true) from.focus();
+      });
+    };
+  }, []);
+  return (
+    <div
+      ref={ref}
+      id={id}
+      role="dialog"
+      aria-label={label}
+      tabIndex={-1}
+      data-side="right"
+      data-state="open"
+      className={cx("vr-drawer", "vr-drawer--floating", "vr-drawer--inline", className)}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        onClose();
+      }}
+    >
+      {children}
+    </div>
   );
 }

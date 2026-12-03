@@ -75,6 +75,7 @@ test("search: find a document by a word inside it and open it", async ({
   await page.goto(`/workspace/${user.workspace.id}`);
   await expect(page.getByRole("heading", { level: 1, name: user.workspace.name })).toBeVisible();
   await page.keyboard.press("Control+k");
+  await page.getByRole("option", { name: t("shell", "palette.search"), exact: true }).click();
   await expect(page.getByRole("heading", { level: 1, name: t("files", "search.title") })).toBeVisible();
   const field = page.getByRole("searchbox", { name: t("files", "search.field") });
   await expect(page.getByText(t("files", "search.typeMore"))).toBeVisible();
