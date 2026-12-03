@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { useActorName, useRole } from "../shared.tsx";
+import { ActorFace, useActorName, useRole } from "../shared.tsx";
 
 const COMMENT_MAX = 10_000;
 
@@ -137,7 +137,8 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }
   const commentView = (each: WikiComment) => (
     <div className="wiki-notes__comment">
       <p className="wiki-notes__who">
-        {name(each.author)} <time dateTime={each.createdAt}>{when(each.createdAt)}</time>
+        <ActorFace actor={each.author} name={name(each.author)} />
+        <strong>{name(each.author)}</strong> <time dateTime={each.createdAt}>{when(each.createdAt)}</time>
       </p>
       <p className="wiki-notes__body">{each.body}</p>
       {(mine(each) || can(role, "configure")) && (
@@ -158,8 +159,11 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }
     return (
       <li key={proposal.id} className="wiki-notes__thread">
         <p className="wiki-notes__who">
-          {t("proposals.by", { who: name(proposal.author) })}{" "}
-          <time dateTime={proposal.createdAt}>{when(proposal.createdAt)}</time>
+          <ActorFace actor={proposal.author} name={name(proposal.author)} size="md" />
+          <span className="wiki-notes__by">
+            <strong>{t("proposals.by", { who: name(proposal.author) })}</strong>{" "}
+            <time dateTime={proposal.createdAt}>{when(proposal.createdAt)}</time>
+          </span>
         </p>
         {proposal.note !== "" && <p className="wiki-notes__body">{proposal.note}</p>}
         <ol className="wiki-notes__hunks" aria-label={t("proposals.changes")}>
@@ -192,6 +196,8 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }
                   </Button>
                   <Button
                     size="sm"
+                    // One change is the whole proposal: accepting it is what the card is for.
+                    variant={proposal.hunks.length === 1 ? "primary" : "secondary"}
                     icon={<Icon icon={Check} />}
                     loading={decide.isPending}
                     onClick={() =>

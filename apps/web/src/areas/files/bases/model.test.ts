@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import type { BasePropDef, BaseRow, BaseTable } from "@vanr/contract";
 import { formatEditable, localInstant, parseNumber } from "./cells.tsx";
 import {
+  actorsOf,
   cellText,
   flatFilter,
   groupKeyOf,
@@ -14,6 +15,7 @@ import {
   viewColumns,
 } from "./model.ts";
 
+const SCOUT = { type: "agent", id: "agt_scout" } as const;
 const row = (props: Record<string, unknown>, computed: Record<string, unknown> = {}): BaseRow => ({
   id: "dbr_1",
   databaseId: "db_1",
@@ -149,4 +151,16 @@ describe("numbers and instants in their editing fields", () => {
     const local = localInstant(iso);
     expect(new Date(local).toISOString()).toBe(iso);
   });
+});
+
+test("actorsOf: who a person, an editor or a rollup of people names, and no one for anything else", () => {
+  const def = (type: BasePropDef["type"]): BasePropDef => ({ id: "p", name: "P", type });
+  expect(actorsOf(def("person"), row({ p: [SCOUT, { type: "person", id: "usr_ana" }] }))).toHaveLength(2);
+  expect(actorsOf(def("editor"), row({}))).toEqual([SCOUT]);
+  expect(actorsOf(def("rollup"), row({}, { p: [SCOUT, SCOUT] }))).toEqual([SCOUT, SCOUT]);
+  expect(actorsOf(def("person"), row({}))).toEqual([]);
+  expect(actorsOf(def("person"), row({ p: [] }))).toEqual([]);
+  // A linked row also has an id and a name, but it is no one.
+  expect(actorsOf(def("rollup"), row({}, { p: [{ type: "row", id: "dbr_2" }] }))).toEqual([]);
+  expect(actorsOf(def("formula"), row({}, { p: 3 }))).toEqual([]);
 });

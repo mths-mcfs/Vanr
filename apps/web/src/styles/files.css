@@ -2,6 +2,7 @@
  * The files area: the Drive, the trace of each upload, the preview of a file, the trash, the search and the bases.
  * Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file too).
  *
+ * What can be opened is a card or a row raised off the sheet, told apart by tone and never by a rule.
  * One mark of its own: the version ear, a tab on the corner of each file that says what the file is and
  * how many times it was saved. Everything around it stays quiet.
  */
@@ -70,9 +71,14 @@
     gap: var(--vr-space-1);
     padding: var(--vr-space-3);
     background: var(--vr-bg-raised);
-    border: var(--vr-border) solid var(--vr-line);
+    border: var(--vr-border) solid transparent;
     border-radius: var(--vr-radius-3);
+    box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
+  }
+
+  .files__card:hover {
+    background: var(--vr-bg-hover);
   }
 
   .files__card:focus-within {
@@ -97,8 +103,6 @@
     right: var(--vr-space-3);
     padding: var(--vr-space-1) var(--vr-space-2);
     background: var(--vr-bg-canvas);
-    border: var(--vr-border) solid var(--vr-line);
-    border-top: 0;
     border-radius: 0 0 var(--vr-radius-2) var(--vr-radius-2);
     font-size: var(--vr-text-xs);
     line-height: var(--vr-text-xs-lh);
@@ -107,6 +111,9 @@
 
   /* The list: one line per file, the name first. */
   .files__rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-ring);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -118,8 +125,14 @@
     align-items: center;
     gap: var(--vr-space-3);
     min-height: var(--vr-control-lg);
-    padding-inline: var(--vr-space-1);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-1) var(--vr-space-3);
+    background: var(--vr-bg-raised);
+    border-radius: var(--vr-radius-2);
+    color: var(--vr-fg);
+  }
+
+  .files__row:hover {
+    background: var(--vr-bg-hover);
   }
 
   .files__open {
@@ -166,6 +179,13 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  time.files__meta,
+  .files__result-meta time {
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-xs);
   }
 
   .files__meta--soon {
@@ -212,8 +232,9 @@
     flex-direction: column;
     gap: var(--vr-space-3);
     padding: var(--vr-space-4);
-    background: var(--vr-bg-sunken);
+    background: var(--vr-bg-raised);
     border-radius: var(--vr-radius-3);
+    box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
   }
 
@@ -277,6 +298,7 @@
   .files__opened {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 15rem;
+    align-items: start;
     gap: var(--vr-space-6);
   }
 
@@ -303,8 +325,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding-left: var(--vr-space-4);
-    border-left: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-3);
+    background: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-3);
+    color: var(--vr-fg);
   }
 
   .files__version {
@@ -314,7 +338,7 @@
     width: 100%;
     padding: var(--vr-space-2);
     background: none;
-    border: var(--vr-border) solid transparent;
+    border: 0;
     border-radius: var(--vr-radius-2);
     color: var(--vr-fg);
     font: inherit;
@@ -328,7 +352,6 @@
 
   .files__version[aria-current="true"] {
     background: var(--vr-bg-active);
-    border-color: var(--vr-line);
   }
 
   .files__version:focus-visible {
@@ -375,7 +398,7 @@
   .files__frame {
     width: 100%;
     height: 60vh;
-    border: var(--vr-border) solid var(--vr-line);
+    border: 0;
     border-radius: var(--vr-radius-2);
   }
 
@@ -384,15 +407,52 @@
     overflow: auto;
   }
 
-  .files__table table {
-    border-collapse: collapse;
+  /* Every table here is rows apart from one another, each in one piece from its first cell to its last. */
+  .files__table table,
+  .bases__grid {
+    min-width: 100%;
+    border-collapse: separate;
+    border-spacing: 0 2px;
+    font-variant-numeric: tabular-nums;
   }
 
   .files__table th,
-  .files__table td {
-    padding: var(--vr-space-1) var(--vr-space-2);
-    border: var(--vr-border) solid var(--vr-line);
+  .bases__grid th {
+    padding: var(--vr-space-2) var(--vr-space-3);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
     text-align: left;
+    white-space: nowrap;
+  }
+
+  .files__table td,
+  .bases__grid td {
+    padding: var(--vr-space-2) var(--vr-space-3);
+    background: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    vertical-align: middle;
+  }
+
+  /* Inside the preview the panel is already the lightest surface: its rows are wells. */
+  .files__table td {
+    background: var(--vr-bg-sunken);
+  }
+
+  .files__table td:first-child,
+  .bases__grid td:first-child {
+    border-radius: var(--vr-radius-2) 0 0 var(--vr-radius-2);
+  }
+
+  .files__table td:last-child,
+  .bases__grid td:last-child {
+    border-radius: 0 var(--vr-radius-2) var(--vr-radius-2) 0;
+  }
+
+  .files__table td:only-child,
+  .bases__grid td:only-child {
+    border-radius: var(--vr-radius-2);
   }
 
   .files__pages {
@@ -429,20 +489,30 @@
   .files__operator {
     padding: var(--vr-space-1) var(--vr-space-2);
     background: var(--vr-bg-sunken);
-    border: var(--vr-border) solid var(--vr-line);
+    border: var(--vr-border) solid transparent;
     border-radius: var(--vr-radius-2);
     color: var(--vr-fg);
     font: inherit;
     cursor: pointer;
   }
 
+  .files__operator:hover {
+    background: var(--vr-bg-hover);
+  }
+
   .files__operator:focus-visible {
     outline: var(--vr-ring) solid var(--vr-focus);
   }
 
+  .files__results {
+    gap: var(--vr-space-2);
+  }
+
   .files__result {
-    padding-bottom: var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    background: var(--vr-bg-raised);
+    border-radius: var(--vr-radius-3);
+    color: var(--vr-fg);
   }
 
   .files__result-head {
@@ -473,9 +543,8 @@
     gap: var(--vr-space-3);
     padding: var(--vr-space-4);
     background: var(--vr-bg-raised);
-    border: var(--vr-border) solid var(--vr-line);
-    border-left: var(--vr-ring) solid var(--vr-accent);
     border-radius: var(--vr-radius-3);
+    box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
   }
 
@@ -511,7 +580,15 @@
     gap: var(--vr-space-2);
   }
 
-  /* Bases. */
+  /* Bases. A base takes the whole sheet: its columns are what there is to see. */
+  .bases {
+    max-width: none;
+  }
+
+  .bases .files__toolbar > :first-child {
+    flex: 0 1 20rem;
+  }
+
   .bases__list-row {
     grid-template-columns: minmax(10rem, 2fr) minmax(5rem, auto) repeat(3, minmax(0, 1fr));
   }
@@ -521,8 +598,10 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--vr-space-3);
-    padding-block: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    background: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-2);
+    color: var(--vr-fg);
   }
 
   .bases__rename {
@@ -553,29 +632,56 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
   }
 
+  /* The saved views: a well with the open one standing in it. */
   .bases__tablist {
     display: flex;
-    gap: var(--vr-space-1);
+    gap: var(--vr-ring);
+    max-width: 100%;
+    padding: var(--vr-space-1);
     overflow-x: auto;
+    background: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-3);
+    box-shadow: var(--vr-shadow-well);
   }
 
   .bases__tab {
-    padding: var(--vr-space-2) var(--vr-space-3);
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-height: var(--vr-control-sm);
+    padding: var(--vr-space-1) var(--vr-space-3);
     background: none;
     border: 0;
-    border-bottom: var(--vr-ring) solid transparent;
+    border-radius: var(--vr-radius-2);
     color: var(--vr-fg-muted);
     font: inherit;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    white-space: nowrap;
     cursor: pointer;
   }
 
-  .bases__tab[aria-selected="true"] {
-    border-bottom-color: var(--vr-accent);
+  .bases__tab:hover {
+    background: var(--vr-bg-hover);
     color: var(--vr-fg);
-    font-weight: var(--vr-weight-medium);
+  }
+
+  .bases__tab[aria-selected="true"] {
+    background: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .bases__quick {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
   }
 
   .bases__defs {
@@ -592,27 +698,13 @@
     overflow-x: auto;
   }
 
-  .bases__grid {
-    border-collapse: collapse;
-    min-width: 100%;
-  }
-
-  .bases__grid th {
-    padding: var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-medium);
-    text-align: left;
-    white-space: nowrap;
-  }
-
   .bases__grid td {
     min-width: 8rem;
     padding: var(--vr-space-1) var(--vr-space-2);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    vertical-align: middle;
+  }
+
+  .bases__grid tr:hover td {
+    background: var(--vr-bg-hover);
   }
 
   .bases__grid .bases__num {
@@ -643,7 +735,8 @@
     display: flex;
     align-items: center;
     gap: var(--vr-space-1);
-    min-width: 12rem;
+    min-width: 16rem;
+    font-weight: var(--vr-weight-medium);
   }
 
   .bases__input,
@@ -675,7 +768,20 @@
 
   .bases__input--number {
     text-align: right;
-    font-variant-numeric: tabular-nums;
+  }
+
+  /* A choice reads as its mark also where it is edited. */
+  .bases__select[data-color] {
+    width: auto;
+    max-width: 100%;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .bases__select option {
+    background: var(--vr-bg-overlay);
+    color: var(--vr-fg);
   }
 
   .bases__input--boxed,
@@ -683,6 +789,10 @@
     background: var(--vr-bg-raised);
     border-color: var(--vr-line-control);
     min-height: var(--vr-control-md);
+  }
+
+  .bases__quick-add {
+    width: auto;
   }
 
   .bases__pick {
@@ -701,6 +811,29 @@
     accent-color: var(--vr-accent);
   }
 
+  /* Who a cell names: an agent by its face, a person by their photo or initials. */
+  .bases__actors {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1) var(--vr-space-3);
+  }
+
+  .bases__actor {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  /* In the grid a name keeps to one line, so a long one doesn't make its row tall. */
+  .bases__grid .bases__actor-name {
+    max-width: 14rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .bases__options {
     display: inline-flex;
     flex-wrap: wrap;
@@ -711,28 +844,37 @@
     display: inline-block;
     padding: 0 var(--vr-space-2);
     border-radius: var(--vr-radius-2);
-    background: var(--vr-neutral-wash);
-    color: var(--vr-neutral-fg);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
   }
 
-  .bases__option[data-color="agent"] {
+  .bases__option,
+  .bases__select[data-color] {
+    background: var(--vr-neutral-wash);
+    color: var(--vr-neutral-fg);
+  }
+
+  .bases__option[data-color="agent"],
+  .bases__select[data-color="agent"] {
     background: var(--vr-info-wash);
     color: var(--vr-info-fg);
   }
 
-  .bases__option[data-color="waiting"] {
+  .bases__option[data-color="waiting"],
+  .bases__select[data-color="waiting"] {
     background: var(--vr-warning-wash);
     color: var(--vr-warning-fg);
   }
 
-  .bases__option[data-color="done"] {
+  .bases__option[data-color="done"],
+  .bases__select[data-color="done"] {
     background: var(--vr-success-wash);
     color: var(--vr-success-fg);
   }
 
-  .bases__option[data-color="danger"] {
+  .bases__option[data-color="danger"],
+  .bases__select[data-color="danger"] {
     background: var(--vr-danger-wash);
     color: var(--vr-danger-fg);
   }
@@ -788,8 +930,10 @@
     gap: var(--vr-space-2);
     margin: 0;
     padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line);
+    background: var(--vr-bg-sunken);
+    border: 0;
     border-radius: var(--vr-radius-3);
+    color: var(--vr-fg);
   }
 
   .bases__formula {
@@ -849,29 +993,57 @@
     gap: var(--vr-space-2);
     padding: var(--vr-space-3);
     background: var(--vr-bg-sunken);
-    border-top: var(--vr-ring) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
+    box-shadow: var(--vr-shadow-well);
     color: var(--vr-fg);
   }
 
-  .bases__column[data-color="agent"] {
-    border-top-color: var(--vr-info-fg);
+  .bases__group,
+  .bases__group-head {
+    display: flex;
+    gap: var(--vr-space-2);
   }
 
-  .bases__column[data-color="waiting"] {
-    border-top-color: var(--vr-warning-fg);
+  .bases__group {
+    flex-direction: column;
   }
 
-  .bases__column[data-color="done"] {
-    border-top-color: var(--vr-success-fg);
+  .bases__group-head {
+    align-items: center;
   }
 
-  .bases__column[data-color="danger"] {
-    border-top-color: var(--vr-danger-fg);
+  /* A group made by a choice carries the choice's color as a dot before its name. */
+  [data-color] > .bases__column-title::before {
+    content: "";
+    flex: none;
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border-radius: 50%;
+    background: var(--vr-neutral-fg);
+  }
+
+  [data-color="agent"] > .bases__column-title::before {
+    background: var(--vr-info-fg);
+  }
+
+  [data-color="waiting"] > .bases__column-title::before {
+    background: var(--vr-warning-fg);
+  }
+
+  [data-color="done"] > .bases__column-title::before {
+    background: var(--vr-success-fg);
+  }
+
+  [data-color="danger"] > .bases__column-title::before {
+    background: var(--vr-danger-fg);
   }
 
   .bases__column-title {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
     margin: 0;
+    color: var(--vr-fg);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-strong);
@@ -884,16 +1056,31 @@
     gap: var(--vr-space-1);
     padding: var(--vr-space-3);
     background: var(--vr-bg-raised);
-    border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-2);
     color: var(--vr-fg);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bases__card {
+    align-items: flex-start;
+    gap: var(--vr-space-2);
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  .bases__items {
+    gap: var(--vr-ring);
   }
 
   .bases__item {
     flex-direction: row;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: var(--vr-space-4);
+    align-items: center;
+    gap: var(--vr-space-2) var(--vr-space-4);
+  }
+
+  .bases__card:hover,
+  .bases__item:hover {
+    background: var(--vr-bg-hover);
   }
 
   .bases__card[draggable="true"] {
@@ -911,6 +1098,10 @@
     cursor: pointer;
   }
 
+  .bases__item > .bases__card-title {
+    flex: 1 1 12rem;
+  }
+
   .bases__card-prop {
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
@@ -920,6 +1111,10 @@
   .bases__card-move {
     border-color: var(--vr-line-control);
     font-size: var(--vr-text-sm);
+  }
+
+  .bases__new {
+    align-self: flex-start;
   }
 
   .bases__gallery {
@@ -971,6 +1166,11 @@
 
   .bases__prop dd {
     margin: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bases__prop .bases__input--number {
+    text-align: left;
   }
 
   .bases__row-actions {
@@ -995,13 +1195,6 @@
 
     .files__opened {
       grid-template-columns: minmax(0, 1fr);
-    }
-
-    .files__aside {
-      padding-left: 0;
-      border-left: 0;
-      border-top: var(--vr-border) solid var(--vr-line);
-      padding-top: var(--vr-space-4);
     }
 
     .files__upload {

@@ -36,7 +36,7 @@ import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigati
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX } from "../shared.tsx";
+import { ActorFace, FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX, useActorName } from "../shared.tsx";
 import { CreatePageDialog } from "./CreatePage.tsx";
 import { TrashDialog } from "./Trash.tsx";
 import { useWikiTransfer } from "./transfer.ts";
@@ -77,6 +77,7 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
   const go = useGo();
   const address = useSearch(IndexAddress, EMPTY);
   const when = useRelativeTime();
+  const name = useActorName(workspaceId);
   const describe = useErrorMessage("wiki");
   const tree = useApiQuery(
     "listWikiPages",
@@ -278,9 +279,13 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
                 <li key={page.slug} className="wiki-index__card">
                   <PageLink workspaceId={workspaceId} page={page} />
                   {page.excerpt !== "" && <p className="wiki-index__excerpt">{page.excerpt}</p>}
-                  <time className="wiki-index__when" dateTime={page.updatedAt}>
-                    {when(page.updatedAt)}
-                  </time>
+                  <p className="wiki-index__by">
+                    <ActorFace actor={page.updatedBy} name={name(page.updatedBy)} />
+                    {name(page.updatedBy)}
+                    <time className="wiki-index__when" dateTime={page.updatedAt}>
+                      {when(page.updatedAt)}
+                    </time>
+                  </p>
                 </li>
               ))}
             </ul>

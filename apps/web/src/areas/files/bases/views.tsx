@@ -247,7 +247,13 @@ function Items({
     return (
       <>
         {items(props.rows, props.name)}
-        <Button size="sm" variant="ghost" icon={<Icon icon={Plus} />} onClick={() => props.onNewRow()}>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="bases__new"
+          icon={<Icon icon={Plus} />}
+          onClick={() => props.onNewRow()}
+        >
           {t("row.new")}
         </Button>
       </>

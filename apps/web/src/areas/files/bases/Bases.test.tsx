@@ -242,6 +242,43 @@ describe("a base, past the happy path", () => {
     );
   });
 
+  test("Expand table gives the list's room to the base, keeps its view, and gives the room back", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
+    await screen.findByRole("table", { name: "Grid" });
+    const list = screen.getByRole("button", { name: "Hide navigation" });
+    await app.user.click(screen.getByRole("button", { name: "Expand table" }));
+    expect(list.getAttribute("aria-expanded")).toBe("false");
+    expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`);
+    await app.user.click(screen.getByRole("button", { name: "Show list" }));
+    expect(list.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "Expand table" })).toBeDefined();
+  });
+
+  test("an agent in a cell shows its face beside its name, in the grid and on a card", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    tasks.table.defs.splice(1, 0, { id: "owner", name: "Owner", type: "person" });
+    const wash = tasks.rows[0];
+    if (wash) wash.props.owner = [{ type: "agent", id: "agt_scout" }];
+    tasks.views.push({
+      ...(tasks.views[0] as (typeof tasks.views)[0]),
+      id: "dbv_cards",
+      name: "Cards",
+      type: "gallery",
+    });
+    const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
+    const grid = await screen.findByRole("table", { name: "Grid" });
+    const cell = within(grid).getByRole("button", { name: "Owner of Wash" });
+    await within(cell).findByText("Scout");
+    expect(cell.querySelectorAll("[data-body]")).toHaveLength(1);
+    await app.user.click(screen.getByRole("tab", { name: "Cards" }));
+    const cards = await screen.findByRole("list", { name: "Cards" });
+    expect(within(cards).getByText("Scout")).toBeDefined();
+    expect(cards.querySelectorAll("[data-body]")).toHaveLength(1);
+  });
+
   test("Delete on a focused choice empties it; in a text field it only edits the text", async () => {
     const server = newServer();
     const { tasks } = ids(server);

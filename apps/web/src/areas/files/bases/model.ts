@@ -99,7 +99,15 @@ const isActor = (value: unknown): value is ActorRef =>
   value !== null &&
   "type" in value &&
   "id" in value &&
-  typeof (value as ActorRef).id === "string";
+  (value.type === "person" || value.type === "agent") &&
+  typeof value.id === "string";
+
+/** The people and agents a cell names, or none when it holds something else. */
+export function actorsOf(def: BasePropDef, row: BaseRow): ActorRef[] {
+  const value = rawCell(def, row);
+  const each: unknown[] = Array.isArray(value) ? value : [value];
+  return each.every(isActor) ? each : [];
+}
 
 export function formatNumber(n: number, format: BasePropDef["numberFormat"], locale: string): string {
   switch (format) {
