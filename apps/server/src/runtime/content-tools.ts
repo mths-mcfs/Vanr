@@ -43,6 +43,7 @@ import {
   createFile,
   fileContentSchema,
   type StructuredContent,
+  textOf,
   versionOf,
   visibleFilesSql,
 } from "../drive";
@@ -132,8 +133,12 @@ function render(content: ReturnType<typeof contentOf>): string {
       return content.mermaid;
     case "html":
       return content.html;
-    case "file":
-      return content.text ?? `(binary file ${content.name}, ${content.contentType}, ${content.size} bytes)`;
+    case "file": {
+      const file = `file ${content.name}, ${content.contentType}, ${content.size} bytes`;
+      if (content.extract === "pending" || content.extract === "working")
+        return `(${file}: still being read, try again in a minute)`;
+      return `(binary ${file})`;
+    }
   }
 }
 
@@ -184,7 +189,7 @@ const readFile = defineStored({
   async run(ctx, input) {
     const row = await visibleFile(ctx, input.fileId);
     const v = await domain(versionOf(ctx.deps.db, row, input.version));
-    return `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(render(contentOf(v)), 15_000)}`;
+    return `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(textOf(v) ?? render(contentOf(v)), 15_000)}`;
   },
 });
 

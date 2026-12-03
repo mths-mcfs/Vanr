@@ -6,6 +6,8 @@ export interface FakeMessage {
   uid: number;
   flags: string[];
   raw: string;
+  /** How `raw` goes on the wire: `latin1` keeps the bytes of a message in another charset. */
+  encoding: BufferEncoding;
   date: Date;
 }
 
@@ -17,7 +19,10 @@ export interface FakeMailServer {
   password: string;
   folders: Map<string, { special: string | null; messages: FakeMessage[]; nextUid: number }>;
   sent: { from: string; to: string[]; raw: string }[];
-  deliver(folder: string, raw: string, date?: Date): number;
+  /** Every line the client sent to each server, literals and message data left out. */
+  imapLines: string[];
+  smtpLines: string[];
+  deliver(folder: string, raw: string, date?: Date, encoding?: BufferEncoding): number;
   stop(): void;
 }
 
@@ -103,7 +108,17 @@ function matches(msg: FakeMessage, criteria: string[]): boolean {
 }
 
 export async function startFakeMail(
-  options: { move?: boolean; uidPlus?: boolean } = {},
+  options: {
+    move?: boolean;
+    uidPlus?: boolean;
+    namespace?: string;
+    refuse?: string;
+    startTls?: boolean;
+    /** Announces these instead of what the other options add up to. */
+    capabilities?: string;
+    /** Stops supporting UIDPLUS once a message is copied. */
+    losesUidPlus?: boolean;
+  } = {},
 ): Promise<FakeMailServer> {
   const user = "lia@workshop.test";
   const password = "app-password";
@@ -115,11 +130,13 @@ export async function startFakeMail(
     ["Archive", { special: "\\Archive", messages: [], nextUid: 1 }],
   ]);
   const sent: FakeMailServer["sent"] = [];
-  const deliver = (folder: string, raw: string, date = new Date()) => {
+  const imapLines: string[] = [];
+  const smtpLines: string[] = [];
+  const deliver: FakeMailServer["deliver"] = (folder, raw, date = new Date(), encoding = "utf8") => {
     const box = folders.get(folder);
     if (!box) throw new Error(`no folder ${folder}`);
     const uid = box.nextUid++;
-    box.messages.push({ uid, flags: [], raw: raw.replace(/\r?\n/g, "\r\n"), date });
+    box.messages.push({ uid, flags: [], raw: raw.replace(/\r?\n/g, "\r\n"), encoding, date });
     return uid;
   };
 
@@ -127,10 +144,15 @@ export async function startFakeMail(
     let buffer = Buffer.alloc(0);
     let authed = false;
     let selected: string | null = null;
-    let pendingAppend: { tag: string; folder: string; size: number } | null = null;
+    /** The command being read and the size of the literal it waits for; a literal joins the line as `\0n\0`. */
+    let line = "";
+    let literal: number | null = null;
+    let literals: string[] = [];
     const send = (s: string) => socket.write(`${s}\r\n`);
     send("* OK fake IMAP ready");
+    const text = (arg: string) => literals[Number(/^\0(\d+)\0$/.exec(arg)?.[1] ?? -1)] ?? unquote(arg);
     const handle = (line: string) => {
+      imapLines.push(line);
       const [tag = "*", rawCmd = "", ...rest] = tokens(line);
       let cmd = rawCmd.toUpperCase();
       let args = rest;
@@ -138,8 +160,14 @@ export async function startFakeMail(
         cmd = `UID ${(args[0] ?? "").toUpperCase()}`;
         args = args.slice(1);
       }
+      if (cmd === "CAPABILITY" && options.capabilities) {
+        send(`* CAPABILITY ${options.capabilities}`);
+        return send(`${tag} OK capabilities`);
+      }
       if (cmd === "CAPABILITY") {
-        send(`* CAPABILITY IMAP4rev1${options.uidPlus ? " UIDPLUS" : ""}`);
+        send(
+          `* CAPABILITY IMAP4rev1${options.move === false ? "" : " MOVE"}${options.uidPlus ? " UIDPLUS" : ""}${options.namespace ? " NAMESPACE" : ""}`,
+        );
         return send(`${tag} OK capabilities`);
       }
       if (cmd === "LOGOUT") {
@@ -154,8 +182,15 @@ export async function startFakeMail(
         return;
       }
       if (!authed) return send(`${tag} NO not authenticated`);
+      if (cmd === "NAMESPACE" && options.namespace) {
+        send(`* NAMESPACE (("${options.namespace}" "/")) NIL NIL`);
+        return send(`${tag} OK namespace`);
+      }
       if (cmd === "LIST") {
+        const pattern = unquote(args[1] ?? "");
+        if (!pattern) send('* LIST (\\Noselect) "/" ""');
         for (const [name, box] of folders) {
+          if (pattern !== "*" && pattern !== name) continue;
           send(`* LIST (\\HasNoChildren${box.special ? ` ${box.special}` : ""}) "/" "${name}"`);
         }
         return send(`${tag} OK LIST done`);
@@ -170,14 +205,18 @@ export async function startFakeMail(
         return send(`${tag} OK [READ-WRITE] selected`);
       }
       if (cmd === "APPEND") {
-        const size = Number(/\{(\d+)\}$/.exec(line)?.[1] ?? 0);
-        pendingAppend = { tag, folder: unquote(args[0] ?? ""), size };
-        return send("+ go ahead");
+        const folder = unquote(args[0] ?? "");
+        if (!folders.has(folder)) return send(`${tag} NO no such folder`);
+        const uid = deliver(folder, literals[0] ?? "");
+        const msg = folders.get(folder)?.messages.find((m) => m.uid === uid);
+        if (msg) msg.flags = ["\\Seen"];
+        return send(`${tag} OK appended`);
       }
       const box = selected ? folders.get(selected) : undefined;
       if (!box) return send(`${tag} NO select first`);
       if (cmd === "UID SEARCH") {
-        const uids = box.messages.filter((m) => matches(m, args)).map((m) => m.uid);
+        const criteria = args[0] === "CHARSET" ? args.slice(2) : args;
+        const uids = box.messages.filter((m) => matches(m, criteria.map(text))).map((m) => m.uid);
         send(`* SEARCH${uids.length ? ` ${uids.join(" ")}` : ""}`);
         return send(`${tag} OK search done`);
       }
@@ -186,7 +225,7 @@ export async function startFakeMail(
         box.messages.forEach((m, i) => {
           if (!set.has(m.uid)) return;
           const max = Number(/<0\.(\d+)>/.exec(line)?.[1] ?? 1e9);
-          const body = Buffer.from(m.raw).subarray(0, max);
+          const body = Buffer.from(m.raw, m.encoding).subarray(0, max);
           socket.write(
             `* ${i + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}) BODY[]<0> {${body.length}}\r\n`,
           );
@@ -206,6 +245,10 @@ export async function startFakeMail(
         const to = folders.get(unquote(args[1] ?? ""));
         if (!msg || !to) return send(`${tag} NO cannot copy`);
         to.messages.push({ ...msg, uid: to.nextUid++ });
+        if (options.losesUidPlus) {
+          options.uidPlus = false;
+          send("* CAPABILITY IMAP4rev1");
+        }
         return send(`${tag} OK copied`);
       }
       if (cmd === "UID EXPUNGE" && options.uidPlus) {
@@ -232,25 +275,28 @@ export async function startFakeMail(
     socket.on("data", (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk]);
       for (;;) {
-        if (pendingAppend) {
-          if (buffer.length < pendingAppend.size + 2) return;
-          const raw = buffer.subarray(0, pendingAppend.size).toString("utf8");
-          buffer = buffer.subarray(pendingAppend.size + 2);
-          const { tag, folder } = pendingAppend;
-          pendingAppend = null;
-          if (folders.has(folder)) {
-            const uid = deliver(folder, raw);
-            const msg = folders.get(folder)?.messages.find((m) => m.uid === uid);
-            if (msg) msg.flags = ["\\Seen"];
-            send(`${tag} OK appended`);
-          } else send(`${tag} NO no such folder`);
-          continue;
+        if (literal !== null) {
+          if (buffer.length < literal) return;
+          line += `\0${literals.length}\0`;
+          literals.push(buffer.subarray(0, literal).toString("utf8"));
+          buffer = buffer.subarray(literal);
+          literal = null;
         }
         const at = buffer.indexOf("\r\n");
         if (at < 0) return;
-        const line = buffer.subarray(0, at).toString("utf8");
+        line += buffer.subarray(0, at).toString("utf8");
         buffer = buffer.subarray(at + 2);
-        handle(line);
+        const size = /\{(\d+)\}$/.exec(line);
+        if (size) {
+          line = line.slice(0, size.index);
+          literal = Number(size[1]);
+          send("+ go ahead");
+          continue;
+        }
+        const command = line;
+        line = "";
+        handle(command);
+        literals = [];
       }
     });
     socket.on("error", () => {});
@@ -282,9 +328,11 @@ export async function startFakeMail(
         if (at < 0) return;
         const line = buffer.slice(0, at);
         buffer = buffer.slice(at + 2);
+        smtpLines.push(line);
         const upper = line.toUpperCase();
         if (upper.startsWith("EHLO")) {
           send("250-fake");
+          if (options.startTls) send("250-STARTTLS");
           send("250 AUTH PLAIN");
         } else if (upper.startsWith("AUTH PLAIN ")) {
           const [, u, p] = Buffer.from(line.slice(11), "base64").toString("utf8").split("\u0000");
@@ -296,8 +344,12 @@ export async function startFakeMail(
           to = [];
           send("250 ok");
         } else if (upper.startsWith("RCPT TO:")) {
-          to.push(/<([^>]*)>/.exec(line)?.[1] ?? "");
-          send("250 ok");
+          const rcpt = /<([^>]*)>/.exec(line)?.[1] ?? "";
+          if (rcpt === options.refuse) send("550 no such user");
+          else {
+            to.push(rcpt);
+            send("250 ok");
+          }
         } else if (upper === "DATA") {
           inData = true;
           send("354 go");
@@ -319,6 +371,8 @@ export async function startFakeMail(
     password,
     folders,
     sent,
+    imapLines,
+    smtpLines,
     deliver,
     stop() {
       imap.close();

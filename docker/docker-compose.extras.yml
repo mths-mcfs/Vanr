@@ -1,0 +1,148 @@
+# Optional services for a self-hosted Vanr. Nothing here starts without its profile.
+#
+#   cp -n docker/.env.extras.example docker/.env    # -n keeps the secrets of an .env you already have
+#   docker compose -f docker/docker-compose.extras.yml --profile whisper up -d --wait
+#   docker compose -f docker/docker-compose.extras.yml --profile connectors up -d --wait
+#
+# Ports are published on 127.0.0.1 only. A container reaches these services on the `vanr-extras_default` network.
+name: vanr-extras
+
+services:
+  # Speech to text for the audio files in Drive. Vanr posts each file to ${WHISPER_URL}/inference. Set on the server:
+  #   WHISPER_URL=http://127.0.0.1:8178   Vanr runs on this host
+  #   WHISPER_URL=http://whisper:8080     Vanr runs in a container on the network above
+  # The API has no authentication, so never put it on a public address.
+  whisper:
+    profiles: [whisper]
+    # v1.9.6 for amd64 (upstream tags by commit). On arm64, use `main-arm64-` with the same commit.
+    image: &whisper-image ghcr.io/ggml-org/whisper.cpp:main-96ec4d9823e9d0211944172da35f9f29134af990
+    restart: unless-stopped
+    depends_on:
+      whisper-model:
+        condition: service_completed_successfully
+    entrypoint: [/app/build/bin/whisper-server]
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --model
+      - /models/ggml-${WHISPER_MODEL:-small}.bin
+      - --language
+      - auto
+      # ffmpeg decodes Ogg/Opus, WebM/Opus and M4A. Without it, the server only reads WAV, MP3 and Ogg/Vorbis.
+      - --convert
+    ports:
+      - 127.0.0.1:${WHISPER_PORT:-8178}:8080
+    volumes:
+      - whisper-models:/models:ro
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:8080/health]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # Downloads the model into the `whisper-models` volume on the first start, then exits. To run without internet
+  # access, copy `ggml-<WHISPER_MODEL>.bin` into that volume beforehand.
+  whisper-model:
+    profiles: [whisper]
+    image: *whisper-image
+    environment:
+      MODEL: ggml-${WHISPER_MODEL:-small}.bin
+      MODEL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1
+    command:
+      - |
+        test -s "/models/$$MODEL" && exit
+        curl -fL --retry 3 -o "/models/$$MODEL.part" "$$MODEL_URL/$$MODEL" && mv "/models/$$MODEL.part" "/models/$$MODEL"
+    volumes:
+      - whisper-models:/models
+
+  # Activepieces Community Edition: agents use its flows as tools, through its MCP server.
+  #
+  # In production, Vanr refuses a connector address that isn't https:// (`checkServerUrl`), and this port only speaks
+  # HTTP on loopback. So put a reverse proxy with TLS in front of it (Coolify, Caddy, nginx), set AP_FRONTEND_URL to
+  # the public https:// address, and add `<AP_FRONTEND_URL>/mcp` as the connector in Vanr. The proxy has to:
+  #   - forward the whole host, because the OAuth endpoints are at its root;
+  #   - send `Host` and `X-Forwarded-Proto: https`, or Activepieces announces http:// OAuth endpoints, which Vanr refuses.
+  # Don't set ALLOW_PLAINTEXT_INTEGRATIONS to get around this: it drops the HTTPS rule for every integration.
+  #
+  # On a new database, the first person to sign up becomes the administrator. Keep the proxy restricted to yourself (by
+  # IP address, for example) until you have created that account and signed in with it. Only then open it to others.
+  activepieces:
+    profiles: [connectors]
+    image: ghcr.io/activepieces/activepieces:0.94.0-hotfix.1
+    restart: unless-stopped
+    depends_on:
+      activepieces-db:
+        condition: service_healthy
+      activepieces-redis:
+        condition: service_healthy
+    # The container checks its secrets because Compose resolves ${VAR:?} even for a profile that is off: someone who only
+    # wants Whisper would have to set them. Activepieces itself accepts an empty JWT secret.
+    entrypoint: [tini, --, sh, -c]
+    command:
+      - |
+        : "$${AP_ENCRYPTION_KEY:?set it in docker/.env}" "$${AP_JWT_SECRET:?set it in docker/.env}"
+        exec ./docker-entrypoint.sh
+    environment:
+      AP_EDITION: ce
+      AP_FRONTEND_URL: ${AP_FRONTEND_URL:-http://127.0.0.1:8080}
+      AP_ENCRYPTION_KEY: ${AP_ENCRYPTION_KEY:-}
+      AP_JWT_SECRET: ${AP_JWT_SECRET:-}
+      AP_POSTGRES_HOST: activepieces-db
+      AP_POSTGRES_PORT: "5432"
+      AP_POSTGRES_DATABASE: activepieces
+      AP_POSTGRES_USERNAME: activepieces
+      AP_POSTGRES_PASSWORD: ${AP_POSTGRES_PASSWORD:-}
+      AP_REDIS_HOST: activepieces-redis
+      AP_REDIS_PORT: "6379"
+      # An agent can write code steps through MCP. This keeps them away from the secrets above.
+      AP_EXECUTION_MODE: SANDBOX_CODE_ONLY
+      AP_TELEMETRY_ENABLED: "false"
+    networks: [default, activepieces]
+    ports:
+      - 127.0.0.1:${ACTIVEPIECES_PORT:-8080}:80
+    # Upstream's value: a stopping worker finishes the flows it is running.
+    stop_grace_period: 705s
+
+  # The image refuses to start with an empty password.
+  activepieces-db:
+    profiles: [connectors]
+    image: pgvector/pgvector:0.8.7-pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: activepieces
+      POSTGRES_USER: activepieces
+      POSTGRES_PASSWORD: ${AP_POSTGRES_PASSWORD:-}
+    networks: [activepieces]
+    volumes:
+      - activepieces-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, activepieces]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  activepieces-redis:
+    profiles: [connectors]
+    image: redis:7.2.17-alpine
+    restart: unless-stopped
+    networks: [activepieces]
+    volumes:
+      - activepieces-redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  # Redis has no password, so only Activepieces reaches it.
+  activepieces:
+    internal: true
+
+volumes:
+  whisper-models:
+  activepieces-db:
+  activepieces-redis:

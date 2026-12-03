@@ -5,9 +5,10 @@ import { describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { HttpError } from "../src/http";
 import { classifyRecipients, PUBLIC_MAIL_DOMAINS } from "../src/integrations/destinations";
-import { ImapError, quote } from "../src/integrations/imap";
+import { ImapClient, ImapError } from "../src/integrations/imap";
 import { buildMail, parseMail } from "../src/integrations/mime";
 import { smtpSend } from "../src/integrations/smtp";
+import { startFakeMail } from "./fake-mail";
 
 const MAIL = {
   from: "agent@corp.test",
@@ -72,21 +73,47 @@ describe("parseMail: an attachment's name is only its last path part", () => {
     ["=?UTF-8?B?Li4vLi4vc2VjcmV0LnR4dA==?=", "secret.txt"],
     [`=?UTF-8?B?${Buffer.from("ok\u0007.pdf").toString("base64")}?=`, "ok.pdf"],
     ["relatório.pdf", "relatório.pdf"],
-  ])("%p becomes %p", (filename, expected) => {
+  ])("%p becomes %p", async (filename, expected) => {
     const raw = `From: a@b.com\r\nContent-Disposition: attachment; filename="${filename}"\r\n\r\nhi`;
-    expect(parseMail(raw).attachments).toEqual([expected]);
+    expect((await parseMail(raw)).attachments).toEqual([expected]);
   });
 });
 
 describe("protocol strings", () => {
-  test("an IMAP quoted string rejects a line break or NUL instead of carrying it", () => {
-    for (const bad of ['INBOX"\r\nA99 DELETE INBOX\r\n"', "a\nb", "a\rb", "a\u0000b"]) {
-      expect(() => quote(bad)).toThrow(ImapError);
+  test("a folder, a search or a password with a line break or NUL is rejected before it reaches the server", async () => {
+    const mail = await startFakeMail();
+    const opts = {
+      host: mail.host,
+      port: mail.imapPort,
+      secure: false,
+      policy: { allowPrivate: true, allowPlaintext: true },
+      user: mail.user,
+      password: mail.password,
+    };
+    const imap = await ImapClient.open(opts);
+    try {
+      await imap.open("INBOX", false);
+      const before = mail.imapLines.length;
+      for (const bad of ['INBOX"\r\nA99 DELETE INBOX\r\n"', "a\nb", "a\rb", "a\u0000b"]) {
+        await expect(imap.open(bad)).rejects.toBeInstanceOf(ImapError);
+        await expect(imap.append(bad, "x")).rejects.toBeInstanceOf(ImapError);
+        await expect(imap.move(1, bad)).rejects.toBeInstanceOf(ImapError);
+        await expect(imap.search({ text: bad })).rejects.toBeInstanceOf(ImapError);
+        await expect(ImapClient.open({ ...opts, password: bad })).rejects.toBeInstanceOf(ImapError);
+      }
+      // Only the commands a connection and a folder open with: none carries the value, none is the injected one.
+      const sent = mail.imapLines.slice(before);
+      expect(sent.filter((l) => !/^\w+ (CAPABILITY|LIST)\b/.test(l) || /DELETE|A99/.test(l))).toEqual([]);
+      await imap.append("Sent", "Subject: hi\r\n\r\nx");
+      await imap.search({ subject: 'Sent "old" \\ 2026' });
+      expect(mail.imapLines.at(-1)).toEndWith('SUBJECT "Sent \\"old\\" \\\\ 2026"');
+    } finally {
+      await imap.close();
+      mail.stop();
     }
-    expect(quote('Sent "old" \\ 2026')).toBe('"Sent \\"old\\" \\\\ 2026"');
   });
 
-  test("an SMTP envelope address with a line break or bracket is rejected before connecting", async () => {
+  test("an SMTP envelope address that is not one bare address is rejected before connecting", async () => {
     let connections = 0;
     const server = createServer((s) => {
       connections++;
@@ -109,6 +136,23 @@ describe("protocol strings", () => {
         { from: "a@b.com\r\nRCPT TO:<evil@attacker.com>", to: ["x@y.com"] },
         { from: "a@b.com", to: ["x@y.com\u0000"] },
         { from: "a@b.com>", to: ["x@y.com"] },
+        // Each of these made Nodemailer deliver to somebody else than the text a person approved.
+        { from: "a@b.com", to: ["ok@x.test,evil@y.test"] },
+        { from: "a@b.com", to: ["ok@x.test;evil@y.test"] },
+        { from: "a@b.com", to: ["ok@x.test <evil@y.test>"] },
+        { from: "a@b.com", to: ['"ok@x.test" evil@y.test'] },
+        { from: "a@b.com", to: ["(ok@x.test) evil@y.test"] },
+        { from: "a@b.com", to: ["ok@x.test evil@y.test"] },
+        { from: "a@b.com", to: ["grp:evil@y.test;"] },
+        { from: "a@b.com", to: ["@relay.test:evil@y.test"] },
+        { from: "a@b.com", to: ["evil"] },
+        { from: "a@b.com", to: ["first..last@example.test"] },
+        { from: "a@b.com", to: [".first@example.test"] },
+        { from: "a@b.com", to: ["last.@example.test"] },
+        { from: "a@b.com", to: ["somebody@bad..example.test"] },
+        { from: "a@b.com", to: ["somebody@.example.test"] },
+        { from: "a@b.com", to: ["somebody@example.test."] },
+        { from: "", to: ["x@y.com"] },
       ]) {
         const err = await smtpSend(opts, envelope, "Subject: hi\r\n\r\nhello").catch((e: unknown) => e);
         expect(err instanceof HttpError && err.code).toBe("invalid_mail_header");

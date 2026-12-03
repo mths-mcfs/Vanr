@@ -1,7 +1,11 @@
-// Minimal SMTP sending (RFC 5321): EHLO, STARTTLS when the port asks for it, AUTH PLAIN, MAIL, RCPT and DATA.
-import { connect as netConnect, type Socket } from "node:net";
-import { type TLSSocket, connect as tlsConnect } from "node:tls";
+// SMTP sending over Nodemailer's connection: TLS from the start, STARTTLS or plain text, and one message per
+// connection. The envelope goes as it was approved: nothing parses it, and either every recipient is accepted or
+// nothing is sent.
+import { once } from "node:events";
+import { connect } from "node:net";
+import { Readable } from "node:stream";
 import { PRODUCT } from "@vanr/product";
+import SMTPConnection from "nodemailer/lib/smtp-connection";
 import { HttpError } from "../http";
 import { type NetPolicy, socketAddress } from "./net";
 
@@ -29,92 +33,36 @@ export interface SmtpOptions {
   timeoutMs?: number;
 }
 
-class Conn {
-  private buffer = "";
-  private waiters: (() => void)[] = [];
-  private closed = false;
-
-  constructor(readonly socket: Socket | TLSSocket) {
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => {
-      this.buffer += chunk;
-      for (const w of this.waiters.splice(0)) w();
-    });
-    const end = () => {
-      this.closed = true;
-      for (const w of this.waiters.splice(0)) w();
-    };
-    socket.on("close", end);
-    socket.on("error", end);
-  }
-
-  /** Reads a whole reply (`250-...` lines up to the `250 ...` one). */
-  async reply(): Promise<{ code: number; text: string }> {
-    const lines: string[] = [];
-    for (;;) {
-      const at = this.buffer.indexOf("\r\n");
-      if (at < 0) {
-        if (this.closed) throw new SmtpError("Connection closed", "protocol");
-        await new Promise<void>((r) => this.waiters.push(r));
-        continue;
-      }
-      const line = this.buffer.slice(0, at);
-      this.buffer = this.buffer.slice(at + 2);
-      lines.push(line.slice(4));
-      if (line[3] !== "-") return { code: Number(line.slice(0, 3)), text: lines.join("\n") };
-    }
-  }
-
-  async send(line: string, expect: number[], what: string, kind: SmtpError["kind"] = "protocol") {
-    this.socket.write(`${line}\r\n`);
-    const r = await this.reply();
-    if (!expect.includes(r.code)) throw new SmtpError(`${what}: ${r.code} ${r.text}`, kind);
-    return r;
-  }
-}
-
-function open(opts: SmtpOptions, address: string, socket?: Socket): Promise<Socket | TLSSocket> {
-  return new Promise((resolve, reject) => {
-    const s = socket
-      ? tlsConnect({ socket, servername: opts.host })
-      : opts.security === "tls"
-        ? tlsConnect({ host: address, port: opts.port, servername: opts.host })
-        : netConnect({ host: address, port: opts.port });
-    s.setTimeout(opts.timeoutMs ?? 15_000, () => s.destroy());
-    const timer = setTimeout(() => {
-      s.destroy();
-      reject(new SmtpError("Mail server did not answer in time", "unreachable"));
-    }, opts.timeoutMs ?? 15_000);
-    s.once(socket || opts.security === "tls" ? "secureConnect" : "connect", () => {
-      clearTimeout(timer);
-      resolve(s);
-    });
-    s.once("error", (err) => {
-      clearTimeout(timer);
-      reject(new SmtpError(`Could not reach the mail server: ${err.message}`, "unreachable"));
-    });
-  });
-}
-
-/** A lone dot on a line ends DATA: lines that start with a dot get another one. */
-export const dotStuff = (raw: string) => raw.replace(/\r?\n/g, "\r\n").replace(/^\./gm, "..");
+/** One bare `addr-spec` of two dot-atoms: no display name, list, group, comment, quoted string or domain literal. */
+const ATOM = String.raw`[^\s\p{Cc}<>()[\],;:\\"@.]+`;
+const BARE_ADDRESS = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${ATOM}(?:\\.${ATOM})*$`, "u");
 
 /**
- * An envelope address goes inside `MAIL FROM:<…>` / `RCPT TO:<…>`: CR, LF or NUL would end the command and
- * start another one (a recipient nobody approved), and `<`/`>` would close the brackets. Rejected, not cleaned.
+ * An envelope address goes inside `MAIL FROM:<…>` / `RCPT TO:<…>`, so anything that could end the command or name
+ * another mailbox (a recipient nobody approved) is rejected, not cleaned.
  */
 function envelopeAddress(field: "from" | "to", address: string): string {
-  if (/[\r\n<>]/.test(address) || address.includes("\0"))
-    throw new HttpError(
-      400,
-      "invalid_mail_header",
-      `The envelope ${field} address has a forbidden character`,
-      {
-        field,
-      },
-    );
+  if (!BARE_ADDRESS.test(address))
+    throw new HttpError(400, "invalid_mail_header", `The envelope ${field} is not one plain address`, {
+      field,
+    });
   return address;
 }
+
+const KINDS: Record<string, SmtpError["kind"]> = {
+  EAUTH: "auth",
+  EENVELOPE: "rejected",
+  EMESSAGE: "rejected",
+  ESOCKET: "unreachable",
+  ECONNECTION: "unreachable",
+  ETIMEDOUT: "unreachable",
+};
+
+const smtpError = (err: unknown): SmtpError => {
+  if (err instanceof SmtpError) return err;
+  const { code = "", message } = err as NodeJS.ErrnoException;
+  return new SmtpError(message, KINDS[code]);
+};
 
 export async function smtpSend(
   opts: SmtpOptions,
@@ -123,27 +71,49 @@ export async function smtpSend(
 ): Promise<void> {
   const from = envelopeAddress("from", envelope.from);
   const to = envelope.to.map((a) => envelopeAddress("to", a));
-  const address = await socketAddress(opts.host, opts.security !== "none", opts.policy);
-  let conn = new Conn(await open(opts, address));
+  const { host, port, security, timeoutMs = 15_000 } = opts;
+  const socket = connect({ host: await socketAddress(host, security !== "none", opts.policy), port });
   try {
-    const greet = await conn.reply();
-    if (greet.code !== 220) throw new SmtpError(`Greeting: ${greet.code}`, "protocol");
-    let ehlo = await conn.send(`EHLO ${PRODUCT.slug}.local`, [250], "EHLO");
-    if (opts.security === "starttls") {
-      if (!/STARTTLS/i.test(ehlo.text)) throw new SmtpError("Server does not offer STARTTLS", "protocol");
-      await conn.send("STARTTLS", [220], "STARTTLS");
-      conn.socket.setTimeout(0);
-      conn = new Conn(await open(opts, address, conn.socket as Socket));
-      ehlo = await conn.send(`EHLO ${PRODUCT.slug}.local`, [250], "EHLO");
-    }
-    const plain = Buffer.from(`\u0000${opts.user}\u0000${opts.password}`).toString("base64");
-    await conn.send(`AUTH PLAIN ${plain}`, [235], "AUTH", "auth");
-    await conn.send(`MAIL FROM:<${from}>`, [250], "MAIL FROM", "rejected");
-    for (const rcpt of to) await conn.send(`RCPT TO:<${rcpt}>`, [250, 251], "RCPT TO", "rejected");
-    await conn.send("DATA", [354], "DATA");
-    await conn.send(`${dotStuff(raw)}\r\n.`, [250], "message", "rejected");
-    await conn.send("QUIT", [221], "QUIT").catch(() => {});
-  } finally {
-    conn.socket.destroy();
+    await once(socket, "connect", { signal: AbortSignal.timeout(timeoutMs) });
+  } catch (err) {
+    socket.on("error", () => {}).destroy();
+    throw new SmtpError(`Could not reach the mail server: ${(err as Error).message}`, "unreachable");
+  }
+  const smtp = new SMTPConnection({
+    connection: socket,
+    host,
+    servername: host,
+    secure: security === "tls",
+    requireTLS: security === "starttls",
+    ignoreTLS: security === "none",
+    name: `${PRODUCT.slug}.local`,
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
+    logger: false,
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const then = (next: () => void) => (err?: Error | null) => (err ? reject(err) : next());
+      smtp.on("error", reject);
+      const sending: { from: string; to: string[]; rejected?: string[] } = { from, to };
+      const send = () => smtp.send(sending, Readable.from(message(sending)), then(resolve));
+      const login = () => smtp.login({ user: opts.user, pass: opts.password }, then(send));
+      smtp.connect(then(login));
+    });
+    smtp.quit();
+  } catch (err) {
+    smtp.close();
+    throw smtpError(err);
+  }
+
+  /**
+   * Read once the server answered every RCPT TO (Nodemailer keeps the refused ones on the envelope and sends to
+   * the rest). Failing here closes the connection before the final dot, so nobody receives a partial send.
+   */
+  async function* message(sending: { rejected?: string[] }) {
+    if (sending.rejected?.length)
+      throw new SmtpError(`The mail server refused ${sending.rejected.join(", ")}`, "rejected");
+    yield raw;
   }
 }
