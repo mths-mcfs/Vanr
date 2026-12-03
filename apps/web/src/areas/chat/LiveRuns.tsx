@@ -1,15 +1,70 @@
-// The agents at work in this conversation, drawn as they work: the agent lit, where its run stands,
-// how long it has been at it, the notes and tools so far, and the answer as it streams. Whoever may
-// stop a run gets a stop button (and two quick Escapes stop the latest one they may stop); a run that
-// went quiet offers to check on it.
-import { AgentSigil, StatusBadge } from "@vanr/ui";
-import { type RefObject, useEffect, useRef } from "react";
+// The agents at work in this conversation, in one card with a row each. A row says who it is, where the
+// run stands, what it does now and how far its plan is; pressed, it shows the latest steps, and from there
+// the run panel shows everything. The answer streams under its row. Whoever may stop a run gets a stop
+// button (and two quick Escapes stop the latest one they may stop); a run that went quiet offers to check
+// on it.
+import { plainTerminal } from "@vanr/engine/terminal";
+import { AgentSigil, Icon, StatusBadge } from "@vanr/ui";
+import { ChevronRight } from "lucide-react";
+import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { elapsed, runBadge, StopRun, useStopRun } from "../../frame/RunControls.tsx";
 import { RunPlan, RunStepsView } from "../../frame/RunStepsView.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { useConversation } from "./context.tsx";
-import { isQuiet, type LiveRun } from "./live.ts";
+import { isQuiet, type LiveRun, type LiveStep } from "./live.ts";
+import { RunDetails } from "./Steps.tsx";
+
+/** The preview is the end of the run: this many steps, and this many lines of a command's output. */
+const PREVIEW_STEPS = 5;
+const TAIL_LINES = 6;
+/** Enough of a transcript for the lines above, with their colors and progress bars. */
+const TAIL_CHARS = 4000;
+
+/** What the agent does now: the tool that is running, else its last step. */
+const currentStep = (steps: readonly LiveStep[]) =>
+  steps.findLast((step) => step.kind === "tool" && step.running) ?? steps.at(-1);
+
+/** The last lines a command printed, as plain text. */
+export function terminalTail(raw: string): string {
+  return plainTerminal(raw.slice(-TAIL_CHARS)).trimEnd().split("\n").slice(-TAIL_LINES).join("\n");
+}
+
+/** How far the plan is, a block a step; nothing without a plan. */
+function Progress({ plan }: { plan: LiveRun["plan"] }) {
+  const t = useMessages("shell");
+  const steps = (plan ?? []).filter((step) => step.status !== "canceled");
+  if (steps.length === 0) return null;
+  const done = steps.filter((step) => step.status === "done").length;
+  return (
+    <span className="chat-live__progress">
+      <span aria-hidden="true">{"▪".repeat(done) + "▫".repeat(steps.length - done)}</span>
+      {t("run.progressOf", { done, total: steps.length })}
+    </span>
+  );
+}
+
+/** The run's plan, its latest steps and what the running command last printed. */
+function Preview({ run, id, name }: { run: LiveRun; id: string; name: string }) {
+  const t = useMessages("chat");
+  const earlier = run.steps.length - PREVIEW_STEPS;
+  const now = currentStep(run.steps);
+  const tail = now?.kind === "tool" && now.running ? terminalTail(now.terminal?.text ?? "") : "";
+  return (
+    <div className="chat-run-preview" id={id}>
+      {run.plan !== null && <RunPlan steps={run.plan} label={t("run.plan", { agent: name })} />}
+      {earlier > 0 && <p className="chat-note">{t("run.earlier", { count: earlier })}</p>}
+      <RunStepsView steps={run.steps.slice(-PREVIEW_STEPS)} label={t("run.steps", { agent: name })} />
+      {run.steps.length === 0 && <p className="chat-note">{t("run.noSteps")}</p>}
+      {tail !== "" && (
+        <section className="chat-run-preview__tail" aria-label={t("step.terminal")}>
+          <pre>{tail}</pre>
+        </section>
+      )}
+      <RunDetails runId={run.runId} />
+    </div>
+  );
+}
 
 function LiveRunView({
   run,
@@ -26,63 +81,74 @@ function LiveRunView({
 }) {
   const t = useMessages("chat");
   const { directory, mayStop } = useConversation();
+  const [open, setOpen] = useState(false);
+  const preview = useId();
   const name = directory.agentName(run.agentId);
-  const quiet = isQuiet(run, now);
   const time = elapsed(now - run.startedAt);
   const ended = run.endedAt !== null;
+  const step = currentStep(run.steps);
   return (
     <section
       className="chat-live"
       aria-label={t("run.label", { agent: name })}
       data-ended={ended || undefined}
+      data-open={open || undefined}
     >
-      <div className="chat-message__mark">
-        <AgentSigil agentId={run.agentId} name={name} size="md" working={!ended} />
-      </div>
-      <div className="chat-live__main">
-        <header className="chat-message__head">
+      <header className="chat-live__head">
+        <button
+          type="button"
+          className="chat-live__toggle"
+          aria-expanded={open}
+          aria-controls={preview}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <AgentSigil agentId={run.agentId} name="" size="sm" working={!ended} aria-hidden="true" />
           <span className="chat-message__author">{name}</span>
           <StatusBadge
             status={ended ? "done" : runBadge(run.status).status}
             label={ended ? t("run.done") : t(runBadge(run.status).label)}
           />
-          <span className="chat-message__time">
-            {time.minutes > 0 ? t("run.elapsedLong", time) : t("run.elapsed", { seconds: time.seconds })}
+          <span className="chat-live__now">
+            {step?.kind === "tool" ? (
+              <>
+                <span className="chat-step__tool">{step.tool}</span> {step.detail}
+              </>
+            ) : (
+              step?.text
+            )}
           </span>
-          {!ended && mayStop(run.agentId, run.initiatedBy) && (
-            <StopRun
-              agent={name}
-              stopping={stopping}
-              onStop={() => stop(run.runId)}
-              className="chat-live__stop"
-            />
-          )}
-        </header>
-        {run.consulting !== null && !ended && (
-          <p className="chat-note" role="status">
-            {t("run.asking", { agent: directory.agentName(run.consulting) })}
-          </p>
+          <Progress plan={run.plan} />
+          <Icon icon={ChevronRight} size="sm" className="chat-step__chevron" />
+        </button>
+        <span className="chat-message__time">
+          {time.minutes > 0 ? t("run.elapsedLong", time) : t("run.elapsed", { seconds: time.seconds })}
+        </span>
+        {!ended && mayStop(run.agentId, run.initiatedBy) && (
+          <StopRun agent={name} stopping={stopping} onStop={() => stop(run.runId)} />
         )}
-        {run.plan !== null && <RunPlan steps={run.plan} label={t("run.plan", { agent: name })} />}
-        <RunStepsView steps={run.steps} label={t("run.steps", { agent: name })} />
-        {run.text !== "" ? (
-          <p className="chat-live__text" data-testid="run-text">
-            {run.text}
-            {!ended && <span className="chat-live__caret" aria-hidden="true" />}
-          </p>
-        ) : (
-          !ended &&
-          run.steps.length === 0 && <p className="chat-note">{t("run.thinking", { agent: name })}</p>
-        )}
-        {quiet && (
-          <p className="chat-note" role="status">
-            {t("run.silent", { agent: name })}{" "}
-            <button type="button" className="app-link-button" onClick={onCheck}>
-              {t("run.check")}
-            </button>
-          </p>
-        )}
-      </div>
+      </header>
+      {open && <Preview run={run} id={preview} name={name} />}
+      {run.consulting !== null && !ended && (
+        <p className="chat-note" role="status">
+          {t("run.asking", { agent: directory.agentName(run.consulting) })}
+        </p>
+      )}
+      {run.text !== "" ? (
+        <p className="chat-live__text" data-testid="run-text">
+          {run.text}
+          {!ended && <span className="chat-live__caret" aria-hidden="true" />}
+        </p>
+      ) : (
+        !ended && run.steps.length === 0 && <p className="chat-note">{t("run.thinking", { agent: name })}</p>
+      )}
+      {isQuiet(run, now) && (
+        <p className="chat-note" role="status">
+          {t("run.silent", { agent: name })}{" "}
+          <button type="button" className="app-link-button" onClick={onCheck}>
+            {t("run.check")}
+          </button>
+        </p>
+      )}
     </section>
   );
 }
@@ -145,9 +211,20 @@ export function LiveRuns({
   if (here.length === 0 && elsewhere.length === 0) return null;
   return (
     <div className="chat-live-list">
-      {here.map((run) => (
-        <LiveRunView key={run.runId} run={run} now={now} onCheck={onCheck} stop={stop} stopping={stopping} />
-      ))}
+      {here.length > 0 && (
+        <div className="chat-live-card">
+          {here.map((run) => (
+            <LiveRunView
+              key={run.runId}
+              run={run}
+              now={now}
+              onCheck={onCheck}
+              stop={stop}
+              stopping={stopping}
+            />
+          ))}
+        </div>
+      )}
       {elsewhere.length > 0 && (
         <p className="chat-note">
           {t("run.inThread", {

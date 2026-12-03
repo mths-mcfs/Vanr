@@ -1,0 +1,100 @@
+// The top of a direct message with an agent, by both addresses that open it.
+import { describe, expect, test } from "bun:test";
+import { screen, waitFor, within } from "@testing-library/react";
+import type { FakeServer } from "../../../dev/fake-server.ts";
+import { newServer, renderApp } from "../../../test/app.tsx";
+import { firstSentence } from "./AgentDmHeader.tsx";
+
+const WS = "workspace_birchwood";
+
+function serverWithDm(): FakeServer {
+  const server = newServer();
+  server.state.channels.push({
+    id: "dm_scout",
+    workspaceId: WS,
+    name: "dm-scout",
+    topic: "",
+    isGeneral: false,
+    visibility: "private",
+    budgetPerMonthUsd: null,
+    createdAt: "2026-11-14T10:00:00.000Z",
+    memberIds: ["usr_ana"],
+  });
+  server.dms.set(WS, [
+    { channelId: "dm_scout", unread: 0, with: { id: "agt_scout", name: "Scout", type: "agent" } },
+  ]);
+  return server;
+}
+
+const open = (path: string, server: FakeServer) =>
+  renderApp({ path: `/workspace/${WS}${path}`, server, signedInAs: "usr_ana" });
+
+describe.each(["/dm/agent/agt_scout", "/channel/dm_scout"])(
+  "a direct message with an agent at %s",
+  (path) => {
+    test("says who it is, what it remembers and reaches, and offers messages to begin with", async () => {
+      const server = serverWithDm();
+      const app = await open(path, server);
+      const main = await screen.findByRole("main");
+      expect(await within(main).findByRole("heading", { level: 1, name: "Scout" })).toBeDefined();
+      const facts = within(main).getByRole("list", { name: "About this agent" });
+      expect(await within(facts).findByText("Looked after by Ana Beatriz Souza")).toBeDefined();
+      expect(await within(facts).findByText(/in memory/)).toBeDefined();
+      expect(await within(facts).findByText(/^Reads |^Reaches /)).toBeDefined();
+
+      const starters = within(main).getByRole("list", { name: "Messages to begin with" });
+      const field = within(main).getByRole("textbox", { name: "Write a message" }) as HTMLTextAreaElement;
+      await app.user.click(within(starters).getByRole("button", { name: "What can you help me with?" }));
+      // Written, not sent: the person may change it first.
+      expect(field.value).toBe("What can you help me with?");
+      expect(document.activeElement === field).toBe(true);
+      expect(server.calls.some((call) => call.method === "createChannelMessage")).toBe(false);
+    });
+
+    test("leads to the run going on here", async () => {
+      const server = serverWithDm();
+      server.chat.startRun({
+        workspaceId: WS,
+        runId: "run_dm",
+        agentId: "agt_scout",
+        channelId: "dm_scout",
+        initiatedBy: "usr_ana",
+      });
+      const app = await open(path, server);
+      await screen.findByRole("region", { name: "Scout at work" });
+      await app.user.click(await screen.findByRole("button", { name: "View run" }));
+      const panel = await screen.findByRole("dialog", { name: "Run" });
+      expect(await within(panel).findByText("Scout is thinking…")).toBeDefined();
+    });
+
+    test("without any run to show there is no way to one", async () => {
+      const server = serverWithDm();
+      server.agentWork.runs = [];
+      await open(path, server);
+      await waitFor(() => expect(server.calls.some((call) => call.method === "listRuns")).toBe(true));
+      expect(screen.queryByRole("button", { name: "View run" }) === null).toBe(true);
+    });
+  },
+);
+
+test("a direct message with a person and a channel offer no messages to begin with", async () => {
+  const server = serverWithDm();
+  const app = await open("/channel/ch_general", server);
+  await screen.findByRole("textbox", { name: "Write in #general" });
+  expect(screen.queryByRole("list", { name: "Messages to begin with" }) === null).toBe(true);
+  app.unmount();
+  await open("/dm/person/usr_jonas", server);
+  await screen.findByRole("textbox", { name: "Write a message" });
+  expect(await screen.findByRole("heading", { level: 1, name: "Jonas Lind" })).toBeDefined();
+  expect(screen.queryByRole("list", { name: "Messages to begin with" }) === null).toBe(true);
+  expect(server.calls.some((call) => call.method === "getAgentAccess")).toBe(false);
+});
+
+test.each([
+  ["You plan the print queue. Ask before you post.", "You plan the print queue."],
+  ["Uses v2.0 of the log! Always.", "Uses v2.0 of the log!"],
+  ["  No full stop\nSecond line.", "No full stop"],
+  ["", ""],
+])("what the agent is for, from %j", (instructions, sentence) => {
+  expect(firstSentence(instructions)).toBe(sentence);
+});

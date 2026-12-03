@@ -1,14 +1,17 @@
-// Where a message is written: text with light formatting, a quoted message, emoji, attachments, and
-// @mentions picked from the people and agents of the conversation. Enter sends and Shift+Enter breaks
-// the line, except while a mention list is open or a character is being composed. The text is kept as
-// a draft per conversation. Before it is sent, the agents that will answer are named above the field,
-// by the server's own rule (each agent's mode in the channel, the thread, the mute); when one of them is
-// already at work here, the person picks whether the message joins its run now or waits for its end.
+// Where a message is written: text with light formatting (its buttons show on demand), a quoted message,
+// emoji, attachments, messages to begin with, and @mentions picked from the people and agents of the
+// conversation. Enter sends and Shift+Enter breaks the line, except while a mention list is open or a
+// character is being composed. The text is kept as a draft per conversation. Before it is sent, the agents
+// that will answer are named above the field, by the server's own rule (each agent's mode in the channel,
+// the thread, the mute); when one of them is already at work here, the person picks whether the message
+// joins its run now or waits for its end.
 import type { DirectoryMember, Message } from "@vanr/contract";
 import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
 import { parseMentions } from "@vanr/engine/text";
 import { AgentSigil, Avatar, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
 import {
+  ArrowUp,
+  AtSign,
   Bold,
   Code,
   Italic,
@@ -18,10 +21,10 @@ import {
   type LucideIcon,
   Paperclip,
   Quote,
-  SendHorizontal,
   Smile,
   SquareCode,
   Strikethrough,
+  Type,
   X,
 } from "lucide-react";
 import { type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from "react";
@@ -175,6 +178,7 @@ export function Composer({
   attach,
   draftId,
   placeholder,
+  starters = [],
 }: {
   quoting: Message | null;
   onClearQuote: () => void;
@@ -188,6 +192,8 @@ export function Composer({
   /** Where the unsent text is kept; one per conversation or thread. */
   draftId: string;
   placeholder: string;
+  /** Messages offered to begin with: one press writes it, and the person sends it or changes it. */
+  starters?: readonly string[];
 }) {
   const t = useMessages("chat");
   const { people, me, directory } = useConversation();
@@ -199,7 +205,9 @@ export function Composer({
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const [active, setActive] = useState(0);
+  const [formatting, setFormatting] = useState(false);
   const list = useId();
+  const marks = useId();
   const pending = useRef<{ start: number; end: number } | null>(null);
 
   const typed = mentionAt(text, caret);
@@ -236,6 +244,23 @@ export function Composer({
   const current = (): Edit => {
     const element = field.current;
     return { text, start: element?.selectionStart ?? text.length, end: element?.selectionEnd ?? text.length };
+  };
+
+  const insert = (words: string) => {
+    const edit = current();
+    const at = edit.start + words.length;
+    applyEdit({
+      text: edit.text.slice(0, edit.start) + words + edit.text.slice(edit.end),
+      start: at,
+      end: at,
+    });
+  };
+
+  /** Opens the list of who to mention, as typing @ does. */
+  const callSomeone = () => {
+    const { text: written, start } = current();
+    setDismissed(null);
+    insert(/(^|\s)$/.test(written.slice(0, start)) ? "@" : " @");
   };
 
   const pick = (entry: DirectoryMember) => {
@@ -383,60 +408,52 @@ export function Composer({
           </button>
         </div>
       )}
-      {open && (
-        <div className="chat-mentions" id={list} role="listbox" aria-label={t("composer.mentions")}>
-          {choices.map((entry, index) => (
-            <div
-              key={`${entry.type}-${entry.id}`}
-              id={`${list}-${index}`}
-              role="option"
-              tabIndex={-1}
-              aria-selected={index === selected}
-              className="chat-mentions__option"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                pick(entry);
-              }}
-            >
-              {entry.type === "agent" ? (
-                <AgentSigil agentId={entry.id} name="" size="sm" aria-hidden="true" />
-              ) : (
-                <Avatar name={entry.name} size="sm" aria-hidden="true" />
-              )}
-              <span>{entry.name}</span>
-              <span className="chat-mentions__handle">@{handleOf(entry)}</span>
-            </div>
+      {starters.length > 0 && (
+        <ul className="chat-starters" aria-label={t("composer.starters")}>
+          {starters.map((starter) => (
+            <li key={starter}>
+              <button type="button" className="chat-starter" onClick={() => insert(starter)}>
+                {starter}
+              </button>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
       <div className="chat-composer__box">
+        {open && (
+          <div className="chat-mentions" id={list} role="listbox" aria-label={t("composer.mentions")}>
+            {choices.map((entry, index) => (
+              <div
+                key={`${entry.type}-${entry.id}`}
+                id={`${list}-${index}`}
+                role="option"
+                tabIndex={-1}
+                aria-selected={index === selected}
+                className="chat-mentions__option"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  pick(entry);
+                }}
+              >
+                {entry.type === "agent" ? (
+                  <AgentSigil agentId={entry.id} name="" size="sm" aria-hidden="true" />
+                ) : (
+                  <Avatar name={entry.name} size="sm" aria-hidden="true" />
+                )}
+                <span>{entry.name}</span>
+                <span className="chat-mentions__handle">@{handleOf(entry)}</span>
+              </div>
+            ))}
+          </div>
+        )}
         <AttachmentStrip files={files} />
         {files.notice !== null && (
           <p className="chat-composer__warn" role="status">
             {files.notice === "wait" ? t("attach.wait") : t("attach.tooMany", { max: MAX_ATTACHMENTS })}
           </p>
         )}
-        <textarea
-          ref={field}
-          className="chat-composer__field"
-          rows={1}
-          value={text}
-          placeholder={placeholder}
-          aria-label={placeholder}
-          aria-autocomplete="list"
-          aria-controls={open ? list : undefined}
-          aria-activedescendant={open ? `${list}-${selected}` : undefined}
-          onChange={(event) => {
-            change(event.target.value);
-            setCaret(event.target.selectionStart);
-            setDismissed(null);
-          }}
-          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-          onKeyDown={onKeyDown}
-          onPaste={files.onPaste}
-        />
-        <div className="chat-composer__bar">
-          <div className="chat-composer__tools" role="toolbar" aria-label={t("composer.marks")}>
+        {formatting && (
+          <div className="chat-composer__marks" id={marks} role="toolbar" aria-label={t("composer.marks")}>
             {TOOLS.map((tool) => (
               <button
                 key={tool.key}
@@ -449,53 +466,86 @@ export function Composer({
                 <Icon icon={tool.icon} size="sm" />
               </button>
             ))}
-            <Menu>
-              <MenuTrigger asChild>
-                <button type="button" className="chat-icon-button" aria-label={t("mark.emoji")}>
-                  <Icon icon={Smile} size="sm" />
-                </button>
-              </MenuTrigger>
-              <MenuContent className="chat-emoji">
-                {EMOJI.map((emoji) => (
-                  <MenuItem
-                    key={emoji}
-                    onSelect={() => {
-                      const edit = current();
-                      const next = edit.text.slice(0, edit.start) + emoji + edit.text.slice(edit.end);
-                      const at = edit.start + emoji.length;
-                      applyEdit({ text: next, start: at, end: at });
-                    }}
-                  >
-                    {emoji}
-                  </MenuItem>
-                ))}
-              </MenuContent>
-            </Menu>
-            {files.enabled && (
-              <>
-                <button
-                  type="button"
-                  className="chat-icon-button"
-                  aria-label={t("attach.button")}
-                  onClick={files.pick}
-                >
-                  <Icon icon={Paperclip} size="sm" />
-                </button>
-                <input
-                  ref={files.input}
-                  type="file"
-                  multiple
-                  hidden
-                  aria-hidden="true"
-                  tabIndex={-1}
-                  onChange={(event) => {
-                    files.add([...(event.target.files ?? [])]);
-                    event.target.value = "";
-                  }}
-                />
-              </>
-            )}
           </div>
+        )}
+        <div className="chat-composer__row">
+          <button
+            type="button"
+            className="chat-icon-button"
+            aria-label={t("composer.call")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={callSomeone}
+          >
+            <Icon icon={AtSign} size="sm" />
+          </button>
+          {files.enabled && (
+            <>
+              <button
+                type="button"
+                className="chat-icon-button"
+                aria-label={t("attach.button")}
+                onClick={files.pick}
+              >
+                <Icon icon={Paperclip} size="sm" />
+              </button>
+              <input
+                ref={files.input}
+                type="file"
+                multiple
+                hidden
+                aria-hidden="true"
+                tabIndex={-1}
+                onChange={(event) => {
+                  files.add([...(event.target.files ?? [])]);
+                  event.target.value = "";
+                }}
+              />
+            </>
+          )}
+          <textarea
+            ref={field}
+            className="chat-composer__field"
+            rows={1}
+            value={text}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            aria-autocomplete="list"
+            aria-controls={open ? list : undefined}
+            aria-activedescendant={open ? `${list}-${selected}` : undefined}
+            onChange={(event) => {
+              change(event.target.value);
+              setCaret(event.target.selectionStart);
+              setDismissed(null);
+            }}
+            onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+            onKeyDown={onKeyDown}
+            onPaste={files.onPaste}
+          />
+          <button
+            type="button"
+            className="chat-icon-button"
+            aria-label={t("composer.marks")}
+            aria-expanded={formatting}
+            aria-controls={marks}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => setFormatting((value) => !value)}
+          >
+            <Icon icon={Type} size="sm" />
+          </button>
+          <Menu>
+            <MenuTrigger asChild>
+              <button type="button" className="chat-icon-button" aria-label={t("mark.emoji")}>
+                <Icon icon={Smile} size="sm" />
+              </button>
+            </MenuTrigger>
+            <MenuContent className="chat-emoji">
+              {EMOJI.map((emoji) => (
+                <MenuItem key={emoji} onSelect={() => insert(emoji)}>
+                  {emoji}
+                </MenuItem>
+              ))}
+            </MenuContent>
+          </Menu>
           <button
             type="button"
             className="chat-composer__send"
@@ -505,7 +555,7 @@ export function Composer({
             disabled={!canSend}
             onClick={send}
           >
-            <Icon icon={SendHorizontal} size="sm" />
+            <Icon icon={ArrowUp} size="sm" />
           </button>
         </div>
       </div>

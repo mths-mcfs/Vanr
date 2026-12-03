@@ -56,11 +56,12 @@ test.describe("chat", () => {
     await field.press("Enter");
     await expect(field).toHaveValue("");
 
-    // While it works: the agent lit, its first words streaming, then the tool it called.
+    // While it works: its row, its first words streaming, then (the row opened) the tool it called.
     const run = page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });
     await expect(run).toBeVisible({ timeout: 30_000 });
     // The words themselves, as they stream: not the note they turn into once the tool is called.
     await expect(run.getByTestId("run-text")).toContainText(/save to memory/i);
+    await run.getByRole("button", { name: /Kiln/, expanded: false }).click();
     const steps = run.getByRole("list", { name: t("chat", "run.steps", { agent: "Kiln" }) });
     await expect(steps.getByRole("button", { name: /remember/ })).toBeVisible({ timeout: 30_000 });
 
@@ -75,6 +76,16 @@ test.describe("chat", () => {
     const saved = answer.getByRole("list", { name: t("chat", "steps.label") });
     await saved.getByRole("button", { name: /remember/ }).click();
     await expect(saved.getByRole("region", { name: t("chat", "step.output") })).not.toBeEmpty();
+
+    // From there, and from the top of the conversation, the panel has the whole run.
+    const panel = page.getByRole("dialog", { name: t("shell", "run.panel"), exact: true });
+    await answer.getByRole("button", { name: t("chat", "run.details") }).click();
+    await expect(panel.getByRole("button", { name: /remember/ })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await page.getByRole("button", { name: t("chat", "dm.viewRun") }).click();
+    await expect(panel.getByRole("button", { name: /remember/ })).toBeVisible();
+    await page.keyboard.press("Escape");
 
     // After a reload it is all still there: it came from the server.
     await page.reload();

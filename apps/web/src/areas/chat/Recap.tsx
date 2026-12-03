@@ -104,8 +104,12 @@ export function RecapButton({
   }, [open, mutate, reset, workspaceId, channelId, threadId]);
   return (
     <>
-      <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
-        <Icon icon={Sparkles} size="sm" />
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => setOpen(true)}
+        icon={<Icon icon={Sparkles} size="sm" />}
+      >
         {t("recap.button")}
       </Button>
       {open && (
