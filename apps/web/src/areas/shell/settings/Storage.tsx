@@ -5,7 +5,18 @@
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { S3Input, StorageConfig, StorageTestResult } from "@vanr/contract";
-import { Button, Callout, Checkbox, Field, Input, Radio, RadioGroup, StatusBadge, Surface } from "@vanr/ui";
+import {
+  Button,
+  Callout,
+  Checkbox,
+  Field,
+  Icon,
+  Input,
+  Radio,
+  RadioGroup,
+  StatusBadge,
+  Surface,
+} from "@vanr/ui";
 import { Upload } from "lucide-react";
 import { useState } from "react";
 import { z } from "zod";
@@ -282,7 +293,7 @@ function StorageForm({ workspaceId, current }: { workspaceId: string; current: S
           )}
           <div>
             <Button
-              icon={<Upload aria-hidden="true" />}
+              icon={<Icon icon={Upload} size="sm" />}
               loading={migrate.isPending}
               disabled={current.transfer?.status === "running"}
               onClick={() =>

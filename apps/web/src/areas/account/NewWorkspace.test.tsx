@@ -60,6 +60,9 @@ describe("first workspace", () => {
     });
     expect(screen.getByText("1 person and 0 agents work here. No agent is at work right now.")).toBeDefined();
     expect(screen.getByRole("heading", { level: 2, name: "First steps" })).toBeDefined();
+    // Nobody is there to ask for anything yet, or to have run.
+    expect(screen.queryByRole("region", { name: "Pending approvals" }) === null).toBe(true);
+    expect(screen.queryByRole("region", { name: "Recent activity" }) === null).toBe(true);
     expect(screen.getByRole("link", { name: "Add an agent" }).getAttribute("href")).toMatch(/\/agents\/new$/);
     expect(screen.getByRole("link", { name: "Bring people in" }).getAttribute("href")).toMatch(
       /\/settings\/members$/,

@@ -10,6 +10,7 @@ import {
   Chip,
   ConfirmDialog,
   Field,
+  Icon,
   Input,
   Select,
   SelectItem,
@@ -151,7 +152,7 @@ function InviteResults({ results }: { results: readonly BatchInviteResult[] }) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  icon={<Copy aria-hidden="true" />}
+                  icon={<Icon icon={Copy} size="sm" />}
                   aria-label={t("members.copyFor", { email: result.email })}
                   onClick={() =>
                     void navigator.clipboard
@@ -201,7 +202,7 @@ function MemberList({ manage }: { manage: boolean }) {
     manage && member.userId !== me?.user.id && (member.role !== "owner" || may("manage_owners"));
 
   return (
-    <section className="page__section" aria-labelledby="members-list">
+    <Surface variant="card" as="section" className="section-card" aria-labelledby="members-list">
       <h3 className="page__heading" id="members-list">
         {t("members.count", { count: members.data.length })}
       </h3>
@@ -248,7 +249,7 @@ function MemberList({ manage }: { manage: boolean }) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  icon={<Trash2 aria-hidden="true" />}
+                  icon={<Icon icon={Trash2} size="sm" />}
                   aria-label={t("members.remove", { name: member.name })}
                   onClick={() => setRemoving(member)}
                 />
@@ -285,7 +286,7 @@ function MemberList({ manage }: { manage: boolean }) {
           }
         />
       )}
-    </section>
+    </Surface>
   );
 }
 
@@ -311,7 +312,7 @@ function PendingInvitations() {
   // The block appears only while some invitation is open.
   if (invitations.data.length === 0) return null;
   return (
-    <section className="page__section" aria-labelledby="members-pending">
+    <Surface variant="card" as="section" className="section-card" aria-labelledby="members-pending">
       <h3 className="page__heading" id="members-pending">
         {t("members.pending")}
       </h3>
@@ -320,7 +321,7 @@ function PendingInvitations() {
           const who = invitation.email ?? t("members.byLink");
           return (
             <li key={invitation.id} className="listing__row">
-              <Mail aria-hidden="true" className="member__icon" />
+              <Icon icon={Mail} className="member__icon" />
               <span className="member__who">
                 <span className="listing__name">{who}</span>
               </span>
@@ -349,6 +350,6 @@ function PendingInvitations() {
           );
         })}
       </ul>
-    </section>
+    </Surface>
   );
 }
