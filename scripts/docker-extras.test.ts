@@ -6,6 +6,7 @@ interface Service {
   profiles?: string[];
   command?: string[];
   environment?: Record<string, string>;
+  networks?: string[];
   ports?: string[];
   healthcheck?: { test: string[] };
 }
@@ -41,6 +42,13 @@ describe("docker-compose.extras.yml", () => {
 
   test.each(services)("%s publishes ports on loopback only", (_name, { ports = [] }) => {
     for (const port of ports) expect(port).toStartWith("127.0.0.1:");
+  });
+
+  test("only Activepieces reaches its database and Redis", () => {
+    const reach = services.filter(([, { networks = [] }]) => networks.includes("activepieces"));
+    expect(reach.map(([name]) => name)).toEqual(["activepieces", "activepieces-db", "activepieces-redis"]);
+    expect(compose.services["activepieces-db"]?.networks).toEqual(["activepieces"]);
+    expect(compose.services["activepieces-redis"]?.networks).toEqual(["activepieces"]);
   });
 
   test("the services Vanr calls publish a port and have a health check", () => {

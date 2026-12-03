@@ -4,35 +4,47 @@
 # Install pgBackRest on the machine (or in the image) that runs PostgreSQL, because archive_command runs there, and copy
 # this file to /etc/pgbackrest/pgbackrest.conf, owned by postgres with mode 640. Run every command below as postgres.
 #
-# 1. Turn on WAL archiving in postgresql.conf and restart PostgreSQL (a reload isn't enough for archive_mode):
+# 1. Create the repository's stanza:
+#
+#      pgbackrest --stanza=vanr stanza-create
+#
+# 2. Turn on WAL archiving in postgresql.conf and restart PostgreSQL (a reload isn't enough for archive_mode):
 #
 #      wal_level = replica
 #      archive_mode = on
 #      archive_command = 'pgbackrest --stanza=vanr archive-push %p'
+#      archive_timeout = 5min    # losing this disk costs about this much at most
 #
-#    While archive_command fails, PostgreSQL keeps every WAL file and the disk fills up. Do step 2 right after the restart.
+#    Then check that a WAL file reaches the repository, and take the first backup:
 #
-# 2. Create the stanza, check that a WAL file reaches the repository, and take the first backup:
-#
-#      pgbackrest --stanza=vanr stanza-create
 #      pgbackrest --stanza=vanr check
 #      pgbackrest --stanza=vanr --type=full backup
 #
-#    Then schedule a full backup (say, weekly) and `--type=incr` ones (say, daily).
+#    While archive_command fails, PostgreSQL keeps every WAL file and the disk fills up. If you can't fix it soon, set
+#    archive_command = '/bin/true' and reload. That drops the WAL, so take a new full backup once archiving works again.
+#    Schedule a full backup (say, weekly) and `--type=incr` ones (say, daily).
 #
-# 3. Prove that it restores, now and then regularly, without touching the live database. Restore into an empty
-#    directory and start it on another port. --archive-mode=off keeps the copy from writing into the repository.
+# 3. Prove that it restores, now and on a schedule, without touching the live database. Mark a point, archive the WAL
+#    that holds it, restore into an empty directory and start the copy on another port. --archive-mode=off keeps the copy
+#    from writing into the repository.
 #
+#      psql -c "select pg_create_restore_point('drill-1')" -c 'select pg_switch_wal()'
 #      mkdir -m 700 /var/tmp/vanr-restore
 #      pgbackrest --stanza=vanr --pg1-path=/var/tmp/vanr-restore --archive-mode=off \
-#        --type=time --target='2026-01-31 12:00:00+00' --target-action=promote restore
+#        --type=name --target=drill-1 --target-action=promote restore
 #      pg_ctl -D /var/tmp/vanr-restore -o '-p 5433 -c listen_addresses=127.0.0.1' -w start
 #      psql -p 5433 -d vanr -c 'select count(*) from workspaces'
 #      pg_ctl -D /var/tmp/vanr-restore stop
 #
-#    The target has to be later than the end of the first backup. Without --type and --target, it restores to the last
-#    archived WAL. On Debian and Ubuntu, pg_ctl is in /usr/lib/postgresql/<version>/bin and postgresql.conf lives outside
-#    the data directory: copy it into the restored one first.
+#    To go back to a moment instead, use --type=time --target='2026-01-31 12:00:00+00'. It has to be later than the end
+#    of the first backup, and the archive needs a transaction committed after it: if recovery says it ended before the
+#    target, run pg_switch_wal() on the live database and start the copy again.
+#
+#    On Debian and Ubuntu, pg_ctl is in /usr/lib/postgresql/<version>/bin, and postgresql.conf lives outside the data
+#    directory and names the live one. Add these to the -o options, so that the copy opens its own files:
+#
+#      -c config_file=/etc/postgresql/<version>/main/postgresql.conf -c data_directory=/var/tmp/vanr-restore
+#      -c external_pid_file=/var/tmp/vanr-restore/external.pid
 
 [global]
 # A repository on the database's own disk is lost with it. Mount another disk here, or use repo1-type=s3 (or sftp).
