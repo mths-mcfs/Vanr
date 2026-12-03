@@ -499,37 +499,40 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (model !== row.model || credentialId !== row.credentialId)
       await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model);
     const advised = advisorColumns(model, input.advisor, row);
-    if (input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined) {
-      const write = db.update(agents).set({ model, credentialId, ...advised });
-      if (!(await write.where(samePair(row)).returning()).length) throw pairChanged();
-    }
-    // Instructions only change through the versioned writer (author, reason, undo).
-    if (input.instructions !== undefined)
-      await writeInstructions(db, now(), {
-        agentId: row.id,
-        text: input.instructions,
-        author: { type: "person", id: me.userId },
-        reason: input.instructionsReason ?? "",
-        source: "edit",
-      });
-    const [updated] = await db
-      .update(agents)
-      .set({
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.role !== undefined ? { role: input.role } : {}),
-        ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
-        ...(input.audience !== undefined
-          ? { visibilityMode: input.audience.mode, audienceUserIds: input.audience.userIds }
-          : {}),
-        ...(input.budgetPerMonthUsd !== undefined
-          ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
-          : {}),
-        ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
-        updatedAt: now(),
-      })
-      .where(eq(agents.id, row.id))
-      .returning();
-    if (!updated) throw notFound("Agent not found");
+    const binds =
+      input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined;
+    // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
+    const updated = await db.transaction(async (tx) => {
+      // Instructions only change through the versioned writer (author, reason, undo).
+      if (input.instructions !== undefined)
+        await writeInstructions(tx, now(), {
+          agentId: row.id,
+          text: input.instructions,
+          author: { type: "person", id: me.userId },
+          reason: input.instructionsReason ?? "",
+          source: "edit",
+        });
+      const [saved] = await tx
+        .update(agents)
+        .set({
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.role !== undefined ? { role: input.role } : {}),
+          ...(binds ? { model, credentialId, ...advised } : {}),
+          ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
+          ...(input.audience !== undefined
+            ? { visibilityMode: input.audience.mode, audienceUserIds: input.audience.userIds }
+            : {}),
+          ...(input.budgetPerMonthUsd !== undefined
+            ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
+            : {}),
+          ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
+          updatedAt: now(),
+        })
+        .where(binds ? samePair(row) : eq(agents.id, row.id))
+        .returning();
+      if (!saved) throw binds ? pairChanged() : notFound("Agent not found");
+      return saved;
+    });
     // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
     if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
     if (input.ownerUserId !== undefined && input.ownerUserId !== row.ownerUserId)

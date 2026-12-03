@@ -7,7 +7,7 @@ import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { PRICE_LIST } from "@vanr/engine/models/prices";
-import { and, eq, type SQL } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
@@ -134,6 +134,17 @@ async function team() {
       body: { name: handle, handle, role: "support", channelIds: [general], ...more },
     });
   return { ana, client, workspaceId, general, key, post, support };
+}
+
+/** Runs `work` once, when the next edit opens its transaction. */
+function beforeWrite(work: () => Promise<unknown>) {
+  const { db } = server.deps;
+  const open = db.transaction;
+  db.transaction = async (...args) => {
+    db.transaction = open;
+    await work();
+    return open.apply(db, args) as never;
+  };
 }
 
 const refusal = async (call: Promise<unknown>) => {
@@ -339,16 +350,58 @@ test(
       await client.updateAgent({ workspaceId, agentId, body: { model: "gemini-4-neon", credentialId } });
       return testModelFor(id);
     };
-    const body = { model: "gpt-6.2-sol", instructions: "New." };
+    const body = { model: "gpt-6.2-sol", instructions: "New.", budgetPerMonthUsd: 9 };
     expect((await refusal(client.updateAgent({ workspaceId, agentId, body })))[0]).toBe(409);
     const [row] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
-    expect([row?.model, row?.credentialId, row?.instructions]).toEqual(["gemini-4-neon", credentialId, ""]);
+    expect([row?.model, row?.credentialId]).toEqual(["gemini-4-neon", credentialId]);
+    expect([row?.instructions, row?.budgetPerMonthUsd]).toEqual(["", null]);
   },
   SERVER_TEST_MS,
 );
 
 test(
-  "nor a model and an advisor, whichever of the two edits lands first",
+  "an edit is saved whole or not at all: the model never goes without its budget and its audience",
+  async () => {
+    const { ana, client, workspaceId, support } = await team();
+    const { db } = server.deps;
+    const { id: agentId } = await support("lia", {});
+    const saved = async () => {
+      const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+      return [row?.model, row?.budgetPerMonthUsd, row?.visibilityMode, row?.instructions];
+    };
+    const before = await saved();
+    const edit = () =>
+      client.updateAgent({
+        workspaceId,
+        agentId,
+        body: {
+          model: "claude-opus-5-5",
+          budgetPerMonthUsd: 9,
+          audience: { mode: "people", userIds: [ana.user.id] },
+          instructions: "New.",
+        },
+      });
+    // Archived right before the write: the instructions are refused, and so is the rest.
+    const archive = (archivedAt: Date | null) =>
+      db.update(agents).set({ archivedAt }).where(eq(agents.id, agentId));
+    beforeWrite(() => archive(new Date()));
+    expect((await refusal(edit()))[0]).toBe(409);
+    expect(await saved()).toEqual(before);
+    await archive(null);
+    // Who reads in the middle of an edit that goes through sees the agent as it was.
+    let during: unknown;
+    beforeWrite(async () => {
+      during = await saved();
+    });
+    await edit();
+    expect(during).toEqual(before);
+    expect(await saved()).toEqual(["claude-opus-5-5", 9, "people", "New."]);
+  },
+  SERVER_TEST_MS,
+);
+
+test(
+  "two edits at once don't save a model and an advisor that don't pair, whichever lands first",
   async () => {
     const { client, workspaceId, support } = await team();
     const { db } = server.deps;
@@ -361,21 +414,8 @@ test(
       const { id: agentId } = await support(handle, {});
       const edit = (body: typeof model | typeof advisor) =>
         client.updateAgent({ workspaceId, agentId, body });
-      // `first` lands right before the late edit's first write, after its checks.
-      const update = db.update.bind(db);
-      const held = (set: object) => ({
-        where: (where: SQL) => ({
-          returning: async () => {
-            await edit(first);
-            return update(agents).set(set).where(where).returning();
-          },
-        }),
-      });
-      db.update = ((table: typeof agents) => {
-        if (table !== agents) return update(table);
-        db.update = update;
-        return { set: held };
-      }) as typeof db.update;
+      // `first` lands right before the late edit's write, after its checks.
+      beforeWrite(() => edit(first));
       expect((await refusal(edit(late)))[0]).toBe(409);
       const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
       expect([row?.model, row?.advisorModel]).toEqual([...saved]);
