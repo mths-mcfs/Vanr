@@ -642,16 +642,31 @@ describe("Drive attachment preview renders .canvas files with CanvasView", () =>
       ],
     });
 
-    await renderApp({
+    const app = await renderApp({
       path: "/workspace/workspace_birchwood/files?file=fil_canvas_att_err",
       signedInAs: "usr_ana",
       server,
     });
 
     const region = await screen.findByRole("region", { name: "Canvas preview: att-error.canvas" });
+    // Wait until listWikiAttachments has actually errored (after retries) AND listFiles has succeeded
+    // with `field-notes.txt`, so the assertion genuinely proves the Drive title fallback was gated.
+    await waitFor(() => {
+      const attQueries = app.runtime.queryClient
+        .getQueryCache()
+        .findAll({ predicate: (q) => q.queryKey.includes("listWikiAttachments") });
+      const fileQueries = app.runtime.queryClient
+        .getQueryCache()
+        .findAll({ predicate: (q) => q.queryKey.includes("listFiles") });
+      expect(attQueries.some((q) => q.state.status === "error")).toBe(true);
+      const filesData = fileQueries.find((q) => q.state.status === "success")?.state.data as
+        | DriveFile[]
+        | undefined;
+      expect(filesData?.some((f) => f.title === "field-notes.txt")).toBe(true);
+    });
     await waitFor(() => {
       expect(region.textContent).toContain("Unavailable file");
+      expect(region.textContent).not.toContain("field-notes.txt");
     });
-    expect(region.textContent).not.toContain("field-notes.txt");
   });
 });

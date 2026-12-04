@@ -373,6 +373,15 @@ END:VCALENDAR</cal:calendar-data>
                 ? homeRow("/dav/nested-trap/")
                 : `${colRow("/dav/nested-trap/")}${colRow(`${trapUrl}/evil-sub/`)}`,
             );
+          if (u.pathname === "/dav/pct/") return ms(homeRow("/dav/jo%c3%a3o/"));
+          if (/^\/dav\/jo%c3%a3o\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/jo%C3%A3o/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+        }
+        if (/^\/dav\/jo%c3%a3o\/cal\/$/i.test(u.pathname) && req.method === "REPORT") {
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/jo%C3%A3o/cal/e.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:pct-1\r\nDTSTART:20261105T120000Z\r\nDTEND:20261105T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
         }
         if (u.pathname === "/dav/nested/team/cal/" && req.method === "REPORT") {
           return new Response(
@@ -1528,5 +1537,10 @@ END:VCALENDAR</c:calendar-data>
       busyCount: 0,
     });
     expect(trapRequests).toEqual([]);
+
+    // RFC 3986 §6.2.2.1: lowercase percent-escapes in calendar-home-set match uppercase self-row in Depth-1 PROPFIND.
+    expect(await fetchDav("/dav/pct/")).toEqual([
+      { start: new Date("2026-11-05T12:00:00.000Z"), end: new Date("2026-11-05T13:00:00.000Z") },
+    ]);
   });
 });

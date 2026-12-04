@@ -277,6 +277,8 @@ function collectionKey(url: URL): string {
   if (normalized.pathname.length > 1 && normalized.pathname.endsWith("/")) {
     normalized.pathname = normalized.pathname.slice(0, -1);
   }
+  normalized.pathname = normalized.pathname.replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase());
+  normalized.search = normalized.search.replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase());
   return normalized.toString();
 }
 
