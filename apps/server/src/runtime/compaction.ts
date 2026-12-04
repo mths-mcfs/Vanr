@@ -285,13 +285,20 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       const entry = working[idx];
       if (!entry) continue;
       let changed = false;
+      let savedInMsg = 0;
       const nextContent: ModelContent[] = [];
       for (const block of entry.message.content) {
         if (
           block.type === "tool_result" &&
           (block.content.length > PRUNE_MIN_CHARS ||
             (block.searchResults?.length ?? 0) > 0 ||
-            (block.images?.length ?? 0) > 0)
+            (block.images?.length ?? 0) > 0) &&
+          (await tokensWithOmissionHeader(
+            totalTokens - savedInMsg,
+            currentOmitted,
+            prunedToolResults,
+            count,
+          )) > budget
         ) {
           const toolName = toolNames.get(block.toolUseId) ?? "unknown";
           const candidate = pruneToolResultBlock(block, toolName);
@@ -299,6 +306,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
           const afterBlock = await countBlockTokens(candidate, count);
           if (afterBlock < beforeBlock) {
             nextContent.push(candidate);
+            savedInMsg += beforeBlock - afterBlock;
             changed = true;
             prunedToolResults++;
             continue;
@@ -359,21 +367,28 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
 
     // 2b. If still over budget (including the updated omission header!) within a single long tool-using
-    // turn, drop the oldest complete `[assistant(tool_use), user(tool_result)]` pair(s) right after
-    // `working[0]` while keeping `working[0]` and the final pair intact.
+    // turn, scan after `working[0]` for the oldest complete `[assistant(tool_use), user(tool_result)]`
+    // pair (even when a non-tool assistant message such as a tool-search pause sits at `working[1]`),
+    // always keeping `working[0]` and the final tool pair intact.
     while (
       working.length > 3 &&
       (await tokensWithOmissionHeader(totalTokens, omitted, prunedToolResults, count)) > budget
     ) {
-      const a = working[1]?.message;
-      const b = working[2]?.message;
-      if (a?.role === "assistant" && hasToolUse(a) && b?.role === "user" && hasToolResult(b)) {
-        omitted.push(...working.splice(1, 2));
-        const droppedTokens = tokenCounts.splice(1, 2).reduce((a, b) => a + b, 0);
-        totalTokens -= droppedTokens;
-        continue;
+      const pairIndices: number[] = [];
+      for (let i = 1; i <= working.length - 2; i++) {
+        const a = working[i]?.message;
+        const b = working[i + 1]?.message;
+        if (a?.role === "assistant" && hasToolUse(a) && b?.role === "user" && hasToolResult(b)) {
+          pairIndices.push(i);
+          i++;
+        }
       }
-      break;
+      if (pairIndices.length < 2) break;
+      const dropAt = pairIndices[0];
+      if (dropAt === undefined) break;
+      omitted.push(...working.splice(dropAt, 2));
+      const droppedTokens = tokenCounts.splice(dropAt, 2).reduce((a, b) => a + b, 0);
+      totalTokens -= droppedTokens;
     }
   }
 

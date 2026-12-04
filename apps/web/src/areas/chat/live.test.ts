@@ -15,7 +15,7 @@ import {
   resetStreamForResync,
   showing,
 } from "./live.ts";
-import { channelRuns, RESYNC_RETRY_DELAYS_MS } from "./runs-store.ts";
+import { channelRuns, forgetChannelRuns, RESYNC_RETRY_DELAYS_MS } from "./runs-store.ts";
 
 const base = { runId: "run_1", agentId: "agt_scout", threadId: null };
 const play = (events: Parameters<typeof applyRunEvent>[2][], start: readonly LiveRun[] = [], now = 1000) =>
@@ -357,12 +357,20 @@ describe("whoever opens the conversation mid-run", () => {
       ["run_1", "", -1],
       ["run_2", "", -1],
     ]);
-    const synced = reconcile(cleared, [row({ runId: "run_1", activities, plan })], 500, new Set(), {
+    // A brand-new run started AFTER `readAt` (while resync HTTP read was in-flight) MUST survive `resync: true`
+    const withNewer = applyRunEvent(
+      cleared,
+      { runId: "run_3", agentId: "agt_c" },
+      { type: "run.text_delta", seq: 0, text: "fresh" },
+      2000,
+    );
+    const synced = reconcile(withNewer, [row({ runId: "run_1", activities, plan })], 1500, new Set(), {
       resync: true,
     });
-    expect(synced.map((r) => r.runId)).toEqual(["run_1"]);
+    expect(synced.map((r) => r.runId)).toEqual(["run_1", "run_3"]);
     expect(synced[0]?.steps).toHaveLength(3);
     expect(synced[0]?.plan).toEqual(plan);
+    expect(synced[1]?.text).toBe("fresh");
   });
 
   test("runs-store refetches active runs and drops stale runs on buffer-evicted resync", async () => {
@@ -464,6 +472,61 @@ describe("whoever opens the conversation mid-run", () => {
     clock.advance(5000);
     expect(sockets.last).not.toBe(beforeDrop);
     sockets.last.open();
+    await Bun.sleep(10);
+    expect(store.runs).toEqual([]);
+    expect(store.held).toBe(false);
+    rt.stop();
+  });
+
+  test("runs-store ignores stale in-flight read generations after newer resync or forgetChannelRuns", async () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    const pending: Array<{ resolve: (rows: readonly ActiveRun[]) => void; reject: (err: unknown) => void }> =
+      [];
+    const store = channelRuns(rt, "ch_gen", clock, () => {
+      return new Promise((resolve, reject) => {
+        pending.push({ resolve, reject });
+      });
+    });
+    rt.start();
+    sockets.last.open();
+    sockets.last.push({ type: "subscribed", channelId: "ch_gen", epoch: "g1", seq: 1 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_gen",
+      seq: 2,
+      event: { type: "run.text_delta", runId: "run_a", agentId: "agt_scout", text: "a", seq: 0 },
+    });
+
+    // Trigger resync #1 (generation 1) -> stays in-flight
+    sockets.last.push({ type: "subscribed", channelId: "ch_gen", epoch: "g2", seq: 10, resync: true });
+    expect(pending).toHaveLength(1);
+    // Trigger resync #2 (generation 2) -> fails transiently and schedules retry timer
+    sockets.last.push({ type: "subscribed", channelId: "ch_gen", epoch: "g3", seq: 20, resync: true });
+    expect(pending).toHaveLength(2);
+    pending[1]?.reject(new Error("temporary 503"));
+    await Bun.sleep(10);
+
+    // Stale generation 1 now resolves -> MUST be ignored and MUST NOT cancel generation 2's retry timer!
+    pending[0]?.resolve([row({ runId: "run_stale", channelId: "ch_gen" })]);
+    await Bun.sleep(10);
+    expect(store.runs.map((r) => r.runId)).toEqual(["run_a"]);
+
+    // Generation 2 retry timer still fires (attempt 1 -> creates pending[2])!
+    clock.advance(RESYNC_RETRY_DELAYS_MS[0]);
+    expect(pending).toHaveLength(3);
+
+    // Channel is forgotten while pending[2] is in-flight -> late resolution MUST NOT re-insert runs!
+    forgetChannelRuns(rt, "ch_gen");
+    expect(store.runs).toEqual([]);
+    pending[2]?.resolve([row({ runId: "run_ghost", channelId: "ch_gen" })]);
     await Bun.sleep(10);
     expect(store.runs).toEqual([]);
     expect(store.held).toBe(false);

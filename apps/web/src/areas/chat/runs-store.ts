@@ -49,6 +49,7 @@ export class ChannelRuns {
     private readonly realtime: RealtimeClient,
     private readonly channelId: string,
     private readonly clock: Clock,
+    private readonly onForget?: () => void,
   ) {}
 
   subscribe = (listener: () => void) => {
@@ -83,6 +84,7 @@ export class ChannelRuns {
 
   /** Drops everything of the channel: the person can no longer read it. */
   forget(): void {
+    this.onForget?.();
     this.ended.clear();
     this.set([]);
   }
@@ -110,6 +112,8 @@ type Workspace = {
   clock: Clock;
   read: ReadRuns;
   retries: Map<string, () => void>;
+  /** Monotonic per-channel read generation; invalidates superseded in-flight reads and forgotten channels. */
+  generations: Map<string, number>;
 };
 const workspaces = new WeakMap<RealtimeClient, Workspace>();
 
@@ -122,29 +126,46 @@ export function channelRuns(
 ): ChannelRuns {
   let workspace = workspaces.get(realtime);
   if (workspace === undefined) {
-    const created: Workspace = { channels: new Map(), clock, read, retries: new Map() };
+    const created: Workspace = {
+      channels: new Map(),
+      clock,
+      read,
+      retries: new Map(),
+      generations: new Map(),
+    };
     workspace = created;
     workspaces.set(realtime, created);
+    const bumpGeneration = (id: string) => {
+      const next = (created.generations.get(id) ?? 0) + 1;
+      created.generations.set(id, next);
+      return next;
+    };
     const cancelRetry = (id: string) => {
       const cancel = created.retries.get(id);
       if (!cancel) return;
       created.retries.delete(id);
       cancel();
     };
+    const invalidate = (id: string) => {
+      bumpGeneration(id);
+      cancelRetry(id);
+    };
     const refresh = (id: string, each: ChannelRuns, opts: { resync: boolean; attempt: number }) => {
+      const gen = bumpGeneration(id);
       cancelRetry(id);
       const at = created.clock.now();
       created.read(id).then(
         (active) => {
+          if (created.generations.get(id) !== gen) return;
           cancelRetry(id);
           each.list(active, at, opts.resync ? { resync: true } : undefined);
         },
         (error: unknown) => {
+          if (created.generations.get(id) !== gen) return;
           // Only drop tracked runs when the server proves channel access was lost (403/404).
           // For transient network/5xx errors, keep runs held and schedule a bounded retry so
           // off-screen active runs recover without a page reload.
           if (isLost(error)) {
-            cancelRetry(id);
             each.forget();
             return;
           }
@@ -152,6 +173,7 @@ export function channelRuns(
           if (delay === undefined) return;
           const cancel = created.clock.setTimer(() => {
             created.retries.delete(id);
+            if (created.generations.get(id) !== gen) return;
             const current = created.channels.get(id);
             if (!current || (!opts.resync && !current.held)) return;
             refresh(id, current, { resync: opts.resync, attempt: opts.attempt + 1 });
@@ -177,7 +199,7 @@ export function channelRuns(
     });
     // A channel the person lost keeps nothing of its runs.
     onChannelLost(realtime, (channelId) => {
-      cancelRetry(channelId);
+      invalidate(channelId);
       created.channels.get(channelId)?.forget();
     });
     for (const type of RUN_EVENTS) {
@@ -212,8 +234,13 @@ export function channelRuns(
   }
   let runs = workspace.channels.get(channelId);
   if (runs === undefined) {
-    runs = new ChannelRuns(realtime, channelId, workspace.clock);
-    workspace.channels.set(channelId, runs);
+    const ws = workspace;
+    runs = new ChannelRuns(realtime, channelId, ws.clock, () => {
+      ws.generations.set(channelId, (ws.generations.get(channelId) ?? 0) + 1);
+      ws.retries.get(channelId)?.();
+      ws.retries.delete(channelId);
+    });
+    ws.channels.set(channelId, runs);
   }
   return runs;
 }
@@ -221,7 +248,9 @@ export function channelRuns(
 /** Drops a channel's live runs, when the person lost the channel. */
 export function forgetChannelRuns(realtime: RealtimeClient, channelId: string): void {
   const workspace = workspaces.get(realtime);
-  workspace?.retries.get(channelId)?.();
-  workspace?.retries.delete(channelId);
-  workspace?.channels.get(channelId)?.forget();
+  if (!workspace) return;
+  workspace.generations.set(channelId, (workspace.generations.get(channelId) ?? 0) + 1);
+  workspace.retries.get(channelId)?.();
+  workspace.retries.delete(channelId);
+  workspace.channels.get(channelId)?.forget();
 }

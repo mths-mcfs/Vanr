@@ -31,7 +31,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, notInArray, or, type 
 import { z } from "zod";
 import type { AgentRow } from "./agents";
 import { canReadChannel, channelInWorkspace, existingDm, openDm, readableChannelsSql } from "./channels";
-import { claim as claimEffect, release as releaseEffect, settle as settleEffect } from "./claims";
+import { claim as claimEffect } from "./claims";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { debateWorkflowId, openDebate, registerDebateWorkflow } from "./debates";
 import { createFile } from "./drive";
@@ -907,9 +907,9 @@ async function routineWorkflowFn(executionId: string): Promise<string> {
   const completed = await DBOS.runStep(() => stepCompleteRoutine(getDurableDeps(), executionId, outcome), {
     name: "routine_complete",
   });
-  if (completed.nextExecutionId) {
+  if (completed.nextExecutionId && completed.nextWorkflowId) {
     await DBOS.startWorkflow(registerRoutineWorkflow(), {
-      workflowID: routineWorkflowId(completed.nextExecutionId),
+      workflowID: completed.nextWorkflowId,
     })(completed.nextExecutionId);
   }
   return completed.status;
@@ -996,9 +996,9 @@ async function stepCompleteRoutine(
   deps: AppDeps,
   executionId: string,
   outcome: Outcome,
-): Promise<{ status: string; nextExecutionId: string | null }> {
+): Promise<{ status: string; nextExecutionId: string | null; nextWorkflowId: string | null }> {
   const loaded = await loadRunningContext(deps, executionId);
-  if (!loaded) return { status: "missing", nextExecutionId: null };
+  if (!loaded) return { status: "missing", nextExecutionId: null, nextWorkflowId: null };
   const done = (await completeRun(deps, loaded.routine, loaded.policy, loaded.run, outcome)) ?? loaded.run;
   const [next] = await deps.db
     .select({ id: routineExecutions.id })
@@ -1012,7 +1012,30 @@ async function stepCompleteRoutine(
     )
     .orderBy(asc(routineExecutions.notBefore), asc(routineExecutions.at))
     .limit(1);
-  return { status: done.status, nextExecutionId: next?.id ?? null };
+  if (!next) return { status: done.status, nextExecutionId: null, nextWorkflowId: null };
+  // A queued execution (`overlap: "queue"`) typically already ran its base workflow `rtn:<id>` to
+  // `SUCCESS` when `stepClaimRoutine` parked it as `queued`. Compute a fresh fork ID when the latest
+  // workflow already terminated so launching it from the workflow body executes immediately.
+  const baseId = routineWorkflowId(next.id);
+  const latest = await findLatestWorkflow(baseId);
+  let nextWorkflowId: string | null = baseId;
+  if (latest) {
+    if (latest.status === "PENDING" || latest.status === "ENQUEUED") {
+      if (latest.applicationVersion === durableVersion()) {
+        nextWorkflowId = null;
+      } else {
+        await DBOS.cancelWorkflow(latest.workflowID);
+        nextWorkflowId = routineWorkflowId(next.id, latest.fork + 1);
+      }
+    } else {
+      nextWorkflowId = routineWorkflowId(next.id, latest.fork + 1);
+    }
+  }
+  return {
+    status: done.status,
+    nextExecutionId: nextWorkflowId ? next.id : null,
+    nextWorkflowId,
+  };
 }
 
 /**
@@ -1637,11 +1660,22 @@ async function execute(
         fileClaimToken = got.token;
       }
     }
+    // Atomic conditional DELETE so a release can NEVER erase a receipt that already committed `done`
+    // (or a claim taken over by another attempt).
     const releaseFileClaim = async () => {
-      if (fileClaimToken) {
-        await releaseEffect(db, fileEffectKey, fileClaimToken).catch(() => {});
-        fileClaimToken = null;
-      }
+      if (!fileClaimToken) return;
+      const token = fileClaimToken;
+      fileClaimToken = null;
+      await db
+        .delete(schema.effectKeys)
+        .where(
+          and(
+            eq(schema.effectKeys.key, fileEffectKey),
+            eq(schema.effectKeys.runId, token),
+            eq(schema.effectKeys.status, "pending"),
+          ),
+        )
+        .catch(() => {});
     };
     try {
       const result = await deps.runtime.complete({
@@ -1712,10 +1746,30 @@ async function execute(
         ...(claimToken
           ? {
               inTx: async (tx, created) => {
-                await settleEffect(tx, fileEffectKey, claimToken, {
-                  content: JSON.stringify({ fileId: created.id, title: created.title, runId: result.runId }),
-                  isError: false,
-                });
+                const settled = await tx
+                  .update(schema.effectKeys)
+                  .set({
+                    status: "done",
+                    output: {
+                      content: JSON.stringify({
+                        fileId: created.id,
+                        title: created.title,
+                        runId: result.runId,
+                      }),
+                      isError: false,
+                    },
+                  })
+                  .where(
+                    and(
+                      eq(schema.effectKeys.key, fileEffectKey),
+                      eq(schema.effectKeys.runId, claimToken),
+                      eq(schema.effectKeys.status, "pending"),
+                    ),
+                  )
+                  .returning({ key: schema.effectKeys.key });
+                if (settled.length === 0) {
+                  throw new Error(`routine file claim ${fileEffectKey} lost or expired before commit`);
+                }
               },
             }
           : {}),
@@ -1729,19 +1783,7 @@ async function execute(
         runId: result.runId,
       };
     } catch (err) {
-      // Never delete a receipt that already committed `done` inside `createFile.inTx` (e.g. post-commit `reindex` failed).
-      if (fileClaimToken) {
-        const [receipt] = await db
-          .select({ status: schema.effectKeys.status })
-          .from(schema.effectKeys)
-          .where(eq(schema.effectKeys.key, fileEffectKey))
-          .catch(() => []);
-        if (receipt?.status !== "done") {
-          await releaseFileClaim();
-        } else {
-          fileClaimToken = null;
-        }
-      }
+      await releaseFileClaim();
       throw err;
     }
   }
@@ -2199,7 +2241,8 @@ export async function fireRoutineEvent(
     /** What the filters look at; without it, no author, no labels and the context as the text. */
     facts?: EventFacts;
   },
-) {
+  opts?: { deferStart?: boolean },
+): Promise<ExecutionRow[]> {
   const probe = JSON.stringify([{ kind: "event", event: input.event }]);
   const candidates = await deps.db
     .select()
@@ -2213,6 +2256,7 @@ export async function fireRoutineEvent(
     );
   const rows = await keptInChannel(deps.db, candidates, input.channelId ?? null);
   const facts = input.facts ?? { author: null, labels: [], text: input.context };
+  const triggered: ExecutionRow[] = [];
   for (const row of rows) {
     const mine = triggersOf(row).filter(
       (t): t is Extract<RoutineTrigger, { kind: "event" }> => t.kind === "event" && t.event === input.event,
@@ -2228,8 +2272,12 @@ export async function fireRoutineEvent(
       key: `event:${input.event}:${input.eventId}`,
       context: { text: input.context, ...(input.channelId ? { channelId: input.channelId } : {}) },
     });
-    if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.event");
+    if (!reg.duplicate) {
+      triggered.push(reg.run);
+      if (!opts?.deferStart) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.event");
+    }
   }
+  return triggered;
 }
 
 /**

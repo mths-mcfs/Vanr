@@ -68,7 +68,7 @@ import { notFound } from "./http";
 import { type IssueViewer, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
 import { closeNotifications, notify } from "./notifications";
-import { fireRoutineEvent } from "./routines";
+import { fireRoutineEvent, registerRoutineWorkflow, routineWorkflowId } from "./routines";
 import { reindex } from "./search-index";
 import { readablePagesSql } from "./wiki-access";
 
@@ -801,8 +801,16 @@ export const debateWorkflowId = (debateId: string, fork = 0) =>
  */
 async function debateWorkflowFn(debateId: string): Promise<string> {
   for (let guard = 0; guard < 500; guard++) {
-    const more = await DBOS.runStep(() => step(getDurableDeps(), debateId), { name: "debate_step" });
-    if (!more) return "idle";
+    const res = await DBOS.runStep(() => step(getDurableDeps(), debateId, { deferRoutineStart: true }), {
+      name: "debate_step",
+    });
+    // Start any `debate.concluded` routine workflows from the workflow body (never inside a step).
+    for (const execId of res.triggeredRoutineExecutions) {
+      await DBOS.startWorkflow(registerRoutineWorkflow(), {
+        workflowID: routineWorkflowId(execId),
+      })(execId);
+    }
+    if (!res.more) return "idle";
   }
   return "limit";
 }
@@ -848,7 +856,7 @@ async function advanceLocal(deps: AppDeps, debateId: string) {
   try {
     do {
       state.again.delete(debateId);
-      for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId))) break;
+      for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId)).more) break;
     } while (state.again.has(debateId));
   } finally {
     state.running.delete(debateId);
@@ -1210,37 +1218,52 @@ export async function releaseSeats(
   for (const row of rows) if (await dropOutside(deps, row)) scheduleAdvance(deps, row.id);
 }
 
-/** One step. Returns false when the debate stopped (a person's turn, stalled, closed). */
-async function step(deps: AppDeps, debateId: string): Promise<boolean> {
+/** One step. Returns `more: false` when the debate stopped (a person's turn, stalled, closed). */
+async function step(
+  deps: AppDeps,
+  debateId: string,
+  opts?: { deferRoutineStart?: boolean },
+): Promise<{ more: boolean; triggeredRoutineExecutions: string[] }> {
   const { db } = deps;
   const [row] = await db.select().from(debates).where(eq(debates.id, debateId));
-  if (row?.status !== "open") return false;
+  if (row?.status !== "open") return { more: false, triggeredRoutineExecutions: [] };
   // A round never waits on someone who can't read the debate anymore (a new round seats everyone again).
-  if (row.phase !== "concluding" && (await dropOutside(deps, row))) return true;
+  if (row.phase !== "concluding" && (await dropOutside(deps, row))) {
+    return { more: true, triggeredRoutineExecutions: [] };
+  }
   const expect = { pendingSpeakers: row.pendingSpeakers, round: row.round };
 
   if (row.phase === "concluding") {
-    await synthesize(deps, row);
-    return false;
+    const triggeredRoutineExecutions = await synthesize(deps, row, opts);
+    return { more: false, triggeredRoutineExecutions };
   }
-  if (row.pendingSpeakers.length === 0)
-    return checkerIds(row).length && row.checkedRound !== row.round
-      ? checkRound(deps, row)
-      : closeRound(deps, row);
+  if (row.pendingSpeakers.length === 0) {
+    const more =
+      checkerIds(row).length && row.checkedRound !== row.round
+        ? await checkRound(deps, row)
+        : await closeRound(deps, row);
+    return { more, triggeredRoutineExecutions: [] };
+  }
 
   const agentTurns = row.pendingSpeakers.filter((s) => s.type === "agent");
   if (agentTurns.length) {
     if (row.phase !== "debating" && !(await saveDebate(deps, row, { phase: "debating" }, expect)))
-      return true;
+      return { more: true, triggeredRoutineExecutions: [] };
     // The round is parallel: each agent answers without seeing the others of this round.
     // Every turn ends before the step does, a failed one too: no turn of this debate outlives its step.
     const moved = await Promise.allSettled(agentTurns.map((a) => agentTurn(deps, row, a.id)));
     const failed = moved.find((m) => m.status === "rejected");
     if (failed) throw failed.reason;
-    return moved.every((m) => m.status === "fulfilled" && m.value);
+    return {
+      more: moved.every((m) => m.status === "fulfilled" && m.value),
+      triggeredRoutineExecutions: [],
+    };
   }
-  if (row.phase === "human_turn") return false;
-  return !(await saveDebate(deps, row, { phase: "human_turn" }, expect));
+  if (row.phase === "human_turn") return { more: false, triggeredRoutineExecutions: [] };
+  return {
+    more: !(await saveDebate(deps, row, { phase: "human_turn" }, expect)),
+    triggeredRoutineExecutions: [],
+  };
 }
 
 /**
@@ -1696,7 +1719,11 @@ function buildSynthesis(
 /** A candidate signer turned out archived: its savepoint rolls back, and with it the row lock it took. */
 class NotSigner extends Error {}
 
-async function synthesize(deps: AppDeps, row: DebateRow) {
+async function synthesize(
+  deps: AppDeps,
+  row: DebateRow,
+  opts?: { deferRoutineStart?: boolean },
+): Promise<string[]> {
   const { db } = deps;
   const leadId = leadOf(row);
   const [lead] = leadId ? await liveAgents(db, [leadId]) : [];
@@ -1723,7 +1750,7 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
       leaseMs: TURN_LEASE_MS,
       now: deps.now(),
     });
-    if (got === "held") return;
+    if (got === "held") return [];
     claimedSynth = true;
     const result =
       "done" in got
@@ -1760,7 +1787,7 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
             }
           : null,
       );
-      return;
+      return [];
     }
   } else {
     // A lead archived before the synthesis started closes on the votes as one archived during it; people only, empty.
@@ -1843,7 +1870,7 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
     };
   });
   if (claimedSynth) await forget(db, synthKey);
-  if (!done) return;
+  if (!done) return [];
   if (post) {
     await publishPost(deps, done, post);
     await reindex(deps, { kind: "debate", id: done.id });
@@ -1869,19 +1896,25 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
   }
   // A debate a routine opened doesn't fire a routine again (keeps one from feeding the other forever).
   if (originOf(done)?.kind !== "routine" && (await audience(db, done)) === "workspace") {
-    await fireRoutineEvent(deps, {
-      workspaceId: row.workspaceId,
-      event: "debate.concluded",
-      eventId: row.id,
-      context:
-        `Debate "${row.title}" concluded.\n\n${structured.decision ?? ""}\n\n${structured.summary}`.trim(),
-      facts: {
-        author: row.createdBy,
-        labels: [],
-        text: `${row.title}\n${structured.decision ?? ""}\n${structured.summary}`,
+    const runs = await fireRoutineEvent(
+      deps,
+      {
+        workspaceId: row.workspaceId,
+        event: "debate.concluded",
+        eventId: row.id,
+        context:
+          `Debate "${row.title}" concluded.\n\n${structured.decision ?? ""}\n\n${structured.summary}`.trim(),
+        facts: {
+          author: row.createdBy,
+          labels: [],
+          text: `${row.title}\n${structured.decision ?? ""}\n${structured.summary}`,
+        },
       },
-    });
+      { deferStart: opts?.deferRoutineStart },
+    );
+    return runs.map((r) => r.id);
   }
+  return [];
 }
 
 /**

@@ -411,4 +411,71 @@ describe("deterministic context compaction", () => {
       expect(headerBlock.text).toContain("2026-12-02T10:00:00Z");
     }
   });
+
+  test("Phase 2b scans past non-tool assistant messages at working[1] while keeping working[0] and final pair intact", async () => {
+    const pair = (id: string): CompactionEntry[] => [
+      entry({ role: "assistant", content: [{ type: "tool_use", id, name: "search", input: { q: id } }] }),
+      entry({
+        role: "user",
+        content: [{ type: "tool_result", toolUseId: id, content: "ok", isError: false }],
+      }),
+    ];
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", "Initial user request")),
+      // Non-tool assistant message sitting at working[1] (e.g. tool-search pause / commentary)
+      entry(textMsg("assistant", "Checking tool registry...")),
+      ...pair("tu_old_1"),
+      ...pair("tu_old_2"),
+      ...pair("tu_final"),
+    ];
+    const res = await compactMessages({
+      entries,
+      budgetTokens: 210,
+      keepRecentToolTurns: 1,
+      tokenCounter: (s) => s.length,
+    });
+    expect(res.omittedMessages).toBeGreaterThanOrEqual(2);
+    expect(res.tokensAfter).toBeLessThanOrEqual(210);
+    assertValidToolPairing(res.messages);
+    // working[0] and final pair tu_final remain intact
+    expect(res.messages[0]?.role).toBe("user");
+    const lastBlock = res.messages.at(-1)?.content[0];
+    expect(lastBlock?.type === "tool_result" && lastBlock.toolUseId).toBe("tu_final");
+  });
+
+  test("pruneAt updates projected tokens per block and stops pruning once budget is met", async () => {
+    const bodyA = `alpha ${"A".repeat(800)}`;
+    const bodyB = `beta ${"B".repeat(800)}`;
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", "Run two tools")),
+      entry({
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "tu_a", name: "read", input: { p: "a" } },
+          { type: "tool_use", id: "tu_b", name: "read", input: { p: "b" } },
+        ],
+      }),
+      entry({
+        role: "user",
+        content: [
+          { type: "tool_result", toolUseId: "tu_a", content: bodyA, isError: false },
+          { type: "tool_result", toolUseId: "tu_b", content: bodyB, isError: false },
+        ],
+      }),
+    ];
+    // Budget comfortably fits if only block A is pruned while keeping block B completely intact!
+    const res = await compactMessages({
+      entries,
+      budgetTokens: 1300,
+      keepRecentToolTurns: 0,
+      tokenCounter: (s) => s.length,
+    });
+    expect(res.prunedToolResults).toBe(1);
+    expect(res.tokensAfter).toBeLessThanOrEqual(1300);
+    const results = res.messages[2]?.content;
+    expect(results?.[0]?.type === "tool_result" && results[0].content.startsWith("[pruned tool_result")).toBe(
+      true,
+    );
+    expect(results?.[1]?.type === "tool_result" && results[1].content).toBe(bodyB);
+  });
 });

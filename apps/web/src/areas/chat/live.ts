@@ -311,7 +311,9 @@ export function reconcile(
         },
       ];
     }
-    return run.endedAt !== null || (!forceList && run.lastEventAt > readAt) ? [run] : [];
+    // Even on resync (`forceList`), preserve runs whose latest live event arrived AFTER the HTTP
+    // read started (`lastEventAt > readAt`) so a brand-new run started mid-resync is never dropped.
+    return run.endedAt !== null || run.lastEventAt > readAt ? [run] : [];
   });
   const known = new Set(runs.map((run) => run.runId));
   const added = [...listed.values()]

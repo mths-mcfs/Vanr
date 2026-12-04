@@ -288,4 +288,125 @@ describe("RealtimeClient resumable stream cursors", () => {
       [4, "pub-4"],
     ]);
   });
+
+  test("preserves delivered early seq across pre-ack drops on same epoch and completes replay cleanly", () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const received: AnyRealtimeEvent[] = [];
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    rt.onAny((ev) => received.push(ev));
+    rt.start();
+    sockets.last.open();
+    rt.subscribe("ch_1");
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 1 });
+
+    // Disconnect #1 and reconnect
+    sockets.last.drop();
+    clock.advance(500);
+    sockets.last.open();
+    // Early `toUser` seq 3 arrives BEFORE `subscribed` ack
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_1",
+      seq: 3,
+      event: {
+        type: "run.text_delta",
+        runId: "r_draft",
+        agentId: "a1",
+        channelId: "ch_1",
+        text: "draft-3",
+        seq: 0,
+      },
+    });
+    expect(rt.channelCursor("ch_1")).toBe(1);
+
+    // Socket drops AGAIN BEFORE `subscribed` ack!
+    sockets.last.drop();
+    clock.advance(2000);
+    sockets.last.open();
+    expect(sockets.last.sent).toEqual([
+      { type: "subscribe", channelId: "ch_1", afterSeq: 1, epoch: "gen_1" },
+    ]);
+
+    // Server acks same epoch with replayed: 2 (both seq 2 and seq 3)
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 2 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_1",
+      seq: 2,
+      replay: true,
+      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-2", seq: 0 },
+    });
+    // Replayed seq 3 matches preserved early seq 3 -> suppressed AND decrements remainingReplay to 0 -> finishes resume!
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_1",
+      seq: 3,
+      replay: true,
+      event: {
+        type: "run.text_delta",
+        runId: "r_draft",
+        agentId: "a1",
+        channelId: "ch_1",
+        text: "DUP-3",
+        seq: 0,
+      },
+    });
+    expect(rt.channelCursor("ch_1")).toBe(3);
+
+    // Subsequent live seq 4 delivers normally
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_1",
+      seq: 4,
+      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-4", seq: 1 },
+    });
+    expect(rt.channelCursor("ch_1")).toBe(4);
+    expect(received.map((e) => [e.seq, (e.payload as { text?: string }).text])).toEqual([
+      [3, "draft-3"],
+      [2, "pub-2"],
+      [4, "pub-4"],
+    ]);
+  });
+
+  test("unsubscribed toUser event with channelId and seq does not seed channelSeq before subscribe", () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    rt.start();
+    sockets.last.open();
+    // User is NOT subscribed to `ch_unsub`, yet receives a `toUser` event carrying `channelId` + `seq`.
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_unsub",
+      seq: 9,
+      event: {
+        type: "run.text_delta",
+        runId: "r_u",
+        agentId: "a1",
+        channelId: "ch_unsub",
+        text: "hi",
+        seq: 0,
+      },
+    });
+    expect(rt.channelCursor("ch_unsub")).toBeUndefined();
+    // Later initial subscribe sends clean `{ type: "subscribe", channelId }` without stale `afterSeq`
+    rt.subscribe("ch_unsub");
+    expect(sockets.last.sent).toEqual([{ type: "subscribe", channelId: "ch_unsub" }]);
+  });
 });

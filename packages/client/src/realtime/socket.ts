@@ -189,6 +189,11 @@ export class RealtimeClient {
     string,
     { confirmed: number; early: Set<number>; acked: boolean; targetSeq: number; remainingReplay: number }
   >();
+  /**
+   * Early live sequence numbers delivered while a channel resume was awaiting `subscribed` ack,
+   * scoped to `channelEpoch` so a drop before ack never re-delivers them on the next reconnect.
+   */
+  private readonly deliveredEarly = new Map<string, { epoch: string | undefined; seqs: Set<number> }>();
   private readonly pendingUnsubscribes = new Map<string, number>();
   private readonly liveViews = new Set<string>();
   private readonly listeners = new Map<string, Set<Listener>>();
@@ -241,6 +246,7 @@ export class RealtimeClient {
     this.channelSeq.delete(channelId);
     this.channelEpoch.delete(channelId);
     this.pendingResume.delete(channelId);
+    this.deliveredEarly.delete(channelId);
     if (this.socket?.readyState === SOCKET_OPEN) {
       this.pendingUnsubscribes.set(channelId, (this.pendingUnsubscribes.get(channelId) ?? 0) + 1);
     }
@@ -319,9 +325,12 @@ export class RealtimeClient {
     const afterSeq = this.channelSeq.get(channelId);
     const epoch = this.channelEpoch.get(channelId);
     if (afterSeq !== undefined) {
+      const prior = this.deliveredEarly.get(channelId);
+      const earlyEntry = prior && prior.epoch === epoch ? prior : { epoch, seqs: new Set<number>() };
+      this.deliveredEarly.set(channelId, earlyEntry);
       this.pendingResume.set(channelId, {
         confirmed: afterSeq,
-        early: new Set(),
+        early: earlyEntry.seqs,
         acked: false,
         targetSeq: afterSeq,
         remainingReplay: 0,
@@ -454,6 +463,7 @@ export class RealtimeClient {
         this.channelSeq.delete(frame.channelId);
         this.channelEpoch.delete(frame.channelId);
         this.pendingResume.delete(frame.channelId);
+        this.deliveredEarly.delete(frame.channelId);
         const pending = this.pendingUnsubscribes.get(frame.channelId) ?? 0;
         if (pending > 0) {
           if (pending === 1) this.pendingUnsubscribes.delete(frame.channelId);
@@ -468,16 +478,19 @@ export class RealtimeClient {
           this.channelSeq.delete(frame.channelId);
           this.channelEpoch.delete(frame.channelId);
           this.pendingResume.delete(frame.channelId);
+          this.deliveredEarly.delete(frame.channelId);
           if (this.channels.delete(frame.channelId)) this.options.onUnsubscribed?.(frame.channelId);
         }
         return;
       case "pong":
         return;
       case "subscribed": {
+        const prevEpoch = this.channelEpoch.get(frame.channelId);
         if (frame.epoch !== undefined) this.channelEpoch.set(frame.channelId, frame.epoch);
         if (frame.resync === true) {
           const reason: ChannelResyncReason = frame.reason ?? "evicted";
           this.pendingResume.delete(frame.channelId);
+          this.deliveredEarly.delete(frame.channelId);
           if (frame.seq !== undefined) this.channelSeq.set(frame.channelId, frame.seq);
           else this.channelSeq.delete(frame.channelId);
           this.options.onChannelResync?.(frame.channelId, reason);
@@ -486,6 +499,11 @@ export class RealtimeClient {
         }
         const resume = this.pendingResume.get(frame.channelId);
         if (resume) {
+          if (frame.epoch !== undefined && prevEpoch !== undefined && frame.epoch !== prevEpoch) {
+            resume.early.clear();
+          }
+          const earlyRecord = this.deliveredEarly.get(frame.channelId);
+          if (earlyRecord && frame.epoch !== undefined) earlyRecord.epoch = frame.epoch;
           resume.acked = true;
           resume.targetSeq = frame.seq ?? resume.confirmed;
           resume.remainingReplay = frame.replayed ?? 0;
@@ -532,6 +550,7 @@ export class RealtimeClient {
     for (const seq of resume.early) if (seq > highest) highest = seq;
     this.channelSeq.set(channelId, highest);
     this.pendingResume.delete(channelId);
+    this.deliveredEarly.delete(channelId);
   }
 
   private deliver(
@@ -549,7 +568,21 @@ export class RealtimeClient {
       if (resume) {
         // Suppress exact duplicates against both confirmed cursor and early-arriving sequences,
         // WITHOUT letting an early higher seq (e.g. `toUser` seq 3) drop a lower replayed seq (seq 2).
-        if (frame.seq <= resume.confirmed || resume.early.has(frame.seq)) return;
+        // When a replayed frame matches an already-delivered early seq, still count it toward
+        // `remainingReplay` so the resume completes cleanly.
+        if (frame.seq <= resume.confirmed || resume.early.has(frame.seq)) {
+          if (frame.replay === true) {
+            if (frame.seq > resume.confirmed) {
+              resume.confirmed = frame.seq;
+              this.channelSeq.set(frame.channelId, resume.confirmed);
+            }
+            if (resume.acked) {
+              resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
+              if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
+            }
+          }
+          return;
+        }
         if (frame.replay === true) {
           if (frame.seq > resume.confirmed) resume.confirmed = frame.seq;
           this.channelSeq.set(frame.channelId, resume.confirmed);
@@ -566,7 +599,7 @@ export class RealtimeClient {
           // record exact seq without promoting `confirmed` so lower replayed events still deliver.
           resume.early.add(frame.seq);
         }
-      } else {
+      } else if (this.channels.has(frame.channelId)) {
         const prev = this.channelSeq.get(frame.channelId);
         if (prev !== undefined && frame.seq <= prev) return;
         this.channelSeq.set(frame.channelId, frame.seq);

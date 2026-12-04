@@ -1352,6 +1352,187 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         `;
         await s1.deps.db.delete(routineExecutions).where(eq(routineExecutions.routineId, fileFailRtn.id));
 
+        // 8. Lost/expired claim inside `createFile.inTx` rolls back the file row atomically (0 duplicate files)
+        const lostClaimRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Lost Claim Rollback File",
+            prompt: "Write doc while claim gets stolen",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regLostClaim = await registerFire(s1.deps, lostClaimRtn.id, {
+          trigger: "webhook",
+          key: "lost-claim-1",
+        });
+        if (regLostClaim.duplicate) throw new Error("unexpected duplicate");
+        const origCompleteLost = s1.deps.runtime.complete;
+        s1.deps.runtime.complete = async (...args) => {
+          const out = await origCompleteLost.apply(s1.deps.runtime, args);
+          // Simulate another attempt stealing the `effect_keys` claim before `createFile.inTx` runs
+          await s1.deps.db
+            .update(schema.effectKeys)
+            .set({ runId: "stolen.token" })
+            .where(eq(schema.effectKeys.key, `routine-file:${regLostClaim.run.id}`));
+          return out;
+        };
+        try {
+          const lostOut = await startRoutineRun(s1.deps, regLostClaim.run);
+          expect(lostOut.status).toBe("failed");
+          const lostDocs = await s1.deps.db
+            .select()
+            .from(files)
+            .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+          expect(lostDocs.filter((f) => f.title.startsWith("Lost Claim Rollback File"))).toHaveLength(0);
+        } finally {
+          s1.deps.runtime.complete = origCompleteLost;
+        }
+
+        // 9. `overlap: "queue"` dispatches queued execution B immediately via a fresh DBOS fork (`:f1`) when A completes
+        const queueRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Overlap Queue Routine",
+            prompt: "Write queued doc",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "queue",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regQ1 = await registerFire(s1.deps, queueRtn.id, { trigger: "webhook", key: "q-1" });
+        const regQ2 = await registerFire(s1.deps, queueRtn.id, { trigger: "webhook", key: "q-2" });
+        if (regQ1.duplicate || regQ2.duplicate) throw new Error("unexpected duplicate");
+        let releaseQ1!: () => void;
+        let q1Entered!: () => void;
+        const q1Gate = new Promise<void>((r) => {
+          releaseQ1 = r;
+        });
+        const q1Started = new Promise<void>((r) => {
+          q1Entered = r;
+        });
+        const origCompleteQ = s1.deps.runtime.complete;
+        let qCalls = 0;
+        s1.deps.runtime.complete = async (...args) => {
+          if (qCalls++ === 0) {
+            q1Entered();
+            await q1Gate;
+          }
+          return origCompleteQ.apply(s1.deps.runtime, args);
+        };
+        try {
+          const p1 = startRoutineRun(s1.deps, regQ1.run);
+          await q1Started;
+          // Fire B while A is running -> B's base workflow `rtn:<B>` parks B as `queued` and finishes `SUCCESS`
+          const parkedQ2 = await startRoutineRun(s1.deps, regQ2.run);
+          expect(parkedQ2.status).toBe("queued");
+          // Now release A -> `stepCompleteRoutine` computes fork `:f1` for B and launches it IMMEDIATELY!
+          releaseQ1();
+          const doneQ1 = await p1;
+          expect(doneQ1.status).toBe("ok");
+          await waitFor(async () => {
+            const [bRow] = await s1.deps.db
+              .select()
+              .from(routineExecutions)
+              .where(eq(routineExecutions.id, regQ2.run.id));
+            return bRow?.status === "ok";
+          });
+          const [q2ForkWf] = await admin<{ workflow_uuid: string; status: string }[]>`
+            select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regQ2.run.id, 1)}
+          `;
+          expect(q2ForkWf?.workflow_uuid).toBe(routineWorkflowId(regQ2.run.id, 1));
+        } finally {
+          s1.deps.runtime.complete = origCompleteQ;
+        }
+
+        // 10. Workspace-visible manual debate concluding triggers a `debate.concluded` routine from
+        //     `debateWorkflowFn` body (outside `debate_step`) and runs its DBOS workflow to `ok`!
+        const onConcludedRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "On Debate Concluded",
+            prompt: "Summarize concluded debate",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "event", event: "debate.concluded" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const eventDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Event Trigger Debate",
+          goal: "Trigger debate.concluded routine",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, eventDeb.id));
+          const [eRun] = await s1.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.routineId, onConcludedRtn.id));
+          return d?.status === "done" && eRun?.status === "ok";
+        });
+        const [triggeredExec] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.routineId, onConcludedRtn.id));
+        if (!triggeredExec) throw new Error("expected debate.concluded execution");
+        await waitFor(async () => {
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(triggeredExec.id)}
+          `;
+          return wf?.status === "SUCCESS";
+        });
+
         await dbosSrv.stop();
         dbosSrv = null;
 
