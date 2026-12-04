@@ -145,4 +145,30 @@ describe("tokens for outside agents", () => {
     await app.user.click(revoke);
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
   });
+
+  test("withholds the copy command and offers direct revoke when the server grants different scopes than requested", async () => {
+    const server = newServer();
+    server.agentAccess.legacyMcpTokens = true;
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+
+    await app.user.type(within(part).getByLabelText("Name"), "Bases only");
+    await app.user.click(within(part).getByRole("checkbox", { name: "Chat" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Wiki" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Issues" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Bases" }));
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+
+    const title = await within(part).findByText("Token created with different access than requested");
+    const callout = title.closest(".vr-callout") as HTMLElement;
+    expect(callout).not.toBeNull();
+    expect(callout.textContent).toContain("Chat, Wiki, Issues");
+    expect(part.querySelector(".mcp-access__command")).toBeNull();
+    expect(part.textContent).not.toContain("claude mcp add");
+    expect(part.textContent).not.toContain("vanrmcp_");
+
+    await app.user.click(within(callout).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
+    expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
+  });
 });

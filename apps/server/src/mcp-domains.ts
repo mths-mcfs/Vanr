@@ -322,19 +322,26 @@ export async function readBaseMarkdown(
     const note = truncated ? `\n… (${lines.length} of ${allColLines.length} columns shown)` : "";
     return `## Columns\n${lines.join("\n")}${note}`;
   };
-  const reserveForRows = page.rows.length > 0 ? BASE_ROW_RESERVE : 64;
+  const allRowLines = page.rows.map(
+    (r) => `- ${r.id}: ${JSON.stringify(rowValues(table, r, names, linked))}`,
+  );
+  const fullColsSection = formatColsSection(allColLines, false);
+  const fullRowsSection = allRowLines.length
+    ? `## Rows (showing ${allRowLines.length} of ${page.total})\n${allRowLines.join("\n")}`
+    : "## Rows\nNo rows.";
+  const full = [header, fullColsSection, fullRowsSection].filter(Boolean).join("\n\n");
+  if (full.length <= MAX_TEXT) return full;
+
+  const reserveForRows = allRowLines.length > 0 ? BASE_ROW_RESERVE : `\n\n${fullRowsSection}`.length;
   const { columns: colLines, columnsTruncated } = budgetColumns(allColLines, (lines, truncated) => {
     const colsSection = formatColsSection(lines, truncated);
     return [header, colsSection].filter(Boolean).join("\n\n").length <= MAX_TEXT - reserveForRows;
   });
   const colsSection = formatColsSection(colLines, columnsTruncated);
   const prefix = [header, colsSection].filter(Boolean).join("\n\n");
-  if (!page.rows.length) {
-    return cut(`${prefix}\n\n## Rows\nNo rows.`);
+  if (!allRowLines.length) {
+    return cut(`${prefix}\n\n${fullRowsSection}`);
   }
-  const allRowLines = page.rows.map(
-    (r) => `- ${r.id}: ${JSON.stringify(rowValues(table, r, names, linked))}`,
-  );
   const includedRows: string[] = [];
   for (const line of allRowLines) {
     const candidate = `${prefix}\n\n## Rows (showing ${includedRows.length + 1} of ${page.total})\n${[...includedRows, line].join("\n")}`;

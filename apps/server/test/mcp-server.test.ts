@@ -1196,6 +1196,53 @@ describe("the product's MCP server", () => {
     expect(populatedResText).toContain("Alpha item");
   });
 
+  test("200-column base with short names and 1 short row keeps all 200 columns intact under MAX_TEXT", async () => {
+    const t = await team();
+    const base = await ok(call(t.ana, "POST", `${t.w}/bases`, { title: "Compact 200" }), 201);
+    const table = base.tables[0];
+    const extraDefs = Array.from({ length: 199 }, (_, i) => ({
+      id: `c_${String(i + 1).padStart(3, "0")}`,
+      name: `Col ${String(i + 1).padStart(3, "0")}`,
+      type: "text" as const,
+    }));
+    await ok(
+      call(t.ana, "PUT", `${t.w}/bases/${base.id}/tables/${table.id}/schema`, {
+        defs: [...table.defs, ...extraDefs],
+        parentVersion: table.schemaVersion,
+      }),
+    );
+    await ok(
+      call(t.ana, "POST", `${t.w}/bases/${base.id}/tables/${table.id}/rows`, {
+        props: { [table.titlePropId]: "Short row", c_199: "tail value" },
+      }),
+      201,
+    );
+
+    const token = (await newToken(t.ana, t.w, "compact-200", ["bases"])).token;
+
+    const res = await rpc(token, "resources/read", { uri: `vanr://bases/${base.id}` });
+    const resText = res.body.result.contents?.[0]?.text ?? "";
+    expect(resText.length).toBeLessThanOrEqual(20_000);
+    expect(resText).toContain("Total columns: 200");
+    expect(resText).toContain("- Col 001 (text)");
+    expect(resText).toContain("- Col 199 (text)");
+    expect(resText).not.toContain("columns shown");
+    expect(resText).toContain("Short row");
+    expect(resText).toContain("tail value");
+
+    const raw = await text(token, "query_base", { baseId: base.id });
+    expect(raw.length).toBeLessThanOrEqual(20_000);
+    const parsed = JSON.parse(raw) as {
+      columns: { id: string; name: string }[];
+      columnsTruncated?: boolean;
+      rows: { id: string; values: Record<string, string> }[];
+    };
+    expect(parsed.columns).toHaveLength(200);
+    expect(parsed.columnsTruncated).toBeUndefined();
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0]?.values["Col 199"]).toBe("tail value");
+  });
+
   test("oversized Drive uploads return metadata-only even when extracted text is stored", async () => {
     const t = await team();
     const fileId = newId("file");

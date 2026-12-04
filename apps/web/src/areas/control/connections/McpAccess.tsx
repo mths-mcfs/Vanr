@@ -24,6 +24,16 @@ const SCOPE_KEY: Record<McpScope, `mcpToken.scope.${McpScope}`> = {
   calendar: "mcpToken.scope.calendar",
 };
 
+type CreatedBanner =
+  | { kind: "ready"; token: McpTokenCreated }
+  | { kind: "mismatch"; id: string; name: string; scopes: McpScope[] };
+
+function sameScopes(a: readonly McpScope[], b: readonly McpScope[]): boolean {
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every((scope) => right.has(scope));
+}
+
 export function McpAccessSection() {
   const t = useMessages("control");
   const { locale } = useLocale();
@@ -31,16 +41,17 @@ export function McpAccessSection() {
   const { workspaceId } = useRouteParams("settings");
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<McpScope[]>(() => [...DEFAULT_MCP_SCOPES]);
-  const [created, setCreated] = useState<McpTokenCreated | null>(null);
+  const [created, setCreated] = useState<CreatedBanner | null>(null);
   const tokens = useApiQuery("listMcpTokens", { workspaceId });
   const reread = () => [{ method: "listMcpTokens" as const, args: { workspaceId } }];
   const create = useApiMutation("createMcpToken", { ...SECRET, invalidates: reread });
   const revoke = useApiMutation("revokeMcpToken", { invalidates: reread });
   const date = (iso: string) =>
     new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(iso));
-  const command = created
-    ? `claude mcp add --transport http ${SERVER_NAME} ${window.location.origin}/api/mcp \\\n  --header "Authorization: Bearer ${created.token}"`
-    : "";
+  const command =
+    created?.kind === "ready"
+      ? `claude mcp add --transport http ${SERVER_NAME} ${window.location.origin}/api/mcp \\\n  --header "Authorization: Bearer ${created.token.token}"`
+      : "";
 
   const toggleScope = (scope: McpScope, checked: boolean) => {
     setSelected((prev) => {
@@ -54,13 +65,34 @@ export function McpAccessSection() {
   const onCreate = () => {
     const trimmed = name.trim();
     if (!trimmed || selected.length === 0 || create.isPending) return;
+    const requested = [...selected];
     create.mutate(
-      { workspaceId, body: { name: trimmed, scopes: selected } },
+      { workspaceId, body: { name: trimmed, scopes: requested } },
       {
         onSuccess: (token) => {
-          setCreated(token);
+          if (sameScopes(token.scopes, requested)) {
+            setCreated({ kind: "ready", token });
+          } else {
+            setCreated({ kind: "mismatch", id: token.id, name: token.name, scopes: token.scopes });
+          }
           setName("");
           setSelected([...DEFAULT_MCP_SCOPES]);
+        },
+        onError: (error) => outcome.failed(error),
+      },
+    );
+  };
+
+  const revokeToken = (tokenId: string) => {
+    revoke.mutate(
+      { workspaceId, tokenId },
+      {
+        onSuccess: () => {
+          setCreated((current) => {
+            if (!current) return null;
+            const currentId = current.kind === "ready" ? current.token.id : current.id;
+            return currentId === tokenId ? null : current;
+          });
         },
         onError: (error) => outcome.failed(error),
       },
@@ -110,12 +142,35 @@ export function McpAccessSection() {
           </div>
         </fieldset>
       </form>
-      {created && (
+      {created?.kind === "ready" && (
         <Callout tone="warning" title={t("mcpToken.copyNow")}>
           <pre className="mcp-access__command">{command}</pre>
           <div className="approval__actions">
             <Button variant="secondary" size="sm" onClick={() => setCreated(null)}>
               {t("mcpToken.done")}
+            </Button>
+          </div>
+        </Callout>
+      )}
+      {created?.kind === "mismatch" && (
+        <Callout tone="danger" title={t("mcpToken.scopeMismatchTitle")}>
+          <p>
+            {t("mcpToken.scopeMismatchBody", {
+              scopes: created.scopes.map((scope) => t(SCOPE_KEY[scope])).join(", "),
+            })}
+          </p>
+          <div className="approval__actions">
+            <Button
+              variant="danger"
+              size="sm"
+              loading={revoke.isPending && revoke.variables?.tokenId === created.id}
+              disabled={revoke.isPending}
+              onClick={() => revokeToken(created.id)}
+            >
+              {t("mcpToken.revoke")}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => setCreated(null)}>
+              {t("mcpToken.dismiss")}
             </Button>
           </div>
         </Callout>
@@ -152,12 +207,7 @@ export function McpAccessSection() {
                 loading={revoke.isPending && revoke.variables?.tokenId === token.id}
                 disabled={revoke.isPending}
                 aria-label={t("mcpToken.revokeOne", { name: token.name })}
-                onClick={() =>
-                  revoke.mutate(
-                    { workspaceId, tokenId: token.id },
-                    { onError: (error) => outcome.failed(error) },
-                  )
-                }
+                onClick={() => revokeToken(token.id)}
               >
                 {t("mcpToken.revoke")}
               </Button>

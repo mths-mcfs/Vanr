@@ -77,6 +77,8 @@ export class FakeAgentAccess {
   inboxAvailable = true;
   /** The tokens for the product's MCP server, each of one person in one workspace. */
   mcpTokens: (T.McpToken & { workspaceId: string; userId: string })[] = [];
+  /** Simulates an older server that ignores `scopes` and omits `scopes` from MCP token responses. */
+  legacyMcpTokens = false;
 
   constructor(private readonly host: Host) {}
 
@@ -90,6 +92,7 @@ export class FakeAgentAccess {
     this.inboxes = new Map();
     this.inboxAvailable = true;
     this.mcpTokens = [];
+    this.legacyMcpTokens = false;
   }
 
   seed(): void {
@@ -257,7 +260,8 @@ export class FakeAgentAccess {
       workspaceId: _w,
       userId: _u,
       ...token
-    }: (typeof this.mcpTokens)[number]): T.McpToken => token;
+    }: (typeof this.mcpTokens)[number]): T.McpToken =>
+      this.legacyMcpTokens ? ({ ...token, scopes: undefined } as unknown as T.McpToken) : token;
     const mine = (scope: Scope) =>
       this.mcpTokens.filter(
         (each) => each.workspaceId === scope.workspaceId && each.userId === scope.user.id,
@@ -293,7 +297,7 @@ export class FakeAgentAccess {
         const name = text(params.name)?.trim() ?? "";
         if (!name) return fail(400, "invalid_request", "A name is required");
         let scopes: T.McpScope[] = [...DEFAULT_MCP_SCOPES];
-        if (params.scopes !== undefined) {
+        if (!this.legacyMcpTokens && params.scopes !== undefined) {
           if (
             !Array.isArray(params.scopes) ||
             params.scopes.length === 0 ||

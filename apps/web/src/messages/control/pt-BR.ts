@@ -302,6 +302,10 @@ export default {
   "mcpToken.create": "Criar token",
   "mcpToken.copyNow": "Copie agora: o token não aparece de novo.",
   "mcpToken.done": "Já copiei",
+  "mcpToken.scopeMismatchTitle": "Token criado com acesso diferente do pedido",
+  "mcpToken.scopeMismatchBody":
+    "O servidor concedeu {scopes} em vez do que você escolheu, por isso o comando foi ocultado. Revogue este token se não quiser esse acesso.",
+  "mcpToken.dismiss": "Fechar",
   "mcpToken.failed": "Seus tokens não carregaram",
   "mcpToken.empty": "Você ainda não tem tokens.",
   "mcpToken.list": "Seus tokens",
