@@ -11,7 +11,7 @@
 // checked), with a cap on size and time. Of the ICS file only the start and end of each busy time stay, never the
 // title, place or attendees.
 import { createHash, randomBytes } from "node:crypto";
-import type { CalendarFeed, OutsideCalendar } from "@vanr/contract";
+import type { CalendarFeed, OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
@@ -21,6 +21,7 @@ import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, notInArray, 
 import { agentNames } from "./agents";
 import { eventsInRange, expand, timezoneOf } from "./calendar";
 import { skippedRuns } from "./calendar-agenda";
+import { decodeOutsideSource, encodeOutsideSource, fetchCalDavBusy } from "./calendar-caldav";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, HttpError, notFound } from "./http";
@@ -244,6 +245,14 @@ function calendarSealer(deps: AppDeps): Sealer {
 
 type CalendarRow = typeof outsideCalendars.$inferSelect;
 
+function kindOfRow(deps: AppDeps, row: CalendarRow): "caldav" | "ics" {
+  try {
+    return decodeOutsideSource(calendarSealer(deps).open(row.url)).kind;
+  } catch {
+    return "ics";
+  }
+}
+
 async function toOutside(deps: AppDeps, row: CalendarRow): Promise<OutsideCalendar> {
   const [c] = await deps.db
     .select({ n: count() })
@@ -253,6 +262,7 @@ async function toOutside(deps: AppDeps, row: CalendarRow): Promise<OutsideCalend
     id: row.id,
     name: row.name,
     host: row.host,
+    kind: kindOfRow(deps, row),
     fetchedAt: row.fetchedAt?.toISOString() ?? null,
     error: row.error,
     busyCount: c?.n ?? 0,
@@ -288,10 +298,11 @@ export async function outsideCalendarOf(
   return row;
 }
 
-/** `webcal://` is the same address over https. Only http(s), without user and password, off the internal network. */
-async function checkUrl(deps: AppDeps, raw: string): Promise<URL> {
+/** `webcal://` is the same address over https (for ICS). Only http(s), without user and password, off the internal network. */
+async function checkUrl(deps: AppDeps, raw: string, kind: "ics" | "caldav" = "ics"): Promise<URL> {
   const allowPrivate = deps.config.integrations.allowPrivateNetworks;
-  const url = parseServerUrl(raw.trim().replace(/^webcals?:\/\//i, "https://"), allowPrivate);
+  const normalized = kind === "ics" ? raw.trim().replace(/^webcals?:\/\//i, "https://") : raw.trim();
+  const url = parseServerUrl(normalized, allowPrivate);
   await resolveHost(url.hostname, allowPrivate);
   return url;
 }
@@ -299,15 +310,29 @@ async function checkUrl(deps: AppDeps, raw: string): Promise<URL> {
 export async function addOutsideCalendar(
   deps: AppDeps,
   me: WorkspaceMember,
-  input: { name: string; url: string },
+  input: OutsideCalendarInput,
 ): Promise<OutsideCalendar> {
-  const url = await checkUrl(deps, input.url);
+  const kind = input.kind ?? "ics";
+  const url = await checkUrl(deps, input.url, kind);
   const [c] = await deps.db
     .select({ n: count() })
     .from(outsideCalendars)
     .where(and(eq(outsideCalendars.workspaceId, me.workspaceId), eq(outsideCalendars.userId, me.userId)));
   if ((c?.n ?? 0) >= MAX_CALENDARS)
     throw conflict("calendar.outside_limit", `Up to ${MAX_CALENDARS} calendars`, { max: MAX_CALENDARS });
+  const sealed = calendarSealer(deps).seal(
+    encodeOutsideSource(
+      kind === "caldav"
+        ? {
+            v: 1,
+            kind: "caldav",
+            url: url.toString(),
+            ...(input.username !== undefined ? { username: input.username } : {}),
+            ...(input.password !== undefined ? { password: input.password } : {}),
+          }
+        : { v: 1, kind: "ics", url: url.toString() },
+    ),
+  );
   const [row] = await deps.db
     .insert(outsideCalendars)
     .values({
@@ -315,7 +340,7 @@ export async function addOutsideCalendar(
       workspaceId: me.workspaceId,
       userId: me.userId,
       name: input.name,
-      url: calendarSealer(deps).seal(url.toString()),
+      url: sealed,
       host: url.host,
       createdAt: deps.now(),
     })
@@ -390,26 +415,34 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
   let error: string | null = null;
   let busy: { start: Date; end: Date }[] = [];
   try {
-    const url = await checkUrl(deps, calendarSealer(deps).open(row.url));
-    const res = await deps.fetchExternal(url.toString(), {
-      headers: { accept: "text/calendar, text/plain;q=0.5" },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) throw new HttpError(502, "calendar.outside_status", `The calendar answered ${res.status}`);
-    const text = await readCapped(res.body, MAX_BYTES);
-    if (text === null) throw new HttpError(413, "calendar.outside_too_large", "The calendar is too large");
-    // A file cut short would read as "no busy times" and clear the ones kept: it has to end.
-    if (!/BEGIN:VCALENDAR/i.test(text) || !/END:VCALENDAR\s*$/i.test(text))
-      throw new HttpError(422, "calendar.outside_not_ics", "Not an iCalendar file");
+    const source = decodeOutsideSource(calendarSealer(deps).open(row.url));
     const tz = await timezoneOf(deps.db, row.workspaceId, row.userId);
-    busy = busyFromIcs(
-      text,
-      { from: new Date(at.getTime() - 7 * DAY), to: new Date(at.getTime() + OUTSIDE_AHEAD_MS) },
-      { timezone: tz, limit: OUTSIDE_BUSY_MAX + 1 },
-    );
-    // More than are kept would show the rest as free: the old ones stay and the screen says why.
-    if (busy.length > OUTSIDE_BUSY_MAX)
-      throw new HttpError(422, "calendar.outside_too_complex", "The calendar has too many busy times");
+    const range = { from: new Date(at.getTime() - 7 * DAY), to: new Date(at.getTime() + OUTSIDE_AHEAD_MS) };
+    if (source.kind === "caldav") {
+      busy = await fetchCalDavBusy(deps, source, {
+        range,
+        timezone: tz,
+        maxBytes: MAX_BYTES,
+        timeoutMs: FETCH_TIMEOUT_MS,
+        busyMax: OUTSIDE_BUSY_MAX,
+      });
+    } else {
+      const url = await checkUrl(deps, source.url, "ics");
+      const res = await deps.fetchExternal(url.toString(), {
+        headers: { accept: "text/calendar, text/plain;q=0.5" },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new HttpError(502, "calendar.outside_status", `The calendar answered ${res.status}`);
+      const text = await readCapped(res.body, MAX_BYTES);
+      if (text === null) throw new HttpError(413, "calendar.outside_too_large", "The calendar is too large");
+      // A file cut short would read as "no busy times" and clear the ones kept: it has to end.
+      if (!/BEGIN:VCALENDAR/i.test(text) || !/END:VCALENDAR\s*$/i.test(text))
+        throw new HttpError(422, "calendar.outside_not_ics", "Not an iCalendar file");
+      busy = busyFromIcs(text, range, { timezone: tz, limit: OUTSIDE_BUSY_MAX + 1 });
+      // More than are kept would show the rest as free: the old ones stay and the screen says why.
+      if (busy.length > OUTSIDE_BUSY_MAX)
+        throw new HttpError(422, "calendar.outside_too_complex", "The calendar has too many busy times");
+    }
   } catch (err) {
     error =
       err instanceof HttpError
