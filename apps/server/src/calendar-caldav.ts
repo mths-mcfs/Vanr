@@ -9,12 +9,13 @@
 // - Total wall-clock timeout, cumulative byte cap across all XML responses, calendar count cap, busy interval cap and
 //   shared ICS recurrence expansion budget match the incoming ICS limits.
 
+import { isIP } from "node:net";
 import { busyFromIcs, ICS_EXPAND_STEPS } from "@vanr/engine/ics";
 import { XMLParser } from "fast-xml-parser";
 import { z } from "zod";
 import type { AppDeps } from "./context";
 import { HttpError } from "./http";
-import { parseServerUrl, resolveHost } from "./integrations/net";
+import { isPrivateAddress, parseServerUrl } from "./integrations/net";
 import { readCapped } from "./routes/routines";
 
 const MAX_REDIRECTS = 5;
@@ -120,12 +121,22 @@ function textOf(node: unknown): string | null {
 function isOkStatus(status: unknown): boolean {
   const text = textOf(status);
   if (text === null) return true;
-  return /\b2\d\d\b/.test(text);
+  const trimmed = text.trim();
+  return /^HTTP\/\d(?:\.\d)?\s+2\d\d(?:\s|$)/i.test(trimmed) || /^2\d\d(?:\s|$)/.test(trimmed);
+}
+
+interface DavPropStat {
+  ok: boolean;
+  status: string | null;
+  prop: Record<string, unknown> | null;
 }
 
 interface DavResponse {
   href: string | null;
+  ok: boolean;
+  status: string | null;
   props: Record<string, unknown>[];
+  propstats: DavPropStat[];
 }
 
 function parseMultiStatus(xml: string, maxBytes: number): DavResponse[] {
@@ -135,19 +146,33 @@ function parseMultiStatus(xml: string, maxBytes: number): DavResponse[] {
   } catch {
     throw new HttpError(422, "calendar.outside_not_caldav", "Invalid CalDAV XML response");
   }
-  if (!isRecord(doc) || !isRecord(doc.multistatus)) {
+  if (!isRecord(doc) || !Object.hasOwn(doc, "multistatus")) {
+    throw new HttpError(422, "calendar.outside_not_caldav", "Not a CalDAV multistatus response");
+  }
+  const ms = doc.multistatus;
+  if (ms === null || ms === "" || (typeof ms === "string" && !ms.trim())) {
+    return [];
+  }
+  if (!isRecord(ms)) {
     throw new HttpError(422, "calendar.outside_not_caldav", "Not a CalDAV multistatus response");
   }
   const responses: DavResponse[] = [];
-  for (const item of asArray(doc.multistatus.response)) {
+  for (const item of asArray(ms.response)) {
     if (!isRecord(item)) continue;
     const href = textOf(item.href)?.trim() || null;
+    const status = textOf(item.status)?.trim() || null;
+    const ok = isOkStatus(item.status);
     const props: Record<string, unknown>[] = [];
+    const propstats: DavPropStat[] = [];
     for (const ps of asArray(item.propstat)) {
-      if (!isRecord(ps) || !isOkStatus(ps.status)) continue;
-      if (isRecord(ps.prop)) props.push(ps.prop);
+      if (!isRecord(ps)) continue;
+      const psStatus = textOf(ps.status)?.trim() || null;
+      const psOk = isOkStatus(ps.status);
+      const prop = isRecord(ps.prop) ? ps.prop : null;
+      propstats.push({ ok: psOk, status: psStatus, prop });
+      if (ok && psOk && prop) props.push(prop);
     }
-    responses.push({ href, props });
+    responses.push({ href, ok, status, props, propstats });
   }
   return responses;
 }
@@ -278,7 +303,6 @@ export async function fetchCalDavBusy(
   const allowPrivateNetworks = deps.config.integrations.allowPrivateNetworks;
   const allowPlaintext = allowPrivateNetworks;
   const initialUrl = parseServerUrl(source.url, allowPrivateNetworks, allowPlaintext);
-  await resolveHost(initialUrl.hostname, allowPrivateNetworks);
   const initialOrigin = initialUrl.origin;
 
   const authHeader =
@@ -343,12 +367,34 @@ export async function fetchCalDavBusy(
 
       if (res.url) {
         const finalUrl = parseServerUrl(res.url, allowPrivateNetworks, allowPlaintext);
-        if (finalUrl.origin !== initialOrigin) {
-          throw new HttpError(
-            400,
-            "calendar.outside_cross_origin",
-            "CalDAV response resolved to a different origin",
-          );
+        if (res.redirected) {
+          if (finalUrl.origin !== initialOrigin) {
+            throw new HttpError(
+              400,
+              "calendar.outside_cross_origin",
+              "CalDAV response redirected to a different origin",
+            );
+          }
+        } else if (finalUrl.origin !== initialOrigin) {
+          // `guardedFetch` with `allowPrivateNetworks = false` pins hostnames to their resolved public IP
+          // (`pinned()` in integrations/net.ts), so `res.url` carries that IP with the exact same scheme,
+          // port, path, and query. Reject any other origin mismatch.
+          const finalHost = finalUrl.hostname.replace(/^\[|\]$/g, "");
+          const isPinnedIp =
+            !allowPrivateNetworks &&
+            isIP(finalHost) !== 0 &&
+            !isPrivateAddress(finalHost) &&
+            finalUrl.protocol === current.protocol &&
+            finalUrl.port === current.port &&
+            finalUrl.pathname === current.pathname &&
+            finalUrl.search === current.search;
+          if (!isPinnedIp) {
+            throw new HttpError(
+              400,
+              "calendar.outside_cross_origin",
+              "CalDAV response resolved to a different origin",
+            );
+          }
         }
       }
 
@@ -448,8 +494,14 @@ export async function fetchCalDavBusy(
       const key = calUrl.toString();
       if (seen.has(key)) continue;
       seen.add(key);
+      if (calendars.length >= MAX_DISCOVERED_CALENDARS) {
+        throw new HttpError(
+          422,
+          "calendar.outside_too_complex",
+          `The calendar has more than ${MAX_DISCOVERED_CALENDARS} calendars`,
+        );
+      }
       calendars.push(calUrl);
-      if (calendars.length >= MAX_DISCOVERED_CALENDARS) break;
     }
     return calendars;
   }
@@ -463,6 +515,21 @@ export async function fetchCalDavBusy(
     const reportRes = await davRequest(calUrl, "REPORT", "1", queryXml);
     const docs = parseMultiStatus(reportRes.xml, opts.maxBytes);
     for (const r of docs) {
+      if (!r.ok) {
+        throw new HttpError(502, "calendar.outside_status", `The calendar answered ${r.status ?? "error"}`);
+      }
+      for (const ps of r.propstats) {
+        if (
+          !ps.ok &&
+          (!ps.prop || Object.hasOwn(ps.prop, "calendar-data") || !Object.hasOwn(ps.prop, "getetag"))
+        ) {
+          throw new HttpError(
+            502,
+            "calendar.outside_status",
+            `The calendar answered ${ps.status ?? "error"}`,
+          );
+        }
+      }
       for (const prop of r.props) {
         const ics = textOf(prop["calendar-data"])?.trim();
         if (!ics) continue;

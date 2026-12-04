@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarRange, OutsideCalendar } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
-import { decodeOutsideSource, encodeOutsideSource } from "../src/calendar-caldav";
+import { decodeOutsideSource, encodeOutsideSource, fetchCalDavBusy } from "../src/calendar-caldav";
+import type { AppDeps } from "../src/context";
+import { guardedFetch } from "../src/integrations/net";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Called, call, ws } from "./route-calls";
@@ -248,6 +250,93 @@ END:VCALENDAR</cal:calendar-data>
             status: 207,
             headers: { "content-type": "application/xml" },
           });
+        }
+
+        // Non-multistatus XML response (must reject with outside_not_caldav).
+        if (u.pathname === "/dav/not-caldav") {
+          return new Response(`<html><body>Not a CalDAV server</body></html>`, {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+
+        // Calendar count cap tests: /dav/many/20/ (20 VEVENT + 1 VTODO) and /dav/many/21/ (21 VEVENT).
+        const manyMatch = /^\/dav\/many\/(20|21)\/$/.exec(u.pathname);
+        if (manyMatch && req.method === "PROPFIND") {
+          const total = Number(manyMatch[1]);
+          if (req.headers.get("depth") === "0") {
+            return new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>${u.pathname}</d:href>
+    <d:propstat>
+      <d:prop><c:calendar-home-set><d:href>${u.pathname}</d:href></c:calendar-home-set></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`,
+              { status: 207, headers: { "content-type": "application/xml" } },
+            );
+          }
+          const items = Array.from(
+            { length: total },
+            (_, i) => `
+  <d:response>
+    <d:href>/dav/many/cal-${i + 1}/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`,
+          ).join("");
+          const vtodoExtra = `
+  <d:response>
+    <d:href>/dav/many/tasks-only/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`;
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${items}${vtodoExtra}</d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
+        }
+        const manyCalMatch = /^\/dav\/many\/cal-(\d+)\/$/.exec(u.pathname);
+        if (manyCalMatch && req.method === "REPORT") {
+          const idx = Number(manyCalMatch[1]);
+          const day = String(3 + Math.floor((idx - 1) / 4)).padStart(2, "0");
+          const hour = String(8 + ((idx - 1) % 4) * 2).padStart(2, "0");
+          const endHour = String(9 + ((idx - 1) % 4) * 2).padStart(2, "0");
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>${u.pathname}ev.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <c:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:many-${idx}
+DTSTART:202611${day}T${hour}0000Z
+DTEND:202611${day}T${endHour}0000Z
+END:VEVENT
+END:VCALENDAR</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
         }
 
         // Step 1: Discovery root -> current-user-principal (uppercase D: prefix).
@@ -677,4 +766,351 @@ END:VCALENDAR</cal:calendar-data>
     },
     SERVER_TEST_MS,
   );
+
+  test("regression: empty multistatus clears busy times while non-multistatus XML still fails", async () => {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId } = await seedWorkspace(server, ana, "EmptyMultistatus");
+    const w = ws(workspaceId);
+
+    const created = ok<OutsideCalendar>(
+      await call(ana, "POST", `${w}/calendar/outside-calendars`, {
+        name: "Clearable Cal",
+        url: `${caldavUrl}/dav/calendars/alice/work/`,
+        kind: "caldav",
+        username: "alice",
+        password: "s3cr3t-pass!",
+      }),
+      201,
+    );
+    expect(created).toMatchObject({ error: null, busyCount: 3 });
+
+    try {
+      // Self-closing namespaced empty multistatus clears busy times.
+      reportEventsXml = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"/>`;
+      const clearedNs = ok<OutsideCalendar>(
+        await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+      );
+      expect(clearedNs).toMatchObject({ error: null, busyCount: 0 });
+
+      // Restore events, then clear with bare `<multistatus/>` (parsed as `doc.multistatus === ""`).
+      reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
+      expect(
+        ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
+      ).toMatchObject({ error: null, busyCount: 3 });
+
+      reportEventsXml = `<multistatus/>`;
+      const clearedBare = ok<OutsideCalendar>(
+        await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+      );
+      expect(clearedBare).toMatchObject({ error: null, busyCount: 0 });
+    } finally {
+      reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
+    }
+
+    // Non-multistatus XML/HTML still fails with calendar.outside_not_caldav.
+    const badXml = ok<OutsideCalendar>(
+      await call(ana, "POST", `${w}/calendar/outside-calendars`, {
+        name: "Not CalDAV",
+        url: `${caldavUrl}/dav/not-caldav`,
+        kind: "caldav",
+        username: "alice",
+        password: "s3cr3t-pass!",
+      }),
+      201,
+    );
+    expect(badXml).toMatchObject({ error: "calendar.outside_not_caldav", busyCount: 0 });
+  });
+
+  test("regression: MAX_DISCOVERED_CALENDARS accepts 20 eligible collections and rejects 21 as outside_too_complex", async () => {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId } = await seedWorkspace(server, ana, "CapCheck");
+    const w = ws(workspaceId);
+
+    const exactly20 = ok<OutsideCalendar>(
+      await call(ana, "POST", `${w}/calendar/outside-calendars`, {
+        name: "Twenty Cals",
+        url: `${caldavUrl}/dav/many/20/`,
+        kind: "caldav",
+        username: "alice",
+        password: "s3cr3t-pass!",
+      }),
+      201,
+    );
+    expect(exactly20).toMatchObject({ error: null, busyCount: 20 });
+
+    const twentyOne = ok<OutsideCalendar>(
+      await call(ana, "POST", `${w}/calendar/outside-calendars`, {
+        name: "TwentyOne Cals",
+        url: `${caldavUrl}/dav/many/21/`,
+        kind: "caldav",
+        username: "alice",
+        password: "s3cr3t-pass!",
+      }),
+      201,
+    );
+    expect(twentyOne).toMatchObject({ error: "calendar.outside_too_complex", busyCount: 0 });
+  });
+
+  test("regression: HTTP 207 partial REPORT failures fail sync instead of silently skipping events", async () => {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId } = await seedWorkspace(server, ana, "Partial207");
+    const w = ws(workspaceId);
+
+    const created = ok<OutsideCalendar>(
+      await call(ana, "POST", `${w}/calendar/outside-calendars`, {
+        name: "Partial Report Cal",
+        url: `${caldavUrl}/dav/calendars/alice/work/`,
+        kind: "caldav",
+        username: "alice",
+        password: "s3cr3t-pass!",
+      }),
+      201,
+    );
+    expect(created).toMatchObject({ error: null, busyCount: 3 });
+
+    try {
+      // Response-level non-2xx status inside 207 Multi-Status must fail and preserve previous busy times.
+      reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/calendars/alice/work/ev1.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <cal:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:ok-1
+DTSTART:20261103T140000Z
+DTEND:20261103T150000Z
+END:VEVENT
+END:VCALENDAR</cal:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/calendars/alice/work/broken.ics</d:href>
+    <d:status>HTTP/1.1 500 Internal Server Error</d:status>
+  </d:response>
+</d:multistatus>`;
+      const respErr = ok<OutsideCalendar>(
+        await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+      );
+      expect(respErr).toMatchObject({ error: "calendar.outside_status", busyCount: 3 });
+
+      // Propstat-level non-2xx status on calendar-data must also fail and preserve previous busy times.
+      reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/calendars/alice/work/forbidden.ics</d:href>
+    <d:propstat>
+      <d:prop><d:getetag>"e1"</d:getetag></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop><cal:calendar-data/></d:prop>
+      <d:status>HTTP/1.1 403 Forbidden</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`;
+      const propErr = ok<OutsideCalendar>(
+        await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+      );
+      expect(propErr).toMatchObject({ error: "calendar.outside_status", busyCount: 3 });
+
+      // Missing optional getetag (404) alongside 200 calendar-data must still succeed.
+      reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/calendars/alice/work/no-etag.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <cal:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:etagless-1
+DTSTART:20261103T140000Z
+DTEND:20261103T150000Z
+END:VEVENT
+END:VCALENDAR</cal:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop><d:getetag/></d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`;
+      const okMissingEtag = ok<OutsideCalendar>(
+        await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+      );
+      expect(okMissingEtag).toMatchObject({ error: null, busyCount: 1 });
+    } finally {
+      reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
+    }
+  });
+
+  test("regression: real guardedFetch IP pinning (allowPrivate = false) works for hostnames while still blocking foreign origins", async () => {
+    const PUBLIC_IP = "93.184.215.14";
+    const seen: { url: string; host: string | null; method: string; auth: string | null }[] = [];
+
+    const withResponseUrl = (res: Response, url: string, redirected = false) => {
+      Object.defineProperty(res, "url", { value: url });
+      Object.defineProperty(res, "redirected", { value: redirected });
+      return res;
+    };
+
+    const rawFetch = Object.assign(
+      async (input: string | URL | Request, init: RequestInit = {}) => {
+        const urlStr =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init.headers);
+        const method = init.method ?? "GET";
+        seen.push({
+          url: urlStr,
+          host: headers.get("host"),
+          method,
+          auth: headers.get("authorization"),
+        });
+        if (method === "PROPFIND") {
+          return withResponseUrl(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/work/</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`,
+              { status: 207, headers: { "content-type": "application/xml" } },
+            ),
+            urlStr,
+            false,
+          );
+        }
+        return withResponseUrl(
+          new Response(
+            `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/work/ev.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <c:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:pinned-1
+DTSTART:20261103T140000Z
+DTEND:20261103T150000Z
+END:VEVENT
+END:VCALENDAR</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          ),
+          urlStr,
+          false,
+        );
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch;
+
+    const pinnedFetch = guardedFetch(rawFetch, false, async (host) => {
+      expect(host).toBe("cal.example.test");
+      return [PUBLIC_IP];
+    });
+
+    const deps = {
+      config: { integrations: { allowPrivateNetworks: false, allowPlaintext: false } },
+      fetchExternal: pinnedFetch,
+    } as unknown as AppDeps;
+
+    const busy = await fetchCalDavBusy(
+      deps,
+      {
+        v: 1,
+        kind: "caldav",
+        url: "https://cal.example.test/dav/work/",
+        username: "alice",
+        password: "s3cr3t-pass!",
+      },
+      {
+        range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+        timezone: "UTC",
+        maxBytes: 2_000_000,
+        timeoutMs: 15_000,
+        busyMax: 2000,
+      },
+    );
+
+    expect(busy).toEqual([
+      { start: new Date("2026-11-03T14:00:00.000Z"), end: new Date("2026-11-03T15:00:00.000Z") },
+    ]);
+    // Verify guardedFetch really pinned the hostname to PUBLIC_IP and preserved Host + Authorization.
+    expect(seen).toHaveLength(2);
+    expect(
+      seen.every((s) => s.url === `https://${PUBLIC_IP}/dav/work/` && s.host === "cal.example.test"),
+    ).toBe(true);
+    expect(seen.every((s) => s.auth === EXPECTED_AUTH)).toBe(true);
+
+    // A fetchExternal that silently follows a redirect to a foreign origin is still rejected.
+    const foreignRedirectFetch = Object.assign(
+      async () =>
+        withResponseUrl(new Response("<multistatus/>", { status: 207 }), "https://evil.example/dav/", true),
+      { preconnect: () => {} },
+    ) as typeof fetch;
+    await expect(
+      fetchCalDavBusy(
+        { ...deps, fetchExternal: foreignRedirectFetch } as unknown as AppDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "https://cal.example.test/dav/work/",
+          username: "alice",
+          password: "pw",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 15_000,
+          busyMax: 2000,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
+
+    // Even without `redirected = true`, a non-pinned foreign hostname in `res.url` is still rejected.
+    const foreignHostFetch = Object.assign(
+      async () =>
+        withResponseUrl(
+          new Response("<multistatus/>", { status: 207 }),
+          "https://evil.example/dav/work/",
+          false,
+        ),
+      { preconnect: () => {} },
+    ) as typeof fetch;
+    await expect(
+      fetchCalDavBusy(
+        { ...deps, fetchExternal: foreignHostFetch } as unknown as AppDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "https://cal.example.test/dav/work/",
+          username: "alice",
+          password: "pw",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 15_000,
+          busyMax: 2000,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
+  });
 });
