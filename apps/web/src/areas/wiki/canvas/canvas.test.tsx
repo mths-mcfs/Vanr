@@ -1,7 +1,8 @@
 // Tests for JSON Canvas 1.0 (.canvas) parser, URL/path sanitization, color token mapping,
 // viewer-scoped file resolution, coordinate preservation, and Drive attachment preview wiring.
 import { describe, expect, test } from "bun:test";
-import { screen } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
+import { QUERY_RETRIES } from "@vanr/client/react";
 import type { File as DriveFile, WikiAttachment, WikiPageSummary } from "@vanr/contract";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { buildCanvasGraph } from "./CanvasView.tsx";
@@ -210,6 +211,59 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
       status: "file",
       fileId: "fil_dup",
       title: "diagram.png",
+    });
+  });
+
+  test("an exact inaccessible attachment blocks fallback to a same-basename public attachment or Drive file", () => {
+    const res: CanvasWorkspaceResources = {
+      pages: [],
+      attachments: [
+        { path: "report.pdf", fileId: "fil_secret_root", contentType: "application/pdf" },
+        { path: "public/report.pdf", fileId: "fil_public_nested", contentType: "application/pdf" },
+        { path: "public/only-nested.pdf", fileId: "fil_only_nested", contentType: "application/pdf" },
+      ],
+      files: [
+        {
+          id: "fil_public_nested",
+          channelId: null,
+          createdAt: "2026-11-10T00:00:00Z",
+          createdBy: { id: "usr_ana", type: "person" },
+          deletable: true,
+          kind: "file",
+          threadId: null,
+          title: "report.pdf",
+          updatedAt: "2026-11-10T00:00:00Z",
+          updatedBy: { id: "usr_ana", type: "person" },
+          version: 1,
+        },
+        {
+          id: "fil_only_nested",
+          channelId: null,
+          createdAt: "2026-11-10T00:00:00Z",
+          createdBy: { id: "usr_ana", type: "person" },
+          deletable: true,
+          kind: "file",
+          threadId: null,
+          title: "only-nested.pdf",
+          updatedAt: "2026-11-10T00:00:00Z",
+          updatedBy: { id: "usr_ana", type: "person" },
+          version: 1,
+        },
+      ],
+    };
+    // Exact attachment `report.pdf` is inaccessible -> MUST return unavailable, never `public/report.pdf`!
+    expect(resolveCanvasFileNode("report.pdf", res)).toEqual({ status: "unavailable" });
+    // Explicit path to the accessible file still works.
+    expect(resolveCanvasFileNode("public/report.pdf", res)).toEqual({
+      status: "file",
+      fileId: "fil_public_nested",
+      title: "report.pdf",
+    });
+    // When no exact match exists, unique unqualified basename fallback still works.
+    expect(resolveCanvasFileNode("only-nested.pdf", res)).toEqual({
+      status: "file",
+      fileId: "fil_only_nested",
+      title: "only-nested.pdf",
     });
   });
 
@@ -431,5 +485,79 @@ describe("Drive attachment preview renders .canvas files with CanvasView", () =>
 
     await screen.findByRole("dialog", { name: "huge.canvas" });
     expect(server.calls.some((call) => call.method === "getFileBlob")).toBe(true);
+  });
+
+  test("ignores stale cached pages and files when a refetch fails after access loss", async () => {
+    const server = newServer();
+    const wikiPage = server.wiki.pages[0];
+    expect(wikiPage).toBeDefined();
+    const pageTitle = wikiPage?.title ?? "Handbook";
+    const canvasJson = JSON.stringify({
+      nodes: [
+        { id: "n_page", type: "file", file: `${pageTitle}.md`, x: 40, y: 40, width: 220, height: 120 },
+        { id: "n_file", type: "file", file: "field-notes.txt", x: 320, y: 40, width: 220, height: 120 },
+      ],
+      edges: [],
+    });
+    server.files.files.push({
+      id: "fil_canvas_stale",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "stale-check.canvas",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: "wiki import",
+          content: {
+            kind: "file",
+            name: "stale-check.canvas",
+            size: canvasJson.length,
+            contentType: "application/json",
+            detectedType: "text/plain",
+            text: canvasJson,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_canvas_stale",
+      signedInAs: "usr_ana",
+      server,
+    });
+
+    const region = await screen.findByRole("region", { name: "Canvas preview: stale-check.canvas" });
+    await waitFor(() => {
+      expect(region.textContent).toContain(pageTitle);
+      expect(region.textContent).toContain("field-notes.txt");
+    });
+
+    // Simulate access loss on refetch: both queries error while keeping stale cached data in TanStack Query.
+    server.force("listWikiPages", { kind: "error", status: 403, code: "forbidden" }, 1 + QUERY_RETRIES);
+    server.force("listFiles", { kind: "error", status: 403, code: "forbidden" }, 1 + QUERY_RETRIES);
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries({
+        predicate: (query) =>
+          query.queryKey.includes("listWikiPages") || query.queryKey.includes("listFiles"),
+      });
+    });
+
+    await waitFor(() => {
+      expect(region.textContent).not.toContain(pageTitle);
+      expect(region.textContent).not.toContain("field-notes.txt");
+      expect(region.textContent).toContain("Unavailable file");
+    });
   });
 });

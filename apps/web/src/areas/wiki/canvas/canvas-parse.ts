@@ -173,23 +173,39 @@ export type ResolvedCanvasFile =
   | { status: "file"; fileId: string; title: string }
   | { status: "unavailable" };
 
-/** Finds the attachment entry matching a normalized canvas file path (strict full path when `/` is present, unique basename otherwise). */
+type AttachmentMatchResult =
+  | { status: "match"; attachment: WikiAttachment }
+  | { status: "blocked" }
+  | { status: "none" };
+
+/**
+ * Finds the attachment entry matching a normalized canvas file path.
+ * Checks for an exact path match across ALL attachments before filtering by `allowed`: if an exact
+ * match exists but is not allowed, returns `"blocked"` so basename/title fallbacks never substitute
+ * a different file. Unique basename fallback applies strictly when no exact match exists and the
+ * reference has no directory segment.
+ */
 function matchAttachment(
   normalized: string,
   attachments: readonly WikiAttachment[],
   allowed?: ReadonlySet<string>,
-): WikiAttachment | undefined {
+): AttachmentMatchResult {
   const lower = normalized.toLowerCase();
-  const eligible = allowed === undefined ? attachments : attachments.filter((att) => allowed.has(att.fileId));
-  const exact = eligible.find((att) => att.path.toLowerCase() === lower);
-  if (exact !== undefined) return exact;
+  const exactAll = attachments.find((att) => att.path.toLowerCase() === lower);
+  if (exactAll !== undefined) {
+    if (allowed !== undefined && !allowed.has(exactAll.fileId)) return { status: "blocked" };
+    return { status: "match", attachment: exactAll };
+  }
   // Only unqualified references (no directory segment) may fall back to a unique basename match.
-  if (normalized.includes("/")) return undefined;
+  if (normalized.includes("/")) return { status: "none" };
+  const eligible = allowed === undefined ? attachments : attachments.filter((att) => allowed.has(att.fileId));
   const baseMatches = eligible.filter((att) => {
     const attBase = (att.path.split("/").pop() ?? att.path).toLowerCase();
     return attBase === lower;
   });
-  return baseMatches.length === 1 ? baseMatches[0] : undefined;
+  return baseMatches.length === 1 && baseMatches[0] !== undefined
+    ? { status: "match", attachment: baseMatches[0] }
+    : { status: "none" };
 }
 
 /**
@@ -228,8 +244,12 @@ export function resolveCanvasFileNode(
   const accessibleIds = new Set(accessibleFiles.keys());
   const attachmentMatch = matchAttachment(normalized, resources.attachments, accessibleIds);
 
-  if (attachmentMatch !== undefined) {
-    const file = accessibleFiles.get(attachmentMatch.fileId);
+  if (attachmentMatch.status === "blocked") {
+    return { status: "unavailable" };
+  }
+
+  if (attachmentMatch.status === "match") {
+    const file = accessibleFiles.get(attachmentMatch.attachment.fileId);
     if (file !== undefined) {
       return { status: "file", fileId: file.id, title: file.title };
     }
@@ -264,9 +284,15 @@ export function missingCanvasAttachmentFileIds(
     const normalized = normalizeCanvasFilePath(node.file);
     if (normalized === null) continue;
     const matched = matchAttachment(normalized, attachments);
-    if (matched === undefined || knownFileIds.has(matched.fileId) || seen.has(matched.fileId)) continue;
-    seen.add(matched.fileId);
-    missing.push(matched.fileId);
+    if (
+      matched.status !== "match" ||
+      knownFileIds.has(matched.attachment.fileId) ||
+      seen.has(matched.attachment.fileId)
+    ) {
+      continue;
+    }
+    seen.add(matched.attachment.fileId);
+    missing.push(matched.attachment.fileId);
     if (missing.length >= limit) break;
   }
   return missing;

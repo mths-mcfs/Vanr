@@ -4,7 +4,7 @@
 // files with a neutral placeholder that never leaks restricted titles.
 import { useQueries } from "@tanstack/react-query";
 import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { File as DriveFile } from "@vanr/contract";
+import type { File as DriveFile, WikiAttachment, WikiPageSummary } from "@vanr/contract";
 import { Callout } from "@vanr/ui";
 import { useMemo } from "react";
 import { useGo } from "../../../app/navigation.tsx";
@@ -186,6 +186,10 @@ export function buildCanvasGraph(input: {
   return { nodes, edges };
 }
 
+const EMPTY_PAGES: readonly WikiPageSummary[] = [];
+const EMPTY_ATTACHMENTS: readonly WikiAttachment[] = [];
+const EMPTY_FILES: readonly DriveFile[] = [];
+
 export default function CanvasView({
   workspaceId,
   raw,
@@ -204,13 +208,26 @@ export default function CanvasView({
   const attachments = useApiQuery("listWikiAttachments", { workspaceId }, { enabled: parsed.ok });
   const files = useApiQuery("listFiles", { workspaceId }, { enabled: parsed.ok });
 
+  // Ignore cached data whenever a query errors so a viewer who lost access never sees stale titles.
+  const accessiblePages = pages.isError ? EMPTY_PAGES : (pages.data ?? EMPTY_PAGES);
+  const liveAttachments = attachments.isError ? EMPTY_ATTACHMENTS : (attachments.data ?? EMPTY_ATTACHMENTS);
+  const listedFiles = files.isError ? EMPTY_FILES : (files.data ?? EMPTY_FILES);
+
   // When listFiles (capped at 500 items) omits an attachment referenced by this canvas, verify
   // viewer access per referenced fileId via authorized getFile (403/404 stays unavailable).
   const missingIds = useMemo(() => {
-    if (!parsed.ok || files.data === undefined || attachments.data === undefined) return [];
+    if (
+      !parsed.ok ||
+      files.isError ||
+      attachments.isError ||
+      files.data === undefined ||
+      attachments.data === undefined
+    ) {
+      return [];
+    }
     const knownIds = new Set(files.data.map((file) => file.id));
     return missingCanvasAttachmentFileIds(parsed.canvas, attachments.data, knownIds);
-  }, [parsed, files.data, attachments.data]);
+  }, [parsed, files.isError, files.data, attachments.isError, attachments.data]);
 
   const extraFiles = useQueries({
     queries: missingIds.map((fileId) => ({
@@ -220,11 +237,12 @@ export default function CanvasView({
       retry: false,
       staleTime: 60_000,
     })),
-    combine: (results) => results.flatMap((result) => (result.data !== undefined ? [result.data] : [])),
+    combine: (results) =>
+      results.flatMap((result) => (!result.isError && result.data !== undefined ? [result.data] : [])),
   });
 
   const resolvedFiles = useMemo(() => {
-    const merged: DriveFile[] = [...(files.data ?? [])];
+    const merged: DriveFile[] = [...listedFiles];
     const seen = new Set(merged.map((file) => file.id));
     for (const file of extraFiles) {
       if (!seen.has(file.id)) {
@@ -233,15 +251,15 @@ export default function CanvasView({
       }
     }
     return merged;
-  }, [files.data, extraFiles]);
+  }, [listedFiles, extraFiles]);
 
   const graph = useMemo(() => {
     if (!parsed.ok) return null;
     return buildCanvasGraph({
       canvas: parsed.canvas,
       resources: {
-        pages: pages.data ?? [],
-        attachments: attachments.data ?? [],
+        pages: accessiblePages,
+        attachments: liveAttachments,
         files: resolvedFiles,
       },
       labels: {
@@ -259,7 +277,7 @@ export default function CanvasView({
       onOpenPage: (slug) => void go("wikiPage", { workspaceId, pageId: slug }),
       onOpenFile: (fileId) => void go("files", { workspaceId }, { search: { file: fileId } }),
     });
-  }, [parsed, pages.data, attachments.data, resolvedFiles, t, go, workspaceId]);
+  }, [parsed, accessiblePages, liveAttachments, resolvedFiles, t, go, workspaceId]);
 
   if (!parsed.ok || graph === null) {
     return (
