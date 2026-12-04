@@ -292,9 +292,23 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     // Computed WCAG contrast across light/dark + all 4 accents with data-grain="off".
     await assertGraphContrastAndMotion(page);
 
-    // Click resolved file node to inspect and navigate to the wiki page.
-    await handbookCard.click();
+    // Keyboard inspection inside Drive Preview dialog: Enter opens inspector, first Escape closes
+    // only the inspector (keeping Preview open), and second Escape closes the Preview dialog.
+    const handbookNode = canvasRegion.locator(".react-flow__node").filter({ hasText: "Handbook" });
+    await handbookNode.focus();
+    await page.keyboard.press("Enter");
     const inspector = preview.getByRole("complementary", { name: t("work", "graph.inspector") });
+    await expect(inspector).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(inspector).toHaveCount(0);
+    await expect(preview).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(preview).toHaveCount(0);
+
+    // Re-open preview, inspect resolved file node, and navigate to the wiki page.
+    await filesList.getByRole("button", { name: "architecture.canvas" }).click();
+    await expect(preview).toBeVisible();
+    await handbookCard.click();
     await expect(inspector).toBeVisible();
     await inspector.getByRole("button", { name: t("work", "canvas.file.openPage") }).click();
     await expect(page).toHaveURL(/\/wiki\/handbook/);
@@ -358,7 +372,11 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await expect(decisionNode).toBeVisible();
     await assertGraphContrastAndMotion(page);
     await decisionNode.click();
-    await expect(page.getByRole("complementary", { name: t("work", "graph.inspector") })).toBeVisible();
+    const asgInspector = page.getByRole("complementary", { name: t("work", "graph.inspector") });
+    await expect(asgInspector).toBeVisible();
+    await asgInspector.getByRole("button", { name: t("work", "graph.inspector.close") }).focus();
+    await page.keyboard.press("Escape");
+    await expect(asgInspector).toHaveCount(0);
     await asgToggle.getByRole("button", { name: t("work", "view.list") }).click();
     await expect(page.getByRole("region", { name: t("work", "asg.panel") })).toBeVisible();
 

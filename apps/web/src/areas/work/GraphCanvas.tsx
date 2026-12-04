@@ -20,7 +20,7 @@ import {
 import "@xyflow/react/dist/base.css";
 import { AgentSigil, Avatar, Button, Chip } from "@vanr/ui";
 import { ExternalLink, Maximize2, Minus, Plus, X } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import "../../styles/work.css";
 
@@ -390,6 +390,7 @@ function GraphCanvasInner({
 }: GraphCanvasProps) {
   const t = useMessages("work");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const graphRef = useRef<HTMLDivElement>(null);
 
   const flowNodes = useMemo(
     () => (layout === "preserved" ? layoutPreserved(nodes) : layoutWithDagre(nodes, edges, direction)),
@@ -402,15 +403,39 @@ function GraphCanvasInner({
     [nodes, selectedId],
   );
 
+  // Intercept Escape in window capture phase while the inspector is open so it closes the inspector
+  // before reaching document-level capture listeners (e.g. Radix Dialog in Drive Preview).
+  useEffect(() => {
+    if (selectedNode === null) return;
+    const container = graphRef.current;
+    if (container === null) return;
+    const view = container.ownerDocument.defaultView ?? window;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const target = event.target instanceof Element ? event.target : container.ownerDocument.activeElement;
+      if (target === null || !container.contains(target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const active = container.ownerDocument.activeElement;
+      if (active instanceof Element && active.closest(".work-graph__inspector") !== null) {
+        for (const el of container.querySelectorAll<HTMLElement>(".react-flow__node[data-id]")) {
+          if (el.dataset.id === selectedNode.id) {
+            el.focus();
+            break;
+          }
+        }
+      }
+      setSelectedId(null);
+    };
+    view.addEventListener("keydown", onEscape, { capture: true });
+    return () => view.removeEventListener("keydown", onEscape, { capture: true });
+  }, [selectedNode]);
+
   const handleNodeClick = useCallback((_: React.MouseEvent, node: Node<GraphCardNodeData>) => {
     setSelectedId(node.id);
   }, []);
 
   const handleFlowKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      setSelectedId(null);
-      return;
-    }
     if (event.key !== "Enter" && event.key !== " ") return;
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest("button, a, input, textarea, select") !== null) return;
@@ -427,7 +452,11 @@ function GraphCanvasInner({
   }
 
   return (
-    <div className={className ? `work-graph ${className}` : "work-graph"} data-testid="graph-canvas">
+    <div
+      ref={graphRef}
+      className={className ? `work-graph ${className}` : "work-graph"}
+      data-testid="graph-canvas"
+    >
       <section className="work-graph__frame" aria-label={ariaLabel} data-grain="off">
         <ReactFlow
           nodes={flowNodes}

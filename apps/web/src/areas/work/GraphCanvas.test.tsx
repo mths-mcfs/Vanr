@@ -780,17 +780,41 @@ describe("List/Graph screen toggles", () => {
     await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
     const graphRegion = await screen.findByRole("region", { name: "Assignment graph" });
 
-    // S3: focusing a node and pressing Enter or Space opens the inspector.
+    // S3: Enter/Space opens inspector; Escape from inside inspector or node closes it without
+    // reaching document-level Escape listeners (e.g. Radix Dialog) and restores node focus.
     const node = graphRegion.querySelector<HTMLElement>(".react-flow__node[data-id]");
     expect(node).not.toBeNull();
-    node?.focus();
-    await app.user.keyboard("{Enter}");
-    expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
-    await app.user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Selected node" })).toBeNull());
-    node?.focus();
-    await app.user.keyboard(" ");
-    expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
+    let docEscapes = 0;
+    const onDocEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") docEscapes++;
+    };
+    document.addEventListener("keydown", onDocEscape, { capture: true });
+    document.addEventListener("keydown", onDocEscape);
+    try {
+      node?.focus();
+      await app.user.keyboard("{Enter}");
+      const inspector = await screen.findByRole("complementary", { name: "Selected node" });
+      within(inspector).getByRole("button", { name: "Close details" }).focus();
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("complementary", { name: "Selected node" })).toBeNull());
+      expect(document.activeElement).toBe(node);
+      expect(docEscapes).toBe(0);
+
+      // Once closed, a subsequent Escape propagates normally to document listeners.
+      await app.user.keyboard("{Escape}");
+      expect(docEscapes).toBe(2);
+
+      // Space re-opens inspector and Escape from the node closes it while stopping propagation.
+      node?.focus();
+      await app.user.keyboard(" ");
+      expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("complementary", { name: "Selected node" })).toBeNull());
+      expect(docEscapes).toBe(2);
+    } finally {
+      document.removeEventListener("keydown", onDocEscape, { capture: true });
+      document.removeEventListener("keydown", onDocEscape);
+    }
 
     // S2: switching back to List keeps the unsaved Settings minutes value intact.
     await app.user.click(within(mode).getByRole("button", { name: "List" }));
