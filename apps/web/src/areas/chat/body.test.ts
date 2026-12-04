@@ -150,19 +150,32 @@ describe("a message's text", () => {
     ]);
   });
 
-  test("parses GFM task lists separately from regular bullet lists", () => {
+  test("keeps plain items and task items inside the same ordered or unordered list block", () => {
     const md = "- plain\n- [ ] open task\n- [x] done task\n* [X] uppercase done";
     expect(blocksOf(md)).toEqual([
-      { kind: "list", ordered: false, items: ["plain"] },
       {
         kind: "taskList",
         items: [
+          { text: "plain" },
           { checked: false, text: "open task" },
           { checked: true, text: "done task" },
           { checked: true, text: "uppercase done" },
         ],
       },
     ]);
+    const mixedOrdered = "1. Preparar\n2. [x] Publicar\n3. Conferir";
+    expect(blocksOf(mixedOrdered)).toEqual([
+      {
+        kind: "taskList",
+        ordered: true,
+        items: [{ text: "Preparar" }, { checked: true, text: "Publicar" }, { text: "Conferir" }],
+      },
+    ]);
+    const { container } = render(createElement(MessageBody, { text: mixedOrdered, mention }));
+    const ols = container.querySelectorAll("ol");
+    expect(ols).toHaveLength(1);
+    expect(ols[0]?.querySelectorAll("li")).toHaveLength(3);
+    expect(ols[0]?.querySelectorAll("input[type='checkbox']")).toHaveLength(1);
   });
 
   test("nested marks end where they should, however many there are", () => {

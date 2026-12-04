@@ -104,9 +104,12 @@ describe("CodeBlock", () => {
       "@@ -1 +1 @@",
       "--- old comment",
       "+++current",
-      "diff --git a/next b/next",
       "--- a/next",
       "+++ b/next",
+      "@@ -1,2 +1,2 @@",
+      " keep",
+      "--- removed",
+      "+++added",
     ].join("\n");
     expect(classifyDiffLines(repeated).map((entry) => entry.kind)).toEqual([
       "meta",
@@ -116,7 +119,10 @@ describe("CodeBlock", () => {
       "add",
       "meta",
       "meta",
-      "meta",
+      "hunk",
+      "context",
+      "del",
+      "add",
     ]);
   });
 
@@ -310,19 +316,41 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     }
   });
 
-  test("wheel-up within NEAR_END_PX stays detached when the scroll event fires", () => {
+  test("wheel-up within NEAR_END_PX stays detached, while elastic overscroll bounce stays attached", () => {
     const s = setupScroller();
     try {
       scrollToEnd(s.box);
       expect(s.hook.result.current.atEnd.current).toBe(true);
 
+      // Simulate WebKit/Safari elastic overscroll past maxTop (800 -> 825 -> 800): must stay attached.
+      Object.defineProperty(s.box, "scrollTop", {
+        get: () => bounceTop,
+        set: (v: number) => {
+          bounceTop = v;
+        },
+        configurable: true,
+      });
+      let bounceTop = 825;
+      act(() => {
+        s.hook.result.current.onScroll({ currentTarget: s.box } as never);
+      });
+      bounceTop = 800;
+      act(() => {
+        s.hook.result.current.onScroll({ currentTarget: s.box } as never);
+      });
+      expect(s.hook.result.current.atEnd.current).toBe(true);
+
+      // Genuine 20px upward wheel within NEAR_END_PX detaches immediately.
       s.box.dispatchEvent(new WheelEvent("wheel", { deltaY: -20 }));
-      s.scrollTo(780);
+      bounceTop = 780;
+      act(() => {
+        s.hook.result.current.onScroll({ currentTarget: s.box } as never);
+      });
       expect(s.hook.result.current.atEnd.current).toBe(false);
 
       s.setScrollHeight(1300);
       s.fireResize();
-      expect(s.getScrollTop()).toBe(780);
+      expect(bounceTop).toBe(780);
     } finally {
       s.cleanupObserver();
     }

@@ -132,15 +132,17 @@ export function useFollowEnd(loaded: boolean) {
     (event: UIEvent<HTMLElement>) => {
       if (!loaded) return;
       const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+      const maxTop = Math.max(0, scrollHeight - clientHeight);
+      const clampedTop = Math.min(Math.max(0, scrollTop), maxTop);
       if (prepending.current) {
-        lastTop.current = scrollTop;
+        lastTop.current = clampedTop;
         return;
       }
-      // Upward movement detaches even inside NEAR_END_PX; only scrolling down near the end (or already at bottom) reattaches.
-      const below = scrollHeight - scrollTop - clientHeight;
-      if (scrollTop < lastTop.current) atEnd.current = false;
-      else if (below < NEAR_END_PX && (scrollTop > lastTop.current || below <= 1)) atEnd.current = true;
-      lastTop.current = scrollTop;
+      // Upward movement detaches even inside NEAR_END_PX; clamping ignores elastic overscroll bounce at the end.
+      const below = maxTop - clampedTop;
+      if (clampedTop < lastTop.current) atEnd.current = false;
+      else if (below < NEAR_END_PX && (clampedTop > lastTop.current || below <= 1)) atEnd.current = true;
+      lastTop.current = clampedTop;
     },
     [loaded],
   );

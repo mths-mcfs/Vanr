@@ -7,7 +7,7 @@ import { CodeBlock, type CodeBlockLabels } from "./CodeBlock.tsx";
 
 export type TableAlign = "left" | "center" | "right" | null;
 
-export type TaskItem = { checked: boolean; text: string };
+export type TaskItem = { checked?: boolean; text: string };
 
 export type Block =
   | { kind: "paragraph"; lines: string[] }
@@ -224,29 +224,27 @@ export function blocksOf(text: string): Block[] {
     else if (BULLET.test(line) || NUMBERED.test(line)) {
       const ordered = !BULLET.test(line);
       const pattern = ordered ? NUMBERED : BULLET;
-      const firstBody = pattern.exec(line)?.[1] ?? "";
-      if (TASK_MARK.test(firstBody)) {
-        const items: TaskItem[] = [];
-        while (i < lines.length) {
-          const itemMatch = pattern.exec(lines[i] ?? "");
-          if (itemMatch === null) break;
-          const taskMatch = TASK_MARK.exec(itemMatch[1] ?? "");
-          if (taskMatch === null) break;
-          items.push({ checked: (taskMatch[1] ?? " ").toLowerCase() === "x", text: taskMatch[2] ?? "" });
-          i += 1;
+      const parsed: TaskItem[] = [];
+      let hasTask = false;
+      while (i < lines.length) {
+        const itemMatch = pattern.exec(lines[i] ?? "");
+        if (itemMatch === null) break;
+        const body = itemMatch[1] ?? "";
+        const taskMatch = TASK_MARK.exec(body);
+        if (taskMatch !== null) {
+          hasTask = true;
+          parsed.push({ checked: (taskMatch[1] ?? " ").toLowerCase() === "x", text: taskMatch[2] ?? "" });
+        } else {
+          parsed.push({ text: body });
         }
-        blocks.push(ordered ? { kind: "taskList", ordered: true, items } : { kind: "taskList", items });
+        i += 1;
+      }
+      if (hasTask) {
+        blocks.push(
+          ordered ? { kind: "taskList", ordered: true, items: parsed } : { kind: "taskList", items: parsed },
+        );
       } else {
-        const items: string[] = [];
-        while (i < lines.length) {
-          const itemMatch = pattern.exec(lines[i] ?? "");
-          if (itemMatch === null) break;
-          const body = itemMatch[1] ?? "";
-          if (TASK_MARK.test(body)) break;
-          items.push(body);
-          i += 1;
-        }
-        blocks.push({ kind: "list", ordered, items });
+        blocks.push({ kind: "list", ordered, items: parsed.map((item) => item.text) });
       }
     } else {
       const taken: string[] = [];
@@ -426,22 +424,27 @@ function blockElement(block: Block, mention: MentionLookup, codeLabels?: CodeBlo
       const List = block.ordered ? "ol" : "ul";
       return (
         <List className={block.ordered ? "chat-tasks chat-tasks--ordered" : "chat-tasks"}>
-          {block.items.map((item, at) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: the task items of a message never move.
-            <li key={at} className="chat-task" data-checked={item.checked || undefined}>
-              <span className="chat-task__row">
-                <input
-                  type="checkbox"
-                  className="chat-task__box"
-                  checked={item.checked}
-                  disabled
-                  readOnly
-                  aria-label={item.text}
-                />
-                <span className="chat-task__text">{renderInline(inlineOf(item.text), mention)}</span>
-              </span>
-            </li>
-          ))}
+          {block.items.map((item, at) =>
+            item.checked === undefined ? (
+              // biome-ignore lint/suspicious/noArrayIndexKey: the items of a message never move.
+              <li key={at}>{renderInline(inlineOf(item.text), mention)}</li>
+            ) : (
+              // biome-ignore lint/suspicious/noArrayIndexKey: the task items of a message never move.
+              <li key={at} className="chat-task" data-checked={item.checked || undefined}>
+                <span className="chat-task__row">
+                  <input
+                    type="checkbox"
+                    className="chat-task__box"
+                    checked={item.checked}
+                    disabled
+                    readOnly
+                    aria-label={item.text}
+                  />
+                  <span className="chat-task__text">{renderInline(inlineOf(item.text), mention)}</span>
+                </span>
+              </li>
+            ),
+          )}
         </List>
       );
     }

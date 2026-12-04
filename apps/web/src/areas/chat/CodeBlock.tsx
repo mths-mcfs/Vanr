@@ -50,19 +50,44 @@ export function classifyDiffLine(line: string, inHunk = false): DiffLineKind {
   return "context";
 }
 
-/** Classifies all lines of a unified diff, tracking hunk boundaries so `---`/`+++` inside hunks are del/add. */
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+/** Classifies all lines of a unified diff, tracking hunk line counts so multi-file headers stay `meta`. */
 export function classifyDiffLines(code: string): { line: string; kind: DiffLineKind }[] {
+  let oldLeft = 0;
+  let newLeft = 0;
   let inHunk = false;
   return code.split("\n").map((line) => {
     if (line.startsWith("diff --git ")) {
       inHunk = false;
+      oldLeft = 0;
+      newLeft = 0;
       return { line, kind: "meta" };
     }
     if (line.startsWith("@@")) {
-      inHunk = true;
+      const match = HUNK_HEADER.exec(line);
+      if (match !== null) {
+        oldLeft = match[2] === undefined ? 1 : Number(match[2]);
+        newLeft = match[4] === undefined ? 1 : Number(match[4]);
+        inHunk = oldLeft > 0 || newLeft > 0;
+      } else {
+        oldLeft = Number.POSITIVE_INFINITY;
+        newLeft = Number.POSITIVE_INFINITY;
+        inHunk = true;
+      }
       return { line, kind: "hunk" };
     }
-    return { line, kind: classifyDiffLine(line, inHunk) };
+    const kind = classifyDiffLine(line, inHunk);
+    if (inHunk && !line.startsWith("\\ ")) {
+      if (kind === "del") oldLeft = Math.max(0, oldLeft - 1);
+      else if (kind === "add") newLeft = Math.max(0, newLeft - 1);
+      else {
+        oldLeft = Math.max(0, oldLeft - 1);
+        newLeft = Math.max(0, newLeft - 1);
+      }
+      if (oldLeft === 0 && newLeft === 0) inHunk = false;
+    }
+    return { line, kind };
   });
 }
 
