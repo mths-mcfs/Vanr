@@ -4,28 +4,54 @@ import { costUsd } from "../usage";
 import { PRICES } from "./prices";
 import type { ModelProvider, Usage } from "./types";
 
-interface CatalogModel {
+export interface CatalogModel {
   id: string;
   label: string;
   /** The credential that runs it. */
   provider: CredentialProvider;
+  /** Maximum input + output context window in tokens. */
+  contextWindow: number;
   recommended?: boolean;
 }
 
+/** Safe fallback context window when a model id is not in the static catalog. */
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+
 export const MODELS: readonly CatalogModel[] = [
-  { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", provider: "anthropic", recommended: true },
-  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic" },
-  { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic" },
-  { id: "gpt-6-luna", label: "GPT-6 Luna", provider: "openai" },
-  { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", provider: "openai" },
-  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", provider: "openai" },
-  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", provider: "google" },
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", provider: "google" },
-  { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "google" },
-  { id: "openai/gpt-6-luna", label: "GPT-6 Luna (OpenRouter)", provider: "openrouter" },
-  { id: "openai/gpt-6.1-sol", label: "GPT-6.1 Sol (OpenRouter)", provider: "openrouter" },
-  { id: "x-ai/grok-4.7", label: "Grok 4.7 (OpenRouter)", provider: "openrouter" },
-  { id: "z-ai/glm-5.3-flash", label: "GLM 5.3 Flash (OpenRouter)", provider: "openrouter" },
+  {
+    id: "claude-haiku-5-5",
+    label: "Claude Haiku 5.5",
+    provider: "anthropic",
+    contextWindow: 200_000,
+    recommended: true,
+  },
+  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic", contextWindow: 200_000 },
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic", contextWindow: 200_000 },
+  { id: "gpt-6-luna", label: "GPT-6 Luna", provider: "openai", contextWindow: 200_000 },
+  { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", provider: "openai", contextWindow: 400_000 },
+  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", provider: "openai", contextWindow: 400_000 },
+  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", provider: "google", contextWindow: 1_000_000 },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", provider: "google", contextWindow: 1_000_000 },
+  { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "google", contextWindow: 1_000_000 },
+  {
+    id: "openai/gpt-6-luna",
+    label: "GPT-6 Luna (OpenRouter)",
+    provider: "openrouter",
+    contextWindow: 200_000,
+  },
+  {
+    id: "openai/gpt-6.1-sol",
+    label: "GPT-6.1 Sol (OpenRouter)",
+    provider: "openrouter",
+    contextWindow: 400_000,
+  },
+  { id: "x-ai/grok-4.7", label: "Grok 4.7 (OpenRouter)", provider: "openrouter", contextWindow: 256_000 },
+  {
+    id: "z-ai/glm-5.3-flash",
+    label: "GLM 5.3 Flash (OpenRouter)",
+    provider: "openrouter",
+    contextWindow: 128_000,
+  },
 ];
 
 export const DEFAULT_MODEL = "claude-haiku-5-5";
@@ -62,6 +88,10 @@ export function advisorPairOk(executor: string, advisor: string): boolean {
 
 export function findModel(id: string): CatalogModel | null {
   return MODELS.find((m) => m.id === id) ?? null;
+}
+
+export function contextWindowOf(id: string): number {
+  return findModel(id)?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 }
 
 /** Cost of a call. The long prompt tier applies per call, not to the run's total. Throws on a model with no price. */

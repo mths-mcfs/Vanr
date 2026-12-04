@@ -13,6 +13,7 @@
 // The agents' turns and the synthesis ask the runtime for a text (`complete`): without it the advance stops at
 // that step, before writing anything, and the debate waits where it is (the boot's `resumeDebates` puts it back
 // in motion). Opening a debate, a person's answer, the round closing and the deadline need no runtime.
+import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
   ActorRef,
   Debate,
@@ -56,17 +57,25 @@ import { payloadHash } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
 import type { BudgetScope } from "@vanr/engine/usage";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, eq, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AgentRow, agentBudgetScope, seesSpend } from "./agents";
 import { canReadChannel, channelInWorkspace, isChannelMember, readableChannelsSql } from "./channels";
 import { type ClaimOutput, claim, forget, release, settle } from "./claims";
 import type { AppDeps, CompleteResult, WorkspaceMember } from "./context";
+import {
+  canUseDurable,
+  durableVersion,
+  findLatestWorkflow,
+  getDurableDeps,
+  isDurableStopping,
+  trackDurableWorkflow,
+} from "./durable";
 import { notFound } from "./http";
 import { type IssueViewer, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
 import { closeNotifications, notify } from "./notifications";
-import { fireRoutineEvent } from "./routines";
+import { fireRoutineEvent, registerRoutineWorkflow, routineWorkflowId } from "./routines";
 import { reindex } from "./search-index";
 import { readablePagesSql } from "./wiki-access";
 
@@ -789,19 +798,59 @@ async function callPeople(deps: AppDeps, row: DebateRow) {
 
 // ---- the rounds' engine ----
 
-const loops = new WeakMap<object, { running: Set<string>; again: Set<string> }>();
+export const debateWorkflowId = (debateId: string, fork = 0) =>
+  fork ? `deb:${debateId}:f${fork}` : `deb:${debateId}`;
+
+/**
+ * DBOS workflow for a debate (rule 2 in durable.ts): stable loop, every read and write of `debates` /
+ * `debate_posts` / `effect_keys` happens inside `DBOS.runStep`. Exits cleanly (`"idle"`) when the debate
+ * reaches a human turn, stalls, or closes; a later wake starts the next deterministic fork (`:f<N>`).
+ */
+async function debateWorkflowFn(debateId: string): Promise<string> {
+  return trackDurableWorkflow(async () => {
+    for (let guard = 0; guard < 500; guard++) {
+      const res = await DBOS.runStep(() => step(getDurableDeps(), debateId, { deferRoutineStart: true }), {
+        name: "debate_step",
+      });
+      // Start any `debate.concluded` routine workflows from the workflow body (never inside a step).
+      if (!isDurableStopping()) {
+        for (const execId of res.triggeredRoutineExecutions) {
+          await DBOS.startWorkflow(registerRoutineWorkflow(), {
+            workflowID: routineWorkflowId(execId),
+          })(execId);
+        }
+      }
+      if (!res.more || isDurableStopping()) return "idle";
+    }
+    return "limit";
+  });
+}
+
+let registeredDebateWorkflow: ((debateId: string) => Promise<string>) | null = null;
+export function registerDebateWorkflow() {
+  registeredDebateWorkflow ??= DBOS.registerWorkflow(debateWorkflowFn, { name: "debate" });
+  return registeredDebateWorkflow;
+}
+
+const SWEEP_PAGE_SIZE = 50;
+const MAX_INSPECT_PER_TICK = 100;
+const MAX_RECOVER_PER_TICK = 20;
+
+const loops = new WeakMap<object, { running: Set<string>; again: Set<string>; sweepCursor: string | null }>();
 function loopState(deps: AppDeps) {
   let state = loops.get(deps.hub);
   if (!state) {
-    state = { running: new Set(), again: new Set() };
+    state = { running: new Set(), again: new Set(), sweepCursor: null };
     loops.set(deps.hub, state);
   }
   return state;
 }
 
 /**
- * Moves the debate on in the background until someone has to act (or it ends). It is background work of the
- * runtime port, so the server's stop waits for it before the database closes.
+ * Moves the debate on in the background until someone has to act (or it ends). On Postgres with DBOS
+ * active it dispatches a deterministic DBOS workflow (`deb:<id>` / `deb:<id>:f<N>`); locally or under
+ * instrumented test doubles it uses the in-memory loop. Tracked on the runtime port so shutdown/settle
+ * waits for it before closing the database.
  */
 export function scheduleAdvance(deps: AppDeps, debateId: string) {
   const state = loopState(deps);
@@ -809,19 +858,145 @@ export function scheduleAdvance(deps: AppDeps, debateId: string) {
     state.again.add(debateId);
     return;
   }
-  deps.runtime.track(advance(deps, debateId), "debate.advance");
+  if (canUseDurable(deps)) {
+    deps.runtime.track(advanceDurable(deps, debateId), "debate.advance");
+    return;
+  }
+  deps.runtime.track(advanceLocal(deps, debateId), "debate.advance");
 }
 
-async function advance(deps: AppDeps, debateId: string) {
+async function advanceLocal(deps: AppDeps, debateId: string) {
   const state = loopState(deps);
   state.running.add(debateId);
   try {
     do {
       state.again.delete(debateId);
-      for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId))) break;
+      for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId)).more) break;
     } while (state.again.has(debateId));
   } finally {
     state.running.delete(debateId);
+  }
+}
+
+const CONCLUDED_OUTBOX_PREFIX = "debate:concluded:";
+const concludedOutboxKey = (debateId: string) => `${CONCLUDED_OUTBOX_PREFIX}${debateId}`;
+
+async function hasPendingConcludedOutbox(db: Db, debateId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ key: schema.effectKeys.key })
+    .from(schema.effectKeys)
+    .where(
+      and(eq(schema.effectKeys.key, concludedOutboxKey(debateId)), eq(schema.effectKeys.status, "pending")),
+    );
+  return !!row;
+}
+
+const concludedOutboxSchema = z.object({
+  decision: z.string().nullable(),
+  summary: z.string(),
+});
+
+async function drainConcludedOutbox(
+  deps: AppDeps,
+  row: DebateRow,
+  opts?: { deferRoutineStart?: boolean },
+): Promise<string[]> {
+  const key = concludedOutboxKey(row.id);
+  const [outbox] = await deps.db
+    .select()
+    .from(schema.effectKeys)
+    .where(and(eq(schema.effectKeys.key, key), eq(schema.effectKeys.status, "pending")));
+  if (!outbox) return [];
+  const parsed = outbox.output?.content
+    ? concludedOutboxSchema.safeParse(JSON.parse(outbox.output.content))
+    : null;
+  const fallback = synthesisOf(row)?.structured;
+  const decision = parsed?.success ? parsed.data.decision : (fallback?.decision ?? null);
+  const summary = parsed?.success ? parsed.data.summary : (fallback?.summary ?? "");
+  let triggered: string[] = [];
+  // A debate a routine opened doesn't fire a routine again (keeps one from feeding the other forever).
+  if (originOf(row)?.kind !== "routine" && (await audience(deps.db, row)) === "workspace") {
+    const runs = await fireRoutineEvent(
+      deps,
+      {
+        workspaceId: row.workspaceId,
+        event: "debate.concluded",
+        eventId: row.id,
+        context: `Debate "${row.title}" concluded.\n\n${decision ?? ""}\n\n${summary}`.trim(),
+        facts: {
+          author: row.createdBy,
+          labels: [],
+          text: `${row.title}\n${decision ?? ""}\n${summary}`,
+        },
+      },
+      { deferStart: opts?.deferRoutineStart },
+    );
+    triggered = runs.map((r) => r.id);
+  }
+  await deps.db.delete(schema.effectKeys).where(eq(schema.effectKeys.key, key));
+  return triggered;
+}
+
+async function debateNeedsAction(deps: AppDeps, debateId: string): Promise<boolean> {
+  const [row] = await deps.db.select().from(debates).where(eq(debates.id, debateId));
+  if (!row) return false;
+  if (row.status === "done") return hasPendingConcludedOutbox(deps.db, debateId);
+  if (row.status !== "open") return false;
+  // Re-evaluate pending people's access before deciding to stay parked in `human_turn`: if the last
+  // pending person lost access to a private channel or workspace, drop them and advance the debate.
+  if (row.phase !== "concluding" && (await dropOutside(deps, row))) return true;
+  if (
+    row.phase === "human_turn" &&
+    row.pendingSpeakers.every((s) => s.type === "person") &&
+    row.pendingSpeakers.length > 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function advanceDurable(deps: AppDeps, debateId: string) {
+  const state = loopState(deps);
+  state.running.add(debateId);
+  let waitRetries = 0;
+  try {
+    do {
+      state.again.delete(debateId);
+      if (!canUseDurable(deps)) {
+        for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId)).more) break;
+        continue;
+      }
+      const baseId = debateWorkflowId(debateId);
+      const latest = await findLatestWorkflow(baseId);
+      const activeVersion = durableVersion();
+      if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
+        if (latest.applicationVersion === activeVersion) {
+          try {
+            await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
+          } catch (err) {
+            log.warn("debate.workflow_wait_failed", { debateId, workflowID: latest.workflowID, err });
+            if (isDurableStopping() || waitRetries >= 1) break;
+            if (!(await debateNeedsAction(deps, debateId))) break;
+            waitRetries++;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            if (isDurableStopping()) break;
+            state.again.add(debateId);
+            continue;
+          }
+          if (await debateNeedsAction(deps, debateId)) state.again.add(debateId);
+          continue;
+        }
+        await DBOS.cancelWorkflow(latest.workflowID);
+      }
+      if (!(await debateNeedsAction(deps, debateId))) break;
+      const nextFork = latest ? latest.fork + 1 : 0;
+      const workflowID = debateWorkflowId(debateId, nextFork);
+      const handle = await DBOS.startWorkflow(registerDebateWorkflow(), { workflowID })(debateId);
+      await handle.getResult();
+    } while (state.again.has(debateId));
+  } finally {
+    state.running.delete(debateId);
+    state.again.delete(debateId);
   }
 }
 
@@ -1132,37 +1307,59 @@ export async function releaseSeats(
   for (const row of rows) if (await dropOutside(deps, row)) scheduleAdvance(deps, row.id);
 }
 
-/** One step. Returns false when the debate stopped (a person's turn, stalled, closed). */
-async function step(deps: AppDeps, debateId: string): Promise<boolean> {
+/** One step. Returns `more: false` when the debate stopped (a person's turn, stalled, closed). */
+async function step(
+  deps: AppDeps,
+  debateId: string,
+  opts?: { deferRoutineStart?: boolean },
+): Promise<{ more: boolean; triggeredRoutineExecutions: string[] }> {
   const { db } = deps;
   const [row] = await db.select().from(debates).where(eq(debates.id, debateId));
-  if (row?.status !== "open") return false;
+  if (!row) return { more: false, triggeredRoutineExecutions: [] };
+  // Recovery after a crash between committing `status: "done"` and draining `debate.concluded`:
+  // drain the transactional outbox without re-running synthesis.
+  if (row.status === "done") {
+    const triggeredRoutineExecutions = await drainConcludedOutbox(deps, row, opts);
+    return { more: false, triggeredRoutineExecutions };
+  }
+  if (row.status !== "open") return { more: false, triggeredRoutineExecutions: [] };
   // A round never waits on someone who can't read the debate anymore (a new round seats everyone again).
-  if (row.phase !== "concluding" && (await dropOutside(deps, row))) return true;
+  if (row.phase !== "concluding" && (await dropOutside(deps, row))) {
+    return { more: true, triggeredRoutineExecutions: [] };
+  }
   const expect = { pendingSpeakers: row.pendingSpeakers, round: row.round };
 
   if (row.phase === "concluding") {
-    await synthesize(deps, row);
-    return false;
+    const triggeredRoutineExecutions = await synthesize(deps, row, opts);
+    return { more: false, triggeredRoutineExecutions };
   }
-  if (row.pendingSpeakers.length === 0)
-    return checkerIds(row).length && row.checkedRound !== row.round
-      ? checkRound(deps, row)
-      : closeRound(deps, row);
+  if (row.pendingSpeakers.length === 0) {
+    const more =
+      checkerIds(row).length && row.checkedRound !== row.round
+        ? await checkRound(deps, row)
+        : await closeRound(deps, row);
+    return { more, triggeredRoutineExecutions: [] };
+  }
 
   const agentTurns = row.pendingSpeakers.filter((s) => s.type === "agent");
   if (agentTurns.length) {
     if (row.phase !== "debating" && !(await saveDebate(deps, row, { phase: "debating" }, expect)))
-      return true;
+      return { more: true, triggeredRoutineExecutions: [] };
     // The round is parallel: each agent answers without seeing the others of this round.
     // Every turn ends before the step does, a failed one too: no turn of this debate outlives its step.
     const moved = await Promise.allSettled(agentTurns.map((a) => agentTurn(deps, row, a.id)));
     const failed = moved.find((m) => m.status === "rejected");
     if (failed) throw failed.reason;
-    return moved.every((m) => m.status === "fulfilled" && m.value);
+    return {
+      more: moved.every((m) => m.status === "fulfilled" && m.value),
+      triggeredRoutineExecutions: [],
+    };
   }
-  if (row.phase === "human_turn") return false;
-  return !(await saveDebate(deps, row, { phase: "human_turn" }, expect));
+  if (row.phase === "human_turn") return { more: false, triggeredRoutineExecutions: [] };
+  return {
+    more: !(await saveDebate(deps, row, { phase: "human_turn" }, expect)),
+    triggeredRoutineExecutions: [],
+  };
 }
 
 /**
@@ -1618,7 +1815,11 @@ function buildSynthesis(
 /** A candidate signer turned out archived: its savepoint rolls back, and with it the row lock it took. */
 class NotSigner extends Error {}
 
-async function synthesize(deps: AppDeps, row: DebateRow) {
+async function synthesize(
+  deps: AppDeps,
+  row: DebateRow,
+  opts?: { deferRoutineStart?: boolean },
+): Promise<string[]> {
   const { db } = deps;
   const leadId = leadOf(row);
   const [lead] = leadId ? await liveAgents(db, [leadId]) : [];
@@ -1635,18 +1836,29 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
   // Whether the text is the lead's own (it then signs it while it is still active).
   let leadWrote = false;
   let drafts: DebateDestinationDraft[] = [];
+  const synthKey = `debate-synth:${row.id}:${row.round}`;
+  let claimedSynth = false;
   if (lead) {
-    const names = await promptNames(deps, row, posts);
-    const result = await deps.runtime.complete({
-      agent: lead,
-      initiatedBy: row.requesterUserId,
-      source: "debate",
-      what: "Debate synthesis",
-      debateId: row.id,
-      sourceChannelId: row.channelId,
-      scopes: capScope(row),
-      ...synthesisPrompt(lead, row, transcript(posts, names)),
+    const got = await claim(db, {
+      key: synthKey,
+      workspaceId: row.workspaceId,
+      tool: "debate.synthesis",
+      leaseMs: TURN_LEASE_MS,
+      now: deps.now(),
     });
+    if (got === "held") return [];
+    claimedSynth = true;
+    const result =
+      "done" in got
+        ? recordedTurn(got.done)
+        : await callClaimed(deps, row, synthKey, got.token, async () => {
+            const names = await promptNames(deps, row, posts);
+            return {
+              agent: lead,
+              what: "Debate synthesis",
+              ...synthesisPrompt(lead, row, transcript(posts, names)),
+            };
+          });
     if (result.ok) {
       const { destinations, ...said } = parseDivergenceSynthesis(result.text);
       structured = said;
@@ -1671,7 +1883,7 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
             }
           : null,
       );
-      return;
+      return [];
     }
   } else {
     // A lead archived before the synthesis started closes on the votes as one archived during it; people only, empty.
@@ -1745,6 +1957,29 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
         .returning();
       post = inserted ?? null;
     }
+    // Persist a transactional outbox marker in `effect_keys` inside the same DB transaction that
+    // commits `status: "done"`, so a crash before `fireRoutineEvent` runs still dispatches matching
+    // `debate.concluded` routines on recovery without re-running synthesis.
+    if (originOf(fresh)?.kind !== "routine" && !privateDebate) {
+      await tx
+        .insert(schema.effectKeys)
+        .values({
+          key: concludedOutboxKey(row.id),
+          workspaceId: row.workspaceId,
+          tool: "debate.concluded",
+          runId: null,
+          status: "pending",
+          output: {
+            content: JSON.stringify({
+              decision: structured.decision ?? null,
+              summary: structured.summary,
+            }),
+            isError: false,
+          },
+          createdAt: deps.now(),
+        })
+        .onConflictDoNothing();
+    }
     return {
       status: "done",
       phase: null,
@@ -1753,7 +1988,8 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
       ...(proposals.length ? { destinations: [...fresh.destinations, ...proposals] } : {}),
     };
   });
-  if (!done) return;
+  if (claimedSynth) await forget(db, synthKey);
+  if (!done) return [];
   if (post) {
     await publishPost(deps, done, post);
     await reindex(deps, { kind: "debate", id: done.id });
@@ -1777,21 +2013,7 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
       title: row.title,
     });
   }
-  // A debate a routine opened doesn't fire a routine again (keeps one from feeding the other forever).
-  if (originOf(done)?.kind !== "routine" && (await audience(db, done)) === "workspace") {
-    await fireRoutineEvent(deps, {
-      workspaceId: row.workspaceId,
-      event: "debate.concluded",
-      eventId: row.id,
-      context:
-        `Debate "${row.title}" concluded.\n\n${structured.decision ?? ""}\n\n${structured.summary}`.trim(),
-      facts: {
-        author: row.createdBy,
-        labels: [],
-        text: `${row.title}\n${structured.decision ?? ""}\n${structured.summary}`,
-      },
-    });
-  }
+  return drainConcludedOutbox(deps, done, opts);
 }
 
 /**
@@ -1822,17 +2044,97 @@ export async function stopDebate(
 }
 
 /**
- * Resuming at boot: the rounds move in memory (`loops`), so a restart in the middle of a debate left the open
- * debate stopped forever. Puts every open debate in motion again; the step finds out by itself where it was
- * (missing turns, people, synthesis). The runtime's start calls it.
+ * Resuming at boot (called AFTER DBOS launches): guarantees strictly one recovery owner per open debate.
+ * - DBOS-backed debates with a `PENDING`/`ENQUEUED` workflow on the active version are left to DBOS, EXCEPT
+ *   when the round already has zero pending speakers (or dropping inaccessible people empties them), covering
+ *   a crash between `answerRound` and `scheduleAdvance` where DBOS replays a cached `more = false` exit:
+ *   `scheduleAdvance` awaits that `PENDING` workflow and only forks if the debate still needs action after it exits.
+ * - DBOS-backed debates whose workflow exited (`SUCCESS`) re-check pending people access via `debateNeedsAction`
+ *   (`dropOutside`) so revoking the last pending person's access advances the debate without repeated forks when
+ *   pending people still have access.
+ * - Legacy pre-upgrade open debates (no DBOS workflow exists) recover via the legacy local loop (zero forced cutover).
  */
 export async function resumeDebates(deps: AppDeps): Promise<number> {
-  const open = await deps.db.select({ id: debates.id }).from(debates).where(eq(debates.status, "open"));
-  for (const { id } of open) scheduleAdvance(deps, id);
-  return open.length;
+  const open = await deps.db.select().from(debates).where(eq(debates.status, "open"));
+  const pendingOutboxes = await deps.db
+    .select({ key: schema.effectKeys.key })
+    .from(schema.effectKeys)
+    .where(and(eq(schema.effectKeys.tool, "debate.concluded"), eq(schema.effectKeys.status, "pending")));
+  const outboxDebateIds = pendingOutboxes
+    .map((o) =>
+      o.key.startsWith(CONCLUDED_OUTBOX_PREFIX) ? o.key.slice(CONCLUDED_OUTBOX_PREFIX.length) : "",
+    )
+    .filter((id) => id.length > 0);
+  if (!canUseDurable(deps)) {
+    const ids = new Set([...open.map((r) => r.id), ...outboxDebateIds]);
+    for (const id of ids) scheduleAdvance(deps, id);
+    return ids.size;
+  }
+  const activeVersion = durableVersion();
+  let resumed = 0;
+  const openIds = new Set(open.map((r) => r.id));
+  for (const row of open) {
+    const latest = await findLatestWorkflow(debateWorkflowId(row.id));
+    if (!latest) {
+      // Legacy pre-upgrade open debate: keep legacy local recovery owner (zero forced cutover).
+      const state = loopState(deps);
+      if (!state.running.has(row.id)) {
+        deps.runtime.track(advanceLocal(deps, row.id), "debate.legacy_resume");
+      }
+      resumed++;
+      continue;
+    }
+    if (
+      (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+      latest.applicationVersion === activeVersion
+    ) {
+      // If the round is open with nobody left to speak (or dropping inaccessible people empties it),
+      // schedule an advance (which awaits the PENDING workflow first and only forks if it exits idle
+      // without advancing the round). Otherwise DBOS already owns recovery.
+      const dropped = row.phase !== "concluding" && (await dropOutside(deps, row));
+      if (dropped || row.pendingSpeakers.length === 0) {
+        scheduleAdvance(deps, row.id);
+        resumed++;
+      }
+      continue;
+    }
+    if (latest.status === "SUCCESS") {
+      // Re-evaluate pending people's access (`dropOutside`) before staying parked.
+      if (!(await debateNeedsAction(deps, row.id))) continue;
+    }
+    scheduleAdvance(deps, row.id);
+    resumed++;
+  }
+  // Drain any `done` debates that crashed after committing `status: "done"` before `debate.concluded` fired.
+  for (const debateId of outboxDebateIds) {
+    if (openIds.has(debateId)) continue;
+    const latest = await findLatestWorkflow(debateWorkflowId(debateId));
+    if (
+      latest &&
+      (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+      latest.applicationVersion === activeVersion
+    ) {
+      // Active DBOS workflow will replay `debate_step` and drain the outbox on its own; schedule an
+      // advance check after it settles in case its cached step already exited.
+      scheduleAdvance(deps, debateId);
+      resumed++;
+      continue;
+    }
+    if (!latest) {
+      const state = loopState(deps);
+      if (!state.running.has(debateId)) {
+        deps.runtime.track(advanceLocal(deps, debateId), "debate.legacy_resume");
+      }
+      resumed++;
+      continue;
+    }
+    scheduleAdvance(deps, debateId);
+    resumed++;
+  }
+  return resumed;
 }
 
-/** A deadline that passed ends the debate and goes to the synthesis (the runtime's tick). */
+/** A deadline that passed ends the debate and goes to the synthesis (the runtime's tick). Also retries any pending `debate.concluded` outbox markers. */
 export async function debateDeadlines(deps: AppDeps) {
   const due = await deps.db
     .select()
@@ -1847,6 +2149,93 @@ export async function debateDeadlines(deps: AppDeps) {
     .limit(50);
   for (const row of due) {
     await stopDebate(deps, row, "deadline");
+  }
+  // Retry any `debate.concluded` outbox markers left pending by a transient failure or crash.
+  const pendingOutboxes = await deps.db
+    .select({ key: schema.effectKeys.key })
+    .from(schema.effectKeys)
+    .where(and(eq(schema.effectKeys.tool, "debate.concluded"), eq(schema.effectKeys.status, "pending")))
+    .limit(20);
+  for (const { key } of pendingOutboxes) {
+    if (!key.startsWith(CONCLUDED_OUTBOX_PREFIX)) continue;
+    const debateId = key.slice(CONCLUDED_OUTBOX_PREFIX.length);
+    if (!debateId) continue;
+    const [row] = await deps.db
+      .select({ status: debates.status })
+      .from(debates)
+      .where(eq(debates.id, debateId));
+    if (row?.status === "done") {
+      scheduleAdvance(deps, debateId);
+    } else if (!row) {
+      await deps.db.delete(schema.effectKeys).where(eq(schema.effectKeys.key, key));
+    }
+  }
+  // Recover open durable debates (even with no deadline) whose workflow errored or exited while still actionable.
+  // Uses keyset pagination with a per-instance rotating cursor so parked `human_turn` debates can never starve later rows.
+  if (canUseDurable(deps) && !isDurableStopping()) {
+    const activeVersion = durableVersion();
+    const state = loopState(deps);
+    const startCursor = state.sweepCursor;
+    let cursor = startCursor;
+    let wrapped = false;
+    let inspected = 0;
+    let recovered = 0;
+    while (inspected < MAX_INSPECT_PER_TICK && recovered < MAX_RECOVER_PER_TICK && !isDurableStopping()) {
+      const pageLimit = Math.min(SWEEP_PAGE_SIZE, MAX_INSPECT_PER_TICK - inspected);
+      const cursorFilter = wrapped
+        ? cursor !== null && startCursor !== null
+          ? and(gt(debates.id, cursor), lte(debates.id, startCursor))
+          : startCursor !== null
+            ? lte(debates.id, startCursor)
+            : undefined
+        : cursor !== null
+          ? gt(debates.id, cursor)
+          : undefined;
+      const where = cursorFilter ? and(eq(debates.status, "open"), cursorFilter) : eq(debates.status, "open");
+      const page = await deps.db
+        .select({ id: debates.id })
+        .from(debates)
+        .where(where)
+        .orderBy(asc(debates.id))
+        .limit(pageLimit);
+      for (const { id } of page) {
+        if (isDurableStopping() || inspected >= MAX_INSPECT_PER_TICK || recovered >= MAX_RECOVER_PER_TICK) {
+          break;
+        }
+        inspected++;
+        cursor = id;
+        state.sweepCursor = id;
+        if (state.running.has(id)) continue;
+        const latest = await findLatestWorkflow(debateWorkflowId(id));
+        if (!latest) continue;
+        if (
+          (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+          latest.applicationVersion === activeVersion
+        ) {
+          continue;
+        }
+        if (!(await debateNeedsAction(deps, id))) continue;
+        scheduleAdvance(deps, id);
+        recovered++;
+      }
+      if (isDurableStopping() || inspected >= MAX_INSPECT_PER_TICK || recovered >= MAX_RECOVER_PER_TICK) {
+        break;
+      }
+      if (wrapped && cursor === startCursor) {
+        break;
+      }
+      if (page.length < pageLimit) {
+        if (!wrapped) {
+          state.sweepCursor = null;
+          cursor = null;
+          if (startCursor !== null) {
+            wrapped = true;
+            continue;
+          }
+        }
+        break;
+      }
+    }
   }
 }
 
@@ -1873,6 +2262,11 @@ interface NewDebate {
   requesterUserId: string | null;
   channelId?: string | null;
   origin: Record<string, unknown> | null;
+  /**
+   * When true, skips calling `scheduleAdvance` inside `openDebate` so callers running inside a DBOS
+   * step (e.g. `routine_execute`) can start the debate workflow from their workflow body instead.
+   */
+  deferAdvance?: boolean;
 }
 
 export const CALIBRATION_DEBATES = 200;
@@ -2035,7 +2429,7 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
     if (!input.id) throw new Error("debate insert failed");
     const existing = await debateById(deps.db, input.workspaceId, input.id);
     await reindex(deps, { kind: "debate", id: existing.id });
-    scheduleAdvance(deps, existing.id);
+    if (!input.deferAdvance) scheduleAdvance(deps, existing.id);
     return existing;
   }
   await reindex(deps, { kind: "debate", id: row.id });
@@ -2051,7 +2445,7 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
     });
   }
   await callPeople(deps, row);
-  scheduleAdvance(deps, row.id);
+  if (!input.deferAdvance) scheduleAdvance(deps, row.id);
   return row;
 }
 

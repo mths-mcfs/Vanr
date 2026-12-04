@@ -5,6 +5,7 @@
 //
 // Executing reaches the runtime by the target: a document asks for a text (`complete`), a conversation runs the
 // agent (`runFor`); a debate only opens one (its turns are the debate's own).
+import { DBOS } from "@dbos-inc/dbos-sdk";
 import {
   type ActorRef,
   can,
@@ -26,13 +27,23 @@ import { canonicalJson } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { occurrences, validateRule } from "@vanr/engine/recurrence";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AgentRow } from "./agents";
 import { canReadChannel, channelInWorkspace, existingDm, openDm, readableChannelsSql } from "./channels";
+import { claim as claimEffect } from "./claims";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { openDebate } from "./debates";
+import { debateWorkflowId, openDebate, registerDebateWorkflow } from "./debates";
 import { createFile } from "./drive";
+import {
+  canUseDurable,
+  durableVersion,
+  findLatestWorkflow,
+  getDurableDeps,
+  isDurableStopping,
+  partitionPendingWorkflows,
+  trackDurableWorkflow,
+} from "./durable";
 import { HttpError, notFound } from "./http";
 import { addressOrDomain } from "./integrations/mail-rules";
 import { log } from "./logger";
@@ -864,19 +875,185 @@ async function claim(
   return claimed ? { at, until } : null;
 }
 
+/** Deterministic DBOS workflow ID for a routine execution (`rtn:<id>` or `rtn:<id>:f<N>`). */
+export const routineWorkflowId = (executionId: string, fork = 0) =>
+  fork ? `rtn:${executionId}:f${fork}` : `rtn:${executionId}`;
+
 /**
- * Takes a recorded (`pending`) or queued (`queued`) execution to its end. A busy routine: under the "queue one"
- * policy the execution waits (at most one, retries aside); otherwise it becomes `skipped` for the overlap. The
- * runtime method the target reaches is checked first, before anything is written.
+ * DBOS workflow for one routine execution (rule 2 in durable.ts): fixed three-step shape
+ * (`claim` -> `execute` -> `complete`); all table reads and writes happen inside `DBOS.runStep`, while
+ * child workflow launches (opening a debate workflow or starting the next queued routine execution)
+ * happen strictly in the workflow body outside any step.
  */
-export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): Promise<ExecutionRow> {
+async function routineWorkflowFn(executionId: string): Promise<string> {
+  return trackDurableWorkflow(async () => {
+    const claimed = await DBOS.runStep(() => stepClaimRoutine(getDurableDeps(), executionId), {
+      name: "routine_claim",
+    });
+    if (!claimed.run) return claimed.status;
+    const outcome = await DBOS.runStep(() => stepExecuteRoutine(getDurableDeps(), executionId), {
+      name: "routine_execute",
+    });
+    if (!outcome) return "already_finished";
+    const debateId =
+      outcome.status === "ok" && typeof outcome.summaryVars?.debateId === "string"
+        ? outcome.summaryVars.debateId
+        : null;
+    if (debateId && !isDurableStopping()) {
+      // Launch the debate workflow directly from the workflow body (never inside a step) and do NOT
+      // call `handle.getResult()` without awaiting it: an unawaited `getResult()` on a child handle
+      // races `recordOperationResult` against `routineWorkflowFn` completion.
+      await DBOS.startWorkflow(registerDebateWorkflow(), {
+        workflowID: debateWorkflowId(debateId),
+      })(debateId);
+    }
+    const completed = await DBOS.runStep(() => stepCompleteRoutine(getDurableDeps(), executionId, outcome), {
+      name: "routine_complete",
+    });
+    if (completed.nextExecutionId && completed.nextWorkflowId && !isDurableStopping()) {
+      await DBOS.startWorkflow(registerRoutineWorkflow(), {
+        workflowID: completed.nextWorkflowId,
+      })(completed.nextExecutionId);
+    }
+    return completed.status;
+  });
+}
+
+let registeredRoutineWorkflow: ((executionId: string) => Promise<string>) | null = null;
+export function registerRoutineWorkflow() {
+  registeredRoutineWorkflow ??= DBOS.registerWorkflow(routineWorkflowFn, { name: "routine" });
+  return registeredRoutineWorkflow;
+}
+
+const recordedFileSchema = z.object({ fileId: z.string(), title: z.string(), runId: z.string() });
+
+function applyRoutineContent(row: RoutineRow, content: RoutineContent, version: number): RoutineRow {
+  return {
+    ...row,
+    name: content.name,
+    prompt: content.prompt,
+    agentId: content.agentId,
+    target: json(content.target),
+    ...splitTriggers(content.triggers),
+    policy: json(content.policy),
+    version,
+  };
+}
+
+/**
+ * Loads the execution along with the exact routine definition selected at `routine_claim`:
+ * - Test runs with a draft snapshot preserve `summaryVars.content`.
+ * - Published runs whose routine was later edited reload the claimed historical version from `routine_versions`.
+ */
+async function loadRunningContext(deps: AppDeps, executionId: string) {
+  const [run] = await deps.db.select().from(routineExecutions).where(eq(routineExecutions.id, executionId));
+  if (!run) return null;
+  const [fresh] = await deps.db.select().from(routines).where(eq(routines.id, run.routineId));
+  if (!fresh) return null;
+  const vars = run.trigger === "test" ? run.summaryVars : null;
+  let routine = fresh;
+  if (typeof vars?.content === "string") {
+    routine = withContent(fresh, vars.content);
+  } else if (run.version !== null && run.version !== fresh.version) {
+    const [hist] = await deps.db
+      .select()
+      .from(routineVersions)
+      .where(and(eq(routineVersions.routineId, fresh.id), eq(routineVersions.n, run.version)));
+    if (hist) {
+      routine = applyRoutineContent(fresh, versionContent(hist.content, fresh.id), run.version);
+    }
+  }
+  return { run, routine, policy: policyOf(routine) };
+}
+
+async function stepClaimRoutine(
+  deps: AppDeps,
+  executionId: string,
+): Promise<{ run: boolean; status: string }> {
+  const [current] = await deps.db
+    .select()
+    .from(routineExecutions)
+    .where(eq(routineExecutions.id, executionId));
+  if (!current) return { run: false, status: "missing" };
+  // Recovery re-entry path: a persisted `running` execution already claimed by this workflow continues into execute.
+  if (current.status === "running") return { run: true, status: "running" };
+  if (current.status !== "pending" && current.status !== "queued") {
+    return { run: false, status: current.status };
+  }
+  const claimed = await claimRoutineExecution(deps, current);
+  if (claimed.kind === "claimed" && claimed.running) return { run: true, status: "running" };
+  return { run: false, status: claimed.kind === "skipped" ? claimed.row.status : current.status };
+}
+
+async function stepExecuteRoutine(deps: AppDeps, executionId: string): Promise<Outcome | null> {
+  const loaded = await loadRunningContext(deps, executionId);
+  if (loaded?.run.status !== "running") return null;
+  try {
+    return await execute(deps, loaded.routine, loaded.run, loaded.policy, { deferDebateAdvance: true });
+  } catch (err) {
+    log.error("routine.failed", { routineId: loaded.routine.id, err });
+    return fail("routines.run.error", err instanceof Error ? err.message : String(err), "error");
+  }
+}
+
+async function stepCompleteRoutine(
+  deps: AppDeps,
+  executionId: string,
+  outcome: Outcome,
+): Promise<{ status: string; nextExecutionId: string | null; nextWorkflowId: string | null }> {
+  const loaded = await loadRunningContext(deps, executionId);
+  if (!loaded) return { status: "missing", nextExecutionId: null, nextWorkflowId: null };
+  const done = (await completeRun(deps, loaded.routine, loaded.policy, loaded.run, outcome)) ?? loaded.run;
+  const [next] = await deps.db
+    .select({ id: routineExecutions.id })
+    .from(routineExecutions)
+    .where(
+      and(
+        eq(routineExecutions.routineId, loaded.routine.id),
+        eq(routineExecutions.status, "queued"),
+        lte(routineExecutions.notBefore, deps.now()),
+      ),
+    )
+    .orderBy(asc(routineExecutions.notBefore), asc(routineExecutions.at))
+    .limit(1);
+  if (!next) return { status: done.status, nextExecutionId: null, nextWorkflowId: null };
+  // A queued execution (`overlap: "queue"`) typically already ran its base workflow `rtn:<id>` to
+  // `SUCCESS` when `stepClaimRoutine` parked it as `queued`. Compute a fresh fork ID when the latest
+  // workflow already terminated so launching it from the workflow body executes immediately.
+  const baseId = routineWorkflowId(next.id);
+  const latest = await findLatestWorkflow(baseId);
+  let nextWorkflowId: string | null = baseId;
+  if (latest) {
+    if (latest.status === "PENDING" || latest.status === "ENQUEUED") {
+      if (latest.applicationVersion === durableVersion()) {
+        nextWorkflowId = null;
+      } else {
+        await DBOS.cancelWorkflow(latest.workflowID);
+        nextWorkflowId = routineWorkflowId(next.id, latest.fork + 1);
+      }
+    } else {
+      nextWorkflowId = routineWorkflowId(next.id, latest.fork + 1);
+    }
+  }
+  return {
+    status: done.status,
+    nextExecutionId: nextWorkflowId ? next.id : null,
+    nextWorkflowId,
+  };
+}
+
+/**
+ * Claims a `pending` or `queued` execution for running (owning `notBefore`, locking the routine row
+ * `FOR NO KEY UPDATE`, checking pause/overlap, and transitioning the execution row to `running`).
+ */
+async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
   const { db } = deps;
   const [before] = await db.select().from(routines).where(eq(routines.id, registered.routineId));
-  if (!before) return registered;
+  if (!before) return { kind: "gone" as const, row: registered };
   let run = registered;
   if (run.status === "pending") {
     const owned = await own(deps, run);
-    if (!owned) return run;
+    if (!owned) return { kind: "gone" as const, row: run };
     run = owned;
   }
   const mine = run;
@@ -929,23 +1106,23 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
     if (!running && mine.trigger !== "test") await release(scoped, fresh.id, lock.at);
     return { kind: "claimed" as const, routine: definition, policy, running };
   });
-  if (decided.kind === "gone") return run;
-  if (decided.kind === "skipped") return decided.row;
+  if (decided.kind === "gone") return { kind: "gone" as const, row: run };
+  if (decided.kind === "skipped") return decided;
   if (decided.kind === "busy") {
     const { policy } = decided;
-    if (run.status === "queued") return run;
+    if (run.status === "queued") return { kind: "skipped" as const, row: run };
     if (policy.overlap === "queue" && run.trigger !== "retry") {
       try {
         const queued = await updateRun(deps, run.id, { status: "queued", notBefore: deps.now() }, [
           run.status,
         ]);
-        if (queued) return queued;
+        if (queued) return { kind: "skipped" as const, row: queued };
       } catch {
         // There is one in the queue already (unique index): this one skips.
       }
     }
     // Skipped: the key goes, so the sender (webhook, email) can deliver again.
-    return (
+    const row =
       (await finishRun(
         deps,
         run,
@@ -957,11 +1134,64 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
           dedupeKey: null,
         },
         [run.status],
-      )) ?? run
-    );
+      )) ?? run;
+    return { kind: "skipped" as const, row };
   }
+  return decided;
+}
+
+/**
+ * Takes a recorded (`pending`) or queued (`queued`) execution to its end. On Postgres with DBOS active
+ * it runs as a deterministic DBOS workflow (`rtn:<executionId>`); locally or under instrumented test
+ * doubles it runs in-process.
+ */
+export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): Promise<ExecutionRow> {
+  if (canUseDurable(deps)) {
+    const baseId = routineWorkflowId(registered.id);
+    const latest = await findLatestWorkflow(baseId);
+    const activeVersion = durableVersion();
+    if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
+      if (latest.applicationVersion === activeVersion) {
+        await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
+      } else {
+        await DBOS.cancelWorkflow(latest.workflowID);
+        const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
+          workflowID: routineWorkflowId(registered.id, latest.fork + 1),
+        })(registered.id);
+        await handle.getResult();
+      }
+    } else if (!latest) {
+      const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
+        workflowID: baseId,
+      })(registered.id);
+      await handle.getResult();
+    } else {
+      const [current] = await deps.db
+        .select()
+        .from(routineExecutions)
+        .where(eq(routineExecutions.id, registered.id));
+      if (
+        current &&
+        (current.status === "pending" || current.status === "queued" || current.status === "running")
+      ) {
+        const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
+          workflowID: routineWorkflowId(registered.id, latest.fork + 1),
+        })(registered.id);
+        await handle.getResult();
+      }
+    }
+    const [fresh] = await deps.db
+      .select()
+      .from(routineExecutions)
+      .where(eq(routineExecutions.id, registered.id));
+    return fresh ?? registered;
+  }
+
+  const decided = await claimRoutineExecution(deps, registered);
+  if (decided.kind === "gone") return decided.row;
+  if (decided.kind === "skipped") return decided.row;
   const { routine, policy, running } = decided;
-  if (!running) return run;
+  if (!running) return registered;
   let outcome: Outcome;
   try {
     outcome = await execute(deps, routine, running, policy);
@@ -1266,7 +1496,36 @@ async function drainRoutine(deps: AppDeps, routineId: string): Promise<void> {
 
 /** The runtime's tick: queues that came due (retries and overlap) and executions the server left in the middle. */
 export async function drainQueues(deps: AppDeps): Promise<number> {
-  await recoverInterrupted(deps);
+  const activeVersion = canUseDurable(deps) ? durableVersion() : null;
+  // Partition all `PENDING`/`ENQUEUED` DBOS routine workflows once:
+  // - `active` (current version) + `staleVersion` (older version) are excluded BEFORE `limit(50)`
+  //   so legacy sweepers never starve and never misclassify older-version DBOS executions as legacy.
+  // - `staleVersion` executions are routed through `startRoutineRun`, which cancels the older-version
+  //   workflow and forks it onto `activeVersion`.
+  const partitioned = activeVersion
+    ? await partitionPendingWorkflows("rtn:", activeVersion)
+    : { active: new Set<string>(), staleVersion: new Set<string>() };
+  if (partitioned.staleVersion.size > 0) {
+    const staleIds = [...partitioned.staleVersion];
+    const staleRows = await deps.db
+      .select()
+      .from(routineExecutions)
+      .where(inArray(routineExecutions.id, staleIds));
+    const byId = new Map(staleRows.map((r) => [r.id, r]));
+    for (const id of staleIds) {
+      const row = byId.get(id);
+      if (row && (row.status === "pending" || row.status === "queued" || row.status === "running")) {
+        deps.runtime.track(startRoutineRun(deps, row), "routine.version_fork");
+      } else {
+        const latest = await findLatestWorkflow(routineWorkflowId(id));
+        if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
+          await DBOS.cancelWorkflow(latest.workflowID).catch(() => {});
+        }
+      }
+    }
+  }
+  const protectedIds = [...new Set([...partitioned.active, ...partitioned.staleVersion])];
+  await recoverInterrupted(deps, protectedIds);
   // Recorded and never begun: the process fell between recording and running. The row holds the key (the
   // redelivery comes back `duplicate`), so it is the one that runs; `own` decides who takes it.
   const stale = new Date(deps.now().getTime() - PENDING_STALE_MS);
@@ -1278,11 +1537,14 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
         eq(routineExecutions.status, "pending"),
         lt(routineExecutions.at, stale),
         or(isNull(routineExecutions.notBefore), lt(routineExecutions.notBefore, stale)),
+        protectedIds.length > 0 ? notInArray(routineExecutions.id, protectedIds) : undefined,
       ),
     )
     .orderBy(asc(routineExecutions.at))
     .limit(50);
-  for (const run of orphans) deps.runtime.track(startRoutineRun(deps, run), "routine.orphan");
+  for (const run of orphans) {
+    deps.runtime.track(startRoutineRun(deps, run), "routine.orphan");
+  }
   const due = await deps.db
     .selectDistinct({ routineId: routineExecutions.routineId })
     .from(routineExecutions)
@@ -1295,8 +1557,10 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
 /**
  * A `running` execution older than its time cap plus the slack: the process fell in the middle. It closes as
  * `failed` (`interrupted`), the lock is released and a retry is marked like any failure.
+ * DBOS-owned (`PENDING`/`ENQUEUED` on active version) executions are excluded before `LIMIT` so one
+ * recovery owner holds each execution and legacy rows are never starved.
  */
-async function recoverInterrupted(deps: AppDeps) {
+async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]) {
   const { db } = deps;
   const now = deps.now().getTime();
   const expired = new Date(now - STALE_GRACE_MS);
@@ -1307,6 +1571,7 @@ async function recoverInterrupted(deps: AppDeps) {
     .where(
       and(
         eq(routineExecutions.status, "running"),
+        protectedIds.length > 0 ? notInArray(routineExecutions.id, [...protectedIds]) : undefined,
         // The deadline saved when it began (changing the cap later doesn't shorten a live execution).
         or(
           lt(routineExecutions.deadlineAt, expired),
@@ -1344,6 +1609,7 @@ async function execute(
   row: RoutineRow,
   run: ExecutionRow,
   policy: RoutinePolicy,
+  opts?: { deferDebateAdvance?: boolean },
 ): Promise<Outcome> {
   const { db } = deps;
   const context = run.payload ?? undefined;
@@ -1370,13 +1636,19 @@ async function execute(
   const stamp = deps.now().toISOString().slice(0, 16).replace("T", " ");
   // A hard cap: the spend counts for the whole chain (the retries share the same cap).
   const root = run.retryOf ?? run.id;
+  const fullTimeoutMs =
+    run.deadlineAt && run.startedAt
+      ? run.deadlineAt.getTime() - run.startedAt.getTime()
+      : policy.maxMinutes * 60_000;
+  const remainingTimeoutMs = (): number => {
+    if (!run.deadlineAt) return fullTimeoutMs;
+    const remaining = run.deadlineAt.getTime() - deps.now().getTime();
+    return Math.min(fullTimeoutMs, remaining);
+  };
   const limits: RunLimits = {
     scopes: [{ kind: "routine_run", id: root, limitUsd: policy.maxCostUsd, period: "total" }],
     maxTurns: policy.maxSteps,
-    timeoutMs:
-      run.deadlineAt && run.startedAt
-        ? run.deadlineAt.getTime() - run.startedAt.getTime()
-        : policy.maxMinutes * 60_000,
+    timeoutMs: fullTimeoutMs,
     effectKey: `rrun:${root}`,
   };
   // A test run: a write becomes "would do"; review mode: every write asks a person.
@@ -1393,69 +1665,167 @@ async function execute(
         "The tester has no conversation with the agent",
         "channel_gone",
       );
-    const result = await deps.runtime.complete({
-      agent,
-      initiatedBy: row.createdBy,
-      source: "routine",
-      what: `Routine: ${row.name}`,
-      // A test run is read where it ran (the tester's DM), never by every member.
-      ...(test && run.channelId ? { sourceChannelId: run.channelId } : {}),
-      system: fileRoutineSystem(agent),
-      prompt,
-      scopes: limits.scopes,
-      timeoutMs: limits.timeoutMs,
-    });
-    if (!result.ok)
-      return result.code === "budget"
-        ? { status: "skipped", reason: "budget", summary: result.error, summaryKey: "routines.run.budget" }
-        : result.code === "routine_budget"
+    // Non-test file writes are guarded by `effect_keys` so a crash after `createFile` commits never
+    // duplicates the document or re-pays the model on DBOS recovery.
+    const fileEffectKey = `routine-file:${root}`;
+    let fileClaimToken: string | null = null;
+    if (!test) {
+      const got = await claimEffect(db, {
+        key: fileEffectKey,
+        workspaceId: row.workspaceId,
+        tool: "routine.file",
+        leaseMs: Math.max(limits.timeoutMs ?? 30 * 60_000, 60_000) + STALE_GRACE_MS,
+        now: deps.now(),
+      });
+      if (got === "held") {
+        return fail("routines.run.busy", "Routine file generation is already in progress", "busy");
+      }
+      if ("done" in got) {
+        const parsed = recordedFileSchema.safeParse(got.done ? JSON.parse(got.done.content) : null);
+        if (parsed.success) {
+          return {
+            status: "ok",
+            summary: parsed.data.title,
+            summaryKey: "routines.run.file",
+            summaryVars: { fileId: parsed.data.fileId, title: parsed.data.title },
+            runId: parsed.data.runId,
+          };
+        }
+      } else {
+        fileClaimToken = got.token;
+      }
+    }
+    // Atomic conditional DELETE so a release can NEVER erase a receipt that already committed `done`
+    // (or a claim taken over by another attempt).
+    const releaseFileClaim = async () => {
+      if (!fileClaimToken) return;
+      const token = fileClaimToken;
+      fileClaimToken = null;
+      await db
+        .delete(schema.effectKeys)
+        .where(
+          and(
+            eq(schema.effectKeys.key, fileEffectKey),
+            eq(schema.effectKeys.runId, token),
+            eq(schema.effectKeys.status, "pending"),
+          ),
+        )
+        .catch(() => {});
+    };
+    try {
+      const fileTimeoutMs = remainingTimeoutMs();
+      if (fileTimeoutMs <= 0) {
+        await releaseFileClaim();
+        return fail("routines.run.time_limit", "The routine reached its time limit", "time_limit");
+      }
+      const result = await deps.runtime.complete({
+        agent,
+        initiatedBy: row.createdBy,
+        source: "routine",
+        what: `Routine: ${row.name}`,
+        // A test run is read where it ran (the tester's DM), never by every member.
+        ...(test && run.channelId ? { sourceChannelId: run.channelId } : {}),
+        system: fileRoutineSystem(agent),
+        prompt,
+        scopes: limits.scopes,
+        timeoutMs: fileTimeoutMs,
+      });
+      if (!result.ok) {
+        await releaseFileClaim();
+        return result.code === "budget"
+          ? { status: "skipped", reason: "budget", summary: result.error, summaryKey: "routines.run.budget" }
+          : result.code === "routine_budget"
+            ? {
+                status: "failed",
+                reason: "routine_budget",
+                summary: result.error,
+                summaryKey: "routines.run.routine_budget",
+              }
+            : result.code === "personal_plan"
+              ? fail("routines.run.personal_plan", result.error, "personal_plan")
+              : fail("routines.run.model", result.error, "model");
+      }
+      if (!result.text) {
+        await releaseFileClaim();
+        return { status: "silent", summary: null, summaryKey: "routines.run.silent", runId: result.runId };
+      }
+      if (test) {
+        const title = `${row.name} · ${stamp}`;
+        return {
+          status: "ok",
+          summary: result.text.slice(0, 200),
+          summaryKey: "routines.run.wouldFile",
+          summaryVars: { title },
+          runId: result.runId,
+          wouldDo: [
+            { tool: "create_file", title: `Create the file "${title}"`, effect: "K1", decision: "allow" },
+          ],
+        };
+      }
+      // An archive that landed while the model wrote: the file doesn't go in the archived agent's name.
+      const [still] = await db
+        .select({ archivedAt: agents.archivedAt })
+        .from(agents)
+        .where(eq(agents.id, agent.id));
+      if (!still || still.archivedAt) {
+        await releaseFileClaim();
+        return {
+          ...fail("routines.run.agent_gone", "The agent was archived", "agent_gone"),
+          runId: result.runId,
+        };
+      }
+      // Commit the file row AND the `effect_keys` receipt in the SAME transaction (`createFile.inTx`).
+      // If post-commit `reindex` throws or the process crashes after commit, the receipt is already
+      // `done` and recovery reuses the committed file without calling the model or creating a duplicate.
+      const claimToken = fileClaimToken;
+      const { row: file } = await createFile(deps, {
+        workspaceId: row.workspaceId,
+        title: `${row.name} · ${stamp}`,
+        author: { type: "agent", id: agent.id },
+        content: { kind: "document", markdown: result.text },
+        ...(claimToken
           ? {
-              status: "failed",
-              reason: "routine_budget",
-              summary: result.error,
-              summaryKey: "routines.run.routine_budget",
+              inTx: async (tx, created) => {
+                const settled = await tx
+                  .update(schema.effectKeys)
+                  .set({
+                    status: "done",
+                    output: {
+                      content: JSON.stringify({
+                        fileId: created.id,
+                        title: created.title,
+                        runId: result.runId,
+                      }),
+                      isError: false,
+                    },
+                  })
+                  .where(
+                    and(
+                      eq(schema.effectKeys.key, fileEffectKey),
+                      eq(schema.effectKeys.runId, claimToken),
+                      eq(schema.effectKeys.status, "pending"),
+                    ),
+                  )
+                  .returning({ key: schema.effectKeys.key });
+                if (settled.length === 0) {
+                  throw new Error(`routine file claim ${fileEffectKey} lost or expired before commit`);
+                }
+              },
             }
-          : result.code === "personal_plan"
-            ? fail("routines.run.personal_plan", result.error, "personal_plan")
-            : fail("routines.run.model", result.error, "model");
-    if (!result.text)
-      return { status: "silent", summary: null, summaryKey: "routines.run.silent", runId: result.runId };
-    if (test) {
-      const title = `${row.name} · ${stamp}`;
+          : {}),
+      });
+      fileClaimToken = null;
       return {
         status: "ok",
-        summary: result.text.slice(0, 200),
-        summaryKey: "routines.run.wouldFile",
-        summaryVars: { title },
+        summary: file.title,
+        summaryKey: "routines.run.file",
+        summaryVars: { fileId: file.id, title: file.title },
         runId: result.runId,
-        wouldDo: [
-          { tool: "create_file", title: `Create the file "${title}"`, effect: "K1", decision: "allow" },
-        ],
       };
+    } catch (err) {
+      await releaseFileClaim();
+      throw err;
     }
-    // An archive that landed while the model wrote: the file doesn't go in the archived agent's name.
-    const [still] = await db
-      .select({ archivedAt: agents.archivedAt })
-      .from(agents)
-      .where(eq(agents.id, agent.id));
-    if (!still || still.archivedAt)
-      return {
-        ...fail("routines.run.agent_gone", "The agent was archived", "agent_gone"),
-        runId: result.runId,
-      };
-    const { row: file } = await createFile(deps, {
-      workspaceId: row.workspaceId,
-      title: `${row.name} · ${stamp}`,
-      author: { type: "agent", id: agent.id },
-      content: { kind: "document", markdown: result.text },
-    });
-    return {
-      status: "ok",
-      summary: file.title,
-      summaryKey: "routines.run.file",
-      summaryVars: { fileId: file.id, title: file.title },
-      runId: result.runId,
-    };
   }
 
   if (target.kind === "debate" && test)
@@ -1469,8 +1839,16 @@ async function execute(
       ],
     };
   if (target.kind === "debate") {
+    const debateId = `deb_${root}`;
+    const [existingDebate] = await db
+      .select({ id: schema.debates.id })
+      .from(schema.debates)
+      .where(and(eq(schema.debates.workspaceId, row.workspaceId), eq(schema.debates.id, debateId)));
+    if (!existingDebate && remainingTimeoutMs() <= 0) {
+      return fail("routines.run.time_limit", "The routine reached its time limit", "time_limit");
+    }
     const debate = await openDebate(deps, {
-      id: `deb_${root}`,
+      id: debateId,
       workspaceId: row.workspaceId,
       title: row.name,
       goal: prompt,
@@ -1478,6 +1856,7 @@ async function execute(
       roundLimit: target.roundLimit,
       createdBy: { type: "agent", id: agent.id },
       requesterUserId: row.createdBy,
+      deferAdvance: opts?.deferDebateAdvance === true,
       // The goal carries the outside text (email, webhook): the origin is marked, and the search raises flag A.
       origin: {
         kind: "routine",
@@ -1553,6 +1932,72 @@ async function execute(
   if (!trigger) return { ...fail("routines.run.error", "Message not saved", "error"), ...session };
   // A test's thread exists from its opener on: the run history links to it even when the agent stays silent.
   if (test) await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
+  // Crash recovery check:
+  // - If the prior run ended in a terminal failure or user/archived cancellation (`errorCode !== "interrupted"`),
+  //   preserve that terminal outcome (using the same mapping as the uninterrupted path) without calling `runFor` again.
+  // - If the prior run completed (`status === "done"`), reuse its reply (or silent outcome) without re-running.
+  // - Only if the prior run was interrupted by crash/shutdown (`errorCode === "interrupted"`) do we fall through
+  //   to start a fresh run (never treating a pre-crash failure notice posted under an interrupted run as `ok`).
+  const [priorRun] = await db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.sourceMessageId, trigger.id), eq(runs.agentId, agent.id)))
+    .orderBy(desc(runs.createdAt), desc(runs.id))
+    .limit(1);
+  if (
+    priorRun &&
+    (priorRun.status === "failed" || priorRun.status === "canceled") &&
+    priorRun.errorCode !== "interrupted"
+  ) {
+    const code = priorRun.errorCode ?? "";
+    const reason = LIMIT_REASONS[code] ?? (priorRun.status === "canceled" ? "canceled" : "model");
+    return {
+      ...fail(`routines.run.${reason}`, priorRun.error ?? "The agent failed", reason),
+      ...session,
+      runId: priorRun.id,
+      ...(test ? { wouldDo } : {}),
+    };
+  }
+  if (priorRun?.status === "done") {
+    const [priorReply] = await db
+      .select({ id: messages.id, body: messages.body, meta: messages.meta })
+      .from(messages)
+      .where(eq(messages.runId, priorRun.id))
+      .orderBy(asc(messages.createdAt))
+      .limit(1);
+    const completedReply =
+      priorReply && !(priorReply.meta as { canceled?: boolean } | null)?.canceled ? priorReply : null;
+    const withRun = { ...session, runId: priorRun.id };
+    const simulated = test ? { wouldDo } : {};
+    if (!completedReply) {
+      return {
+        status: "silent",
+        summary: null,
+        summaryKey: "routines.run.silent",
+        ...withRun,
+        ...simulated,
+      };
+    }
+    if (test && room.id !== channel.id) {
+      wouldDo.push({ tool: "reply", title: `Reply in #${channel.name}`, effect: "K1", decision: "allow" });
+    }
+    return {
+      status: "ok",
+      summary: completedReply.body.slice(0, 200),
+      summaryKey: null,
+      ...withRun,
+      messageId: completedReply.id,
+      ...simulated,
+    };
+  }
+  const runTimeoutMs = remainingTimeoutMs();
+  if (runTimeoutMs <= 0) {
+    return {
+      ...fail("routines.run.time_limit", "The routine reached its time limit", "time_limit"),
+      ...session,
+    };
+  }
+  limits.timeoutMs = runTimeoutMs;
   const started = await deps.runtime.runFor({
     agent,
     channel: room,
@@ -1591,7 +2036,10 @@ async function execute(
     .limit(1);
   if (agentRun?.status === "failed" || agentRun?.status === "canceled") {
     const code = agentRun.errorCode ?? "";
-    const reason = LIMIT_REASONS[code] ?? (agentRun.status === "canceled" ? "canceled" : "model");
+    const reason =
+      code === "interrupted"
+        ? "interrupted"
+        : (LIMIT_REASONS[code] ?? (agentRun.status === "canceled" ? "canceled" : "model"));
     return {
       ...fail(`routines.run.${reason}`, agentRun.error ?? "The agent failed", reason),
       ...withRun,
@@ -1863,7 +2311,8 @@ export async function fireRoutineEvent(
     /** What the filters look at; without it, no author, no labels and the context as the text. */
     facts?: EventFacts;
   },
-) {
+  opts?: { deferStart?: boolean },
+): Promise<ExecutionRow[]> {
   const probe = JSON.stringify([{ kind: "event", event: input.event }]);
   const candidates = await deps.db
     .select()
@@ -1877,6 +2326,7 @@ export async function fireRoutineEvent(
     );
   const rows = await keptInChannel(deps.db, candidates, input.channelId ?? null);
   const facts = input.facts ?? { author: null, labels: [], text: input.context };
+  const triggered: ExecutionRow[] = [];
   for (const row of rows) {
     const mine = triggersOf(row).filter(
       (t): t is Extract<RoutineTrigger, { kind: "event" }> => t.kind === "event" && t.event === input.event,
@@ -1892,8 +2342,16 @@ export async function fireRoutineEvent(
       key: `event:${input.event}:${input.eventId}`,
       context: { text: input.context, ...(input.channelId ? { channelId: input.channelId } : {}) },
     });
-    if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.event");
+    if (!reg.duplicate) {
+      triggered.push(reg.run);
+      if (!opts?.deferStart) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.event");
+    } else if (opts?.deferStart && reg.run?.status === "pending") {
+      // Recovery re-entry after a crash between `registerFire` and clearing the outbox: return the
+      // still-pending execution so the workflow body starts its deterministic `rtn:<id>` workflow immediately.
+      triggered.push(reg.run);
+    }
   }
+  return triggered;
 }
 
 /**

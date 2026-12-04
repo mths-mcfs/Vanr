@@ -1,0 +1,2594 @@
+// Wave 2E verification suite:
+// 1. Live WebSocket resumable stream tests (real server + real sockets): disconnect/reconnect mid-stream
+//    with two concurrent runs, strict replay-before-live ordering with zero duplicates, requester-only
+//    private draft isolation on replay, permission revocation denial before replay, and buffer eviction /
+//    cursor-ahead resync fallback wired into RealtimeClient + runs-store.
+// 2. Real Postgres DBOS durability tests (run when VANR_TEST_POSTGRES_URL is set, matching CI's postgres
+//    job): boot-order verification, debate & routine crash-after-side-effect recovery without duplicate
+//    paid calls or duplicate side effects, interrupted agent run recovery, and one-recovery-owner legacy
+//    cutover safety.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { EventType } from "@ag-ui/core";
+import { DBOS } from "@dbos-inc/dbos-sdk";
+import { RealtimeClient } from "@vanr/client";
+import { ManualClock } from "@vanr/client/testing";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { fakeProvider } from "@vanr/engine/models/fake";
+import type { ModelRequest } from "@vanr/engine/models/types";
+import { and, eq } from "drizzle-orm";
+import postgres from "postgres";
+import { claim, settle } from "../src/claims";
+import { textProvider } from "../src/debate-benchmark";
+import {
+  debateDeadlines,
+  debateWorkflowId,
+  openDebate,
+  registerDebateWorkflow,
+  resumeDebates,
+  scheduleAdvance,
+} from "../src/debates";
+import { bindDurableDeps, DURABLE_SCHEMA, durableVersion, getDurableDeps } from "../src/durable";
+import { validateAgUiEvent } from "../src/realtime/ag-ui";
+import { DEFAULT_CHANNEL_BUFFER_SIZE } from "../src/realtime/hub";
+import {
+  drainQueues,
+  insertRoutine,
+  registerFire,
+  routineWorkflowId,
+  STALE_GRACE_MS,
+  saveRoutine,
+  startRoutineRun,
+} from "../src/routines";
+import type { RunningServer } from "../src/server";
+import { SERVER_TEST_MS, signedIn, startTestServer, TestSocket, waitFor } from "./harness";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+const {
+  agents,
+  channelMemberships,
+  debatePosts,
+  debates,
+  files,
+  messages,
+  routineExecutions,
+  routines,
+  runs,
+} = schema;
+
+describe("Wave 2E live WebSocket resumable stream", () => {
+  let server: RunningServer;
+  let workspaceId: string;
+  let ana: Person;
+  let bob: Person;
+
+  beforeAll(async () => {
+    server = await startTestServer();
+    ana = await signedIn(server, "Ana", "ana@wave2e-ws.test");
+    ({ workspaceId } = await seedWorkspace(server, ana, "Wave2E WS"));
+    bob = await memberOf(server, workspaceId, "Bob", "bob@wave2e-ws.test");
+  }, SERVER_TEST_MS);
+
+  afterAll(async () => {
+    await server?.stop();
+  }, SERVER_TEST_MS);
+
+  test(
+    "disconnect/reconnect mid-stream with two concurrent runs preserves strict replay-before-live ordering and zero duplicates",
+    async () => {
+      const ch = await seedChannel(server, workspaceId, { name: "concurrent", members: [ana, bob] });
+      const sock1 = await TestSocket.open(ana.browser, workspaceId);
+      sock1.send({ type: "subscribe", channelId: ch });
+      const sub1 = await sock1.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(sub1.seq).toBe(0);
+
+      // Start two concurrent runs interleaved while Ana is connected
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_A",
+        agentId: "agt_a",
+        text: "Alpha-1 ",
+        seq: 0,
+      });
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_B",
+        agentId: "agt_b",
+        text: "Beta-1 ",
+        seq: 0,
+      });
+      await waitFor(async () => sock1.frames.some((f) => f.type === "event" && f.seq === 2));
+      sock1.close();
+      await sock1.closed;
+
+      // While Ana is disconnected, both runs continue streaming
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_A",
+        agentId: "agt_a",
+        text: "Alpha-2 ",
+        seq: 1,
+      });
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_B",
+        agentId: "agt_b",
+        text: "Beta-2 ",
+        seq: 1,
+      });
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_A",
+        agentId: "agt_a",
+        text: "Alpha-3",
+        seq: 2,
+      });
+
+      // Ana reconnects with afterSeq: 2
+      const sock2 = await TestSocket.open(ana.browser, workspaceId);
+      sock2.send({ type: "subscribe", channelId: ch, afterSeq: 2 });
+      const sub2 = await sock2.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(sub2).toMatchObject({ type: "subscribed", channelId: ch, seq: 5, replayed: 3 });
+      expect(sub2.resync).toBeUndefined();
+
+      // Live event arrives right after reconnect
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_B",
+        agentId: "agt_b",
+        text: "Beta-3-live",
+        seq: 2,
+      });
+      await waitFor(async () => sock2.frames.some((f) => f.type === "event" && f.seq === 6));
+
+      const events = sock2.frames.filter((f) => f.type === "event");
+      expect(events.map((f) => [f.seq, f.replay ?? false, (f.event as { runId: string }).runId])).toEqual([
+        [3, true, "run_A"],
+        [4, true, "run_B"],
+        [5, true, "run_A"],
+        [6, false, "run_B"],
+      ]);
+
+      // Verify zero duplicates across disconnect + reconnect and complete reconstructed text for both runs
+      const all = [...sock1.frames, ...sock2.frames].filter((f) => f.type === "event");
+      const seqs = all.map((f) => f.seq);
+      expect(seqs).toEqual([1, 2, 3, 4, 5, 6]);
+
+      const byRun = new Map<string, string>();
+      for (const f of all) {
+        const ev = f.event as { runId: string; text: string };
+        byRun.set(ev.runId, (byRun.get(ev.runId) ?? "") + ev.text);
+      }
+      expect(byRun.get("run_A")).toBe("Alpha-1 Alpha-2 Alpha-3");
+      expect(byRun.get("run_B")).toBe("Beta-1 Beta-2 Beta-3-live");
+
+      sock2.close();
+      await sock2.closed;
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "requester-only draft events NEVER leak to another channel member on WS replay or AG-UI replay",
+    async () => {
+      const ch = await seedChannel(server, workspaceId, { name: "draft-iso", members: [ana, bob] });
+
+      // Emit a public run event + Ana's requester-only private draft + another public run event
+      server.deps.hub.toChannel(ch, {
+        type: "run.text_delta",
+        runId: "run_pub",
+        agentId: "agt_1",
+        channelId: ch,
+        text: "Visible to everyone",
+        seq: 0,
+      });
+      server.deps.hub.toUser(
+        workspaceId,
+        ana.user.id,
+        {
+          type: "run.text_delta",
+          runId: "run_draft",
+          agentId: "agt_1",
+          channelId: ch,
+          text: "TOP_SECRET_ANA_DRAFT",
+          seq: 0,
+        },
+        { channelId: ch },
+      );
+      server.deps.hub.toChannel(ch, {
+        type: "run.completed",
+        runId: "run_pub",
+        agentId: "agt_1",
+        channelId: ch,
+        status: "done",
+        messageId: "msg_1",
+      });
+
+      // Bob reconnects and replays from afterSeq: 0
+      const bobSock = await TestSocket.open(bob.browser, workspaceId);
+      bobSock.send({ type: "subscribe", channelId: ch, afterSeq: 0 });
+      const bobSub = await bobSock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(bobSub).toMatchObject({ type: "subscribed", channelId: ch, seq: 3, replayed: 2 });
+      await waitFor(async () => bobSock.frames.some((f) => f.type === "event" && f.seq === 3));
+
+      expect(JSON.stringify(bobSock.frames)).not.toContain("TOP_SECRET_ANA_DRAFT");
+      expect(JSON.stringify(bobSock.frames)).not.toContain("run_draft");
+
+      // Ana reconnects and replays from afterSeq: 0 -> sees her own private draft AND public events
+      const anaSock = await TestSocket.open(ana.browser, workspaceId);
+      anaSock.send({ type: "subscribe", channelId: ch, afterSeq: 0 });
+      const anaSub = await anaSock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(anaSub).toMatchObject({ type: "subscribed", channelId: ch, seq: 3, replayed: 3 });
+      await waitFor(async () => anaSock.frames.some((f) => f.type === "event" && f.seq === 3));
+
+      expect(JSON.stringify(anaSock.frames)).toContain("TOP_SECRET_ANA_DRAFT");
+
+      // AG-UI replay enforces exact same audience boundary and Zod schema validity
+      const bobAgUi = server.deps.hub.replayAgUi(ch, { workspaceId, userId: bob.user.id }, 0);
+      const anaAgUi = server.deps.hub.replayAgUi(ch, { workspaceId, userId: ana.user.id }, 0);
+      expect(JSON.stringify(bobAgUi.events)).not.toContain("TOP_SECRET_ANA_DRAFT");
+      expect(JSON.stringify(anaAgUi.events)).toContain("TOP_SECRET_ANA_DRAFT");
+      expect(anaAgUi.events.some((e) => e.type === EventType.TEXT_MESSAGE_CHUNK)).toBe(true);
+      for (const e of [...bobAgUi.events, ...anaAgUi.events]) {
+        expect(validateAgUiEvent(e).success).toBe(true);
+      }
+
+      bobSock.close();
+      anaSock.close();
+      await Promise.all([bobSock.closed, anaSock.closed]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "permission revocation denies replay BEFORE sending any buffered events",
+    async () => {
+      const priv = await seedChannel(server, workspaceId, {
+        name: "priv-revoke",
+        visibility: "private",
+        members: [ana, bob],
+      });
+      server.deps.hub.toChannel(priv, {
+        type: "run.text_delta",
+        runId: "r_priv",
+        agentId: "agt_1",
+        text: "before-revoke",
+        seq: 0,
+      });
+
+      // Revoke Bob's access to the private channel
+      await server.deps.db
+        .delete(channelMemberships)
+        .where(and(eq(channelMemberships.channelId, priv), eq(channelMemberships.memberId, bob.user.id)));
+
+      // Emit sensitive event after revocation
+      server.deps.hub.toChannel(priv, {
+        type: "run.text_delta",
+        runId: "r_priv",
+        agentId: "agt_1",
+        text: "SENSITIVE_AFTER_REVOKE",
+        seq: 1,
+      });
+
+      // Bob attempts to subscribe with afterSeq: 0 -> MUST get forbidden and ZERO replayed events
+      const bobSock = await TestSocket.open(bob.browser, workspaceId);
+      bobSock.send({ type: "subscribe", channelId: priv, afterSeq: 0 });
+      const errFrame = await bobSock.next((f) => f.type === "error" && f.channelId === priv);
+      expect(errFrame).toEqual({ type: "error", code: "forbidden", channelId: priv });
+      await Bun.sleep(40);
+      expect(bobSock.frames.filter((f) => f.type === "event")).toEqual([]);
+      expect(JSON.stringify(bobSock.frames)).not.toContain("SENSITIVE_AFTER_REVOKE");
+
+      bobSock.close();
+      await bobSock.closed;
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "buffer eviction, cursor-ahead, and epoch-mismatch emit resync signals and trigger HTTP active-runs refetch",
+    async () => {
+      const ch = await seedChannel(server, workspaceId, { name: "eviction", members: [ana] });
+      // Overflow the default per-channel ring buffer
+      const total = DEFAULT_CHANNEL_BUFFER_SIZE + 12;
+      for (let i = 0; i < total; i++) {
+        server.deps.hub.toChannel(ch, {
+          type: "run.text_delta",
+          runId: "run_big",
+          agentId: "agt_1",
+          text: "x",
+          seq: i,
+        });
+      }
+
+      const sock = await TestSocket.open(ana.browser, workspaceId);
+      sock.send({ type: "subscribe", channelId: ch, afterSeq: 1, epoch: server.deps.hub.streamEpoch });
+      const ack = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(ack).toEqual({
+        type: "subscribed",
+        channelId: ch,
+        epoch: server.deps.hub.streamEpoch,
+        seq: total,
+        resync: true,
+        reason: "evicted",
+      });
+      await Bun.sleep(30);
+      // Zero gapped replay frames emitted when evicted
+      expect(sock.frames.filter((f) => f.type === "event")).toEqual([]);
+
+      // Cursor ahead (simulating server restart without epoch)
+      sock.send({
+        type: "subscribe",
+        channelId: ch,
+        afterSeq: total + 500,
+        epoch: server.deps.hub.streamEpoch,
+      });
+      const ahead = await sock.next(
+        (f) => f.type === "subscribed" && f.channelId === ch && f.reason === "cursor_ahead",
+      );
+      expect(ahead).toEqual({
+        type: "subscribed",
+        channelId: ch,
+        epoch: server.deps.hub.streamEpoch,
+        seq: total,
+        resync: true,
+        reason: "cursor_ahead",
+      });
+
+      // Stale epoch even when afterSeq < total (restarted server emitted more events than client's old cursor)
+      sock.send({
+        type: "subscribe",
+        channelId: ch,
+        afterSeq: total - 2,
+        epoch: "gen_stale_previous_boot",
+      });
+      const mismatch = await sock.next(
+        (f) => f.type === "subscribed" && f.channelId === ch && f.reason === "epoch_mismatch",
+      );
+      expect(mismatch).toEqual({
+        type: "subscribed",
+        channelId: ch,
+        epoch: server.deps.hub.streamEpoch,
+        seq: total,
+        resync: true,
+        reason: "epoch_mismatch",
+      });
+
+      // Verify RealtimeClient receives the real server's eviction resync signal, resets cursor, and refetches HTTP active-runs
+      const clock = new ManualClock();
+      const resyncEvents: Array<[string, string]> = [];
+      const httpRefetches: Array<{ channelId: string; status: number; runs: unknown }> = [];
+      const cookie = [...ana.browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
+      const client = new RealtimeClient({
+        baseUrl: server.url,
+        workspaceId,
+        clock,
+        random: () => 1,
+        onChannelResync: (id, reason) => {
+          resyncEvents.push([id, reason]);
+          void ana.browser
+            .json(`/api/v1/workspaces/${workspaceId}/channels/${id}/active-runs`, "GET")
+            .then(async (res) =>
+              httpRefetches.push({
+                channelId: id,
+                status: res.status,
+                runs: ((await res.json()) as { runs: unknown }).runs,
+              }),
+            );
+        },
+        createSocket: (url) => {
+          const ws = new WebSocket(url, { headers: { cookie, origin: server.url } } as never);
+          const adapter = {
+            get readyState() {
+              return ws.readyState;
+            },
+            send: (d: string) => ws.send(d),
+            close: (code?: number, reason?: string) => ws.close(code, reason),
+            onopen: null as ((ev: unknown) => void) | null,
+            onmessage: null as ((ev: { data: unknown }) => void) | null,
+            onclose: null as ((ev: { code: number; reason: string }) => void) | null,
+            onerror: null as ((ev: unknown) => void) | null,
+          };
+          ws.onopen = (ev) => adapter.onopen?.(ev);
+          ws.onmessage = (ev) => adapter.onmessage?.({ data: ev.data });
+          ws.onclose = (ev) => adapter.onclose?.({ code: ev.code, reason: ev.reason });
+          ws.onerror = (ev) => adapter.onerror?.(ev);
+          return adapter;
+        },
+      });
+      client.subscribe(ch);
+      client.start();
+      await waitFor(async () => client.status === "open" && client.channelCursor(ch) === total);
+      expect(client.channelStreamEpoch(ch)).toBe(server.deps.hub.streamEpoch);
+
+      // Disconnect client, overflow the ring buffer while disconnected, and reconnect -> real resync + HTTP refetch!
+      for (const s of server.deps.hub.sockets()) {
+        if (s.data.userId === ana.user.id && s.data.channels.has(ch)) s.close(4000, "simulated drop");
+      }
+      await waitFor(async () => client.status === "reconnecting");
+      for (let i = 0; i < DEFAULT_CHANNEL_BUFFER_SIZE + 5; i++) {
+        server.deps.hub.toChannel(ch, {
+          type: "run.text_delta",
+          runId: "run_overflow",
+          agentId: "agt_1",
+          text: "y",
+          seq: i,
+        });
+      }
+      clock.advance(1000);
+      await waitFor(async () => resyncEvents.length === 1 && httpRefetches.length === 1);
+      expect(resyncEvents).toEqual([[ch, "evicted"]]);
+      expect(httpRefetches).toEqual([{ channelId: ch, status: 200, runs: [] }]);
+      expect(client.channelCursor(ch)).toBe(total + DEFAULT_CHANNEL_BUFFER_SIZE + 5);
+
+      client.stop();
+      sock.close();
+      await sock.closed;
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+const lastText = (req: ModelRequest) =>
+  req.messages
+    .at(-1)
+    ?.content.flatMap((c) => (c.type === "text" ? [c.text] : []))
+    .join("") ?? "";
+
+const debatePosition = (answer: string) =>
+  `Position: ${answer}.\n${JSON.stringify({ answer, confidence: 0.8, reason: "", evidence: [] })}`;
+
+function makeDebateProvider(onCall: (agent: string, isSynthesis: boolean) => string) {
+  const scripted = textProvider((req) => {
+    const agent = /^You are (\S+)/.exec(req.system)?.[1] ?? "?";
+    return onCall(agent, /^Write the synthesis/.test(lastText(req)));
+  });
+  const fake = fakeProvider();
+  const isDebate = (req: ModelRequest) => /^(Round \d+ of|Write the synthesis)/.test(lastText(req));
+  return {
+    kind: "fake" as const,
+    stream: (req: ModelRequest) => (isDebate(req) ? scripted : fake).stream(req),
+  };
+}
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real Postgres"), () => {
+  test(
+    "debates: DBOS workflow recovery after crash-after-side-effect reuses effect_keys without duplicate turns, and legacy open debates stay on legacy recovery (zero forced cutover)",
+    async () => {
+      const url = await testDatabaseUrl("w2e_deb");
+      const admin = postgres(url, { max: 1, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let server2: RunningServer | null = null;
+      try {
+        const calls1: string[] = [];
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((agent, synth) => {
+            calls1.push(`${agent}:${synth ? "synth" : "turn"}`);
+            return synth
+              ? JSON.stringify({ summary: "Consensus reached", decision: "Ship" })
+              : debatePosition("Ship");
+          }),
+        });
+        expect(server1.deps.assignmentEngine.kind).toBe("dbos");
+
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@w2e-deb.test");
+        const { workspaceId } = await seedWorkspace(s1, ana, "W2E Debate");
+        const mkAgent = async (handle: string) => {
+          const [a] = await s1.deps.db
+            .insert(agents)
+            .values({
+              id: newId("agt"),
+              workspaceId,
+              name: handle,
+              handle,
+              role: "support",
+              instructions: "",
+              model: "claude-haiku-5-5",
+              ownerUserId: ana.user.id,
+              appearance: { color: "blue", eyes: "dot", adornment: "none" },
+            })
+            .returning();
+          if (!a) throw new Error("agent insert failed");
+          return a;
+        };
+        const agtA = await mkAgent("Alpha");
+        const agtB = await mkAgent("Beta");
+
+        // 1. Run a real DBOS-backed debate to verify workflow registration & deterministic workflow ID
+        const deb = await openDebate(server1.deps, {
+          workspaceId,
+          title: "DBOS crash recovery",
+          goal: "Verify crash-after-side-effect",
+          agentIds: [agtA.id, agtB.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await server1.deps.runtime.settle();
+        const wfId = debateWorkflowId(deb.id);
+        const [wfRow] = await admin<{ workflow_uuid: string; status: string; application_version: string }[]>`
+          select workflow_uuid, status, application_version
+          from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid = ${wfId}
+        `;
+        expect(wfRow).toEqual({ workflow_uuid: wfId, status: "SUCCESS", application_version: "1" });
+
+        // 2. Now simulate a crash right AFTER Alpha's paid LLM call settled in `effect_keys`, before posts/synthesis committed,
+        //    AND insert a legacy pre-upgrade open debate with NO DBOS workflow row!
+        const legacyDebateId = newId("deb");
+        const at = new Date();
+        await server1.deps.db.insert(debates).values({
+          id: legacyDebateId,
+          workspaceId,
+          title: "Legacy pre-upgrade debate",
+          goal: "Must recover via legacy loop without forced DBOS cutover",
+          status: "open",
+          phase: "debating",
+          round: 0,
+          roundLimit: 0,
+          format: "decision",
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          leadUserId: ana.user.id,
+          agentIds: [agtA.id],
+          userIds: [],
+          speakers: [{ type: "agent", id: agtA.id }],
+          leadAgentId: agtA.id,
+          pendingSpeakers: [{ type: "agent", id: agtA.id }],
+          style: "standard",
+          roles: {},
+          channelId: null,
+          origin: { kind: "manual" },
+          options: [],
+          pseudonyms: { [agtA.id]: "A" },
+          spendCapPercent: 10,
+          spendCapUsd: 1,
+          createdAt: at,
+          updatedAt: at,
+        });
+
+        // Reset `deb` to pre-commit open state with Alpha's side-effect already settled in `effect_keys`
+        await server1.deps.db.delete(debatePosts).where(eq(debatePosts.debateId, deb.id));
+        await server1.deps.db
+          .update(debates)
+          .set({
+            status: "open",
+            phase: "debating",
+            round: 0,
+            pendingSpeakers: [
+              { type: "agent", id: agtA.id },
+              { type: "agent", id: agtB.id },
+            ],
+            synthesis: null,
+            endReason: null,
+          })
+          .where(eq(debates.id, deb.id));
+        const alphaKey = `debate-turn:${deb.id}:0:${agtA.id}`;
+        const claimed = await claim(server1.deps.db, {
+          key: alphaKey,
+          workspaceId,
+          tool: "debate.turn",
+          leaseMs: 60_000,
+          now: at,
+        });
+        if (claimed === "held" || "done" in claimed) throw new Error("expected fresh claim");
+        await settle(server1.deps.db, alphaKey, claimed.token, {
+          content: JSON.stringify({ text: debatePosition("CachedAlpha"), runId: "run_cached_alpha" }),
+          isError: false,
+        });
+
+        await server1.stop();
+        server1 = null;
+
+        // Rewind DBOS workflow row `deb:<id>` to PENDING (simulating abrupt crash mid-workflow before server #2 boots)
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${wfId}
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'PENDING', output = null, error = null
+          where workflow_uuid = ${wfId}
+        `;
+
+        // 3. Boot server #2 on the SAME Postgres database: DBOS launches BEFORE resumeDebates!
+        const calls2: { agent: string; synth: boolean; goal: string }[] = [];
+        server2 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: {
+            kind: "fake",
+            stream: (req) => {
+              const agent = /^You are (\S+)/.exec(req.system)?.[1] ?? "?";
+              const synth = /^Write the synthesis/.test(lastText(req));
+              const isCrashDebate = req.system.includes("Verify crash-after-side-effect");
+              calls2.push({ agent, synth, goal: isCrashDebate ? "dbos" : "legacy" });
+              return textProvider(() =>
+                synth
+                  ? JSON.stringify({ summary: "Recovered synthesis", decision: "Ship" })
+                  : debatePosition("Ship"),
+              ).stream(req);
+            },
+          },
+        });
+
+        // Wait until BOTH the DBOS-recovered debate (including DBOS status commit) and the legacy debate finish
+        const s2 = server2;
+        await waitFor(async () => {
+          const [d1] = await s2.deps.db.select().from(debates).where(eq(debates.id, deb.id));
+          const [d2] = await s2.deps.db.select().from(debates).where(eq(debates.id, legacyDebateId));
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${wfId}
+          `;
+          return d1?.status === "done" && d2?.status === "done" && wf?.status === "SUCCESS";
+        });
+        await server2.deps.runtime.settle();
+
+        // Alpha's paid turn for `deb` MUST NOT be called again (reused settled effect_keys!), Beta runs once, synthesis runs once
+        const dbosCalls = calls2.filter((c) => c.goal === "dbos");
+        expect(dbosCalls.filter((c) => !c.synth && c.agent === "Alpha")).toHaveLength(0);
+        expect(dbosCalls.filter((c) => !c.synth && c.agent === "Beta")).toHaveLength(1);
+        expect(dbosCalls.filter((c) => c.synth)).toHaveLength(1);
+
+        // Verify Alpha's cached post was persisted once (no duplicate posts!)
+        const postsAfter = await server2.deps.db
+          .select()
+          .from(debatePosts)
+          .where(eq(debatePosts.debateId, deb.id));
+        const alphaPosts = postsAfter.filter((p) => p.kind === "turn" && p.author.id === agtA.id);
+        expect(alphaPosts).toHaveLength(1);
+        expect(alphaPosts[0]?.body).toContain("CachedAlpha");
+
+        // Verify DBOS recovered the original `deb:<id>` workflow with ZERO fork/double-recovery
+        const wfAfter = await admin<{ workflow_uuid: string; status: string }[]>`
+          select workflow_uuid, status
+          from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid like ${`${wfId}%`}
+        `;
+        expect([...wfAfter]).toEqual([{ workflow_uuid: wfId, status: "SUCCESS" }]);
+
+        // Verify legacy pre-upgrade debate completed WITHOUT creating any DBOS workflow (zero forced cutover!)
+        const legacyWfs = await admin<{ workflow_uuid: string }[]>`
+          select workflow_uuid
+          from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid like ${`${debateWorkflowId(legacyDebateId)}%`}
+        `;
+        expect([...legacyWfs]).toEqual([]);
+      } finally {
+        await server1?.stop();
+        await server2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "routines: DBOS crash-after-side-effect recovery (file + interrupted agent run) and legacy running row cutover safety",
+    async () => {
+      const url = await testDatabaseUrl("w2e_rtn");
+      const admin = postgres(url, { max: 1, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let server2: RunningServer | null = null;
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: textProvider(() => "Generated report v1"),
+        });
+
+        const ana = await signedIn(server1, "Ana", "ana@w2e-rtn.test");
+        const { workspaceId, general } = await seedWorkspace(server1, ana, "W2E Routine");
+        const [agt] = await server1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "Rita",
+            handle: "rita",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await server1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        // A. File routine: execute once so DBOS creates deterministic workflow `rtn:<id>`, then simulate
+        //    crash right AFTER `createFile` + `effect_keys` settled and BEFORE `routine_executions` finished.
+        const [fileRoutine] = await server1.deps.db
+          .insert(routines)
+          .values({
+            id: newId("rtn"),
+            workspaceId,
+            name: "File Report",
+            prompt: "Write report",
+            agentId: agt.id,
+            target: { kind: "file" },
+            trigger: { kind: "webhook" },
+            createdBy: ana.user.id,
+          })
+          .returning();
+        if (!fileRoutine) throw new Error("fileRoutine insert failed");
+
+        const regFile = await registerFire(server1.deps, fileRoutine.id, {
+          trigger: "webhook",
+          key: "file-crash-1",
+        });
+        if (regFile.duplicate) throw new Error("unexpected duplicate");
+        const doneFile = await startRoutineRun(server1.deps, regFile.run);
+        expect(doneFile.status).toBe("ok");
+        const existingFileId = String(doneFile.summaryVars?.fileId ?? "");
+        expect(existingFileId).toStartWith("file_");
+
+        const fileWfId = routineWorkflowId(regFile.run.id);
+        const [fileWf] = await admin<{ workflow_uuid: string; status: string }[]>`
+          select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${fileWfId}
+        `;
+        expect(fileWf).toEqual({ workflow_uuid: fileWfId, status: "SUCCESS" });
+
+        // Simulate crash state for file routine: file & effect_keys already committed, routine_executions still `running`!
+        const startedAt = new Date(Date.now() - 5_000);
+        const deadlineAt = new Date(Date.now() + 30 * 60_000);
+        await server1.deps.db
+          .update(routineExecutions)
+          .set({
+            status: "running",
+            startedAt,
+            deadlineAt,
+            finishedAt: null,
+            summary: null,
+            summaryVars: null,
+          })
+          .where(eq(routineExecutions.id, regFile.run.id));
+        await server1.deps.db
+          .update(routines)
+          .set({ runningSince: startedAt, runningUntil: deadlineAt })
+          .where(eq(routines.id, fileRoutine.id));
+
+        // B. Conversation routine: simulate crash mid-agent-run (trigger message posted, agent run left `running`)
+        const [chanRoutine] = await server1.deps.db
+          .insert(routines)
+          .values({
+            id: newId("rtn"),
+            workspaceId,
+            name: "Channel Digest",
+            prompt: "Summarize channel",
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            trigger: { kind: "webhook" },
+            createdBy: ana.user.id,
+          })
+          .returning();
+        if (!chanRoutine) throw new Error("chanRoutine insert failed");
+
+        const regChan = await registerFire(server1.deps, chanRoutine.id, {
+          trigger: "webhook",
+          key: "chan-crash-1",
+        });
+        if (regChan.duplicate) throw new Error("unexpected duplicate");
+        const doneChan = await startRoutineRun(server1.deps, regChan.run);
+        expect(doneChan.status).toBe("ok");
+        const chanWfId = routineWorkflowId(regChan.run.id);
+
+        // Delete the reply message, mark the prior agent run as still `running` (simulating abrupt crash mid-run),
+        // and revert routine_executions to `running`!
+        if (doneChan.runId) {
+          await server1.deps.db.delete(messages).where(eq(messages.runId, doneChan.runId));
+          await server1.deps.db
+            .update(runs)
+            .set({ status: "running", finishedAt: null, errorCode: null, error: null })
+            .where(eq(runs.id, doneChan.runId));
+        }
+        await server1.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt, deadlineAt, finishedAt: null, runId: null, messageId: null })
+          .where(eq(routineExecutions.id, regChan.run.id));
+        await server1.deps.db
+          .update(routines)
+          .set({ runningSince: startedAt, runningUntil: deadlineAt })
+          .where(eq(routines.id, chanRoutine.id));
+
+        // C. Legacy pre-upgrade expired `running` execution (NO DBOS workflow!)
+        const [legacyRoutine] = await server1.deps.db
+          .insert(routines)
+          .values({
+            id: newId("rtn"),
+            workspaceId,
+            name: "Legacy Sweeper Routine",
+            prompt: "Legacy",
+            agentId: agt.id,
+            target: { kind: "file" },
+            trigger: { kind: "webhook" },
+            createdBy: ana.user.id,
+          })
+          .returning();
+        if (!legacyRoutine) throw new Error("legacyRoutine insert failed");
+        const expiredStart = new Date(Date.now() - 60 * 60_000);
+        const expiredDeadline = new Date(Date.now() - STALE_GRACE_MS - 60_000);
+        const legacyExecId = newId("rrun");
+        await server1.deps.db.insert(routineExecutions).values({
+          id: legacyExecId,
+          routineId: legacyRoutine.id,
+          at: expiredStart,
+          status: "running",
+          trigger: "webhook",
+          startedAt: expiredStart,
+          deadlineAt: expiredDeadline,
+        });
+        await server1.deps.db
+          .update(routines)
+          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
+          .where(eq(routines.id, legacyRoutine.id));
+
+        // Also seed an expired `running` execution WITH an active PENDING DBOS workflow to prove
+        // `drainQueues` / `recoverInterrupted` NEVER double-recovers a DBOS-owned execution!
+        const [guardRoutine] = await server1.deps.db
+          .insert(routines)
+          .values({
+            id: newId("rtn"),
+            workspaceId,
+            name: "DBOS Owned Guard",
+            prompt: "Guard",
+            agentId: agt.id,
+            target: { kind: "file" },
+            trigger: { kind: "webhook" },
+            createdBy: ana.user.id,
+          })
+          .returning();
+        if (!guardRoutine) throw new Error("guardRoutine insert failed");
+        const regGuard = await registerFire(server1.deps, guardRoutine.id, {
+          trigger: "webhook",
+          key: "guard-1",
+        });
+        if (regGuard.duplicate) throw new Error("unexpected duplicate");
+        await startRoutineRun(server1.deps, regGuard.run);
+        const guardWfId = routineWorkflowId(regGuard.run.id);
+
+        await server1.stop();
+        server1 = null;
+
+        // Rewind `fileWfId` and `chanWfId` in DBOS to PENDING (simulating crash right before step 3 / during step 2)
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${fileWfId}, ${chanWfId})
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'PENDING', output = null, error = null
+          where workflow_uuid in (${fileWfId}, ${chanWfId})
+        `;
+
+        // Boot server #2 on SAME Postgres DB with a counter on model calls!
+        let fileModelCalls = 0;
+        let chanModelCalls = 0;
+        server2 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: textProvider((req) => {
+            if (req.system.includes("write a document")) {
+              fileModelCalls++;
+              return "SHOULD NOT BE CALLED ON RECOVERED FILE";
+            }
+            chanModelCalls++;
+            return "Recovered channel answer";
+          }),
+        });
+
+        // Wait for DBOS to automatically recover BOTH `fileWfId` and `chanWfId` (including DBOS status commit)!
+        const s2 = server2;
+        await waitFor(async () => {
+          const [fExec] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regFile.run.id));
+          const [cExec] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regChan.run.id));
+          const wfs = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid in (${fileWfId}, ${chanWfId})
+          `;
+          return (
+            fExec?.status === "ok" &&
+            cExec?.status === "ok" &&
+            wfs.length === 2 &&
+            wfs.every((w) => w.status === "SUCCESS")
+          );
+        });
+        await server2.deps.runtime.settle();
+
+        // 1. File routine recovered with ZERO extra LLM calls and ZERO duplicate files!
+        expect(fileModelCalls).toBe(0);
+        const workspaceFiles = await server2.deps.db
+          .select()
+          .from(files)
+          .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+        // Only the 2 files created during server1 (fileRoutine + guardRoutine); zero duplicate from recovery!
+        expect(workspaceFiles.filter((f) => f.title.startsWith("File Report"))).toHaveLength(1);
+        const [recoveredFileExec] = await server2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regFile.run.id));
+        expect(recoveredFileExec?.summaryVars?.fileId).toBe(existingFileId);
+
+        // 2. Conversation routine recovered cleanly after interrupted agent run with ZERO duplicate trigger messages!
+        expect(chanModelCalls).toBe(1);
+        const triggerMsgs = await server2.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regChan.run.id}`));
+        expect(triggerMsgs).toHaveLength(1);
+        // Prior interrupted run was failed by boot cleanup BEFORE DBOS launched
+        if (doneChan.runId) {
+          const [prior] = await server2.deps.db.select().from(runs).where(eq(runs.id, doneChan.runId));
+          expect(prior).toMatchObject({ status: "failed", errorCode: "interrupted" });
+        }
+
+        // 3. One recovery owner check: put guard execution into expired `running` with PENDING DBOS row,
+        //    run `drainQueues`: legacy row MUST become `interrupted`, DBOS-owned row MUST be skipped!
+        await server2.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline, finishedAt: null })
+          .where(eq(routineExecutions.id, regGuard.run.id));
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'PENDING'
+          where workflow_uuid = ${guardWfId}
+        `;
+
+        await drainQueues(server2.deps);
+        await server2.deps.runtime.settle();
+
+        const [legacyAfter] = await server2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, legacyExecId));
+        expect(legacyAfter).toMatchObject({ status: "failed", reason: "interrupted" });
+        // Legacy row NEVER forcibly migrated into DBOS!
+        const legacyWfs = await admin<{ workflow_uuid: string }[]>`
+          select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid like ${`${routineWorkflowId(legacyExecId)}%`}
+        `;
+        expect([...legacyWfs]).toEqual([]);
+
+        // DBOS-owned row was NOT touched by legacy sweeper!
+        const [guardAfter] = await server2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regGuard.run.id));
+        expect(guardAfter?.status).toBe("running");
+
+        // Restore guard workflow status so shutdown is clean
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'SUCCESS'
+          where workflow_uuid = ${guardWfId}
+        `;
+      } finally {
+        await server1?.stop();
+        await server2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "DBOS edge cases: local co-hosted server preserves DBOS owner deps, debate access-loss advances, routine debate child workflow, claimed routine version consistency, and transactional file receipt across post-commit failure",
+    async () => {
+      const url = await testDatabaseUrl("w2e_edge");
+      const admin = postgres(url, { max: 1, onnotice: () => {} });
+      let dbosSrv: RunningServer | null = null;
+      let localSrv: RunningServer | null = null;
+      let dbosSrv2: RunningServer | null = null;
+      try {
+        let modelCalls = 0;
+        dbosSrv = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) => {
+            modelCalls++;
+            return synth
+              ? JSON.stringify({ summary: "Edge consensus", decision: "Ship" })
+              : debatePosition("Ship");
+          }),
+        });
+        const s1 = dbosSrv;
+
+        // 1. Co-hosted local PGlite server MUST NOT overwrite or clear the active DBOS owner's depsGetter,
+        //    and bindDurableDeps rejects a second binding in the same process.
+        expect(() => bindDurableDeps(() => s1.deps)).toThrow(/already bound/);
+        localSrv = await startTestServer({ engine: "local" });
+        expect(getDurableDeps()).toBe(s1.deps);
+        await localSrv.stop();
+        localSrv = null;
+        expect(getDurableDeps()).toBe(s1.deps);
+
+        const ana = await signedIn(s1, "Ana", "ana@w2e-edge.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "W2E Edge");
+        const bob = await memberOf(s1, workspaceId, "Bob", "bob@w2e-edge.test");
+        const priv = await seedChannel(s1, workspaceId, {
+          name: "edge-priv",
+          visibility: "private",
+          members: [ana, bob],
+        });
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "EdgeBot",
+            handle: "edgebot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        // 2. Debate parked in `human_turn` (`SUCCESS` workflow) whose only pending person loses private channel access:
+        //    `resumeDebates` runs `dropOutside` and advances the debate to `done` instead of stalling forever.
+        const humanDeb = await openDebate(s1.deps, {
+          workspaceId,
+          channelId: priv,
+          title: "Access loss debate",
+          goal: "Advance when pending person loses access",
+          agentIds: [agt.id],
+          speakers: [
+            { type: "agent", id: agt.id },
+            { type: "person", id: bob.user.id },
+          ],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await s1.deps.runtime.settle();
+        const [parked] = await s1.deps.db.select().from(debates).where(eq(debates.id, humanDeb.id));
+        expect(parked?.phase).toBe("human_turn");
+        // Revoke Bob's access directly in DB without calling releaseSeats -> resumeDebates must catch it via dropOutside!
+        await s1.deps.db
+          .delete(channelMemberships)
+          .where(and(eq(channelMemberships.channelId, priv), eq(channelMemberships.memberId, bob.user.id)));
+        await resumeDebates(s1.deps);
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, humanDeb.id));
+          return d?.status === "done";
+        });
+        await s1.deps.runtime.settle();
+
+        // 3. Debate routine opens debate inside `routine_execute` and launches `deb:<id>` from `routineWorkflowFn`
+        //    workflow body (NOT inside the step!), advancing the debate to `done`.
+        const debRoutine = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Debate Routine",
+            prompt: "Run a structured debate",
+            agentId: agt.id,
+            target: { kind: "debate", agentIds: [agt.id], roundLimit: 1 },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 2,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regDebRtn = await registerFire(s1.deps, debRoutine.id, {
+          trigger: "webhook",
+          key: "deb-rtn-1",
+        });
+        if (regDebRtn.duplicate) throw new Error("unexpected duplicate");
+        const doneDebRtn = await startRoutineRun(s1.deps, regDebRtn.run);
+        expect(doneDebRtn.status).toBe("ok");
+        const openedDebId = String(doneDebRtn.summaryVars?.debateId ?? "");
+        expect(openedDebId).toStartWith("deb_");
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, openedDebId));
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${debateWorkflowId(openedDebId)}
+          `;
+          return d?.status === "done" && wf?.status === "SUCCESS";
+        });
+        await s1.deps.runtime.settle();
+        const [debChildWf] = await admin<{ workflow_uuid: string; status: string }[]>`
+          select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${debateWorkflowId(openedDebId)}
+        `;
+        expect(debChildWf).toEqual({ workflow_uuid: debateWorkflowId(openedDebId), status: "SUCCESS" });
+
+        // 4. Routine claimed at v1 (`target: file`), then edited to v2 (`target: channel`) before `routine_execute`:
+        //    `loadRunningContext` reloads claimed v1 from `routine_versions` so it still writes a file (NOT a channel message)!
+        const versionedRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Versioned File Routine",
+            prompt: "Write v1 file",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 2,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regVer = await registerFire(s1.deps, versionedRtn.id, { trigger: "webhook", key: "ver-1" });
+        if (regVer.duplicate) throw new Error("unexpected duplicate");
+        const firstVer = await startRoutineRun(s1.deps, regVer.run);
+        expect(firstVer.status).toBe("ok");
+        // Now edit routine to v2 pointing to `general` channel
+        await saveRoutine(
+          s1.deps,
+          versionedRtn,
+          {
+            active: true,
+            restart: false,
+            content: {
+              name: "Versioned Channel Routine v2",
+              prompt: "Post in channel v2",
+              agentId: agt.id,
+              target: { kind: "channel", channelId: general },
+              triggers: [{ kind: "webhook" }],
+              policy: {
+                missed: "once",
+                missedWindowMin: 60,
+                overlap: "skip",
+                maxCostUsd: 2,
+                maxSteps: 12,
+                maxMinutes: 30,
+                retries: 2,
+                pauseAfterFailures: 3,
+                alert: "dm",
+                review: false,
+              },
+            },
+          },
+          { type: "person", id: ana.user.id },
+        );
+        // Simulate crash right after `routine_claim` committed version=1 (before `routine_execute` ran):
+        // delete the prior file & receipt, rewind routine_executions to `running` with `version: 1`, and rewind DBOS workflow to PENDING!
+        const verWfId = routineWorkflowId(regVer.run.id);
+        await s1.deps.db
+          .delete(schema.effectKeys)
+          .where(eq(schema.effectKeys.key, `routine-file:${regVer.run.id}`));
+        await s1.deps.db
+          .delete(files)
+          .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+        const startedAt = new Date(Date.now() - 2_000);
+        const deadlineAt = new Date(Date.now() + 30 * 60_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({
+            status: "running",
+            version: 1,
+            startedAt,
+            deadlineAt,
+            finishedAt: null,
+            summary: null,
+            summaryVars: null,
+          })
+          .where(eq(routineExecutions.id, regVer.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: startedAt, runningUntil: deadlineAt })
+          .where(eq(routines.id, versionedRtn.id));
+
+        // 5. Open round with 0 pending speakers while its DBOS workflow is still `PENDING` (crash between answerRound & scheduleAdvance)
+        const zeroPendingDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Zero pending recovery",
+          goal: "Recover round with zero pending speakers",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await s1.deps.runtime.settle();
+        const zeroWfId = debateWorkflowId(zeroPendingDeb.id);
+        // Rewind debate to open/human_turn with pendingSpeakers=[] and keep workflow PENDING with a cached step returning `false`
+        await s1.deps.db
+          .update(debates)
+          .set({ status: "open", phase: "human_turn", pendingSpeakers: [], synthesis: null, endReason: null })
+          .where(eq(debates.id, zeroPendingDeb.id));
+
+        // 6. Transactional file receipt: simulate post-commit `reindex` failure in `createFile` ->
+        //    the receipt committed inside `createFile.inTx` MUST remain `done` and retry reuses the file without calling the model again!
+        const fileFailRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Tx Receipt File",
+            prompt: "Write tx receipt doc",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 2,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regTxFile = await registerFire(s1.deps, fileFailRtn.id, {
+          trigger: "webhook",
+          key: "tx-file-1",
+        });
+        if (regTxFile.duplicate) throw new Error("unexpected duplicate");
+        const origToWorkspace = s1.deps.hub.toWorkspace;
+        const origComplete = s1.deps.runtime.complete;
+        let publishThrows = 0;
+        let txModelCalls = 0;
+        s1.deps.hub.toWorkspace = (...args) => {
+          if (args[1]?.type === "file.created" && publishThrows++ === 0) {
+            throw new Error("SIMULATED_POST_COMMIT_PUBLISH_FAILURE");
+          }
+          return origToWorkspace.apply(s1.deps.hub, args);
+        };
+        s1.deps.runtime.complete = async (...args) => {
+          txModelCalls++;
+          return origComplete.apply(s1.deps.runtime, args);
+        };
+        try {
+          // First attempt commits the file + receipt in `createFile.inTx`, then throws during post-commit `publishFile`!
+          const failedFirst = await startRoutineRun(s1.deps, regTxFile.run);
+          expect(failedFirst.status).toBe("failed");
+          expect(txModelCalls).toBe(1);
+          const [receiptAfterPublishFail] = await s1.deps.db
+            .select()
+            .from(schema.effectKeys)
+            .where(eq(schema.effectKeys.key, `routine-file:${regTxFile.run.id}`));
+          expect(receiptAfterPublishFail?.status).toBe("done");
+          // Retry attempt (same `retryOf = regTxFile.run.id`) MUST reuse the committed file with ZERO extra LLM calls!
+          const [retryExec] = await s1.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.retryOf, regTxFile.run.id));
+          if (!retryExec) throw new Error("expected queued retry execution");
+          const retried = await startRoutineRun(s1.deps, retryExec);
+          expect(retried.status).toBe("ok");
+          expect(txModelCalls).toBe(1);
+          const txDocs = await s1.deps.db
+            .select()
+            .from(files)
+            .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+          expect(txDocs.filter((f) => f.title.startsWith("Tx Receipt File"))).toHaveLength(1);
+        } finally {
+          s1.deps.hub.toWorkspace = origToWorkspace;
+          s1.deps.runtime.complete = origComplete;
+        }
+
+        // 7. `drainQueues` starvation check: 55 active DBOS-owned `running` executions with expired deadlines
+        //    MUST be excluded in SQL before `LIMIT 50` so a legacy (non-DBOS) expired `running` execution is still swept!
+        const expiredStart = new Date(Date.now() - 4 * 60 * 60_000);
+        const expiredDeadline = new Date(Date.now() - 2 * 60 * 60_000);
+        const dbosDummyIds: string[] = [];
+        const currentVer = durableVersion();
+        if (!currentVer) throw new Error("expected active DBOS version");
+        for (let i = 0; i < 55; i++) {
+          const execId = `rrun_dbos_busy_${i}`;
+          dbosDummyIds.push(execId);
+          await s1.deps.db.insert(routineExecutions).values({
+            id: execId,
+            routineId: fileFailRtn.id,
+            trigger: "webhook",
+            dedupeKey: `busy-key-${i}`,
+            status: "running",
+            attempt: 1,
+            at: expiredStart,
+            startedAt: expiredStart,
+            deadlineAt: expiredDeadline,
+          });
+          await admin`
+            insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+              (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+            values
+              (${routineWorkflowId(execId)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, ${currentVer}, 'vanr-durable')
+            on conflict (workflow_uuid) do nothing
+          `;
+        }
+        const legacyStarveId = "rrun_legacy_unstarved";
+        await s1.deps.db.insert(routineExecutions).values({
+          id: legacyStarveId,
+          routineId: fileFailRtn.id,
+          trigger: "webhook",
+          dedupeKey: "legacy-starve-key",
+          status: "running",
+          attempt: 1,
+          at: new Date(Date.now() - 3 * 60 * 60_000),
+          startedAt: new Date(Date.now() - 3 * 60 * 60_000),
+          deadlineAt: new Date(Date.now() - 90 * 60_000),
+        });
+        await drainQueues(s1.deps);
+        const [legacyAfterDrain] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, legacyStarveId));
+        expect(legacyAfterDrain?.status).toBe("failed");
+        expect(legacyAfterDrain?.summaryKey).toBe("routines.run.interrupted");
+        // Clean up the 55 synthetic DBOS rows before rebooting server #2 so DBOS doesn't try to recover fake IDs
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid like 'rtn:rrun_dbos_busy_%'
+        `;
+        await s1.deps.db.delete(routineExecutions).where(eq(routineExecutions.routineId, fileFailRtn.id));
+
+        // 8. Lost/expired claim inside `createFile.inTx` rolls back the file row atomically (0 duplicate files)
+        const lostClaimRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Lost Claim Rollback File",
+            prompt: "Write doc while claim gets stolen",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regLostClaim = await registerFire(s1.deps, lostClaimRtn.id, {
+          trigger: "webhook",
+          key: "lost-claim-1",
+        });
+        if (regLostClaim.duplicate) throw new Error("unexpected duplicate");
+        let stolenCount = 0;
+        const origCompleteLost = s1.deps.runtime.complete;
+        s1.deps.runtime.complete = async (...args) => {
+          const out = await origCompleteLost.apply(s1.deps.runtime, args);
+          // Simulate another attempt stealing the `effect_keys` claim before `createFile.inTx` runs
+          const stolen = await s1.deps.db
+            .update(schema.effectKeys)
+            .set({ runId: "stolen.token" })
+            .where(eq(schema.effectKeys.key, `routine-file:${regLostClaim.run.id}`))
+            .returning({ key: schema.effectKeys.key });
+          stolenCount = stolen.length;
+          return out;
+        };
+        try {
+          const lostOut = await startRoutineRun(s1.deps, regLostClaim.run);
+          expect(stolenCount).toBe(1);
+          expect(lostOut.status).toBe("failed");
+          expect(lostOut.summary).toContain("lost or expired before commit");
+          const lostDocs = await s1.deps.db
+            .select()
+            .from(files)
+            .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+          expect(lostDocs.filter((f) => f.title.startsWith("Lost Claim Rollback File"))).toHaveLength(0);
+        } finally {
+          s1.deps.runtime.complete = origCompleteLost;
+        }
+
+        // 9. `overlap: "queue"` dispatches queued execution B immediately via a fresh DBOS fork (`:f1`) when A completes
+        const queueRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Overlap Queue Routine",
+            prompt: "Write queued doc",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "queue",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regQ1 = await registerFire(s1.deps, queueRtn.id, { trigger: "webhook", key: "q-1" });
+        const regQ2 = await registerFire(s1.deps, queueRtn.id, { trigger: "webhook", key: "q-2" });
+        if (regQ1.duplicate || regQ2.duplicate) throw new Error("unexpected duplicate");
+        let releaseQ1!: () => void;
+        let q1Entered!: () => void;
+        const q1Gate = new Promise<void>((r) => {
+          releaseQ1 = r;
+        });
+        const q1Started = new Promise<void>((r) => {
+          q1Entered = r;
+        });
+        const origCompleteQ = s1.deps.runtime.complete;
+        let qCalls = 0;
+        s1.deps.runtime.complete = async (...args) => {
+          if (qCalls++ === 0) {
+            q1Entered();
+            await q1Gate;
+          }
+          return origCompleteQ.apply(s1.deps.runtime, args);
+        };
+        let p1: Promise<unknown> | null = null;
+        try {
+          p1 = startRoutineRun(s1.deps, regQ1.run);
+          await q1Started;
+          // Fire B while A is running -> B's base workflow `rtn:<B>` parks B as `queued` and finishes `SUCCESS`
+          const parkedQ2 = await startRoutineRun(s1.deps, regQ2.run);
+          expect(parkedQ2.status).toBe("queued");
+          // Now release A -> `stepCompleteRoutine` computes fork `:f1` for B and launches it IMMEDIATELY!
+          releaseQ1();
+          const doneQ1 = (await p1) as Awaited<ReturnType<typeof startRoutineRun>>;
+          expect(doneQ1.status).toBe("ok");
+          await waitFor(async () => {
+            const [bRow] = await s1.deps.db
+              .select()
+              .from(routineExecutions)
+              .where(eq(routineExecutions.id, regQ2.run.id));
+            return bRow?.status === "ok";
+          });
+          const [q2ForkWf] = await admin<{ workflow_uuid: string; status: string }[]>`
+            select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regQ2.run.id, 1)}
+          `;
+          expect(q2ForkWf?.workflow_uuid).toBe(routineWorkflowId(regQ2.run.id, 1));
+        } finally {
+          releaseQ1();
+          s1.deps.runtime.complete = origCompleteQ;
+          await p1?.catch(() => {});
+        }
+
+        // 10. Workspace-visible manual debate concluding triggers a `debate.concluded` routine from
+        //     `debateWorkflowFn` body (outside `debate_step`) and runs its DBOS workflow to `ok`!
+        const onConcludedRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "On Debate Concluded",
+            prompt: "Summarize concluded debate",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "event", event: "debate.concluded" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const eventDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Event Trigger Debate",
+          goal: "Trigger debate.concluded routine",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, eventDeb.id));
+          const [eRun] = await s1.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.routineId, onConcludedRtn.id));
+          return d?.status === "done" && eRun?.status === "ok";
+        });
+        const [triggeredExec] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.routineId, onConcludedRtn.id));
+        if (!triggeredExec) throw new Error("expected debate.concluded execution");
+        await waitFor(async () => {
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(triggeredExec.id)}
+          `;
+          return wf?.status === "SUCCESS";
+        });
+        await s1.deps.runtime.settle();
+
+        // 11. `advanceDurable` local fallback (`!canUseDurable(deps)`) checks `.more` on `step()` and stops
+        //     after 1 step on a `human_turn` debate (never spinning 500 times).
+        const humanFallbackDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Fallback human turn",
+          goal: "Verify advanceDurable local fallback checks .more",
+          agentIds: [],
+          userIds: [ana.user.id],
+          speakers: [{ type: "person", id: ana.user.id }],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+          deferAdvance: true,
+        });
+        await s1.deps.db
+          .update(debates)
+          .set({ phase: "human_turn" })
+          .where(eq(debates.id, humanFallbackDeb.id));
+        let nowReads = 0;
+        let fallbackQueries = 0;
+        const origNow = s1.deps.now;
+        const origSelect = s1.deps.db.select.bind(s1.deps.db);
+        // Keep `s1.deps.db` identity intact so `canUseDurable(fallbackDeps)` returns `true` on read 0
+        // inside `scheduleAdvance` (entering `advanceDurable`), then returns `false` on read 1 inside
+        // `advanceDurable` when `now` flips, genuinely exercising `advanceDurable`'s local fallback!
+        const fallbackDeps = { ...s1.deps };
+        Object.defineProperty(fallbackDeps, "now", {
+          enumerable: true,
+          get() {
+            return nowReads++ === 0 ? origNow : () => origNow();
+          },
+        });
+        s1.deps.db.select = ((...args: Parameters<typeof origSelect>) => {
+          fallbackQueries++;
+          return origSelect(...args);
+        }) as typeof s1.deps.db.select;
+        try {
+          scheduleAdvance(fallbackDeps, humanFallbackDeb.id);
+          await s1.deps.runtime.settle();
+        } finally {
+          s1.deps.db.select = origSelect;
+        }
+        // Both `canUseDurable` checks ran (scheduleAdvance -> true, advanceDurable -> false), and
+        // `step()` reads debate + dropOutside once and returns `{ more: false }` -> far below 500 spins!
+        expect(nowReads).toBeGreaterThanOrEqual(2);
+        expect(fallbackQueries).toBeGreaterThanOrEqual(1);
+        expect(fallbackQueries).toBeLessThan(10);
+        const [afterFallback] = await s1.deps.db
+          .select()
+          .from(debates)
+          .where(eq(debates.id, humanFallbackDeb.id));
+        expect(afterFallback?.status).toBe("open");
+        expect(afterFallback?.phase).toBe("human_turn");
+
+        // 12. Crash recovery of transactional `debate.concluded` outbox (S11 + S5):
+        //     Interrupt right AFTER `synthesize`'s real DB transaction commits `status: "done"` AND inserts
+        //     the real `debate:concluded:<id>` marker (never inserting the marker manually!), then verify
+        //     `debateDeadlines` / server #2 drains the real marker once without re-synthesizing.
+        const origToUserOutbox = s1.deps.hub.toUser;
+        let outboxCrashArmed = false;
+        let outboxDebIdForCrash = "";
+        s1.deps.hub.toUser = (...args) => {
+          if (
+            outboxCrashArmed &&
+            args[2]?.type === "debate.concluded" &&
+            args[2]?.debateId === outboxDebIdForCrash
+          ) {
+            outboxCrashArmed = false;
+            throw new Error("SIMULATED_CRASH_AFTER_DONE_COMMIT");
+          }
+          return origToUserOutbox.apply(s1.deps.hub, args);
+        };
+        let outboxDeb: Awaited<ReturnType<typeof openDebate>>;
+        try {
+          outboxDeb = await openDebate(s1.deps, {
+            workspaceId,
+            title: "Outbox Crash Recovery Debate",
+            goal: "Verify debate.concluded outbox survives crash",
+            agentIds: [agt.id],
+            roundLimit: 0,
+            createdBy: { type: "person", id: ana.user.id },
+            requesterUserId: ana.user.id,
+            origin: { kind: "manual" },
+            deferAdvance: true,
+          });
+          outboxDebIdForCrash = outboxDeb.id;
+          outboxCrashArmed = true;
+          scheduleAdvance(s1.deps, outboxDeb.id);
+          await waitFor(async () => {
+            const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, outboxDeb.id));
+            return d?.status === "done";
+          });
+          await s1.deps.runtime.settle();
+        } finally {
+          outboxCrashArmed = false;
+          s1.deps.hub.toUser = origToUserOutbox;
+        }
+        // Prove the real `synthesize` transaction committed `status: "done"` + the real pending outbox row
+        // BEFORE the crash, and NO routine execution was created yet!
+        const outboxSynthPostsBefore = await s1.deps.db
+          .select()
+          .from(debatePosts)
+          .where(and(eq(debatePosts.debateId, outboxDeb.id), eq(debatePosts.kind, "synthesis")));
+        expect(outboxSynthPostsBefore).toHaveLength(1);
+        const [realOutboxBefore] = await s1.deps.db
+          .select()
+          .from(schema.effectKeys)
+          .where(eq(schema.effectKeys.key, `debate:concluded:${outboxDeb.id}`));
+        expect(realOutboxBefore?.status).toBe("pending");
+        const outboxExecsBefore = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(
+            and(
+              eq(routineExecutions.routineId, onConcludedRtn.id),
+              eq(routineExecutions.dedupeKey, `event:debate.concluded:${outboxDeb.id}`),
+            ),
+          );
+        expect(outboxExecsBefore).toHaveLength(0);
+
+        // 13. Routine conversation recovery edge cases (S2, S3, S4, S6):
+        //     - User cancellation (`status: "canceled", errorCode: null`) -> terminal `canceled` (no re-run)
+        //     - Terminal failure (`status: "failed", errorCode: "step_limit"`) -> terminal `step_limit` (no re-run)
+        //     - Interrupted failure (`status: "failed", errorCode: "interrupted"`) WITH a failure-notice message
+        //       (`"I couldn't finish this (step_limit)."`) -> MUST NOT treat notice as `ok`, MUST re-run!
+        //     - Shutdown interruption (`status: "canceled", errorCode: "interrupted"`) -> recovers & replies!
+        //     - Expired deadline (`deadlineAt < now`) on recovery -> fails `time_limit` without calling `runFor`!
+        let convChanSeq = 0;
+        const makeConvRoutine = async (name: string, retries = 0) => {
+          const chId = await seedChannel(s1, workspaceId, {
+            name: `conv-${++convChanSeq}`,
+            members: [ana],
+          });
+          await s1.deps.db.insert(channelMemberships).values({
+            channelId: chId,
+            memberType: "agent",
+            memberId: agt.id,
+          });
+          return insertRoutine(s1.deps, {
+            workspaceId,
+            active: true,
+            createdBy: ana.user.id,
+            author: { type: "person", id: ana.user.id },
+            content: {
+              name,
+              prompt: "Reply in channel",
+              agentId: agt.id,
+              target: { kind: "channel", channelId: chId },
+              triggers: [{ kind: "webhook" }],
+              policy: {
+                missed: "once",
+                missedWindowMin: 60,
+                overlap: "skip",
+                maxCostUsd: 2,
+                maxSteps: 12,
+                maxMinutes: 30,
+                retries,
+                pauseAfterFailures: 3,
+                alert: "dm",
+                review: false,
+              },
+            },
+          });
+        };
+        const userCancelRtn = await makeConvRoutine("User Cancel Routine");
+        const shutdownIntRtn = await makeConvRoutine("Shutdown Interrupt Routine");
+        const termFailRtn = await makeConvRoutine("Terminal Failure Routine");
+        const noticeCrashRtn = await makeConvRoutine("Interrupted Notice Routine");
+        const deadlineExpRtn = await makeConvRoutine("Expired Deadline Routine");
+        const oldVerRtn = await makeConvRoutine("Old Version Fork Routine");
+
+        const regUserCancel = await registerFire(s1.deps, userCancelRtn.id, {
+          trigger: "webhook",
+          key: "user-cancel-1",
+        });
+        const regShutdownInt = await registerFire(s1.deps, shutdownIntRtn.id, {
+          trigger: "webhook",
+          key: "shutdown-int-1",
+        });
+        const regTermFail = await registerFire(s1.deps, termFailRtn.id, {
+          trigger: "webhook",
+          key: "term-fail-1",
+        });
+        const regNoticeCrash = await registerFire(s1.deps, noticeCrashRtn.id, {
+          trigger: "webhook",
+          key: "notice-crash-1",
+        });
+        const regDeadlineExp = await registerFire(s1.deps, deadlineExpRtn.id, {
+          trigger: "webhook",
+          key: "deadline-exp-1",
+        });
+        const regOldVer = await registerFire(s1.deps, oldVerRtn.id, {
+          trigger: "webhook",
+          key: "old-ver-1",
+        });
+        if (
+          regUserCancel.duplicate ||
+          regShutdownInt.duplicate ||
+          regTermFail.duplicate ||
+          regNoticeCrash.duplicate ||
+          regDeadlineExp.duplicate ||
+          regOldVer.duplicate
+        ) {
+          throw new Error("unexpected duplicate");
+        }
+        expect((await startRoutineRun(s1.deps, regUserCancel.run)).status).toBe("ok");
+        expect((await startRoutineRun(s1.deps, regShutdownInt.run)).status).toBe("ok");
+        expect((await startRoutineRun(s1.deps, regTermFail.run)).status).toBe("ok");
+        expect((await startRoutineRun(s1.deps, regNoticeCrash.run)).status).toBe("ok");
+
+        const loadPrior = async (execId: string) => {
+          const [trig] = await s1.deps.db
+            .select()
+            .from(messages)
+            .where(eq(messages.clientId, `routine:${execId}`));
+          if (!trig) throw new Error(`missing trigger for ${execId}`);
+          const [runRow] = await s1.deps.db
+            .select()
+            .from(schema.runs)
+            .where(eq(schema.runs.sourceMessageId, trig.id));
+          if (!runRow) throw new Error(`missing prior run for ${execId}`);
+          return { trig, runRow };
+        };
+        const { trig: ucTrigger, runRow: ucPriorRun } = await loadPrior(regUserCancel.run.id);
+        const { trig: siTrigger, runRow: siPriorRun } = await loadPrior(regShutdownInt.run.id);
+        const { trig: tfTrigger, runRow: tfPriorRun } = await loadPrior(regTermFail.run.id);
+        const { trig: ncTrigger, runRow: ncPriorRun } = await loadPrior(regNoticeCrash.run.id);
+
+        await s1.deps.db.delete(messages).where(eq(messages.runId, ucPriorRun.id));
+        await s1.deps.db.delete(messages).where(eq(messages.runId, siPriorRun.id));
+        await s1.deps.db.delete(messages).where(eq(messages.runId, tfPriorRun.id));
+        // Keep a failure-notice message on `ncPriorRun` to prove S3 does NOT turn it into `ok`!
+        await s1.deps.db
+          .update(messages)
+          .set({ body: "I couldn't finish this (step_limit)." })
+          .where(eq(messages.runId, ncPriorRun.id));
+
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "canceled", errorCode: null, error: null })
+          .where(eq(schema.runs.id, ucPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "canceled", errorCode: "interrupted", error: null })
+          .where(eq(schema.runs.id, siPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "failed", errorCode: "step_limit", error: "Step limit reached" })
+          .where(eq(schema.runs.id, tfPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "failed", errorCode: "interrupted", error: "Server restarted" })
+          .where(eq(schema.runs.id, ncPriorRun.id));
+
+        for (const [execRow, rtnRow] of [
+          [regUserCancel.run, userCancelRtn],
+          [regShutdownInt.run, shutdownIntRtn],
+          [regTermFail.run, termFailRtn],
+          [regNoticeCrash.run, noticeCrashRtn],
+        ] as const) {
+          await s1.deps.db
+            .update(routineExecutions)
+            .set({
+              status: "running",
+              startedAt,
+              deadlineAt,
+              finishedAt: null,
+              summary: null,
+              summaryKey: null,
+            })
+            .where(eq(routineExecutions.id, execRow.id));
+          await s1.deps.db
+            .update(routines)
+            .set({ runningSince: startedAt, runningUntil: deadlineAt })
+            .where(eq(routines.id, rtnRow.id));
+        }
+
+        // S4: Set `regDeadlineExp` to `running` with an ALREADY-EXPIRED `deadlineAt` -> recovery MUST fail `time_limit` without calling `runFor`!
+        const pastDeadline = new Date(Date.now() - 5_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: new Date(Date.now() - 60_000), deadlineAt: pastDeadline })
+          .where(eq(routineExecutions.id, regDeadlineExp.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: new Date(Date.now() - 60_000), runningUntil: pastDeadline })
+          .where(eq(routines.id, deadlineExpRtn.id));
+        const dlRes = await startRoutineRun(s1.deps, regDeadlineExp.run);
+        expect(dlRes.status).toBe("failed");
+        expect(dlRes.reason).toBe("time_limit");
+        const [dlTrigger] = await s1.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regDeadlineExp.run.id}`));
+        const dlRuns = dlTrigger
+          ? await s1.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, dlTrigger.id))
+          : [];
+        expect(dlRuns).toHaveLength(0);
+
+        // S6: Seed `regOldVer` as an expired `running` execution whose DBOS workflow is `PENDING` on an OLDER
+        // `application_version` ("v0-old") -> `drainQueues` on server #2 MUST cancel & fork `:f1` instead of
+        // failing it `interrupted` as legacy!
+        const oldVerStart = new Date(Date.now() - 4 * 60 * 60_000);
+        const oldVerDeadline = new Date(Date.now() + 30 * 60_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: oldVerStart, deadlineAt: oldVerDeadline })
+          .where(eq(routineExecutions.id, regOldVer.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: oldVerStart, runningUntil: oldVerDeadline })
+          .where(eq(routines.id, oldVerRtn.id));
+        await admin`
+          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+          values
+            (${routineWorkflowId(regOldVer.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${oldVerStart.getTime()}, ${oldVerStart.getTime()}, 'v0-old', 'vanr-durable')
+          on conflict (workflow_uuid) do nothing
+        `;
+
+        // D2: Start a live conversation routine that stays mid-flight while `dbosSrv.stop()` shuts down ->
+        // `runtime.stop()` MUST run BEFORE `DBOS.shutdown()` and `unbindDurable`, so shutdown completes
+        // cleanly without pool-ended errors, persists `runs.status = "canceled", errorCode = "interrupted"`,
+        // and schedules a retry that server #2 completes to `ok`!
+        const d2Rtn = await makeConvRoutine("D2 Shutdown Routine", 1);
+        const regD2 = await registerFire(s1.deps, d2Rtn.id, { trigger: "webhook", key: "d2-shutdown-1" });
+        if (regD2.duplicate) throw new Error("unexpected duplicate");
+        let d2InModel!: () => void;
+        const d2EnteredModel = new Promise<void>((r) => {
+          d2InModel = r;
+        });
+        const origProviderCall = s1.deps.runtime.runFor;
+        let d2Blocked = true;
+        s1.deps.runtime.runFor = async (req) => {
+          const startedRun = await origProviderCall.call(s1.deps.runtime, req);
+          if (d2Blocked && req.trigger.clientId === `routine:${regD2.run.id}` && startedRun.ok) {
+            d2Blocked = false;
+            d2InModel();
+          }
+          return startedRun;
+        };
+        let d2Promise: Promise<Awaited<ReturnType<typeof startRoutineRun>>> | null = null;
+        const ucWfId = routineWorkflowId(regUserCancel.run.id);
+        const siWfId = routineWorkflowId(regShutdownInt.run.id);
+        const tfWfId = routineWorkflowId(regTermFail.run.id);
+        const ncWfId = routineWorkflowId(regNoticeCrash.run.id);
+        let d2Result: Awaited<ReturnType<typeof startRoutineRun>> | null = null;
+        try {
+          d2Promise = startRoutineRun(s1.deps, regD2.run);
+          await d2EnteredModel;
+          // Stop server #1 while `d2` is live -> MUST complete cleanly with zero pool-ended errors!
+          await dbosSrv.stop();
+          dbosSrv = null;
+          d2Result = await d2Promise;
+        } finally {
+          s1.deps.runtime.runFor = origProviderCall;
+        }
+        expect(d2Result).not.toBeNull();
+        // Make any queued retry for `d2` due immediately so server #2 executes it on boot/tick
+        await admin`
+          update routine_executions set not_before = now() - interval '1 second'
+          where routine_id = ${d2Rtn.id} and status = 'queued'
+        `;
+
+        // Rewind workflows to PENDING so server #2 recovers them all via DBOS:
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${verWfId}, ${ucWfId}, ${siWfId}, ${tfWfId}, ${ncWfId})
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'PENDING', output = null, error = null
+          where workflow_uuid in (${verWfId}, ${zeroWfId}, ${ucWfId}, ${siWfId}, ${tfWfId}, ${ncWfId})
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.operation_outputs
+          set output = (
+            select output from ${admin(DURABLE_SCHEMA)}.operation_outputs
+            where workflow_uuid = ${zeroWfId}
+            order by function_id desc
+            limit 1
+          )
+          where workflow_uuid = ${zeroWfId} and function_id = 0
+        `;
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${zeroWfId} and function_id > 0
+        `;
+
+        // Boot server #2 on the SAME Postgres DB to verify recovery of both `verWfId` (v1 file) and `zeroWfId` (0 pending speakers)
+        dbosSrv2 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) =>
+            synth
+              ? JSON.stringify({ summary: "Zero-pending synthesis", decision: "Ship" })
+              : debatePosition("Ship"),
+          ),
+        });
+        const s2 = dbosSrv2;
+
+        // Trigger a periodic tick (`debateDeadlines` + `drainQueues`) on server #2 to also exercise S5 + S6!
+        await debateDeadlines(s2.deps);
+        await drainQueues(s2.deps);
+
+        await waitFor(async () => {
+          const [vExec] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regVer.run.id));
+          const [zDeb] = await s2.deps.db.select().from(debates).where(eq(debates.id, zeroPendingDeb.id));
+          const [outboxExec] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(
+              and(
+                eq(routineExecutions.routineId, onConcludedRtn.id),
+                eq(routineExecutions.dedupeKey, `event:debate.concluded:${outboxDeb.id}`),
+              ),
+            );
+          const [ucAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regUserCancel.run.id));
+          const [siAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regShutdownInt.run.id));
+          const [tfAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regTermFail.run.id));
+          const [ncAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regNoticeCrash.run.id));
+          const [oldVerAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regOldVer.run.id));
+          const d2Rows = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.routineId, d2Rtn.id));
+          return (
+            vExec?.status === "ok" &&
+            zDeb?.status === "done" &&
+            outboxExec?.status === "ok" &&
+            ucAfter?.status === "failed" &&
+            siAfter?.status === "ok" &&
+            tfAfter?.status === "failed" &&
+            ncAfter?.status === "ok" &&
+            oldVerAfter?.status === "ok" &&
+            d2Rows.some((r) => r.status === "ok")
+          );
+        });
+        await s2.deps.runtime.settle();
+
+        // Outbox drained cleanly without re-synthesizing `outboxDeb`!
+        const outboxSynthPostsAfter = await s2.deps.db
+          .select()
+          .from(debatePosts)
+          .where(and(eq(debatePosts.debateId, outboxDeb.id), eq(debatePosts.kind, "synthesis")));
+        expect(outboxSynthPostsAfter).toHaveLength(1);
+        const [remainingOutbox] = await s2.deps.db
+          .select()
+          .from(schema.effectKeys)
+          .where(eq(schema.effectKeys.key, `debate:concluded:${outboxDeb.id}`));
+        expect(remainingOutbox).toBeUndefined();
+
+        // User-canceled & terminal-failed routines preserved terminal status with ZERO new agent runs;
+        // shutdown-interrupted & interrupted-with-notice routines recovered with a fresh run!
+        const [ucExecAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regUserCancel.run.id));
+        expect(ucExecAfter?.reason).toBe("canceled");
+        expect(ucExecAfter?.summaryKey).toBe("routines.run.canceled");
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ucTrigger.id)),
+        ).toHaveLength(1);
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, siTrigger.id)),
+        ).toHaveLength(2);
+        const [tfExecAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regTermFail.run.id));
+        expect(tfExecAfter?.reason).toBe("step_limit");
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, tfTrigger.id)),
+        ).toHaveLength(1);
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ncTrigger.id)),
+        ).toHaveLength(2);
+
+        // S6: Old-version DBOS workflow was canceled and forked onto `:f1`!
+        const [oldWfAfter] = await admin<{ status: string }[]>`
+          select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regOldVer.run.id)}
+        `;
+        const [forkedWfAfter] = await admin<{ status: string }[]>`
+          select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regOldVer.run.id, 1)}
+        `;
+        expect(oldWfAfter?.status).toBe("CANCELLED");
+        expect(forkedWfAfter?.status).toBe("SUCCESS");
+
+        // Claimed v1 routine wrote a FILE (v1 target), NOT a channel message (v2 target)!
+        const [vExecAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regVer.run.id));
+        expect(vExecAfter?.summaryKey).toBe("routines.run.file");
+        expect(String(vExecAfter?.summaryVars?.fileId ?? "")).toStartWith("file_");
+        const chanTriggerMsgs = await s2.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regVer.run.id}`));
+        expect(chanTriggerMsgs).toHaveLength(0);
+        void modelCalls;
+      } finally {
+        await localSrv?.stop();
+        await dbosSrv?.stop();
+        await dbosSrv2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "S4 expired debate-target routine enforces deadline & S5 rejected PENDING debate workflow recovers via retry and debateDeadlines sweep",
+    async () => {
+      const url = await testDatabaseUrl("vanr_w2e_s4_s5");
+      const admin = postgres(url, { max: 2, onnotice: () => {} });
+      let dbosSrv: RunningServer | null = null;
+      let modelCalls = 0;
+
+      try {
+        dbosSrv = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) => {
+            modelCalls++;
+            return synth
+              ? JSON.stringify({ summary: "Recovered debate synthesis", decision: "Ship" })
+              : debatePosition("Ship");
+          }),
+        });
+        const s = dbosSrv;
+        const ana = await signedIn(s, "Ana", "ana@w2e-s4s5.test");
+        const { workspaceId } = await seedWorkspace(s, ana, "W2E S4 S5");
+        const [agtA, agtB] = await s.deps.db
+          .insert(agents)
+          .values([
+            {
+              id: newId("agt"),
+              workspaceId,
+              name: "Ada",
+              handle: "ada",
+              role: "support",
+              instructions: "",
+              model: "claude-haiku-5-5",
+              ownerUserId: ana.user.id,
+              appearance: { color: "blue", eyes: "dot", adornment: "none" },
+            },
+            {
+              id: newId("agt"),
+              workspaceId,
+              name: "Beto",
+              handle: "beto",
+              role: "support",
+              instructions: "",
+              model: "claude-haiku-5-5",
+              ownerUserId: ana.user.id,
+              appearance: { color: "green", eyes: "dot", adornment: "none" },
+            },
+          ])
+          .returning();
+        if (!agtA || !agtB) throw new Error("agent insert failed");
+
+        // S4a: Expired old-version debate-target routine with NO committed debate -> MUST fail `time_limit`,
+        // creating ZERO debates and making ZERO model calls!
+        const debateRtn = await insertRoutine(s.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "S4 Debate Routine",
+            prompt: "Decide whether to ship",
+            agentId: agtA.id,
+            target: { kind: "debate", agentIds: [agtA.id, agtB.id], roundLimit: 1 },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regExpired = await registerFire(s.deps, debateRtn.id, {
+          trigger: "webhook",
+          key: "s4-expired-1",
+        });
+        if (regExpired.duplicate) throw new Error("unexpected duplicate");
+        const expiredStart = new Date(Date.now() - 50 * 60_000);
+        const expiredDeadline = new Date(Date.now() - 20 * 60_000);
+        await s.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline })
+          .where(eq(routineExecutions.id, regExpired.run.id));
+        await s.deps.db
+          .update(routines)
+          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
+          .where(eq(routines.id, debateRtn.id));
+        await admin`
+          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+          values
+            (${routineWorkflowId(regExpired.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, 'v0-old', 'vanr-durable')
+          on conflict (workflow_uuid) do nothing
+        `;
+
+        const callsBeforeS4a = modelCalls;
+        await drainQueues(s.deps);
+        await waitFor(async () => {
+          const [exec] = await s.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regExpired.run.id));
+          return exec?.status === "failed";
+        });
+        await s.deps.runtime.settle();
+
+        const [s4aExec] = await s.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regExpired.run.id));
+        expect(s4aExec?.status).toBe("failed");
+        expect(s4aExec?.reason).toBe("time_limit");
+        expect(s4aExec?.summaryKey).toBe("routines.run.time_limit");
+        const s4aDebates = await s.deps.db
+          .select()
+          .from(debates)
+          .where(eq(debates.id, `deb_${regExpired.run.id}`));
+        expect(s4aDebates).toHaveLength(0);
+        expect(modelCalls).toBe(callsBeforeS4a);
+
+        // S4b: Expired old-version debate-target routine whose deterministic debate ALREADY committed ->
+        // MUST recover `ok` with the existing debate instead of failing `time_limit` or duplicating!
+        const regCommitted = await registerFire(s.deps, debateRtn.id, {
+          trigger: "webhook",
+          key: "s4-committed-1",
+        });
+        if (regCommitted.duplicate) throw new Error("unexpected duplicate");
+        const preDebate = await openDebate(s.deps, {
+          id: `deb_${regCommitted.run.id}`,
+          workspaceId,
+          title: "S4 Debate Routine",
+          goal: "Decide whether to ship",
+          agentIds: [agtA.id, agtB.id],
+          roundLimit: 0,
+          createdBy: { type: "agent", id: agtA.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "routine", agentId: agtA.id, routineId: debateRtn.id },
+          deferAdvance: true,
+        });
+        await s.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline })
+          .where(eq(routineExecutions.id, regCommitted.run.id));
+        await s.deps.db
+          .update(routines)
+          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
+          .where(eq(routines.id, debateRtn.id));
+        await admin`
+          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+          values
+            (${routineWorkflowId(regCommitted.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, 'v0-old', 'vanr-durable')
+          on conflict (workflow_uuid) do nothing
+        `;
+        await drainQueues(s.deps);
+        await waitFor(async () => {
+          const [exec] = await s.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regCommitted.run.id));
+          const [deb] = await s.deps.db.select().from(debates).where(eq(debates.id, preDebate.id));
+          return exec?.status === "ok" && deb?.status === "done";
+        });
+        await s.deps.runtime.settle();
+        const [s4bExec] = await s.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regCommitted.run.id));
+        expect(s4bExec?.status).toBe("ok");
+        expect(s4bExec?.summaryVars?.debateId).toBe(preDebate.id);
+
+        // S5a: Open debate WITHOUT a deadline whose real `PENDING` workflow rejects while an advance is queued,
+        // and stays in `ERROR` after `advanceDurable`'s bounded retry -> the VERY NEXT `debateDeadlines` sweep
+        // MUST fork & conclude it!
+        const s5SweepDeb = await openDebate(s.deps, {
+          workspaceId,
+          title: "S5 Sweep No-Deadline Debate",
+          goal: "Should we enable S5 sweep recovery?",
+          agentIds: [agtA.id, agtB.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+          deferAdvance: true,
+        });
+        expect(s5SweepDeb.deadline).toBeNull();
+
+        const origComplete = s.deps.runtime.complete;
+        const origRetrieve = DBOS.retrieveWorkflow;
+        const waitEntered = new Map<string, () => void>();
+        const waitForGetResult = (wfId: string, label: string) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const entered = new Promise<void>((resolve) => {
+            waitEntered.set(wfId, resolve);
+          });
+          return Promise.race([
+            entered,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`${label}: timed out waiting for getResult()`)),
+                10_000,
+              );
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+            waitEntered.delete(wfId);
+          });
+        };
+        const awaitGateEntry = async (
+          entered: Promise<void>,
+          wfHandle: { getResult(): Promise<string> },
+          label: string,
+        ) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              entered,
+              wfHandle.getResult().then(
+                (v) => {
+                  throw new Error(`${label}: workflow settled (${v}) before hitting fault gate`);
+                },
+                (err) => {
+                  throw new Error(`${label}: workflow rejected before hitting fault gate: ${String(err)}`);
+                },
+              ),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(
+                  () => reject(new Error(`${label}: timed out waiting for fault gate`)),
+                  10_000,
+                );
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+
+        let sweepEntered!: () => void;
+        const sweepInPending = new Promise<void>((r) => {
+          sweepEntered = r;
+        });
+        let releaseSweepFault!: () => void;
+        const sweepGate = new Promise<void>((r) => {
+          releaseSweepFault = r;
+        });
+        let sweepFaultActive = true;
+        let sweepFirstSeen = false;
+        let retryEntered!: () => void;
+        const retryInPending = new Promise<void>((r) => {
+          retryEntered = r;
+        });
+        let releaseRetryFault!: () => void;
+        const retryGate = new Promise<void>((r) => {
+          releaseRetryFault = r;
+        });
+        let retryFaultActive = true;
+        let retryFirstSeen = false;
+        let s5RetryDebId = "";
+        const oneShotFailDebateIds = new Set<string>();
+
+        DBOS.retrieveWorkflow = ((wfId: string) => {
+          const handle = origRetrieve.call(DBOS, wfId);
+          const origGetResult = handle.getResult.bind(handle);
+          handle.getResult = () => {
+            const p = origGetResult();
+            waitEntered.get(wfId)?.();
+            waitEntered.delete(wfId);
+            return p;
+          };
+          return handle;
+        }) as typeof DBOS.retrieveWorkflow;
+
+        s.deps.runtime.complete = async (req) => {
+          if (req.debateId === s5SweepDeb.id && sweepFaultActive) {
+            if (!sweepFirstSeen) {
+              sweepFirstSeen = true;
+              sweepEntered();
+            }
+            await sweepGate;
+            throw new Error("simulated transient DBOS workflow crash (S5 sweep)");
+          }
+          if (req.debateId === s5RetryDebId && retryFaultActive) {
+            if (!retryFirstSeen) {
+              retryFirstSeen = true;
+              retryEntered();
+            }
+            await retryGate;
+            throw new Error("simulated one-shot workflow rejection (S5 retry)");
+          }
+          if (req.debateId && oneShotFailDebateIds.has(req.debateId)) {
+            throw new Error(`simulated one-time DB error for ${req.debateId}`);
+          }
+          return origComplete.call(s.deps.runtime, req);
+        };
+
+        try {
+          const sweepWfId = debateWorkflowId(s5SweepDeb.id);
+          const sweepHandle = await DBOS.startWorkflow(registerDebateWorkflow(), {
+            workflowID: sweepWfId,
+          })(s5SweepDeb.id);
+          await awaitGateEntry(sweepInPending, sweepHandle, "S5a sweep");
+          // Queue an advance while the real DBOS workflow is `PENDING` and wait until `advanceDurable`
+          // actually enters `getResult()` before releasing the fault.
+          const sweepWaitEntered = waitForGetResult(sweepWfId, "S5a sweep");
+          scheduleAdvance(s.deps, s5SweepDeb.id);
+          scheduleAdvance(s.deps, s5SweepDeb.id);
+          await sweepWaitEntered;
+          releaseSweepFault();
+          await sweepHandle.getResult().catch(() => {});
+          await s.deps.runtime.settle();
+
+          // Debate has no deadline, remained open, and its latest workflow is in `ERROR`.
+          const [sweepBefore] = await s.deps.db.select().from(debates).where(eq(debates.id, s5SweepDeb.id));
+          expect(sweepBefore?.status).toBe("open");
+          expect(sweepBefore?.deadline).toBeNull();
+          const sweepWfsBefore = await admin<{ workflow_uuid: string; status: string }[]>`
+            select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${sweepWfId}
+               or workflow_uuid like ${`${sweepWfId}:f%`}
+            order by created_at asc
+          `;
+          expect(sweepWfsBefore.at(-1)?.status).toBe("ERROR");
+
+          // Clear fault and run ONE `debateDeadlines` sweep -> MUST fork & conclude `s5SweepDeb`!
+          sweepFaultActive = false;
+          await debateDeadlines(s.deps);
+          await waitFor(async () => {
+            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, s5SweepDeb.id));
+            return row?.status === "done";
+          });
+          await s.deps.runtime.settle();
+          const sweepWfsAfter = await admin<{ workflow_uuid: string; status: string }[]>`
+            select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${sweepWfId}
+               or workflow_uuid like ${`${sweepWfId}:f%`}
+            order by created_at asc
+          `;
+          expect(sweepWfsAfter.at(-1)?.status).toBe("SUCCESS");
+          expect(sweepWfsAfter.length).toBeGreaterThan(sweepWfsBefore.length);
+
+          // S5b: Single rejection on a real `PENDING` workflow while an advance is queued ->
+          // `advanceDurable` rechecks `debateNeedsAction`, backs off once, forks `:f1`, and concludes it!
+          const s5RetryDeb = await openDebate(s.deps, {
+            workspaceId,
+            title: "S5 Immediate Retry Debate",
+            goal: "Should advanceDurable retry once after rejected wait?",
+            agentIds: [agtA.id, agtB.id],
+            roundLimit: 0,
+            createdBy: { type: "person", id: ana.user.id },
+            requesterUserId: ana.user.id,
+            origin: { kind: "manual" },
+            deferAdvance: true,
+          });
+          s5RetryDebId = s5RetryDeb.id;
+          const retryWfId = debateWorkflowId(s5RetryDeb.id);
+          const retryHandle = await DBOS.startWorkflow(registerDebateWorkflow(), {
+            workflowID: retryWfId,
+          })(s5RetryDeb.id);
+          await awaitGateEntry(retryInPending, retryHandle, "S5b retry");
+          const retryWaitEntered = waitForGetResult(retryWfId, "S5b retry");
+          scheduleAdvance(s.deps, s5RetryDeb.id);
+          await retryWaitEntered;
+          retryFaultActive = false;
+          releaseRetryFault();
+          await retryHandle.getResult().catch(() => {});
+          await waitFor(async () => {
+            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, s5RetryDeb.id));
+            return row?.status === "done";
+          });
+          await s.deps.runtime.settle();
+          const [retryF1] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${debateWorkflowId(s5RetryDeb.id, 1)}
+          `;
+          expect(retryF1?.status).toBe("SUCCESS");
+
+          // S5c: Paginated, cursor-rotating `debateDeadlines` sweep MUST NOT starve behind >=20 (or >100)
+          // older parked `human_turn` debates!
+          const parkedAt = new Date(Date.now() - 60 * 60_000);
+          const parkedIds = Array.from(
+            { length: 105 },
+            (_, i) => `deb_000_parked_${String(i).padStart(3, "0")}`,
+          );
+          await s.deps.db.insert(debates).values(
+            parkedIds.map((id, i) => ({
+              id,
+              workspaceId,
+              title: `Parked human_turn ${i}`,
+              goal: "Waiting for Ana",
+              status: "open" as const,
+              phase: "human_turn" as const,
+              round: 0,
+              roundLimit: 0,
+              format: "decision" as const,
+              deadline: null,
+              createdBy: { type: "person" as const, id: ana.user.id },
+              requesterUserId: ana.user.id,
+              leadUserId: ana.user.id,
+              agentIds: [],
+              userIds: [ana.user.id],
+              speakers: [{ type: "person" as const, id: ana.user.id }],
+              leadAgentId: null,
+              pendingSpeakers: [{ type: "person" as const, id: ana.user.id }],
+              origin: { kind: "manual" },
+              options: [],
+              pseudonyms: {},
+              createdAt: parkedAt,
+              updatedAt: parkedAt,
+            })),
+          );
+          const parkedWfIds = parkedIds.map((id) => debateWorkflowId(id));
+          await admin`
+            insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+              (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+            select
+              wf_id, 'SUCCESS', 'debate', '', '', '', '', '[]', '{}', null, null, 'test',
+              ${parkedAt.getTime()}, ${parkedAt.getTime()}, ${durableVersion()}, 'vanr-durable'
+            from unnest(${parkedWfIds}::text[]) as wf_id
+            on conflict (workflow_uuid) do nothing
+          `;
+
+          // Debate #1 at keyset position 27 (behind 26 older parked `human_turn` debates) -> recovered on Tick 1!
+          const midDeb = await openDebate(s.deps, {
+            id: "deb_000_parked_025_err",
+            workspaceId,
+            title: "S5 Mid Starvation Debate",
+            goal: "Recover past 25 parked human_turn debates on Tick 1",
+            agentIds: [agtA.id],
+            roundLimit: 0,
+            createdBy: { type: "person", id: ana.user.id },
+            requesterUserId: ana.user.id,
+            origin: { kind: "manual" },
+            deferAdvance: true,
+          });
+          // Debate #2 at keyset position 107 (past MAX_INSPECT_PER_TICK=100 parked debates) -> recovered on Tick 2 via cursor rotation!
+          const lateDeb = await openDebate(s.deps, {
+            id: "deb_zzz_s5_late_err",
+            workspaceId,
+            title: "S5 Late Cursor Rotation Debate",
+            goal: "Recover past 105 parked human_turn debates on Tick 2 via cursor rotation",
+            agentIds: [agtA.id],
+            roundLimit: 0,
+            createdBy: { type: "person", id: ana.user.id },
+            requesterUserId: ana.user.id,
+            origin: { kind: "manual" },
+            deferAdvance: true,
+          });
+
+          oneShotFailDebateIds.add(midDeb.id);
+          oneShotFailDebateIds.add(lateDeb.id);
+          const midFail = await DBOS.startWorkflow(registerDebateWorkflow(), {
+            workflowID: debateWorkflowId(midDeb.id),
+          })(midDeb.id);
+          const lateFail = await DBOS.startWorkflow(registerDebateWorkflow(), {
+            workflowID: debateWorkflowId(lateDeb.id),
+          })(lateDeb.id);
+          await midFail.getResult().catch(() => {});
+          await lateFail.getResult().catch(() => {});
+          oneShotFailDebateIds.clear();
+
+          // Tick 1: scans first 100 open debates -> recovers `midDeb` (past 26 older parked debates) while bounding work!
+          await debateDeadlines(s.deps);
+          await waitFor(async () => {
+            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, midDeb.id));
+            return row?.status === "done";
+          });
+          await s.deps.runtime.settle();
+          const [lateAfterTick1] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
+          expect(lateAfterTick1?.status).toBe("open");
+
+          // Tick 2: rotates past cursor 100 -> reaches, forks, and concludes `lateDeb`!
+          await debateDeadlines(s.deps);
+          await waitFor(async () => {
+            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
+            return row?.status === "done";
+          });
+          await s.deps.runtime.settle();
+
+          const [midF1] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${debateWorkflowId(midDeb.id, 1)}
+          `;
+          const [lateF1] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${debateWorkflowId(lateDeb.id, 1)}
+          `;
+          expect(midF1?.status).toBe("SUCCESS");
+          expect(lateF1?.status).toBe("SUCCESS");
+          const parkedForks = await admin<{ workflow_uuid: string }[]>`
+            select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid like 'deb:deb_000_parked_%:f%'
+              and workflow_uuid not like 'deb:deb_000_parked_025_err:%'
+          `;
+          expect(parkedForks).toHaveLength(0);
+        } finally {
+          releaseSweepFault();
+          releaseRetryFault();
+          DBOS.retrieveWorkflow = origRetrieve;
+          s.deps.runtime.complete = origComplete;
+        }
+      } finally {
+        await dbosSrv?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+});
