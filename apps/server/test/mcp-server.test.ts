@@ -373,6 +373,12 @@ describe("the product's MCP server", () => {
     );
     expect(huge.status).toBe(413);
     expect((await tool(token, "search", { query: "a" })).isError).toBe(true);
+    // Preserve base's accepted numeric JSON-RPC request IDs (unsafe integers and fractional numbers).
+    for (const numId of [9007199254740992, 1.5]) {
+      const res = await post(token, JSON.stringify({ jsonrpc: "2.0", id: numId, method: "ping" }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ jsonrpc: "2.0", id: numId, result: {} });
+    }
   });
 
   test("MCP resources (vanr://wiki and vanr://issues) enforce viewer scope, revocation, and workspace isolation", async () => {

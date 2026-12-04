@@ -3,6 +3,7 @@ import type { CalendarRange, OutsideCalendar } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { decodeOutsideSource, encodeOutsideSource, fetchCalDavBusy } from "../src/calendar-caldav";
+import { unreadOutside } from "../src/calendar-ics";
 import type { AppDeps } from "../src/context";
 import { guardedFetch } from "../src/integrations/net";
 import type { RunningServer } from "../src/server";
@@ -258,6 +259,49 @@ END:VCALENDAR</cal:calendar-data>
             status: 200,
             headers: { "content-type": "text/html" },
           });
+        }
+
+        // S2: Depth 1 home listing with HTTP 500 on child resourcetype.
+        if (u.pathname === "/dav/broken-home/" && req.method === "PROPFIND") {
+          const depth = req.headers.get("depth");
+          const body =
+            depth === "0"
+              ? `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/broken-home/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/dav/broken-home/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+              : `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/broken-home/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dav/broken-home/child/</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 500 Internal Server Error</d:status></d:propstat></d:response></d:multistatus>`;
+          return new Response(`<?xml version="1.0" encoding="utf-8"?>${body}`, {
+            status: 207,
+            headers: { "content-type": "application/xml" },
+          });
+        }
+
+        // S3: Multiple calendar-home-set hrefs (two same-origin homes; also one with foreign second home).
+        if (u.pathname === "/dav/multi-home/" && req.method === "PROPFIND") {
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/multi-home/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/dav/multi-home/one/</d:href><d:href>/dav/multi-home/two/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
+        }
+        if (u.pathname === "/dav/multi-home-trap/" && req.method === "PROPFIND") {
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/multi-home-trap/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/dav/multi-home/one/</d:href><d:href>${trapUrl}/evil-home/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
+        }
+        const multiHome = /^\/dav\/multi-home\/(one|two)\/$/.exec(u.pathname);
+        if (multiHome && req.method === "PROPFIND") {
+          const which = multiHome[1];
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
+        }
+        const multiCal = /^\/dav\/multi-home\/(one|two)\/cal\/$/.exec(u.pathname);
+        if (multiCal && req.method === "REPORT") {
+          const day = multiCal[1] === "one" ? "03" : "04";
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>${u.pathname}e.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:mh-${day}\r\nDTSTART:202611${day}T100000Z\r\nDTEND:202611${day}T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
         }
 
         // Calendar count cap tests: /dav/many/20/ (20 VEVENT + 1 VTODO) and /dav/many/21/ (21 VEVENT).
@@ -803,6 +847,18 @@ END:VCALENDAR</c:calendar-data>
         await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
       );
       expect(clearedBare).toMatchObject({ error: null, busyCount: 0 });
+
+      // S1: Restore events, then truncated XML must NOT clear busy times.
+      reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
+      expect(
+        ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
+      ).toMatchObject({ error: null, busyCount: 3 });
+
+      reportEventsXml = `<d:multistatus xmlns:d="DAV:">`;
+      const truncated = ok<OutsideCalendar>(
+        await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+      );
+      expect(truncated).toMatchObject({ error: "calendar.outside_not_caldav", busyCount: 3 });
     } finally {
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
     }
@@ -868,8 +924,25 @@ END:VCALENDAR</c:calendar-data>
     );
     expect(created).toMatchObject({ error: null, busyCount: 3 });
 
+    const until = new Date(BASE + 7 * 86_400_000);
+    expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
+
     try {
-      // Response-level non-2xx status inside 207 Multi-Status must fail and preserve previous busy times.
+      // S1/S4: Listed event with 200 ETag and missing calendar-data must fail incomplete and clear readAt.
+      reportEventsXml = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+      expect(
+        ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
+      ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
+      expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
+
+      // Restore complete read so readAt is vouched for again.
+      reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
+      expect(
+        ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
+      ).toMatchObject({ error: null, busyCount: 3 });
+      expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
+
+      // Response-level non-2xx status inside 207 Multi-Status must fail incomplete, preserve old busy, and clear readAt.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
   <d:response>
@@ -895,9 +968,10 @@ END:VCALENDAR</cal:calendar-data>
       const respErr = ok<OutsideCalendar>(
         await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
       );
-      expect(respErr).toMatchObject({ error: "calendar.outside_status", busyCount: 3 });
+      expect(respErr).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
+      expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
-      // Propstat-level non-2xx status on calendar-data must also fail and preserve previous busy times.
+      // Propstat-level non-2xx status on calendar-data must also fail incomplete and preserve previous busy times.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
   <d:response>
@@ -915,7 +989,8 @@ END:VCALENDAR</cal:calendar-data>
       const propErr = ok<OutsideCalendar>(
         await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
       );
-      expect(propErr).toMatchObject({ error: "calendar.outside_status", busyCount: 3 });
+      expect(propErr).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
+      expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
       // Missing optional getetag (404) alongside 200 calendar-data must still succeed.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
@@ -1112,5 +1187,79 @@ END:VCALENDAR</c:calendar-data>
         },
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
+
+    // S6: Delayed DNS resolution past the sync deadline aborts before dialing raw fetch.
+    let dialed = 0;
+    const slowDnsFetch = guardedFetch(
+      Object.assign(
+        async () => {
+          dialed++;
+          return new Response("<multistatus/>", { status: 207 });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch,
+      false,
+      async () => {
+        await Bun.sleep(150);
+        return [PUBLIC_IP];
+      },
+    );
+    const t0 = Date.now();
+    await expect(
+      fetchCalDavBusy(
+        { ...deps, fetchExternal: slowDnsFetch } as unknown as AppDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "https://cal.example.test/dav/work/",
+          username: "alice",
+          password: "pw",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 25,
+          busyMax: 2000,
+        },
+      ),
+    ).rejects.toThrow();
+    expect(Date.now() - t0).toBeLessThan(120);
+    await Bun.sleep(160);
+    expect(dialed).toBe(0);
+  });
+
+  test("regression: S2 home resourcetype failure marks incomplete and S3 syncs all calendar-home-set hrefs", async () => {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId } = await seedWorkspace(server, ana, "MultiHome");
+    const addDav = async (name: string, path: string) =>
+      ok<OutsideCalendar>(
+        await call(ana, "POST", `${ws(workspaceId)}/calendar/outside-calendars`, {
+          name,
+          url: `${caldavUrl}${path}`,
+          kind: "caldav",
+          username: "alice",
+          password: "s3cr3t-pass!",
+        }),
+        201,
+      );
+
+    // S2: Depth 1 home listing with HTTP 500 on child resourcetype must fail incomplete (not silent empty).
+    expect(await addDav("Broken Home", "/dav/broken-home/")).toMatchObject({
+      error: "calendar.outside_incomplete",
+      busyCount: 0,
+    });
+    expect(
+      await unreadOutside(server.deps, workspaceId, [ana.user.id], new Date(BASE + 7 * 86_400_000)),
+    ).toEqual([ana.user.id]);
+
+    // S3: Two same-origin calendar-home-set hrefs are both discovered and synced; foreign second href rejected.
+    expect(await addDav("Multi Home", "/dav/multi-home/")).toMatchObject({ error: null, busyCount: 2 });
+    trapRequests.length = 0;
+    expect(await addDav("Multi Home Trap", "/dav/multi-home-trap/")).toMatchObject({
+      error: "calendar.outside_cross_origin",
+      busyCount: 0,
+    });
+    expect(trapRequests).toEqual([]);
   });
 });

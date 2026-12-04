@@ -484,7 +484,7 @@ const fail = (id: Id, code: number, message: string): Rpc => ({
 
 const request = z.object({
   jsonrpc: z.literal("2.0"),
-  id: z.union([z.string().max(200), z.number().int()]).optional(),
+  id: z.union([z.string().max(200), z.number().finite()]).optional(),
   method: z.string().max(100),
   params: z.record(z.string(), z.unknown()).optional(),
 });
@@ -524,23 +524,30 @@ export async function handleMcp(deps: AppDeps, me: WorkspaceMember, body: unknow
     };
   }
 
+  const dispatchId = typeof id === "number" && !Number.isSafeInteger(id) ? "0" : id;
   const message = {
     jsonrpc: "2.0" as const,
-    id,
+    id: dispatchId,
     method,
     ...(effectiveParams !== undefined ? { params: effectiveParams } : {}),
   };
   const reply = (await mcpServer.receive(message, { custom: { deps, me } })) as Rpc | null | undefined;
   if (!reply) return null;
-  if (method === "initialize" && "result" in reply && reply.result && typeof reply.result === "object") {
+  const restored: Rpc = dispatchId === id ? reply : { ...reply, id };
+  if (
+    method === "initialize" &&
+    "result" in restored &&
+    restored.result &&
+    typeof restored.result === "object"
+  ) {
     const requested = askedVersion ?? "";
     const negotiated = (PROTOCOL_VERSIONS as readonly string[]).includes(requested)
       ? requested
       : PROTOCOL_VERSIONS[0];
     return {
-      ...reply,
-      result: { ...(reply.result as Record<string, unknown>), protocolVersion: negotiated },
+      ...restored,
+      result: { ...(restored.result as Record<string, unknown>), protocolVersion: negotiated },
     };
   }
-  return reply;
+  return restored;
 }

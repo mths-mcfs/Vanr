@@ -120,6 +120,26 @@ function pinned(url: URL, ip: string, init: RequestInit): [string, RequestInit] 
  * to its IP, and the inner one would then see a redirect back to the name as another origin and drop the
  * credentials.
  */
+/** Races `promise` against `signal` abort, cleaning up the listener on settlement so nothing leaks. */
+export function raceSignal<T>(promise: Promise<T>, signal: AbortSignal | null | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function guardedFetch(
   fetchFn: typeof fetch,
   allowPrivate: boolean,
@@ -135,7 +155,12 @@ export function guardedFetch(
         : init;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const checked = parseServerUrl(url, allowPrivate, allowPlaintext);
-      const ip = await resolveHost(checked.hostname, allowPrivate, "blocked_host", resolve);
+      if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      const ip = await raceSignal(
+        resolveHost(checked.hostname, allowPrivate, "blocked_host", resolve),
+        req.signal,
+      );
+      if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
       const [target, sent] = pinned(checked, ip, { ...req, redirect: "manual" });
       const res = await raw(target, sent);
       const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;

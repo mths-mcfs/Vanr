@@ -11,11 +11,11 @@
 
 import { isIP } from "node:net";
 import { busyFromIcs, ICS_EXPAND_STEPS } from "@vanr/engine/ics";
-import { XMLParser } from "fast-xml-parser";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { z } from "zod";
 import type { AppDeps } from "./context";
 import { HttpError } from "./http";
-import { isPrivateAddress, parseServerUrl } from "./integrations/net";
+import { isPrivateAddress, parseServerUrl, raceSignal } from "./integrations/net";
 import { readCapped } from "./routes/routines";
 
 const MAX_REDIRECTS = 5;
@@ -140,6 +140,9 @@ interface DavResponse {
 }
 
 function parseMultiStatus(xml: string, maxBytes: number): DavResponse[] {
+  if (XMLValidator.validate(xml) !== true) {
+    throw new HttpError(422, "calendar.outside_not_caldav", "Invalid CalDAV XML response");
+  }
   let doc: unknown;
   try {
     doc = createXmlParser(maxBytes).parse(xml);
@@ -177,13 +180,18 @@ function parseMultiStatus(xml: string, maxBytes: number): DavResponse[] {
   return responses;
 }
 
-function findHref(propValue: unknown): string | null {
-  if (!isRecord(propValue)) return null;
+function findHrefs(propValue: unknown): string[] {
+  if (!isRecord(propValue)) return [];
+  const out: string[] = [];
   for (const h of asArray(propValue.href)) {
     const t = textOf(h)?.trim();
-    if (t) return t;
+    if (t) out.push(t);
   }
-  return null;
+  return out;
+}
+
+function findHref(propValue: unknown): string | null {
+  return findHrefs(propValue)[0] ?? null;
 }
 
 function hasTag(obj: unknown, name: string): boolean {
@@ -342,13 +350,19 @@ export async function fetchCalDavBusy(
       };
       if (authHeader !== null) headers.authorization = authHeader;
 
-      const res = await deps.fetchExternal(current.toString(), {
-        method,
-        headers,
-        body,
-        redirect: "manual",
+      if (signal.aborted) {
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      const res = await raceSignal(
+        deps.fetchExternal(current.toString(), {
+          method,
+          headers,
+          body,
+          redirect: "manual",
+          signal,
+        }),
         signal,
-      });
+      );
 
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get("location");
@@ -417,23 +431,35 @@ export async function fetchCalDavBusy(
     const responses = parseMultiStatus(initial.xml, opts.maxBytes);
 
     let principalHref: string | null = null;
-    let homeSetHref: string | null = null;
+    const homeSetUrls: URL[] = [];
+    const seenHomes = new Set<string>();
+    const addHomes = (propValue: unknown, base: URL) => {
+      for (const href of findHrefs(propValue)) {
+        const resolved = resolveSameOriginUrl(
+          href,
+          base,
+          initialOrigin,
+          allowPrivateNetworks,
+          allowPlaintext,
+        );
+        const key = resolved.toString();
+        if (seenHomes.has(key)) continue;
+        seenHomes.add(key);
+        homeSetUrls.push(resolved);
+      }
+    };
     for (const r of responses) {
       for (const prop of r.props) {
         if (isCalendarCollection(prop.resourcetype)) {
           if (!supportsVevent(prop["supported-calendar-component-set"])) return [];
           return [initial.url];
         }
-        if (!homeSetHref) homeSetHref = findHref(prop["calendar-home-set"]);
+        addHomes(prop["calendar-home-set"], initial.url);
         if (!principalHref) principalHref = findHref(prop["current-user-principal"]);
       }
     }
 
-    let homeSetUrl: URL | null = homeSetHref
-      ? resolveSameOriginUrl(homeSetHref, initial.url, initialOrigin, allowPrivateNetworks, allowPlaintext)
-      : null;
-
-    if (!homeSetUrl && principalHref) {
+    if (homeSetUrls.length === 0 && principalHref) {
       const principalUrl = resolveSameOriginUrl(
         principalHref,
         initial.url,
@@ -445,23 +471,12 @@ export async function fetchCalDavBusy(
       const principalDocs = parseMultiStatus(principalRes.xml, opts.maxBytes);
       for (const r of principalDocs) {
         for (const prop of r.props) {
-          const found = findHref(prop["calendar-home-set"]);
-          if (found) {
-            homeSetUrl = resolveSameOriginUrl(
-              found,
-              principalRes.url,
-              initialOrigin,
-              allowPrivateNetworks,
-              allowPlaintext,
-            );
-            break;
-          }
+          addHomes(prop["calendar-home-set"], principalRes.url);
         }
-        if (homeSetUrl) break;
       }
     }
 
-    if (!homeSetUrl) {
+    if (homeSetUrls.length === 0) {
       if (!triedWellKnown && entry.pathname !== "/.well-known/caldav") {
         const wellKnown = new URL("/.well-known/caldav", initialOrigin);
         return discoverCalendars(wellKnown, true);
@@ -469,39 +484,48 @@ export async function fetchCalDavBusy(
       throw new HttpError(422, "calendar.outside_not_caldav", "No CalDAV calendar home found");
     }
 
-    const listRes = await davRequest(homeSetUrl, "PROPFIND", "1", CALENDARS_PROPFIND);
-    const listDocs = parseMultiStatus(listRes.xml, opts.maxBytes);
+    const incomplete = (msg: string) => new HttpError(502, "calendar.outside_incomplete", msg);
     const seen = new Set<string>();
     const calendars: URL[] = [];
-    for (const r of listDocs) {
-      if (!r.href) continue;
-      let isCal = false;
-      let veventOk = true;
-      for (const prop of r.props) {
-        if (isCalendarCollection(prop.resourcetype)) {
-          isCal = true;
-          veventOk = supportsVevent(prop["supported-calendar-component-set"]);
+    for (const homeSetUrl of homeSetUrls) {
+      const listRes = await davRequest(homeSetUrl, "PROPFIND", "1", CALENDARS_PROPFIND);
+      for (const r of parseMultiStatus(listRes.xml, opts.maxBytes)) {
+        if (!r.ok) throw incomplete(`The calendar answered ${r.status ?? "error"}`);
+        for (const ps of r.propstats) {
+          if (!ps.ok && (!ps.prop || Object.hasOwn(ps.prop, "resourcetype")))
+            throw incomplete(`Failed to read resourcetype (${ps.status ?? "error"})`);
         }
-      }
-      if (!isCal || !veventOk) continue;
-      const calUrl = resolveSameOriginUrl(
-        r.href,
-        listRes.url,
-        initialOrigin,
-        allowPrivateNetworks,
-        allowPlaintext,
-      );
-      const key = calUrl.toString();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (calendars.length >= MAX_DISCOVERED_CALENDARS) {
-        throw new HttpError(
-          422,
-          "calendar.outside_too_complex",
-          `The calendar has more than ${MAX_DISCOVERED_CALENDARS} calendars`,
+        let sawResourceType = false;
+        let isCal = false;
+        let veventOk = true;
+        for (const prop of r.props) {
+          if (Object.hasOwn(prop, "resourcetype")) {
+            sawResourceType = true;
+            if (isCalendarCollection(prop.resourcetype)) isCal = true;
+          }
+          if (
+            Object.hasOwn(prop, "supported-calendar-component-set") &&
+            !supportsVevent(prop["supported-calendar-component-set"])
+          )
+            veventOk = false;
+        }
+        if (!sawResourceType) throw incomplete("Missing resourcetype in CalDAV home");
+        if (!isCal || !veventOk) continue;
+        if (!r.href) throw incomplete("Missing href for discovered calendar");
+        const calUrl = resolveSameOriginUrl(
+          r.href,
+          listRes.url,
+          initialOrigin,
+          allowPrivateNetworks,
+          allowPlaintext,
         );
+        const key = calUrl.toString();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (calendars.length >= MAX_DISCOVERED_CALENDARS)
+          throw new HttpError(422, "calendar.outside_too_complex", "Too many CalDAV calendars");
+        calendars.push(calUrl);
       }
-      calendars.push(calUrl);
     }
     return calendars;
   }
@@ -510,43 +534,37 @@ export async function fetchCalDavBusy(
   const queryXml = calendarQueryBody(opts.range);
   const budget = { steps: ICS_EXPAND_STEPS };
   const busy: { start: Date; end: Date }[] = [];
+  const reportIncomplete = (msg: string) => new HttpError(502, "calendar.outside_incomplete", msg);
 
   for (const calUrl of calendars) {
     const reportRes = await davRequest(calUrl, "REPORT", "1", queryXml);
-    const docs = parseMultiStatus(reportRes.xml, opts.maxBytes);
-    for (const r of docs) {
-      if (!r.ok) {
-        throw new HttpError(502, "calendar.outside_status", `The calendar answered ${r.status ?? "error"}`);
-      }
+    for (const r of parseMultiStatus(reportRes.xml, opts.maxBytes)) {
+      if (!r.ok) throw reportIncomplete(`The calendar answered ${r.status ?? "error"}`);
       for (const ps of r.propstats) {
         if (
           !ps.ok &&
           (!ps.prop || Object.hasOwn(ps.prop, "calendar-data") || !Object.hasOwn(ps.prop, "getetag"))
-        ) {
-          throw new HttpError(
-            502,
-            "calendar.outside_status",
-            `The calendar answered ${ps.status ?? "error"}`,
-          );
-        }
+        )
+          throw reportIncomplete(`The calendar answered ${ps.status ?? "error"}`);
       }
+      let sawCalendarData = false;
       for (const prop of r.props) {
+        if (!Object.hasOwn(prop, "calendar-data")) continue;
         const ics = textOf(prop["calendar-data"])?.trim();
-        if (!ics) continue;
-        if (!/BEGIN:VCALENDAR/i.test(ics) || !/END:VCALENDAR\s*$/i.test(ics)) {
+        if (!ics) throw reportIncomplete("Empty calendar-data in CalDAV REPORT");
+        sawCalendarData = true;
+        if (!/BEGIN:VCALENDAR/i.test(ics) || !/END:VCALENDAR\s*$/i.test(ics))
           throw new HttpError(422, "calendar.outside_not_ics", "Not an iCalendar object");
-        }
-        const remaining = opts.busyMax - busy.length;
         const part = busyFromIcs(ics, opts.range, {
           timezone: opts.timezone,
-          limit: remaining + 1,
+          limit: opts.busyMax - busy.length + 1,
           budget,
         });
         for (const interval of part) busy.push(interval);
-        if (busy.length > opts.busyMax) {
+        if (busy.length > opts.busyMax)
           throw new HttpError(422, "calendar.outside_too_complex", "The calendar has too many busy times");
-        }
       }
+      if (!sawCalendarData) throw reportIncomplete("Missing calendar-data in CalDAV REPORT");
     }
   }
 
