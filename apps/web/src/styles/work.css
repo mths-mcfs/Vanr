@@ -2422,4 +2422,462 @@
       grid-column: auto;
     }
   }
+
+  /* ---------- graph views & .canvas preview ---------- */
+
+  .work-issue__head-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .work-routine__view {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .work-routine__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+  }
+
+  .work-routine__list[hidden],
+  .work-assignment__list[hidden] {
+    display: none;
+  }
+
+  .work-graph {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+  }
+
+  .work-graph__frame {
+    position: relative;
+    width: 100%;
+    height: 32rem;
+    min-height: 22rem;
+    overflow: hidden;
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
+    background-image: none;
+  }
+
+  .work-graph--canvas .work-graph__frame {
+    height: 36rem;
+  }
+
+  .work-graph__controls {
+    margin: var(--vr-space-2);
+  }
+
+  .work-graph__toolbar {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-1);
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+  }
+
+  .work-graph__node {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    width: 100%;
+    height: 100%;
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    color: var(--vr-fg);
+    text-align: start;
+    overflow: hidden;
+  }
+
+  .work-graph__node[data-selected="true"] {
+    border-color: var(--vr-focus);
+    box-shadow: 0 0 0 var(--vr-border) var(--vr-focus);
+  }
+
+  .work-graph__node[data-unavailable="true"] {
+    border-style: dashed;
+    background-color: var(--vr-bg-canvas);
+  }
+
+  /* Strict #193 rule: --vr-decision amber rail ONLY on nodes awaiting a human decision. */
+  .work-graph__node[data-decision="true"]::before,
+  .work-graph__inspector[data-decision="true"]::before {
+    content: "";
+    position: absolute;
+    inset-block: var(--vr-space-2);
+    inset-inline-start: 0;
+    width: 3px;
+    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
+    background-color: var(--vr-decision);
+  }
+
+  .work-graph__node[data-tone="accent"] {
+    border-color: var(--vr-accent);
+  }
+
+  .work-graph__node[data-tone="info"] {
+    border-color: var(--vr-info-fg);
+  }
+
+  .work-graph__node[data-tone="success"] {
+    border-color: var(--vr-success-fg);
+  }
+
+  .work-graph__node[data-tone="warning"] {
+    border-color: var(--vr-warning-fg);
+  }
+
+  .work-graph__node[data-tone="danger"] {
+    border-color: var(--vr-danger-fg);
+  }
+
+  .work-graph__node[data-tone="violet"] {
+    border-color: var(--vr-agent-violet-ink);
+  }
+
+  .work-graph__node[data-tone="teal"] {
+    border-color: var(--vr-agent-teal-ink);
+  }
+
+  .work-graph__node[data-tone="clay"] {
+    border-color: var(--vr-agent-clay-ink);
+  }
+
+  .work-graph__group {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    padding: var(--vr-space-3);
+    border: var(--vr-border) dashed var(--vr-line-control);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-canvas);
+    color: var(--vr-fg);
+  }
+
+  .work-graph__group[data-tone="accent"] {
+    border-color: var(--vr-accent);
+    background-color: var(--vr-accent-wash);
+  }
+
+  .work-graph__group[data-tone="info"] {
+    border-color: var(--vr-info-fg);
+    background-color: var(--vr-info-wash);
+  }
+
+  .work-graph__group[data-tone="success"] {
+    border-color: var(--vr-success-fg);
+    background-color: var(--vr-success-wash);
+  }
+
+  .work-graph__group[data-tone="warning"] {
+    border-color: var(--vr-warning-fg);
+    background-color: var(--vr-warning-wash);
+  }
+
+  .work-graph__group[data-tone="danger"] {
+    border-color: var(--vr-danger-fg);
+    background-color: var(--vr-danger-wash);
+  }
+
+  .work-graph__group[data-tone="violet"] {
+    border-color: var(--vr-agent-violet-ink);
+    background-color: var(--vr-agent-violet-wash);
+  }
+
+  .work-graph__group[data-tone="teal"] {
+    border-color: var(--vr-agent-teal-ink);
+    background-color: var(--vr-agent-teal-wash);
+  }
+
+  .work-graph__group[data-tone="clay"] {
+    border-color: var(--vr-agent-clay-ink);
+    background-color: var(--vr-agent-clay-wash);
+  }
+
+  .work-graph__group-label {
+    display: inline-block;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+    color: var(--vr-fg);
+  }
+
+  .work-graph__node-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-1);
+  }
+
+  .work-graph__eyebrow {
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-graph__badge {
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .work-graph__node-head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .work-graph__letter {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 1.5rem;
+    height: 1.5rem;
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-active);
+    color: var(--vr-fg);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .work-graph__title {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+    color: var(--vr-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .work-graph__subtitle {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    margin: 0;
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .work-graph__body {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    margin: 0;
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .work-graph--canvas .work-graph__node {
+    overflow: auto;
+  }
+
+  .work-graph--canvas .work-graph__title,
+  .work-graph--canvas .work-graph__subtitle,
+  .work-graph--canvas .work-graph__body {
+    display: block;
+    overflow: visible;
+  }
+
+  .work-graph__inspector {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-4);
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    color: var(--vr-fg);
+  }
+
+  .work-graph__inspector-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .work-graph__inspector-title {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    min-width: 0;
+  }
+
+  .work-graph__inspector-name {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+    color: var(--vr-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .work-graph__inspector-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .work-graph__inspector-sub {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .work-graph__inspector-body {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .work-graph__inspector-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+    gap: var(--vr-space-2) var(--vr-space-4);
+    margin: 0;
+  }
+
+  .work-graph__inspector-pair {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .work-graph__inspector-pair dt {
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-graph__inspector-pair dd {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .work-graph__inspector-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-3);
+  }
+
+  .work-graph__external {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-canvas-raw {
+    margin-block-start: var(--vr-space-2);
+  }
+
+  .work-canvas-raw summary {
+    cursor: pointer;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+}
+
+/* Outside @layer vanr.app: overrides @layer xyflow shipped by @xyflow/react/dist/base.css with 100% #193 tokens. */
+.work-graph .react-flow {
+  --xy-background-color: var(--vr-bg-sunken);
+  --xy-background-pattern-color: var(--vr-line-control);
+  --xy-edge-stroke: var(--vr-line-control);
+  --xy-edge-stroke-width: 1.5;
+  --xy-edge-stroke-selected: var(--vr-accent);
+  --xy-connectionline-stroke: var(--vr-line-control);
+  --xy-connectionline-stroke-width: 1.5;
+  --xy-node-color: var(--vr-fg);
+  --xy-node-border: var(--vr-border) solid var(--vr-line-control);
+  --xy-node-border-selected: var(--vr-ring) solid var(--vr-focus);
+  --xy-handle-background-color: var(--vr-line-control);
+  --xy-selection-background-color: var(--vr-accent-wash);
+  --xy-selection-border: var(--vr-border) dashed var(--vr-accent);
+  --xy-resize-background-color: var(--vr-accent);
+  --xy-minimap-background-color: var(--vr-bg-raised);
+  --xy-minimap-mask-background-color: var(--vr-bg-sunken);
+  --xy-minimap-mask-stroke-color: var(--vr-line-control);
+  --xy-minimap-node-background-color: var(--vr-bg-active);
+  --xy-minimap-node-stroke-color: var(--vr-line-control);
+  --xy-attribution-background-color: var(--vr-bg-raised);
+  --xy-edge-label-background-color: var(--vr-bg-raised);
+  --xy-edge-label-color: var(--vr-fg);
+  background-color: var(--vr-bg-sunken);
+  background-image: none;
+  color: var(--vr-fg);
+  font-family: var(--vr-font-ui);
+}
+
+.work-graph .react-flow__node:focus-visible {
+  outline: var(--vr-ring) solid var(--vr-focus);
+  outline-offset: 2px;
+  border-radius: var(--vr-radius-2);
+}
+
+.work-graph .react-flow__handle.work-graph__handle {
+  width: 6px;
+  height: 6px;
+  border: var(--vr-border) solid var(--vr-bg-raised);
+  border-radius: var(--vr-radius-pill);
+  background-color: var(--vr-line-control);
+  opacity: 0;
+}
+
+.work-graph .react-flow__edge-text {
+  fill: var(--vr-fg);
+  font-family: var(--vr-font-ui);
+  font-size: var(--vr-text-xs);
+  font-weight: var(--vr-weight-medium);
+}
+
+.work-graph .react-flow__edge-textbg {
+  fill: var(--vr-bg-raised);
+}
+
+.work-graph .react-flow__attribution a {
+  color: var(--vr-fg-muted);
 }
