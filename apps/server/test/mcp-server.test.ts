@@ -70,12 +70,16 @@ async function message(workspaceId: string, channelId: string, who: Person, text
 interface RpcReply {
   result: {
     protocolVersion: string;
+    capabilities?: { tools?: unknown; resources?: unknown };
     serverInfo: { name: string };
     tools: { name: string; annotations: { readOnlyHint: boolean } }[];
+    resources?: { uri: string; name: string; title?: string; mimeType?: string }[];
+    resourceTemplates?: { uriTemplate: string; name: string; mimeType?: string }[];
+    contents?: { uri: string; mimeType?: string; text?: string }[];
     content: { text: string }[];
     isError: boolean;
   };
-  error: { code: number };
+  error: { code: number; message: string };
 }
 
 let rpcId = 0;
@@ -104,14 +108,29 @@ describe("the product's MCP server", () => {
   test("handshake, read-only tools and a notification without an answer", async () => {
     const t = await team();
     const { token } = await newToken(t.beto, t.w, "Coding assistant");
-    const init = await rpc(token, "initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "test", version: "1" },
-    });
+    const initRes = await post(
+      token,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: ++rpcId,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "test", version: "1" },
+        },
+      }),
+    );
+    expect(initRes.status).toBe(200);
+    expect(initRes.headers.get("content-type")).toContain("application/json");
+    const init = { status: initRes.status, body: (await initRes.json()) as RpcReply };
     expect(init.body.result).toMatchObject({
       protocolVersion: "2025-06-18",
       serverInfo: { name: PRODUCT.slug },
+      capabilities: {
+        tools: { listChanged: false },
+        resources: { listChanged: false, subscribe: false },
+      },
     });
     expect(
       (await rpc(token, "initialize", { protocolVersion: "1999-01-01" })).body.result.protocolVersion,
@@ -119,14 +138,24 @@ describe("the product's MCP server", () => {
     const tools = (await rpc(token, "tools/list")).body.result.tools;
     expect(tools.map((x) => x.name)).toEqual(["search", "fetch", "list_channels"]);
     expect(tools.every((x) => x.annotations.readOnlyHint)).toBe(true);
+    const templates = (await rpc(token, "resources/templates/list")).body.result.resourceTemplates ?? [];
+    expect(templates.map((x) => x.uriTemplate)).toEqual(["vanr://wiki/{slug}", "vanr://issues/{number}"]);
     const note = await post(token, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
     expect(note.status).toBe(202);
-    expect((await rpc(token, "resources/list")).body.error.code).toBe(-32601);
+    expect((await rpc(token, "prompts/list")).body.error.code).toBe(-32601);
     expect((await rpc(token, "tools/call", { name: "post_message", arguments: {} })).body.error.code).toBe(
       -32602,
     );
     expect(
       (await fetch(`${server.url}/api/mcp`, { headers: { authorization: `Bearer ${token}` } })).status,
+    ).toBe(405);
+    expect(
+      (
+        await fetch(`${server.url}/api/mcp`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).status,
     ).toBe(405);
   });
 
@@ -344,5 +373,130 @@ describe("the product's MCP server", () => {
     );
     expect(huge.status).toBe(413);
     expect((await tool(token, "search", { query: "a" })).isError).toBe(true);
+    // Preserve base's accepted numeric JSON-RPC request IDs (unsafe integers and fractional numbers).
+    for (const numId of [9007199254740992, 1.5]) {
+      const res = await post(token, JSON.stringify({ jsonrpc: "2.0", id: numId, method: "ping" }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ jsonrpc: "2.0", id: numId, result: {} });
+    }
+  });
+
+  test("MCP resources (vanr://wiki and vanr://issues) enforce viewer scope, revocation, and workspace isolation", async () => {
+    const a = await team();
+    const b = await team();
+
+    const pubPage = await ok(
+      call(a.ana, "POST", `${a.w}/wiki/pages`, { title: "Team handbook", body: "Public handbook text." }),
+      201,
+    );
+    const secretPageRaw = await ok(
+      call(a.ana, "POST", `${a.w}/wiki/pages`, { title: "Exec comp", body: "TOP SECRET COMP" }),
+      201,
+    );
+    const secretPage = await ok(
+      call(a.ana, "PUT", `${a.w}/wiki/pages/${secretPageRaw.slug}/access`, {
+        access: { kind: "private", userIds: [a.ana.user.id], agentIds: [] },
+      }),
+    );
+    const pubIssue = await ok(
+      call(a.ana, "POST", `${a.w}/issues`, { title: "Public bug", description: "Fix login button" }),
+      201,
+    );
+    const boardIssue = await ok(
+      call(a.ana, "POST", `${a.w}/issues`, {
+        title: "Board secret issue",
+        description: "SECRET board merger",
+        channelId: a.board,
+      }),
+      201,
+    );
+    const otherWsPage = await ok(
+      call(b.ana, "POST", `${b.w}/wiki/pages`, { title: "Other ws", body: "OTHER WORKSPACE SECRET" }),
+      201,
+    );
+    const otherWsIssue = await ok(
+      call(b.ana, "POST", `${b.w}/issues`, { title: "Other ws issue", description: "OTHER WS ISSUE" }),
+      201,
+    );
+
+    const anaCreated = await newToken(a.ana, a.w, "ana-res");
+    const betoToken = (await newToken(a.beto, a.w, "beto-res")).token;
+    const caioToken = (await newToken(a.caio, a.w, "caio-res")).token;
+
+    // resources/list is viewer-scoped: Ana sees all 4 in workspace A, Beto sees 3 (not Exec comp), Caio sees 2.
+    const anaUris = ((await rpc(anaCreated.token, "resources/list")).body.result.resources ?? []).map(
+      (r) => r.uri,
+    );
+    expect(anaUris).toContain(`vanr://wiki/${pubPage.slug}`);
+    expect(anaUris).toContain(`vanr://wiki/${secretPage.slug}`);
+    expect(anaUris).toContain(`vanr://issues/${pubIssue.number}`);
+    expect(anaUris).toContain(`vanr://issues/${boardIssue.number}`);
+    expect(anaUris).not.toContain(`vanr://wiki/${otherWsPage.slug}`);
+
+    const caioUris = ((await rpc(caioToken, "resources/list")).body.result.resources ?? []).map((r) => r.uri);
+    expect(caioUris).toContain(`vanr://wiki/${pubPage.slug}`);
+    expect(caioUris).toContain(`vanr://issues/${pubIssue.number}`);
+    expect(caioUris).not.toContain(`vanr://wiki/${secretPage.slug}`);
+    expect(caioUris).not.toContain(`vanr://issues/${boardIssue.number}`);
+
+    // Allowed reads return Markdown over 200 application/json.
+    const wikiRead = await rpc(anaCreated.token, "resources/read", {
+      uri: `vanr://wiki/${secretPage.slug}`,
+    });
+    expect(wikiRead.status).toBe(200);
+    expect(wikiRead.body.result.contents?.[0]).toMatchObject({
+      uri: `vanr://wiki/${secretPage.slug}`,
+      mimeType: "text/markdown",
+    });
+    expect(wikiRead.body.result.contents?.[0]?.text).toContain("TOP SECRET COMP");
+
+    const issueRead = await rpc(betoToken, "resources/read", {
+      uri: `vanr://issues/${boardIssue.number}`,
+    });
+    expect(issueRead.body.result.contents?.[0]?.text).toContain("SECRET board merger");
+
+    // Denied reads return the exact same -32002 error as missing resources (no existence leak).
+    const deniedWiki = await rpc(caioToken, "resources/read", { uri: `vanr://wiki/${secretPage.slug}` });
+    const missingWiki = await rpc(caioToken, "resources/read", { uri: "vanr://wiki/does-not-exist" });
+    expect(deniedWiki.body.error.code).toBe(-32002);
+    expect(deniedWiki.body.error).toEqual(missingWiki.body.error);
+
+    const deniedIssue = await rpc(caioToken, "resources/read", {
+      uri: `vanr://issues/${boardIssue.number}`,
+    });
+    const missingIssue = await rpc(caioToken, "resources/read", { uri: "vanr://issues/99999" });
+    expect(deniedIssue.body.error.code).toBe(-32002);
+    expect(deniedIssue.body.error).toEqual(missingIssue.body.error);
+
+    // Cross-workspace reads fail identically.
+    const crossWsWiki = await rpc(anaCreated.token, "resources/read", {
+      uri: `vanr://wiki/${otherWsPage.slug}`,
+    });
+    expect(crossWsWiki.body.error).toEqual(missingWiki.body.error);
+    const crossWsIssue = await rpc(anaCreated.token, "resources/read", {
+      uri: `vanr://issues/${otherWsIssue.number}`,
+    });
+    expect(crossWsIssue.body.result.contents?.[0]?.text).not.toContain("OTHER WS ISSUE");
+
+    // Out-of-scope resource URI schemes are refused (zero permission widening).
+    expect((await rpc(anaCreated.token, "resources/read", { uri: "vanr://bases/1" })).body.error.code).toBe(
+      -32602,
+    );
+    expect(
+      (await rpc(anaCreated.token, "resources/read", { uri: "file:///etc/passwd" })).body.error.code,
+    ).toBe(-32602);
+
+    // Losing private channel membership immediately revokes resource access.
+    await ok(call(a.ana, "DELETE", `${a.w}/channels/${a.board}/members/people/${a.beto.user.id}`), 204);
+    expect(
+      (await rpc(betoToken, "resources/read", { uri: `vanr://issues/${boardIssue.number}` })).body.error.code,
+    ).toBe(-32002);
+
+    // Revoking the token immediately returns 401 on resources endpoints.
+    await ok(call(a.ana, "DELETE", `${a.w}/mcp-tokens/${anaCreated.id}`), 204);
+    expect((await rpc(anaCreated.token, "resources/list")).status).toBe(401);
+    expect(
+      (await rpc(anaCreated.token, "resources/read", { uri: `vanr://wiki/${pubPage.slug}` })).status,
+    ).toBe(401);
   });
 });
