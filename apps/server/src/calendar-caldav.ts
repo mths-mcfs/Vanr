@@ -20,6 +20,8 @@ import { readCapped } from "./routes/routines";
 
 const MAX_REDIRECTS = 5;
 const MAX_DISCOVERED_CALENDARS = 20;
+const MAX_DISCOVERY_DEPTH = 4;
+const MAX_DISCOVERY_COLLECTIONS = 30;
 const MAX_XML_ENTITY_EXPANSIONS = 10_000;
 
 export interface OutsideIcsSource {
@@ -119,8 +121,9 @@ function textOf(node: unknown): string | null {
 }
 
 function isOkStatus(status: unknown): boolean {
+  if (status === undefined) return true;
   const text = textOf(status);
-  if (text === null) return true;
+  if (text === null) return false;
   const trimmed = text.trim();
   return /^HTTP\/\d(?:\.\d)?\s+2\d\d(?:\s|$)/i.test(trimmed) || /^2\d\d(?:\s|$)/.test(trimmed);
 }
@@ -160,20 +163,29 @@ function parseMultiStatus(xml: string, maxBytes: number): DavResponse[] {
     throw new HttpError(422, "calendar.outside_not_caldav", "Not a CalDAV multistatus response");
   }
   const responses: DavResponse[] = [];
-  for (const item of asArray(ms.response)) {
-    if (!isRecord(item)) continue;
+  if (!Object.hasOwn(ms, "response")) return responses;
+  const rawResponses = Array.isArray(ms.response) ? ms.response : [ms.response];
+  for (const item of rawResponses) {
+    if (!isRecord(item)) {
+      throw new HttpError(502, "calendar.outside_incomplete", "Malformed CalDAV response entry");
+    }
     const href = textOf(item.href)?.trim() || null;
     const status = textOf(item.status)?.trim() || null;
     const ok = isOkStatus(item.status);
     const props: Record<string, unknown>[] = [];
     const propstats: DavPropStat[] = [];
-    for (const ps of asArray(item.propstat)) {
-      if (!isRecord(ps)) continue;
-      const psStatus = textOf(ps.status)?.trim() || null;
-      const psOk = isOkStatus(ps.status);
-      const prop = isRecord(ps.prop) ? ps.prop : null;
-      propstats.push({ ok: psOk, status: psStatus, prop });
-      if (ok && psOk && prop) props.push(prop);
+    if (Object.hasOwn(item, "propstat")) {
+      const rawPropstats = Array.isArray(item.propstat) ? item.propstat : [item.propstat];
+      for (const ps of rawPropstats) {
+        if (!isRecord(ps)) {
+          throw new HttpError(502, "calendar.outside_incomplete", "Malformed CalDAV propstat entry");
+        }
+        const psStatus = textOf(ps.status)?.trim() || null;
+        const psOk = isOkStatus(ps.status);
+        const prop = isRecord(ps.prop) ? ps.prop : null;
+        propstats.push({ ok: psOk, status: psStatus, prop });
+        if (ok && psOk && prop) props.push(prop);
+      }
     }
     responses.push({ href, ok, status, props, propstats });
   }
@@ -203,6 +215,27 @@ function isCalendarCollection(resourcetype: unknown): boolean {
   if (!hasTag(resourcetype, "calendar")) return false;
   if (hasTag(resourcetype, "schedule-inbox") || hasTag(resourcetype, "schedule-outbox")) return false;
   return true;
+}
+
+function isOrdinaryCollection(resourcetype: unknown): boolean {
+  if (!isRecord(resourcetype)) return false;
+  if (!hasTag(resourcetype, "collection")) return false;
+  return (
+    !hasTag(resourcetype, "calendar") &&
+    !hasTag(resourcetype, "schedule-inbox") &&
+    !hasTag(resourcetype, "schedule-outbox") &&
+    !hasTag(resourcetype, "principal") &&
+    !hasTag(resourcetype, "addressbook")
+  );
+}
+
+function collectionKey(url: URL): string {
+  const normalized = new URL(url.toString());
+  normalized.hash = "";
+  if (normalized.pathname.length > 1 && normalized.pathname.endsWith("/")) {
+    normalized.pathname = normalized.pathname.slice(0, -1);
+  }
+  return normalized.toString();
 }
 
 function supportsVevent(compSet: unknown): boolean {
@@ -485,10 +518,27 @@ export async function fetchCalDavBusy(
     }
 
     const incomplete = (msg: string) => new HttpError(502, "calendar.outside_incomplete", msg);
-    const seen = new Set<string>();
+    const visitedCollections = new Set<string>();
+    const seenCalendars = new Set<string>();
     const calendars: URL[] = [];
-    for (const homeSetUrl of homeSetUrls) {
-      const listRes = await davRequest(homeSetUrl, "PROPFIND", "1", CALENDARS_PROPFIND);
+    const queue: { url: URL; depth: number }[] = [];
+    const enqueueCollection = (url: URL, depth: number) => {
+      const key = collectionKey(url);
+      if (visitedCollections.has(key)) return;
+      if (depth > MAX_DISCOVERY_DEPTH)
+        throw new HttpError(422, "calendar.outside_too_complex", "CalDAV calendar hierarchy is too deep");
+      if (queue.length >= MAX_DISCOVERY_COLLECTIONS)
+        throw new HttpError(422, "calendar.outside_too_complex", "Too many CalDAV collections");
+      visitedCollections.add(key);
+      queue.push({ url, depth });
+    };
+    for (const homeSetUrl of homeSetUrls) enqueueCollection(homeSetUrl, 0);
+
+    for (let head = 0; head < queue.length; head++) {
+      const current = queue[head];
+      if (!current) continue;
+      const listRes = await davRequest(current.url, "PROPFIND", "1", CALENDARS_PROPFIND);
+      visitedCollections.add(collectionKey(listRes.url));
       for (const r of parseMultiStatus(listRes.xml, opts.maxBytes)) {
         if (!r.ok) throw incomplete(`The calendar answered ${r.status ?? "error"}`);
         for (const ps of r.propstats) {
@@ -497,11 +547,13 @@ export async function fetchCalDavBusy(
         }
         let sawResourceType = false;
         let isCal = false;
+        let isSubCol = false;
         let veventOk = true;
         for (const prop of r.props) {
           if (Object.hasOwn(prop, "resourcetype")) {
             sawResourceType = true;
             if (isCalendarCollection(prop.resourcetype)) isCal = true;
+            else if (isOrdinaryCollection(prop.resourcetype)) isSubCol = true;
           }
           if (
             Object.hasOwn(prop, "supported-calendar-component-set") &&
@@ -510,21 +562,34 @@ export async function fetchCalDavBusy(
             veventOk = false;
         }
         if (!sawResourceType) throw incomplete("Missing resourcetype in CalDAV home");
-        if (!isCal || !veventOk) continue;
-        if (!r.href) throw incomplete("Missing href for discovered calendar");
-        const calUrl = resolveSameOriginUrl(
+        if (isCal) {
+          if (!veventOk) continue;
+          if (!r.href) throw incomplete("Missing href for discovered calendar");
+          const calUrl = resolveSameOriginUrl(
+            r.href,
+            listRes.url,
+            initialOrigin,
+            allowPrivateNetworks,
+            allowPlaintext,
+          );
+          const key = collectionKey(calUrl);
+          if (seenCalendars.has(key)) continue;
+          seenCalendars.add(key);
+          if (calendars.length >= MAX_DISCOVERED_CALENDARS)
+            throw new HttpError(422, "calendar.outside_too_complex", "Too many CalDAV calendars");
+          calendars.push(calUrl);
+          continue;
+        }
+        if (!isSubCol) continue;
+        if (!r.href) throw incomplete("Missing href for discovered collection");
+        const subUrl = resolveSameOriginUrl(
           r.href,
           listRes.url,
           initialOrigin,
           allowPrivateNetworks,
           allowPlaintext,
         );
-        const key = calUrl.toString();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (calendars.length >= MAX_DISCOVERED_CALENDARS)
-          throw new HttpError(422, "calendar.outside_too_complex", "Too many CalDAV calendars");
-        calendars.push(calUrl);
+        enqueueCollection(subUrl, current.depth + 1);
       }
     }
     return calendars;

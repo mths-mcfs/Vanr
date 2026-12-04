@@ -40,6 +40,7 @@ describe("CalDAV busy-time sync", () => {
   const trapRequests: { method: string; path: string; auth: string | null }[] = [];
   const caldavRequests: { method: string; path: string; auth: string | null }[] = [];
   let reportEventsXml = "";
+  let multiHomeOneBroken = false;
 
   const makeWorkReportXml = (
     summary: string,
@@ -290,8 +291,12 @@ END:VCALENDAR</cal:calendar-data>
         const multiHome = /^\/dav\/multi-home\/(one|two)\/$/.exec(u.pathname);
         if (multiHome && req.method === "PROPFIND") {
           const which = multiHome[1];
+          const body =
+            which === "one" && multiHomeOneBroken
+              ? `<d:response><d:href>/dav/multi-home/one/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response/>`
+              : `<d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
           return new Response(
-            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${body}</d:multistatus>`,
             { status: 207, headers: { "content-type": "application/xml" } },
           );
         }
@@ -300,6 +305,66 @@ END:VCALENDAR</cal:calendar-data>
           const day = multiCal[1] === "one" ? "03" : "04";
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>${u.pathname}e.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:mh-${day}\r\nDTSTART:202611${day}T100000Z\r\nDTEND:202611${day}T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
+        }
+
+        // S8: Nested calendar under ordinary collection, cyclic collections, depth/count caps, cross-origin subfolder.
+        if (req.method === "PROPFIND") {
+          const ms = (inner: string) =>
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${inner}</d:multistatus>`,
+              { status: 207, headers: { "content-type": "application/xml" } },
+            );
+          const colRow = (href: string, extra = "") =>
+            `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/>${extra}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+          const homeRow = (href: string) =>
+            `<d:response><d:href>${href}</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>${href}</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+          if (u.pathname === "/dav/nested/")
+            return ms(
+              req.headers.get("depth") === "0"
+                ? homeRow("/dav/nested/")
+                : `${colRow("/dav/nested/")}${colRow("/dav/nested/team/")}`,
+            );
+          if (u.pathname === "/dav/nested/team/")
+            return ms(`${colRow("/dav/nested/team/")}${colRow("/dav/nested/team/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/cycle/")
+            return ms(
+              req.headers.get("depth") === "0"
+                ? homeRow("/dav/cycle/")
+                : `${colRow("/dav/cycle/")}${colRow("/dav/cycle/a/")}`,
+            );
+          if (u.pathname === "/dav/cycle/a/")
+            return ms(`${colRow("/dav/cycle/a/")}${colRow("/dav/cycle/")}${colRow("/dav/cycle/b/")}`);
+          if (u.pathname === "/dav/cycle/b/")
+            return ms(
+              `${colRow("/dav/cycle/b/")}${colRow("/dav/cycle/a/")}${colRow("/dav/nested/team/cal/", "<c:calendar/>")}`,
+            );
+          const deepMatch = /^\/dav\/deep\/(\d+)\/$/.exec(u.pathname);
+          if (deepMatch) {
+            const d = Number(deepMatch[1]);
+            return ms(
+              d === 0 && req.headers.get("depth") === "0"
+                ? homeRow("/dav/deep/0/")
+                : `${colRow(`/dav/deep/${d}/`)}${colRow(`/dav/deep/${d + 1}/`)}`,
+            );
+          }
+          if (u.pathname === "/dav/wide/")
+            return ms(
+              req.headers.get("depth") === "0"
+                ? homeRow("/dav/wide/")
+                : `${colRow("/dav/wide/")}${Array.from({ length: 30 }, (_, i) => colRow(`/dav/wide/f-${i + 1}/`)).join("")}`,
+            );
+          if (u.pathname === "/dav/nested-trap/")
+            return ms(
+              req.headers.get("depth") === "0"
+                ? homeRow("/dav/nested-trap/")
+                : `${colRow("/dav/nested-trap/")}${colRow(`${trapUrl}/evil-sub/`)}`,
+            );
+        }
+        if (u.pathname === "/dav/nested/team/cal/" && req.method === "REPORT") {
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/nested/team/cal/e.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:nested-1\r\nDTSTART:20261105T100000Z\r\nDTEND:20261105T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
             { status: 207, headers: { "content-type": "application/xml" } },
           );
         }
@@ -847,6 +912,9 @@ END:VCALENDAR</c:calendar-data>
         await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
       );
       expect(clearedBare).toMatchObject({ error: null, busyCount: 0 });
+      expect(
+        await unreadOutside(server.deps, workspaceId, [ana.user.id], new Date(BASE + 7 * 86_400_000)),
+      ).toEqual([]);
 
       // S1: Restore events, then truncated XML must NOT clear busy times.
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
@@ -934,6 +1002,28 @@ END:VCALENDAR</c:calendar-data>
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
       ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
+
+      // S1: Empty `<d:response/>` and malformed `<d:propstat/>` must fail incomplete, preserve busy times, and clear readAt.
+      for (const badXml of [
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response/></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href><d:propstat/></d:response></d:multistatus>`,
+      ]) {
+        reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
+        expect(
+          ok<OutsideCalendar>(
+            await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+          ),
+        ).toMatchObject({ error: null, busyCount: 3 });
+        expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
+
+        reportEventsXml = badXml;
+        expect(
+          ok<OutsideCalendar>(
+            await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
+          ),
+        ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
+        expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
+      }
 
       // Restore complete read so readAt is vouched for again.
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
@@ -1257,6 +1347,72 @@ END:VCALENDAR</c:calendar-data>
     expect(await addDav("Multi Home", "/dav/multi-home/")).toMatchObject({ error: null, busyCount: 2 });
     trapRequests.length = 0;
     expect(await addDav("Multi Home Trap", "/dav/multi-home-trap/")).toMatchObject({
+      error: "calendar.outside_cross_origin",
+      busyCount: 0,
+    });
+    expect(trapRequests).toEqual([]);
+  });
+
+  test("regression: S2 empty discovery response preserves busy/marks unread; S8 discovers nested calendars with cycle and depth/collection bounds", async () => {
+    const until = new Date(BASE + 7 * 86_400_000);
+    const makeUser = async (label: string) => {
+      const u = await signedIn(server, label, email(label.toLowerCase()));
+      const { workspaceId } = await seedWorkspace(server, u, label);
+      const addDav = async (name: string, path: string) =>
+        ok<OutsideCalendar>(
+          await call(u, "POST", `${ws(workspaceId)}/calendar/outside-calendars`, {
+            name,
+            url: `${caldavUrl}${path}`,
+            kind: "caldav",
+            username: "alice",
+            password: "s3cr3t-pass!",
+          }),
+          201,
+        );
+      return { u, workspaceId, addDav };
+    };
+
+    // S2: Two homes sync 2 intervals, then home one returns self-row + `<d:response/>` -> incomplete, keeps 2 busy, marks unread.
+    const s2 = await makeUser("S2MalformedHome");
+    const mh = await s2.addDav("Two Homes", "/dav/multi-home/");
+    expect(mh).toMatchObject({ error: null, busyCount: 2 });
+    expect(await unreadOutside(server.deps, s2.workspaceId, [s2.u.user.id], until)).toEqual([]);
+    try {
+      multiHomeOneBroken = true;
+      const refreshed = ok<OutsideCalendar>(
+        await call(s2.u, "POST", `${ws(s2.workspaceId)}/calendar/outside-calendars/${mh.id}/refresh`),
+      );
+      expect(refreshed).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 2 });
+      expect(await unreadOutside(server.deps, s2.workspaceId, [s2.u.user.id], until)).toEqual([s2.u.user.id]);
+    } finally {
+      multiHomeOneBroken = false;
+    }
+
+    // S8: Nested calendar under an ordinary collection and cyclic collection links both discover and sync cleanly.
+    const nested = await makeUser("S8Nested");
+    expect(await nested.addDav("Nested", "/dav/nested/")).toMatchObject({ error: null, busyCount: 1 });
+    expect(await nested.addDav("Cycle", "/dav/cycle/")).toMatchObject({ error: null, busyCount: 1 });
+    expect(await unreadOutside(server.deps, nested.workspaceId, [nested.u.user.id], until)).toEqual([]);
+
+    // S8: Exceeding nested depth or collection-visit caps fails with outside_too_complex and marks unread.
+    for (const [label, path] of [
+      ["S8Deep", "/dav/deep/0/"],
+      ["S8Wide", "/dav/wide/"],
+    ] as const) {
+      const capped = await makeUser(label);
+      expect(await capped.addDav(label, path)).toMatchObject({
+        error: "calendar.outside_too_complex",
+        busyCount: 0,
+      });
+      expect(await unreadOutside(server.deps, capped.workspaceId, [capped.u.user.id], until)).toEqual([
+        capped.u.user.id,
+      ]);
+    }
+
+    // S8: Cross-origin nested subfolder href is rejected before connecting.
+    const trap = await makeUser("S8Trap");
+    trapRequests.length = 0;
+    expect(await trap.addDav("Nested Trap", "/dav/nested-trap/")).toMatchObject({
       error: "calendar.outside_cross_origin",
       busyCount: 0,
     });
