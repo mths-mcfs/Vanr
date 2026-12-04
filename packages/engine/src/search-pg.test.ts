@@ -392,6 +392,30 @@ describe("search in SQL: beyond the contract", () => {
     await index.purgeWorkspace("o");
     expect(await states()).toEqual([]);
   });
+
+  test("a failing optional reranker logs via onRerankError and preserves lexical search results", async () => {
+    const db = await pglite();
+    const errors: unknown[] = [];
+    const index = new PgSearchIndex(db, {
+      access: worldAccess(world),
+      reranker: {
+        model: "broken-rerank",
+        isLocal: true,
+        async rerank() {
+          throw new Error("reranker offline");
+        },
+      },
+      onRerankError: (err) => errors.push(err),
+    });
+    await index.upsert({ kind: "wiki", id: "r1" }, [
+      chunk({ title: "Runbook", text: "canary deploy steps" }),
+    ]);
+    await index.upsert({ kind: "wiki", id: "r2" }, [chunk({ title: "Notes", text: "canary rollout guide" })]);
+    const hits = await index.search({ workspaceId: "o", userId: "u1" }, "canary");
+    expect(hits.map((h) => h.source.id).sort()).toEqual(["r1", "r2"]);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain("reranker offline");
+  });
 });
 
 describe.skipIf(!url)("search on a real Postgres", () => {

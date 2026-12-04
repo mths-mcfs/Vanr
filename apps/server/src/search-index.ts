@@ -126,7 +126,12 @@ export function embedderFor(config: Config, fetchImpl?: typeof fetch): Embedder 
 export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker | null {
   const r = config.search.reranker;
   if (!r) return null;
-  return localReranker({ url: r.url, model: r.model ?? undefined, fetch: fetchImpl });
+  return localReranker({
+    url: r.url,
+    model: r.model ?? undefined,
+    protocol: r.protocol,
+    fetch: fetchImpl,
+  });
 }
 
 const MAX_GRAPH_EDGES = 10_000;
@@ -201,6 +206,7 @@ export function createSearchIndex(
     access: dbAccess(deps.db),
     embedder: embedderFor(deps.config, fetchImpl),
     reranker: rerankerFor(deps.config, fetchImpl),
+    onRerankError: (err) => log.warn("search.rerank_failed", { err }),
     wikiGraph: (viewer) => viewerWikiEdges(deps.db, viewer),
     now: deps.now,
     onEmbed: async (e) => {

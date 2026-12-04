@@ -209,13 +209,15 @@ describe("localEmbedder and localReranker", () => {
     expect(externalCalls).toEqual([]);
   });
 
-  test("localReranker parses both Cohere/vLLM and TEI array responses and rejects invalid indices", async () => {
+  test("localReranker sends Cohere documents payload or TEI texts payload per protocol and validates indices", async () => {
+    const cohereBodies: unknown[] = [];
     const cohere = localReranker({
       url: "http://localhost:8081/rerank",
       model: "bge-reranker",
       fetch: (async (url, init) => {
         expect(String(url)).toBe("http://localhost:8081/rerank");
         expect(init?.redirect).toBe("manual");
+        cohereBodies.push(JSON.parse(String(init?.body)));
         return Response.json({
           results: [
             { index: 0, relevance_score: 0.1 },
@@ -229,11 +231,18 @@ describe("localEmbedder and localReranker", () => {
       order: [2, 1, 0],
       scores: [0.9, 0.5, 0.1],
     });
+    expect(cohereBodies).toEqual([
+      { query: "q", documents: ["a", "b", "c"], top_n: 3, model: "bge-reranker" },
+    ]);
 
+    const teiBodies: unknown[] = [];
     const tei = localReranker({
       url: "http://[::1]:8081",
-      fetch: (async (url) => {
-        expect(String(url)).toBe("http://[::1]:8081/v1/rerank");
+      protocol: "tei",
+      fetch: (async (url, init) => {
+        expect(String(url)).toBe("http://[::1]:8081/rerank");
+        expect(init?.redirect).toBe("manual");
+        teiBodies.push(JSON.parse(String(init?.body)));
         return Response.json([
           { index: 1, score: 0.8 },
           { index: 0, score: 0.2 },
@@ -241,6 +250,7 @@ describe("localEmbedder and localReranker", () => {
       }) as typeof fetch,
     });
     expect(await tei.rerank("q", ["a", "b"])).toEqual({ order: [1, 0], scores: [0.8, 0.2] });
+    expect(teiBodies).toEqual([{ query: "q", texts: ["a", "b"] }]);
 
     const bad = localReranker({
       url: "http://127.0.0.1:8081",

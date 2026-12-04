@@ -143,4 +143,45 @@ describe("smart Markdown and code chunking", () => {
     );
     expect(chunks.map((c) => c.page)).toEqual([1, 2]);
   });
+
+  test("strictly enforces the max cap across oversized headings, prose with breadcrumbs, and code blocks", () => {
+    // Long single heading exceeding default cap (3000).
+    const longHeadingChunks = chunkText([{ text: `# ${"a".repeat(4000)}` }]);
+    expect(longHeadingChunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of longHeadingChunks) expect(c.text.length).toBeLessThanOrEqual(3000);
+
+    // Prose after a heading breadcrumb at minimum cap (32).
+    const tightProseChunks = chunkText([{ text: `# A\n\n${"x".repeat(40)}` }], 32);
+    expect(tightProseChunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of tightProseChunks) expect(c.text.length).toBeLessThanOrEqual(32);
+
+    // Fenced code block at minimum cap (32).
+    const tightCodeChunks = chunkText([{ text: `\`\`\`ts\n${"x".repeat(40)}\n\`\`\`` }], 32);
+    expect(tightCodeChunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of tightCodeChunks) expect(c.text.length).toBeLessThanOrEqual(32);
+
+    // Fenced code block with oversized info metadata exceeding cap (32).
+    const hugeMetaChunks = chunkText([{ text: `\`\`\`${"lang".repeat(20)}\n${"x".repeat(40)}\n\`\`\`` }], 32);
+    expect(hugeMetaChunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of hugeMetaChunks) expect(c.text.length).toBeLessThanOrEqual(32);
+  });
+
+  test("chooses a longer fence delimiter when slicing a long line containing backtick runs", () => {
+    const md = `\`\`\`ts\n${"x".repeat(2990)}\`\`\`\n\`\`\``;
+    const chunks = chunkText([{ text: md }]);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of chunks) {
+      expect(c.text.length).toBeLessThanOrEqual(3000);
+      const lines = c.text.split("\n");
+      const open = /^(`{3,}|~{3,})/.exec(lines[0] ?? "")?.[1] ?? "";
+      expect(open.length).toBeGreaterThanOrEqual(4);
+      expect(lines.at(-1)).toBe(open);
+      // No interior line can close the chosen fence delimiter.
+      const interior = lines.slice(1, -1);
+      for (const line of interior) {
+        const closing = new RegExp(`^ {0,3}${open[0]}{${open.length},}[ \\t]*$`);
+        expect(closing.test(line)).toBe(false);
+      }
+    }
+  });
 });

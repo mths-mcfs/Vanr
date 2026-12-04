@@ -122,7 +122,14 @@ function extractHeadings(text: string): string[] {
     if (fenceChar !== null) continue;
     const h = HEADING_RE.exec(line);
     if (h) {
-      headings.push((h[1] as string).trim());
+      const rawHeading = (h[1] as string).trim();
+      headings.push(rawHeading);
+      if (rawHeading.includes(" > ")) {
+        for (const seg of rawHeading.split(" > ")) {
+          const trimmed = seg.trim();
+          if (trimmed) headings.push(trimmed);
+        }
+      }
     } else if (i === 0 && line.includes(" > ")) {
       for (const seg of line.split(" > ")) {
         const trimmed = seg.trim();
@@ -146,9 +153,11 @@ export function titleHeadingBoost(query: string, title: string, text: string, rr
   const headings = extractHeadings(text);
   let headingPhrase = false;
   for (const h of headings) {
-    const hNorm = words(h).join(" ");
+    const truncated = h.endsWith("…");
+    const hNorm = words(truncated ? h.slice(0, -1) : h).join(" ");
     if (!hNorm) continue;
     if (hNorm === qNorm) return 0.6 * unit;
+    if (truncated && hNorm.length >= 4 && qNorm.startsWith(hNorm)) return 0.6 * unit;
     if (` ${hNorm} `.includes(` ${qNorm} `)) headingPhrase = true;
   }
 

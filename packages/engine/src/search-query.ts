@@ -333,18 +333,33 @@ function parseBlocks(text: string): Block[] {
 }
 
 function formatBreadcrumb(headings: readonly string[], maxPrefix: number): string {
-  if (!headings.length || maxPrefix < 6) return "";
+  if (!headings.length || maxPrefix < 4) return "";
+  const innerMax = maxPrefix - 2;
   const full = headings.join(" > ");
-  if (full.length <= maxPrefix) return full;
-  // Keep the most specific trailing headings when the full path is long.
+  if (full.length <= innerMax) return `# ${full}`;
+  // Keep the most specific trailing heading when the full path is long.
   const tail = headings.at(-1) ?? full;
-  if (tail.length <= maxPrefix) return tail;
-  return `${tail.slice(0, Math.max(1, maxPrefix - 1))}…`;
+  if (tail.length <= innerMax) return `# ${tail}`;
+  if (innerMax < 2) return "";
+  return `# ${tail.slice(0, innerMax - 1)}…`;
+}
+
+/** Picks a breadcrumb prefix and remaining body budget such that `prefix + sep + body <= cap`. */
+function fitPrefix(
+  headings: readonly string[],
+  cap: number,
+  sepLen: number,
+  minBody: number,
+): { prefix: string; budget: number } {
+  const maxPrefix = Math.max(0, Math.min(Math.floor(cap / 3), cap - minBody - sepLen));
+  const prefix = formatBreadcrumb(headings, maxPrefix);
+  const cost = prefix ? prefix.length + sepLen : 0;
+  return { prefix, budget: cap - cost };
 }
 
 /** Splits a single prose block that exceeds the available budget, cutting at paragraph/sentence/line/word. */
 function splitProse(text: string, budget: number): string[] {
-  const safeBudget = Math.max(16, budget);
+  const safeBudget = Math.max(1, budget);
   const overlap = Math.min(CHUNK_OVERLAP, Math.floor(safeBudget / 4));
   const pieces: string[] = [];
   let at = 0;
@@ -368,18 +383,74 @@ function splitProse(text: string, budget: number): string[] {
   return pieces;
 }
 
+/** Longest contiguous run of `ch` anywhere inside `lines`. */
+function maxCharRun(lines: readonly string[], ch: "`" | "~"): number {
+  let max = 0;
+  for (const line of lines) {
+    let run = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === ch) {
+        run++;
+        if (run > max) max = run;
+      } else {
+        run = 0;
+      }
+    }
+  }
+  return max;
+}
+
 /**
- * Splits an oversized fenced code block into balanced fenced chunks, preferring function/class
- * boundaries, then blank lines, then line boundaries.
+ * Chooses opening and closing fence lines that cannot be prematurely closed by any sliced line in
+ * `lines` while leaving at least 1 character of inner budget inside `budget`. Returns `null` if no
+ * safe fence wrapper fits within `budget`.
+ */
+function chooseSafeFence(
+  openLine: string,
+  closeLine: string,
+  lines: readonly string[],
+  budget: number,
+): { open: string; close: string } | null {
+  const parsed = FENCE_OPEN_RE.exec(openLine);
+  const origMarker = parsed?.[1] ?? "```";
+  const origCh = (origMarker[0] === "~" ? "~" : "`") as "`" | "~";
+  const origInfo = (parsed?.[2] ?? "").trim();
+
+  const btLen = Math.max(origCh === "`" ? origMarker.length : 3, maxCharRun(lines, "`") + 1);
+  const tildeLen = Math.max(origCh === "~" ? origMarker.length : 3, maxCharRun(lines, "~") + 1);
+
+  const preferredLen = origCh === "`" ? btLen : tildeLen;
+  const preferredMarker = origCh.repeat(preferredLen);
+  const preferredOpen = preferredLen === origMarker.length ? openLine : `${preferredMarker}${origInfo}`;
+  const preferredClose = preferredLen === origMarker.length ? closeLine : preferredMarker;
+  if (preferredOpen.length + preferredClose.length + 2 < budget) {
+    return { open: preferredOpen, close: preferredClose };
+  }
+
+  // Fallback: normalize away fence metadata and pick whichever delimiter is shorter.
+  const altCh: "`" | "~" = btLen <= tildeLen ? "`" : "~";
+  const altMarker = altCh.repeat(Math.min(btLen, tildeLen));
+  if (altMarker.length * 2 + 2 < budget) {
+    return { open: altMarker, close: altMarker };
+  }
+  return null;
+}
+
+/**
+ * Splits an oversized fenced code block into balanced fenced chunks within `budget`, preferring
+ * function/class boundaries, then blank lines, then line boundaries.
  */
 function splitCodeBlock(
   openLine: string,
   closeLine: string,
   lines: readonly string[],
   budget: number,
-): string[] {
-  const wrapperLen = openLine.length + closeLine.length + 2;
-  const innerBudget = Math.max(32, budget - wrapperLen);
+): string[] | null {
+  const fence = chooseSafeFence(openLine, closeLine, lines, budget);
+  if (!fence) return null;
+  const { open, close } = fence;
+  const wrapperLen = open.length + close.length + 2;
+  const innerBudget = budget - wrapperLen;
   const out: string[] = [];
   let start = 0;
 
@@ -395,11 +466,11 @@ function splitCodeBlock(
       if (len >= innerBudget) break;
     }
 
-    // Single line longer than innerBudget: slice it cleanly.
+    // Single line longer than innerBudget: slice it cleanly with balanced safe fences.
     if (end === start + 1 && (lines[start] as string).length > innerBudget) {
       const longLine = lines[start] as string;
       for (let k = 0; k < longLine.length; k += innerBudget) {
-        out.push(`${openLine}\n${longLine.slice(k, k + innerBudget)}\n${closeLine}`);
+        out.push(`${open}\n${longLine.slice(k, k + innerBudget)}\n${close}`);
       }
       start = end;
       continue;
@@ -427,11 +498,11 @@ function splitCodeBlock(
       .slice(start, end)
       .join("\n")
       .replace(/^\n+|\n+$/g, "");
-    if (body) out.push(`${openLine}\n${body}\n${closeLine}`);
+    if (body) out.push(`${open}\n${body}\n${close}`);
     start = end;
   }
 
-  return out.length ? out : [`${openLine}\n${closeLine}`];
+  return out.length ? out : [`${open}\n${close}`];
 }
 
 /**
@@ -441,7 +512,7 @@ function splitCodeBlock(
  */
 export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPart[] {
   const cap = Math.max(32, max);
-  const maxPrefix = Math.floor(cap / 3);
+  const minBody = Math.min(16, cap);
   const out: TextPart[] = [];
 
   for (const part of parts) {
@@ -468,22 +539,27 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
       if (out.length >= MAX_CHUNKS) break;
 
       if (block.kind === "heading") {
-        const ancestorPrefix = formatBreadcrumb(block.ancestors, maxPrefix);
-        // If current chunk already has substantial content, start a fresh chunk at the heading.
+        // If current chunk cannot also hold this heading, start a fresh chunk at the heading.
         if (current && current.length + 2 + block.text.length > cap) {
           flush();
         }
-        if (!current) {
-          current = ancestorPrefix ? `${ancestorPrefix}\n${block.text}` : block.text;
-        } else {
+        if (current) {
           current = `${current}\n\n${block.text}`;
+          continue;
+        }
+        const { prefix: ancestorPrefix, budget: headingBudget } = fitPrefix(block.ancestors, cap, 1, minBody);
+        if (block.text.length <= headingBudget) {
+          current = ancestorPrefix ? `${ancestorPrefix}\n${block.text}` : block.text;
+          continue;
+        }
+        for (const piece of splitProse(block.text, headingBudget)) {
+          if (out.length >= MAX_CHUNKS) break;
+          emit(ancestorPrefix ? `${ancestorPrefix}\n${piece}` : piece);
         }
         continue;
       }
 
-      const prefix = formatBreadcrumb(block.headings, maxPrefix);
-      const prefixCost = prefix ? prefix.length + 2 : 0;
-      const bodyBudget = Math.max(32, cap - prefixCost);
+      const { prefix, budget: bodyBudget } = fitPrefix(block.headings, cap, 2, minBody);
 
       if (block.kind === "code") {
         // Under the chunk cap: never split a code fence. Flush current chunk first if needed.
@@ -495,9 +571,27 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         }
         // Oversized code block: flush current, then split on function/blank-line boundaries with balanced fences.
         flush();
-        for (const sub of splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget)) {
+        const withPrefix = splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget);
+        if (withPrefix) {
+          for (const sub of withPrefix) {
+            if (out.length >= MAX_CHUNKS) break;
+            emit(prefix ? `${prefix}\n\n${sub}` : sub);
+          }
+          continue;
+        }
+        const withoutPrefix = prefix
+          ? splitCodeBlock(block.openLine, block.closeLine, block.lines, cap)
+          : null;
+        if (withoutPrefix) {
+          for (const sub of withoutPrefix) {
+            if (out.length >= MAX_CHUNKS) break;
+            emit(sub);
+          }
+          continue;
+        }
+        for (const piece of splitProse(block.text, cap)) {
           if (out.length >= MAX_CHUNKS) break;
-          emit(prefix ? `${prefix}\n\n${sub}` : sub);
+          emit(piece);
         }
         continue;
       }

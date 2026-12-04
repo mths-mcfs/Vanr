@@ -120,6 +120,19 @@ describe("local search config and loopback enforcement", () => {
       kind: "local",
       url: "http://localhost:8081/rerank",
       model: "bge-reranker-v2",
+      protocol: "cohere",
+    });
+
+    const teiCfg = loadConfig({
+      ...PROD,
+      LOCAL_RERANK_URL: "http://127.0.0.1:8081",
+      LOCAL_RERANK_PROTOCOL: "tei",
+    });
+    expect(teiCfg.search.reranker).toEqual({
+      kind: "local",
+      url: "http://127.0.0.1:8081",
+      model: null,
+      protocol: "tei",
     });
 
     expect(() => loadConfig({ ...PROD, LOCAL_EMBEDDING_URL: "http://127.0.0.1:11434" })).toThrow(
@@ -264,6 +277,44 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const paletteRes = await ana.browser.fetch(`${W(workspaceId)}/search/palette?q=quasar`);
       expect(paletteRes.status).toBe(200);
       expect(reranker.calls()).toBe(callsAfterSearch);
+    } finally {
+      await server.stop();
+    }
+  }, 30_000);
+
+  test("an unavailable or failing local reranker degrades gracefully and keeps /search results", async () => {
+    const brokenRerank = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("upstream down", { status: 503 });
+      },
+    });
+    serversToClose.push(brokenRerank);
+    const server = await startTestServer({
+      env: { LOCAL_RERANK_URL: `http://127.0.0.1:${brokenRerank.port}` },
+      fetchExternal: fetch,
+    });
+    try {
+      const ana = await signedIn(server, "Ana", "ana@broken-rerank.test");
+      const { workspaceId, general } = await seedWorkspace(server, ana, "BrokenRerank");
+      for (const bodyText of ["nebula first checklist", "nebula second checklist"]) {
+        const id = newId("msg");
+        await server.deps.db.insert(schema.messages).values({
+          id,
+          workspaceId,
+          channelId: general,
+          authorKind: "person",
+          authorId: ana.user.id,
+          body: bodyText,
+          meta: {},
+        });
+        await reindex(server.deps, { kind: "message", id });
+      }
+      const res = await ana.browser.fetch(`${W(workspaceId)}/search?q=nebula`);
+      expect(res.status).toBe(200);
+      const data = (await body(res)) as { hits: { sourceId: string }[] };
+      expect(data.hits).toHaveLength(2);
     } finally {
       await server.stop();
     }

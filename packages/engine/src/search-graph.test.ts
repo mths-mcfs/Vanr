@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { boostWithGraph, type GraphEdge, pageRank, titleHeadingBoost } from "./search-graph";
+import { chunkText } from "./search-query";
 
 describe("pageRank on graphology DirectedGraph", () => {
   test("hub page with incoming links outranks leaf pages, mass sums to 1, self-loops and duplicates ignored", () => {
@@ -57,6 +58,24 @@ describe("exact-title, heading and graph RRF boosts", () => {
     expect(titlePhrase).toBeGreaterThan(headingPhrase);
     expect(headingPhrase).toBeGreaterThan(bodyOnly);
     expect(bodyOnly).toBe(0);
+  });
+
+  test("recognizes single-level and truncated continuation breadcrumbs without misclassifying prose", () => {
+    const md = [
+      "# Deploy Guide",
+      "",
+      "First paragraph describing pre-flight checklist items for production releases across clusters.",
+      "",
+      "Second paragraph explaining rollback verification steps after canary checks finish.",
+    ].join("\n");
+    const chunks = chunkText([{ text: md }], 110);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    const continuation = chunks.at(-1)?.text ?? "";
+    const exactHeading = titleHeadingBoost("deploy guide", "Runbook", "# Deploy Guide\n\nBody");
+    expect(titleHeadingBoost("deploy guide", "Runbook", continuation)).toBe(exactHeading);
+    expect(titleHeadingBoost("deploy guide", "Runbook", "# Deploy Gui…\n\nBody")).toBe(exactHeading);
+    // Plain first-line prose without `# ` or ` > ` is never treated as a heading.
+    expect(titleHeadingBoost("deploy guide", "Runbook", "Deploy Guide\n\nPlain prose paragraph.")).toBe(0);
   });
 
   test("boostWithGraph promotes wiki hubs and exact titles without touching non-wiki graph scores", () => {

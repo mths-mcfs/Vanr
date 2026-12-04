@@ -1,4 +1,4 @@
-import { assertLoopbackUrl } from "@vanr/engine/embeddings";
+import { assertLoopbackUrl, type LocalRerankProtocol } from "@vanr/engine/embeddings";
 import { publicKeyFor } from "@vanr/engine/runner-update";
 import { z } from "zod";
 
@@ -85,6 +85,8 @@ const EnvSchema = z.object({
   LOCAL_RERANK_URL: z.string().url().optional(),
   /** Optional model name sent to LOCAL_RERANK_URL. */
   LOCAL_RERANK_MODEL: z.string().trim().min(1).optional(),
+  /** Local reranker wire protocol: `cohere` (`/v1/rerank`, `{ query, documents }`) or `tei` (`/rerank`, `{ query, texts }`). */
+  LOCAL_RERANK_PROTOCOL: z.enum(["cohere", "tei"]).default("cohere"),
   /** The cloud machine's E2B key. The cloud computer stays locked off until #180, even with it (`cloudProviderFor`). */
   E2B_API_KEY: z.string().min(1).optional(),
   /** The machine's template: `desktop` has a screen, for screen control. */
@@ -168,7 +170,7 @@ export interface Config {
       | { kind: "local"; url: string; model: string }
       | { kind: "fake" }
       | { kind: "off" };
-    reranker: { kind: "local"; url: string; model: string | null } | null;
+    reranker: { kind: "local"; url: string; model: string | null; protocol: LocalRerankProtocol } | null;
   };
   drive: { gotenbergUrl: string | null; whisperUrl: string | null };
   /** The cloud machine's provider; null = only paired runners. */
@@ -286,7 +288,12 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   let reranker: Config["search"]["reranker"] = null;
   if (e.LOCAL_RERANK_URL) {
     assertLoopbackUrl(e.LOCAL_RERANK_URL, "LOCAL_RERANK_URL");
-    reranker = { kind: "local", url: e.LOCAL_RERANK_URL, model: e.LOCAL_RERANK_MODEL ?? null };
+    reranker = {
+      kind: "local",
+      url: e.LOCAL_RERANK_URL,
+      model: e.LOCAL_RERANK_MODEL ?? null,
+      protocol: e.LOCAL_RERANK_PROTOCOL,
+    };
   }
   const trustedOrigins = parseOrigins(e.TRUSTED_ORIGINS);
   if (production && !trustedOrigins.length)

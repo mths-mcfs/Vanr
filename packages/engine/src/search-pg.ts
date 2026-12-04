@@ -56,6 +56,8 @@ interface PgSearchOptions {
   embedder?: Embedder | null;
   /** Optional local reranker applied after viewer permission filtering (skipped in `typing` mode). */
   reranker?: Reranker | null;
+  /** Called if the optional reranker fails so the server can log it while preserving RRF/graph results. */
+  onRerankError?: (err: unknown) => void;
   /** Viewer-scoped wiki link edges (pre-filtered on both endpoints by the server layer). */
   wikiGraph?: (viewer: Viewer) => Promise<readonly GraphEdge[]>;
   /** Called with the tokens of every embedder call (the server records them in the ledger). */
@@ -777,24 +779,28 @@ export class PgSearchIndex implements SearchIndex {
         const rerankCount = Math.min(candidates.length, Math.max(limit * 2, 24), 48);
         const head = candidates.slice(0, rerankCount);
         const tail = candidates.slice(rerankCount);
-        const reranked = await this.opts.reranker.rerank(
-          queryText,
-          head.map((c) => `${c.title}\n${c.text}`),
-        );
-        const used = new Set<number>();
-        const ordered: typeof candidates = [];
-        const baseFloor = (tail[0]?.score ?? 0) + 1;
-        for (let i = 0; i < reranked.order.length; i++) {
-          const idx = reranked.order[i] as number;
-          const item = head[idx];
-          if (!item || used.has(idx)) continue;
-          used.add(idx);
-          ordered.push({ ...item, score: baseFloor + (reranked.order.length - i) / (RRF_K + i + 1) });
+        try {
+          const reranked = await this.opts.reranker.rerank(
+            queryText,
+            head.map((c) => `${c.title}\n${c.text}`),
+          );
+          const used = new Set<number>();
+          const ordered: typeof candidates = [];
+          const baseFloor = (tail[0]?.score ?? 0) + 1;
+          for (let i = 0; i < reranked.order.length; i++) {
+            const idx = reranked.order[i] as number;
+            const item = head[idx];
+            if (!item || used.has(idx)) continue;
+            used.add(idx);
+            ordered.push({ ...item, score: baseFloor + (reranked.order.length - i) / (RRF_K + i + 1) });
+          }
+          for (let i = 0; i < head.length; i++) {
+            if (!used.has(i)) ordered.push(head[i] as (typeof candidates)[number]);
+          }
+          candidates = [...ordered, ...tail];
+        } catch (err) {
+          this.opts.onRerankError?.(err);
         }
-        for (let i = 0; i < head.length; i++) {
-          if (!used.has(i)) ordered.push(head[i] as (typeof candidates)[number]);
-        }
-        candidates = [...ordered, ...tail];
       }
     }
 

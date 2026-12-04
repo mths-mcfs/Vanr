@@ -34,6 +34,8 @@ export interface RerankResult {
   scores: number[];
 }
 
+export type LocalRerankProtocol = "cohere" | "tei";
+
 export interface Reranker {
   readonly model: string;
   readonly isLocal?: boolean;
@@ -201,11 +203,20 @@ async function loopbackFetch(
   throw new Error(`${label}: too many redirects`);
 }
 
-function endpointUrl(raw: string, leaf: "embeddings" | "rerank", label: string): URL {
+function endpointUrl(
+  raw: string,
+  leaf: "embeddings" | "rerank",
+  label: string,
+  style: "v1" | "root" = "v1",
+): URL {
   const url = assertLoopbackUrl(raw, label);
   const path = url.pathname.replace(/\/+$/, "");
   if (path.endsWith(`/${leaf}`)) {
     url.pathname = path;
+    return url;
+  }
+  if (style === "root") {
+    url.pathname = `${path}/${leaf}`;
     return url;
   }
   url.pathname = path.endsWith("/v1") ? `${path}/${leaf}` : `${path}/v1/${leaf}`;
@@ -320,17 +331,21 @@ function parseRerank(json: unknown, docCount: number): RerankResult {
 }
 
 /**
- * Optional local loopback reranker (`/v1/rerank` or `/rerank`, Cohere/Jina/vLLM/llama.cpp/TEI JSON shapes).
- * Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) with manual redirect validation.
+ * Optional local loopback reranker supporting both Cohere/Jina/vLLM/llama.cpp (`protocol: "cohere"`,
+ * `/v1/rerank`, `{ query, documents, top_n, model? }`) and HuggingFace TEI (`protocol: "tei"`,
+ * `/rerank`, `{ query, texts }`). Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) with
+ * manual redirect validation.
  */
 export function localReranker(opts: {
   url: string;
   model?: string;
+  protocol?: LocalRerankProtocol;
   apiKey?: string;
   fetch?: typeof fetch;
   timeoutMs?: number;
 }): Reranker {
-  const target = endpointUrl(opts.url, "rerank", "local reranker");
+  const protocol: LocalRerankProtocol = opts.protocol ?? "cohere";
+  const target = endpointUrl(opts.url, "rerank", "local reranker", protocol === "tei" ? "root" : "v1");
   const model = opts.model?.trim() || "local-rerank";
   const doFetch = opts.fetch ?? fetch;
   const timeoutMs = opts.timeoutMs ?? LOCAL_TIMEOUT_MS;
@@ -343,18 +358,22 @@ export function localReranker(opts: {
       }
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
+      const payload =
+        protocol === "tei"
+          ? { query, texts: documents }
+          : {
+              query,
+              documents,
+              top_n: documents.length,
+              ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
+            };
       const res = await loopbackFetch(
         doFetch,
         target,
         {
           method: "POST",
           headers,
-          body: JSON.stringify({
-            query,
-            documents,
-            top_n: documents.length,
-            ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
-          }),
+          body: JSON.stringify(payload),
           signal: AbortSignal.timeout(timeoutMs),
         },
         "local reranker",
