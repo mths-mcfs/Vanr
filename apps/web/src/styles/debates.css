@@ -965,4 +965,55 @@
   .debate-destinations__new .debate-form {
     margin-block-start: var(--vr-space-3);
   }
+
+  /* View switcher (List / Graph) and wide graph frame on one debate's page. */
+  .debate-page__view {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .debate-choice {
+    display: inline-flex;
+    gap: 2px;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 3px;
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .debate-choice__option {
+    min-height: var(--vr-control-sm);
+    padding: 0 var(--vr-space-3);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    cursor: pointer;
+  }
+
+  .debate-choice__option:hover {
+    color: var(--vr-fg);
+  }
+
+  .debate-choice__option[aria-pressed="true"] {
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+    box-shadow: var(--vr-shadow-control);
+  }
+
+  .debate-choice__option:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .debate-page > .debate-graph {
+    max-width: none;
+  }
 }

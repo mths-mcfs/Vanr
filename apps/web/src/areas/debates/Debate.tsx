@@ -9,7 +9,7 @@ import { prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { can, type DebateDetail } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, EmptyState } from "@vanr/ui";
 import { ArrowLeft } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { lazy, type ReactNode, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -32,6 +32,8 @@ import {
   useSeesSpend,
 } from "./shared.tsx";
 import { Talk } from "./Talk.tsx";
+
+const DebateGraph = lazy(() => import("./DebateGraph.tsx"));
 
 export function DebateScreen() {
   const { workspaceId, debateId } = useRouteParams("debate");
@@ -127,12 +129,19 @@ function DebatePage({
 }) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
+  const [view, setView] = useState<"list" | "graph">("list");
   // The server's rule for steering: who opened, asked for or leads it, or who sets the workspace up.
   const steers = startedBy(debate, me.id) || can(me.role, "configure");
   const finished = isFinished(debate);
   const roundLabel = useRoundLabel();
   const when = useRelativeTime();
   const talk = debate.posts.filter((post) => post.kind !== "synthesis");
+  const jumpToPost = useCallback((postId: string) => {
+    setView("list");
+    queueMicrotask(() => {
+      document.getElementById(`debate-post-${postId}`)?.scrollIntoView?.({ block: "center" });
+    });
+  }, []);
   return (
     <div className="page page--wide debates debate-page">
       {back}
@@ -152,24 +161,52 @@ function DebatePage({
         </div>
         {steers && !finished && <Steering workspaceId={workspaceId} debate={debate} />}
       </header>
-      {debate.goal.trim() !== debate.title.trim() && <p className="debate-page__goal">{debate.goal}</p>}
-      <div className="debate-page__table">
-        <Table debate={debate} directory={directory} named />
-        <Spend workspaceId={workspaceId} debate={debate} />
+      <div className="debate-page__view">
+        <fieldset className="debate-choice" aria-label={t("view.mode")}>
+          <button
+            type="button"
+            className="debate-choice__option"
+            aria-pressed={view === "list"}
+            onClick={() => setView("list")}
+          >
+            {t("view.list")}
+          </button>
+          <button
+            type="button"
+            className="debate-choice__option"
+            aria-pressed={view === "graph"}
+            onClick={() => setView("graph")}
+          >
+            {t("view.graph")}
+          </button>
+        </fieldset>
       </div>
-      <RolesLine debate={debate} directory={directory} />
-      <Notices
-        workspaceId={workspaceId}
-        debate={debate}
-        directory={directory}
-        steers={steers}
-        talk={talk.length}
-      />
-      <Positions debate={debate} directory={directory} />
-      <SeatChoice workspaceId={workspaceId} debate={debate} steers={steers} />
-      <Talk workspaceId={workspaceId} debate={debate} directory={directory} posts={talk} />
-      <PeopleVote workspaceId={workspaceId} debate={debate} />
-      <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
+      {debate.goal.trim() !== debate.title.trim() && <p className="debate-page__goal">{debate.goal}</p>}
+      {view === "graph" ? (
+        <Suspense fallback={<ScreenLoading />}>
+          <DebateGraph debate={debate} directory={directory} onJumpToPost={jumpToPost} />
+        </Suspense>
+      ) : (
+        <>
+          <div className="debate-page__table">
+            <Table debate={debate} directory={directory} named />
+            <Spend workspaceId={workspaceId} debate={debate} />
+          </div>
+          <RolesLine debate={debate} directory={directory} />
+          <Notices
+            workspaceId={workspaceId}
+            debate={debate}
+            directory={directory}
+            steers={steers}
+            talk={talk.length}
+          />
+          <Positions debate={debate} directory={directory} />
+          <SeatChoice workspaceId={workspaceId} debate={debate} steers={steers} />
+          <Talk workspaceId={workspaceId} debate={debate} directory={directory} posts={talk} />
+          <PeopleVote workspaceId={workspaceId} debate={debate} />
+          <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
+        </>
+      )}
     </div>
   );
 }

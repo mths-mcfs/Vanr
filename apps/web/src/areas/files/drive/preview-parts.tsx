@@ -5,14 +5,17 @@ import type { ArgsOf } from "@vanr/client";
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { FileContent, FileDetail } from "@vanr/contract";
 import { Button, Callout, Chip } from "@vanr/ui";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ScreenError, ScreenLoading } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { formatBytes } from "../shared.tsx";
 
+const CanvasView = lazy(() => import("../../wiki/canvas/CanvasView.tsx"));
+
 type UploadedContent = Extract<FileContent, { kind: "file" }>;
 
 const IMAGE = /^image\/(png|jpeg|gif|webp|avif|bmp)$/;
+const CANVAS_EXT = /\.canvas$/i;
 
 /**
  * A local address for a version's bytes, read through the client: `url` once they arrive, `failed` when
@@ -121,8 +124,10 @@ function Uploaded({
   const common = useMessages("common");
   const { locale } = useLocale();
   const type = content.detectedType ?? "";
-  const media = IMAGE.test(type) || type === "application/pdf" || /^(audio|video)\//.test(type);
-  const showsPreview = !media && content.hasPreview;
+  const isCanvas = CANVAS_EXT.test(content.name) || CANVAS_EXT.test(detail.title);
+  const media =
+    !isCanvas && (IMAGE.test(type) || type === "application/pdf" || /^(audio|video)\//.test(type));
+  const showsPreview = !isCanvas && !media && content.hasPreview;
   // Only the views that show the bytes read them: plain text, pages and metadata need none.
   const { url, failed, retry } = useBlobUrl(
     {
@@ -138,7 +143,13 @@ function Uploaded({
   );
   const atPage = page === undefined ? "" : `#page=${page}`;
   let view: React.ReactNode;
-  if (media || showsPreview) {
+  if (isCanvas && content.text !== null) {
+    view = (
+      <Suspense fallback={<ScreenLoading />}>
+        <CanvasView workspaceId={workspaceId} raw={content.text} title={detail.title} />
+      </Suspense>
+    );
+  } else if (media || showsPreview) {
     if (failed) {
       view = (
         <Callout

@@ -4,10 +4,14 @@ import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import { EmptyState } from "@vanr/ui";
 import { ArrowLeft } from "lucide-react";
+import { lazy, Suspense, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { PartLoading } from "../parts.tsx";
 import { AssignmentPanel } from "./Panel.tsx";
+
+const AssignmentGraph = lazy(() => import("./AssignmentGraph.tsx"));
 
 export function AssignmentScreen() {
   const { workspaceId, assignmentId } = useRouteParams("assignment");
@@ -23,6 +27,7 @@ export function AssignmentScreen() {
 function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; assignmentId: string }) {
   const t = useMessages("work");
   const shell = useMessages("shell");
+  const [view, setView] = useState<"list" | "graph">("list");
   const assignment = useApiQuery("getAssignment", { workspaceId, assignmentId });
   useDocumentTitle(assignment.data?.title ?? shell("route.assignment"));
   const back = (
@@ -59,10 +64,36 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
     <div className="page page--wide work work-issue">
       {back}
       <header className="work-issue__head">
-        <h1 className="page__title">{assignment.data.title}</h1>
+        <div className="work-issue__head-bar">
+          <h1 className="page__title">{assignment.data.title}</h1>
+          <fieldset className="work-choice" aria-label={t("view.mode")}>
+            <button
+              type="button"
+              className="work-choice__option"
+              aria-pressed={view === "list"}
+              onClick={() => setView("list")}
+            >
+              {t("view.list")}
+            </button>
+            <button
+              type="button"
+              className="work-choice__option"
+              aria-pressed={view === "graph"}
+              onClick={() => setView("graph")}
+            >
+              {t("view.graph")}
+            </button>
+          </fieldset>
+        </div>
         <p className="page__muted">{assignment.data.goal}</p>
       </header>
-      <AssignmentPanel workspaceId={workspaceId} assignmentId={assignmentId} />
+      {view === "list" ? (
+        <AssignmentPanel workspaceId={workspaceId} assignmentId={assignmentId} />
+      ) : (
+        <Suspense fallback={<PartLoading />}>
+          <AssignmentGraph workspaceId={workspaceId} assignment={assignment.data} />
+        </Suspense>
+      )}
     </div>
   );
 }

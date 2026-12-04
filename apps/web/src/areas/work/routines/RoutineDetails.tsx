@@ -5,12 +5,14 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Routine, RoutineRun, RoutineRunStatus, RoutineVersion } from "@vanr/contract";
 import { Button, Chip, ConfirmDialog, Dialog, DialogContent, type WorkStatus } from "@vanr/ui";
-import { type ReactNode, useRef, useState } from "react";
+import { lazy, type ReactNode, Suspense, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { type Actors, useOutcome, useSeesUsage } from "../issues/shared.tsx";
 import { PartError, PartLoading, Standing } from "../parts.tsx";
+
+const RoutineGraph = lazy(() => import("./RoutineGraph.tsx"));
 
 const RUNS_SHOWN = 10;
 const RUNS_REFRESH_MS = 3_000;
@@ -36,19 +38,48 @@ export function RoutineDetails({
   actors: Actors;
 }) {
   const t = useMessages("work");
+  const [view, setView] = useState<"list" | "graph">("list");
   // What a routine costs is usage: shown only to whoever may see the workspace's usage.
   const seesUsage = useSeesUsage(workspaceId);
   return (
     <div className="work-routine__details">
-      <section className="work-section" aria-label={t("recur.instruction")}>
-        <h3 className="work-subhead">{t("recur.instruction")}</h3>
-        <p className="work-routine__full">{routine.prompt}</p>
-      </section>
-      {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
-      <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
-      <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
-      {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
-        <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+      <div className="work-routine__view">
+        <fieldset className="work-choice" aria-label={t("view.mode")}>
+          <button
+            type="button"
+            className="work-choice__option"
+            aria-pressed={view === "list"}
+            onClick={() => setView("list")}
+          >
+            {t("view.list")}
+          </button>
+          <button
+            type="button"
+            className="work-choice__option"
+            aria-pressed={view === "graph"}
+            onClick={() => setView("graph")}
+          >
+            {t("view.graph")}
+          </button>
+        </fieldset>
+      </div>
+      {view === "graph" ? (
+        <Suspense fallback={<PartLoading />}>
+          <RoutineGraph workspaceId={workspaceId} routine={routine} actors={actors} />
+        </Suspense>
+      ) : (
+        <>
+          <section className="work-section" aria-label={t("recur.instruction")}>
+            <h3 className="work-subhead">{t("recur.instruction")}</h3>
+            <p className="work-routine__full">{routine.prompt}</p>
+          </section>
+          {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
+          <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+          <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
+          {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
+            <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+          )}
+        </>
       )}
     </div>
   );

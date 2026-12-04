@@ -1,0 +1,250 @@
+// Read-only Obsidian JSON Canvas 1.0 (.canvas) viewer rendered inside Drive attachment previews.
+// Preserves exact saved x/y/width/height coordinates, sanitizes links to http(s): only, resolves
+// file nodes strictly under viewer-accessible workspace resources, and renders missing/inaccessible
+// files with a neutral placeholder that never leaks restricted titles.
+import { useApiQuery } from "@vanr/client/react";
+import { Callout } from "@vanr/ui";
+import { useMemo } from "react";
+import { useGo } from "../../../app/navigation.tsx";
+import { useMessages } from "../../../i18n/react.tsx";
+import { GraphCanvas, type GraphEdgeInput, type GraphNodeInput } from "../../work/GraphCanvas.tsx";
+import {
+  type CanvasDocument,
+  type CanvasWorkspaceResources,
+  canvasColorToTone,
+  parseCanvas,
+  resolveCanvasFileNode,
+  sanitizeCanvasUrl,
+} from "./canvas-parse.ts";
+
+export interface CanvasGraphLabels {
+  kindText: string;
+  kindFile: string;
+  kindLink: string;
+  kindGroup: string;
+  fileUnavailable: string;
+  fileUnavailableBody: string;
+  openPage: string;
+  openFile: string;
+  openLink: string;
+  linkBlocked: string;
+}
+
+/** Pure builder from validated JSON Canvas 1.0 to preserved-coordinate GraphCanvas inputs. */
+export function buildCanvasGraph(input: {
+  canvas: CanvasDocument;
+  resources: CanvasWorkspaceResources;
+  labels: CanvasGraphLabels;
+  onOpenPage?: (slug: string) => void;
+  onOpenFile?: (fileId: string) => void;
+}): { nodes: GraphNodeInput[]; edges: GraphEdgeInput[] } {
+  const { canvas, resources, labels, onOpenPage, onOpenFile } = input;
+
+  const nodes: GraphNodeInput[] = canvas.nodes.map((node): GraphNodeInput => {
+    const tone = canvasColorToTone(node.color);
+    const position = { x: node.x, y: node.y };
+    const size = { width: node.width, height: node.height };
+
+    if (node.type === "group") {
+      return {
+        id: node.id,
+        position,
+        ...size,
+        zIndex: 0,
+        data: {
+          eyebrow: labels.kindGroup,
+          title: node.label ?? "",
+          tone,
+          isGroup: true,
+          awaitingDecision: false,
+        },
+      };
+    }
+
+    if (node.type === "text") {
+      const lines = node.text.split("\n");
+      const firstLine = (lines[0] ?? "").replace(/^#+\s*/, "").trim();
+      const rest = lines.slice(1).join("\n").trim();
+      return {
+        id: node.id,
+        position,
+        ...size,
+        zIndex: 10,
+        data: {
+          eyebrow: labels.kindText,
+          title: firstLine !== "" ? firstLine : labels.kindText,
+          ...(rest !== "" && { body: rest }),
+          tone,
+          awaitingDecision: false,
+        },
+      };
+    }
+
+    if (node.type === "link") {
+      const safeUrl = sanitizeCanvasUrl(node.url);
+      if (safeUrl === null) {
+        return {
+          id: node.id,
+          position,
+          ...size,
+          zIndex: 10,
+          data: {
+            eyebrow: labels.kindLink,
+            title: labels.linkBlocked,
+            tone: "neutral",
+            unavailable: true,
+            awaitingDecision: false,
+          },
+        };
+      }
+      const host = new URL(safeUrl).hostname;
+      return {
+        id: node.id,
+        position,
+        ...size,
+        zIndex: 10,
+        data: {
+          eyebrow: labels.kindLink,
+          title: host,
+          subtitle: safeUrl,
+          externalHref: safeUrl,
+          externalLabel: labels.openLink,
+          tone,
+          awaitingDecision: false,
+        },
+      };
+    }
+
+    const resolved = resolveCanvasFileNode(node.file, resources);
+    if (resolved.status === "wiki") {
+      return {
+        id: node.id,
+        position,
+        ...size,
+        zIndex: 10,
+        data: {
+          eyebrow: labels.kindFile,
+          title: resolved.title,
+          ...(node.subpath !== undefined && node.subpath !== "" && { subtitle: node.subpath }),
+          tone,
+          awaitingDecision: false,
+          ...(onOpenPage !== undefined && {
+            action: { label: labels.openPage, onActivate: () => onOpenPage(resolved.slug) },
+          }),
+        },
+      };
+    }
+    if (resolved.status === "file") {
+      return {
+        id: node.id,
+        position,
+        ...size,
+        zIndex: 10,
+        data: {
+          eyebrow: labels.kindFile,
+          title: resolved.title,
+          tone,
+          awaitingDecision: false,
+          ...(onOpenFile !== undefined && {
+            action: { label: labels.openFile, onActivate: () => onOpenFile(resolved.fileId) },
+          }),
+        },
+      };
+    }
+    // Neutral unavailable placeholder: never leaks restricted titles or paths.
+    return {
+      id: node.id,
+      position,
+      ...size,
+      zIndex: 10,
+      data: {
+        eyebrow: labels.kindFile,
+        title: labels.fileUnavailable,
+        subtitle: labels.fileUnavailableBody,
+        tone: "neutral",
+        unavailable: true,
+        awaitingDecision: false,
+      },
+    };
+  });
+
+  const edges: GraphEdgeInput[] = canvas.edges.map((edge) => ({
+    id: edge.id,
+    source: edge.fromNode,
+    target: edge.toNode,
+    ...(edge.fromSide !== undefined && { sourceSide: edge.fromSide }),
+    ...(edge.toSide !== undefined && { targetSide: edge.toSide }),
+    ...(edge.label !== undefined && edge.label !== "" && { label: edge.label }),
+    tone: canvasColorToTone(edge.color),
+  }));
+
+  return { nodes, edges };
+}
+
+export default function CanvasView({
+  workspaceId,
+  raw,
+  title,
+}: {
+  workspaceId: string;
+  raw: string;
+  title: string;
+}) {
+  const t = useMessages("work");
+  const go = useGo();
+  const parsed = useMemo(() => parseCanvas(raw), [raw]);
+
+  const pages = useApiQuery("listWikiPages", { workspaceId }, { enabled: parsed.ok });
+  const attachments = useApiQuery("listWikiAttachments", { workspaceId }, { enabled: parsed.ok });
+  const files = useApiQuery("listFiles", { workspaceId }, { enabled: parsed.ok });
+
+  const graph = useMemo(() => {
+    if (!parsed.ok) return null;
+    return buildCanvasGraph({
+      canvas: parsed.canvas,
+      resources: {
+        pages: pages.data ?? [],
+        attachments: attachments.data ?? [],
+        files: files.data ?? [],
+      },
+      labels: {
+        kindText: t("canvas.kind.text"),
+        kindFile: t("canvas.kind.file"),
+        kindLink: t("canvas.kind.link"),
+        kindGroup: t("canvas.kind.group"),
+        fileUnavailable: t("canvas.file.unavailable"),
+        fileUnavailableBody: t("canvas.file.unavailableBody"),
+        openPage: t("canvas.file.openPage"),
+        openFile: t("canvas.file.openFile"),
+        openLink: t("graph.openLink"),
+        linkBlocked: t("canvas.link.blocked"),
+      },
+      onOpenPage: (slug) => void go("wikiPage", { workspaceId, pageId: slug }),
+      onOpenFile: (fileId) => void go("files", { workspaceId }, { search: { file: fileId } }),
+    });
+  }, [parsed, pages.data, attachments.data, files.data, t, go, workspaceId]);
+
+  if (!parsed.ok || graph === null) {
+    return (
+      <div className="files__stack">
+        <Callout tone="warning" title={t("canvas.invalid.title")}>
+          {t("canvas.invalid.body")}
+        </Callout>
+        <details className="work-canvas-raw">
+          <summary>{t("canvas.rawToggle")}</summary>
+          <pre className="files__text">{raw}</pre>
+        </details>
+      </div>
+    );
+  }
+
+  return (
+    <GraphCanvas
+      className="work-graph--canvas"
+      ariaLabel={title !== "" ? `${t("canvas.label")}: ${title}` : t("canvas.label")}
+      nodes={graph.nodes}
+      edges={graph.edges}
+      layout="preserved"
+    />
+  );
+}
