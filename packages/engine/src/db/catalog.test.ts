@@ -253,11 +253,23 @@ describe("the migrations", () => {
         { id: "mem_old", valid_from: null, valid_until: null, superseded_by: null, confidence: 1 },
       ]);
       const revRows = (
-        await pg.query<{ id: string; reason: string; conflicting_memory_id: string | null }>(
-          "select id, reason, conflicting_memory_id from memory_reviews where id = 'mrv_old'",
+        await pg.query<{
+          id: string;
+          reason: string;
+          conflicting_memory_id: string | null;
+          conflicting_base_sha256: string | null;
+        }>(
+          "select id, reason, conflicting_memory_id, conflicting_base_sha256 from memory_reviews where id = 'mrv_old'",
         )
       ).rows;
-      expect(revRows).toEqual([{ id: "mrv_old", reason: "untrusted_source", conflicting_memory_id: null }]);
+      expect(revRows).toEqual([
+        {
+          id: "mrv_old",
+          reason: "untrusted_source",
+          conflicting_memory_id: null,
+          conflicting_base_sha256: null,
+        },
+      ]);
       // Old-binary insert omitting all 0016 columns succeeds cleanly during rolling upgrades.
       await pg.exec(`
         insert into memories (id, workspace_id, agent_id, scope, path, text)
@@ -276,6 +288,17 @@ describe("the migrations", () => {
         rejected = true;
       }
       expect(rejected).toBe(true);
+      // Inverted temporal window (valid_until <= valid_from) fails the checked constraint.
+      let windowRejected = false;
+      try {
+        await pg.exec(`
+          insert into memories (id, workspace_id, agent_id, scope, text, valid_from, valid_until)
+            values ('mem_bad_win', 'w', 'ag', 'agent', 'Bad window', '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z');
+        `);
+      } catch {
+        windowRejected = true;
+      }
+      expect(windowRejected).toBe(true);
     } finally {
       await pg.close();
     }

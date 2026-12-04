@@ -7,6 +7,7 @@ import type { ModelMessage } from "@vanr/engine/models/types";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { createWorkspace, joinWorkspace } from "../members";
+import { deleteMessage, forgetMessageText, postMessage } from "../messages";
 import type { RunningServer } from "../server";
 import {
   archiveCompactedSpan,
@@ -927,5 +928,221 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       { query: "7781" },
     );
     expect(afterDelete.content).toContain("No compacted history");
+  });
+
+  test("deleting or retracting a channel message scrubs its text from compaction archives (tagged and untagged)", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "scrub-chan", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing scrub channel");
+    const secretBody = "CONFIDENTIAL_DELETE_TOKEN_4242";
+    const retractedBody = "RETRACTED_UNDO_TOKEN_8899";
+    const { message: postedDel } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: secretBody,
+      clientId: null,
+    });
+    const { message: postedRetract } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: retractedBody,
+      clientId: null,
+    });
+    const compacted = await compactMessages({
+      entries: [
+        {
+          message: textMsg("user", `Ana (@ana): ${secretBody} ${"pad ".repeat(80)}`),
+          createdAt: "2026-12-02T08:00:00Z",
+          sourceMessageId: postedDel.id,
+        },
+        {
+          // Pre-fix legacy untagged entry (no sourceMessageId) carrying the deleted body too.
+          message: textMsg("assistant", `Earlier note mentioning ${secretBody} ${"pad ".repeat(80)}`),
+          createdAt: "2026-12-02T08:01:00Z",
+        },
+        {
+          message: textMsg("user", `Ana (@ana): ${retractedBody} ${"pad ".repeat(80)}`),
+          createdAt: "2026-12-02T08:02:00Z",
+          sourceMessageId: postedRetract.id,
+        },
+        {
+          message: textMsg("assistant", `Keep safe fact SAFE_REMAINS_9001 ${"pad ".repeat(80)}`),
+          createdAt: "2026-12-02T08:03:00Z",
+        },
+        entry(textMsg("user", "Latest question"), "2026-12-02T09:00:00Z"),
+      ],
+      budgetTokens: 80,
+    });
+    expect(compacted.compacted).toBe(true);
+    expect(compacted.archivedEntries.some((e) => e.sourceMessageId === postedDel.id)).toBe(true);
+
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: null,
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      compacted,
+      server.deps.now(),
+    );
+
+    // Before delete/retract: recall finds both tokens.
+    const before = await runTool(
+      ctxFor({ channel: chan, threadId: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(before.content).toContain(secretBody);
+    expect(before.content).toContain(retractedBody);
+
+    // Delete the first message -> scrubbed from both sourceMessageId-tagged and untagged archive entries.
+    const [delRow] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, postedDel.id));
+    if (!delRow) throw new Error("missing message row");
+    await deleteMessage(
+      server.deps,
+      { workspaceId: workspaceA, userId: anaId, role: "owner", handle: "ana" },
+      delRow,
+    );
+
+    // Retract the second message via forgetMessageText (called by undo message_posted).
+    const [retractRow] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, postedRetract.id));
+    if (!retractRow) throw new Error("missing retract row");
+    await forgetMessageText(server.deps.db, retractRow);
+
+    const afterUnfiltered = await runTool(
+      ctxFor({ channel: chan, threadId: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(afterUnfiltered.content).not.toContain(secretBody);
+    expect(afterUnfiltered.content).not.toContain(retractedBody);
+    expect(afterUnfiltered.content).toContain("SAFE_REMAINS_9001");
+
+    const afterQueryDel = await runTool(
+      ctxFor({ channel: chan, threadId: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: secretBody },
+    );
+    expect(afterQueryDel.content).toContain("No compacted history matched");
+  });
+
+  test("recall_compacted_history searches searchResults/search_result.texts and paginates past 25 archives", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "deep-recall", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing deep-recall channel");
+    const baseTime = Date.parse("2026-12-03T00:00:00Z");
+
+    // Archive #1 (oldest of 26): contains a compacted tool_result with searchResults and a standalone search_result block.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_deep",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 2 earlier message(s)]",
+        archivedTokenCount: 120,
+        archivedEntries: [
+          {
+            role: "user",
+            createdAt: "2026-12-03T00:00:00Z",
+            content: [
+              {
+                type: "tool_result",
+                toolUseId: "tu_search_1",
+                content: "Found 1 doc",
+                isError: false,
+                searchResults: [
+                  {
+                    type: "search_result",
+                    source: "wiki/pricing.md",
+                    title: "Pricing FAQ",
+                    texts: ["DEEP_ARCHIVE_26_NEEDLE_7711"],
+                  },
+                ],
+              },
+              {
+                type: "search_result",
+                source: "wiki/sla.md",
+                title: "SLA Policy",
+                texts: ["STANDALONE_SEARCH_BLOCK_TEXT_5522"],
+              },
+            ],
+          },
+        ],
+      },
+      new Date(baseTime),
+    );
+
+    // Insert 25 newer archives on top so the matching archive is the 26th oldest!
+    for (let i = 1; i <= 25; i++) {
+      await archiveCompactedSpan(
+        server.deps.db,
+        {
+          workspaceId: workspaceA,
+          channelId: chan.id,
+          threadId: "thr_deep",
+          runId: newId("run"),
+          audienceUserId: null,
+          sourceChannelId: null,
+        },
+        {
+          compacted: true,
+          archiveSummary: `[Context compacted: batch ${i}]`,
+          archivedTokenCount: 50,
+          archivedEntries: [
+            {
+              role: "user",
+              createdAt: new Date(baseTime + i * 60_000).toISOString(),
+              content: [{ type: "text", text: `Unrelated filler message #${i}` }],
+            },
+          ],
+        },
+        new Date(baseTime + i * 60_000),
+      );
+    }
+
+    const hitToolSearch = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_deep" }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "DEEP_ARCHIVE_26_NEEDLE_7711" },
+    );
+    expect(hitToolSearch.isError).toBe(false);
+    expect(hitToolSearch.content).toContain("DEEP_ARCHIVE_26_NEEDLE_7711");
+    expect(hitToolSearch.content).toContain("Pricing FAQ");
+
+    const hitStandaloneSearch = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_deep" }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "STANDALONE_SEARCH_BLOCK_TEXT_5522" },
+    );
+    expect(hitStandaloneSearch.isError).toBe(false);
+    expect(hitStandaloneSearch.content).toContain("STANDALONE_SEARCH_BLOCK_TEXT_5522");
   });
 });

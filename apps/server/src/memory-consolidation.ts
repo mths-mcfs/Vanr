@@ -8,7 +8,14 @@ import { contentSha256, MEMORY_ITEM_MAX_BYTES, normalizeMemoryText } from "@vanr
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonFrom } from "./agent-lab";
-import { changeMemory, createMemory, lockActiveAgent, type MemoryRow, storeWhere } from "./agent-memory";
+import {
+  archiveValidityPatch,
+  changeMemory,
+  createMemory,
+  lockActiveAgent,
+  type MemoryRow,
+  storeWhere,
+} from "./agent-memory";
 import type { AgentRow } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
@@ -494,11 +501,23 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           tx,
           at,
           mid,
-          { archived: true, validUntil: src?.validUntil ?? at },
+          {
+            archived: true,
+            ...(src ? archiveValidityPatch(src, at) : { validUntil: at }),
+          },
           { author, op: "archive", reason, store },
         );
       }
       if (item.action === "merge") {
+        // Propagate finite source expirations to the merged replacement (earliest non-null `validUntil`) so
+        // temporary facts never silently live forever after consolidation.
+        const sourceRows = item.sources.map((mid) => byId.get(mid)).filter((m): m is MemoryRow => Boolean(m));
+        const sourceExpiries = sourceRows.map((s) => s.validUntil).filter((d): d is Date => d !== null);
+        const earliestExpiry =
+          sourceExpiries.length > 0
+            ? sourceExpiries.reduce((min, d) => (d.getTime() < min.getTime() ? d : min))
+            : null;
+        const alreadyExpired = earliestExpiry !== null && earliestExpiry.getTime() <= at.getTime();
         const merged = await createMemory(
           tx,
           at,
@@ -511,8 +530,10 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
             kind: first.kind,
             about: first.about,
             pinned: item.sources.some((s) => byId.get(s)?.pinned),
+            archived: alreadyExpired,
             untrustedSource,
-            validFrom: at,
+            validFrom: alreadyExpired ? null : at,
+            validUntil: earliestExpiry,
             source: "consolidation",
             origin: { by: author, name: null, channel: null, at: at.toISOString() },
           },

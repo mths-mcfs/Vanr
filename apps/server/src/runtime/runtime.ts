@@ -2687,7 +2687,11 @@ export class AgentRuntime implements RuntimePort {
       for (let turn = 0; turn < maxTurns; turn++) {
         turnNow = turn;
         for (const m of live.inbox.splice(0)) {
-          historyEntries.push({ message: await this.asModelMessage(live, m), createdAt: m.createdAt });
+          historyEntries.push({
+            message: await this.asModelMessage(live, m),
+            createdAt: m.createdAt,
+            sourceMessageId: m.id,
+          });
         }
         const compacted = await compactMessages({
           entries: historyEntries,
@@ -2866,7 +2870,7 @@ export class AgentRuntime implements RuntimePort {
           // already answered; the run's end only decides where the new messages go.
           const fresh = new Set(live.inbox.map((m) => m.id));
           const answered = live.handles.filter((id) => !fresh.has(id));
-          if (text) await post(text);
+          const postedMsg = text ? await post(text) : null;
           // Only what this text answered leaves: a message steered in during the post stays to be answered.
           const done = new Set(answered);
           live.handles = live.handles.filter((id) => !done.has(id));
@@ -2881,6 +2885,7 @@ export class AgentRuntime implements RuntimePort {
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
+            ...(postedMsg ? { sourceMessageId: postedMsg.id } : {}),
           });
           // An answer on the last allowed turn finishes the run; what came in during it is the next run's.
           if (turn + 1 >= maxTurns) {
@@ -3198,11 +3203,13 @@ export class AgentRuntime implements RuntimePort {
         out.push({
           message: { role: "assistant", content: [{ type: "text", text: shownBody(r) || "(no text)" }] },
           createdAt: r.createdAt,
+          sourceMessageId: r.id,
         });
       } else
         out.push({
           message: { role: "user", content: [{ type: "text", text: speakerText(names, r, shownBody(r)) }] },
           createdAt: r.createdAt,
+          sourceMessageId: r.id,
         });
     }
     return out;

@@ -8,7 +8,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_STORE_MAX_ITEMS } from "@vanr/engine/memory";
 import { and, eq, sql } from "drizzle-orm";
-import { createMemory, memoryPrompt, storeEntries } from "../src/agent-memory";
+import { changeMemory, createMemory, memoriesAt, memoryPrompt, storeEntries } from "../src/agent-memory";
 import { channelInWorkspace } from "../src/channels";
 import { queueMemoryReview } from "../src/memory-reviews";
 import { postMessage } from "../src/messages";
@@ -877,6 +877,237 @@ describe("list limits", () => {
       const listed = await ok<{ reminders: Reminder[] }>(call(t.caio, t.workspaceId, "GET", "/reminders"));
       expect(listed.reminders).toHaveLength(REMINDER_LIST_LIMIT);
       expect(listed.reminders[0]?.text).toBe("r0");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
+  test(
+    "memoriesAt reconstructs historical archived state and applies ordering + limit after recordedAt reconstruction",
+    async () => {
+      const t = await team();
+      const t1 = new Date("2026-08-01T10:00:00Z");
+      const t2 = new Date("2026-08-01T11:00:00Z");
+      const t3 = new Date("2026-08-01T12:00:00Z");
+      const t4 = new Date("2026-08-01T13:00:00Z");
+      const origin = (at: Date) => ({ by: null, name: null, channel: null, at: at.toISOString() });
+
+      // memA created at t1, updated later at t4 (so its CURRENT updatedAt is newest, t4).
+      const memA = await createMemory(
+        server.deps.db,
+        t1,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Fact A v1",
+          validFrom: t1,
+          origin: origin(t1),
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      // memB created at t2, then manually archived at t4 WITHOUT validUntil!
+      const memB = await createMemory(
+        server.deps.db,
+        t2,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Fact B active at t2",
+          validFrom: t2,
+          origin: origin(t2),
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        t4,
+        memA.id,
+        { text: "Fact A v2" },
+        { op: "update", author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        t4,
+        memB.id,
+        { archived: true },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+
+      const base = and(eq(schema.memories.agentId, t.lia), eq(schema.memories.scope, "agent"));
+      if (!base) throw new Error("missing base");
+      // At asOf=t3 & recordedAt=t3: memB was NOT archived yet, and its historical updatedAt (t2) > memA's (t1)!
+      const histAll = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3 });
+      expect(histAll.map((m) => [m.id, m.text, m.archived])).toEqual([
+        [memB.id, "Fact B active at t2", false],
+        [memA.id, "Fact A v1", false],
+      ]);
+      // Limit=1 applies AFTER historical ordering, returning memB (not memA whose current updatedAt is t4).
+      const histLimited = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3, limit: 1 });
+      expect(histLimited.map((m) => m.id)).toEqual([memB.id]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "restoring a deleted memory clears past validUntil; restoring a superseded memory is refused; locked PATCH rejects inverted windows",
+    async () => {
+      const t = await team();
+      const createdAt = new Date("2026-11-10T10:00:00Z");
+      const deletedAt = new Date("2026-11-11T10:00:00Z");
+      const restoredAt = new Date("2026-11-14T12:00:00Z");
+      clock = restoredAt;
+      const origin = { by: null, name: null, channel: null, at: createdAt.toISOString() };
+
+      const note = await createMemory(
+        server.deps.db,
+        createdAt,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          path: "notes/restorable.md",
+          text: "Original active note",
+          validFrom: createdAt,
+          origin,
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      // Simulate `memory delete`, which sets both archived=true and validUntil=deletedAt.
+      await changeMemory(
+        server.deps.db,
+        deletedAt,
+        note.id,
+        { archived: true, validUntil: deletedAt },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+
+      // 1. Version restore clears validUntil so the note becomes active again.
+      const versions = await ok<{ versions: { id: string; seq: number }[] }>(
+        call(t.ana, t.workspaceId, "GET", `/memories/${note.id}/versions`),
+      );
+      const v1 = versions.versions.find((v) => v.seq === 1);
+      if (!v1) throw new Error("expected v1");
+      const afterRestore = await ok<Memory>(
+        call(t.ana, t.workspaceId, "POST", `/memories/${note.id}/versions/${v1.id}/restore`, {
+          reason: "bring back",
+        }),
+      );
+      expect(afterRestore.archived).toBe(false);
+      expect(afterRestore.validUntil).toBeNull();
+      const activeList = await ok<{ memories: Memory[] }>(
+        call(t.ana, t.workspaceId, "GET", `/agents/${t.lia}/memories?activeOnly=true`),
+      );
+      expect(activeList.memories.some((m) => m.id === note.id)).toBe(true);
+
+      // 2. PATCH { archived: false } on a deleted/expired note also clears past validUntil.
+      await changeMemory(
+        server.deps.db,
+        deletedAt,
+        note.id,
+        { archived: true, validUntil: deletedAt },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+      const afterPatchRestore = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, { archived: false }),
+      );
+      expect(afterPatchRestore.archived).toBe(false);
+      expect(afterPatchRestore.validUntil).toBeNull();
+
+      // 3. Inverted window rejected inside changeMemory even when called directly.
+      let rejectedWindow = false;
+      try {
+        await changeMemory(
+          server.deps.db,
+          restoredAt,
+          note.id,
+          { validUntil: new Date("2026-11-09T00:00:00Z") },
+          { op: "update", author: { type: "person", id: t.ana.user.id } },
+        );
+      } catch {
+        rejectedWindow = true;
+      }
+      expect(rejectedWindow).toBe(true);
+
+      // 4. Superseded note cannot be restored via PATCH { archived: false } or version restore.
+      const replacement = await createMemory(
+        server.deps.db,
+        restoredAt,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Replacement note",
+          validFrom: restoredAt,
+          origin,
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        restoredAt,
+        note.id,
+        { archived: true, validUntil: restoredAt, supersededBy: replacement.id },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+      const supersededPatch = await call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+        archived: false,
+      });
+      expect(supersededPatch.status).toBe(409);
+      const supersededRestore = await call(
+        t.ana,
+        t.workspaceId,
+        "POST",
+        `/memories/${note.id}/versions/${v1.id}/restore`,
+        {},
+      );
+      expect(supersededRestore.status).toBe(409);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "GET /memory-reviews omits workspace scope by default for rolling-upgrade safety and includes it with includeWorkspace=1",
+    async () => {
+      const t = await team();
+      const wsReview = await queueMemoryReview(server.deps, {
+        workspaceId: t.workspaceId,
+        agentId: t.lia,
+        scope: "workspace",
+        ownerUserId: null,
+        op: "create",
+        memoryId: null,
+        path: "policies/rolling.md",
+        newPath: null,
+        text: "Workspace policy update",
+        kind: "decision",
+        about: null,
+        replaces: null,
+        baseSha256: null,
+        reason: "contradiction",
+        reasons: [{ flag: "contradiction", source: "contradiction" }],
+        origin: { at: clock.toISOString(), by: null, channel: null, name: null },
+        tool: "memory",
+      });
+
+      const defaultResp = await ok<{ reviews: MemoryReview[] }>(
+        call(t.ana, t.workspaceId, "GET", "/memory-reviews"),
+      );
+      expect(defaultResp.reviews.some((r) => r.id === wsReview.id)).toBe(false);
+      expect(defaultResp.reviews.every((r) => r.scope !== "workspace")).toBe(true);
+
+      const optedIn = await ok<{ reviews: MemoryReview[] }>(
+        call(t.ana, t.workspaceId, "GET", "/memory-reviews?includeWorkspace=1"),
+      );
+      expect(optedIn.reviews.some((r) => r.id === wsReview.id && r.scope === "workspace")).toBe(true);
+
+      // Non-admin member still cannot see workspace reviews even with includeWorkspace=1.
+      const memberOptedIn = await ok<{ reviews: MemoryReview[] }>(
+        call(t.beto, t.workspaceId, "GET", "/memory-reviews?includeWorkspace=1"),
+      );
+      expect(memberOptedIn.reviews.some((r) => r.id === wsReview.id)).toBe(false);
     },
     SERVER_TEST_MS,
   );

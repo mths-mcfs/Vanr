@@ -387,4 +387,123 @@ describe("the agent's memory", () => {
       });
     }
   });
+
+  test("archive and rename review cards show the operation, destination path, and Current note label; superseded notes disable Restore", async () => {
+    const server = newServer();
+    const now = "2026-11-14T12:00:00.000Z";
+    server.agentAccess.memories.push({
+      id: "mem_superseded_old",
+      about: "hours",
+      agentId: "agt_scout",
+      archived: true,
+      confidence: 1,
+      createdAt: now,
+      editorUserId: null,
+      kind: "fact",
+      lastUsedAt: null,
+      origin: null,
+      path: null,
+      pinned: false,
+      replaces: null,
+      scope: "agent",
+      sha256: "sha_sup",
+      source: "conversation",
+      supersededBy: "mem_paper",
+      text: "Shop used to open at 8am.",
+      untrustedSource: false,
+      updatedAt: now,
+      uses: 0,
+      validFrom: "2026-10-01T00:00:00.000Z",
+      validUntil: now,
+      verified: false,
+    });
+    const pendingReviews: MemoryReview[] = [
+      {
+        id: "mrv_arch",
+        about: null,
+        agentId: "agt_scout",
+        conflictingMemory: null,
+        conflictingMemoryId: null,
+        createdAt: now,
+        decidedAt: null,
+        deciderUserId: null,
+        kind: "fact",
+        memoryId: "mem_paper",
+        newPath: null,
+        note: null,
+        op: "archive",
+        origin: { at: now, by: null, channel: "#general", name: null },
+        path: "notes/old.md",
+        reason: "untrusted_source",
+        reasons: ["mail_read inbox/9"],
+        resultMemoryId: null,
+        runId: null,
+        scope: "agent",
+        status: "pending",
+        text: "Old note content to archive.",
+        tool: "memory",
+      },
+      {
+        id: "mrv_ren",
+        about: null,
+        agentId: "agt_scout",
+        conflictingMemory: null,
+        conflictingMemoryId: null,
+        createdAt: now,
+        decidedAt: null,
+        deciderUserId: null,
+        kind: "fact",
+        memoryId: "mem_paper",
+        newPath: "clients/acme-2026.md",
+        note: null,
+        op: "rename",
+        origin: { at: now, by: null, channel: "#general", name: null },
+        path: "clients/acme.md",
+        reason: "untrusted_source",
+        reasons: ["web_fetch example.com"],
+        resultMemoryId: null,
+        runId: null,
+        scope: "agent",
+        status: "pending",
+        text: "Acme account overview.",
+        tool: "memory",
+      },
+    ];
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const base = origFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "https://vanr.test");
+        if (parsed.pathname.endsWith("/memory-reviews") && (init.method ?? "GET") === "GET") {
+          expect(parsed.searchParams.get("includeWorkspace")).toBe("true");
+          return Response.json({ reviews: pendingReviews });
+        }
+        return base(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("list", { name: "Pending reviews (2)" });
+    const cards = within(queue).getAllByRole("listitem");
+    expect(cards[0]?.textContent).toContain("Archive memory from outside content");
+    expect(cards[0]?.textContent).toContain("Archive");
+    expect(cards[0]?.textContent).toContain("Current note");
+    expect(cards[0]?.textContent).not.toContain("Proposed");
+
+    expect(cards[1]?.textContent).toContain("Rename memory from outside content");
+    expect(cards[1]?.textContent).toContain("Rename to clients/acme-2026.md");
+    expect(cards[1]?.textContent).toContain("Current note");
+    expect(cards[1]?.textContent).not.toContain("Proposed");
+
+    // In the Set aside tab, superseded notes disable Restore so the user never gets a misleading restore.
+    await app.user.click(screen.getByRole("tab", { name: /^Set aside/ }));
+    const archivedList = await screen.findByRole("list", { name: /^Set aside/ });
+    const supersededItem = within(archivedList)
+      .getAllByRole("listitem")
+      .find((item) => item.textContent?.includes("Shop used to open at 8am."));
+    if (!supersededItem) throw new Error("expected superseded note");
+    expect(supersededItem.textContent).toContain("Superseded");
+    const restoreBtn = within(supersededItem).getByRole("button", { name: "Restore" }) as HTMLButtonElement;
+    expect(restoreBtn.disabled).toBe(true);
+  });
 });

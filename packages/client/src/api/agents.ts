@@ -226,7 +226,7 @@ export const agents = {
     "GET",
     "/api/v1/workspaces/:workspaceId/memory-reviews",
     s.field("reviews", s.array(MemoryReviewWire)),
-  ).query<{ agentId?: string }>(),
+  ).query<{ agentId?: string; includeWorkspace?: boolean }>(),
   approveMemoryReview: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/memory-reviews/:memoryReviewId/approve",

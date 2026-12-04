@@ -8,7 +8,13 @@ import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
-import { createMemory, memoriesAt, memoryVersionsOf } from "./agent-memory";
+import {
+  changeMemory,
+  createMemory,
+  findConflictingMemory,
+  memoriesAt,
+  memoryVersionsOf,
+} from "./agent-memory";
 import type { WorkspaceMember } from "./context";
 import { HttpError } from "./http";
 import { createWorkspace, joinWorkspace } from "./members";
@@ -471,14 +477,306 @@ describe("memory reviews", () => {
 
     // Beto (member, even though he owns the agent) cannot see or decide workspace reviews.
     expect((await reviewsFor(server.deps.db, beto)).some((r) => r.id === wsRev.id)).toBe(false);
+    expect(
+      (await reviewsFor(server.deps.db, beto, undefined, { includeWorkspace: true })).some(
+        (r) => r.id === wsRev.id,
+      ),
+    ).toBe(false);
     expect(await code(approveReview(server.deps, beto, wsRev.id))).toBe("forbidden");
-    // Ana (workspace owner/admin) CAN see and decide workspace reviews, but CANNOT see Beto's person review.
-    expect((await reviewsFor(server.deps.db, ana)).some((r) => r.id === wsRev.id)).toBe(true);
-    expect((await reviewsFor(server.deps.db, ana)).some((r) => r.id === betoPersonal.id)).toBe(false);
+    // Rolling-upgrade safety: default reviewsFor omits "workspace" scope so legacy clients never fail decoding.
+    expect((await reviewsFor(server.deps.db, ana)).some((r) => r.id === wsRev.id)).toBe(false);
+    // Ana (workspace owner/admin) CAN see workspace reviews when opted in, and NEVER sees Beto's person review.
+    expect(
+      (await reviewsFor(server.deps.db, ana, undefined, { includeWorkspace: true })).some(
+        (r) => r.id === wsRev.id,
+      ),
+    ).toBe(true);
+    expect(
+      (await reviewsFor(server.deps.db, ana, undefined, { includeWorkspace: true })).some(
+        (r) => r.id === betoPersonal.id,
+      ),
+    ).toBe(false);
     expect(await code(approveReview(server.deps, ana, betoPersonal.id))).toBe("not_found");
 
     // Ana approves workspace review; Beto approves his own person review.
     expect((await approveReview(server.deps, ana, wsRev.id)).status).toBe("approved");
     expect((await approveReview(server.deps, beto, betoPersonal.id)).status).toBe("approved");
+  });
+
+  test("supersede with explicit replaces=A and conflict=B archives both atomically, and update conflict checks both hashes and target liveness", async () => {
+    const t1 = new Date("2026-10-01T00:00:00Z");
+    const t2 = new Date("2026-10-02T00:00:00Z");
+    const depsT2 = { ...server.deps, now: () => t2 };
+    const memA = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "replaces-case",
+        text: "Old note A to replace.",
+        kind: "fact",
+        source: "manual",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const memB = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "replaces-case",
+        text: "Billing currency is USD.",
+        kind: "fact",
+        source: "manual",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+
+    const revAB = await review({
+      op: "create",
+      path: null,
+      about: "replaces-case",
+      replaces: memA.id,
+      conflictingMemoryId: memB.id,
+      baseSha256: contentSha256(memA.text),
+      conflictingBaseSha256: contentSha256(memB.text),
+      text: "Billing currency is EUR.",
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    const resolvedAB = await approveReview(depsT2, ana, revAB.id, "supersede");
+    expect(resolvedAB.status).toBe("approved");
+    const [aAfter] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, memA.id));
+    const [bAfter] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, memB.id));
+    expect(aAfter?.archived).toBe(true);
+    expect(aAfter?.supersededBy).toBe(resolvedAB.resultMemoryId);
+    expect(bAfter?.archived).toBe(true);
+    expect(bAfter?.supersededBy).toBe(resolvedAB.resultMemoryId);
+
+    // Update review with conflict: if conflicting memory changed since queued (conflicting_base_sha256 mismatch),
+    // fail atomically without modifying EITHER memory.
+    const targetMem = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "upd-conflict",
+        text: "Office opens at 8am.",
+        kind: "fact",
+        source: "manual",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const conflictMem = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "upd-conflict",
+        text: "Office opens at 9am.",
+        kind: "fact",
+        source: "manual",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const staleConflictUpd = await review({
+      op: "update",
+      memoryId: targetMem.id,
+      conflictingMemoryId: conflictMem.id,
+      path: null,
+      text: "Office opens at 10am.",
+      baseSha256: contentSha256(targetMem.text),
+      conflictingBaseSha256: contentSha256(conflictMem.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    // Mutate conflictMem text before approval.
+    await changeMemory(
+      server.deps.db,
+      t2,
+      conflictMem.id,
+      { text: "Office opens at 9:30am." },
+      { op: "update", author: { type: "person", id: ana.userId } },
+    );
+    expect(await code(approveReview(depsT2, ana, staleConflictUpd.id, "supersede"))).toBe(
+      "memory_review.changed",
+    );
+    const [tUnchanged] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, targetMem.id));
+    const [cUnchanged] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, conflictMem.id));
+    expect(tUnchanged?.text).toBe("Office opens at 8am.");
+    expect(cUnchanged?.archived).toBe(false);
+
+    // Update review with conflict: if target became archived/expired, refuse to archive conflictMem!
+    const archivedTargetRev = await review({
+      op: "update",
+      memoryId: targetMem.id,
+      conflictingMemoryId: conflictMem.id,
+      path: null,
+      text: "Office opens at 11am.",
+      baseSha256: contentSha256(targetMem.text),
+      conflictingBaseSha256: contentSha256(cUnchanged?.text ?? ""),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    await changeMemory(
+      server.deps.db,
+      t2,
+      targetMem.id,
+      { archived: true },
+      { op: "archive", author: { type: "person", id: ana.userId } },
+    );
+    expect(await code(approveReview(depsT2, ana, archivedTargetRev.id, "supersede"))).toBe(
+      "memory_review.changed",
+    );
+    const [cStillActive] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, conflictMem.id));
+    expect(cStillActive?.archived).toBe(false);
+    expect(cStillActive?.supersededBy).toBeNull();
+  });
+
+  test("findConflictingMemory paginates past 250 rows and concurrent conflicting creates queue a contradiction review", async () => {
+    const bulkAgentId = newId("agt");
+    await server.deps.db.insert(schema.agents).values({
+      id: bulkAgentId,
+      workspaceId,
+      name: "Bulk",
+      handle: `bulk-${bulkAgentId.slice(-6)}`,
+      model: "claude-haiku-5-5",
+      ownerUserId: ana.userId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
+    const baseMs = Date.parse("2026-09-01T00:00:00Z");
+    const origin = { at: new Date(baseMs).toISOString(), by: null, channel: null, name: null };
+    // Oldest row (index 0) is the conflicting fact, buried behind 260 newer active items!
+    const oldestConflictId = newId("mem");
+    await server.deps.db.insert(schema.memories).values([
+      {
+        id: oldestConflictId,
+        workspaceId,
+        agentId: bulkAgentId,
+        scope: "agent",
+        about: "pagination",
+        text: "Support desk opens at 7am.",
+        kind: "fact",
+        origin,
+        createdAt: new Date(baseMs),
+        updatedAt: new Date(baseMs),
+      },
+      ...Array.from({ length: 260 }, (_, i) => ({
+        id: newId("mem"),
+        workspaceId,
+        agentId: bulkAgentId,
+        scope: "agent" as const,
+        about: `filler-${i}`,
+        text: `Unrelated filler note #${i}.`,
+        kind: "fact" as const,
+        origin,
+        createdAt: new Date(baseMs + (i + 1) * 1000),
+        updatedAt: new Date(baseMs + (i + 1) * 1000),
+      })),
+    ]);
+    const found = await findConflictingMemory(
+      server.deps.db,
+      {
+        workspaceId,
+        scope: "agent",
+        agentId: bulkAgentId,
+        ownerUserId: null,
+        channelId: null,
+        about: "pagination",
+        text: "Support desk opens at 9am.",
+        kind: "fact",
+      },
+      new Date(baseMs + 300_000),
+    );
+    expect(found?.memory.id).toBe(oldestConflictId);
+
+    // Concurrent conflicting `remember` calls under the store lock: at most ONE active memory commits,
+    // and the losing concurrent call routes to a contradiction review instead of writing a second active conflict.
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId, name: `race-${bulkAgentId.slice(-5)}`, visibility: "public" })
+      .returning();
+    const [agentRow] = await server.deps.db
+      .select()
+      .from(schema.agents)
+      .where(eq(schema.agents.id, bulkAgentId));
+    if (!chan || !agentRow) throw new Error("missing race fixtures");
+    const makeCtx = (): ToolContext => ({
+      deps: server.deps,
+      workspaceId,
+      agent: agentRow,
+      channel: chan,
+      runId: newId("run"),
+      threadId: null,
+      trigger: { id: newId("msg"), authorId: ana.userId, authorName: "Ana" },
+      personId: ana.userId,
+      signal: new AbortController().signal,
+      risk: new RiskTracker(),
+      delegate: async () => "",
+      requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
+      settleApproval: async () => {},
+      recordDecision: async () => {},
+      standingRule: async () => null,
+      review: async () => null,
+      ask: async () => null,
+      recordAction: async () => {},
+      postCard: async () => {
+        throw new Error("no card");
+      },
+      toolTerminal: () => {},
+    });
+    const [r1, r2] = await Promise.all([
+      runTool(makeCtx(), BUILTIN_TOOLS, "remember", {
+        text: "Warehouse closes at 6pm.",
+        kind: "fact",
+        about: "warehouse",
+      }),
+      runTool(makeCtx(), BUILTIN_TOOLS, "remember", {
+        text: "Warehouse closes at 8pm.",
+        kind: "fact",
+        about: "warehouse",
+      }),
+    ]);
+    const outputs = [r1.content, r2.content];
+    expect(outputs.filter((o) => o.startsWith("Saved memory"))).toHaveLength(1);
+    expect(outputs.filter((o) => o.includes("contradicts"))).toHaveLength(1);
+    const activeWarehouse = (
+      await server.deps.db.select().from(schema.memories).where(eq(schema.memories.agentId, bulkAgentId))
+    ).filter((m) => m.about === "warehouse" && !m.archived);
+    expect(activeWarehouse).toHaveLength(1);
   });
 });

@@ -38,13 +38,15 @@ import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
 import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
-import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, or, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
   type Author,
+  archiveValidityPatch,
   changeMemory,
   createMemory,
   findConflictingMemory,
+  MemoryContradictionError,
   type MemoryRow,
   type Store,
   storeWhere,
@@ -461,6 +463,7 @@ async function queueForReview(
   op: "create" | "update" | "archive",
   values: {
     current?: MemoryRow;
+    replacesRow?: MemoryRow;
     text: string;
     kind?: MemoryRow["kind"];
     about?: string | null;
@@ -491,9 +494,12 @@ async function queueForReview(
     replaces: values.replaces ?? null,
     baseSha256: values.current
       ? contentSha256(values.current.text)
-      : values.conflict
-        ? contentSha256(values.conflict.memory.text)
-        : null,
+      : values.replacesRow
+        ? contentSha256(values.replacesRow.text)
+        : values.conflict
+          ? contentSha256(values.conflict.memory.text)
+          : null,
+    conflictingBaseSha256: values.conflict ? contentSha256(values.conflict.memory.text) : null,
     reason: values.conflict ? "contradiction" : "untrusted_source",
     reasons,
     origin: await agentOrigin(ctx),
@@ -552,6 +558,7 @@ const remember = define({
     );
     if (memoryWriteNeedsReview(ctx.risk) || conflictFound)
       return queueForReview(ctx, "remember", "create", {
+        replacesRow: old,
         text: input.text,
         kind: input.kind,
         about: input.about ?? null,
@@ -560,32 +567,48 @@ const remember = define({
         conflict: conflictFound,
       });
     const author = agentAuthor(ctx);
-    const row = await createMemory(
-      db,
-      at,
-      {
-        workspaceId: ctx.workspaceId,
-        agentId: ctx.agent.id,
-        scope: "agent",
-        text: input.text,
-        kind: input.kind,
-        about: input.about ?? null,
-        source: "conversation",
-        origin: await agentOrigin(ctx),
-        originMessageId: ctx.trigger?.id ?? null,
-        // What replaces a lesson confined to this channel stays confined with it.
-        channelId: targetChannelId,
-        replaces: old?.id ?? null,
-        validFrom: at,
-      },
-      { author, reason: "remember" },
-    );
+    let row: MemoryRow;
+    try {
+      row = await createMemory(
+        db,
+        at,
+        {
+          workspaceId: ctx.workspaceId,
+          agentId: ctx.agent.id,
+          scope: "agent",
+          text: input.text,
+          kind: input.kind,
+          about: input.about ?? null,
+          source: "conversation",
+          origin: await agentOrigin(ctx),
+          originMessageId: ctx.trigger?.id ?? null,
+          // What replaces a lesson confined to this channel stays confined with it.
+          channelId: targetChannelId,
+          replaces: old?.id ?? null,
+          validFrom: at,
+        },
+        { author, reason: "remember", checkContradiction: true },
+      );
+    } catch (err) {
+      if (err instanceof MemoryContradictionError) {
+        return queueForReview(ctx, "remember", "create", {
+          replacesRow: old,
+          text: input.text,
+          kind: input.kind,
+          about: input.about ?? null,
+          replaces: old?.id ?? null,
+          channelId: targetChannelId,
+          conflict: err.conflict,
+        });
+      }
+      throw err;
+    }
     if (old) {
       const archived = await changeMemory(
         db,
         at,
         old.id,
-        { archived: true, validUntil: at, supersededBy: row.id },
+        { archived: true, ...archiveValidityPatch(old, at), supersededBy: row.id },
         {
           op: "archive",
           author,
@@ -674,13 +697,32 @@ const updateMemory = define({
         channelId: current.channelId,
         conflict: conflictFound,
       });
-    const row = await changeMemory(
-      ctx.deps.db,
-      at,
-      current.id,
-      { text: input.text, textBefore: current.text },
-      { op: "update", author: agentAuthor(ctx), reason: "edit_memory", store: agentStore(ctx) },
-    );
+    let row: MemoryRow;
+    try {
+      row = await changeMemory(
+        ctx.deps.db,
+        at,
+        current.id,
+        { text: input.text, textBefore: current.text },
+        {
+          op: "update",
+          author: agentAuthor(ctx),
+          reason: "edit_memory",
+          store: agentStore(ctx),
+          checkContradiction: true,
+        },
+      );
+    } catch (err) {
+      if (err instanceof MemoryContradictionError) {
+        return queueForReview(ctx, "edit_memory", "update", {
+          current,
+          text: input.text,
+          channelId: current.channelId,
+          conflict: err.conflict,
+        });
+      }
+      throw err;
+    }
     await announceMemory(ctx, row);
     return `Updated memory ${input.id}.`;
   },
@@ -1191,11 +1233,20 @@ function formatArchivedBlock(block: unknown): string {
   if (rec.type === "tool_result") {
     const id = typeof rec.toolUseId === "string" ? rec.toolUseId : "";
     const body = typeof rec.content === "string" ? rec.content : JSON.stringify(rec.content ?? "");
-    return `[tool_result ${id}: ${body}]`;
+    const searchResults = Array.isArray(rec.searchResults)
+      ? rec.searchResults.map(formatArchivedBlock).filter(Boolean).join("\n")
+      : "";
+    return searchResults ? `[tool_result ${id}: ${body}\n${searchResults}]` : `[tool_result ${id}: ${body}]`;
   }
   if (rec.type === "search_result") {
     const title = typeof rec.title === "string" ? rec.title : "";
-    return `[search_result ${title}]`;
+    const source = typeof rec.source === "string" && rec.source ? ` (${rec.source})` : "";
+    const texts = Array.isArray(rec.texts)
+      ? rec.texts.filter((t): t is string => typeof t === "string" && t.length > 0)
+      : [];
+    return texts.length > 0
+      ? `[search_result ${title}${source}: ${texts.join(" | ")}]`
+      : `[search_result ${title}${source}]`;
   }
   if (rec.type === "image") return "[image]";
   return JSON.stringify(block);
@@ -1250,41 +1301,64 @@ export const recallCompactedHistory = define({
       ? eq(threadCompactionArchives.sourceChannelId, ctx.sourceChannelId)
       : isNull(threadCompactionArchives.sourceChannelId);
 
-    const rows = await db
-      .select()
-      .from(threadCompactionArchives)
-      .where(
-        and(
-          eq(threadCompactionArchives.workspaceId, ctx.workspaceId),
-          eq(threadCompactionArchives.channelId, ctx.channel.id),
-          threadGuard,
-          audienceGuard,
-          sourceChannelGuard,
-          input.archiveId ? eq(threadCompactionArchives.id, input.archiveId) : undefined,
-        ),
-      )
-      .orderBy(desc(threadCompactionArchives.createdAt), desc(threadCompactionArchives.id))
-      .limit(input.query ? 25 : input.limit);
-
-    if (rows.length === 0) return "No compacted history found for this conversation.";
+    const baseFilter = and(
+      eq(threadCompactionArchives.workspaceId, ctx.workspaceId),
+      eq(threadCompactionArchives.channelId, ctx.channel.id),
+      threadGuard,
+      audienceGuard,
+      sourceChannelGuard,
+      input.archiveId ? eq(threadCompactionArchives.id, input.archiveId) : undefined,
+    );
 
     const needle = input.query?.toLocaleLowerCase() ?? "";
     const sections: string[] = [];
-    for (const archive of rows) {
-      if (sections.length >= input.limit) break;
-      const rendered = archive.entriesJson.map(formatArchivedEntry);
-      const matched = needle
-        ? rendered.filter((line) => line.toLocaleLowerCase().includes(needle))
-        : rendered;
-      if (needle && matched.length === 0 && !archive.summary.toLocaleLowerCase().includes(needle)) {
-        continue;
+    let anyArchive = false;
+    const SCAN_BATCH = 50;
+    const MAX_SCAN_BATCHES = 20;
+    let cursor: { createdAt: Date; id: string } | null = null;
+
+    for (let batch = 0; batch < MAX_SCAN_BATCHES; batch++) {
+      const cursorFilter: SQL | undefined = cursor
+        ? or(
+            lt(threadCompactionArchives.createdAt, cursor.createdAt),
+            and(
+              eq(threadCompactionArchives.createdAt, cursor.createdAt),
+              lt(threadCompactionArchives.id, cursor.id),
+            ),
+          )
+        : undefined;
+      const rows: (typeof threadCompactionArchives.$inferSelect)[] = await db
+        .select()
+        .from(threadCompactionArchives)
+        .where(and(baseFilter, cursorFilter))
+        .orderBy(desc(threadCompactionArchives.createdAt), desc(threadCompactionArchives.id))
+        .limit(needle && !input.archiveId ? SCAN_BATCH : input.limit);
+
+      if (rows.length === 0) break;
+      anyArchive = true;
+
+      for (const archive of rows) {
+        if (sections.length >= input.limit) break;
+        const rendered = archive.entriesJson.map(formatArchivedEntry);
+        const matched = needle
+          ? rendered.filter((line) => line.toLocaleLowerCase().includes(needle))
+          : rendered;
+        if (needle && matched.length === 0 && !archive.summary.toLocaleLowerCase().includes(needle)) {
+          continue;
+        }
+        const lines = matched.length > 0 ? matched : rendered.slice(0, 3);
+        sections.push(
+          `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`,
+        );
       }
-      const lines = matched.length > 0 ? matched : rendered.slice(0, 3);
-      sections.push(
-        `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`,
-      );
+
+      if (sections.length >= input.limit || !needle || input.archiveId || rows.length < SCAN_BATCH) break;
+      const last = rows[rows.length - 1];
+      if (!last) break;
+      cursor = { createdAt: last.createdAt, id: last.id };
     }
 
+    if (!anyArchive) return "No compacted history found for this conversation.";
     if (sections.length === 0) {
       return `No compacted history matched "${input.query}".`;
     }

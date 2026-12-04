@@ -404,11 +404,23 @@ export function registerMemories(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/memory-reviews`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
-    const agentId = readQuery(c, z.object({ agentId: z.string().max(64).optional() })).agentId || undefined;
+    const q = readQuery(
+      c,
+      z.object({
+        agentId: z.string().max(64).optional(),
+        includeWorkspace: z.enum(["true", "false", "1", "0"]).optional(),
+      }),
+    );
+    const agentId = q.agentId || undefined;
+    const includeWorkspace = q.includeWorkspace === "true" || q.includeWorkspace === "1";
     // The origins depend on who asks: no shared cache keeps one person's answer for another.
-    return c.json({ reviews: await viewMemoryReviews(db, me, await reviewsFor(db, me, agentId)) }, 200, {
-      "cache-control": "no-store",
-    });
+    return c.json(
+      {
+        reviews: await viewMemoryReviews(db, me, await reviewsFor(db, me, agentId, { includeWorkspace })),
+      },
+      200,
+      { "cache-control": "no-store" },
+    );
   });
 
   app.post(`${WORKSPACE}/memory-reviews/:memoryReviewId/approve`, async (c) => {

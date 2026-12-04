@@ -113,7 +113,8 @@ export function normalizeMemoryText(text: string): string {
     .normalize("NFKC")
     .trim()
     .replace(/\s+/g, " ")
-    .replace(/[.!?]+$/g, "")
+    .replace(/[\s.!?]+$/g, "")
+    .trim()
     .toLocaleLowerCase();
 }
 
@@ -124,6 +125,7 @@ export function normalizeMemorySubject(subject: string | null | undefined): stri
     .normalize("NFKC")
     .trim()
     .replace(/^[@#]+/, "")
+    .trim()
     .replace(/\s+/g, " ")
     .toLocaleLowerCase();
   return cleaned || null;
@@ -190,9 +192,41 @@ const STOP_WORDS = new Set([
   "ou",
 ]);
 
-/** Extracts `<key/predicate>` + `<value>` from declarative statements like "Office opens at 9" or "Language: English". */
+/**
+ * Extracts `<key/predicate>` + `<value>` from single-valued declarative statements (e.g. "Office opens at 9",
+ * "Billing currency is USD", "Language: English"). Multi-valued verbs like `uses`, `supports`, or `runs on` are
+ * intentionally excluded so compatible facts ("Acme uses Stripe for billing" vs "Acme uses Slack for support")
+ * are never flagged as contradictions.
+ */
 const PREDICATE_VALUE_RE =
-  /^(.+?)\s*(?::|=|\b(?:is|are|was|were|opens\s+at|closes\s+at|prefers?|uses?|runs\s+on|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|são|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|usa|fica\s+em|custa|definid[oa]\s+como)\b)\s+(.+)$/iu;
+  /^(.+?)\s*(?::|=|\b(?:is|was|opens\s+at|closes\s+at|prefers?|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|era|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|mora\s+em|trabalha\s+em|fica\s+em|custa|definid[oa]\s+como)\b)\s+(.+)$/iu;
+
+const EXCLUSIVITY_OR_REPLACEMENT_RE =
+  /\b(?:only|just|solely|exclusively|instead\s+of|rather\s+than|no\s+longer|replaced|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|apenas|somente|exclusivamente|em\s+vez\s+de|ao\s+inv[eé]s\s+de|n[aã]o\s+mais|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu)\b/iu;
+
+const REPLACEMENT_MARKER_RE =
+  /\b(?:instead\s+of|rather\s+than|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|replaced\s+.+?\s+with|no\s+longer\s+\p{L}+|now\s+(?:uses?|is|runs|opens|closes|prefers?|supports?|only)\b|em\s+vez\s+de|ao\s+inv[eé]s\s+de|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu\s+.+?\s+por|n[aã]o\s+\p{L}+\s+mais|agora\s+(?:usa|é|e|abre|fecha|prefere|apenas|somente)\b)/iu;
+
+const ADDITIVE_PREFIX_RE =
+  /^(?:,|&|\+|and\b|plus\b|also\b|as\s+well\s+as\b|e\b|tamb[eé]m\b|al[eé]m\s+de\b)/iu;
+const ADDITIVE_SUFFIX_RE = /(?:\b(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)|[,&+])$/iu;
+
+function isAdditiveExtension(valueA: string, valueB: string): boolean {
+  if (EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueA) || EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueB)) {
+    return false;
+  }
+  const [shorter, longer] = valueA.length <= valueB.length ? [valueA, valueB] : [valueB, valueA];
+  if (!shorter || shorter === longer) return false;
+  if (longer.startsWith(shorter)) {
+    const tail = longer.slice(shorter.length).trim();
+    if (ADDITIVE_PREFIX_RE.test(tail)) return true;
+  }
+  if (longer.endsWith(shorter)) {
+    const head = longer.slice(0, longer.length - shorter.length).trim();
+    if (ADDITIVE_SUFFIX_RE.test(head)) return true;
+  }
+  return false;
+}
 
 function contentTokens(text: string): string[] {
   const stripped = normalizeMemoryText(text).replace(NEGATION_STRIP, " ");
@@ -260,8 +294,14 @@ export function detectMemoryContradiction(
   const predA = splitPredicateValue(existing.text);
   const predB = splitPredicateValue(candidate.text);
 
-  // 1. Same declarative predicate/key with a conflicting value (even when `about` is unset).
-  if (predA && predB && predA.predicate === predB.predicate && predA.value !== predB.value) {
+  // 1. Same single-valued declarative predicate/key with an incompatible replacement value.
+  if (
+    predA &&
+    predB &&
+    predA.predicate === predB.predicate &&
+    predA.value !== predB.value &&
+    !isAdditiveExtension(predA.value, predB.value)
+  ) {
     return {
       contradicts: true,
       detail: `conflicting value for "${predA.predicate}"`,
@@ -274,15 +314,24 @@ export function detectMemoryContradiction(
   const tokensA = contentTokens(existing.text);
   const tokensB = contentTokens(candidate.text);
   const { shared, ratio } = sharedTokenRatio(tokensA, tokensB);
+  const subjectTokens = new Set([
+    ...(sameAbout && aboutA ? contentTokens(aboutA) : []),
+    ...(samePath && pathA ? contentTokens(pathA) : []),
+  ]);
+  const setB = new Set(tokensB);
+  let nonSubjectShared = 0;
+  for (const token of new Set(tokensA)) {
+    if (setB.has(token) && !subjectTokens.has(token)) nonSubjectShared++;
+  }
   const opposingPolarity =
     negA !== negB ||
     (AFFIRMATION_OPPOSITE_PATTERN.test(existing.text) && negB) ||
     (AFFIRMATION_OPPOSITE_PATTERN.test(candidate.text) && negA);
 
   if (opposingPolarity) {
-    const minShared = sameSubject ? 1 : 2;
-    const minRatio = sameSubject ? 0.35 : 0.5;
-    if (shared >= minShared && ratio >= minRatio) {
+    const matchesSameSubject = sameSubject && nonSubjectShared >= 1 && ratio >= 0.35;
+    const matchesOverlap = shared >= 2 && ratio >= 0.5;
+    if (matchesSameSubject || matchesOverlap) {
       return {
         contradicts: true,
         detail: sameAbout
@@ -294,13 +343,20 @@ export function detectMemoryContradiction(
     }
   }
 
-  // 3. Same explicit `about` or `path` with high structural overlap and a differing value token
-  //    (e.g., "The shop orders paper on Mondays" vs "The shop orders paper on Tuesdays").
-  if (sameSubject && shared >= 2 && ratio >= 0.5) {
-    return {
-      contradicts: true,
-      detail: sameAbout ? `conflicting statement about "${aboutA}"` : `conflicting statement for "${pathA}"`,
-    };
+  // 3. Explicit replacement / supersession markers (EN + PT-BR) referencing an overlapping fact.
+  if (REPLACEMENT_MARKER_RE.test(candidate.text) || REPLACEMENT_MARKER_RE.test(existing.text)) {
+    const matchesSameSubject = sameSubject && nonSubjectShared >= 1;
+    const matchesOverlap = shared >= 2 && ratio >= 0.25;
+    if (matchesSameSubject || matchesOverlap) {
+      return {
+        contradicts: true,
+        detail: sameAbout
+          ? `explicit replacement about "${aboutA}"`
+          : samePath
+            ? `explicit replacement for "${pathA}"`
+            : "explicit replacement on matching statement",
+      };
+    }
   }
 
   return { contradicts: false, detail: "" };

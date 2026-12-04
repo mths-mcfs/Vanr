@@ -114,8 +114,10 @@ export const memoryReviews = pgTable(
       .default("fact"),
     about: text("about"),
     replaces: text("replaces"),
-    /** SHA-256 of the item text when the run asked (or of the conflicting item on contradiction). */
+    /** SHA-256 of the target item text when the run asked (or of the conflicting item on legacy create reviews). */
     baseSha256: text("base_sha256"),
+    /** SHA-256 of `conflicting_memory_id` text when the review was queued, verified before superseding it. */
+    conflictingBaseSha256: text("conflicting_base_sha256"),
     /** Checked review category: existing rows default to `untrusted_source`. */
     reason: text("reason", { enum: ["untrusted_source", "contradiction"] })
       .notNull()
@@ -283,6 +285,8 @@ export interface ArchivedCompactionEntry {
   role: "user" | "assistant";
   content: unknown[];
   createdAt?: string;
+  /** Originating channel message id when this entry came from a persisted chat message (for deletion scrubbing). */
+  sourceMessageId?: string;
   pruned?: boolean;
   incompleteTurn?: boolean;
 }

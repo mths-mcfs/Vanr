@@ -21,11 +21,13 @@ import {
 import { z } from "zod";
 import {
   type Author,
+  archiveValidityPatch,
   changeMemory,
   createMemory,
   findConflictingMemory,
   itemAtPath,
   itemsUnder,
+  MemoryContradictionError,
   type MemoryRow,
   rememberedItem,
   type Store,
@@ -222,12 +224,9 @@ async function write(
           at,
         )
       : null;
-  if (memoryWriteNeedsReview(ctx.risk) || conflictFound) {
+  const queueWrite = async (conflict: { memory: MemoryRow; detail: string } | null): Promise<string> => {
     const sources = ctx.risk.reasons.filter((r) => r.flag === "A");
-    const reasons = [
-      ...sources,
-      ...(conflictFound ? [{ flag: "contradiction", source: "contradiction" }] : []),
-    ];
+    const reasons = [...sources, ...(conflict ? [{ flag: "contradiction", source: "contradiction" }] : [])];
     await queueMemoryReview(ctx.deps, {
       workspaceId: ctx.workspaceId,
       agentId: ctx.agent.id,
@@ -237,30 +236,34 @@ async function write(
       channelId: targetChannelId,
       op,
       memoryId: args.current?.id ?? null,
-      conflictingMemoryId: conflictFound?.memory.id ?? null,
+      conflictingMemoryId: conflict?.memory.id ?? null,
       path: args.current ? args.current.path : args.path,
       newPath: args.newPath ?? null,
       text: args.text,
       baseSha256: args.current
         ? contentSha256(args.current.text)
-        : conflictFound
-          ? contentSha256(conflictFound.memory.text)
+        : conflict
+          ? contentSha256(conflict.memory.text)
           : null,
-      reason: conflictFound ? "contradiction" : "untrusted_source",
+      conflictingBaseSha256: conflict ? contentSha256(conflict.memory.text) : null,
+      reason: conflict ? "contradiction" : "untrusted_source",
       reasons,
       origin: await originOf(ctx),
       tool: "memory",
     });
-    if (conflictFound && sources.length === 0) {
-      return `Not saved yet: this contradicts an existing memory (${conflictFound.memory.id}: ${conflictFound.detail}), so this memory change waits for a person to review it. It is not active until resolved.`;
+    if (conflict && sources.length === 0) {
+      return `Not saved yet: this contradicts an existing memory (${conflict.memory.id}: ${conflict.detail}), so this memory change waits for a person to review it. It is not active until resolved.`;
     }
-    const extra = conflictFound ? ` and contradicts memory ${conflictFound.memory.id}` : "";
+    const extra = conflict ? ` and contradicts memory ${conflict.memory.id}` : "";
     return `Not saved yet: this run read content from outside (${sources
       .map((s) => s.source)
       .slice(0, 3)
       .join(
         "; ",
       )})${extra}, so this memory change waits for a person to review it. It is not in your memory until approved; don't rely on it.`;
+  };
+  if (memoryWriteNeedsReview(ctx.risk) || conflictFound) {
+    return queueWrite(conflictFound);
   }
   const meta = { author: agentAuthor(ctx), reason: "memory tool" };
   try {
@@ -279,7 +282,7 @@ async function write(
           validFrom: at,
           origin: await originOf(ctx),
         },
-        meta,
+        { ...meta, checkContradiction: true },
       );
       // Undo by the receipt only in the agent's store: the receipt stays in the channel, and the name of a
       // person's file is not for everyone (they undo it by the versions, on their page).
@@ -291,7 +294,7 @@ async function write(
     } else if (args.current) {
       const change =
         op === "archive"
-          ? { archived: true, validUntil: at }
+          ? { archived: true, ...archiveValidityPatch(args.current, at) }
           : op === "rename"
             ? { path: args.newPath ?? null }
             : { text: args.text };
@@ -302,9 +305,11 @@ async function write(
         // a rename in between (a remembered note has none: null) would make this change another file
         expectedPath: args.current.path,
         store,
+        checkContradiction: op === "update",
       });
     }
   } catch (err) {
+    if (err instanceof MemoryContradictionError) return queueWrite(err.conflict);
     if (err instanceof HttpError && err.code === "memory.exists")
       throw new ToolInputError(`Error: File ${args.newPath ?? args.path} already exists`);
     if (err instanceof HttpError) throw new ToolInputError(`Error: ${err.message}`);

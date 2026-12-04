@@ -20,6 +20,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  lt,
   lte,
   max,
   ne,
@@ -29,7 +30,7 @@ import {
 } from "drizzle-orm";
 import { readableChannelsSql } from "./channels";
 import { isUniqueViolation } from "./db-errors";
-import { conflict, HttpError, notFound } from "./http";
+import { badRequest, conflict, HttpError, notFound } from "./http";
 
 const { agents, memories, memoryVersions, instructionVersions } = schema;
 
@@ -227,27 +228,56 @@ export const activeAtSql = (at: Date): SQL =>
     or(isNull(memories.validUntil), gt(memories.validUntil, at)),
   ) as SQL;
 
-/**
- * Valid-time window at an explicit historical point `asOf`: `coalesce(valid_from, created_at) <= asOf` and
- * `valid_until is null or valid_until > asOf`. Superseded/expired rows remain queryable before their `valid_until`.
- */
-export const validAtSql = (asOf: Date): SQL =>
+/** Pure valid-time window at `asOf` without inspecting the current `archived` flag. */
+const validWindowSql = (asOf: Date): SQL =>
   and(
     or(
       and(isNotNull(memories.validFrom), lte(memories.validFrom, asOf)),
       and(isNull(memories.validFrom), lte(memories.createdAt, asOf)),
     ),
     or(isNull(memories.validUntil), gt(memories.validUntil, asOf)),
-    or(eq(memories.archived, false), isNotNull(memories.validUntil), isNotNull(memories.supersededBy)),
   ) as SQL;
+
+/**
+ * Valid-time window at an explicit historical point `asOf`: `coalesce(valid_from, created_at) <= asOf` and
+ * `valid_until is null or valid_until > asOf`. Superseded/expired rows remain queryable before their `valid_until`.
+ */
+export const validAtSql = (asOf: Date): SQL =>
+  and(validWindowSql(asOf), or(eq(memories.archived, false), isNotNull(memories.validUntil))) as SQL;
 
 /** Exact channel-visibility predicate for contradiction matching (never crosses private/public boundaries). */
 export const exactChannelSql = (channelId: string | null): SQL =>
   (channelId === null ? isNull(memories.channelId) : eq(memories.channelId, channelId)) as SQL;
 
 /**
+ * Computes valid-time bounds when archiving or superseding a memory at `at`:
+ * - Ends active items at `min(row.validUntil ?? at, at)` while preserving already-expired timestamps.
+ * - Keeps `memories_valid_window_chk` (`valid_until > valid_from`) satisfied even on same-millisecond or
+ *   pre-start archives.
+ */
+export function archiveValidityPatch(
+  row: { validFrom: Date | null; validUntil: Date | null },
+  at: Date,
+): { validFrom?: Date | null; validUntil?: Date | null } {
+  if (row.validUntil !== null && row.validUntil.getTime() < at.getTime()) {
+    return { validUntil: row.validUntil };
+  }
+  if (row.validFrom !== null) {
+    if (at.getTime() < row.validFrom.getTime()) {
+      return { validUntil: null };
+    }
+    if (at.getTime() === row.validFrom.getTime()) {
+      return { validFrom: new Date(at.getTime() - 1), validUntil: at };
+    }
+  }
+  return { validUntil: at };
+}
+
+/**
  * Bitemporal query: valid-time (`asOf` over `valid_from`..`valid_until`) combined with recorded-time
- * (`recordedAt` over immutable `memory_versions.created_at`).
+ * (`recordedAt` over immutable `memory_versions.created_at`). When `recordedAt` is given, current `archived`
+ * and `updatedAt` are NOT used to pre-filter or truncate candidates: historical state is reconstructed first,
+ * then filtered by historical `archived`, sorted by `(pinned DESC, historical updatedAt DESC)`, and sliced to `limit`.
  */
 export async function memoriesAt(
   db: Db,
@@ -255,56 +285,59 @@ export async function memoriesAt(
   opts: { asOf?: Date; recordedAt?: Date; limit?: number } = {},
 ): Promise<MemoryRow[]> {
   const { asOf, recordedAt, limit } = opts;
-  const where = and(
-    baseWhere,
-    asOf ? validAtSql(asOf) : undefined,
-    recordedAt ? lte(memories.createdAt, recordedAt) : undefined,
-  );
-  const query = db
-    .select()
-    .from(memories)
-    .where(where)
-    .orderBy(desc(memories.pinned), desc(memories.updatedAt));
-  const rows = limit !== undefined ? await query.limit(limit) : await query;
-  if (!recordedAt || rows.length === 0) return rows;
+  if (!recordedAt) {
+    const where = and(baseWhere, asOf ? validAtSql(asOf) : undefined);
+    const query = db
+      .select()
+      .from(memories)
+      .where(where)
+      .orderBy(desc(memories.pinned), desc(memories.updatedAt));
+    return limit !== undefined ? await query.limit(limit) : await query;
+  }
 
-  const versions = await db
-    .select()
-    .from(memoryVersions)
-    .where(
-      and(
-        inArray(
-          memoryVersions.memoryId,
-          rows.map((r) => r.id),
-        ),
-        lte(memoryVersions.createdAt, recordedAt),
-      ),
-    )
-    .orderBy(desc(memoryVersions.seq));
+  // Recorded-time query: never pre-filter by current `archived` or pre-limit by current `updatedAt`.
+  const where = and(baseWhere, asOf ? validWindowSql(asOf) : undefined, lte(memories.createdAt, recordedAt));
+  const rows = await db.select().from(memories).where(where);
+  if (rows.length === 0) return [];
 
   const latestByMemory = new Map<string, MemoryVersionRow>();
-  for (const v of versions) {
-    if (!latestByMemory.has(v.memoryId)) latestByMemory.set(v.memoryId, v);
+  const VERSION_CHUNK = 1000;
+  for (let i = 0; i < rows.length; i += VERSION_CHUNK) {
+    const chunkIds = rows.slice(i, i + VERSION_CHUNK).map((r) => r.id);
+    const versions = await db
+      .select()
+      .from(memoryVersions)
+      .where(and(inArray(memoryVersions.memoryId, chunkIds), lte(memoryVersions.createdAt, recordedAt)))
+      .orderBy(desc(memoryVersions.seq));
+    for (const v of versions) {
+      if (!latestByMemory.has(v.memoryId)) latestByMemory.set(v.memoryId, v);
+    }
   }
 
   const out: MemoryRow[] = [];
   for (const row of rows) {
     const v = latestByMemory.get(row.id);
-    if (!v) {
-      // Legacy pre-versioning item created before recordedAt keeps its stored fields.
-      if (row.createdAt.getTime() <= recordedAt.getTime()) out.push(row);
-      continue;
+    const reconstructed: MemoryRow = v
+      ? {
+          ...row,
+          text: v.text,
+          path: v.path,
+          archived: v.archived,
+          updatedAt: v.createdAt,
+        }
+      : row;
+    if (reconstructed.archived) {
+      if (!asOf || row.validUntil === null) continue;
     }
-    if (v.archived && !asOf) continue;
-    out.push({
-      ...row,
-      text: v.text,
-      path: v.path,
-      archived: v.archived,
-      updatedAt: v.createdAt,
-    });
+    out.push(reconstructed);
   }
-  return out;
+  out.sort(
+    (a, b) =>
+      Number(b.pinned) - Number(a.pinned) ||
+      b.updatedAt.getTime() - a.updatedAt.getTime() ||
+      b.id.localeCompare(a.id),
+  );
+  return limit !== undefined ? out.slice(0, limit) : out;
 }
 
 export interface ContradictionTarget {
@@ -321,14 +354,23 @@ export interface ContradictionTarget {
   replaces?: string | null;
 }
 
-const CONTRADICTION_SCAN_LIMIT = 250;
+/** Raised inside a locked memory transaction when a concurrent conflicting active memory is found. */
+export class MemoryContradictionError extends Error {
+  constructor(readonly conflict: { memory: MemoryRow; detail: string }) {
+    super(`Contradicts active memory ${conflict.memory.id}: ${conflict.detail}`);
+    this.name = "MemoryContradictionError";
+  }
+}
+
+const CONTRADICTION_SCAN_BATCH = 250;
 
 /**
- * Checks active memories inside the exact same store and channel visibility for a contradiction with the
- * candidate. Returns the newest conflicting active memory, or null when none conflicts.
+ * Checks ALL active memories inside the exact same store and channel visibility for a contradiction with the
+ * candidate, paginating in batches across the full store (up to `MEMORY_STORE_MAX_ITEMS`). Returns the newest
+ * conflicting active memory, or null when none conflicts.
  */
 export async function findConflictingMemory(
-  db: Db,
+  db: Db | Tx,
   target: ContradictionTarget,
   at: Date,
 ): Promise<{ memory: MemoryRow; detail: string } | null> {
@@ -347,24 +389,39 @@ export async function findConflictingMemory(
           )
         : and(eq(memories.workspaceId, target.workspaceId), eq(memories.scope, "workspace"));
 
-  const rows = await db
-    .select()
-    .from(memories)
-    .where(
-      and(
-        storeFilter,
-        exactChannelSql(target.channelId),
-        activeAtSql(at),
-        target.excludeId ? ne(memories.id, target.excludeId) : undefined,
-        target.replaces ? ne(memories.id, target.replaces) : undefined,
-      ),
-    )
-    .orderBy(desc(memories.updatedAt), desc(memories.id))
-    .limit(CONTRADICTION_SCAN_LIMIT);
+  let cursor: { updatedAt: Date; id: string } | null = null;
+  const maxBatches = Math.ceil(MEMORY_STORE_MAX_ITEMS / CONTRADICTION_SCAN_BATCH) + 1;
+  for (let batch = 0; batch < maxBatches; batch++) {
+    const cursorFilter: SQL | undefined = cursor
+      ? or(
+          lt(memories.updatedAt, cursor.updatedAt),
+          and(eq(memories.updatedAt, cursor.updatedAt), lt(memories.id, cursor.id)),
+        )
+      : undefined;
+    const rows: MemoryRow[] = await db
+      .select()
+      .from(memories)
+      .where(
+        and(
+          storeFilter,
+          exactChannelSql(target.channelId),
+          activeAtSql(at),
+          target.excludeId ? ne(memories.id, target.excludeId) : undefined,
+          target.replaces ? ne(memories.id, target.replaces) : undefined,
+          cursorFilter,
+        ),
+      )
+      .orderBy(desc(memories.updatedAt), desc(memories.id))
+      .limit(CONTRADICTION_SCAN_BATCH);
 
-  for (const existing of rows) {
-    const match = detectMemoryContradiction(existing, target);
-    if (match.contradicts) return { memory: existing, detail: match.detail };
+    for (const existing of rows) {
+      const match = detectMemoryContradiction(existing, target);
+      if (match.contradicts) return { memory: existing, detail: match.detail };
+    }
+    if (rows.length < CONTRADICTION_SCAN_BATCH) break;
+    const last = rows[rows.length - 1];
+    if (!last) break;
+    cursor = { updatedAt: last.updatedAt, id: last.id };
   }
   return null;
 }
@@ -446,9 +503,12 @@ export async function createMemory(
   db: Db,
   at: Date,
   values: NewMemory,
-  meta: VersionMeta,
+  meta: VersionMeta & { checkContradiction?: boolean },
 ): Promise<MemoryRow> {
   if (utf8Bytes(values.text) > MEMORY_ITEM_MAX_BYTES) throw memoryTooBig();
+  if (values.validFrom && values.validUntil && values.validUntil.getTime() <= values.validFrom.getTime()) {
+    throw badRequest("validUntil must be after validFrom", { field: "validUntil" });
+  }
   const store = storeOf({
     scope: values.scope ?? "agent",
     workspaceId: values.workspaceId,
@@ -460,6 +520,27 @@ export async function createMemory(
       // An archived agent's store is read-only: a lesson, a remembered fact or an undo don't land in it.
       if (store.scope === "agent") await lockActiveAgent(tx, store.agentId);
       await ensureRoom(tx, store, at);
+      // Re-run contradiction detection under the store advisory lock so two concurrent conflicting creates
+      // cannot both commit as active without queuing a contradiction review.
+      if (meta.checkContradiction) {
+        const conflictFound = await findConflictingMemory(
+          tx,
+          {
+            workspaceId: values.workspaceId,
+            scope: values.scope ?? "agent",
+            agentId: values.agentId ?? null,
+            ownerUserId: values.ownerUserId ?? null,
+            channelId: values.channelId ?? null,
+            text: values.text,
+            about: values.about ?? null,
+            path: values.path ?? null,
+            kind: values.kind ?? "fact",
+            replaces: values.replaces ?? null,
+          },
+          at,
+        );
+        if (conflictFound) throw new MemoryContradictionError(conflictFound);
+      }
       // If a past-validUntil named item still has archived=false, retire it before inserting at the same path
       // so the rolling-upgrade-safe partial unique index (`archived = false`) never collides with expired rows.
       if (values.path) {
@@ -538,24 +619,74 @@ export async function changeMemory(
     expectedPath?: string | null;
     /** Only the right store (the agent's tool doesn't change an item of another store). */
     store?: Store;
+    /** Re-check contradictions under the store advisory lock before committing text changes. */
+    checkContradiction?: boolean;
   },
 ): Promise<MemoryRow> {
   if (change.text !== undefined && utf8Bytes(change.text) > MEMORY_ITEM_MAX_BYTES) throw memoryTooBig();
   try {
     return await db.transaction(async (tx) => {
+      // Keep the same lock order as `createMemory` and `applyConsolidation` (agent -> store advisory lock -> row)
+      // when checking contradictions inside the transaction.
+      if (meta.checkContradiction && meta.store) {
+        if (meta.store.scope === "agent") await lockActiveAgent(tx, meta.store.agentId);
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${storeKey(meta.store)}))`);
+      }
       const [row] = await tx
         .select()
         .from(memories)
         .where(and(eq(memories.id, id), meta.store ? storeWhere(meta.store) : undefined))
         .for("update");
       if (!row) throw notFound("Memory not found");
-      if (row.scope === "agent" && row.agentId) await lockActiveAgent(tx, row.agentId);
+      if (row.scope === "agent" && row.agentId && !(meta.checkContradiction && meta.store)) {
+        await lockActiveAgent(tx, row.agentId);
+      }
       if (meta.expectedSha256 !== undefined && contentSha256(row.text) !== meta.expectedSha256)
         throw memoryChanged();
       if (meta.expectArchived !== undefined && row.archived !== meta.expectArchived) throw memoryChanged();
       if (meta.expectedPath !== undefined && row.path !== meta.expectedPath) throw memoryChanged();
+      const effectiveChange: MemoryChange = { ...change };
+      if (effectiveChange.archived === false) {
+        if (row.supersededBy !== null) {
+          throw conflict("memory.superseded", "This memory was superseded and cannot be restored");
+        }
+        // Restoring a deleted or expired note clears its past `validUntil` so it becomes active again.
+        if (
+          effectiveChange.validUntil === undefined &&
+          row.validUntil !== null &&
+          row.validUntil.getTime() <= at.getTime()
+        ) {
+          effectiveChange.validUntil = null;
+        }
+      }
+      const nextValidFrom =
+        effectiveChange.validFrom !== undefined ? effectiveChange.validFrom : row.validFrom;
+      const nextValidUntil =
+        effectiveChange.validUntil !== undefined ? effectiveChange.validUntil : row.validUntil;
+      if (nextValidFrom && nextValidUntil && nextValidUntil.getTime() <= nextValidFrom.getTime()) {
+        throw badRequest("validUntil must be after validFrom", { field: "validUntil" });
+      }
       // Coming back from the archive (unarchive, restore, redo) also takes a place in the store.
-      if (row.archived && change.archived === false) await ensureRoom(tx, storeOf(row), at);
+      if (row.archived && effectiveChange.archived === false) await ensureRoom(tx, storeOf(row), at);
+      if (meta.checkContradiction && effectiveChange.text !== undefined) {
+        const conflictFound = await findConflictingMemory(
+          tx,
+          {
+            workspaceId: row.workspaceId,
+            scope: row.scope,
+            agentId: row.agentId,
+            ownerUserId: row.ownerUserId,
+            channelId: row.channelId,
+            text: effectiveChange.text,
+            about: row.about,
+            path: effectiveChange.path !== undefined ? effectiveChange.path : row.path,
+            kind: row.kind,
+            excludeId: row.id,
+          },
+          at,
+        );
+        if (conflictFound) throw new MemoryContradictionError(conflictFound);
+      }
       const [last] = await tx
         .select({ seq: max(memoryVersions.seq) })
         .from(memoryVersions)
@@ -567,7 +698,7 @@ export async function changeMemory(
       }
       const [next] = await tx
         .update(memories)
-        .set({ ...change, updatedAt: at })
+        .set({ ...effectiveChange, updatedAt: at })
         .where(eq(memories.id, row.id))
         .returning();
       if (!next) throw notFound("Memory not found");
@@ -576,7 +707,8 @@ export async function changeMemory(
         next.text !== row.text ||
         next.path !== row.path ||
         next.archived !== row.archived ||
-        meta.op === "restore";
+        meta.op === "restore" ||
+        (meta.op === "unarchive" && next.validUntil?.getTime() !== row.validUntil?.getTime());
       if (content) await insertVersion(tx, next, meta.op, meta, seq, at);
       return next;
     });
@@ -640,6 +772,7 @@ export async function supersedeMemory(
       .select({
         id: memories.id,
         archived: memories.archived,
+        validFrom: memories.validFrom,
         validUntil: memories.validUntil,
         supersededBy: memories.supersededBy,
         channelId: memories.channelId,
@@ -660,7 +793,7 @@ export async function supersedeMemory(
       tx,
       at,
       oldId,
-      { archived: true, validUntil: at },
+      { archived: true, ...archiveValidityPatch(existing, at) },
       {
         ...meta,
         op: "archive",

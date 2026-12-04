@@ -52,6 +52,14 @@
     },
     {
       "table": "memory_reviews",
+      "name": "conflicting_base_sha256",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memory_reviews",
       "name": "conflicting_memory_id",
       "type": "text",
       "notNull": false,
@@ -175,6 +183,12 @@
       "name": "memories_superseded_by_memories_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (superseded_by) REFERENCES memories(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "memories",
+      "name": "memories_valid_window_chk",
+      "type": "c",
+      "definition": "CHECK (((valid_until IS NULL) OR (valid_from IS NULL) OR (valid_until > valid_from)))"
     },
     {
       "table": "memory_reviews",

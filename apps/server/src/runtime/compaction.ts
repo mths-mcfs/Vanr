@@ -41,6 +41,8 @@ export type TokenCounter = (text: string) => number | Promise<number>;
 export interface CompactionEntry {
   message: ModelMessage;
   createdAt?: Date | string;
+  /** Originating channel message id when this entry came from a persisted message (used for deletion scrubbing). */
+  sourceMessageId?: string;
   /** True for mid-turn assistant frames (e.g. tool-search `pause`) that must never end a turn. */
   incompleteTurn?: boolean;
 }
@@ -478,6 +480,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       role: orig.message.role,
       content: orig.message.content,
       ...(createdAtIso ? { createdAt: createdAtIso } : {}),
+      ...(orig.sourceMessageId ? { sourceMessageId: orig.sourceMessageId } : {}),
       ...(orig.incompleteTurn ? { incompleteTurn: true } : {}),
       ...(archivedKinds.get(originIdx) === "pruned" ? { pruned: true } : {}),
     });

@@ -333,18 +333,134 @@ async function retractedQuotes(db: Db, rows: MessageRow[]): Promise<Set<string>>
   return new Set(found.map((r) => r.id));
 }
 
+const REMOVED_MESSAGE_TEXT = "[message removed]";
+
+function scrubNeedle(text: string, needle: string): { value: string; changed: boolean } {
+  if (!needle || !text.includes(needle)) return { value: text, changed: false };
+  return { value: text.split(needle).join(REMOVED_MESSAGE_TEXT), changed: true };
+}
+
+function scrubArchivedBlock(block: unknown, needle: string): { value: unknown; changed: boolean } {
+  if (typeof block === "string") return scrubNeedle(block, needle);
+  if (typeof block !== "object" || block === null) return { value: block, changed: false };
+  if (Array.isArray(block)) {
+    let changed = false;
+    const out = block.map((item) => {
+      const res = scrubArchivedBlock(item, needle);
+      if (res.changed) changed = true;
+      return res.value;
+    });
+    return changed ? { value: out, changed: true } : { value: block, changed: false };
+  }
+  const rec = block as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...rec };
+  for (const field of ["text", "content", "title"] as const) {
+    if (typeof rec[field] === "string") {
+      const res = scrubNeedle(rec[field], needle);
+      if (res.changed) {
+        next[field] = res.value;
+        changed = true;
+      }
+    }
+  }
+  if (Array.isArray(rec.texts)) {
+    const res = scrubArchivedBlock(rec.texts, needle);
+    if (res.changed) {
+      next.texts = res.value;
+      changed = true;
+    }
+  }
+  if (Array.isArray(rec.searchResults)) {
+    const res = scrubArchivedBlock(rec.searchResults, needle);
+    if (res.changed) {
+      next.searchResults = res.value;
+      changed = true;
+    }
+  }
+  return changed ? { value: next, changed: true } : { value: block, changed: false };
+}
+
 /**
- * Where a retracted or deleted post's text was copied, it goes in that change's commit: the excerpt of its notices
- * and the summary of the routine run it answered. Bringing the post back doesn't bring them back. Returns the
- * notices to send again.
+ * Where a retracted or deleted post's text was copied, it goes in that change's commit: the excerpt of its notices,
+ * the summary of the routine run it answered, and any lossless compaction archives containing it. Bringing the post
+ * back doesn't bring them back. Returns the notices to send again.
  */
-export async function forgetMessageText(q: Db | Tx, msg: { id: string; workspaceId: string }) {
+export async function forgetMessageText(
+  q: Db | Tx,
+  msg: { id: string; workspaceId: string; channelId?: string | null; body?: string | null },
+) {
   await q
     .update(schema.routineExecutions)
     .set({ summary: null })
     .where(eq(schema.routineExecutions.messageId, msg.id));
   // A run started from it summed it up in its title.
   await q.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
+  // Scrub matching entries in thread_compaction_archives (by sourceMessageId, plus body fallback for untagged
+  // entries/tool snippets) so deleted or retracted messages never leak via recall_compacted_history.
+  let channelId = msg.channelId ?? null;
+  let body = msg.body ?? null;
+  if (channelId === null || body === null) {
+    const [existing] = await q
+      .select({ channelId: messages.channelId, body: messages.body })
+      .from(messages)
+      .where(and(eq(messages.id, msg.id), eq(messages.workspaceId, msg.workspaceId)));
+    if (channelId === null) channelId = existing?.channelId ?? null;
+    if (body === null) body = existing?.body ?? null;
+  }
+  const needle = body?.trim() ?? "";
+  const archives = await q
+    .select({
+      id: schema.threadCompactionArchives.id,
+      summary: schema.threadCompactionArchives.summary,
+      entriesJson: schema.threadCompactionArchives.entriesJson,
+    })
+    .from(schema.threadCompactionArchives)
+    .where(
+      and(
+        eq(schema.threadCompactionArchives.workspaceId, msg.workspaceId),
+        channelId
+          ? or(
+              eq(schema.threadCompactionArchives.channelId, channelId),
+              eq(schema.threadCompactionArchives.sourceChannelId, channelId),
+            )
+          : undefined,
+      ),
+    );
+  for (const archive of archives) {
+    let dirty = false;
+    const nextEntries = archive.entriesJson.map((entry) => {
+      if (entry.sourceMessageId === msg.id) {
+        const alreadyScrubbed =
+          entry.content.length === 1 &&
+          typeof entry.content[0] === "object" &&
+          entry.content[0] !== null &&
+          (entry.content[0] as Record<string, unknown>).type === "text" &&
+          (entry.content[0] as Record<string, unknown>).text === REMOVED_MESSAGE_TEXT;
+        if (alreadyScrubbed) return entry;
+        dirty = true;
+        return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+      }
+      if (!entry.sourceMessageId && needle) {
+        const scrubbed = scrubArchivedBlock(entry.content, needle);
+        if (scrubbed.changed) {
+          dirty = true;
+          return { ...entry, content: scrubbed.value as unknown[] };
+        }
+      }
+      return entry;
+    });
+    const scrubbedSummary = needle
+      ? scrubNeedle(archive.summary, needle)
+      : { value: archive.summary, changed: false };
+    if (scrubbedSummary.changed) dirty = true;
+    if (dirty) {
+      await q
+        .update(schema.threadCompactionArchives)
+        .set({ entriesJson: nextEntries, summary: scrubbedSummary.value })
+        .where(eq(schema.threadCompactionArchives.id, archive.id));
+    }
+  }
   return q
     .update(schema.notifications)
     .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
@@ -992,7 +1108,16 @@ export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: Mes
     await tx.delete(emojiReactions).where(eq(emojiReactions.messageId, row.id));
     await tx.delete(pins).where(eq(pins.messageId, row.id));
     await unindex(tx, deps, { kind: "message", id: row.id });
-    return { updated, notices: await forgetMessageText(tx, updated) };
+    // Pass the pre-deletion body so untagged legacy archive entries / tool snippets are scrubbed too.
+    return {
+      updated,
+      notices: await forgetMessageText(tx, {
+        id: updated.id,
+        workspaceId: updated.workspaceId,
+        channelId: updated.channelId,
+        body: row.body,
+      }),
+    };
   });
   // Already deleted (a repeat after effects failed, or a delete that came first): the delete stays as it is, and
   // what comes after it runs again, so a repeat finishes what a failure left undone.

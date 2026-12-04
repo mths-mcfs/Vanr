@@ -82,14 +82,18 @@ test("hash and numbered lines in the memory tool format", () => {
 });
 
 describe("normalization and contradiction detection", () => {
-  test("normalizes text and subjects consistently", () => {
+  test("normalizes text and subjects consistently, including residual spaces", () => {
     expect(normalizeMemoryText("  The office opens at 9.  ")).toBe("the office opens at 9");
     expect(normalizeMemoryText("THE   OFFICE OPENS AT 9!")).toBe("the office opens at 9");
+    expect(normalizeMemoryText("Fact .")).toBe("fact");
+    expect(normalizeMemoryText("Fact . !  ")).toBe("fact");
     expect(normalizeMemorySubject("  @Acme  ")).toBe("acme");
+    expect(normalizeMemorySubject("@ Acme")).toBe("acme");
+    expect(normalizeMemorySubject("#  billing  ")).toBe("billing");
     expect(normalizeMemorySubject("   ")).toBeNull();
   });
 
-  test("flags conflicting values and opposing polarity on the same subject or predicate", () => {
+  test("flags incompatible single-valued replacements, opposing polarity, and explicit replacement markers", () => {
     expect(
       detectMemoryContradiction(
         { about: "office", text: "Office opens at 9am." },
@@ -120,13 +124,55 @@ describe("normalization and contradiction detection", () => {
         { about: "cliente", text: "O cliente prefere telefone." },
       ).contradicts,
     ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: "Acme switched to Adyen for billing." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "A equipe usa Jira." },
+        { about: "acme", text: "A equipe mudou para Linear em vez de Jira." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "deploy", text: "Deploy window is Friday and Saturday." },
+        { about: "deploy", text: "Deploy window is only Friday." },
+      ).contradicts,
+    ).toBe(true);
   });
 
-  test("does not flag exact duplicates or orthogonal additive facts on the same subject", () => {
+  test("does not flag exact duplicates, compatible multi-valued facts, or additive extensions", () => {
     expect(
       detectMemoryContradiction(
         { about: "office", text: "Office opens at 9am." },
         { about: "office", text: "  office opens at 9am  " },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: "Acme uses Slack for support." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme supports Linux." },
+        { about: "acme", text: "Acme supports Linux and Windows." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Supported platforms: Linux." },
+        { about: "acme", text: "Supported platforms: Linux and Windows." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Slack for support." },
+        { about: "acme", text: "Acme switched to Adyen for billing." },
       ).contradicts,
     ).toBe(false);
     expect(

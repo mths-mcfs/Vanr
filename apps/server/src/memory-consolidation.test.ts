@@ -511,6 +511,52 @@ describe("applying", () => {
       code: "not_found",
     });
   });
+
+  test("merge caps superseded sources' validUntil at now and propagates earliest finite expiration to the merged replacement", async () => {
+    const agent = await newAgent("expiry_prop");
+    const applyAt = new Date("2026-12-10T12:00:00.000Z");
+    const pastExpiry = new Date("2026-12-01T00:00:00.000Z");
+    const futureSooner = new Date("2027-01-15T00:00:00.000Z");
+    const futureLater = new Date("2027-06-01T00:00:00.000Z");
+    const depsAtApply = { ...server.deps, now: () => applyAt };
+
+    const srcA = await remember(agent, "Promo code WINTER20 works on hoodies", { validUntil: futureLater });
+    const srcB = await remember(agent, "Promo code WINTER20 applies at checkout", {
+      validUntil: futureSooner,
+    });
+    const expiredDrop = await remember(agent, "Expired summer deal", { validUntil: pastExpiry });
+
+    const row = await readyConsolidation(
+      agent,
+      [srcA, srcB, expiredDrop],
+      [
+        item("merge", [srcA, srcB], "Promo code WINTER20 works on hoodies at checkout."),
+        item("drop", [expiredDrop], expiredDrop.text, "expired"),
+      ],
+    );
+    const applied = await applyConsolidation(depsAtApply, me, agent, row.id);
+    expect(applied.status).toBe("applied");
+
+    // Superseded active sources get validUntil = min(source.validUntil, applyAt) = applyAt.
+    const afterA = await memoryOf(srcA.id);
+    const afterB = await memoryOf(srcB.id);
+    expect(afterA.archived).toBe(true);
+    expect(afterA.validUntil?.toISOString()).toBe(applyAt.toISOString());
+    expect(afterB.archived).toBe(true);
+    expect(afterB.validUntil?.toISOString()).toBe(applyAt.toISOString());
+
+    // Already-expired dropped source preserves its original past expiration date.
+    const afterExpired = await memoryOf(expiredDrop.id);
+    expect(afterExpired.archived).toBe(true);
+    expect(afterExpired.validUntil?.toISOString()).toBe(pastExpiry.toISOString());
+
+    // Merged replacement inherits the earliest finite expiration (never silently dropped to NULL).
+    if (!afterA.supersededBy) throw new Error("expected supersededBy");
+    const merged = await memoryOf(afterA.supersededBy);
+    expect(merged.archived).toBe(false);
+    expect(merged.validFrom?.toISOString()).toBe(applyAt.toISOString());
+    expect(merged.validUntil?.toISOString()).toBe(futureSooner.toISOString());
+  });
 });
 
 describe("discarding and listing", () => {

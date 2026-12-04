@@ -192,7 +192,7 @@ function MemoryReviewQueue({
   const t = useMessages("agents");
   const reviews = useApiQuery(
     "listMemoryReviews",
-    { workspaceId, query: { agentId: agent.id } },
+    { workspaceId, query: { agentId: agent.id, includeWorkspace: true } },
     { refetchInterval: MEMORY_REFRESH_MS },
   );
   if (reviews.isPending) return null;
@@ -264,7 +264,12 @@ function ReviewCard({
     ? subject
       ? t("memory.review.contradictionTitle", { subject })
       : t("memory.review.contradictionTitlePlain")
-    : t("memory.review.untrustedTitle");
+    : review.op === "archive"
+      ? t("memory.review.archiveTitle")
+      : review.op === "rename"
+        ? t("memory.review.renameTitle")
+        : t("memory.review.untrustedTitle");
+  const isNonTextMutation = review.op === "archive" || review.op === "rename";
   const sourceReasons = review.reasons.filter((reason) => reason !== "contradiction");
   const actions = contradiction ? (
     <>
@@ -361,9 +366,15 @@ function ReviewCard({
       <Callout tone="decision" className="memory-review__card" title={title} actions={actions}>
         <div className="memory-review__meta">
           <Chip>{t(contradiction ? "memory.review.contradiction" : "memory.review.untrusted")}</Chip>
+          {isNonTextMutation && (
+            <Chip>{t(review.op === "archive" ? "memory.review.op.archive" : "memory.review.op.rename")}</Chip>
+          )}
           <Chip>{t(`memory.kind.${review.kind}`)}</Chip>
           {review.about !== null && <span>{t("memory.about", { about: review.about })}</span>}
           {review.path !== null && <code>{review.path}</code>}
+          {review.op === "rename" && review.newPath !== null && (
+            <span>{t("memory.review.renameTo", { newPath: review.newPath })}</span>
+          )}
           {review.origin.channel != null && review.origin.channel !== "" && (
             <span>{review.origin.channel}</span>
           )}
@@ -382,7 +393,9 @@ function ReviewCard({
           </div>
         ) : (
           <div className="memory-review__side">
-            <span className="memory-review__label">{t("memory.review.proposed")}</span>
+            <span className="memory-review__label">
+              {t(isNonTextMutation ? "memory.review.currentNote" : "memory.review.proposed")}
+            </span>
             <p className="memory-review__text">{review.text}</p>
           </div>
         )}
@@ -419,6 +432,8 @@ function Note({
   const args = { workspaceId, memoryId: memory.id };
   const when = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(memory.updatedAt));
   const label = memory.about ?? memory.text.slice(0, 40);
+  const superseded = memory.supersededBy != null;
+  const inactive = isInactive(memory);
   return (
     <li className="memory-note">
       {editing ? (
@@ -516,19 +531,19 @@ function Note({
             <Button
               variant="ghost"
               size="sm"
-              disabled={busy}
+              disabled={busy || superseded}
+              title={superseded ? t("error.memory.superseded") : undefined}
               onClick={() =>
                 archive.mutate(
-                  { ...args, body: { archived: !memory.archived } },
+                  { ...args, body: { archived: !inactive } },
                   {
-                    onSuccess: () =>
-                      outcome.done(t(memory.archived ? "memory.restored" : "memory.archivedDone")),
+                    onSuccess: () => outcome.done(t(inactive ? "memory.restored" : "memory.archivedDone")),
                     onError: outcome.failed,
                   },
                 )
               }
             >
-              {t(memory.archived ? "memory.restore" : "memory.archive")}
+              {t(inactive ? "memory.restore" : "memory.archive")}
             </Button>
             {memory.editorUserId !== null && (
               <Button
