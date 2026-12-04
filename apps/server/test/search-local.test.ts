@@ -173,12 +173,14 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const caio = await memberOf(server, workspaceId, "Caio", "caio@graph-rank.test");
 
       const savePage = async (opts: {
+        id?: string;
         slug: string;
         title: string;
         body: string;
         access?: { kind: "private"; principals: string[] } | null;
+        deletedAt?: Date | null;
       }) => {
-        const id = newId("kp");
+        const id = opts.id ?? newId("kp");
         await server.deps.db.insert(schema.knowledgePages).values({
           id,
           workspaceId,
@@ -186,6 +188,7 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           title: opts.title,
           body: opts.body,
           access: opts.access ?? null,
+          deletedAt: opts.deletedAt ?? null,
           updatedBy: { type: "person", id: ana.user.id },
         });
         await syncLinks(server.deps.db, { id, workspaceId, body: opts.body });
@@ -241,7 +244,7 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const anaBounded = await viewerWikiEdges(server.deps.db, { workspaceId, userId: ana.user.id }, 2);
       expect(anaBounded).toHaveLength(2);
 
-      // S4: unreadable target links ahead in source order MUST NOT consume scan budget and hide eligible edges.
+      // S4: unreadable target links ahead in source_id order MUST NOT consume scan budget and hide eligible edges.
       const secretTargetId = await savePage({
         slug: "aaa-secret-target",
         title: "AAA Secret Target",
@@ -249,9 +252,20 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         access: { kind: "private", principals: [`user:${ana.user.id}`] },
       });
       const zHubId = await savePage({ slug: "zzz-hub", title: "ZZZ Hub", body: "Readable hub." });
-      const zNoteId = await savePage({ slug: "zzz-note", title: "ZZZ Note", body: "Links to [[ZZZ Hub]]." });
-      const aSourceId = await savePage({ slug: "aaa-source", title: "AAA Source", body: "Readable source." });
-      // Insert 120 links from a readable source (sorted before zzz-note) to the unreadable target.
+      const zNoteId = await savePage({
+        id: "kp_zzzz_note",
+        slug: "zzz-note",
+        title: "ZZZ Note",
+        body: "Links to [[ZZZ Hub]].",
+      });
+      const aSourceId = await savePage({
+        id: "kp_0000_source",
+        slug: "aaa-source",
+        title: "AAA Source",
+        body: "Readable source.",
+      });
+      expect(aSourceId < zNoteId).toBe(true);
+      // Insert 120 links from a readable source (explicitly ordered before zNoteId) to the unreadable target.
       await server.deps.db.insert(schema.pageLinks).values(
         Array.from({ length: 120 }, (_, ordinal) => ({
           sourceId: aSourceId,
@@ -265,6 +279,48 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const caioFiltered = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id }, 10);
       expect(caioFiltered).toContainEqual({ from: zNoteId, to: zHubId });
       expect(caioFiltered.some((e) => e.to === secretTargetId)).toBe(false);
+
+      // Shadow re-resolution: soft-deleted readable target never hijacks edge, and duplicate shadow links
+      // never consume unique maxEdges slots before deduplication.
+      const deletedTargetId = await savePage({
+        slug: "shadow-deleted",
+        title: "Shadow Shared",
+        body: "Deleted page with readable ACL.",
+        deletedAt: new Date("2026-01-01T00:00:00Z"),
+      });
+      const liveShadowCId = await savePage({
+        slug: "shadow-live-c",
+        title: "Shadow Shared",
+        body: "Live readable replacement C.",
+      });
+      const liveShadowDId = await savePage({
+        slug: "shadow-live-d",
+        title: "Shadow Unique D",
+        body: "Live readable target D.",
+      });
+      await server.deps.db.insert(schema.pageLinks).values([
+        ...Array.from({ length: 70 }, (_, i) => ({
+          sourceId: aSourceId,
+          ordinal: 200 + i,
+          workspaceId,
+          targetId: deletedTargetId,
+          targetText: "Shadow Shared",
+          targetSlug: "shadow-shared",
+        })),
+        {
+          sourceId: aSourceId,
+          ordinal: 270,
+          workspaceId,
+          targetId: secretTargetId,
+          targetText: "Shadow Unique D",
+          targetSlug: "shadow-unique-d",
+        },
+      ]);
+      // Caio has 2 direct edges (page-note -> page-alpha, zNote -> zHub) + 2 unique shadow edges (aSource -> C, D).
+      const caioShadow = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id }, 4);
+      expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowCId });
+      expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowDId });
+      expect(caioShadow.some((e) => e.to === deletedTargetId)).toBe(false);
 
       // S7: live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
       const longWikiBody = [

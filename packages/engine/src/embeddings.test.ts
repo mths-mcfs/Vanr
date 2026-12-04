@@ -202,6 +202,27 @@ describe("localEmbedder and localReranker", () => {
     expect(res.tokens).toBe(96);
   });
 
+  test("S5: localEmbedder rejects when raw vector dimensions change between batches in the same call", async () => {
+    let call = 0;
+    const emb = localEmbedder({
+      url: "http://127.0.0.1:11434",
+      model: "tei-bge",
+      fetch: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { input: string[] };
+        const dims = ++call === 1 ? 4 : 8;
+        return Response.json({
+          data: body.input.map((_t, index) => ({
+            index,
+            embedding: [1, ...new Array<number>(dims - 1).fill(0)],
+          })),
+          usage: { total_tokens: body.input.length },
+        });
+      }) as typeof fetch,
+    });
+    const inputs = Array.from({ length: 40 }, (_, i) => `chunk-${i}`);
+    await expect(emb.embed(inputs, "document")).rejects.toThrow("inconsistent vector dimensions");
+  });
+
   test("S1: loopbackFetch sets proxy: false so HTTP_PROXY never intercepts local embedder or reranker", async () => {
     let proxyHits = 0;
     let providerEmbedHits = 0;

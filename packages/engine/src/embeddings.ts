@@ -296,12 +296,16 @@ const OpenAiEmbedResponse = z.object({
     .optional(),
 });
 
-function parseLocalEmbed(json: unknown, texts: number): EmbedResult {
+function parseLocalEmbed(
+  json: unknown,
+  texts: number,
+  expectedDims: number | null,
+): EmbedResult & { dims: number } {
   const body = OpenAiEmbedResponse.safeParse(json);
   if (!body.success) throw new Error("local embedder: unexpected response");
   if (body.data.data.length !== texts) throw new Error("local embedder: vectors do not match the texts");
   const vectors: number[][] = new Array(texts);
-  let dims: number | null = null;
+  let dims: number | null = expectedDims;
   for (let i = 0; i < body.data.data.length; i++) {
     const item = body.data.data[i] as (typeof body.data.data)[number];
     const idx = item.index ?? i;
@@ -314,6 +318,7 @@ function parseLocalEmbed(json: unknown, texts: number): EmbedResult {
   return {
     vectors,
     tokens: body.data.usage?.total_tokens ?? body.data.usage?.prompt_tokens ?? 0,
+    dims: dims ?? 0,
   };
 }
 
@@ -342,6 +347,7 @@ export function localEmbedder(opts: {
       if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
       const vectors: number[][] = [];
       let tokens = 0;
+      let expectedDims: number | null = null;
       for (let offset = 0; offset < texts.length; offset += LOCAL_EMBED_BATCH_MAX) {
         const slice = texts.slice(offset, offset + LOCAL_EMBED_BATCH_MAX);
         const res = await loopbackFetch(
@@ -356,7 +362,8 @@ export function localEmbedder(opts: {
           "local embedder",
         );
         if (!res.ok) throw new Error(`local embedder ${res.status}: ${(await res.text()).slice(0, 200)}`);
-        const part = parseLocalEmbed(await res.json(), slice.length);
+        const part = parseLocalEmbed(await res.json(), slice.length, expectedDims);
+        expectedDims = part.dims;
         vectors.push(...part.vectors);
         tokens += part.tokens;
       }

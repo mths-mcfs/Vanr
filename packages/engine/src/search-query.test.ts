@@ -221,4 +221,17 @@ describe("smart Markdown and code chunking", () => {
     }
     expect(chunks.some((c) => c.text.includes("TAIL_MARKER_650"))).toBe(true);
   });
+
+  test("preserves pending headings omitted by an oversized code block breadcrumb while eliding fully represented ones", () => {
+    const md = `# UNINDEXED_TOPIC\n\n# API\n\n\`\`\`ts\n${"x".repeat(3100)}\n\`\`\``;
+    const chunks = chunkText([{ text: md }]);
+    expect(chunks.some((c) => c.text.includes("UNINDEXED_TOPIC"))).toBe(true);
+    expect(chunks.some((c) => c.text.includes("# API"))).toBe(true);
+    for (const c of chunks) expect(c.text.length).toBeLessThanOrEqual(3000);
+
+    // Single heading represented by the code breadcrumb still avoids emitting a heading-only chunk.
+    const single = chunkText([{ text: `# API\n\n\`\`\`ts\n${"x".repeat(3100)}\n\`\`\`` }]);
+    expect(single.some((c) => c.text.trim() === "# API")).toBe(false);
+    expect(single.every((c) => c.text.startsWith("# API\n\n"))).toBe(true);
+  });
 });

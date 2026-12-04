@@ -543,15 +543,18 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
     const blocks = parseBlocks(text);
     let current = "";
     let currentIsHeadingOnly = false;
+    let pendingHeadings: string[] = [];
     const flush = () => {
       if (current.trim()) emit(current);
       current = "";
       currentIsHeadingOnly = false;
+      pendingHeadings = [];
     };
 
     const startChunk = (prefix: string, body: string) => {
       current = prefix ? `${prefix}\n\n${body}` : body;
       currentIsHeadingOnly = false;
+      pendingHeadings = [];
     };
 
     for (const block of blocks) {
@@ -562,14 +565,17 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         if (current && current.length + 2 + block.text.length > cap) {
           flush();
         }
+        const headingTitle = block.headings.at(-1) ?? "";
         if (current) {
           current = `${current}\n\n${block.text}`;
+          if (currentIsHeadingOnly) pendingHeadings.push(headingTitle);
           continue;
         }
         const { prefix: ancestorPrefix, budget: headingBudget } = fitPrefix(block.ancestors, cap, 1, minBody);
         if (block.text.length <= headingBudget) {
           current = ancestorPrefix ? `${ancestorPrefix}\n${block.text}` : block.text;
           currentIsHeadingOnly = true;
+          pendingHeadings = [headingTitle];
           continue;
         }
         for (const piece of splitProse(block.text, headingBudget)) {
@@ -589,6 +595,7 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
           else {
             current = `${current}\n\n${block.text}`;
             currentIsHeadingOnly = false;
+            pendingHeadings = [];
           }
           continue;
         }
@@ -601,10 +608,21 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         // Oversized code block (> cap): split on function/blank-line boundaries with balanced fences.
         const withPrefix = splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget);
         if (withPrefix) {
-          // If current only holds this section's heading(s) and prefix already carries them, avoid a heading-only chunk.
-          if (currentIsHeadingOnly && prefix) {
+          // Only discard pending heading-only text when `prefix` preserves every pending heading untruncated.
+          const represented =
+            prefix && prefix === `# ${block.headings.join(" > ")}`
+              ? block.headings
+              : prefix && prefix === `# ${block.headings.at(-1) ?? ""}`
+                ? [block.headings.at(-1) ?? ""]
+                : [];
+          if (
+            currentIsHeadingOnly &&
+            pendingHeadings.length > 0 &&
+            pendingHeadings.every((h) => represented.includes(h))
+          ) {
             current = "";
             currentIsHeadingOnly = false;
+            pendingHeadings = [];
           } else {
             flush();
           }
@@ -641,6 +659,7 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         if (current.length + 2 + block.text.length <= cap) {
           current = `${current}\n\n${block.text}`;
           currentIsHeadingOnly = false;
+          pendingHeadings = [];
           continue;
         }
         if (!currentIsHeadingOnly || cap - current.length - 2 < minBody) {
@@ -661,6 +680,7 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         if (piece) emit(`${current}\n\n${piece}`);
         current = "";
         currentIsHeadingOnly = false;
+        pendingHeadings = [];
         if (end >= block.text.length) continue;
         at = proseNextAt(block.text, 0, end, firstBudget);
       } else {

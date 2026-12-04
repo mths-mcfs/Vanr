@@ -26,6 +26,7 @@ import {
   textFacets,
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
+import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
@@ -33,7 +34,6 @@ import type { AppDeps } from "./context";
 import { contentOf } from "./drive";
 import { log } from "./logger";
 import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
-import { type StoredLink, targetsFor } from "./wiki-links";
 
 const {
   channels,
@@ -141,6 +141,79 @@ export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker 
 }
 
 const MAX_GRAPH_EDGES = 10_000;
+const MAX_SHADOW_SCAN = 50_000;
+
+/**
+ * Resolves shadow links among live (`deletedAt IS NULL`) readable pages only: prefers the stored
+ * `targetId` iff that page is both alive and readable to `viewer`, otherwise resolves `targetText`.
+ */
+async function resolveShadowTargets(
+  db: Db,
+  viewer: WikiViewer,
+  links: readonly { targetId: string | null; targetText: string }[],
+): Promise<(string | null)[]> {
+  const stored = [...new Set(links.flatMap((l) => (l.targetId ? [l.targetId] : [])))];
+  const liveReadable = new Set(
+    stored.length
+      ? (
+          await db
+            .select({ id: knowledgePages.id })
+            .from(knowledgePages)
+            .where(
+              and(
+                eq(knowledgePages.workspaceId, viewer.workspaceId),
+                isNull(knowledgePages.deletedAt),
+                inArray(knowledgePages.id, stored),
+                readablePagesSql(viewer),
+              ),
+            )
+        ).map((r) => r.id)
+      : [],
+  );
+  const texts = [
+    ...new Set(links.filter((l) => l.targetId && !liveReadable.has(l.targetId)).map((l) => l.targetText)),
+  ];
+  if (!texts.length)
+    return links.map((l) => (l.targetId && liveReadable.has(l.targetId) ? l.targetId : null));
+  const names = [...new Set(texts.map((t) => stripMd(t).toLowerCase()))];
+  const titles = [
+    ...new Set(
+      names.flatMap((n) => [
+        n,
+        ...[...n.matchAll(/\//g)].flatMap((m) =>
+          n.length - (m.index ?? 0) - 1 <= 300 ? [n.slice((m.index ?? 0) + 1)] : [],
+        ),
+      ]),
+    ),
+  ];
+  const slugs = [...new Set([...names, ...texts.map((t) => slugify(stripMd(t)))])];
+  const pages = await db
+    .select({
+      id: knowledgePages.id,
+      slug: knowledgePages.slug,
+      title: knowledgePages.title,
+      folder: knowledgePages.folder,
+      aliases: knowledgePages.aliases,
+      restricted: sql<boolean>`${knowledgePages.access} is not null`,
+    })
+    .from(knowledgePages)
+    .where(
+      and(
+        eq(knowledgePages.workspaceId, viewer.workspaceId),
+        isNull(knowledgePages.deletedAt),
+        readablePagesSql(viewer),
+        sql`(
+          lower(${knowledgePages.title}) in ${titles}
+          or ${knowledgePages.slug} in ${slugs}
+          or exists (select 1 from jsonb_array_elements_text(${knowledgePages.aliases}) a where lower(a) in ${titles})
+        )`,
+      ),
+    );
+  return links.map((l) => {
+    if (!l.targetId || liveReadable.has(l.targetId)) return l.targetId;
+    return resolveTarget(l.targetText, pages)?.id ?? null;
+  });
+}
 
 /**
  * Viewer-scoped wiki link edges as page IDs for PageRank. Filters BOTH source and target pages
@@ -186,60 +259,74 @@ export async function viewerWikiEdges(
     seen.add(key);
     edges.push({ from, to });
   }
-  const remaining = maxEdges - edges.length;
-  if (remaining <= 0) return edges;
+  if (edges.length >= maxEdges) return edges;
 
-  // Shadow re-resolution: links whose stored targetId is unreadable to this viewer but whose target text
-  // matches a readable page's slug, title, or alias (filtered in SQL before LIMIT).
-  const shadowRows = rowsOf(
-    await db.execute(sql`
-      with readable_pages as (
-        select ${knowledgePages.id} as id,
-          ${knowledgePages.slug} as slug,
-          lower(${knowledgePages.title}) as title_l,
-          ${knowledgePages.aliases} as aliases
-        from ${knowledgePages}
-        where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
-          and ${knowledgePages.deletedAt} is null
-          and ${readablePagesSql(wikiViewer)}
-      )
-      select pl.source_id, pl.ordinal, pl.target_id, pl.target_text
-      from ${pageLinks} pl
-      join readable_pages src on src.id = pl.source_id
-      where pl.workspace_id = ${viewer.workspaceId}
-        and pl.target_id is not null
-        and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
-        and exists (
-          select 1 from readable_pages cand
-          where cand.id <> pl.source_id
-            and (
-              cand.slug = pl.target_slug
-              or cand.title_l = lower(trim(pl.target_text))
-              or exists (
-                select 1 from jsonb_array_elements_text(cand.aliases) a
-                where lower(a) = lower(trim(pl.target_text))
-              )
-            )
+  // Shadow re-resolution: paginate candidate links whose stored targetId is unreadable or soft-deleted
+  // using a keyset cursor and bounded scan cap so duplicate resolved (source, target) pairs never
+  // consume unique edge budget before `seen` deduplication.
+  const maxScan = Math.min(Math.max(maxEdges * 8, 256), MAX_SHADOW_SCAN);
+  let scanned = 0;
+  let cursor: { sourceId: string; ordinal: number } | null = null;
+  while (edges.length < maxEdges && scanned < maxScan) {
+    const pageLimit = Math.min(Math.max(maxEdges - edges.length, 64), maxScan - scanned);
+    const cursorSql = cursor
+      ? sql`and (pl.source_id > ${cursor.sourceId} or (pl.source_id = ${cursor.sourceId} and pl.ordinal > ${cursor.ordinal}))`
+      : sql``;
+    const shadowRows = rowsOf(
+      await db.execute(sql`
+        with readable_pages as (
+          select ${knowledgePages.id} as id,
+            ${knowledgePages.slug} as slug,
+            lower(${knowledgePages.title}) as title_l,
+            ${knowledgePages.aliases} as aliases
+          from ${knowledgePages}
+          where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
+            and ${knowledgePages.deletedAt} is null
+            and ${readablePagesSql(wikiViewer)}
         )
-      order by pl.source_id, pl.ordinal
-      limit ${remaining}`),
-  );
-  if (!shadowRows.length) return edges;
-  const links: StoredLink[] = shadowRows.map((r) => ({
-    sourceId: String(r.source_id),
-    ordinal: Number(r.ordinal),
-    targetId: r.target_id ? String(r.target_id) : null,
-    targetText: String(r.target_text),
-  }));
-  const resolved = await targetsFor(db, wikiViewer, links);
-  for (let i = 0; i < links.length && edges.length < maxEdges; i++) {
-    const from = links[i]?.sourceId;
-    const to = resolved[i];
-    if (!from || !to || from === to) continue;
-    const key = `${from}\n${to}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({ from, to });
+        select pl.source_id, pl.ordinal, pl.target_id, pl.target_text
+        from ${pageLinks} pl
+        join readable_pages src on src.id = pl.source_id
+        where pl.workspace_id = ${viewer.workspaceId}
+          and pl.target_id is not null
+          and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
+          and exists (
+            select 1 from readable_pages cand
+            where cand.id <> pl.source_id
+              and (
+                cand.slug = pl.target_slug
+                or cand.title_l = lower(trim(pl.target_text))
+                or exists (
+                  select 1 from jsonb_array_elements_text(cand.aliases) a
+                  where lower(a) = lower(trim(pl.target_text))
+                )
+              )
+          )
+          ${cursorSql}
+        order by pl.source_id, pl.ordinal
+        limit ${pageLimit}`),
+    );
+    if (!shadowRows.length) break;
+    scanned += shadowRows.length;
+    const last = shadowRows.at(-1);
+    cursor = { sourceId: String(last?.source_id), ordinal: Number(last?.ordinal) };
+    const links = shadowRows.map((r) => ({
+      sourceId: String(r.source_id),
+      ordinal: Number(r.ordinal),
+      targetId: r.target_id ? String(r.target_id) : null,
+      targetText: String(r.target_text),
+    }));
+    const resolved = await resolveShadowTargets(db, wikiViewer, links);
+    for (let i = 0; i < links.length && edges.length < maxEdges; i++) {
+      const from = links[i]?.sourceId;
+      const to = resolved[i];
+      if (!from || !to || from === to) continue;
+      const key = `${from}\n${to}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ from, to });
+    }
+    if (shadowRows.length < pageLimit) break;
   }
   return edges;
 }

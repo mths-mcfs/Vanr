@@ -529,6 +529,7 @@ export class PgSearchIndex implements SearchIndex {
               toQueue.map((id) => sql`${id}`),
               sql`, `,
             )}) and embed_state <> 'working'
+              and not (embed_state = 'done' and embedding_model is not null and embedding_model = ${activeKey} and embedding is not null)
             returning id`),
         );
         updated += res.length;
