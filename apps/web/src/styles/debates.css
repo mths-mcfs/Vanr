@@ -1016,4 +1016,14 @@
   .debate-page > .debate-graph {
     max-width: none;
   }
+
+  .debate-page__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-5);
+  }
+
+  .debate-page__list[hidden] {
+    display: none;
+  }
 }

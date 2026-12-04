@@ -8,6 +8,7 @@ import { lazy, Suspense, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { useChannelSubscription } from "../../../realtime/react.tsx";
 import { PartLoading } from "../parts.tsx";
 import { AssignmentPanel } from "./Panel.tsx";
 
@@ -29,6 +30,7 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
   const shell = useMessages("shell");
   const [view, setView] = useState<"list" | "graph">("list");
   const assignment = useApiQuery("getAssignment", { workspaceId, assignmentId });
+  useChannelSubscription(assignment.data?.channelId);
   useDocumentTitle(assignment.data?.title ?? shell("route.assignment"));
   const back = (
     <AppLink className="app-link work-issue__back" route="assignments" params={{ workspaceId }}>

@@ -8,6 +8,7 @@ import { buildCanvasGraph } from "./CanvasView.tsx";
 import {
   type CanvasWorkspaceResources,
   canvasColorToTone,
+  missingCanvasAttachmentFileIds,
   normalizeCanvasFilePath,
   parseCanvas,
   resolveCanvasFileNode,
@@ -168,6 +169,75 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
     // Restricted or missing wiki note -> unavailable!
     expect(resolveCanvasFileNode("HR/Layoffs 2026.md", res)).toEqual({ status: "unavailable" });
   });
+
+  test("directory-qualified paths require a full-path match and unqualified basename fallback requires uniqueness", () => {
+    const res = sampleResources();
+    // Different directory with same basename MUST NOT fall back to assets/diagram.png!
+    expect(resolveCanvasFileNode("other-folder/diagram.png", res)).toEqual({ status: "unavailable" });
+    // Unqualified basename matches when unique.
+    expect(resolveCanvasFileNode("diagram.png", res)).toEqual({
+      status: "file",
+      fileId: "fil_allowed",
+      title: "diagram.png",
+    });
+    // Ambiguous unqualified basename across two accessible attachments -> unavailable!
+    const withDup: CanvasWorkspaceResources = {
+      ...res,
+      attachments: [
+        ...res.attachments,
+        { path: "archive/diagram.png", fileId: "fil_dup", contentType: "image/png" },
+      ],
+      files: [
+        ...res.files,
+        {
+          id: "fil_dup",
+          channelId: null,
+          createdAt: "2026-11-10T00:00:00Z",
+          createdBy: { id: "usr_ana", type: "person" },
+          deletable: true,
+          kind: "file",
+          threadId: null,
+          title: "diagram.png",
+          updatedAt: "2026-11-10T00:00:00Z",
+          updatedBy: { id: "usr_ana", type: "person" },
+          version: 1,
+        },
+      ],
+    };
+    expect(resolveCanvasFileNode("diagram.png", withDup)).toEqual({ status: "unavailable" });
+    // Full path still disambiguates cleanly!
+    expect(resolveCanvasFileNode("archive/diagram.png", withDup)).toEqual({
+      status: "file",
+      fileId: "fil_dup",
+      title: "diagram.png",
+    });
+  });
+
+  test("missingCanvasAttachmentFileIds finds referenced attachment IDs absent from listFiles", () => {
+    const parsed = parseCanvas(
+      JSON.stringify({
+        nodes: [
+          { id: "a", type: "file", file: "assets/diagram.png", x: 0, y: 0, width: 200, height: 100 },
+          {
+            id: "b",
+            type: "file",
+            file: "private/secret-roadmap.pdf",
+            x: 250,
+            y: 0,
+            width: 200,
+            height: 100,
+          },
+          { id: "c", type: "file", file: "wrong-dir/diagram.png", x: 500, y: 0, width: 200, height: 100 },
+        ],
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const res = sampleResources();
+    expect(missingCanvasAttachmentFileIds(parsed.canvas, res.attachments, new Set(["fil_allowed"]))).toEqual([
+      "fil_restricted",
+    ]);
+  });
 });
 
 describe("buildCanvasGraph: preserved layout & safe rendering", () => {
@@ -210,10 +280,17 @@ describe("buildCanvasGraph: preserved layout & safe rendering", () => {
           id: "e1",
           fromNode: "t1",
           fromSide: "right",
+          fromEnd: "arrow",
           toNode: "l_safe",
           toSide: "left",
+          toEnd: "none",
           label: "spec",
           color: "4",
+        },
+        {
+          id: "e2",
+          fromNode: "t1",
+          toNode: "f_ok",
         },
       ],
     });
@@ -226,6 +303,13 @@ describe("buildCanvasGraph: preserved layout & safe rendering", () => {
       resources: sampleResources(),
       labels: LABELS,
     });
+
+    const e1 = graph.edges.find((e) => e.id === "e1");
+    expect(e1?.fromEnd).toBe("arrow");
+    expect(e1?.toEnd).toBe("none");
+    const e2 = graph.edges.find((e) => e.id === "e2");
+    expect(e2?.fromEnd).toBe("none");
+    expect(e2?.toEnd).toBe("arrow");
 
     const t1 = graph.nodes.find((n) => n.id === "t1");
     expect(t1?.position).toEqual({ x: 110, y: 220 });
@@ -302,5 +386,50 @@ describe("Drive attachment preview renders .canvas files with CanvasView", () =>
 
     await screen.findByRole("dialog", { name: "architecture.canvas" });
     expect(await screen.findByRole("region", { name: "Canvas preview: architecture.canvas" })).toBeDefined();
+  });
+
+  test("falls back to existing preview when a .canvas upload has no inline text", async () => {
+    const server = newServer();
+    server.files.files.push({
+      id: "fil_canvas_pdf",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "huge.canvas",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: "upload",
+          content: {
+            kind: "file",
+            name: "huge.canvas",
+            size: 5_000_000,
+            contentType: "application/pdf",
+            detectedType: "application/pdf",
+            text: null,
+            hasPreview: true,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_canvas_pdf",
+      signedInAs: "usr_ana",
+      server,
+    });
+
+    await screen.findByRole("dialog", { name: "huge.canvas" });
+    expect(server.calls.some((call) => call.method === "getFileBlob")).toBe(true);
   });
 });

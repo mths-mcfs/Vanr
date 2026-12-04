@@ -125,9 +125,11 @@ function Uploaded({
   const { locale } = useLocale();
   const type = content.detectedType ?? "";
   const isCanvas = CANVAS_EXT.test(content.name) || CANVAS_EXT.test(detail.title);
+  const canvasText = isCanvas ? content.text : null;
+  const canRenderCanvas = canvasText !== null;
   const media =
-    !isCanvas && (IMAGE.test(type) || type === "application/pdf" || /^(audio|video)\//.test(type));
-  const showsPreview = !isCanvas && !media && content.hasPreview;
+    !canRenderCanvas && (IMAGE.test(type) || type === "application/pdf" || /^(audio|video)\//.test(type));
+  const showsPreview = !canRenderCanvas && !media && content.hasPreview;
   // Only the views that show the bytes read them: plain text, pages and metadata need none.
   const { url, failed, retry } = useBlobUrl(
     {
@@ -143,10 +145,10 @@ function Uploaded({
   );
   const atPage = page === undefined ? "" : `#page=${page}`;
   let view: React.ReactNode;
-  if (isCanvas && content.text !== null) {
+  if (canvasText !== null) {
     view = (
       <Suspense fallback={<ScreenLoading />}>
-        <CanvasView workspaceId={workspaceId} raw={content.text} title={detail.title} />
+        <CanvasView workspaceId={workspaceId} raw={canvasText} title={detail.title} />
       </Suspense>
     );
   } else if (media || showsPreview) {

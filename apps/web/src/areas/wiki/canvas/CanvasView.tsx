@@ -2,7 +2,9 @@
 // Preserves exact saved x/y/width/height coordinates, sanitizes links to http(s): only, resolves
 // file nodes strictly under viewer-accessible workspace resources, and renders missing/inaccessible
 // files with a neutral placeholder that never leaks restricted titles.
-import { useApiQuery } from "@vanr/client/react";
+import { useQueries } from "@tanstack/react-query";
+import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
+import type { File as DriveFile } from "@vanr/contract";
 import { Callout } from "@vanr/ui";
 import { useMemo } from "react";
 import { useGo } from "../../../app/navigation.tsx";
@@ -12,6 +14,7 @@ import {
   type CanvasDocument,
   type CanvasWorkspaceResources,
   canvasColorToTone,
+  missingCanvasAttachmentFileIds,
   parseCanvas,
   resolveCanvasFileNode,
   sanitizeCanvasUrl,
@@ -174,6 +177,8 @@ export function buildCanvasGraph(input: {
     target: edge.toNode,
     ...(edge.fromSide !== undefined && { sourceSide: edge.fromSide }),
     ...(edge.toSide !== undefined && { targetSide: edge.toSide }),
+    fromEnd: edge.fromEnd ?? "none",
+    toEnd: edge.toEnd ?? "arrow",
     ...(edge.label !== undefined && edge.label !== "" && { label: edge.label }),
     tone: canvasColorToTone(edge.color),
   }));
@@ -192,11 +197,43 @@ export default function CanvasView({
 }) {
   const t = useMessages("work");
   const go = useGo();
+  const client = useVanrClient();
   const parsed = useMemo(() => parseCanvas(raw), [raw]);
 
   const pages = useApiQuery("listWikiPages", { workspaceId }, { enabled: parsed.ok });
   const attachments = useApiQuery("listWikiAttachments", { workspaceId }, { enabled: parsed.ok });
   const files = useApiQuery("listFiles", { workspaceId }, { enabled: parsed.ok });
+
+  // When listFiles (capped at 500 items) omits an attachment referenced by this canvas, verify
+  // viewer access per referenced fileId via authorized getFile (403/404 stays unavailable).
+  const missingIds = useMemo(() => {
+    if (!parsed.ok || files.data === undefined || attachments.data === undefined) return [];
+    const knownIds = new Set(files.data.map((file) => file.id));
+    return missingCanvasAttachmentFileIds(parsed.canvas, attachments.data, knownIds);
+  }, [parsed, files.data, attachments.data]);
+
+  const extraFiles = useQueries({
+    queries: missingIds.map((fileId) => ({
+      queryKey: queryKey(client, "getFile", { workspaceId, fileId }),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        client.api.getFile({ workspaceId, fileId }, { signal }),
+      retry: false,
+      staleTime: 60_000,
+    })),
+    combine: (results) => results.flatMap((result) => (result.data !== undefined ? [result.data] : [])),
+  });
+
+  const resolvedFiles = useMemo(() => {
+    const merged: DriveFile[] = [...(files.data ?? [])];
+    const seen = new Set(merged.map((file) => file.id));
+    for (const file of extraFiles) {
+      if (!seen.has(file.id)) {
+        seen.add(file.id);
+        merged.push(file);
+      }
+    }
+    return merged;
+  }, [files.data, extraFiles]);
 
   const graph = useMemo(() => {
     if (!parsed.ok) return null;
@@ -205,7 +242,7 @@ export default function CanvasView({
       resources: {
         pages: pages.data ?? [],
         attachments: attachments.data ?? [],
-        files: files.data ?? [],
+        files: resolvedFiles,
       },
       labels: {
         kindText: t("canvas.kind.text"),
@@ -222,7 +259,7 @@ export default function CanvasView({
       onOpenPage: (slug) => void go("wikiPage", { workspaceId, pageId: slug }),
       onOpenFile: (fileId) => void go("files", { workspaceId }, { search: { file: fileId } }),
     });
-  }, [parsed, pages.data, attachments.data, files.data, t, go, workspaceId]);
+  }, [parsed, pages.data, attachments.data, resolvedFiles, t, go, workspaceId]);
 
   if (!parsed.ok || graph === null) {
     return (

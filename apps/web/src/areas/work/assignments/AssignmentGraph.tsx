@@ -277,6 +277,21 @@ export default function AssignmentGraph({
   if (plan.isError && plan.data === undefined && assignment.plan.items.length === 0) {
     return <PartError title={t("asg.plan.failed")} error={plan.error} onRetry={() => void plan.refetch()} />;
   }
+  const waitingError =
+    (decisions.isError && decisions.data === undefined ? decisions.error : undefined) ??
+    (commands.isError && commands.data === undefined ? commands.error : undefined);
+  if (waitingError !== undefined) {
+    return (
+      <PartError
+        title={t("asg.waiting.failed")}
+        error={waitingError}
+        onRetry={() => {
+          if (decisions.isError) void decisions.refetch();
+          if (commands.isError) void commands.refetch();
+        }}
+      />
+    );
+  }
 
   return (
     <GraphCanvas

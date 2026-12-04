@@ -173,6 +173,25 @@ export type ResolvedCanvasFile =
   | { status: "file"; fileId: string; title: string }
   | { status: "unavailable" };
 
+/** Finds the attachment entry matching a normalized canvas file path (strict full path when `/` is present, unique basename otherwise). */
+function matchAttachment(
+  normalized: string,
+  attachments: readonly WikiAttachment[],
+  allowed?: ReadonlySet<string>,
+): WikiAttachment | undefined {
+  const lower = normalized.toLowerCase();
+  const eligible = allowed === undefined ? attachments : attachments.filter((att) => allowed.has(att.fileId));
+  const exact = eligible.find((att) => att.path.toLowerCase() === lower);
+  if (exact !== undefined) return exact;
+  // Only unqualified references (no directory segment) may fall back to a unique basename match.
+  if (normalized.includes("/")) return undefined;
+  const baseMatches = eligible.filter((att) => {
+    const attBase = (att.path.split("/").pop() ?? att.path).toLowerCase();
+    return attBase === lower;
+  });
+  return baseMatches.length === 1 ? baseMatches[0] : undefined;
+}
+
 /**
  * Resolves a JSON Canvas `file` node strictly against viewer-accessible workspace resources.
  * Missing or inaccessible targets resolve to `{ status: "unavailable" }` without leaking titles.
@@ -206,17 +225,8 @@ export function resolveCanvasFileNode(
 
   // 2. Check accessible Drive files (cross-checking wiki attachments against accessible listFiles).
   const accessibleFiles = new Map(resources.files.map((file) => [file.id, file]));
-  const lower = normalized.toLowerCase();
-  const baseName = (normalized.split("/").pop() ?? normalized).toLowerCase();
-
-  const attachmentMatch =
-    resources.attachments.find(
-      (att) => att.path.toLowerCase() === lower && accessibleFiles.has(att.fileId),
-    ) ??
-    resources.attachments.find((att) => {
-      const attBase = (att.path.split("/").pop() ?? att.path).toLowerCase();
-      return attBase === baseName && accessibleFiles.has(att.fileId);
-    });
+  const accessibleIds = new Set(accessibleFiles.keys());
+  const attachmentMatch = matchAttachment(normalized, resources.attachments, accessibleIds);
 
   if (attachmentMatch !== undefined) {
     const file = accessibleFiles.get(attachmentMatch.fileId);
@@ -225,13 +235,41 @@ export function resolveCanvasFileNode(
     }
   }
 
-  // 3. Direct title match against accessible Drive files (only if unique).
-  const directMatches = resources.files.filter((file) => file.title.toLowerCase() === baseName);
-  if (directMatches.length === 1 && directMatches[0] !== undefined) {
-    return { status: "file", fileId: directMatches[0].id, title: directMatches[0].title };
+  // 3. Direct title match against accessible Drive files (strictly for unqualified references with a unique match).
+  if (!normalized.includes("/")) {
+    const lower = normalized.toLowerCase();
+    const directMatches = resources.files.filter((file) => file.title.toLowerCase() === lower);
+    if (directMatches.length === 1 && directMatches[0] !== undefined) {
+      return { status: "file", fileId: directMatches[0].id, title: directMatches[0].title };
+    }
   }
 
   return { status: "unavailable" };
+}
+
+/**
+ * Returns unique attachment `fileId`s referenced by file nodes in `canvas` that were not present in
+ * `knownFileIds` (e.g. when `listFiles` truncated past 500 items), bounded to `limit` lookups.
+ */
+export function missingCanvasAttachmentFileIds(
+  canvas: CanvasDocument,
+  attachments: readonly WikiAttachment[],
+  knownFileIds: ReadonlySet<string>,
+  limit = 50,
+): string[] {
+  const missing: string[] = [];
+  const seen = new Set<string>();
+  for (const node of canvas.nodes) {
+    if (node.type !== "file") continue;
+    const normalized = normalizeCanvasFilePath(node.file);
+    if (normalized === null) continue;
+    const matched = matchAttachment(normalized, attachments);
+    if (matched === undefined || knownFileIds.has(matched.fileId) || seen.has(matched.fileId)) continue;
+    seen.add(matched.fileId);
+    missing.push(matched.fileId);
+    if (missing.length >= limit) break;
+  }
+  return missing;
 }
 
 /** Parses and validates raw JSON Canvas 1.0 text, ordering groups beneath cards and dropping dangling edges. */

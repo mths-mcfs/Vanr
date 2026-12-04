@@ -79,12 +79,18 @@ export interface GraphNodeInput {
   zIndex?: number;
 }
 
+export type GraphEdgeEnd = "none" | "arrow";
+
 export interface GraphEdgeInput {
   id: string;
   source: string;
   target: string;
   sourceSide?: GraphHandleSide;
   targetSide?: GraphHandleSide;
+  /** Optional start arrowhead ("none" by default, matching JSON Canvas 1.0). */
+  fromEnd?: GraphEdgeEnd;
+  /** Optional end arrowhead ("arrow" by default, matching JSON Canvas 1.0). */
+  toEnd?: GraphEdgeEnd;
   label?: string;
   tone?: GraphEdgeTone;
   dashed?: boolean;
@@ -94,7 +100,7 @@ export type GraphLayoutMode = "dagre" | "preserved";
 export type GraphDirection = "LR" | "TB";
 
 const DEFAULT_WIDTH = 248;
-const DEFAULT_HEIGHT = 104;
+const DEFAULT_HEIGHT = 112;
 
 const EDGE_TONE_VAR: Record<GraphEdgeTone, string> = {
   neutral: "var(--vr-line-control)",
@@ -161,7 +167,7 @@ export function layoutWithDagre(
       position: { x, y },
       sourcePosition,
       targetPosition,
-      style: { width },
+      style: { width, height },
       ...(node.zIndex !== undefined && { zIndex: node.zIndex }),
       data: node.data,
     };
@@ -197,6 +203,8 @@ export function buildFlowEdges(
     const stroke = EDGE_TONE_VAR[edge.tone ?? "neutral"];
     const sourceSide = edge.sourceSide ?? defaultSource;
     const targetSide = edge.targetSide ?? defaultTarget;
+    const fromEnd = edge.fromEnd ?? "none";
+    const toEnd = edge.toEnd ?? "arrow";
     return {
       id: edge.id,
       source: edge.source,
@@ -211,12 +219,22 @@ export function buildFlowEdges(
         strokeWidth: 1.5,
         ...(edge.dashed && { strokeDasharray: "5 4" }),
       },
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        width: 16,
-        height: 16,
-        color: stroke,
-      },
+      ...(fromEnd === "arrow" && {
+        markerStart: {
+          type: MarkerType.ArrowClosed,
+          width: 16,
+          height: 16,
+          color: stroke,
+        },
+      }),
+      ...(toEnd === "arrow" && {
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          width: 16,
+          height: 16,
+          color: stroke,
+        },
+      }),
       labelBgPadding: [6, 3] as [number, number],
       labelBgBorderRadius: 4,
       labelBgStyle: {

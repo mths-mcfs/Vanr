@@ -182,31 +182,30 @@ function DebatePage({
         </fieldset>
       </div>
       {debate.goal.trim() !== debate.title.trim() && <p className="debate-page__goal">{debate.goal}</p>}
-      {view === "graph" ? (
+      {view === "graph" && (
         <Suspense fallback={<ScreenLoading />}>
           <DebateGraph debate={debate} directory={directory} onJumpToPost={jumpToPost} />
         </Suspense>
-      ) : (
-        <>
-          <div className="debate-page__table">
-            <Table debate={debate} directory={directory} named />
-            <Spend workspaceId={workspaceId} debate={debate} />
-          </div>
-          <RolesLine debate={debate} directory={directory} />
-          <Notices
-            workspaceId={workspaceId}
-            debate={debate}
-            directory={directory}
-            steers={steers}
-            talk={talk.length}
-          />
-          <Positions debate={debate} directory={directory} />
-          <SeatChoice workspaceId={workspaceId} debate={debate} steers={steers} />
-          <Talk workspaceId={workspaceId} debate={debate} directory={directory} posts={talk} />
-          <PeopleVote workspaceId={workspaceId} debate={debate} />
-          <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
-        </>
       )}
+      <div className="debate-page__list" hidden={view === "graph"}>
+        <div className="debate-page__table">
+          <Table debate={debate} directory={directory} named />
+          <Spend workspaceId={workspaceId} debate={debate} />
+        </div>
+        <RolesLine debate={debate} directory={directory} />
+        <Notices
+          workspaceId={workspaceId}
+          debate={debate}
+          directory={directory}
+          steers={steers}
+          talk={talk.length}
+        />
+        <Positions debate={debate} directory={directory} />
+        <SeatChoice workspaceId={workspaceId} debate={debate} steers={steers} />
+        <Talk workspaceId={workspaceId} debate={debate} directory={directory} posts={talk} />
+        <PeopleVote workspaceId={workspaceId} debate={debate} />
+        <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
+      </div>
     </div>
   );
 }

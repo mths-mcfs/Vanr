@@ -1,7 +1,8 @@
 // Unit tests for GraphCanvas layout/edge helpers, pure graph derivations (Assignments, Routines,
 // Debates), and live List <-> Graph toggles in the rendered screens.
 import { describe, expect, test } from "bun:test";
-import { screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { QUERY_RETRIES } from "@vanr/client/react";
 import type {
   Assignment,
   AssignmentCommand,
@@ -10,7 +11,7 @@ import type {
   DebateDetail,
   Routine,
 } from "@vanr/contract";
-import { renderApp } from "../../../test/app.tsx";
+import { newServer, renderApp } from "../../../test/app.tsx";
 import { buildDebateGraph } from "../debates/DebateGraph.tsx";
 import { buildAssignmentGraph } from "./assignments/AssignmentGraph.tsx";
 import { buildFlowEdges, layoutPreserved, layoutWithDagre } from "./GraphCanvas.tsx";
@@ -130,6 +131,8 @@ describe("GraphCanvas layout and edge styling", () => {
     expect(a).toBeDefined();
     expect(b).toBeDefined();
     expect((b?.position.x ?? 0) > (a?.position.x ?? 0)).toBe(true);
+    expect(a?.style).toEqual({ width: 248, height: 112 });
+    expect(b?.style).toEqual({ width: 248, height: 112 });
   });
 
   test("layoutPreserved keeps exact saved coordinates and puts groups beneath cards", () => {
@@ -166,6 +169,27 @@ describe("GraphCanvas layout and edge styling", () => {
     expect(edges[0]?.targetHandle).toBe("target-left");
     expect(edges[1]?.style?.stroke).toBe("var(--vr-line-control)");
     expect(edges[1]?.style?.strokeDasharray).toBe("5 4");
+  });
+
+  test("buildFlowEdges honors fromEnd and toEnd arrowhead markers", () => {
+    const edges = buildFlowEdges(
+      [
+        { id: "e_default", source: "a", target: "b" },
+        { id: "e_both", source: "a", target: "b", fromEnd: "arrow", toEnd: "arrow" },
+        { id: "e_none", source: "a", target: "b", fromEnd: "none", toEnd: "none" },
+        { id: "e_start", source: "a", target: "b", fromEnd: "arrow", toEnd: "none" },
+      ],
+      "preserved",
+      "LR",
+    );
+    expect(edges[0]?.markerStart).toBeUndefined();
+    expect(edges[0]?.markerEnd).toBeDefined();
+    expect(edges[1]?.markerStart).toBeDefined();
+    expect(edges[1]?.markerEnd).toBeDefined();
+    expect(edges[2]?.markerStart).toBeUndefined();
+    expect(edges[2]?.markerEnd).toBeUndefined();
+    expect(edges[3]?.markerStart).toBeDefined();
+    expect(edges[3]?.markerEnd).toBeUndefined();
   });
 });
 
@@ -552,5 +576,122 @@ describe("List/Graph screen toggles", () => {
     const mode = await screen.findByRole("group", { name: "View mode" });
     await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
     expect(await screen.findByRole("region", { name: "Debate flow graph" })).toBeDefined();
+  });
+
+  test("assignment Graph view stays subscribed to channel realtime updates", async () => {
+    const server = newServer();
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/assignments/asg_paper",
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Restock the paper room" });
+    await waitFor(() => expect(server.openSockets().length).toBe(1));
+    const socket = server.openSockets()[0];
+    expect(socket).toBeDefined();
+    const mode = screen.getByRole("group", { name: "View mode" });
+    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    await screen.findByRole("region", { name: "Assignment graph" });
+
+    // Switching to Graph view must NOT unsubscribe from the assignment's channel.
+    const paper = server.assignments.assignments.find((each) => each.id === "asg_paper");
+    expect(paper).toBeDefined();
+    const unsubs = (socket?.sent ?? []).filter((entry) => {
+      const msg = (typeof entry === "string" ? JSON.parse(entry) : entry) as {
+        type?: string;
+        channelId?: string;
+      };
+      return msg.type === "unsubscribe" && msg.channelId === paper?.channelId;
+    });
+    expect(unsubs).toEqual([]);
+
+    const beforeCalls = server.calls.filter((call) => call.method === "getAssignment").length;
+    if (paper !== undefined) {
+      paper.title = "Restock the paper room (live)";
+      await act(async () => {
+        server.emit("workspace_birchwood", {
+          type: "assignment.updated",
+          assignmentId: paper.id,
+          threadId: paper.threadId,
+        });
+      });
+    }
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "getAssignment").length).toBeGreaterThan(
+        beforeCalls,
+      ),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restock the paper room (live)" }),
+    ).toBeDefined();
+  });
+
+  test("assignment Graph view surfaces decision/command fetch errors with a working retry", async () => {
+    const server = newServer();
+    server.force(
+      "listAssignmentDecisions",
+      { kind: "error", status: 500, code: "internal" },
+      1 + QUERY_RETRIES,
+    );
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/assignments/asg_paper",
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Restock the paper room" });
+    await app.user.click(
+      within(screen.getByRole("group", { name: "View mode" })).getByRole("button", { name: "Graph" }),
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("What waits on you could not be loaded");
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("region", { name: "Assignment graph" })).toBeDefined();
+  });
+
+  test("debate preserves unsent PeopleVote draft across List <-> Graph toggles", async () => {
+    const server = newServer();
+    const debate = server.debates.debates.find((each) => each.id === "deb_logo");
+    debate?.speakers.push({ type: "person", id: "usr_ana" });
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/debates/deb_logo",
+      signedInAs: "usr_ana",
+      server,
+    });
+    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
+    const field = vote.getByRole("textbox", { name: "Your vote" });
+    await app.user.type(field, "Round mark");
+
+    const mode = screen.getByRole("group", { name: "View mode" });
+    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    await screen.findByRole("region", { name: "Debate flow graph" });
+    await app.user.click(within(mode).getByRole("button", { name: "List" }));
+
+    const after = within(screen.getByRole("region", { name: "The people's vote" })).getByRole("textbox", {
+      name: "Your vote",
+    });
+    expect((after as HTMLInputElement).value).toBe("Round mark");
+  });
+
+  test("routine details keeps in-flight Webhook secret creation mounted across List <-> Graph toggles", async () => {
+    const server = newServer();
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/routines",
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Routines" });
+    const card = within(screen.getByRole("article", { name: "Invoice watcher" }));
+    await app.user.click(card.getByRole("button", { name: "Details of Invoice watcher" }));
+
+    const held = server.hold("createRoutineWebhookSecret");
+    await app.user.click(card.getByRole("button", { name: "Make a secret" }));
+    // Toggle to Graph while the secret creation request is still in-flight.
+    await app.user.click(
+      within(card.getByRole("group", { name: "View mode" })).getByRole("button", { name: "Graph" }),
+    );
+    await card.findByRole("region", { name: "Routine flow graph" });
+    held.release();
+    // Webhook stayed mounted, so the one-time secret dialog still appears and is never lost!
+    expect(await screen.findByRole("dialog", { name: "The webhook's secret" })).toBeDefined();
   });
 });

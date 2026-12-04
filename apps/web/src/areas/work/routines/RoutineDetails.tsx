@@ -63,24 +63,23 @@ export function RoutineDetails({
           </button>
         </fieldset>
       </div>
-      {view === "graph" ? (
+      {view === "graph" && (
         <Suspense fallback={<PartLoading />}>
           <RoutineGraph workspaceId={workspaceId} routine={routine} actors={actors} />
         </Suspense>
-      ) : (
-        <>
-          <section className="work-section" aria-label={t("recur.instruction")}>
-            <h3 className="work-subhead">{t("recur.instruction")}</h3>
-            <p className="work-routine__full">{routine.prompt}</p>
-          </section>
-          {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
-          <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
-          <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
-          {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
-            <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
-          )}
-        </>
       )}
+      <div className="work-routine__list" hidden={view === "graph"}>
+        <section className="work-section" aria-label={t("recur.instruction")}>
+          <h3 className="work-subhead">{t("recur.instruction")}</h3>
+          <p className="work-routine__full">{routine.prompt}</p>
+        </section>
+        {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
+        <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+        <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
+        {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
+          <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+        )}
+      </div>
     </div>
   );
 }
