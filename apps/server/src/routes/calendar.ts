@@ -837,7 +837,46 @@ export function registerCalendar(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const input = await readJson(
       c,
-      z.object({ name: z.string().trim().min(1).max(80), url: z.string().trim().min(1).max(2000) }).strict(),
+      z
+        .object({
+          name: z.string().trim().min(1).max(80),
+          url: z.string().trim().min(1).max(2000),
+          kind: z.enum(["ics", "caldav"]).optional(),
+          username: z.string().max(320).optional(),
+          password: z.string().max(500).optional(),
+        })
+        .strict()
+        .superRefine((val, ctx) => {
+          const hasCreds = val.username !== undefined || val.password !== undefined;
+          if (hasCreds && val.kind !== "caldav") {
+            ctx.addIssue({
+              code: "custom",
+              path: ["kind"],
+              message: "Credentials are only supported for CalDAV calendars",
+            });
+          }
+          if (val.password !== undefined && !val.username) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["username"],
+              message: "Username is required when password is provided",
+            });
+          }
+          if (val.username !== undefined && (val.username.includes(":") || /[\r\n\0]/.test(val.username))) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["username"],
+              message: "Invalid username",
+            });
+          }
+          if (val.password !== undefined && /[\r\n\0]/.test(val.password)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["password"],
+              message: "Invalid password",
+            });
+          }
+        }),
     );
     return c.json(await addOutsideCalendar(c.get("deps"), me, input), 201);
   });
