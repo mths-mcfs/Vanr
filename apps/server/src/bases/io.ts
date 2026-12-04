@@ -375,10 +375,41 @@ export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow |
   return { fileName: `${baseName}.xlsx`, mimeType: XLSX_MIME, bytes };
 }
 
+/** Compressed chunk size fed to streaming Unzip so a forged originalSize bomb aborts within a few MB. */
+const ZIP_PUSH_CHUNK_BYTES = 4096;
+
+function colLettersToNumber(letters: string): number {
+  let num = 0;
+  for (let i = 0; i < letters.length; i++) {
+    const code = letters.charCodeAt(i) - 64;
+    if (code < 1 || code > 26) return -1;
+    num = num * 26 + code;
+  }
+  return num;
+}
+
+/** Validates an OOXML `<mergeCell ref="A1:C5"/>` span before ExcelJS materializes cells. */
+function mergeRangeCellCount(ref: string, limits: XlsxLimits): number | null {
+  const m = /^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$/i.exec(ref.trim());
+  if (!m) return null;
+  const c1 = colLettersToNumber((m[1] ?? "").toUpperCase());
+  const r1 = Number(m[2]);
+  const c2 = m[3] ? colLettersToNumber(m[3].toUpperCase()) : c1;
+  const r2 = m[4] ? Number(m[4]) : r1;
+  if (c1 < 1 || c2 < 1 || r1 < 1 || r2 < 1 || !Number.isSafeInteger(r1) || !Number.isSafeInteger(r2)) {
+    return null;
+  }
+  const maxCol = Math.max(c1, c2);
+  const maxRow = Math.max(r1, r2);
+  if (maxCol > limits.maxCols || maxRow > limits.maxRows + 1) return null;
+  const span = (maxCol - Math.min(c1, c2) + 1) * (maxRow - Math.min(r1, r2) + 1);
+  return span > limits.maxTotalCells ? null : span;
+}
+
 /**
  * Streaming pre-flight check on an uploaded `.xlsx` archive before handing it to ExcelJS.
- * Rejects non-ZIP files, path traversal entries, zip bombs (both header-declared and stream-inflated),
- * XML DOCTYPE/ENTITY payloads, and ZIPs missing required OOXML spreadsheet parts.
+ * Rejects non-ZIP files, path traversal entries, zip bombs (both header-declared and chunked stream-inflated),
+ * XML DOCTYPE/ENTITY payloads, oversized `<mergeCell>` ranges, and ZIPs missing required OOXML spreadsheet parts.
  */
 function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
   if (bytes.byteLength === 0) {
@@ -396,13 +427,13 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
   let entryCount = 0;
   let declaredTotal = 0;
   let inflatedTotal = 0;
+  let totalMergedCells = 0;
   let hasContentTypes = false;
   let hasWorksheet = false;
   let failure: HttpError | null = null;
   const fail = (err: HttpError) => {
     if (!failure) failure = err;
   };
-  const decoder = new TextDecoder("utf-8", { fatal: false });
 
   try {
     const unzip = new Unzip((entry) => {
@@ -417,8 +448,9 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path"));
         return;
       }
+      const isSheetXml = /^xl\/worksheets\/[^/]+\.xml$/i.test(name);
       if (name === "[Content_Types].xml") hasContentTypes = true;
-      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) hasWorksheet = true;
+      if (isSheetXml) hasWorksheet = true;
 
       if (typeof entry.originalSize === "number" && entry.originalSize > 0) {
         declaredTotal += entry.originalSize;
@@ -434,8 +466,11 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
       }
 
       const isXml = name.endsWith(".xml") || name.endsWith(".rels");
+      const entryDecoder = isXml ? new TextDecoder("utf-8", { fatal: false }) : null;
+      let entryInflated = 0;
       let xmlTail = "";
-      entry.ondata = (err, chunk) => {
+      let mergeTail = "";
+      entry.ondata = (err, chunk, final) => {
         if (failure) {
           entry.terminate();
           return;
@@ -445,8 +480,10 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
           entry.terminate();
           return;
         }
+        entryInflated += chunk.byteLength;
         inflatedTotal += chunk.byteLength;
         if (
+          entryInflated > limits.maxUncompressedBytes ||
           inflatedTotal > limits.maxUncompressedBytes ||
           (inflatedTotal > 1_000_000 && inflatedTotal / bytes.byteLength > limits.maxCompressionRatio)
         ) {
@@ -456,20 +493,68 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
           entry.terminate();
           return;
         }
-        if (isXml) {
-          const slice = xmlTail + decoder.decode(chunk, { stream: true });
+        if (entryDecoder) {
+          const text = entryDecoder.decode(chunk, { stream: !final });
+          const slice = xmlTail + text;
           if (/<!(?:DOCTYPE|ENTITY)\b/i.test(slice)) {
             fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML declarations are not allowed"));
             entry.terminate();
             return;
           }
           xmlTail = slice.slice(-24);
+
+          if (isSheetXml) {
+            const combined = mergeTail + text;
+            const lastOpen = combined.lastIndexOf("<");
+            const lastClose = combined.lastIndexOf(">");
+            let scanEnd = combined.length;
+            if (!final && lastOpen > lastClose) {
+              scanEnd = lastOpen;
+              mergeTail = combined.slice(lastOpen);
+              if (mergeTail.length > 4096) {
+                fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML tag is too large"));
+                entry.terminate();
+                return;
+              }
+            } else {
+              mergeTail = "";
+            }
+            const scannable = combined.slice(0, scanEnd);
+            for (const match of scannable.matchAll(/<(?:[a-z0-9_-]+:)?mergeCell\b[^>]*>/gi)) {
+              const tag = match[0];
+              const refMatch = /\bref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+              const ref = refMatch?.[1] ?? refMatch?.[2] ?? "";
+              const span = mergeRangeCellCount(ref, limits);
+              if (span === null) {
+                fail(
+                  new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell range exceeds safe bounds"),
+                );
+                entry.terminate();
+                return;
+              }
+              totalMergedCells += span;
+              if (totalMergedCells > limits.maxTotalCells) {
+                fail(
+                  new HttpError(
+                    400,
+                    "base.xlsx_unsafe",
+                    "Spreadsheet merged cells exceed maximum cell limit",
+                  ),
+                );
+                entry.terminate();
+                return;
+              }
+            }
+          }
         }
       };
       entry.start();
     });
     unzip.register(UnzipInflate);
-    unzip.push(bytes, true);
+    for (let offset = 0; offset < bytes.byteLength && !failure; offset += ZIP_PUSH_CHUNK_BYTES) {
+      const end = Math.min(offset + ZIP_PUSH_CHUNK_BYTES, bytes.byteLength);
+      unzip.push(bytes.subarray(offset, end), end >= bytes.byteLength);
+    }
   } catch (err) {
     if (err instanceof HttpError) throw err;
     throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
@@ -528,6 +613,7 @@ export async function parseXlsxBuffer(
 
   const rows: string[][] = [];
   let totalCells = 0;
+  let maxCol = 0;
 
   ws.eachRow({ includeEmpty: false }, (row) => {
     const colCount = row.cellCount;
@@ -552,6 +638,7 @@ export async function parseXlsxBuffer(
       cells.push(text);
     }
     if (!hasContent) return;
+    if (colCount > maxCol) maxCol = colCount;
     rows.push(cells);
     if (rows.length > limits.maxRows + 1) {
       throw new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
@@ -568,6 +655,16 @@ export async function parseXlsxBuffer(
 
   if (!rows.length) {
     throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
+  }
+
+  // If data rows extend past row 1's headers, pad the header row with deterministic unique column names
+  // so trailing columns are never silently dropped on import.
+  const header = rows[0] as string[];
+  if (header.length < maxCol) {
+    const missingPlaceholders: string[] = [];
+    for (let i = header.length; i < maxCol; i++) missingPlaceholders.push(`Column ${i + 1}`);
+    const paddedNames = uniqueNames(missingPlaceholders, header);
+    header.push(...paddedNames);
   }
   return rows;
 }

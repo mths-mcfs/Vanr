@@ -1,7 +1,11 @@
 // UI tests for Bases XLSX toolbar actions and lazy-loaded Cross-Base BI analytics panel.
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../../test/app.tsx";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { Base } from "@vanr/contract";
+import { newServer, newTestRuntime, renderApp } from "../../../../test/app.tsx";
+import { AppProviders } from "../../../app/context.tsx";
+import BiQueryPanel from "./BiQueryPanel.tsx";
 import { BI_ROW_CAP } from "./bi-engine.ts";
 
 const W = "/workspace/workspace_birchwood";
@@ -74,5 +78,135 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     // Switch to Bar chart mode and verify Recharts renders cleanly
     await app.user.click(within(dialog).getByRole("button", { name: "Bar chart" }));
     await within(dialog).findByText(/SUM\(Hours\) by Status/);
+
+    // Exporting a partial result marks the downloaded filename with -partial-2000-of-2005
+    const downloadedNames: string[] = [];
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      downloadedNames.push(this.download);
+    };
+    try {
+      await app.user.click(within(dialog).getByRole("button", { name: "Export CSV" }));
+      await app.user.click(within(dialog).getByRole("button", { name: "Export XLSX" }));
+    } finally {
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+    expect(downloadedNames).toEqual([
+      "Tasks-bi-partial-2000-of-2005.csv",
+      "Tasks-bi-partial-2000-of-2005.xlsx",
+    ]);
+  });
+
+  test("prunes stale secondary filters and groupBy when clearing secondary Base while keeping primary selections", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    const projects = server.bases.bases[1];
+    if (!tasks || !projects) throw new Error("missing seeded bases");
+
+    const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
+    await screen.findByRole("table", { name: "Grid" });
+
+    await app.user.click(screen.getByRole("button", { name: "Analytics (BI)" }));
+    const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
+    await within(dialog).findByRole("table");
+
+    // Join Tasks with Projects
+    await app.user.selectOptions(within(dialog).getByLabelText("Join with base"), projects.id);
+    await within(dialog).findByLabelText("Join type");
+
+    // Add 2 filters: one on primary (left:status) and one on secondary (right:<titlePropId>)
+    const addFilter = within(dialog).getByRole("button", { name: "Add filter" });
+    await app.user.click(addFilter);
+    await app.user.click(addFilter);
+
+    const col1 = within(dialog).getByLabelText("Column of filter 1");
+    const col2 = within(dialog).getByLabelText("Column of filter 2");
+    await app.user.selectOptions(col1, "left:status");
+    await app.user.type(within(dialog).getByLabelText("Value of filter 1"), "Done");
+    await app.user.selectOptions(col2, `right:${projects.table.titlePropId}`);
+    await app.user.type(within(dialog).getByLabelText("Value of filter 2"), "Home");
+
+    // Group by secondary column
+    const groupSelect = within(dialog).getByLabelText("Group by") as HTMLSelectElement;
+    await app.user.selectOptions(groupSelect, `right:${projects.table.titlePropId}`);
+    expect(groupSelect.value).toBe(`right:${projects.table.titlePropId}`);
+
+    // Clear secondary Base: secondary filter and secondary groupBy must be pruned, while primary filter stays!
+    await app.user.selectOptions(within(dialog).getByLabelText("Join with base"), "");
+    await waitFor(() => {
+      expect(within(dialog).queryByLabelText("Column of filter 2")).toBeNull();
+      expect(groupSelect.value).toBe("");
+    });
+    expect((within(dialog).getByLabelText("Column of filter 1") as HTMLSelectElement).value).toBe(
+      "left:status",
+    );
+    expect((within(dialog).getByLabelText("Value of filter 1") as HTMLInputElement).value).toBe("Done");
+  });
+
+  test("defaults to activeTableId and exposes table selector for multi-table Bases", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    const projects = server.bases.bases[1];
+    if (!tasks || !projects) throw new Error("missing seeded bases");
+
+    const multiTableBase: Base = {
+      id: tasks.id,
+      title: tasks.title,
+      icon: null,
+      kind: "database",
+      tableId: tasks.table.id,
+      page: null,
+      rowCount: tasks.rows.length,
+      createdBy: tasks.createdBy,
+      updatedAt: tasks.updatedAt,
+      deletable: true,
+      relationTargets: [],
+      views: tasks.views,
+      tables: [
+        tasks.table,
+        {
+          ...projects.table,
+          databaseId: tasks.id,
+          name: "Linked Projects",
+        },
+      ],
+    };
+
+    const { runtime } = newTestRuntime({
+      path: `${W}/bases/${tasks.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const user = userEvent.setup();
+    render(
+      <AppProviders runtime={runtime}>
+        <BiQueryPanel
+          workspaceId="workspace_birchwood"
+          currentBase={multiTableBase}
+          activeTableId={projects.table.id}
+          onClose={() => {}}
+        />
+      </AppProviders>,
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
+    const tableSelect = (await within(dialog).findByLabelText("Primary table")) as HTMLSelectElement;
+    expect(tableSelect.value).toBe(projects.table.id);
+    await waitFor(() => {
+      const queriedTables = server.calls
+        .filter((c) => c.method === "createBaseTableQuery")
+        .map((c) => (c.params as Record<string, unknown>).tableId);
+      expect(queriedTables).toContain(projects.table.id);
+    });
+
+    // Switching to Tasks' own table loads Tasks' tableId
+    await user.selectOptions(tableSelect, tasks.table.id);
+    await waitFor(() => expect(tableSelect.value).toBe(tasks.table.id));
+    await waitFor(() => {
+      const queriedTables = server.calls
+        .filter((c) => c.method === "createBaseTableQuery")
+        .map((c) => (c.params as Record<string, unknown>).tableId);
+      expect(queriedTables).toContain(tasks.table.id);
+    });
   });
 });

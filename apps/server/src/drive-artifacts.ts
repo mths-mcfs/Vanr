@@ -72,11 +72,18 @@ export const ARTIFACT_LIMITS = {
   maxTotalTextChars: 500_000,
 } as const;
 
+// XML 1.0 forbids U+0000-U+0008, U+000B, U+000C, U+000E-U+001F, U+FFFE, U+FFFF (tab, LF, and CR stay allowed).
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional XML 1.0 control character guard.
+const DISALLOWED_XML_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/;
+
 const nonControlString = (max: number) =>
   z
     .string()
     .max(max)
-    .refine((value) => isStorable(value), "Text contains NUL or invalid UTF-16 characters");
+    .refine(
+      (value) => isStorable(value) && !DISALLOWED_XML_CONTROL.test(value),
+      "Text contains disallowed XML control or invalid UTF-16 characters",
+    );
 
 const nonEmptyText = (max: number, label: string) =>
   nonControlString(max).refine((s) => s.trim().length > 0, `${label} cannot be empty`);
@@ -116,7 +123,11 @@ export const documentBlockSchema = z.discriminatedUnion("type", [
         ARTIFACT_LIMITS.maxCellChars,
       ),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (t) => t.rows.every((row) => row.length <= t.headers.length),
+      "Table row has more cells than headers",
+    ),
 ]);
 export type DocumentBlock = z.infer<typeof documentBlockSchema>;
 
@@ -145,6 +156,10 @@ export const pptxSlideSchema = z
     table: z
       .object(tableFields(ARTIFACT_LIMITS.maxSlideTableCols, ARTIFACT_LIMITS.maxSlideTableRows, 500))
       .strict()
+      .refine(
+        (t) => t.rows.every((row) => row.length <= t.headers.length),
+        "Slide table row has more cells than headers",
+      )
       .optional(),
     notes: nonControlString(ARTIFACT_LIMITS.maxTextChars).optional(),
   })
@@ -184,7 +199,11 @@ export const xlsxSheetSchema = z
       .array(z.array(xlsxCellSchema).max(ARTIFACT_LIMITS.maxSheetCols))
       .max(ARTIFACT_LIMITS.maxSheetRows),
   })
-  .strict();
+  .strict()
+  .refine(
+    (s) => s.rows.every((row) => row.length <= s.columns.length),
+    "Sheet row has more cells than columns",
+  );
 
 export const xlsxSpecSchema = z
   .object({
@@ -261,14 +280,25 @@ function checkSpecBudgets(spec: ArtifactSpec): void {
       } else if (block.type === "bullets") {
         for (const item of block.items) addText(item);
       } else {
+        for (let rowIdx = 0; rowIdx < block.rows.length; rowIdx++) {
+          const row = block.rows[rowIdx] ?? [];
+          if (row.length > block.headers.length) {
+            throw new HttpError(
+              400,
+              "artifact.invalid_spec",
+              `Table row ${rowIdx + 1} has ${row.length} cells, exceeding ${block.headers.length} headers`,
+            );
+          }
+        }
+        // Count every generated cell (header row + full column width per data row), including empty padded cells.
+        totalTableCells += block.headers.length * (1 + block.rows.length);
+        if (totalTableCells > ARTIFACT_LIMITS.maxTotalCells) {
+          throw new HttpError(400, "artifact.too_many_cells", "Artifact tables exceed maximum cell limit", {
+            maxCells: ARTIFACT_LIMITS.maxTotalCells,
+          });
+        }
         for (const h of block.headers) addText(h);
         for (const row of block.rows) {
-          totalTableCells += row.length;
-          if (totalTableCells > ARTIFACT_LIMITS.maxTotalCells) {
-            throw new HttpError(400, "artifact.too_many_cells", "Artifact tables exceed maximum cell limit", {
-              maxCells: ARTIFACT_LIMITS.maxTotalCells,
-            });
-          }
           for (const cell of row) addText(cell);
         }
       }
@@ -279,12 +309,19 @@ function checkSpecBudgets(spec: ArtifactSpec): void {
   if (spec.format === "pptx") {
     addText(spec.title);
     addText(spec.subtitle);
+    let totalTableCells = 0;
     for (const slide of spec.slides) {
       addText(slide.title);
       addText(slide.subtitle);
       addText(slide.notes);
       for (const b of slide.bullets ?? []) addText(b);
       if (slide.table) {
+        totalTableCells += slide.table.headers.length * (1 + slide.table.rows.length);
+        if (totalTableCells > ARTIFACT_LIMITS.maxTotalCells) {
+          throw new HttpError(400, "artifact.too_many_cells", "Artifact tables exceed maximum cell limit", {
+            maxCells: ARTIFACT_LIMITS.maxTotalCells,
+          });
+        }
         for (const h of slide.table.headers) addText(h);
         for (const row of slide.table.rows) {
           for (const cell of row) addText(cell);
@@ -298,14 +335,14 @@ function checkSpecBudgets(spec: ArtifactSpec): void {
   let totalCells = 0;
   for (const sheet of spec.sheets) {
     addText(sheet.name);
+    totalCells += sheet.columns.length * (1 + sheet.rows.length);
+    if (totalCells > ARTIFACT_LIMITS.maxTotalCells) {
+      throw new HttpError(400, "artifact.too_many_cells", "Workbook exceeds maximum cell limit", {
+        maxCells: ARTIFACT_LIMITS.maxTotalCells,
+      });
+    }
     for (const col of sheet.columns) addText(col);
     for (const row of sheet.rows) {
-      totalCells += Math.max(row.length, sheet.columns.length);
-      if (totalCells > ARTIFACT_LIMITS.maxTotalCells) {
-        throw new HttpError(400, "artifact.too_many_cells", "Workbook exceeds maximum cell limit", {
-          maxCells: ARTIFACT_LIMITS.maxTotalCells,
-        });
-      }
       for (const cell of row) {
         if (typeof cell === "string") addText(cell);
         else if (cell && typeof cell === "object") addText(cell.formula);
@@ -639,15 +676,40 @@ async function generatePdf(spec: z.infer<typeof pdfSpecSchema>, maxPages: number
       }
       y -= 6;
     } else {
+      const usableHeight = pageDims[1] - marginTop - marginBottom;
       const colCount = Math.max(1, block.headers.length);
       const header = measureTableRow(block.headers, colCount, true);
+      if (header.rowHeight > usableHeight) {
+        throw new HttpError(
+          400,
+          "artifact.row_too_tall",
+          "Table header row exceeds the usable height of a single PDF page",
+        );
+      }
       y -= 2;
       renderTableRow(header, colCount);
-      for (const row of block.rows) {
+      for (let rowIdx = 0; rowIdx < block.rows.length; rowIdx++) {
+        const row = block.rows[rowIdx] ?? [];
         const measured = measureTableRow(row, colCount, false);
+        if (measured.rowHeight > usableHeight) {
+          throw new HttpError(
+            400,
+            "artifact.row_too_tall",
+            `Table row ${rowIdx + 1} exceeds the usable height of a single PDF page`,
+            { row: rowIdx + 1 },
+          );
+        }
         if (y - measured.rowHeight < marginBottom && !atTopOfPage()) {
           newPage();
           renderTableRow(header, colCount);
+        }
+        if (y - measured.rowHeight < marginBottom) {
+          throw new HttpError(
+            400,
+            "artifact.row_too_tall",
+            `Table row ${rowIdx + 1} with repeated header exceeds the usable height of a single PDF page`,
+            { row: rowIdx + 1 },
+          );
         }
         renderTableRow(measured, colCount);
       }
@@ -772,7 +834,112 @@ async function generateDocx(spec: z.infer<typeof docxSpecSchema>): Promise<Uint8
 
 // ---------- PPTX writer ----------
 
+const PPTX_SLIDE_BOTTOM_IN = 7.1;
+const PPTX_CONT_TABLE_Y_IN = 1.3;
+const PPTX_TABLE_WIDTH_IN = 12.1;
+
+function estimatePptxRowHeightIn(cells: readonly string[], colCount: number, isHeader: boolean): number {
+  const colWidthIn = PPTX_TABLE_WIDTH_IN / Math.max(1, colCount);
+  const charsPerLine = Math.max(8, Math.floor(colWidthIn * (isHeader ? 10 : 11)));
+  let maxLines = 1;
+  for (let c = 0; c < colCount; c++) {
+    const text = cells[c] ?? "";
+    const lines = text
+      .split(/\r?\n/)
+      .reduce((sum, part) => sum + Math.max(1, Math.ceil(part.length / charsPerLine)), 0);
+    if (lines > maxLines) maxLines = lines;
+  }
+  return 0.16 + maxLines * (isHeader ? 0.24 : 0.22);
+}
+
+/** Splits a PPTX slide table across the current slide and continuation slides so rows never clip off-slide. */
+function paginatePptxTable(
+  table: NonNullable<z.infer<typeof pptxSlideSchema>["table"]>,
+  firstTableY: number,
+): { firstSlideRows: string[][]; continuationChunks: string[][][] } {
+  const colCount = Math.max(1, table.headers.length);
+  const headerH = estimatePptxRowHeightIn(table.headers, colCount, true);
+  const firstBudget = PPTX_SLIDE_BOTTOM_IN - firstTableY - headerH;
+  const contBudget = PPTX_SLIDE_BOTTOM_IN - PPTX_CONT_TABLE_Y_IN - headerH;
+
+  if (table.rows.length === 0) {
+    return firstBudget >= 0
+      ? { firstSlideRows: [], continuationChunks: [] }
+      : { firstSlideRows: [], continuationChunks: [[]] };
+  }
+
+  const firstSlideRows: string[][] = [];
+  let idx = 0;
+  let used = 0;
+  while (idx < table.rows.length) {
+    const row = table.rows[idx] as string[];
+    const h = estimatePptxRowHeightIn(row, colCount, false);
+    if (used + h > firstBudget) break;
+    firstSlideRows.push(row);
+    used += h;
+    idx += 1;
+  }
+
+  const continuationChunks: string[][][] = [];
+  while (idx < table.rows.length) {
+    const chunk: string[][] = [];
+    let chunkUsed = 0;
+    while (idx < table.rows.length) {
+      const row = table.rows[idx] as string[];
+      const h = estimatePptxRowHeightIn(row, colCount, false);
+      if (chunk.length > 0 && chunkUsed + h > contBudget) break;
+      chunk.push(row);
+      chunkUsed += h;
+      idx += 1;
+    }
+    continuationChunks.push(chunk);
+  }
+  return { firstSlideRows, continuationChunks };
+}
+
+function buildPptxTableRows(
+  headers: readonly string[],
+  rows: readonly (readonly string[])[],
+): PptxGenJS.TableRow[] {
+  const colCount = Math.max(1, headers.length);
+  return [
+    headers.map((header) => ({
+      text: header,
+      options: { bold: true, fill: { color: "EEF2F5" }, color: "1B222C", fontSize: 12 },
+    })),
+    ...rows.map((row) =>
+      Array.from({ length: colCount }, (_, c) => ({
+        text: row[c] ?? "",
+        options: { color: "242D38", fontSize: 11 },
+      })),
+    ),
+  ];
+}
+
 async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8Array> {
+  // Pre-compute table pagination across all slides and enforce total resulting slides <= maxSlides before writing.
+  const planned = spec.slides.map((slideSpec) => {
+    let cursorY = 1.25;
+    if (slideSpec.subtitle) cursorY += 0.55;
+    const hasBullets = Boolean(slideSpec.bullets?.length);
+    const hasTable = Boolean(slideSpec.table);
+    const bulletHeight = hasBullets ? Math.max(1.2, hasTable ? 2.1 : 5.4 - cursorY) : 0;
+    const tableStartY = hasBullets ? cursorY + bulletHeight + 0.2 : cursorY;
+    const tablePages = slideSpec.table ? paginatePptxTable(slideSpec.table, tableStartY) : null;
+    return { slideSpec, bulletHeight, tableStartY, tablePages };
+  });
+
+  const totalResultingSlides =
+    1 + planned.reduce((sum, item) => sum + 1 + (item.tablePages?.continuationChunks.length ?? 0), 0);
+  if (totalResultingSlides > ARTIFACT_LIMITS.maxSlides) {
+    throw new HttpError(
+      400,
+      "artifact.too_many_slides",
+      `Presentation expands to ${totalResultingSlides} slides, exceeding the maximum of ${ARTIFACT_LIMITS.maxSlides}`,
+      { maxSlides: ARTIFACT_LIMITS.maxSlides, slides: totalResultingSlides },
+    );
+  }
+
   const pptx = new PptxGenJS();
   pptx.layout = "LAYOUT_WIDE";
   pptx.title = spec.title;
@@ -803,26 +970,30 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
     });
   }
 
-  for (const slideSpec of spec.slides) {
-    const slide = pptx.addSlide();
-    slide.background = { color: "FFFFFF" };
-    slide.addText(slideSpec.title, {
+  const addSlideTitle = (target: PptxGenJS.Slide, titleText: string) => {
+    target.background = { color: "FFFFFF" };
+    target.addText(titleText, {
       x: 0.6,
       y: 0.45,
-      w: 12.1,
+      w: PPTX_TABLE_WIDTH_IN,
       h: 0.75,
       fontSize: 24,
       bold: true,
       color: "1B222C",
       fontFace: "Calibri",
     });
+  };
+
+  for (const { slideSpec, bulletHeight, tableStartY, tablePages } of planned) {
+    const slide = pptx.addSlide();
+    addSlideTitle(slide, slideSpec.title);
 
     let cursorY = 1.25;
     if (slideSpec.subtitle) {
       slide.addText(slideSpec.subtitle, {
         x: 0.6,
         y: cursorY,
-        w: 12.1,
+        w: PPTX_TABLE_WIDTH_IN,
         h: 0.45,
         fontSize: 14,
         color: "5B6573",
@@ -831,11 +1002,7 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
       cursorY += 0.55;
     }
 
-    const hasBullets = Boolean(slideSpec.bullets?.length);
-    const hasTable = Boolean(slideSpec.table);
-
-    if (hasBullets && slideSpec.bullets) {
-      const bulletHeight = hasTable ? 2.1 : 5.4 - cursorY;
+    if (slideSpec.bullets?.length) {
       slide.addText(
         slideSpec.bullets.map((text) => ({
           text,
@@ -845,36 +1012,35 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
           x: 0.65,
           y: cursorY,
           w: 12.0,
-          h: Math.max(1.2, bulletHeight),
+          h: bulletHeight,
           valign: "top",
           fontFace: "Calibri",
           paraSpaceAfter: 8,
         },
       );
-      cursorY += Math.max(1.2, bulletHeight) + 0.2;
     }
 
-    if (slideSpec.table) {
-      const colCount = Math.max(1, slideSpec.table.headers.length);
-      const tableRows: PptxGenJS.TableRow[] = [
-        slideSpec.table.headers.map((header) => ({
-          text: header,
-          options: { bold: true, fill: { color: "EEF2F5" }, color: "1B222C", fontSize: 12 },
-        })),
-        ...slideSpec.table.rows.map((row) =>
-          Array.from({ length: colCount }, (_, c) => ({
-            text: row[c] ?? "",
-            options: { color: "242D38", fontSize: 11 },
-          })),
-        ),
-      ];
-      slide.addTable(tableRows, {
-        x: 0.6,
-        y: cursorY,
-        w: 12.1,
-        border: { type: "solid", pt: 0.5, color: "D5DCE2" },
-        fontFace: "Calibri",
-      });
+    if (slideSpec.table && tablePages) {
+      if (tablePages.firstSlideRows.length > 0 || tablePages.continuationChunks.length === 0) {
+        slide.addTable(buildPptxTableRows(slideSpec.table.headers, tablePages.firstSlideRows), {
+          x: 0.6,
+          y: tableStartY,
+          w: PPTX_TABLE_WIDTH_IN,
+          border: { type: "solid", pt: 0.5, color: "D5DCE2" },
+          fontFace: "Calibri",
+        });
+      }
+      for (const chunk of tablePages.continuationChunks) {
+        const cont = pptx.addSlide();
+        addSlideTitle(cont, `${slideSpec.title} (cont.)`);
+        cont.addTable(buildPptxTableRows(slideSpec.table.headers, chunk), {
+          x: 0.6,
+          y: PPTX_CONT_TABLE_Y_IN,
+          w: PPTX_TABLE_WIDTH_IN,
+          border: { type: "solid", pt: 0.5, color: "D5DCE2" },
+          fontFace: "Calibri",
+        });
+      }
     }
 
     if (slideSpec.notes) {

@@ -259,6 +259,131 @@ describe("drive-artifacts pure binary writers", () => {
         slides: Array.from({ length: 101 }, (_, i) => ({ title: `Slide ${i + 1}` })),
       }),
     ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+
+    // XML-1.0-disallowed control characters rejected (while \t, \n, \r remain valid)
+    await expect(
+      generateArtifact({
+        format: "docx",
+        title: "Bad control",
+        blocks: [{ type: "paragraph", text: "A\u000BB" }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+    await expect(
+      generateArtifact({
+        format: "xlsx",
+        sheets: [{ name: "Data", columns: ["Col"], rows: [["A\u000CB"]] }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+    const validControls = await generateArtifact({
+      format: "docx",
+      title: "Valid whitespace",
+      blocks: [{ type: "paragraph", text: "Line1\tTabbed\r\nLine2" }],
+    });
+    expect(validControls.bytes.byteLength).toBeGreaterThan(0);
+
+    // Table rows wider than headers/columns rejected across all 4 formats (shorter rows stay allowed)
+    await expect(
+      generateArtifact({
+        format: "pdf",
+        title: "Wide PDF row",
+        blocks: [{ type: "table", headers: ["A", "B"], rows: [["1", "2", "3"]] }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+    await expect(
+      generateArtifact({
+        format: "docx",
+        title: "Wide DOCX row",
+        blocks: [{ type: "table", headers: ["A"], rows: [["1", "2"]] }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+    await expect(
+      generateArtifact({
+        format: "pptx",
+        title: "Wide PPTX row",
+        slides: [{ title: "S1", table: { headers: ["A"], rows: [["1", "2"]] } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+    await expect(
+      generateArtifact({
+        format: "xlsx",
+        sheets: [{ name: "S1", columns: ["A"], rows: [["1", "2"]] }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
+
+    // Shorter rows continue to be accepted and padded cleanly
+    const shortRowDocx = await generateArtifact({
+      format: "docx",
+      title: "Short row",
+      blocks: [{ type: "table", headers: ["A", "B", "C"], rows: [["only-first"]] }],
+    });
+    expect(shortRowDocx.bytes.byteLength).toBeGreaterThan(0);
+
+    // Empty-row table cell bomb (400 tables × 20 headers × 500 empty [] rows) rejected before allocation
+    const emptyRows = Array.from({ length: 500 }, () => [] as string[]);
+    const headers20 = Array.from({ length: 20 }, (_, i) => `H${i + 1}`);
+    await expect(
+      generateArtifact({
+        format: "docx",
+        title: "Cell bomb",
+        blocks: Array.from({ length: 20 }, () => ({
+          type: "table" as const,
+          headers: headers20,
+          rows: emptyRows,
+        })),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.too_many_cells" });
+
+    // Single PDF table row exceeding usable page height (686pt on Letter) rejected cleanly
+    const giantCell = Array.from({ length: 70 }, (_, i) => `Line ${i + 1}`).join("\n");
+    await expect(
+      generateArtifact({
+        format: "pdf",
+        title: "Tall table row",
+        pageSize: "letter",
+        blocks: [{ type: "table", headers: ["Col"], rows: [[giantCell]] }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.row_too_tall" });
+  });
+
+  test("PPTX splits overflowing slide tables across continuation slides and enforces total slide cap", async () => {
+    // 35 rows below subtitle + bullets must paginate across continuation slides repeating the header
+    const rows = Array.from({ length: 35 }, (_, i) => [`Row ${i + 1}`, `Value ${i + 1}`]);
+    const artifact = await generateArtifact({
+      format: "pptx",
+      title: "Overflow Deck",
+      slides: [
+        {
+          title: "Regional Metrics",
+          subtitle: "Quarterly breakdown",
+          bullets: ["Bullet one", "Bullet two"],
+          table: { headers: ["Region", "Metric"], rows },
+        },
+      ],
+    });
+    const zip = unzipSync(artifact.bytes);
+    const slideFiles = Object.keys(zip).filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k));
+    // Cover + original slide + at least 2 continuation slides
+    expect(slideFiles.length).toBeGreaterThanOrEqual(4);
+    const allSlideXml = slideFiles.map((k) => decoder.decode(zip[k])).join("\n");
+    expect(allSlideXml).toContain("Regional Metrics (cont.)");
+    expect(allSlideXml).toContain("Row 1");
+    expect(allSlideXml).toContain("Row 35");
+
+    // Pre-validation rejects decks whose continuation slides push total resulting slides past maxSlides (100)
+    await expect(
+      generateArtifact({
+        format: "pptx",
+        title: "Too Many Resulting Slides",
+        slides: Array.from({ length: 40 }, (_, idx) => ({
+          title: `Slide ${idx + 1}`,
+          bullets: ["Context"],
+          table: {
+            headers: ["Col A", "Col B"],
+            rows: Array.from({ length: 35 }, (_, r) => [`R${r + 1}`, `V${r + 1}`]),
+          },
+        })),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.too_many_slides" });
   });
 
   test("generate_drive_artifact is excluded from code_run read-only allowlist", () => {

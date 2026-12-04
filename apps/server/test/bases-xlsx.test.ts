@@ -249,6 +249,111 @@ describe("bases XLSX export and import", () => {
       const xxeRes = await postImport(Buffer.from(xxe).toString("base64"));
       expect(xxeRes.status).toBe(400);
       expect(xxeRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Forged originalSize=1 zip bomb: chunked Unzip aborts as soon as inflated bytes cross the cap.
+      const rawBomb = zipSync(
+        {
+          "[Content_Types].xml": new TextEncoder().encode("<Types/>"),
+          "xl/worksheets/sheet1.xml": new Uint8Array(50 * 1024 * 1024),
+        },
+        { level: 9 },
+      );
+      const forgedBomb = new Uint8Array(rawBomb);
+      const bombView = new DataView(forgedBomb.buffer);
+      for (let i = 0; i < forgedBomb.length - 30; i++) {
+        if (
+          forgedBomb[i] === 0x50 &&
+          forgedBomb[i + 1] === 0x4b &&
+          forgedBomb[i + 2] === 0x03 &&
+          forgedBomb[i + 3] === 0x04 &&
+          bombView.getUint32(i + 22, true) > 1000
+        ) {
+          bombView.setUint32(i + 22, 1, true);
+        }
+        if (
+          forgedBomb[i] === 0x50 &&
+          forgedBomb[i + 1] === 0x4b &&
+          forgedBomb[i + 2] === 0x01 &&
+          forgedBomb[i + 3] === 0x02 &&
+          bombView.getUint32(i + 24, true) > 1000
+        ) {
+          bombView.setUint32(i + 24, 1, true);
+        }
+      }
+      const forgedRes = await postImport(Buffer.from(forgedBomb).toString("base64"));
+      expect(forgedRes.status).toBe(400);
+      expect(forgedRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Huge <mergeCell ref="A1:XFD1048576"/> DoS payload rejected before ExcelJS xlsx.load runs.
+      const enc = new TextEncoder();
+      const mergeBomb = zipSync({
+        "[Content_Types].xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+        ),
+        "_rels/.rels": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        ),
+        "xl/workbook.xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        ),
+        "xl/_rels/workbook.xml.rels": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        ),
+        "xl/worksheets/sheet1.xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells></worksheet>',
+        ),
+      });
+      const mergeBombRes = await postImport(Buffer.from(mergeBomb).toString("base64"));
+      expect(mergeBombRes.status).toBe(400);
+      expect(mergeBombRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Small valid merged cell range imports cleanly.
+      const smallMergeWb = new ExcelJS.Workbook();
+      const smSheet = smallMergeWb.addWorksheet("Merged");
+      smSheet.addRow(["Name", "Note"]);
+      smSheet.addRow(["Valid Row", "Ok"]);
+      smSheet.mergeCells("A2:B2");
+      const smBuf = new Uint8Array((await smallMergeWb.xlsx.writeBuffer()) as ArrayBuffer);
+      const smRes = await postImport(Buffer.from(smBuf).toString("base64"));
+      expect(smRes.status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "preserves data columns wider than row 1 header by padding deterministic fallback column names",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ragged"));
+      const { workspaceId: ws } = await seedWorkspace(server, ana, "Ragged XLSX Lab");
+      const api = basesApi(ana.browser);
+
+      // Row 1 only defines A1="Name" (B1 empty), while row 2 has A2="Venda" and B2=1250.
+      const wb = new ExcelJS.Workbook();
+      const wsSheet = wb.addWorksheet("Ragged");
+      wsSheet.getCell("A1").value = "Name";
+      wsSheet.getCell("A2").value = "Venda";
+      wsSheet.getCell("B2").value = 1250;
+      const bytes = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+
+      const createRes = await ana.browser.json(`/api/v1/workspaces/${ws}/bases/import`, "POST", {
+        title: "Ragged Import",
+        xlsxBase64: Buffer.from(bytes).toString("base64"),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await body(createRes)) as {
+        id: string;
+        tables: { id: string; defs: { id: string; name: string; type: string }[]; titlePropId: string }[];
+      };
+      const tbl = created.tables[0];
+      if (!tbl) throw new Error("missing table");
+      expect(tbl.defs.map((d) => d.name)).toEqual(["Name", "Column 2"]);
+      const col2 = tbl.defs.find((d) => d.name === "Column 2");
+      expect(col2?.type).toBe("number");
+
+      const queried = await api.query(ws, created.id, tbl.id);
+      expect(queried.total).toBe(1);
+      expect(queried.rows[0]?.props[tbl.titlePropId]).toBe("Venda");
+      expect(queried.rows[0]?.props[col2?.id ?? ""]).toBe(1250);
     },
     SERVER_TEST_MS,
   );

@@ -332,8 +332,17 @@ const generateDriveArtifactTool = defineStored({
     const hasOwnTool = grants.some(
       (g) => g.connectionId === "" && g.scope === "tool:generate_drive_artifact",
     );
-    if (allow.denied("generate_drive_artifact") || (!allow.builtin("create_drive_file") && !hasOwnTool)) {
-      throw new ToolInputError("You do not have permission to write files to the Drive");
+    const requiredBuiltin = input.fileId ? "update_drive_file" : "create_drive_file";
+    if (
+      allow.denied("generate_drive_artifact") ||
+      allow.denied(requiredBuiltin) ||
+      (!allow.builtin(requiredBuiltin) && !hasOwnTool)
+    ) {
+      throw new ToolInputError(
+        input.fileId
+          ? "You do not have permission to update files in the Drive"
+          : "You do not have permission to write files to the Drive",
+      );
     }
 
     if (input.fileId) {

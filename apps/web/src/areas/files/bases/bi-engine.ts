@@ -24,6 +24,7 @@ export interface BiDataset {
   baseId: string;
   tableId: string;
   title: string;
+  titlePropId?: string;
   defs: readonly BasePropDef[];
   rows: readonly BaseRow[];
   linked: Readonly<Record<string, BaseLinkedRow>>;
@@ -216,17 +217,22 @@ export function extractCellValue(
   }
 }
 
+interface ExtractedBiRow {
+  raw: BaseRow;
+  display: Record<string, BiValue>;
+}
+
 function extractRows(
   dataset: BiDataset,
   keyFn: (propId: string) => string,
   names?: (actor: ActorRef) => string,
-): Record<string, BiValue>[] {
+): ExtractedBiRow[] {
   return dataset.rows.map((row) => {
-    const record: Record<string, BiValue> = {};
+    const display: Record<string, BiValue> = {};
     for (const def of dataset.defs) {
-      record[keyFn(def.id)] = extractCellValue(def, row, dataset.linked, names);
+      display[keyFn(def.id)] = extractCellValue(def, row, dataset.linked, names);
     }
-    return record;
+    return { raw: row, display };
   });
 }
 
@@ -236,6 +242,123 @@ function normalizeJoinKey(value: BiValue | undefined): string | null {
   if (typeof value === "boolean") return value ? "true" : "false";
   const trimmed = value.trim().toLowerCase();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function relationRowIds(def: BasePropDef, row: BaseRow): string[] {
+  const v = row.props[def.id];
+  if (!Array.isArray(v)) return [];
+  const seen = new Set<string>();
+  for (const entry of v) {
+    if (typeof entry === "string" && entry.trim().length > 0) seen.add(`id:${entry.trim()}`);
+  }
+  return [...seen];
+}
+
+function joinKeysForRow(
+  entry: ExtractedBiRow,
+  colKey: string,
+  ownDef: BasePropDef | undefined,
+  ownDataset: BiDataset,
+  otherDef: BasePropDef | undefined,
+): string[] {
+  // Relation columns join strictly by target row IDs (never display titles) so identically named rows never cross-join.
+  if (ownDef?.type === "relation") {
+    return relationRowIds(ownDef, entry.raw);
+  }
+  // When the counterpart is a relation targeting this table and this side selects the title column, match this row's ID.
+  if (otherDef?.type === "relation") {
+    const titleId = ownDataset.titlePropId ?? ownDataset.defs[0]?.id;
+    const targetsThisTable =
+      otherDef.relation?.tableId === ownDataset.tableId ||
+      (otherDef.relation?.tableId === undefined && ownDef?.id === titleId);
+    if (targetsThisTable && ownDef?.id === titleId && entry.raw.id) {
+      return [`id:${entry.raw.id}`];
+    }
+  }
+  const normalized = normalizeJoinKey(entry.display[colKey]);
+  return normalized !== null ? [normalized] : [];
+}
+
+/**
+ * Picks a coordinated default `(leftKey, rightKey)` join pair across two datasets.
+ * Keeps valid existing selections (matching the missing counterpart when only one side is valid) and prefers
+ * relation links before matching column names.
+ */
+export function pickDefaultJoinKeys(
+  primary: Pick<BiDataset, "tableId" | "titlePropId" | "defs">,
+  secondary: Pick<BiDataset, "tableId" | "titlePropId" | "defs">,
+  currentLeftKey: string,
+  currentRightKey: string,
+): { leftKey: string; rightKey: string } {
+  const leftId = currentLeftKey.startsWith("left:") ? currentLeftKey.slice(5) : "";
+  const rightId = currentRightKey.startsWith("right:") ? currentRightKey.slice(6) : "";
+  const existingLeft = primary.defs.find((d) => d.id === leftId);
+  const existingRight = secondary.defs.find((d) => d.id === rightId);
+  if (existingLeft && existingRight) {
+    return { leftKey: leftKeyOf(existingLeft.id), rightKey: rightKeyOf(existingRight.id) };
+  }
+
+  const primaryTitle = primary.defs.find((d) => d.id === primary.titlePropId) ?? primary.defs[0];
+  const secondaryTitle = secondary.defs.find((d) => d.id === secondary.titlePropId) ?? secondary.defs[0];
+
+  const matchCounterpart = (
+    def: BasePropDef,
+    own: Pick<BiDataset, "tableId" | "titlePropId" | "defs">,
+    other: Pick<BiDataset, "tableId" | "titlePropId" | "defs">,
+  ): BasePropDef | undefined => {
+    const otherTitle = other.defs.find((d) => d.id === other.titlePropId) ?? other.defs[0];
+    if (def.type === "relation" && def.relation?.tableId === other.tableId) return otherTitle;
+    if (def.type === "relation" && def.relation?.tableId) {
+      const sharedRel = other.defs.find(
+        (d) => d.type === "relation" && d.relation?.tableId === def.relation?.tableId,
+      );
+      if (sharedRel) return sharedRel;
+    }
+    const ownTitleId = own.titlePropId ?? own.defs[0]?.id;
+    if (def.id === ownTitleId) {
+      const reverseRel = other.defs.find((d) => d.type === "relation" && d.relation?.tableId === own.tableId);
+      if (reverseRel) return reverseRel;
+    }
+    return other.defs.find((d) => d.name.toLowerCase() === def.name.toLowerCase()) ?? other.defs[0];
+  };
+
+  if (existingLeft) {
+    const matched = matchCounterpart(existingLeft, primary, secondary);
+    return { leftKey: leftKeyOf(existingLeft.id), rightKey: matched ? rightKeyOf(matched.id) : "" };
+  }
+  if (existingRight) {
+    const matched = matchCounterpart(existingRight, secondary, primary);
+    return { leftKey: matched ? leftKeyOf(matched.id) : "", rightKey: rightKeyOf(existingRight.id) };
+  }
+
+  // Fresh pair: prefer relation -> target table title, then shared relation target, then matching column names.
+  const leftRelToRight = primary.defs.find(
+    (d) => d.type === "relation" && d.relation?.tableId === secondary.tableId,
+  );
+  if (leftRelToRight && secondaryTitle) {
+    return { leftKey: leftKeyOf(leftRelToRight.id), rightKey: rightKeyOf(secondaryTitle.id) };
+  }
+  const rightRelToLeft = secondary.defs.find(
+    (d) => d.type === "relation" && d.relation?.tableId === primary.tableId,
+  );
+  if (rightRelToLeft && primaryTitle) {
+    return { leftKey: leftKeyOf(primaryTitle.id), rightKey: rightKeyOf(rightRelToLeft.id) };
+  }
+  for (const pd of primary.defs) {
+    if (pd.type !== "relation" || !pd.relation?.tableId) continue;
+    const sd = secondary.defs.find(
+      (d) => d.type === "relation" && d.relation?.tableId === pd.relation?.tableId,
+    );
+    if (sd) return { leftKey: leftKeyOf(pd.id), rightKey: rightKeyOf(sd.id) };
+  }
+  for (const pd of primary.defs) {
+    const sd = secondary.defs.find((d) => d.name.toLowerCase() === pd.name.toLowerCase());
+    if (sd) return { leftKey: leftKeyOf(pd.id), rightKey: rightKeyOf(sd.id) };
+  }
+  return {
+    leftKey: primary.defs[0] ? leftKeyOf(primary.defs[0].id) : "",
+    rightKey: secondary.defs[0] ? rightKeyOf(secondary.defs[0].id) : "",
+  };
 }
 
 function toFiniteNumber(value: BiValue | undefined): number | null {
@@ -249,28 +372,39 @@ function toFiniteNumber(value: BiValue | undefined): number | null {
   return null;
 }
 
-function matchesFilter(cell: BiValue | undefined, filter: BiFilter): boolean {
+function matchesFilter(
+  cell: BiValue | undefined,
+  filter: BiFilter,
+  colType: BiColumn["type"] = "text",
+): boolean {
   const target = filter.value.trim();
   if (filter.op === "contains") {
     if (cell === null || cell === undefined) return false;
     return String(cell).toLowerCase().includes(target.toLowerCase());
   }
-  const leftNum = toFiniteNumber(cell);
-  const rightNum = toFiniteNumber(target);
-  if (leftNum !== null && rightNum !== null) {
-    switch (filter.op) {
-      case "=":
-        return leftNum === rightNum;
-      case "!=":
-        return leftNum !== rightNum;
-      case ">":
-        return leftNum > rightNum;
-      case ">=":
-        return leftNum >= rightNum;
-      case "<":
-        return leftNum < rightNum;
-      case "<=":
-        return leftNum <= rightNum;
+  // Only apply numeric comparison for declared numeric columns (or numeric formula/rollup outputs),
+  // so text codes like "00123" never coerce to 123 and falsely match "123".
+  if (colType === "number" || typeof cell === "number") {
+    const leftNum = toFiniteNumber(cell);
+    const rightNum = toFiniteNumber(target);
+    if (leftNum !== null && rightNum !== null) {
+      switch (filter.op) {
+        case "=":
+          return leftNum === rightNum;
+        case "!=":
+          return leftNum !== rightNum;
+        case ">":
+          return leftNum > rightNum;
+        case ">=":
+          return leftNum >= rightNum;
+        case "<":
+          return leftNum < rightNum;
+        case "<=":
+          return leftNum <= rightNum;
+      }
+    }
+    if (colType === "number") {
+      return filter.op === "!=";
     }
   }
   const leftStr = cell === null || cell === undefined ? "" : String(cell).trim().toLowerCase();
@@ -348,45 +482,60 @@ export function runBiQuery(query: BiQuery): BiResult {
     const leftKey = query.join.leftKey.startsWith("left:")
       ? query.join.leftKey
       : leftKeyOf(query.join.leftKey);
+    const leftPropId = leftKey.slice(5);
+    const rightPropId = rightKey.slice(6);
+    const leftDef = query.primary.defs.find((d) => d.id === leftPropId);
+    const rightDef = secondary.defs.find((d) => d.id === rightPropId);
     const emptyRight: Record<string, BiValue> = {};
     for (const def of secondary.defs) emptyRight[rightKeyOf(def.id)] = null;
 
     for (const r of rightRows) {
-      const k = normalizeJoinKey(r[rightKey]);
-      if (k === null) continue;
-      const bucket = rightIndex.get(k);
-      if (bucket) bucket.push(r);
-      else rightIndex.set(k, [r]);
+      const keys = joinKeysForRow(r, rightKey, rightDef, secondary, leftDef);
+      for (const k of keys) {
+        const bucket = rightIndex.get(k);
+        if (bucket) bucket.push(r.display);
+        else rightIndex.set(k, [r.display]);
+      }
     }
 
     combined = [];
     outer: for (const l of leftRows) {
-      const k = normalizeJoinKey(l[leftKey]);
-      const matches = k !== null ? rightIndex.get(k) : undefined;
-      if (matches && matches.length > 0) {
+      const keys = joinKeysForRow(l, leftKey, leftDef, query.primary, rightDef);
+      let matchedAny = false;
+      const seenRight = new Set<Record<string, BiValue>>();
+      for (const k of keys) {
+        const matches = rightIndex.get(k);
+        if (!matches?.length) continue;
         for (const r of matches) {
+          if (seenRight.has(r)) continue;
+          seenRight.add(r);
+          matchedAny = true;
           if (combined.length >= BI_MAX_JOIN_OUTPUT) {
             joinTruncated = true;
             break outer;
           }
-          combined.push({ ...l, ...r });
+          combined.push({ ...l.display, ...r });
         }
-      } else if (query.join.type === "left") {
+      }
+      if (!matchedAny && query.join.type === "left") {
         if (combined.length >= BI_MAX_JOIN_OUTPUT) {
           joinTruncated = true;
           break;
         }
-        combined.push({ ...l, ...emptyRight });
+        combined.push({ ...l.display, ...emptyRight });
       }
     }
   } else {
-    combined = leftRows;
+    combined = leftRows.map((entry) => entry.display);
   }
 
   // Filters
+  const colTypes = new Map<string, BiColumn["type"]>(allCols.map((c) => [c.key, c.type]));
   const activeFilters = (query.filters ?? []).filter((f) => f.column !== "" && f.value.trim() !== "");
   const filtered = activeFilters.length
-    ? combined.filter((row) => activeFilters.every((f) => matchesFilter(row[f.column], f)))
+    ? combined.filter((row) =>
+        activeFilters.every((f) => matchesFilter(row[f.column], f, colTypes.get(f.column) ?? "text")),
+      )
     : combined;
 
   // Group by + aggregations
@@ -484,6 +633,22 @@ function formatBiCell(value: BiValue | undefined): string {
   if (value === null || value === undefined) return "";
   if (typeof value === "boolean") return value ? "true" : "false";
   return String(value);
+}
+
+/** Formats a BI export filename, explicitly marking capped/partial results in the filename itself. */
+export function biExportFileName(stem: string, result: BiResult, ext: "csv" | "xlsx"): string {
+  const safeStem = stem.trim() || "bi-query";
+  if (!result.truncated) return `${safeStem}.${ext}`;
+  if (result.partialSources.length === 1) {
+    const src = result.partialSources[0] as BiPartialSource;
+    return `${safeStem}-partial-${src.loaded}-of-${src.total}.${ext}`;
+  }
+  if (result.partialSources.length > 1) {
+    const loaded = result.partialSources.reduce((sum, src) => sum + src.loaded, 0);
+    const total = result.partialSources.reduce((sum, src) => sum + src.total, 0);
+    return `${safeStem}-partial-${loaded}-of-${total}.${ext}`;
+  }
+  return `${safeStem}-partial-cap-${BI_MAX_JOIN_OUTPUT}.${ext}`;
 }
 
 /** Exports a BI query result to RFC 4180 CSV with OWASP formula-injection protection. */

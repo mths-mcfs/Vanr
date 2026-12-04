@@ -3,9 +3,11 @@ import { describe, expect, test } from "bun:test";
 import type { BasePropDef, BaseRow } from "@vanr/contract";
 import {
   type BiDataset,
+  biExportFileName,
   biResultToCsv,
   biResultToXlsx,
   leftKeyOf,
+  pickDefaultJoinKeys,
   rightKeyOf,
   runBiQuery,
 } from "./bi-engine.ts";
@@ -217,5 +219,152 @@ describe("bi-engine", () => {
     expect(rawText).toContain("xl/worksheets/sheet1.xml");
     expect(rawText).toContain("&apos;=HYPERLINK(&quot;http://evil&quot;)");
     expect(rawText).toContain("<v>99.5</v>");
+  });
+
+  test("relation columns join by row ID (never display title) so identically named rows never cross-join", () => {
+    const projectsDefs: BasePropDef[] = [
+      { id: "pr_name", name: "Name", type: "text" },
+      { id: "pr_budget", name: "Budget", type: "number" },
+    ];
+    const projects: BiDataset = {
+      baseId: "base_projects",
+      tableId: "tbl_projects",
+      title: "Projects",
+      titlePropId: "pr_name",
+      defs: projectsDefs,
+      rows: [
+        row("dbr_p1", "tbl_projects", "base_projects", { pr_name: "Alpha", pr_budget: 100 }),
+        row("dbr_p2", "tbl_projects", "base_projects", { pr_name: "Alpha", pr_budget: 500 }),
+      ],
+      linked: {},
+      total: 2,
+      loaded: 2,
+      truncated: false,
+    };
+    const tasksDefs: BasePropDef[] = [
+      { id: "t_name", name: "Task", type: "text" },
+      { id: "t_proj", name: "Project", type: "relation", relation: { tableId: "tbl_projects" } },
+    ];
+    const tasks: BiDataset = {
+      baseId: "base_tasks",
+      tableId: "tbl_tasks",
+      title: "Tasks",
+      titlePropId: "t_name",
+      defs: tasksDefs,
+      rows: [
+        row("dbr_t1", "tbl_tasks", "base_tasks", { t_name: "Design", t_proj: ["dbr_p1"] }),
+        row("dbr_t2", "tbl_tasks", "base_tasks", { t_name: "Deploy", t_proj: ["dbr_p2"] }),
+      ],
+      linked: {
+        dbr_p1: { title: "Alpha", tableId: "tbl_projects", databaseId: "base_projects" },
+        dbr_p2: { title: "Alpha", tableId: "tbl_projects", databaseId: "base_projects" },
+      },
+      total: 2,
+      loaded: 2,
+      truncated: false,
+    };
+
+    // Default join pair prefers the relation -> target table title pair.
+    const defaultKeys = pickDefaultJoinKeys(tasks, projects, "", "");
+    expect(defaultKeys).toEqual({ leftKey: leftKeyOf("t_proj"), rightKey: rightKeyOf("pr_name") });
+
+    // Joining Tasks.Project -> Projects.Name matches strictly by row ID (2 rows, NOT 4 cross-joined rows)
+    // while keeping "Alpha" as the displayed/exported value.
+    const joined = runBiQuery({
+      primary: tasks,
+      join: {
+        dataset: projects,
+        type: "inner",
+        leftKey: leftKeyOf("t_proj"),
+        rightKey: rightKeyOf("pr_name"),
+      },
+    });
+    expect(joined.rows).toHaveLength(2);
+    expect(joined.rows[0]?.[leftKeyOf("t_name")]).toBe("Design");
+    expect(joined.rows[0]?.[leftKeyOf("t_proj")]).toBe("Alpha");
+    expect(joined.rows[0]?.[rightKeyOf("pr_budget")]).toBe(100);
+    expect(joined.rows[1]?.[leftKeyOf("t_name")]).toBe("Deploy");
+    expect(joined.rows[1]?.[rightKeyOf("pr_budget")]).toBe(500);
+  });
+
+  test("filter comparisons respect declared column type so text code '00123' does not match '123'", () => {
+    const codesDataset: BiDataset = {
+      baseId: "base_codes",
+      tableId: "tbl_codes",
+      title: "Codes",
+      defs: [
+        { id: "p_code", name: "Code", type: "text" },
+        { id: "p_amt", name: "Amount", type: "number" },
+      ],
+      rows: [
+        row("r1", "tbl_codes", "base_codes", { p_code: "00123", p_amt: 20 }),
+        row("r2", "tbl_codes", "base_codes", { p_code: "123", p_amt: 150 }),
+      ],
+      linked: {},
+      total: 2,
+      loaded: 2,
+      truncated: false,
+    };
+
+    // Text column uses string comparison: "00123" != "123"
+    const eq123 = runBiQuery({
+      primary: codesDataset,
+      filters: [{ column: leftKeyOf("p_code"), op: "=", value: "123" }],
+    });
+    expect(eq123.rows.map((r) => r[leftKeyOf("p_code")])).toEqual(["123"]);
+
+    const eq00123 = runBiQuery({
+      primary: codesDataset,
+      filters: [{ column: leftKeyOf("p_code"), op: "=", value: "00123" }],
+    });
+    expect(eq00123.rows.map((r) => r[leftKeyOf("p_code")])).toEqual(["00123"]);
+
+    // Numeric column stays numeric: 20 is NOT >= 100 (unlike lexicographic "20" >= "100")
+    const numGte100 = runBiQuery({
+      primary: codesDataset,
+      filters: [{ column: leftKeyOf("p_amt"), op: ">=", value: "100" }],
+    });
+    expect(numGte100.rows.map((r) => r[leftKeyOf("p_amt")])).toEqual([150]);
+  });
+
+  test("pickDefaultJoinKeys matches pairs coherently and respects a single valid existing key", () => {
+    const left = {
+      tableId: "tbl_a",
+      titlePropId: "a_id",
+      defs: [
+        { id: "a_id", name: "Title", type: "text" as const },
+        { id: "a_sku", name: "SKU", type: "text" as const },
+      ],
+    };
+    const right = {
+      tableId: "tbl_b",
+      titlePropId: "b_id",
+      defs: [
+        { id: "b_id", name: "Label", type: "text" as const },
+        { id: "b_sku", name: "sku", type: "text" as const },
+      ],
+    };
+    // Fresh pair matches SKU <-> sku together
+    expect(pickDefaultJoinKeys(left, right, "", "")).toEqual({
+      leftKey: leftKeyOf("a_sku"),
+      rightKey: rightKeyOf("b_sku"),
+    });
+    // Existing valid left key matches its counterpart on the right
+    expect(pickDefaultJoinKeys(left, right, leftKeyOf("a_sku"), rightKeyOf("stale"))).toEqual({
+      leftKey: leftKeyOf("a_sku"),
+      rightKey: rightKeyOf("b_sku"),
+    });
+  });
+
+  test("biExportFileName marks capped exports with partial loaded-of-total suffix", () => {
+    const complete = runBiQuery({ primary: ordersDataset });
+    expect(biExportFileName("orders-bi", complete, "csv")).toBe("orders-bi.csv");
+    expect(biExportFileName("orders-bi", complete, "xlsx")).toBe("orders-bi.xlsx");
+
+    const partial = runBiQuery({
+      primary: { ...ordersDataset, loaded: 2000, total: 3450, truncated: true },
+    });
+    expect(biExportFileName("orders-bi", partial, "csv")).toBe("orders-bi-partial-2000-of-3450.csv");
+    expect(biExportFileName("orders-bi", partial, "xlsx")).toBe("orders-bi-partial-2000-of-3450.xlsx");
   });
 });

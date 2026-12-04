@@ -727,7 +727,12 @@ function Loaded({
       )}
       {biOpen && (
         <Suspense fallback={<ScreenLoading />}>
-          <BiQueryPanel workspaceId={workspaceId} currentBase={base} onClose={() => setBiOpen(false)} />
+          <BiQueryPanel
+            workspaceId={workspaceId}
+            currentBase={base}
+            activeTableId={table.id}
+            onClose={() => setBiOpen(false)}
+          />
         </Suspense>
       )}
       {editing !== null && (
