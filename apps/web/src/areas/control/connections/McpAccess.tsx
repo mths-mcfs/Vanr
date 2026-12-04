@@ -11,7 +11,7 @@ import {
   type McpTokenCreated,
 } from "@vanr/contract";
 import { Button, Callout, Checkbox, Chip, EmptyState, Field, Input } from "@vanr/ui";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouteParams } from "../../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
@@ -31,7 +31,9 @@ const SCOPE_KEY: Record<McpScope, `mcpToken.scope.${McpScope}`> = {
   calendar: "mcpToken.scope.calendar",
 };
 
-type CreateResult = { matched: true; created: McpTokenCreated } | { matched: false; token: McpToken };
+type Banner = { kind: "created"; token: McpTokenCreated } | { kind: "mismatch"; token: McpToken };
+
+type CreateResult = { matched: boolean; token: McpToken };
 
 function sameScopes(a: readonly McpScope[], b: readonly McpScope[]): boolean {
   const left = new Set(a);
@@ -45,10 +47,19 @@ export function McpAccessSection() {
   const outcome = useOutcome();
   const client = useVanrClient();
   const queryClient = useQueryClient();
+  const createLatch = useLatch();
   const revokeLatch = useLatch();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const { workspaceId } = useRouteParams("settings");
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<McpScope[]>(() => [...DEFAULT_MCP_SCOPES]);
+  const [banner, setBanner] = useState<Banner | null>(null);
   const tokens = useApiQuery("listMcpTokens", { workspaceId });
   const reread = () => [{ method: "listMcpTokens" as const, args: { workspaceId } }];
   const create = useMutation({
@@ -58,11 +69,12 @@ export function McpAccessSection() {
       body: { name: string; scopes: McpScope[] };
     }): Promise<CreateResult> => {
       const created = await client.call("createMcpToken", args);
-      if (sameScopes(created.scopes, args.body.scopes)) {
-        return { matched: true, created };
-      }
       const { token: _discarded, ...metadata } = created;
-      return { matched: false, token: metadata };
+      const matched = sameScopes(created.scopes, args.body.scopes);
+      if (mountedRef.current) {
+        setBanner(matched ? { kind: "created", token: created } : { kind: "mismatch", token: metadata });
+      }
+      return { matched, token: metadata };
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({
@@ -71,15 +83,11 @@ export function McpAccessSection() {
     },
   });
   const revoke = useApiMutation("revokeMcpToken", { invalidates: reread });
-  const banner = create.data;
-  const bannerTokenId = banner ? (banner.matched ? banner.created.id : banner.token.id) : null;
-  const bannerTokenIdRef = useRef<string | null>(null);
-  bannerTokenIdRef.current = bannerTokenId;
   const date = (iso: string) =>
     new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(iso));
   const command =
-    banner?.matched === true
-      ? `claude mcp add --transport http ${SERVER_NAME} ${window.location.origin}/api/mcp \\\n  --header "Authorization: Bearer ${banner.created.token}"`
+    banner?.kind === "created"
+      ? `claude mcp add --transport http ${SERVER_NAME} ${window.location.origin}/api/mcp \\\n  --header "Authorization: Bearer ${banner.token.token}"`
       : "";
 
   const toggleScope = (scope: McpScope, checked: boolean) => {
@@ -93,16 +101,17 @@ export function McpAccessSection() {
 
   const onCreate = () => {
     const trimmed = name.trim();
-    if (!trimmed || selected.length === 0 || create.isPending) return;
-    create.mutate(
-      { workspaceId, body: { name: trimmed, scopes: [...selected] } },
-      {
-        onSuccess: () => {
-          setName("");
-          setSelected([...DEFAULT_MCP_SCOPES]);
+    if (!trimmed || selected.length === 0) return;
+    createLatch(() =>
+      create.mutateAsync({ workspaceId, body: { name: trimmed, scopes: [...selected] } }).then(
+        () => {
+          if (mountedRef.current) {
+            setName("");
+            setSelected([...DEFAULT_MCP_SCOPES]);
+          }
         },
-        onError: (error) => outcome.failed(error),
-      },
+        (error: unknown) => outcome.failed(error),
+      ),
     );
   };
 
@@ -110,7 +119,9 @@ export function McpAccessSection() {
     revokeLatch(() =>
       revoke.mutateAsync({ workspaceId, tokenId }).then(
         () => {
-          if (bannerTokenIdRef.current === tokenId) create.reset();
+          if (mountedRef.current) {
+            setBanner((cur) => (cur?.token.id === tokenId ? null : cur));
+          }
         },
         (error: unknown) => outcome.failed(error),
       ),
@@ -159,17 +170,17 @@ export function McpAccessSection() {
           </div>
         </fieldset>
       </form>
-      {banner?.matched === true && (
+      {banner?.kind === "created" && (
         <Callout tone="warning" title={t("mcpToken.copyNow")}>
           <pre className="mcp-access__command">{command}</pre>
           <div className="approval__actions">
-            <Button variant="secondary" size="sm" onClick={() => create.reset()}>
+            <Button variant="secondary" size="sm" onClick={() => setBanner(null)}>
               {t("mcpToken.done")}
             </Button>
           </div>
         </Callout>
       )}
-      {banner?.matched === false && (
+      {banner?.kind === "mismatch" && (
         <Callout tone="danger" title={t("mcpToken.scopeMismatchTitle")}>
           <p>
             {t("mcpToken.scopeMismatchBody", {
@@ -186,7 +197,7 @@ export function McpAccessSection() {
             >
               {t("mcpToken.revoke")}
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => create.reset()}>
+            <Button variant="secondary" size="sm" onClick={() => setBanner(null)}>
               {t("mcpToken.dismiss")}
             </Button>
           </div>

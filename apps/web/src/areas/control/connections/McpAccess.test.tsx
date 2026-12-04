@@ -43,10 +43,12 @@ describe("tokens for outside agents", () => {
     expect(command).toContain("/api/mcp");
     expect(command).toMatch(/Authorization: Bearer vanrmcp_\w+/);
     expect(shown).toBeDefined();
+    // Even while the one-time command is visible, the raw bearer never enters TanStack's MutationCache.
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
 
     await app.user.click(within(part).getByRole("button", { name: "I copied it" }));
     expect(part.querySelector(".mcp-access__command") === null).toBe(true);
-    await waitFor(() => expect(mutationCacheText(app)).not.toContain("vanrmcp_"));
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
     const list = within(part).getByRole("list", { name: "Your tokens" });
     expect(list.textContent).toContain("Laptop");
     expect(list.textContent).toContain("Chat");
@@ -224,6 +226,7 @@ describe("tokens for outside agents", () => {
     expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(1);
     expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
 
     // Same synchronous latch protects the token list's Revoke button.
     server.agentAccess.legacyMcpTokens = false;
@@ -242,5 +245,76 @@ describe("tokens for outside agents", () => {
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
     expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(2);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+  });
+
+  test("revoking token A while creating token B finishes never discards B's one-time copy command", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+
+    await app.user.type(within(part).getByLabelText("Name"), "Token A");
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+    await within(part).findByText("Copy this now: the token won't show again.");
+    const commandA = part.querySelector(".mcp-access__command")?.textContent ?? "";
+    expect(commandA).toMatch(/Authorization: Bearer vanrmcp_\w+/);
+
+    const heldRevoke = server.hold("revokeMcpToken");
+    const heldCreate = server.hold("createMcpToken");
+
+    const list = within(part).getByRole("list", { name: "Your tokens" });
+    await app.user.click(within(list).getByRole("button", { name: "Revoke Token A" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(1),
+    );
+
+    const nameInput = within(part).getByLabelText("Name");
+    await app.user.type(nameInput, "Token B");
+    const form = nameInput.closest("form") as HTMLFormElement;
+
+    // Submit Create B and resolve Revoke A before React flushes Create B's pending state.
+    await act(async () => {
+      fireEvent.submit(form);
+      heldRevoke.release();
+    });
+    await waitFor(() => expect(part.querySelector(".mcp-access__command")).toBeNull());
+
+    await act(async () => {
+      heldCreate.release();
+    });
+
+    await within(part).findByText("Copy this now: the token won't show again.");
+    const commandB = part.querySelector(".mcp-access__command")?.textContent ?? "";
+    expect(commandB).toMatch(/Authorization: Bearer vanrmcp_\w+/);
+    expect(commandB).not.toBe(commandA);
+    await waitFor(() => {
+      const updatedList = within(part).getByRole("list", { name: "Your tokens" });
+      expect(updatedList.textContent).toContain("Token B");
+      expect(updatedList.textContent).not.toContain("Token A");
+    });
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
+  });
+
+  test("a failed second create preserves the existing uncopied token banner and keeps the form editable", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+
+    await app.user.type(within(part).getByLabelText("Name"), "Token A");
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+    await within(part).findByText("Copy this now: the token won't show again.");
+    const commandA = part.querySelector(".mcp-access__command")?.textContent ?? "";
+    expect(commandA).toMatch(/Authorization: Bearer vanrmcp_\w+/);
+
+    server.force("createMcpToken", { kind: "error", status: 409, code: "conflict" });
+    const nameInput = within(part).getByLabelText("Name") as HTMLInputElement;
+    await app.user.type(nameInput, "Token B");
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+
+    await waitFor(() => expect(document.querySelector('.vr-toast[data-tone="danger"]')).not.toBeNull());
+    expect(within(part).getByText("Copy this now: the token won't show again.")).toBeDefined();
+    expect(part.querySelector(".mcp-access__command")?.textContent).toBe(commandA);
+    expect(nameInput.value).toBe("Token B");
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
   });
 });

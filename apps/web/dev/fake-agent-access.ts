@@ -77,6 +77,7 @@ export class FakeAgentAccess {
   inboxAvailable = true;
   /** The tokens for the product's MCP server, each of one person in one workspace. */
   mcpTokens: (T.McpToken & { workspaceId: string; userId: string })[] = [];
+  private mcpTokenSeq = 0;
   /** Simulates an older server that ignores `scopes` and omits `scopes` from MCP token responses. */
   legacyMcpTokens = false;
 
@@ -92,6 +93,7 @@ export class FakeAgentAccess {
     this.inboxes = new Map();
     this.inboxAvailable = true;
     this.mcpTokens = [];
+    this.mcpTokenSeq = 0;
     this.legacyMcpTokens = false;
   }
 
@@ -311,10 +313,11 @@ export class FakeAgentAccess {
           scopes = MCP_SCOPES.filter((each) => picked.has(each));
         }
         if (mine(scope).length >= 10) return fail(409, "mcp.too_many_tokens", "At most 10 tokens");
-        const token = `vanrmcp_fake${this.mcpTokens.length + 1}abcd`;
+        const seq = ++this.mcpTokenSeq;
+        const token = `vanrmcp_fake${seq}abcd`;
         const at = this.host.now();
         const row = {
-          id: `mcpt_${this.mcpTokens.length + 1}`,
+          id: `mcpt_${seq}`,
           workspaceId: scope.workspaceId,
           userId: scope.user.id,
           name,
