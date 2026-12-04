@@ -253,6 +253,88 @@ describe("access, comments and proposals", () => {
     FakeCollabSocket.nextScope = "read-write";
   });
 
+  describe("by its passage in the text", () => {
+    const inText = async () =>
+      within(await screen.findByRole("textbox", { name: "Text of Press checklist" })).findByRole("region", {
+        name: "Proposed by Scout",
+      });
+
+    test("a change is accepted there as it is beside the page: one decision, one version", async () => {
+      const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+      const change = await inText();
+      expect(within(change).getByText("Cover the press and switch it off.")).toBeDefined();
+      const held = app.server.hold("decideWikiAnnotation");
+      await app.user.dblClick(within(change).getByRole("button", { name: "Accept" }));
+      held.release();
+      expect(await screen.findByText("Saved as version 3.")).toBeDefined();
+      await waitFor(() =>
+        expect(screen.queryByRole("region", { name: "Proposed by Scout" }) === null).toBe(true),
+      );
+      const decisions = app.server.calls.filter((call) => call.method === "decideWikiAnnotation");
+      expect(decisions).toHaveLength(1);
+      expect(app.server.wiki.pages[0]?.versions).toHaveLength(3);
+      expect(app.server.wiki.pages[0]?.versions.at(-1)?.body).toContain("Cover the press and switch it off.");
+    });
+
+    test("a change whose passage was published over meanwhile is said not to apply, and saves nothing", async () => {
+      const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+      const change = await inText();
+      const versions = app.server.wiki.pages[0]?.versions;
+      const last = versions?.at(-1);
+      if (last !== undefined) last.body = last.body.replace("Cover the press.", "Cover the stove.");
+      await app.user.click(within(change).getByRole("button", { name: "Accept" }));
+      expect(
+        await screen.findByText("A change no longer applies to the page, so it was not saved."),
+      ).toBeDefined();
+      expect(versions).toHaveLength(2);
+      expect(screen.queryByText(/^Saved as version/) === null).toBe(true);
+    });
+
+    test("a decision that fails is said by its change, which stays to be decided", async () => {
+      const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+      const change = await inText();
+      const said = change.textContent;
+      app.server.force("decideWikiAnnotation", { kind: "error", status: 500, code: "internal" });
+      await app.user.click(within(change).getByRole("button", { name: "Accept" }));
+      const alert = await screen.findByRole("alert");
+      expect(change.textContent).not.toBe(said);
+      expect(change.textContent).toContain(alert.textContent ?? "");
+      await app.user.click(within(change).getByRole("button", { name: "Accept" }));
+      expect(await screen.findByText("Saved as version 3.")).toBeDefined();
+    });
+
+    test("what it would bring is shown as written: no image or diagram of it is on the page", async () => {
+      const server = newServer();
+      const hunk = server.wiki.pages[0]?.proposals?.[0]?.hunks[0];
+      const asked =
+        "![x](https://attacker.example/p) <img src='https://attacker.example/q'>\n\n```mermaid\ngraph LR; A-->B\n```";
+      if (hunk !== undefined) hunk.newStr = asked;
+      await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+      const change = await inText();
+      expect(change.querySelector("ins")?.textContent).toContain(asked);
+      expect(
+        document.querySelector("[src*='attacker.example'], [href*='attacker.example'], .wiki-diagram") ===
+          null,
+      ).toBe(true);
+    });
+
+    test("a change that takes the passage out says so", async () => {
+      const server = newServer();
+      const hunk = server.wiki.pages[0]?.proposals?.[0]?.hunks[0];
+      if (hunk !== undefined) hunk.newStr = "";
+      await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+      expect(within(await inText()).getByText("Takes this passage out.")).toBeDefined();
+    });
+
+    test("who may not edit the page reads the change there without deciding it", async () => {
+      const server = newServer();
+      const checklist = server.wiki.pages[0];
+      if (checklist !== undefined) checklist.locked = true;
+      await renderApp({ path: PAGE, signedInAs: "usr_iris", server });
+      expect(within(await inText()).queryByRole("button") === null).toBe(true);
+    });
+  });
+
   test("a member who may not edit the page reads a proposal without deciding it", async () => {
     await renderApp({ path: `${WIKI}/holidays`, signedInAs: "usr_iris" });
     await screen.findByRole("heading", { level: 1, name: "Holidays" });

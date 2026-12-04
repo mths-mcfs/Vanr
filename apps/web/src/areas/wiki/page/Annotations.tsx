@@ -2,16 +2,18 @@
 // gone when the passage left the published text) and its replies; who started a thread or may edit
 // the page resolves it, who wrote a comment or an admin deletes it. A proposal is a set of changes an
 // agent suggested: each one is accepted or rejected on its own by whoever may edit the page, and an
-// accepted change lands on the published text as a new version.
+// accepted change lands on the published text as a new version. The same decision is offered beside the
+// page and by the passage itself (`ProposedChangeCard`): `useReview` holds the one way to make it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { WikiAnchor, WikiComment, WikiPage, WikiProposal } from "@vanr/contract";
+import type { WikiAnchor, WikiComment, WikiHunk, WikiPage, WikiProposal } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { Button, Callout, Icon, Textarea } from "@vanr/ui";
 import { Check, MessageSquare, RotateCcw, Trash2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
+import type { Proposed } from "../editor/proposals.ts";
 import { ActorFace, useActorName, useRole } from "../shared.tsx";
 
 const COMMENT_MAX = 10_000;
@@ -22,8 +24,7 @@ type Props = {
   /** A passage picked in the editor, waiting for its comment. */
   draft: WikiAnchor | null;
   onDraftDone: () => void;
-  /** How a decision ended: the changes saved into the page, the ones rejected, and the stale ones. */
-  onDecided: (decided: Decided) => void;
+  review: Review;
 };
 
 function Composer({
@@ -85,36 +86,31 @@ function Composer({
 
 export type Decided = { page: WikiPage; applied: number; rejected: number; stale: number };
 
-export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }: Props) {
-  const t = useMessages("wiki");
-  const common = useMessages("common");
-  const describe = useErrorMessage("wiki");
-  const when = useRelativeTime();
-  const name = useActorName(workspaceId);
-  const { role, userId } = useRole(workspaceId);
-  const notes = useApiQuery("getWikiPageAnnotations", { workspaceId, pageId: page.slug });
-  const refetch = [{ method: "getWikiPageAnnotations" as const, args: { workspaceId, pageId: page.slug } }];
+/**
+ * A page's comments and proposals, and the decision on a proposal. `enabled`: the person still reads the
+ * page. `onDecided` tells how a decision ended: the changes saved into the page, the ones rejected, and
+ * the stale ones.
+ */
+export function useReview(
+  { workspaceId, pageId, enabled }: { workspaceId: string; pageId: string; enabled: boolean },
+  onDecided: (decided: Decided) => void,
+) {
+  const args = { workspaceId, pageId };
+  const notes = useApiQuery("getWikiPageAnnotations", args, { enabled });
+  const refetch = [{ method: "getWikiPageAnnotations" as const, args }];
   // The last write's failure: a later one that succeeds clears it.
   const [failure, setFailure] = useState<unknown>(null);
-  const settled = { onError: setFailure, onSuccess: () => setFailure(null) };
-  const comment = useApiMutation("createWikiPageComment", { invalidates: () => refetch, ...settled });
-  const draftNow = useRef(draft);
-  draftNow.current = draft;
-  const resolve = useApiMutation("resolveWikiAnnotation", { invalidates: () => refetch, ...settled });
-  const reopen = useApiMutation("reopenWikiAnnotation", { invalidates: () => refetch, ...settled });
-  const remove = useApiMutation("deleteWikiAnnotation", { invalidates: () => refetch, ...settled });
   // A proposal whose accepted change no longer applied stays in view with that said, so the person sees
   // why nothing was saved; it goes with the page.
   const [stale, setStale] = useState<ReadonlySet<string>>(new Set());
-  const decide = useApiMutation("decideWikiAnnotation", {
+  const decision = useApiMutation("decideWikiAnnotation", {
     invalidates: () => refetch,
     onError: setFailure,
     onSuccess: (decision, input) => {
       setFailure(null);
       const asked = new Set(input.body.decisions.map((each) => each.hunkId));
       const decided = decision.proposal.hunks.filter((hunk) => asked.has(hunk.id));
-      const count = (status: WikiProposal["hunks"][number]["status"]) =>
-        decided.filter((hunk) => hunk.status === status).length;
+      const count = (status: WikiHunk["status"]) => decided.filter((hunk) => hunk.status === status).length;
       if (count("stale") > 0) setStale((now) => new Set([...now, decision.proposal.id]));
       onDecided({
         page: decision.page,
@@ -124,6 +120,141 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }
       });
     },
   });
+  const decide = (proposal: WikiProposal, hunks: readonly WikiHunk[], accept: boolean) =>
+    decision.mutate({
+      workspaceId,
+      annotationId: proposal.id,
+      body: { decisions: hunks.map((hunk) => ({ hunkId: hunk.id, accept })) },
+    });
+  /** Why the last decision failed, for the change it was on. */
+  const failed = (proposal: WikiProposal, hunk: WikiHunk): unknown =>
+    decision.variables?.annotationId === proposal.id &&
+    decision.variables.body.decisions.some((each) => each.hunkId === hunk.id)
+      ? decision.error
+      : null;
+  return { notes, refetch, failure, setFailure, stale, decide, deciding: decision.isPending, failed };
+}
+
+export type Review = ReturnType<typeof useReview>;
+
+const keyOf = (proposal: WikiProposal, hunk: WikiHunk) => `${proposal.id}/${hunk.id}`;
+
+/** The changes still waiting, for the editor to show by their passages in the published text. */
+export function useProposed(review: Review, body: string): Proposed {
+  const proposals = review.notes.data?.proposals;
+  return useMemo(
+    () => ({
+      body,
+      changes: (proposals ?? []).flatMap((proposal) =>
+        proposal.hunks
+          .filter((hunk) => hunk.status === "pending")
+          .map((hunk) => ({ key: keyOf(proposal, hunk), oldStr: hunk.oldStr, newStr: hunk.newStr })),
+      ),
+    }),
+    [body, proposals],
+  );
+}
+
+function HunkActions({ review, proposal, hunk }: { review: Review; proposal: WikiProposal; hunk: WikiHunk }) {
+  const t = useMessages("wiki");
+  return (
+    <div className="wiki-notes__actions">
+      <Button
+        size="sm"
+        variant="ghost"
+        icon={<Icon icon={X} />}
+        loading={review.deciding}
+        onClick={() => review.decide(proposal, [hunk], false)}
+      >
+        {t("proposals.reject")}
+      </Button>
+      <Button
+        size="sm"
+        // One change is the whole proposal: accepting it is what the card is for.
+        variant={proposal.hunks.length === 1 ? "primary" : "secondary"}
+        icon={<Icon icon={Check} />}
+        loading={review.deciding}
+        onClick={() => review.decide(proposal, [hunk], true)}
+      >
+        {t("proposals.accept")}
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * A change by its passage, in the page's text: who proposes it and what the passage would become. The new
+ * text is shown as it is written, so nothing it names (an image, a diagram) loads before someone accepts it.
+ * The text by it says what it replaces, unless the draft has changed there: then the card does.
+ */
+export function ProposedChangeCard({
+  workspaceId,
+  review,
+  change,
+  edited,
+  editable,
+}: {
+  workspaceId: string;
+  review: Review;
+  /** The change's key in `useProposed`. */
+  change: string;
+  /** The draft no longer has the published passage here. */
+  edited: boolean;
+  editable: boolean;
+}) {
+  const t = useMessages("wiki");
+  const describe = useErrorMessage("wiki");
+  const name = useActorName(workspaceId);
+  for (const proposal of review.notes.data?.proposals ?? []) {
+    const hunk = proposal.hunks.find((each) => keyOf(proposal, each) === change);
+    if (hunk === undefined) continue;
+    const by = t("proposals.by", { who: name(proposal.author) });
+    const failure = review.failed(proposal, hunk);
+    return (
+      <section className="wiki-proposed" aria-label={by}>
+        <p className="wiki-proposed__who">
+          <ActorFace actor={proposal.author} name={name(proposal.author)} />
+          {by}
+        </p>
+        {edited && (
+          <>
+            <p className="wiki-proposed__who">{t("proposals.published")}</p>
+            <del className="wiki-notes__old">{hunk.oldStr}</del>
+            {hunk.newStr !== "" && <p className="wiki-proposed__who">{t("proposals.replacement")}</p>}
+          </>
+        )}
+        {hunk.newStr === "" ? (
+          <p className="wiki-proposed__who">{t("proposals.removes")}</p>
+        ) : (
+          <ins className="wiki-notes__new">
+            {!edited && <span className="vr-visually-hidden">{t("history.added")}</span>}
+            {hunk.newStr}
+          </ins>
+        )}
+        {/* Announced beside the page, where every failed write is said; here it is read by its change. */}
+        {failure !== null && <Callout tone="danger">{describe(failure)}</Callout>}
+        {editable && <HunkActions review={review} proposal={proposal} hunk={hunk} />}
+      </section>
+    );
+  }
+  return null;
+}
+
+export function Annotations({ workspaceId, page, draft, onDraftDone, review }: Props) {
+  const t = useMessages("wiki");
+  const common = useMessages("common");
+  const describe = useErrorMessage("wiki");
+  const when = useRelativeTime();
+  const name = useActorName(workspaceId);
+  const { role, userId } = useRole(workspaceId);
+  const { notes, refetch, failure, setFailure, stale } = review;
+  const settled = { onError: setFailure, onSuccess: () => setFailure(null) };
+  const comment = useApiMutation("createWikiPageComment", { invalidates: () => refetch, ...settled });
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
+  const resolve = useApiMutation("resolveWikiAnnotation", { invalidates: () => refetch, ...settled });
+  const reopen = useApiMutation("reopenWikiAnnotation", { invalidates: () => refetch, ...settled });
+  const remove = useApiMutation("deleteWikiAnnotation", { invalidates: () => refetch, ...settled });
   const [replying, setReplying] = useState<string | null>(null);
 
   const comments = notes.data?.comments ?? [];
@@ -178,39 +309,7 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }
                 {hunk.newStr}
               </ins>
               {hunk.status === "pending" && page.editable ? (
-                <div className="wiki-notes__actions">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon={<Icon icon={X} />}
-                    loading={decide.isPending}
-                    onClick={() =>
-                      decide.mutate({
-                        workspaceId,
-                        annotationId: proposal.id,
-                        body: { decisions: [{ hunkId: hunk.id, accept: false }] },
-                      })
-                    }
-                  >
-                    {t("proposals.reject")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    // One change is the whole proposal: accepting it is what the card is for.
-                    variant={proposal.hunks.length === 1 ? "primary" : "secondary"}
-                    icon={<Icon icon={Check} />}
-                    loading={decide.isPending}
-                    onClick={() =>
-                      decide.mutate({
-                        workspaceId,
-                        annotationId: proposal.id,
-                        body: { decisions: [{ hunkId: hunk.id, accept: true }] },
-                      })
-                    }
-                  >
-                    {t("proposals.accept")}
-                  </Button>
-                </div>
+                <HunkActions review={review} proposal={proposal} hunk={hunk} />
               ) : (
                 <span className="wiki-notes__state">{t(`proposals.state.${hunk.status}`)}</span>
               )}
@@ -221,14 +320,8 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, onDecided }
           <Button
             size="sm"
             variant="primary"
-            loading={decide.isPending}
-            onClick={() =>
-              decide.mutate({
-                workspaceId,
-                annotationId: proposal.id,
-                body: { decisions: open.map((hunk) => ({ hunkId: hunk.id, accept: true })) },
-              })
-            }
+            loading={review.deciding}
+            onClick={() => review.decide(proposal, open, true)}
           >
             {t("proposals.acceptAll")}
           </Button>

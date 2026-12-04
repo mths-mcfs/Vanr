@@ -514,6 +514,185 @@
     border-end-end-radius: var(--vr-radius-2);
   }
 
+  /* A table's controls (editor/tables.ts): out of sight until the pointer calls them. */
+  .milkdown-table-block {
+    position: relative;
+  }
+
+  .milkdown-table-block [data-show="false"] {
+    visibility: hidden;
+  }
+
+  .milkdown-table-block svg {
+    display: block;
+    width: 1em;
+    height: 1em;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .milkdown-table-block .handle,
+  .milkdown-table-block .drag-preview {
+    position: absolute;
+    z-index: var(--vr-z-dropdown);
+  }
+
+  .milkdown-table-block .cell-handle {
+    padding: var(--vr-space-1);
+    border-radius: var(--vr-radius-1);
+    background: var(--vr-bg-overlay);
+    box-shadow: var(--vr-shadow-card);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    cursor: grab;
+  }
+
+  .milkdown-table-block .cell-handle:hover {
+    background: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .milkdown-table-block .button-group {
+    position: absolute;
+    inset-block-end: calc(100% + var(--vr-space-1));
+    inset-inline-start: 50%;
+    display: flex;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-1);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-overlay);
+    box-shadow: var(--vr-shadow-float);
+    transform: translateX(-50%);
+  }
+
+  .milkdown-table-block button {
+    padding: var(--vr-space-1);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background: transparent;
+    color: var(--vr-fg);
+    cursor: pointer;
+  }
+
+  .milkdown-table-block button:hover {
+    background: var(--vr-bg-active);
+  }
+
+  .milkdown-table-block .line-handle {
+    display: grid;
+    place-items: center;
+    background: var(--vr-line-control);
+  }
+
+  .milkdown-table-block .line-handle[data-role="x-line-drag-handle"] {
+    height: 2px;
+    inset-inline-start: 0;
+  }
+
+  .milkdown-table-block .line-handle[data-role="y-line-drag-handle"] {
+    width: 2px;
+    inset-block-start: 0;
+  }
+
+  .milkdown-table-block .add-button {
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-inverse);
+    color: var(--vr-fg-inverse);
+    font-size: var(--vr-text-sm);
+  }
+
+  .milkdown-table-block .add-button:hover {
+    background: var(--vr-accent-hover);
+  }
+
+  .milkdown-table-block .line-handle[data-display-type="indicator"] .add-button {
+    display: none;
+  }
+
+  .milkdown-table-block .drag-preview {
+    overflow: hidden;
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-overlay);
+    box-shadow: var(--vr-shadow-float);
+    pointer-events: none;
+  }
+
+  .wiki-prose .selectedCell {
+    background: var(--vr-accent-wash);
+  }
+
+  /* A diagram: its code folds away once drawn, and opens under its button. */
+  .wiki-diagram__drawn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--vr-space-1);
+    white-space: normal;
+  }
+
+  .wiki-diagram__figure {
+    align-self: stretch;
+    margin: 0;
+    overflow-x: auto;
+    text-align: center;
+  }
+
+  .wiki-diagram__figure svg {
+    max-width: 100%;
+    height: auto;
+  }
+
+  .wiki-diagram__notice {
+    margin: var(--vr-space-1) 0 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .wiki-diagram__notice:empty,
+  .wiki-diagram[data-drawn="true"][data-source="closed"] pre,
+  .wiki-diagram[data-drawn="false"] :is(.vr-button, .wiki-diagram__figure) {
+    display: none;
+  }
+
+  /* A change an agent proposes, by its passage: the amber rail says it waits on a person's decision. */
+  .wiki-proposed__passage {
+    border-inline-start: 3px solid var(--vr-decision);
+    padding-inline-start: var(--vr-space-3);
+  }
+
+  .wiki-proposed__old {
+    background: var(--vr-danger-wash);
+    color: var(--vr-fg);
+    text-decoration: line-through;
+  }
+
+  .wiki-proposed {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin-block: var(--vr-space-2);
+    padding: var(--vr-space-3);
+    border-inline-start: 3px solid var(--vr-decision);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-raised);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    white-space: normal;
+  }
+
+  .wiki-proposed__who {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
   .wiki-prose hr {
     border: 0;
     border-block-start: var(--vr-border) solid var(--vr-line);

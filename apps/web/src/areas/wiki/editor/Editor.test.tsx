@@ -1,0 +1,596 @@
+// The editor on a live document shared by two people: what it shows around the text (the changes agents
+// proposed, a table's controls, a diagram) never changes the document, and never keeps the other's out.
+import { beforeAll, describe, expect, test } from "bun:test";
+import { Editor as Milkdown, parserCtx, serializerCtx } from "@milkdown/kit/core";
+import type { Node } from "@milkdown/kit/prose/model";
+import { act, render, waitFor, within } from "@testing-library/react";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
+import * as Y from "yjs";
+import { LocaleProvider } from "../../../i18n/react.tsx";
+import { memoryStore } from "../../../platform/storage.ts";
+import type { Live } from "../page/collab.ts";
+import { Editor } from "./Editor.tsx";
+import type { Proposed } from "./proposals.ts";
+
+const BODY = `# Closing
+
+Cover the oven. Then leave.
+
+- Count the till
+- Feed the cat
+
+| Task | Who   |
+| ---- | ----- |
+| Till | Jonas |
+
+The end.
+`;
+
+let parse: (markdown: string) => Node;
+let serialize: (doc: Node) => string;
+beforeAll(async () => {
+  const editor = await Milkdown.make().config(configureWikiMarkdown).use(wikiMarkdownPlugins).create();
+  parse = editor.action((ctx) => ctx.get(parserCtx));
+  serialize = editor.action((ctx) => ctx.get(serializerCtx));
+});
+
+const textOf = (doc: Y.Doc) => doc.getXmlFragment("prosemirror");
+const markdownOf = (doc: Y.Doc) =>
+  serialize(yXmlFragmentToProseMirrorRootNode(textOf(doc), parse("").type.schema));
+
+/** A page's live document with this text, and the same one on another person's machine. */
+function shared(body: string): { mine: Y.Doc; theirs: Y.Doc } {
+  const mine = new Y.Doc();
+  prosemirrorToYXmlFragment(parse(body), textOf(mine));
+  const theirs = new Y.Doc();
+  Y.applyUpdate(theirs, Y.encodeStateAsUpdate(mine));
+  for (const [from, to] of [
+    [mine, theirs],
+    [theirs, mine],
+  ] as const)
+    from.on("update", (update: Uint8Array, origin: unknown) => {
+      if (origin !== "wire") Y.applyUpdate(to, update, "wire");
+    });
+  return { mine, theirs };
+}
+
+const hooks = {
+  resolve: () => ({ kind: "missing" as const }),
+  open: () => {},
+  create: () => {},
+  openFile: () => {},
+  imageUrl: async () => "",
+  href: () => "#",
+};
+const none = (body = BODY): Proposed => ({ body, changes: [] });
+const asks = (...changes: [oldStr: string, newStr: string][]) => asksOn(BODY, ...changes);
+const asksOn = (body: string, ...changes: [oldStr: string, newStr: string][]): Proposed => ({
+  body,
+  changes: changes.map(([oldStr, newStr], n) => ({ key: `p/${n}`, oldStr, newStr })),
+});
+
+/** One person's editor, with the changes proposed to the page. */
+async function open(doc: Y.Doc, proposed: Proposed) {
+  const source = { kind: "live" as const, live: { doc, provider: { awareness: null } } as unknown as Live };
+  const screenOf = (now: Proposed) => (
+    <LocaleProvider initial="en" store={memoryStore()}>
+      <Editor
+        source={source}
+        editable
+        label="Text"
+        pages={[]}
+        hooks={hooks}
+        proposed={now}
+        renderChange={(key, edited) => <p data-edited={edited}>change {key}</p>}
+      />
+    </LocaleProvider>
+  );
+  const view = await act(async () => render(screenOf(proposed)));
+  const text = await within(view.container).findByRole("textbox", { name: "Text" });
+  await waitFor(() => expect(text.textContent).toContain("The end."));
+  return {
+    text,
+    show: (now: Proposed) => act(async () => view.rerender(screenOf(now))),
+    /** The text right before a change's frame. */
+    before: (key: string) =>
+      within(text).getByText(`change ${key}`).parentElement?.previousElementSibling?.textContent,
+    struck: () => [...text.querySelectorAll(".wiki-proposed__old")].map((each) => each.textContent),
+    /** The blocks with the rail of a passage being replaced. */
+    railed: () => [...text.querySelectorAll(".wiki-proposed__passage")].map((each) => each.textContent),
+    /** The changes by a text that is no longer the published one. */
+    edited: () => [...text.querySelectorAll("[data-edited=true]")].map((each) => each.textContent),
+    shown: () =>
+      within(text)
+        .queryAllByText(/^change /)
+        .map((each) => each.textContent),
+  };
+}
+
+/** The person with this document types at the start of one of its blocks, or over all of its text. */
+function typeAtBlock(doc: Y.Doc, index: number, typed: string, over = false) {
+  const block = textOf(doc).get(index);
+  const text = block instanceof Y.XmlElement ? block.get(0) : undefined;
+  if (!(text instanceof Y.XmlText)) throw new Error(`block ${index} holds no text`);
+  if (over) text.delete(0, text.length);
+  text.insert(0, typed);
+}
+
+describe("proposed changes in the live text", () => {
+  test("another person's edits arrive while a proposal is in view, also in its passage, and stay after it goes", async () => {
+    const { mine, theirs } = shared(BODY);
+    const editor = await open(mine, asks(["Cover the oven.", "Cover the oven twice."]));
+    const peer = await open(theirs, none());
+    expect(editor.shown()).toEqual(["change p/0"]);
+
+    await act(async () => typeAtBlock(theirs, 1, "First, "));
+    await act(async () => typeAtBlock(theirs, 4, "Really. "));
+    for (const { text } of [editor, peer]) {
+      expect(text.textContent).toContain("First, Cover the oven. Then leave.");
+      expect(text.textContent).toContain("Really. The end.");
+    }
+    // Its passage is no longer there: the change is by the page alone.
+    expect(editor.shown()).toEqual([]);
+
+    await editor.show(none());
+    expect(editor.shown()).toEqual([]);
+    const expected = BODY.replace("Cover", "First, Cover").replace("The end", "Really. The end");
+    expect(markdownOf(mine)).toBe(expected);
+    expect(markdownOf(theirs)).toBe(expected);
+  });
+
+  test("opening and closing proposals, tables and diagrams writes nothing to the document", async () => {
+    const body = `${BODY}\n\`\`\`mermaid\ngraph LR; A-->B\n\`\`\`\n`;
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (update: Uint8Array) => written.push(update));
+    const editor = await open(mine, { ...asks(["The end.", ""]), body });
+    expect(editor.shown()).toHaveLength(1);
+    await editor.show(none(body));
+    expect(written).toEqual([]);
+    expect(markdownOf(mine)).toBe(body);
+  });
+
+  test("each change stands by its passage: a paragraph, an item of a list, a whole table, a new block", async () => {
+    const editor = await open(
+      shared(BODY).mine,
+      asks(
+        ["Cover the oven.", "Cover the stove."],
+        ["- Count the till", "- Count the till twice"],
+        ["| Till | Jonas |", "| Till | Ana |"],
+        ["The end.", "The end.\n\nGood night."],
+      ),
+    );
+    expect(editor.shown()).toHaveLength(4);
+    expect(editor.before("p/0")).toBe("Cover the oven. Then leave.");
+    expect(editor.before("p/1")).toBe("Count the till");
+    expect(editor.before("p/2")).toContain("TillJonas");
+    expect(editor.before("p/3")).toBe("The end.");
+  });
+
+  test("among equal paragraphs, the one the change names is marked, with the change right after it", async () => {
+    const body = "Prepare.\n\nWash.\n\nWash.\n\nPack.\n\nThe end.\n";
+    const takesOut = async (oldStr: string, newStr: string, page = body) => {
+      const { text, struck, railed } = await open(shared(page).mine, asksOn(page, [oldStr, newStr]));
+      const blocks = [...text.children];
+      const marked = blocks.flatMap((each, at) =>
+        each.outerHTML.includes("wiki-proposed__old") ? [at] : [],
+      );
+      const card = blocks.findIndex((each) => each.textContent === "change p/0");
+      return { struck: struck(), railed: railed(), marked, card };
+    };
+    const first = { struck: ["Wash."], railed: ["Wash."], marked: [1], card: 2 };
+    expect(await takesOut("Prepare.\n\nWash.", "Prepare.")).toEqual(first);
+    expect(await takesOut("Wash.\n\nPack.", "Pack.")).toEqual({ ...first, marked: [2], card: 3 });
+    // What has no letters, or is one thing to the editor, is told apart as well.
+    for (const same of ["[[Checklist]]", "…", "![](vanr:a)", "#tag", "***"]) {
+      const page = body.replaceAll("Wash.", same);
+      // A divider has no text to strike: its rail and the card say which one.
+      const struck = same !== "***";
+      const one = await takesOut(`Prepare.\n\n${same}`, "Prepare.", page);
+      expect([same, one.marked, one.railed.length, one.card]).toEqual([same, struck ? [1] : [], 1, 2]);
+      const two = await takesOut(`${same}\n\nPack.`, "Pack.", page);
+      expect([same, two.marked, two.railed.length, two.card]).toEqual([same, struck ? [2] : [], 1, 3]);
+    }
+    // The next paragraph starts with the same letters, and a page has snippets of the wiki's own.
+    const alike = "> [!note] #tag Wash.\n\nWash.\n\nWater.\n\n[[Wash]] ^end\n\nThe end.\n";
+    expect(await takesOut("Wash.\n\nWater.", "Water.", alike)).toEqual(first);
+    // A new paragraph like the one after it goes before that one.
+    expect(await takesOut("Prepare.", "Prepare.\n\nWash.")).toMatchObject({ railed: [], card: 1 });
+    // A change of the Markdown alone, which reads the same, is also where it would be.
+    const apart = await takesOut("Prepare.\n\nWash.", "Prepare.\n\n\nWash.");
+    expect(apart).toEqual({ struck: [], railed: [], marked: [], card: 1 });
+    // Two lists become one when what is between them goes: only that is marked.
+    const lists = "- Wash.\n\nThen.\n\n- Dry.\n\nThe end.\n";
+    expect(await takesOut("Then.", "", lists)).toEqual({ ...first, struck: ["Then."], railed: ["Then."] });
+  });
+
+  test("among equal words of one block, the one the change names is marked", async () => {
+    const struck = async (page: string, oldStr: string, newStr: string, edited = false) => {
+      const { mine, theirs } = shared(`${page}\n\nThe end.\n`);
+      const { text } = await open(mine, asksOn(`${page}\n\nThe end.\n`, [oldStr, newStr]));
+      if (edited) await act(async () => typeAtBlock(theirs, 1, "Really. "));
+      const marks = [...text.querySelectorAll(".wiki-proposed__old")];
+      for (const each of marks) each.replaceWith(`<${each.textContent}>`);
+      return text.firstElementChild?.textContent?.replace("change p/0", "");
+    };
+    expect(await struck("Go … … on.", "Go …", "Go")).toBe("Go< …> … on.");
+    expect(await struck("- Dry.\n- Wash.\n- Wash.\n- Pack.", "Dry.\n- Wash.", "Dry.")).toBe(
+      "Dry.<Wash.>Wash.Pack.",
+    );
+    expect(await struck("> - Wash.\n> - Wash.\n> - Pack.", "Wash.\n> - Pack.", "Scrub.\n> - Pack.")).toBe(
+      "Wash.<Wash>.Pack.",
+    );
+    expect(await struck("- Dry.\n- Wash.\n- Wash.\n- Pack.", "Wash.\n- Pack.", "Pack.")).toBe(
+      "Dry.Wash.<Wash.>Pack.",
+    );
+    expect(await struck("[[Wash]] or [[Wash]] it.", "[[Wash]] or", "Dry or")).toBe("<Wash> or Wash it.");
+    expect(await struck("[[Wash]] or [[Wash]] it.", "or [[Wash]]", "or")).toBe("Wash or< ><Wash> it.");
+    expect(await struck("a\\_b &amp; 1\\. go go", "&amp; 1\\. go", "&amp; 1\\. run")).toBe(
+      "a_b & 1. <go> go",
+    );
+    // A tag, a link and a line break split the text around them, which is read past its entities and escapes.
+    const dry = ["dry. Wash.", "dry. Mop."] as const;
+    for (const [page, shown] of [
+      ["Rinse &amp; dry. Wash. Wash. #tag", "Rinse & dry. <Wash>. Wash. #tag"],
+      ["#tag Rinse \\& dry. Wash. Wash. #tag", "#tag Rinse & dry. <Wash>. Wash. #tag"],
+      ["[[Sink]] &amp;amp; &nope; dry. Wash. Wash.", "Sink &amp; &nope; dry. <Wash>. Wash."],
+      ["Rinse &#x1F600; #tag dry. Wash. Wash.", "Rinse 😀 #tag dry. <Wash>. Wash."],
+      ["> Rinse &lt;\n> \\> dry. Wash. Wash. #tag", "Rinse < > dry. <Wash>. Wash. #tag"],
+      ["# \\*Rinse &ngE; dry. Wash. Wash. #tag", "*Rinse ≧̸ dry. <Wash>. Wash. #tag"],
+    ] as const)
+      expect(await struck(page, ...dry)).toBe(shown);
+    expect(await struck("Rinse &#x1F600; then Wash. Wash.", "then Wash.", "then Mop.")).toBe(
+      "Rinse 😀 then <Wash>. Wash.",
+    );
+    expect(await struck("Go &amp; go &amp; go.", "Go &amp;", "Go &lt;")).toBe("Go <&> go & go.");
+    expect(await struck("Go &nope; now.", "&nope;", "&nXpe;")).toBe("Go &n<o>pe; now.");
+    // The language of a code block is not its code, also when it says the same.
+    expect(await struck("```banana\nana\n```", "\nana", "\naxa")).toBe("a<n>a");
+    expect(await struck("```go now\ngo now\n```", "\ngo now", "\ngo on")).toBe("go <now>");
+    // What a quote or an item puts before each line of a code is not in it.
+    const quoted = "> ```banana\n> ana\n>\n> tail\n> ```";
+    for (const edited of [false, true])
+      for (const [page, oldStr, newStr, shown] of [
+        [quoted, "\n> ana", "\n> axa", "a<n>a\n\ntail"],
+        [quoted, "> tail", "> tall", "ana\n\nta<i>l"],
+        [quoted, ">\n> tail", "> tail", "ana\n<\n>tail"],
+        [quoted, "ana\n>\n> tail", "tail", "<ana\n\n>tail"],
+        ["> > ~~~\n> >  ana\n> > tail\n> > ~~~", "\n> > tail", "\n> > tall", " ana\nta<i>l"],
+        ["- ```ana\n  ana\n    tail\n  ```", "\n  ana", "\n  axa", "a<n>a\n  tail"],
+        [">     ana\n>     tail", "tail", "tall", "ana\nta<i>l"],
+        // Nor in a code among words, which may go on in the next line.
+        ["Run `go on\nana now` and ana.", "\nana", "\naxa", "Run go on\na<n>a now and ana."],
+        ["> Run `go on\n> ana now` and ana.", "\n> ana", "\n> axa", "Run go on\na<n>a now and ana."],
+      ] as const)
+        expect([page, await struck(page, oldStr, newStr, edited)]).toEqual([page, shown]);
+  });
+
+  test("a character is struck whole, also one written in many parts", async () => {
+    for (const [was, now] of [
+      ["🍏", "🍎"],
+      // The same first half and the same last one, so nothing would be left to strike.
+      ["😀", "🙀🈀"],
+      ["🇧🇷", "🇧🇪"],
+      ["👍🏽", "👍🏿"],
+      ["&#x1F34F;", "&#x1F34E;"],
+    ] as const) {
+      const page = `Pack ${was} and go.\n\nThe end.\n`;
+      const { struck } = await open(shared(page).mine, asksOn(page, [was, now]));
+      expect(struck()).toEqual([was.startsWith("&") ? "🍏" : was]);
+    }
+  });
+
+  test("a passage another person rewrites has no marks nor card, until it says what was published again", async () => {
+    const { mine, theirs } = shared(BODY);
+    const editor = await open(
+      mine,
+      asks(["The end.", "The very end."], ["Cover the oven.", "Cover the stove."]),
+    );
+    expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
+
+    await act(async () => typeAtBlock(theirs, 4, "Water the flowers.", true));
+    expect([editor.shown(), editor.railed()]).toEqual([["change p/1"], ["Cover the oven. Then leave."]]);
+    expect(editor.struck()).toEqual(["oven"]);
+    expect(markdownOf(mine)).toBe(BODY.replace("The end.", "Water the flowers."));
+
+    await act(async () => typeAtBlock(theirs, 4, "The end.", true));
+    expect(editor.before("p/0")).toBe("The end.");
+    expect([editor.edited(), editor.railed()]).toEqual([[], ["Cover the oven. Then leave.", "The end."]]);
+  });
+
+  test("a block put inside a passage, or a twin of it put or taken by it, is a passage that changed", async () => {
+    const page = "Prepare.\n\nWash.\n\nPack.\n\nThe end.\n";
+    const twins = page.replace("Wash.", "Wash.\n\nWash.");
+    const put = (doc: Y.Doc, index: number, typed: string) => {
+      const added = new Y.XmlElement("paragraph");
+      added.insert(0, [new Y.XmlText(typed)]);
+      textOf(doc).insert(index, [added]);
+    };
+    for (const [body, oldStr, newStr, change, edited] of [
+      [page, "Wash.\n\nPack.", "Go.", (doc: Y.Doc) => put(doc, 2, "Note."), true],
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 1, "Wash."), true],
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 2, "Wash."), true],
+      [twins, "Prepare.\n\nWash.", "Prepare.", (doc: Y.Doc) => textOf(doc).delete(1, 1), true],
+      // Also away from the passage a twin may be what it is now; another block says nothing of it.
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 3, "Wash."), true],
+      [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 0, "Note."), false],
+    ] as const) {
+      const { mine, theirs } = shared(body);
+      const editor = await open(mine, asksOn(body, [oldStr, newStr]));
+      expect(editor.edited()).toEqual([]);
+      await act(async () => change(theirs));
+      expect([editor.shown(), editor.edited()]).toEqual([["change p/0"], edited ? ["change p/0"] : []]);
+      // Which of two twins it is can't be told, so neither is struck.
+      if (oldStr !== "Wash.\n\nPack.") expect(editor.struck()).toEqual(edited ? [] : ["Wash"]);
+    }
+  });
+
+  test("what others do to the page, step by step, never strikes a twin of the passage nor takes the card from what is left of it", async () => {
+    const page = (...blocks: string[]) => `${blocks.join("\n\n")}\n`;
+    const one = page("Prepare.", "Wash.", "Pack.", "The end.");
+    const two = page("Prepare.", "Wash.", "Wash.", "Pack.", "The end.");
+    const three = page("Prepare.", "Wash.", "Wash.", "Wash.", "Pack.", "The end.");
+    const long = page("Prepare.", "Wash.", "Pack.", "Inventory.", "Milk.", "Wash.", "Stop.", "The end.");
+    type Step = [does: "put" | "cut" | "write", index: number, text?: string];
+    const take = (doc: Y.Doc, [does, index, text = ""]: Step) => {
+      if (does === "write") return typeAtBlock(doc, index, text, true);
+      if (does === "cut") return textOf(doc).delete(index, 1);
+      const added = new Y.XmlElement("paragraph");
+      added.insert(0, [new Y.XmlText(text)]);
+      textOf(doc).insert(index, [added]);
+    };
+    const second = ["Wash.\n\nPack.", "Pack."] as const;
+    // After the steps of a line: the blocks, with the struck one in <> and the card as | (said to be on other text: !).
+    for (const [body, [oldStr, newStr], ...steps] of [
+      [
+        one,
+        ["Wash.", "Scrub."],
+        [["put", 1, "Wash."], "Prepare. Wash. ! Wash. Pack. The end."],
+        [["write", 3, "Pack. Updated."], "Prepare. Wash. ! Wash. Pack. Updated. The end."],
+        [["write", 0, "Ready."], "Ready. Wash. ! Wash. Pack. Updated. The end."],
+        [["cut", 1], "Ready. <Wash>. | Pack. Updated. The end."],
+      ],
+      // Two blocks are copied before themselves, and then only one of the copied ones has no equal.
+      [
+        one,
+        ["Wash.", "Scrub."],
+        [["put", 1, "Pack."], ["put", 1, "Wash."], "Prepare. Wash. ! Pack. Wash. Pack. The end."],
+        [["write", 4, "Pack. Updated."], "Prepare. Wash. ! Pack. Wash. Pack. Updated. The end."],
+        [["write", 4, "Pack."], "Prepare. Wash. ! Pack. Wash. Pack. The end."],
+      ],
+      // A section longer than the passage, with a twin in it, is moved to before it.
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 2], ["cut", 2], ["cut", 2], ["cut", 2], "Prepare. Wash. ! Stop. The end."],
+        [
+          ["put", 0, "Wash."],
+          ["put", 0, "Milk."],
+          ["put", 0, "Inventory."],
+          ["put", 0, "Pack."],
+          "Pack. Inventory. Milk. Wash. Prepare. Wash. ! Stop. The end.",
+        ],
+        // Both twins are there and nothing tells which is its own: the card is by one, and none is struck.
+        [["cut", 4], "Pack. Inventory. Milk. Wash. ! Wash. Stop. The end."],
+      ],
+      // It is taken out, and the twin left stands by others.
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 0], ["cut", 0], "Pack. Inventory. Milk. Wash. Stop. The end."],
+      ],
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [
+          ["write", 0, "Ready."],
+          ["write", 5, "Dry."],
+          "Ready. Wash. ! Pack. Inventory. Milk. Dry. Stop. The end.",
+        ],
+        [["write", 1, "Rinse."], "Ready. Rinse. Pack. Inventory. Milk. Dry. Stop. The end."],
+      ],
+      // As many twins as there were: the passage's is still there, whatever is around it.
+      [
+        long,
+        ["Prepare.\n\nWash.", "Prepare."],
+        [["cut", 0], ["write", 1, "Go."], "Wash. ! Go. Inventory. Milk. Wash. Stop. The end."],
+      ],
+      // New text before a passage goes before it, also where it was moved to.
+      [
+        one,
+        ["Pack.", "Note.\n\nPack."],
+        [["put", 0, "First."], "First. Prepare. Wash. | Pack. The end."],
+        [["cut", 3], ["put", 0, "Pack."], "| Pack. First. Prepare. Wash. The end."],
+        [["put", 1, "Pack."], "Pack. ! Pack. First. Prepare. Wash. The end."],
+      ],
+      [
+        two,
+        second,
+        [["cut", 1], "Prepare. Wash. ! Pack. The end."],
+        [["write", 2, "Pack it."], "Prepare. Wash. ! Pack it. The end."],
+      ],
+      // What is put between the two blocks of a passage is in it.
+      [two, ["Wash.\n\nPack.", "Go."], [["put", 3, "Note."], "Prepare. Wash. Wash. Note. Pack. ! The end."]],
+      [
+        two,
+        ["Prepare.\n\nWash.", "Prepare.\n\nScrub."],
+        [["write", 3, "Pack it."], "Prepare. Wash. ! Wash. Pack it. The end."],
+        [["write", 0, "Ready."], "Ready. Wash. ! Wash. Pack it. The end."],
+      ],
+      // Once the twins are gone the rest of the passage has the card, and it goes with the last of it.
+      [
+        three,
+        ["Prepare.\n\nWash.\n\nWash.", "Prepare.\n\nWash.\n\nScrub."],
+        [["cut", 1], "Prepare. Wash. Wash. ! Pack. The end."],
+        [["cut", 1], "Prepare. Wash. ! Pack. The end."],
+        [["cut", 1], "Prepare. ! Pack. The end."],
+        [["cut", 0], "Pack. The end."],
+      ],
+      // A passage written over has no card, whatever comes by it, until it says the same again.
+      [
+        one,
+        ["Wash.", "Scrub."],
+        [["write", 1, "Wash. Use cold water."], "Prepare. Wash. Use cold water. Pack. The end."],
+        [["put", 1, "Note."], "Prepare. Note. Wash. Use cold water. Pack. The end."],
+        [
+          ["cut", 1],
+          ["write", 0, "Pack."],
+          ["write", 2, "Prepare."],
+          "Pack. Wash. Use cold water. Prepare. The end.",
+        ],
+        [["write", 1, "Wash."], "Pack. <Wash>. | Prepare. The end."],
+      ],
+      // Not by new text either when only a part of it is.
+      [
+        one,
+        ["Wash.\n\nPack.", "Go."],
+        [["write", 2, "Pack it."], ["put", 2, "Note."], "Prepare. Wash. ! Note. Pack it. The end."],
+        [["write", 1, "Rinse."], "Prepare. Rinse. Note. Pack it. The end."],
+      ],
+      // A passage whose blocks changed places has its card after all of them.
+      [
+        one,
+        ["Wash.\n\nPack.", "Go."],
+        [["cut", 1], "Prepare. Pack. ! The end."],
+        [["put", 2, "Wash."], "Prepare. Pack. Wash. ! The end."],
+      ],
+      // Part of the passage is still there.
+      [one, ["Wash.\n\nPack.", "Go."], [["cut", 2], "Prepare. Wash. ! The end."]],
+    ] as [string, readonly [string, string], ...[...Step[], string][]][]) {
+      const { mine, theirs } = shared(body);
+      const { text } = await open(mine, asksOn(body, [oldStr, newStr]));
+      for (const line of steps) {
+        const seen = line.at(-1);
+        for (const step of line.slice(0, -1) as Step[]) await act(async () => take(theirs, step));
+        const blocks = [...text.children].map((each) => {
+          if (each.textContent === "change p/0") return each.querySelector("[data-edited=true]") ? "!" : "|";
+          const old = each.querySelector(".wiki-proposed__old")?.textContent;
+          return old ? each.textContent?.replace(old, `<${old}>`) : each.textContent;
+        });
+        expect<unknown>(blocks.join(" ")).toBe(seen);
+      }
+    }
+  });
+
+  test("on a very long page, a repeated passage is not struck and keeps its card, and one with no equal is struck", async () => {
+    const lines = Array.from({ length: 1_100 }, (_, n) => (n === 500 || n === 501 ? "Wash." : `Line ${n}.`));
+    const body = `${lines.join("\n\n")}\n\nThe end.\n`;
+    const { mine, theirs } = shared(body);
+    const editor = await open(
+      mine,
+      asksOn(body, ["Wash.\n\nLine 502.", "Line 502."], ["Line 700.", "Line seven hundred."]),
+    );
+    expect([editor.struck(), editor.edited()]).toEqual([["Wash.", "700"], []]);
+    await act(async () => typeAtBlock(theirs, 0, "First. "));
+    await act(async () => typeAtBlock(theirs, 1_100, "Really. "));
+    expect([editor.struck(), editor.edited()]).toEqual([["700"], ["change p/0"]]);
+    expect(editor.before("p/0")).toBe("Wash.");
+  }, 20_000);
+
+  test("a passage of many equal blocks keeps its card by the one with no equal that is left of it", async () => {
+    const body = `Prepare.\n\n${"Wash.\n\n".repeat(700)}Pack.\n\nStop.\n\nThe end.\n`;
+    const { mine, theirs } = shared(body);
+    const editor = await open(mine, asksOn(body, [body.slice(10, body.indexOf("\n\nStop.")), "Go."]));
+    await act(async () => {
+      typeAtBlock(theirs, 0, "Ready. ");
+      typeAtBlock(theirs, 702, "Now. ");
+      textOf(theirs).delete(1, 1);
+    });
+    expect([editor.before("p/0"), editor.edited(), editor.struck()]).toEqual(["Pack.", ["change p/0"], []]);
+  }, 20_000);
+
+  test("a change the server would not apply, its passage gone or repeated, has no place in the text", async () => {
+    const editor = await open(shared(BODY).mine, asks(["Not here.", "Here."], ["the", "a"]));
+    expect(editor.shown()).toEqual([]);
+  });
+
+  test("a change follows its block when others come and go, and leaves with it", async () => {
+    const { mine, theirs } = shared(BODY);
+    const editor = await open(mine, asks(["The end.", "The very end."]));
+    const added = new Y.XmlElement("paragraph");
+    added.insert(0, [new Y.XmlText("New first line.")]);
+    await act(async () => textOf(theirs).insert(0, [added]));
+    expect(editor.text.textContent).toContain("New first line.");
+    expect(editor.before("p/0")).toBe("The end.");
+    await act(async () => textOf(theirs).delete(5, 1));
+    expect(editor.shown()).toEqual([]);
+  });
+
+  test("a proposal with any Markdown keeps the editor working, and shows nothing of it", async () => {
+    const odd = [
+      "[^1]: note",
+      "[^1]",
+      "<img src=x onerror=alert(1)>",
+      "![x](https://attacker.example/p)",
+      "| a |\n| - |",
+      "```",
+      "[x]: http://a",
+      "![a][b]",
+      "~~~mermaid\ngraph",
+      "***",
+      "- [ ] ",
+      "1.",
+      "&#0;",
+      "<br>\n\n<br>",
+      "$$\nx",
+      "%%",
+      "[[",
+      "> > >",
+      "|",
+      "***a** b*",
+      "a\\\nb",
+      "<!-- x",
+      "\t\tcode",
+      "- a\n\n      b",
+      "[](<>)",
+    ];
+    const editor = await open(
+      shared(BODY).mine,
+      asks(...odd.map((text): [string, string] => ["The end.", text]), ["The end.", ""]),
+    );
+    expect(editor.shown()).toHaveLength(odd.length + 1);
+    expect(editor.text.querySelector("img")).toBe(null);
+  });
+});
+
+describe("a table", () => {
+  test("its controls say what they do, and its Markdown comes out as it was", async () => {
+    const aligned = "| A  |  B | C |\n| :- | -: | - |\n| 1  |  2 | 3 |\n\nThe end.\n";
+    const { mine } = shared(aligned);
+    const { text } = await open(mine, none(aligned));
+    for (const name of [
+      "Add a row here",
+      "Add a column here",
+      "Delete the row",
+      "Delete the column",
+      "Align the column left",
+      "Center the column",
+      "Align the column right",
+    ])
+      expect(within(text).getByRole("button", { name, hidden: true })).toBeDefined();
+    expect(markdownOf(mine)).toBe(aligned);
+  });
+
+  test("stays the same one on screen when a change is proposed in it and when that goes", async () => {
+    const { text, show, shown } = await open(shared(BODY).mine, none());
+    const table = () => text.querySelector(".milkdown-table-block");
+    const first = table();
+    expect(first === null).toBe(false);
+    await show(asks(["| Till | Jonas |", "| Till | Ana |"]));
+    expect(shown()).toHaveLength(1);
+    expect(text.querySelector("td .wiki-proposed__old")?.textContent).toBe("Jonas");
+    expect(table() === first).toBe(true);
+    await show(none());
+    expect(text.querySelector(".wiki-proposed__old") === null).toBe(true);
+    expect(table() === first).toBe(true);
+  });
+
+  test("its buttons also answer a press with no pointer, by the keyboard or a screen reader", async () => {
+    const { mine } = shared(BODY);
+    const { text } = await open(mine, none());
+    await act(async () => text.querySelector<HTMLElement>('[data-role="col-drag-handle"]')?.click());
+    await act(async () => within(text).getByRole("button", { name: "Align the column right" }).click());
+    expect(markdownOf(mine)).toContain("| ---: | ----- |");
+  });
+});
