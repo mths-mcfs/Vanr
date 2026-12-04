@@ -182,3 +182,22 @@ test("property: what is held between two pieces never passes the longest secret 
   }
   expect(cuts).toBeGreaterThan(5000);
 });
+
+describe("self-referential and cross-referential mask labels", () => {
+  test("maskSecrets and StreamMasker are idempotent when a secret value appears inside a mask label", () => {
+    const selfRef: [string, string][] = [["TOKEN", "[secret TOKEN]"]];
+    const once = stream(["before TO", "KEN after"], selfRef);
+    expect(once).toBe("before [secret TOKEN] after");
+    expect(maskSecrets(once, selfRef)).toBe("before [secret TOKEN] after");
+    expect(maskSecrets(`${once} TOKEN`, selfRef)).toBe("before [secret TOKEN] after [secret TOKEN]");
+    expect(stream([...once], selfRef)).toBe("before [secret TOKEN] after");
+
+    const crossRef: [string, string][] = [
+      ["TOKEN", "[secret:TOKEN]"],
+      ["secret", "[secret:OTHER]"],
+    ];
+    const mixed = stream(["use TO", "KEN and sec", "ret now"], crossRef);
+    expect(mixed).toBe("use [secret:TOKEN] and [secret:OTHER] now");
+    expect(maskSecrets(mixed, crossRef)).toBe("use [secret:TOKEN] and [secret:OTHER] now");
+  });
+});

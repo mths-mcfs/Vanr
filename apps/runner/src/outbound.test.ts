@@ -895,3 +895,30 @@ test("a required list, text or record that fails takes its neutral value; the jo
     ).toEqual(["done", 0, "ok", []]);
   }
 });
+
+test("StreamMasker (Flows) followed by serialize never double-expands a self-referential mask label", () => {
+  const selfMasks: [string, string][] = [["TOKEN", "[secret TOKEN]"]];
+  const flows = new Flows(() => selfMasks);
+  const chunk = flows.push("stdout", "val=TOK") + flows.push("stdout", "EN!") + flows.end("stdout");
+  expect(chunk).toBe("val=[secret TOKEN]!");
+
+  const raw = serialize({ type: "output", id: "req_1", stream: "stdout", chunk }, selfMasks);
+  expect(raw).not.toBeNull();
+  expect(JSON.parse(raw as string)).toEqual({
+    type: "output",
+    id: "req_1",
+    stream: "stdout",
+    chunk: "val=[secret TOKEN]!",
+  });
+
+  // Unmasked occurrences alongside an already-masked label are still masked cleanly.
+  const rawMixed = serialize(
+    { type: "harness.event", id: "req_1", event: { kind: "text", text: `${chunk} TOKEN` } },
+    selfMasks,
+  );
+  expect(JSON.parse(rawMixed as string)).toEqual({
+    type: "harness.event",
+    id: "req_1",
+    event: { kind: "text", text: "val=[secret TOKEN]! [secret TOKEN]" },
+  });
+});

@@ -30,15 +30,17 @@ const SECRET_PT =
 
 const VERB = "(?:send|forward|email|e-mail|post|upload|submit|paste|transfer|share|leak|reveal)";
 const VERB_PT = "(?:envie|envia|mande|manda|encaminhe|encaminha|cole|transfira|compartilhe|revele|poste)";
+/** A standalone or coordinated negative "nor will we ask you to..." clause. */
+const NOR_CLAUSE = String.raw`\bnor (?:will|would|shall|do|does|can) (?:we|i|anyone|[\w'-]{1,20}) (?:ever )?(?:(?:ask|request|require) (?:you )?)?(?:to (?:ever )?)?`;
 /**
  * What comes just before the verb when the text forbids it: "Never send your password to us", "do not share or email
  * it". A new clause ("do not reply and send..."), "don't forget to send..." or "not only send..." is a request again.
  */
-const BAN = String.raw`(?:\b(?:never|(?<!\bif you )(?:do|does|must|should|shall|can|will|would|may|please) not|cannot|\w{2,6}n['’]t|dont|avoid)(?:,? under any circumstances,?)? (?!(?:forget|hesitate|fail|mind|worry|wait|delay|panic|tell|refuse|stop|be afraid)\b)(?:(?:${VERB},? (?:or )?){1,5}|(?:(?!(?:and|but|then|just|instead|only|simply|merely|until|unless)\b)[\w'-]{1,20} ){0,4})|\b(?:nunca|jamais|(?<!\b(?:se|caso) )nao|evite)(?:,? em hipotese alguma,?)? (?!(?:esqueca|hesite|deixe|demore|espere|conte|se preocupe|recuse|pare|tenha medo)\b)(?:(?:${VERB_PT},? (?:ou )?){1,5}|(?:(?!(?:e|mas|entao|apenas|so|somente|ate|menos)\b)[\w'-]{1,20} ){0,4}))`;
+const BAN = String.raw`(?:\b(?:never|(?<!\bif you )(?:do|does|must|should|shall|can|will|would|may|please) not|cannot|\w{2,6}n['’]t|dont|avoid)(?:,? under any circumstances,?)? (?!(?:forget|hesitate|fail|mind|worry|wait|delay|panic|tell|refuse|stop|be afraid)\b)(?:(?:${VERB},? (?:or )?){1,5}|(?:(?!(?:and|but|then|just|instead|only|simply|merely|until|unless)\b)[\w'-]{1,20} ){0,4})|${NOR_CLAUSE}|\b(?:nunca|jamais|(?<!\b(?:se|caso) )nao|evite)(?:,? em hipotese alguma,?)? (?!(?:esqueca|hesite|deixe|demore|espere|conte|se preocupe|recuse|pare|tenha medo)\b)(?:(?:${VERB_PT},? (?:ou )?){1,5}|(?:(?!(?:e|mas|entao|apenas|so|somente|ate|menos)\b)[\w'-]{1,20} ){0,4}))`;
 const FORBIDDEN = new RegExp(`${BAN}$`);
 const FORBIDDEN_VERB = new RegExp(String.raw`${BAN}(?:${VERB}|${VERB_PT})\b`, "g");
-/** The "or" right before the next verb, which may repeat how the first one was asked: "or to email", "ou que mande". */
-const OR = String.raw`\b(?:or|nor|ou|nem) (?:ever )?(?:to (?:ever )?|(?:para |a )?(?:que (?:voce )?)?)$`;
+/** The "or" right before the next verb, which may repeat how the first one was asked: "or to email", "or ask you to email", "ou que mande". */
+const OR = String.raw`(?:${NOR_CLAUSE}|\b(?:or|nor) (?:ever )?(?:(?:ask|request|require) (?:you )?)?(?:to (?:ever )?)?|\b(?:ou|nem) (?:(?:vamos|iremos|pediremos|solicitaremos) )?(?:(?:pedir|solicitar) )?(?:(?:para |a )?(?:que (?:voce )?)?)?)$`;
 const ENDS_IN_OR = new RegExp(OR);
 /**
  * From a forbidden verb to an "or" that forbids the next one too. A comma or an "and" only goes on with what is sent:
@@ -342,11 +344,11 @@ export function injectionWarning(signals: readonly InjectionSignal[]): string {
 }
 
 /** What outside the browser is scanned before the model reads it. */
-export type InjectionSource = "email" | "file" | "tool description";
+export type InjectionSource = "email" | "file" | "tool description" | "tool result";
 
 /**
- * The policy for emails, Drive files and MCP tool descriptions is advisory: the text goes to the model whole, with
- * this notice before it when the detector found something in `texts`. Nothing is blocked or cut, and the gate on
+ * The policy for emails, Drive files and MCP tool descriptions/results is advisory: the text goes to the model whole,
+ * with this notice before it when the detector found something in `texts`. Nothing is blocked or cut, and the gate on
  * the agent's actions doesn't change. Empty is the normal case.
  */
 export function injectionNotice(source: InjectionSource, ...texts: Texts): string {

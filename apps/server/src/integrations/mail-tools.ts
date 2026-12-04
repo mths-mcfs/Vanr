@@ -330,23 +330,29 @@ const mailSearch = define({
       ...(input.unreadOnly ? { seen: false } : {}),
       ...(days.length ? { since: new Date(now.getTime() - Math.min(...days) * 86_400_000) } : {}),
     };
-    const lines = await withImap(ctx.deps, b.account, async (imap) => {
+    const entries = await withImap(ctx.deps, b.account, async (imap) => {
       await imap.open(input.folder, true);
       const uids = (await imap.search(query)).slice(-200).reverse();
-      const out: string[] = [];
+      const out: { line: string; subject: string }[] = [];
       for (let i = 0; i < uids.length && out.length < input.limit; i += 20) {
         const batch = await imap.fetch(uids.slice(i, i + 20), 8_192);
         for (const m of batch.sort((x, y) => y.uid - x.uid)) {
           const mail = await parseMail(m.raw);
           if (!visible(policy, mail, now)) continue;
           const unread = m.flags.includes("\\Seen") ? "" : " [unread]";
-          out.push(`${m.uid}\t${mail.date ?? ""}\t${mail.from}\t${mail.subject}${unread}`);
+          out.push({
+            line: `${m.uid}\t${mail.date ?? ""}\t${mail.from}\t${mail.subject}${unread}`,
+            subject: mail.subject,
+          });
           if (out.length >= input.limit) break;
         }
       }
       return out;
     });
-    return lines.length ? `uid\tdate\tfrom\tsubject\n${lines.join("\n")}` : "No messages found.";
+    if (!entries.length) return "No messages found.";
+    const text = `uid\tdate\tfrom\tsubject\n${entries.map((e) => e.line).join("\n")}`;
+    const notice = injectionNotice("email", ...entries.map((e) => e.subject));
+    return notice ? `${notice}\n\n${text}` : text;
   },
 });
 

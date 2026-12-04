@@ -410,3 +410,52 @@ test("ZIP limits stop incremental inflation before a whole compressed entry expa
     spy.mockRestore();
   }
 });
+
+describe("native extractor stdout cap and child lifecycle", () => {
+  test("stdout exceeding stdoutBytes aborts extraction, kills and reaps the child, and clears onChild", async () => {
+    const docx = makeDocx([{ text: "A".repeat(2048) }]);
+    const events: (number | null)[] = [];
+    await expect(
+      extractPages(docx, DOCX, { ...DEFAULT_LIMITS, stdoutBytes: 64 }, (pid) => events.push(pid)),
+    ).rejects.toThrow("exceeds the size limit");
+    expect(events.length).toBe(2);
+    expect(typeof events[0]).toBe("number");
+    expect(events[1]).toBeNull();
+    const running = Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "extract-native"])
+      .stdout.toString()
+      .split("\n")
+      .filter(Boolean);
+    expect(running).toEqual([]);
+  });
+
+  test("stdout read error kills and reaps the child and reports null to onChild", async () => {
+    let killed = false;
+    let reaped = false;
+    const events: (number | null)[] = [];
+    const spawn = spyOn(Bun, "spawn").mockImplementation((() => ({
+      pid: 987654,
+      stdout: new ReadableStream<Uint8Array>({
+        pull() {
+          throw new Error("broken pipe");
+        },
+      }),
+      kill() {
+        killed = true;
+      },
+      exited: Promise.resolve().then(() => {
+        reaped = true;
+        return 137;
+      }),
+    })) as unknown as typeof Bun.spawn);
+    try {
+      await expect(
+        extractPages(makeDocx([{ text: "hello" }]), DOCX, DEFAULT_LIMITS, (pid) => events.push(pid)),
+      ).rejects.toThrow("broken pipe");
+      expect(killed).toBe(true);
+      expect(reaped).toBe(true);
+      expect(events).toEqual([987654, null]);
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+});

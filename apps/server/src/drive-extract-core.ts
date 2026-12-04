@@ -20,13 +20,18 @@ export interface ExtractLimits {
   entries: number;
   /** Text characters in the result (the rest is cut). */
   textChars: number;
+  /** Maximum bytes read from the native extractor's stdout before killing it. */
+  stdoutBytes?: number;
 }
+
+export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 
 export const DEFAULT_LIMITS: ExtractLimits = {
   entryBytes: 20 * 1024 * 1024,
   zipBytes: 100 * 1024 * 1024,
   entries: 2000,
   textChars: 5_000_000,
+  stdoutBytes: MAX_STDOUT_BYTES,
 };
 
 export class ExtractError extends Error {}
@@ -115,6 +120,28 @@ export type OnChild = (pid: number | null) => void;
  * zip with only the parts that passed the limits: it finds entries through the central directory and `readZip`
  * through the local headers, so the original could show each of them a different file.
  */
+async function readStdoutCapped(
+  stream: ReadableStream<Uint8Array> | number | undefined,
+  maxBytes: number,
+): Promise<string> {
+  if (!stream || typeof stream === "number") return "";
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new ExtractError("the document output exceeds the size limit");
+      chunks.push(value);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return new TextDecoder().decode(concat(chunks, total));
+}
+
 async function zipDocument(
   bytes: Uint8Array,
   type: string,
@@ -123,22 +150,42 @@ async function zipDocument(
 ): Promise<Page[]> {
   const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits);
   if (!parts.size) return [];
+  const stdin = zipSync(Object.fromEntries(parts), { level: 0 });
   const child = Bun.spawn(
     [process.execPath, `${import.meta.dir}/extract-native.ts`, type, JSON.stringify(limits)],
     {
       cwd: import.meta.dir,
       env: {},
-      stdin: zipSync(Object.fromEntries(parts), { level: 0 }),
+      stdin,
       stdout: "pipe",
       stderr: "ignore",
     },
   );
-  onChild?.(child.pid);
-  const out = await new Response(child.stdout).text();
-  const code = await child.exited;
-  onChild?.(null);
+  const maxStdout = limits.stdoutBytes ?? MAX_STDOUT_BYTES;
+  let out: string;
+  let code: number;
+  try {
+    onChild?.(child.pid);
+    out = await readStdoutCapped(child.stdout, maxStdout);
+    code = await child.exited;
+  } catch (err) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await child.exited.catch(() => {});
+    throw err;
+  } finally {
+    onChild?.(null);
+  }
   if (code !== 0) throw new ExtractError("the document takes too much memory or time to read");
-  const result = JSON.parse(out) as { pages: Page[] } | { error: string };
+  let result: { pages: Page[] } | { error: string };
+  try {
+    result = JSON.parse(out) as { pages: Page[] } | { error: string };
+  } catch {
+    throw new ExtractError("the document extractor returned invalid output");
+  }
   if ("error" in result) throw new ExtractError(result.error);
   return inSlideOrder(result.pages, parts);
 }

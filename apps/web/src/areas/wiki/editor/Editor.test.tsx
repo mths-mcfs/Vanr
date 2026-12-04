@@ -262,6 +262,16 @@ describe("proposed changes in the live text", () => {
         // Nor in a code among words, which may go on in the next line.
         ["Run `go on\nana now` and ana.", "\nana", "\naxa", "Run go on\na<n>a now and ana."],
         ["> Run `go on\n> ana now` and ana.", "\n> ana", "\n> axa", "Run go on\na<n>a now and ana."],
+        // CRLF inside blockquote-nested fenced code blocks strikes only the changed character.
+        ["> ```\r\n> ana\r\n> tail\r\n> ```", "> ana", "> axa", "a<n>a\r\ntail"],
+        ["> ```\r\n> ana\r\n> tail\r\n> ```", "> tail", "> tall", "ana\r\nta<i>l"],
+        ["> ```banana\r\n> ana\r\n>\r\n> tail\r\n> ```", "> tail", "> tall", "ana\r\n\r\nta<i>l"],
+        // Double-backtick inline code skips its opening delimiter and optional padding space.
+        ["> ``\n> `\n> ``", "\n> `\n", "\n> x\n", "<`>"],
+        ["> ``\r\n> `\r\n> ``", "\r\n> `\r\n", "\r\n> x\r\n", "<`>"],
+        ["> `` `\n> x ``", "`` `", "`` y", "<`>\nx"],
+        ["`` ` ``", " ` ", " x ", "<`>"],
+        ["``  a  ``", "  a", "  b", " <a> "],
       ] as const)
         expect([page, await struck(page, oldStr, newStr, edited)]).toEqual([page, shown]);
   });

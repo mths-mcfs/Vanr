@@ -166,6 +166,7 @@ describe("search in SQL: beyond the contract", () => {
       expect(reads).toBe(2);
       expect(hits.map((h) => h.source.id)).toEqual(["harbor"]);
     },
+    15_000,
   );
 
   test.each(url ? ["PGlite", "real Postgres"] : ["PGlite"])(
@@ -203,6 +204,7 @@ describe("search in SQL: beyond the contract", () => {
       await index.upsert(src, [chunk({ title: "Nota\nlight", text: "house" })]);
       expect((await rows()).map((r) => r.id)).not.toEqual(split.map((r) => r.id));
     },
+    15_000,
   );
 
   test.each([

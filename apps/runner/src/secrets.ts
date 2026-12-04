@@ -673,7 +673,27 @@ export function secretTextForms(value: string): string[] {
 }
 
 function prepare(masks: readonly [string, string][]): [string, string][] {
-  return masks.flatMap(([v, label]) => secretTextForms(v).map((f): [string, string] => [f, label]));
+  const forms = masks.flatMap(([v, label]) => secretTextForms(v).map((f): [string, string] => [f, label]));
+  if (!forms.length) return forms;
+  // Preserve already-emitted mask labels when a secret value appears inside a label so a second pass
+  // (such as StreamMasker followed by outbound serialize) never expands `[secret TOKEN]` into
+  // `[secret [secret TOKEN]]`.
+  const seen = new Set<string>();
+  const existing = new Set(forms.map(([f]) => f));
+  for (const [, label] of masks) {
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    const labelForms = secretTextForms(label);
+    if (forms.some(([f]) => f !== label && labelForms.some((lf) => lf !== f && lf.includes(f)))) {
+      for (const lf of labelForms) {
+        if (!existing.has(lf)) {
+          existing.add(lf);
+          forms.push([lf, lf]);
+        }
+      }
+    }
+  }
+  return forms;
 }
 
 /**
