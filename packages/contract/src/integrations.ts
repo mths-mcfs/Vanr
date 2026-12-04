@@ -358,12 +358,25 @@ export interface AgentMailInboxView {
   messages: AgentMailInboxMessage[];
 }
 
+export type McpScope = "chat" | "wiki" | "issues" | "bases" | "drive" | "memories" | "calendar";
+export const MCP_SCOPES = [
+  "chat",
+  "wiki",
+  "issues",
+  "bases",
+  "drive",
+  "memories",
+  "calendar",
+] as const satisfies readonly McpScope[];
+export const DEFAULT_MCP_SCOPES: readonly McpScope[] = ["chat", "wiki", "issues"];
+
 /** A personal token for the product's own MCP server. Its value shows only when it is created. */
 export interface McpToken {
   id: string;
   name: string;
   /** The last 4 characters. */
   hint: string;
+  scopes: McpScope[];
   createdAt: string;
   expiresAt: string;
   lastUsedAt: string | null;

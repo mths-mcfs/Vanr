@@ -3,7 +3,7 @@
 // person sees are only those on channels they may read, and a save replaces only those. Never part of
 // the production build.
 import type * as T from "@vanr/contract";
-import { can } from "@vanr/contract";
+import { can, DEFAULT_MCP_SCOPES, MCP_SCOPES } from "@vanr/contract";
 import type { FakeAgentRow } from "./fake-agents.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
@@ -77,6 +77,9 @@ export class FakeAgentAccess {
   inboxAvailable = true;
   /** The tokens for the product's MCP server, each of one person in one workspace. */
   mcpTokens: (T.McpToken & { workspaceId: string; userId: string })[] = [];
+  private mcpTokenSeq = 0;
+  /** Simulates an older server that ignores `scopes` and omits `scopes` from MCP token responses. */
+  legacyMcpTokens = false;
 
   constructor(private readonly host: Host) {}
 
@@ -90,6 +93,8 @@ export class FakeAgentAccess {
     this.inboxes = new Map();
     this.inboxAvailable = true;
     this.mcpTokens = [];
+    this.mcpTokenSeq = 0;
+    this.legacyMcpTokens = false;
   }
 
   seed(): void {
@@ -257,7 +262,8 @@ export class FakeAgentAccess {
       workspaceId: _w,
       userId: _u,
       ...token
-    }: (typeof this.mcpTokens)[number]): T.McpToken => token;
+    }: (typeof this.mcpTokens)[number]): T.McpToken =>
+      this.legacyMcpTokens ? ({ ...token, scopes: undefined } as unknown as T.McpToken) : token;
     const mine = (scope: Scope) =>
       this.mcpTokens.filter(
         (each) => each.workspaceId === scope.workspaceId && each.userId === scope.user.id,
@@ -292,15 +298,31 @@ export class FakeAgentAccess {
       createMcpToken: within((scope, params) => {
         const name = text(params.name)?.trim() ?? "";
         if (!name) return fail(400, "invalid_request", "A name is required");
+        let scopes: T.McpScope[] = [...DEFAULT_MCP_SCOPES];
+        if (!this.legacyMcpTokens && params.scopes !== undefined) {
+          if (
+            !Array.isArray(params.scopes) ||
+            params.scopes.length === 0 ||
+            !params.scopes.every(
+              (each) => typeof each === "string" && MCP_SCOPES.includes(each as T.McpScope),
+            )
+          ) {
+            return fail(400, "invalid_request", "Pick at least one valid scope");
+          }
+          const picked = new Set(params.scopes as T.McpScope[]);
+          scopes = MCP_SCOPES.filter((each) => picked.has(each));
+        }
         if (mine(scope).length >= 10) return fail(409, "mcp.too_many_tokens", "At most 10 tokens");
-        const token = `vanrmcp_fake${this.mcpTokens.length + 1}abcd`;
+        const seq = ++this.mcpTokenSeq;
+        const token = `vanrmcp_fake${seq}abcd`;
         const at = this.host.now();
         const row = {
-          id: `mcpt_${this.mcpTokens.length + 1}`,
+          id: `mcpt_${seq}`,
           workspaceId: scope.workspaceId,
           userId: scope.user.id,
           name,
           hint: token.slice(-4),
+          scopes,
           createdAt: at.toISOString(),
           expiresAt: new Date(at.getTime() + 90 * 86_400_000).toISOString(),
           lastUsedAt: null,

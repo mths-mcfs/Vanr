@@ -2,7 +2,9 @@
 // went wrong, and the generated file is what the generator makes from today's contract.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { DEFAULT_MCP_SCOPES } from "@vanr/contract";
 import { CONTRACT_DIR, generate, OUTPUT } from "../scripts/gen-schemas.ts";
+import { integrations } from "../src/api/integrations.ts";
 import * as C from "../src/contract-schemas.ts";
 import * as s from "../src/schema.ts";
 
@@ -81,6 +83,38 @@ describe("contract schemas", () => {
       mermaid: "graph TD",
     });
     expect(C.FileContent.check({ kind: "diagram" }, "$").ok).toBe(false);
+  });
+
+  test("MCP token wire decoders default missing scopes for rolling-upgrade compatibility", () => {
+    const listReply = integrations.listMcpTokens.reply;
+    const createReply = integrations.createMcpToken.reply;
+    if (listReply.kind !== "json" || createReply.kind !== "json") throw new Error("expected json replies");
+    const legacy = {
+      id: "mcpt_legacy",
+      name: "Old token",
+      hint: "1234",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      expiresAt: "2027-01-30T00:00:00.000Z",
+      lastUsedAt: null,
+    };
+    expect(s.parse(listReply.schema, [legacy])).toEqual([{ ...legacy, scopes: [...DEFAULT_MCP_SCOPES] }]);
+    expect(s.parse(createReply.schema, { ...legacy, token: "example-a" })).toEqual({
+      ...legacy,
+      scopes: [...DEFAULT_MCP_SCOPES],
+      token: "example-a",
+    });
+    expect(
+      s.parse(createReply.schema, {
+        ...legacy,
+        scopes: ["bases", "calendar"],
+        token: "example-b",
+      }),
+    ).toEqual({
+      ...legacy,
+      scopes: ["bases", "calendar"],
+      token: "example-b",
+    });
+    expect(listReply.schema.check([{ ...legacy, scopes: ["unknown"] }], "$").ok).toBe(false);
   });
 });
 

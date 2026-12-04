@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { DEFAULT_MCP_SCOPES, MCP_SCOPES, type McpScope } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRODUCT } from "@vanr/product";
@@ -45,11 +46,12 @@ async function team() {
   return { w: ws(workspaceId), workspaceId, general, board, ana, beto, caio };
 }
 
-const newToken = async (who: Person, w: string, name: string) =>
-  (await ok(call(who, "POST", `${w}/mcp-tokens`, { name }), 201)) as {
+const newToken = async (who: Person, w: string, name: string, scopes?: readonly McpScope[]) =>
+  (await ok(call(who, "POST", `${w}/mcp-tokens`, scopes ? { name, scopes } : { name }), 201)) as {
     id: string;
     token: string;
     hint: string;
+    scopes: McpScope[];
   };
 
 async function message(workspaceId: string, channelId: string, who: Person, text: string) {
@@ -70,6 +72,7 @@ async function message(workspaceId: string, channelId: string, who: Person, text
 interface RpcReply {
   result: {
     protocolVersion: string;
+    instructions?: string;
     capabilities?: { tools?: unknown; resources?: unknown };
     serverInfo: { name: string };
     tools: { name: string; annotations: { readOnlyHint: boolean } }[];
@@ -500,6 +503,574 @@ describe("the product's MCP server", () => {
     ).toBe(401);
   });
 
+  test("token scopes: default, deduplicated/normalized, validation errors, and strict scope gating", async () => {
+    const t = await team();
+    await message(t.workspaceId, t.general, t.ana, "scopecheck chat needle");
+    const page = await ok(
+      call(t.ana, "POST", `${t.w}/wiki/pages`, { title: "Scopecheck wiki", body: "scopecheck wiki needle" }),
+      201,
+    );
+    const issue = await ok(
+      call(t.ana, "POST", `${t.w}/issues`, {
+        title: "Scopecheck issue",
+        description: "scopecheck issue needle",
+      }),
+      201,
+    );
+
+    // Validation: empty array and unknown scope rejected with 400.
+    expect((await call(t.ana, "POST", `${t.w}/mcp-tokens`, { name: "empty", scopes: [] })).status).toBe(400);
+    expect(
+      (await call(t.ana, "POST", `${t.w}/mcp-tokens`, { name: "bad", scopes: ["chat", "admin"] })).status,
+    ).toBe(400);
+
+    // Default scopes when omitted.
+    const def = await newToken(t.ana, t.w, "default");
+    expect(def.scopes).toEqual([...DEFAULT_MCP_SCOPES]);
+    // Out-of-order duplicates are deduplicated and normalized to canonical MCP_SCOPES order.
+    const custom = await newToken(t.ana, t.w, "custom", ["calendar", "chat", "calendar"]);
+    expect(custom.scopes).toEqual(["chat", "calendar"]);
+    const listed = (await ok(call(t.ana, "GET", `${t.w}/mcp-tokens`))) as {
+      id: string;
+      scopes: McpScope[];
+    }[];
+    expect(listed.find((x) => x.id === custom.id)?.scopes).toEqual(["chat", "calendar"]);
+
+    // Default token is denied on all opt-in scopes (tools and resources).
+    for (const deniedTool of [
+      "list_bases",
+      "query_base",
+      "list_files",
+      "read_file",
+      "list_memories",
+      "read_memory",
+      "list_calendar_events",
+      "get_calendar_event",
+    ]) {
+      expect((await rpc(def.token, "tools/call", { name: deniedTool, arguments: {} })).body.error.code).toBe(
+        -32602,
+      );
+    }
+    for (const uri of ["vanr://bases/1", "vanr://drive/1", "vanr://memories/1", "vanr://calendar/1"]) {
+      expect((await rpc(def.token, "resources/read", { uri })).body.error.code).toBe(-32602);
+    }
+
+    // Narrow calendar-only token cannot list or call chat/wiki/issues tools or resources.
+    const calOnly = await newToken(t.ana, t.w, "cal-only", ["calendar"]);
+    const calInit = (await rpc(calOnly.token, "initialize", { protocolVersion: "2025-11-25" })).body.result;
+    expect(calInit.instructions).toContain("calendar");
+    expect(calInit.instructions).not.toContain("list_channels");
+    expect(calInit.instructions).not.toContain("vanr://wiki");
+    const calTools = (await rpc(calOnly.token, "tools/list")).body.result.tools;
+    expect(calTools.map((x) => x.name)).toEqual(["list_calendar_events", "get_calendar_event"]);
+    expect(calTools.every((x) => x.annotations.readOnlyHint)).toBe(true);
+    const calTemplates =
+      (await rpc(calOnly.token, "resources/templates/list")).body.result.resourceTemplates ?? [];
+    expect(calTemplates.map((x) => x.uriTemplate)).toEqual(["vanr://calendar/{eventId}"]);
+    for (const deniedTool of ["search", "fetch", "list_channels"]) {
+      expect(
+        (await rpc(calOnly.token, "tools/call", { name: deniedTool, arguments: {} })).body.error.code,
+      ).toBe(-32602);
+    }
+    expect(
+      (await rpc(calOnly.token, "resources/read", { uri: `vanr://wiki/${page.slug}` })).body.error.code,
+    ).toBe(-32602);
+    expect(
+      (await rpc(calOnly.token, "resources/read", { uri: `vanr://issues/${issue.number}` })).body.error.code,
+    ).toBe(-32602);
+
+    // Chat-only token intersects search kinds and denies wiki/issue fetch without leaking.
+    const chatOnly = await newToken(t.ana, t.w, "chat-only", ["chat"]);
+    const chatSearchAll = await text(chatOnly.token, "search", {
+      query: "scopecheck",
+      kinds: ["message", "wiki", "issue"],
+    });
+    expect(chatSearchAll).toContain("chat needle");
+    expect(chatSearchAll).not.toContain("wiki needle");
+    expect(chatSearchAll).not.toContain("issue needle");
+    const chatSearchWikiOnly = await tool(chatOnly.token, "search", {
+      query: "scopecheck",
+      kinds: ["wiki"],
+    });
+    expect(chatSearchWikiOnly).toMatchObject({ isError: true, content: [{ text: NOT_VISIBLE }] });
+    expect(await tool(chatOnly.token, "fetch", { kind: "wiki", id: page.slug })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await tool(chatOnly.token, "fetch", { kind: "issue", id: String(issue.number) })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(
+      (await rpc(chatOnly.token, "resources/templates/list")).body.result.resourceTemplates ?? [],
+    ).toEqual([]);
+  });
+
+  test("full-scope tokens read bases, drive, memories and calendar while enforcing visibility, workspace isolation and revocation", async () => {
+    const a = await team();
+    const b = await team();
+
+    // ---- Seed Bases ----
+    const secretWikiRaw = await ok(
+      call(a.ana, "POST", `${a.w}/wiki/pages`, { title: "Private Base Host", body: "Secret host" }),
+      201,
+    );
+    const secretWiki = await ok(
+      call(a.ana, "PUT", `${a.w}/wiki/pages/${secretWikiRaw.slug}/access`, {
+        access: { kind: "private", userIds: [a.ana.user.id], agentIds: [] },
+      }),
+    );
+    const baseA = await ok(
+      call(a.ana, "POST", `${a.w}/bases`, { title: "Roadmap", pageSlug: secretWiki.slug }),
+      201,
+    );
+    const tableA = baseA.tables[0];
+    await ok(
+      call(a.ana, "POST", `${a.w}/bases/${baseA.id}/tables/${tableA.id}/rows`, {
+        props: { [tableA.titlePropId]: "Launch Q4" },
+      }),
+      201,
+    );
+    const baseB = await ok(call(b.ana, "POST", `${b.w}/bases`, { title: "Other WS Base" }), 201);
+
+    // ---- Seed Drive ----
+    const docPublic = await ok(
+      call(a.ana, "POST", `${a.w}/files`, {
+        title: "Public Spec",
+        content: { kind: "document", markdown: "Public drive spec body." },
+      }),
+    );
+    const docPrivate = await ok(
+      call(a.ana, "POST", `${a.w}/files`, {
+        title: "Board Financials",
+        channelId: a.board,
+        content: { kind: "document", markdown: "SECRET board financials." },
+      }),
+    );
+    const docTrashed = await ok(
+      call(a.ana, "POST", `${a.w}/files`, {
+        title: "Trashed Draft",
+        content: { kind: "document", markdown: "Should not appear" },
+      }),
+    );
+    await ok(call(a.ana, "DELETE", `${a.w}/files/${docTrashed.id}`), 204);
+    const docOtherWs = await ok(
+      call(b.ana, "POST", `${b.w}/files`, {
+        title: "Other WS File",
+        content: { kind: "document", markdown: "OTHER WS DRIVE SECRET" },
+      }),
+    );
+    // Binary PNG upload (must return metadata notice, never raw binary bytes).
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const binForm = new FormData();
+    binForm.append("file", new File([pngBytes], "logo.png", { type: "image/png" }));
+    binForm.append("title", "Company Logo");
+    const binUploadRes = await a.ana.browser.fetch(`${a.w}/files/files`, { method: "POST", body: binForm });
+    expect(binUploadRes.status).toBe(200);
+    const binFile = (await binUploadRes.json()) as { id: string };
+    // Uploaded UTF-8 text file (must return text preview).
+    const txtForm = new FormData();
+    txtForm.append("file", new File(["hello from uploaded readme"], "readme.txt", { type: "text/plain" }));
+    txtForm.append("title", "Uploaded Readme");
+    const txtUploadRes = await a.ana.browser.fetch(`${a.w}/files/files`, { method: "POST", body: txtForm });
+    expect(txtUploadRes.status).toBe(200);
+    const txtFile = (await txtUploadRes.json()) as { id: string };
+
+    // ---- Seed Memories ----
+    const wsMem = await ok(
+      call(a.ana, "POST", `${a.w}/memories`, {
+        scope: "workspace",
+        path: "guidelines.md",
+        text: "Workspace guideline: ship clean code.",
+      }),
+      201,
+    );
+    const anaPersonalMem = await ok(
+      call(a.ana, "POST", `${a.w}/memories`, {
+        scope: "person",
+        path: "prefs.md",
+        text: "ANA PERSONAL SECRET PREFERENCE",
+      }),
+      201,
+    );
+    const caioPersonalMem = await ok(
+      call(a.caio, "POST", `${a.w}/memories`, {
+        scope: "person",
+        path: "prefs.md",
+        text: "CAIO PERSONAL NOTE",
+      }),
+      201,
+    );
+    const agentId = newId("ag");
+    await server.deps.db.insert(schema.agents).values({
+      id: agentId,
+      workspaceId: a.workspaceId,
+      name: "Helper",
+      handle: "helper",
+      model: "fake",
+      ownerUserId: a.ana.user.id,
+      appearance: { color: "blue", eyes: "round", adornment: "none" },
+    });
+    const confinedMemId = newId("mem");
+    const publicAgentMemId = newId("mem");
+    await server.deps.db.insert(schema.memories).values([
+      {
+        id: confinedMemId,
+        workspaceId: a.workspaceId,
+        agentId,
+        scope: "agent",
+        channelId: a.board,
+        text: "SECRET BOARD LESSON",
+        kind: "lesson",
+        source: "feedback",
+        origin: {
+          by: { type: "person", id: a.ana.user.id },
+          name: "ana",
+          channel: "board",
+          at: new Date().toISOString(),
+        },
+      },
+      {
+        id: publicAgentMemId,
+        workspaceId: a.workspaceId,
+        agentId,
+        scope: "agent",
+        channelId: null,
+        text: "Public agent tip",
+        kind: "fact",
+        source: "conversation",
+        origin: {
+          by: { type: "person", id: a.ana.user.id },
+          name: "ana",
+          channel: "board",
+          at: new Date().toISOString(),
+        },
+      },
+    ]);
+    const otherWsMem = await ok(
+      call(b.ana, "POST", `${b.w}/memories`, {
+        scope: "workspace",
+        path: "other.md",
+        text: "OTHER WS MEMORY SECRET",
+      }),
+      201,
+    );
+
+    // ---- Seed Calendar ----
+    const now = server.deps.now();
+    const in1h = new Date(now.getTime() + 3_600_000).toISOString();
+    const in2h = new Date(now.getTime() + 7_200_000).toISOString();
+    const publicEvt = await ok(
+      call(a.ana, "POST", `${a.w}/calendar/events`, {
+        title: "All Hands",
+        start: in1h,
+        end: in2h,
+        description: "Workspace-wide update",
+      }),
+      201,
+    );
+    const privateEvt = await ok(
+      call(a.ana, "POST", `${a.w}/calendar/events`, {
+        title: "Board 1:1",
+        start: in1h,
+        end: in2h,
+        participants: [
+          { type: "person", id: a.ana.user.id },
+          { type: "person", id: a.beto.user.id },
+        ],
+        description: "SECRET exec sync",
+      }),
+      201,
+    );
+    const otherWsEvt = await ok(
+      call(b.ana, "POST", `${b.w}/calendar/events`, {
+        title: "Other WS Sync",
+        start: in1h,
+        end: in2h,
+      }),
+      201,
+    );
+
+    const anaFull = await newToken(a.ana, a.w, "ana-full", [...MCP_SCOPES]);
+    const betoFull = await newToken(a.beto, a.w, "beto-full", [...MCP_SCOPES]);
+    const caioFull = await newToken(a.caio, a.w, "caio-full", [...MCP_SCOPES]);
+
+    // All tools in full scope are strictly read-only.
+    const allTools = (await rpc(anaFull.token, "tools/list")).body.result.tools;
+    expect(allTools.map((x) => x.name)).toEqual([
+      "search",
+      "fetch",
+      "list_channels",
+      "list_bases",
+      "query_base",
+      "list_files",
+      "read_file",
+      "list_memories",
+      "read_memory",
+      "list_calendar_events",
+      "get_calendar_event",
+    ]);
+    expect(allTools.every((x) => x.annotations.readOnlyHint)).toBe(true);
+
+    // ---- Verify Bases ----
+    const anaBases = await text(anaFull.token, "list_bases", {});
+    expect(anaBases).toContain("Roadmap");
+    expect(anaBases).toContain("Private Base Host");
+    expect(anaBases).not.toContain("Other WS Base");
+    const caioBases = await text(caioFull.token, "list_bases", {});
+    expect(caioBases).toContain("Roadmap");
+    expect(caioBases).not.toContain("Private Base Host"); // restricted wiki page link hidden from Caio!
+    expect(await text(caioFull.token, "query_base", { baseId: baseA.id })).toContain("Launch Q4");
+    expect(await tool(caioFull.token, "query_base", { baseId: baseB.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    const baseRes = await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${baseA.id}` });
+    expect(baseRes.body.result.contents?.[0]?.text).toContain("Launch Q4");
+    expect(
+      (await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${baseB.id}` })).body.error.code,
+    ).toBe(-32002);
+
+    // ---- Verify Drive ----
+    const anaFiles = await text(anaFull.token, "list_files", {});
+    expect(anaFiles).toContain("Public Spec");
+    expect(anaFiles).toContain("Board Financials");
+    expect(anaFiles).not.toContain("Trashed Draft");
+    expect(anaFiles).not.toContain("Other WS File");
+    const caioFiles = await text(caioFull.token, "list_files", {});
+    expect(caioFiles).toContain("Public Spec");
+    expect(caioFiles).not.toContain("Board Financials");
+    expect(await text(anaFull.token, "read_file", { fileId: docPrivate.id })).toContain(
+      "SECRET board financials",
+    );
+    expect(await tool(caioFull.token, "read_file", { fileId: docPrivate.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await tool(anaFull.token, "read_file", { fileId: docTrashed.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await tool(anaFull.token, "read_file", { fileId: docOtherWs.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    // Binary file returns metadata notice, not raw bytes; text upload returns UTF-8 preview.
+    const binRead = await text(anaFull.token, "read_file", { fileId: binFile.id });
+    expect(binRead).toContain("Company Logo");
+    expect(binRead).toContain("image/png");
+    expect(binRead).toContain("raw binary bytes are not returned over MCP");
+    expect(binRead).not.toContain("PNG\r\n");
+    expect(await text(caioFull.token, "read_file", { fileId: txtFile.id })).toContain(
+      "hello from uploaded readme",
+    );
+    const driveRes = await rpc(caioFull.token, "resources/read", { uri: `vanr://drive/${docPublic.id}` });
+    expect(driveRes.body.result.contents?.[0]?.text).toContain("Public drive spec body");
+    expect(
+      (await rpc(caioFull.token, "resources/read", { uri: `vanr://drive/${docPrivate.id}` })).body.error.code,
+    ).toBe(-32002);
+
+    // ---- Verify Memories ----
+    const anaMems = await text(anaFull.token, "list_memories", {});
+    expect(anaMems).toContain("Workspace guideline");
+    expect(anaMems).toContain("ANA PERSONAL SECRET PREFERENCE");
+    expect(anaMems).toContain("SECRET BOARD LESSON");
+    expect(anaMems).not.toContain("CAIO PERSONAL NOTE");
+    expect(anaMems).not.toContain("OTHER WS MEMORY SECRET");
+
+    const caioMems = await text(caioFull.token, "list_memories", {});
+    expect(caioMems).toContain("Workspace guideline");
+    expect(caioMems).toContain("CAIO PERSONAL NOTE");
+    expect(caioMems).toContain("Public agent tip");
+    expect(caioMems).not.toContain("ANA PERSONAL SECRET PREFERENCE");
+    expect(caioMems).not.toContain("SECRET BOARD LESSON");
+    expect(caioMems).not.toContain('"originChannel": "board"'); // private channel origin redacted!
+
+    expect(await tool(caioFull.token, "read_memory", { memoryId: anaPersonalMem.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await tool(caioFull.token, "read_memory", { memoryId: confinedMemId })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await tool(anaFull.token, "read_memory", { memoryId: otherWsMem.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await text(caioFull.token, "read_memory", { memoryId: wsMem.id })).toContain("ship clean code");
+    expect(await text(caioFull.token, "read_memory", { memoryId: caioPersonalMem.id })).toContain(
+      "CAIO PERSONAL NOTE",
+    );
+    expect(
+      (await rpc(caioFull.token, "resources/read", { uri: `vanr://memories/${anaPersonalMem.id}` })).body
+        .error.code,
+    ).toBe(-32002);
+    expect(
+      (await rpc(caioFull.token, "resources/read", { uri: `vanr://memories/${publicAgentMemId}` })).body
+        .result.contents?.[0]?.text,
+    ).not.toContain("#board");
+
+    // ---- Verify Calendar ----
+    const fromIso = new Date(now.getTime() - 3_600_000).toISOString();
+    const toIso = new Date(now.getTime() + 86_400_000).toISOString();
+    const anaCal = await text(anaFull.token, "list_calendar_events", { from: fromIso, to: toIso });
+    expect(anaCal).toContain("All Hands");
+    expect(anaCal).toContain("Board 1:1");
+    expect(anaCal).not.toContain("Other WS Sync");
+
+    const betoCal = await text(betoFull.token, "list_calendar_events", { from: fromIso, to: toIso });
+    expect(betoCal).toContain("All Hands");
+    expect(betoCal).toContain("Board 1:1");
+
+    const caioCal = await text(caioFull.token, "list_calendar_events", { from: fromIso, to: toIso });
+    expect(caioCal).toContain("All Hands");
+    expect(caioCal).not.toContain("Board 1:1");
+
+    expect(await text(betoFull.token, "get_calendar_event", { eventId: privateEvt.id })).toContain(
+      "SECRET exec sync",
+    );
+    expect(await tool(caioFull.token, "get_calendar_event", { eventId: privateEvt.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(await tool(anaFull.token, "get_calendar_event", { eventId: otherWsEvt.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    // Bounded date window (max 90 days) enforced.
+    const tooFar = new Date(now.getTime() + 100 * 86_400_000).toISOString();
+    expect((await tool(anaFull.token, "list_calendar_events", { from: fromIso, to: tooFar })).isError).toBe(
+      true,
+    );
+    const calRes = await rpc(caioFull.token, "resources/read", { uri: `vanr://calendar/${publicEvt.id}` });
+    expect(calRes.body.result.contents?.[0]?.text).toContain("All Hands");
+    expect(
+      (await rpc(caioFull.token, "resources/read", { uri: `vanr://calendar/${privateEvt.id}` })).body.error
+        .code,
+    ).toBe(-32002);
+
+    // ---- Verify revocation & channel removal ----
+    await ok(call(a.ana, "DELETE", `${a.w}/channels/${a.board}/members/people/${a.beto.user.id}`), 204);
+    expect(await tool(betoFull.token, "read_file", { fileId: docPrivate.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+
+    await ok(call(a.ana, "DELETE", `${a.w}/mcp-tokens/${anaFull.id}`), 204);
+    expect((await rpc(anaFull.token, "tools/call", { name: "list_bases", arguments: {} })).status).toBe(401);
+    expect(
+      (await rpc(anaFull.token, "resources/read", { uri: `vanr://calendar/${publicEvt.id}` })).status,
+    ).toBe(401);
+  });
+
+  test("query_base packs rows under MAX_TEXT as valid JSON and nextCursor recovers every row without gaps", async () => {
+    const t = await team();
+    const base = await ok(call(t.ana, "POST", `${t.w}/bases`, { title: "Wide Catalog" }), 201);
+    const table = base.tables[0];
+    const extraDefs = Array.from({ length: 6 }, (_, i) => ({
+      id: `col_${i}`,
+      name: `Notes ${i}`,
+      type: "text" as const,
+    }));
+    await ok(
+      call(t.ana, "PUT", `${t.w}/bases/${base.id}/tables/${table.id}/schema`, {
+        defs: [...table.defs, ...extraDefs],
+        parentVersion: table.schemaVersion,
+      }),
+    );
+    const expectedTitles: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const rowTitle = `Row ${String(i).padStart(2, "0")}`;
+      expectedTitles.push(rowTitle);
+      const props: Record<string, string> = { [table.titlePropId]: rowTitle };
+      for (let c = 0; c < 6; c++) props[`col_${c}`] = `r${i}-c${c}-${"x".repeat(460)}`;
+      await ok(call(t.ana, "POST", `${t.w}/bases/${base.id}/tables/${table.id}/rows`, { props }), 201);
+    }
+
+    const token = (await newToken(t.ana, t.w, "bases-wide", ["bases"])).token;
+    const seenIds: string[] = [];
+    const seenTitles: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const raw = await text(token, "query_base", {
+        baseId: base.id,
+        limit: 25,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(raw.length).toBeLessThanOrEqual(20_000);
+      const parsed = JSON.parse(raw) as {
+        total: number;
+        nextCursor: string | null;
+        truncated?: boolean;
+        rows: { id: string; values: Record<string, string> }[];
+      };
+      expect(parsed.total).toBe(10);
+      expect(parsed.rows.length).toBeGreaterThanOrEqual(1);
+      if (pages === 0) {
+        expect(parsed.truncated).toBe(true);
+        expect(parsed.rows.length).toBeLessThan(10);
+        expect(parsed.nextCursor).toBe(String(parsed.rows.length));
+      }
+      for (const r of parsed.rows) {
+        seenIds.push(r.id);
+        const titleKey = Object.keys(r.values).find((k) => !k.startsWith("Notes ")) ?? "";
+        seenTitles.push(r.values[titleKey] ?? "");
+      }
+      cursor = parsed.nextCursor;
+      pages++;
+    } while (cursor !== null && pages < 20);
+
+    expect(pages).toBeGreaterThan(1);
+    expect(new Set(seenIds).size).toBe(10);
+    expect(seenTitles).toEqual(expectedTitles);
+  });
+
+  test("calendar resources/list excludes ended recurring series outside the active window", async () => {
+    const t = await team();
+    const now = server.deps.now();
+    const day = 86_400_000;
+    // Series that started 120 days ago and ended after 5 daily occurrences (~115 days ago).
+    const endedStart = new Date(now.getTime() - 120 * day);
+    const endedEnd = new Date(endedStart.getTime() + 3_600_000);
+    const endedSeries = await ok(
+      call(t.ana, "POST", `${t.w}/calendar/events`, {
+        title: "Old Ended Standup",
+        start: endedStart.toISOString(),
+        end: endedEnd.toISOString(),
+        rule: { freq: "daily", interval: 1, count: 5, timezone: "UTC" },
+      }),
+      201,
+    );
+    // Series that started 60 days ago with no end: still active inside [now - 30d, now + 90d].
+    const activeSeriesStart = new Date(now.getTime() - 60 * day);
+    const activeSeriesEnd = new Date(activeSeriesStart.getTime() + 3_600_000);
+    const activeSeries = await ok(
+      call(t.ana, "POST", `${t.w}/calendar/events`, {
+        title: "Ongoing Weekly Sync",
+        start: activeSeriesStart.toISOString(),
+        end: activeSeriesEnd.toISOString(),
+        rule: { freq: "weekly", interval: 1, timezone: "UTC" },
+      }),
+      201,
+    );
+    const upcomingEvt = await ok(
+      call(t.ana, "POST", `${t.w}/calendar/events`, {
+        title: "Upcoming Review",
+        start: new Date(now.getTime() + day).toISOString(),
+        end: new Date(now.getTime() + day + 3_600_000).toISOString(),
+      }),
+      201,
+    );
+
+    const token = (await newToken(t.ana, t.w, "cal-res", ["calendar"])).token;
+    const uris = ((await rpc(token, "resources/list")).body.result.resources ?? []).map((r) => r.uri);
+    expect(uris).not.toContain(`vanr://calendar/${endedSeries.id}`);
+    expect(uris).toContain(`vanr://calendar/${activeSeries.id}`);
+    expect(uris).toContain(`vanr://calendar/${upcomingEvt.id}`);
+  });
+
   test("wiki resources/list pushes its 200-item limit into SQL while preserving visibility and direct reads", async () => {
     const t = await team();
     const now = new Date();
@@ -529,5 +1100,192 @@ describe("the product's MCP server", () => {
     const read205 = await rpc(token, "resources/read", { uri: "vanr://wiki/bulk-page-205" });
     expect(read205.status).toBe(200);
     expect(read205.body.result.contents?.[0]?.text).toContain("Body for page 205");
+  });
+
+  test("200-column base with long names budgets columns under MAX_TEXT for 0 rows, 1+ rows, and vanr://bases resource", async () => {
+    const t = await team();
+    const base = await ok(call(t.ana, "POST", `${t.w}/bases`, { title: "Mega Schema" }), 201);
+    const table = base.tables[0];
+    const extraDefs = Array.from({ length: 199 }, (_, i) => ({
+      id: `wide_col_${String(i).padStart(3, "0")}`,
+      name: `Column_${String(i).padStart(3, "0")}_${"n".repeat(88)}`,
+      type: "text" as const,
+    }));
+    await ok(
+      call(t.ana, "PUT", `${t.w}/bases/${base.id}/tables/${table.id}/schema`, {
+        defs: [...table.defs, ...extraDefs],
+        parentVersion: table.schemaVersion,
+      }),
+    );
+
+    const token = (await newToken(t.ana, t.w, "mega-cols", ["bases"])).token;
+
+    // (a) 0 rows: stays valid JSON <= MAX_TEXT with columnsTruncated & totalColumns.
+    const emptyRaw = await text(token, "query_base", { baseId: base.id });
+    expect(emptyRaw.length).toBeLessThanOrEqual(20_000);
+    const emptyParsed = JSON.parse(emptyRaw) as {
+      columns: unknown[];
+      columnsTruncated?: boolean;
+      totalColumns?: number;
+      total: number;
+      nextCursor: string | null;
+      rows: unknown[];
+    };
+    expect(emptyParsed.columnsTruncated).toBe(true);
+    expect(emptyParsed.totalColumns).toBe(200);
+    expect(emptyParsed.columns.length).toBeLessThan(200);
+    expect(emptyParsed.total).toBe(0);
+    expect(emptyParsed.rows).toEqual([]);
+    expect(emptyParsed.nextCursor).toBeNull();
+
+    const emptyRes = await rpc(token, "resources/read", { uri: `vanr://bases/${base.id}` });
+    const emptyResText = emptyRes.body.result.contents?.[0]?.text ?? "";
+    expect(emptyResText.length).toBeLessThanOrEqual(20_000);
+    expect(emptyResText).toContain("Total columns: 200");
+    expect(emptyResText).toContain("## Rows");
+
+    // (b) 1+ rows: stays valid JSON <= MAX_TEXT, includes rows, and cursor pagination recovers every row.
+    const rowTitles = ["Alpha item", "Beta item", "Gamma item"];
+    for (const title of rowTitles) {
+      await ok(
+        call(t.ana, "POST", `${t.w}/bases/${base.id}/tables/${table.id}/rows`, {
+          props: {
+            [table.titlePropId]: title,
+            wide_col_000: `val-${title}-${"z".repeat(450)}`,
+          },
+        }),
+        201,
+      );
+    }
+
+    const recovered: string[] = [];
+    let cursor: string | null = null;
+    let guard = 0;
+    do {
+      const raw = await text(token, "query_base", {
+        baseId: base.id,
+        limit: 25,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(raw.length).toBeLessThanOrEqual(20_000);
+      const parsed = JSON.parse(raw) as {
+        columnsTruncated?: boolean;
+        totalColumns?: number;
+        total: number;
+        nextCursor: string | null;
+        rows: { id: string; values: Record<string, string> }[];
+      };
+      expect(parsed.columnsTruncated).toBe(true);
+      expect(parsed.totalColumns).toBe(200);
+      expect(parsed.total).toBe(3);
+      expect(parsed.rows.length).toBeGreaterThanOrEqual(1);
+      for (const r of parsed.rows) {
+        const titleKey = Object.keys(r.values).find((k) => !k.startsWith("Column_")) ?? "";
+        recovered.push(r.values[titleKey] ?? "");
+      }
+      cursor = parsed.nextCursor;
+      guard++;
+    } while (cursor !== null && guard < 10);
+
+    expect(recovered).toEqual(rowTitles);
+
+    const populatedRes = await rpc(token, "resources/read", { uri: `vanr://bases/${base.id}` });
+    const populatedResText = populatedRes.body.result.contents?.[0]?.text ?? "";
+    expect(populatedResText.length).toBeLessThanOrEqual(20_000);
+    expect(populatedResText).toContain("## Rows");
+    expect(populatedResText).toContain("Alpha item");
+  });
+
+  test("200-column base with short names and 1 short row keeps all 200 columns intact under MAX_TEXT", async () => {
+    const t = await team();
+    const base = await ok(call(t.ana, "POST", `${t.w}/bases`, { title: "Compact 200" }), 201);
+    const table = base.tables[0];
+    const extraDefs = Array.from({ length: 199 }, (_, i) => ({
+      id: `c_${String(i + 1).padStart(3, "0")}`,
+      name: `Col ${String(i + 1).padStart(3, "0")}`,
+      type: "text" as const,
+    }));
+    await ok(
+      call(t.ana, "PUT", `${t.w}/bases/${base.id}/tables/${table.id}/schema`, {
+        defs: [...table.defs, ...extraDefs],
+        parentVersion: table.schemaVersion,
+      }),
+    );
+    await ok(
+      call(t.ana, "POST", `${t.w}/bases/${base.id}/tables/${table.id}/rows`, {
+        props: { [table.titlePropId]: "Short row", c_199: "tail value" },
+      }),
+      201,
+    );
+
+    const token = (await newToken(t.ana, t.w, "compact-200", ["bases"])).token;
+
+    const res = await rpc(token, "resources/read", { uri: `vanr://bases/${base.id}` });
+    const resText = res.body.result.contents?.[0]?.text ?? "";
+    expect(resText.length).toBeLessThanOrEqual(20_000);
+    expect(resText).toContain("Total columns: 200");
+    expect(resText).toContain("- Col 001 (text)");
+    expect(resText).toContain("- Col 199 (text)");
+    expect(resText).not.toContain("columns shown");
+    expect(resText).toContain("Short row");
+    expect(resText).toContain("tail value");
+
+    const raw = await text(token, "query_base", { baseId: base.id });
+    expect(raw.length).toBeLessThanOrEqual(20_000);
+    const parsed = JSON.parse(raw) as {
+      columns: { id: string; name: string }[];
+      columnsTruncated?: boolean;
+      rows: { id: string; values: Record<string, string> }[];
+    };
+    expect(parsed.columns).toHaveLength(200);
+    expect(parsed.columnsTruncated).toBeUndefined();
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0]?.values["Col 199"]).toBe("tail value");
+  });
+
+  test("oversized Drive uploads return metadata-only even when extracted text is stored", async () => {
+    const t = await team();
+    const fileId = newId("file");
+    const now = server.deps.now();
+    await server.deps.db.insert(schema.files).values({
+      id: fileId,
+      workspaceId: t.workspaceId,
+      title: "Giant Extracted Archive",
+      kind: "file",
+      version: 1,
+      createdBy: { type: "person", id: t.ana.user.id },
+      updatedBy: { type: "person", id: t.ana.user.id },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await server.deps.db.insert(schema.fileVersions).values({
+      fileId,
+      version: 1,
+      author: { type: "person", id: t.ana.user.id },
+      blobKey: `files/${t.workspaceId}/${fileId}/1-oversized`,
+      fileName: "huge.txt",
+      contentType: "text/plain",
+      detectedType: "text/plain",
+      size: 3 * 1024 * 1024,
+      text: "EXTRACTED_OVERSIZED_SECRET_BODY",
+      pages: [{ page: 1, markdown: "EXTRACTED_OVERSIZED_PAGE_BODY" }],
+      extractStatus: "ready",
+      createdAt: now,
+    });
+
+    const token = (await newToken(t.ana, t.w, "drive-oversized", ["drive"])).token;
+    const toolOut = await text(token, "read_file", { fileId });
+    expect(toolOut).toContain("Giant Extracted Archive");
+    expect(toolOut).toContain("Oversized file");
+    expect(toolOut).not.toContain("EXTRACTED_OVERSIZED_SECRET_BODY");
+    expect(toolOut).not.toContain("EXTRACTED_OVERSIZED_PAGE_BODY");
+
+    const resOut =
+      (await rpc(token, "resources/read", { uri: `vanr://drive/${fileId}` })).body.result.contents?.[0]
+        ?.text ?? "";
+    expect(resOut).toContain("Giant Extracted Archive");
+    expect(resOut).toContain("Oversized file");
+    expect(resOut).not.toContain("EXTRACTED_OVERSIZED_SECRET_BODY");
+    expect(resOut).not.toContain("EXTRACTED_OVERSIZED_PAGE_BODY");
   });
 });

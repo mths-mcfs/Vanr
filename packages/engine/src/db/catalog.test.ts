@@ -15,6 +15,7 @@ import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
+import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
@@ -44,6 +45,7 @@ const additions: Partial<Catalog>[] = [
   {},
   secureRunnerP1,
   calendarAgents,
+  mcpTokenScopes,
 ];
 
 const sections = [
@@ -180,6 +182,35 @@ describe("the migrations", () => {
         await pg.exec(update);
       expect(await confined()).toEqual(want);
       expect(await readers()).toEqual(readersWant);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0015 gives pre-existing mcp_tokens rows the legacy default scopes without widening", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = journal.entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        const text = await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text();
+        for (const statement of text.split("--> statement-breakpoint"))
+          if (statement.trim()) await pg.exec(statement);
+      };
+      const target = tags.find((t) => t.startsWith("0015_")) ?? "";
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w', 'W');
+        insert into mcp_tokens (id, workspace_id, user_id, name, token_hash, hint, expires_at)
+          values ('mcpt_old', 'w', 'u1', 'Legacy token', 'hash_old', '1234', now() + interval '30 days');
+      `);
+      await run(target);
+      const rows = (
+        await pg.query<{ id: string; scopes: string[] }>(
+          "select id, scopes from mcp_tokens where id = 'mcpt_old'",
+        )
+      ).rows;
+      expect(rows).toEqual([{ id: "mcpt_old", scopes: ["chat", "wiki", "issues"] }]);
     } finally {
       await pg.close();
     }

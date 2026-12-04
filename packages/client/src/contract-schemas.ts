@@ -282,8 +282,9 @@ export const StorageTestResult: Schema<C.StorageTestResult> = s.object({ ok: s.b
 export const AgentMailInbox: Schema<C.AgentMailInbox> = s.object({ id: s.string, agentId: s.string, address: s.string, provider: s.literal("agentmail", "memory"), dailySendCap: s.number, createdAt: s.string });
 export const AgentMailInboxMessage: Schema<C.AgentMailInboxMessage> = s.object({ id: s.string, direction: s.literal("in", "out"), from: s.string, to: s.array(s.string), cc: s.array(s.string), subject: s.string, text: s.string, at: s.string });
 export const AgentMailInboxView: Schema<C.AgentMailInboxView> = s.object({ available: s.boolean, inbox: s.nullable(s.lazy(() => AgentMailInbox)), messages: s.array(s.lazy(() => AgentMailInboxMessage)) });
-export const McpToken: Schema<C.McpToken> = s.object({ id: s.string, name: s.string, hint: s.string, createdAt: s.string, expiresAt: s.string, lastUsedAt: s.nullable(s.string) });
-export const McpTokenCreated: Schema<C.McpTokenCreated> = s.object({ id: s.string, name: s.string, hint: s.string, createdAt: s.string, expiresAt: s.string, lastUsedAt: s.nullable(s.string), token: s.string });
+export const McpScope: Schema<C.McpScope> = s.literal("chat", "wiki", "issues", "bases", "drive", "memories", "calendar");
+export const McpToken: Schema<C.McpToken> = s.object({ id: s.string, name: s.string, hint: s.string, scopes: s.array(s.lazy(() => McpScope)), createdAt: s.string, expiresAt: s.string, lastUsedAt: s.nullable(s.string) });
+export const McpTokenCreated: Schema<C.McpTokenCreated> = s.object({ id: s.string, name: s.string, hint: s.string, scopes: s.array(s.lazy(() => McpScope)), createdAt: s.string, expiresAt: s.string, lastUsedAt: s.nullable(s.string), token: s.string });
 export const IssueStage: Schema<C.IssueStage> = s.literal("canceled", "done", "in_progress", "reviewing", "todo");
 export const IssuePriority: Schema<C.IssuePriority> = s.literal("high", "low", "medium", "none", "urgent");
 export const CriterionEvidence: Schema<C.CriterionEvidence> = s.object({ fileId: s.optional(s.nullable(s.string)), kind: s.literal("image", "link", "test"), text: s.string });

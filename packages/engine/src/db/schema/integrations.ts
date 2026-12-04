@@ -1,3 +1,4 @@
+import type { McpScope } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import { boolean, index, integer, jsonb, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { agents } from "./agents";
@@ -461,6 +462,7 @@ export const mcpTokens = pgTable(
     tokenHash: text("token_hash").notNull(),
     /** The last 4 characters, so the person recognizes the token in the list. */
     hint: text("hint").notNull(),
+    scopes: jsonb("scopes").$type<McpScope[]>().notNull().default(["chat", "wiki", "issues"]),
     createdAt: createdAt(),
     expiresAt: ts("expires_at").notNull(),
     lastUsedAt: ts("last_used_at"),

@@ -1,5 +1,6 @@
 // The product's MCP server: personal tokens in the settings and the `/api/mcp` endpoint, which doesn't use the
 // browser's session: the token is the only credential.
+import { MCP_SCOPES } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../context";
@@ -8,6 +9,12 @@ import { createMcpToken, handleMcp, listMcpTokens, memberForToken, revokeMcpToke
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const MAX_BODY = 64 * 1024;
+const createTokenBody = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    scopes: z.array(z.enum(MCP_SCOPES)).min(1).max(32).optional(),
+  })
+  .strict();
 
 export function registerMcp(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/mcp-tokens`, async (c) =>
@@ -16,8 +23,8 @@ export function registerMcp(app: Hono<AppEnv>) {
     }),
   );
   app.post(`${WORKSPACE}/mcp-tokens`, async (c) => {
-    const { name } = await readJson(c, z.object({ name: z.string().trim().min(1).max(80) }));
-    return c.json(await createMcpToken(c.get("deps"), requireMember(c), name), 201);
+    const { name, scopes } = await readJson(c, createTokenBody);
+    return c.json(await createMcpToken(c.get("deps"), requireMember(c), name, scopes), 201);
   });
   app.delete(`${WORKSPACE}/mcp-tokens/:tokenId`, async (c) => {
     await revokeMcpToken(c.get("deps"), requireMember(c), param(c, "tokenId"));
@@ -28,8 +35,8 @@ export function registerMcp(app: Hono<AppEnv>) {
   app.on(["GET", "DELETE"], "/api/mcp", (c) => c.json(errorBody("method_not_allowed", "POST only"), 405));
   app.post("/api/mcp", async (c) => {
     const deps = c.get("deps");
-    const me = await memberForToken(deps, c.req.header("authorization"));
-    if (!me) {
+    const session = await memberForToken(deps, c.req.header("authorization"));
+    if (!session) {
       c.header("WWW-Authenticate", 'Bearer realm="mcp"');
       return c.json(errorBody("unauthorized", "Missing or invalid token"), 401);
     }
@@ -47,7 +54,7 @@ export function registerMcp(app: Hono<AppEnv>) {
         id: null,
         error: { code: -32600, message: "Batches are not supported" },
       });
-    const out = await handleMcp(deps, me, body);
+    const out = await handleMcp(deps, session.member, body, session.scopes);
     c.header("cache-control", "private, no-store");
     return out ? c.json(out) : c.body(null, 202);
   });

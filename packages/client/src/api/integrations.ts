@@ -1,10 +1,31 @@
 // Connectors, the agent's own identity, GitHub, mail accounts, databases and the workspace's storage.
+
 import type * as T from "@vanr/contract";
+import { DEFAULT_MCP_SCOPES } from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 
 const Consent = s.object({ consentUrl: s.string });
+
+/** Rolling-upgrade wire decoder: legacy servers omit `scopes` and grant the default triad. */
+const McpTokenWire: s.Schema<T.McpToken> = s.map(
+  s.object({
+    id: s.string,
+    name: s.string,
+    hint: s.string,
+    scopes: s.optional(s.array(C.McpScope)),
+    createdAt: s.string,
+    expiresAt: s.string,
+    lastUsedAt: s.nullable(s.string),
+  }),
+  (token): T.McpToken => ({
+    ...token,
+    scopes: token.scopes ?? [...DEFAULT_MCP_SCOPES],
+  }),
+);
+
+const McpTokenCreatedWire: s.Schema<T.McpTokenCreated> = s.merge(McpTokenWire, s.object({ token: s.string }));
 
 export const integrations = {
   getConnectorCatalog: e("GET", "/api/v1/connectors/catalog", C.ConnectorCatalog),
@@ -78,9 +99,10 @@ export const integrations = {
   ),
   deleteAgentMailInbox: e("DELETE", "/api/v1/workspaces/:workspaceId/agents/:agentId/mail-inbox", NOTHING),
 
-  listMcpTokens: e("GET", "/api/v1/workspaces/:workspaceId/mcp-tokens", s.array(C.McpToken)),
-  createMcpToken: e("POST", "/api/v1/workspaces/:workspaceId/mcp-tokens", C.McpTokenCreated).body<{
+  listMcpTokens: e("GET", "/api/v1/workspaces/:workspaceId/mcp-tokens", s.array(McpTokenWire)),
+  createMcpToken: e("POST", "/api/v1/workspaces/:workspaceId/mcp-tokens", McpTokenCreatedWire).body<{
     name: string;
+    scopes?: T.McpScope[];
   }>(),
   revokeMcpToken: e("DELETE", "/api/v1/workspaces/:workspaceId/mcp-tokens/:tokenId", NOTHING),
 
