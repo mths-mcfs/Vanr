@@ -26,14 +26,14 @@ import {
   textFacets,
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
 import { contentOf } from "./drive";
 import { log } from "./logger";
 import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
-import { viewerEdges } from "./wiki-links";
+import { targetsFor } from "./wiki-links";
 import { wikiChunks } from "./wiki-search";
 
 const {
@@ -43,6 +43,7 @@ const {
   agents,
   messages,
   knowledgePages,
+  pageLinks,
   files,
   fileVersions,
   issues,
@@ -135,43 +136,101 @@ export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker 
 }
 
 const MAX_GRAPH_EDGES = 10_000;
+const GRAPH_LINK_BATCH = 1_000;
 
 /**
- * Viewer-scoped wiki link edges as page IDs for PageRank. Filters BOTH source and target endpoints
- * via `readablePagesSql` and `viewerEdges` BEFORE applying `maxEdges`, so restricted pages never
- * enter the graph or produce any rank delta.
+ * Viewer-scoped wiki link edges as page IDs for PageRank, loaded in bounded SQL batches so large
+ * workspaces never materialize unbounded `page_links`. Filters BOTH source (SQL `readablePagesSql`)
+ * and target (`targetsFor` + live `readablePagesSql` check) endpoints BEFORE bounding to `maxEdges`,
+ * so restricted pages never enter the graph or produce any rank delta.
  */
 export async function viewerWikiEdges(
   db: Db,
   viewer: Viewer,
   maxEdges = MAX_GRAPH_EDGES,
 ): Promise<GraphEdge[]> {
-  if (!viewer.userId && !viewer.agentId) return [];
+  if ((!viewer.userId && !viewer.agentId) || maxEdges <= 0) return [];
   const wikiViewer: WikiViewer = {
     workspaceId: viewer.workspaceId,
     ...(viewer.userId ? { userId: viewer.userId } : {}),
     ...(viewer.agentId ? { agentId: viewer.agentId } : {}),
   };
-  const pages = await db
-    .select({ id: knowledgePages.id, slug: knowledgePages.slug })
-    .from(knowledgePages)
-    .where(
-      and(
-        eq(knowledgePages.workspaceId, viewer.workspaceId),
-        isNull(knowledgePages.deletedAt),
-        readablePagesSql(wikiViewer),
-      ),
-    );
-  if (!pages.length) return [];
-  const idBySlug = new Map(pages.map((p) => [p.slug, p.id]));
-  const slugEdges = await viewerEdges(db, wikiViewer);
+  const batchSize = Math.min(GRAPH_LINK_BATCH, Math.max(maxEdges, 1));
+  const maxScanned = maxEdges * 4;
+  const seen = new Set<string>();
+  const liveTargets = new Map<string, boolean>();
   const edges: GraphEdge[] = [];
-  for (const e of slugEdges) {
-    const from = idBySlug.get(e.from);
-    const to = idBySlug.get(e.to);
-    if (!from || !to || from === to) continue;
-    edges.push({ from, to });
-    if (edges.length >= maxEdges) break;
+  let lastSource: string | null = null;
+  let lastOrdinal = -1;
+  let scanned = 0;
+
+  while (edges.length < maxEdges && scanned < maxScanned) {
+    const cursor: SQL | undefined =
+      lastSource === null
+        ? undefined
+        : or(
+            sql`${pageLinks.sourceId} > ${lastSource}`,
+            and(eq(pageLinks.sourceId, lastSource), sql`${pageLinks.ordinal} > ${lastOrdinal}`),
+          );
+    const batch = await db
+      .select({
+        sourceId: pageLinks.sourceId,
+        ordinal: pageLinks.ordinal,
+        targetId: pageLinks.targetId,
+        targetText: pageLinks.targetText,
+      })
+      .from(pageLinks)
+      .innerJoin(knowledgePages, eq(knowledgePages.id, pageLinks.sourceId))
+      .where(
+        and(
+          eq(pageLinks.workspaceId, viewer.workspaceId),
+          eq(knowledgePages.workspaceId, viewer.workspaceId),
+          isNull(knowledgePages.deletedAt),
+          readablePagesSql(wikiViewer),
+          sql`${pageLinks.targetId} is not null`,
+          cursor,
+        ),
+      )
+      .orderBy(asc(pageLinks.sourceId), asc(pageLinks.ordinal))
+      .limit(batchSize);
+    if (!batch.length) break;
+    scanned += batch.length;
+    const tail = batch.at(-1);
+    if (tail) {
+      lastSource = tail.sourceId;
+      lastOrdinal = tail.ordinal;
+    }
+
+    const resolved = await targetsFor(db, wikiViewer, batch);
+    const unknown = [
+      ...new Set(resolved.filter((id): id is string => Boolean(id) && !liveTargets.has(id as string))),
+    ];
+    if (unknown.length) {
+      const okRows = await db
+        .select({ id: knowledgePages.id })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, viewer.workspaceId),
+            inArray(knowledgePages.id, unknown),
+            isNull(knowledgePages.deletedAt),
+            readablePagesSql(wikiViewer),
+          ),
+        );
+      const okSet = new Set(okRows.map((r) => r.id));
+      for (const id of unknown) liveTargets.set(id, okSet.has(id));
+    }
+
+    for (let i = 0; i < batch.length && edges.length < maxEdges; i++) {
+      const from = batch[i]?.sourceId;
+      const to = resolved[i];
+      if (!from || !to || from === to || !liveTargets.get(to)) continue;
+      const key = `${from}\n${to}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ from, to });
+    }
+    if (batch.length < batchSize) break;
   }
   return edges;
 }
@@ -208,6 +267,7 @@ export function createSearchIndex(
     reranker: rerankerFor(deps.config, fetchImpl),
     onRerankError: (err) => log.warn("search.rerank_failed", { err }),
     wikiGraph: (viewer) => viewerWikiEdges(deps.db, viewer),
+    onGraphError: (err) => log.warn("search.graph_failed", { err }),
     now: deps.now,
     onEmbed: async (e) => {
       await deps.ledger.record(

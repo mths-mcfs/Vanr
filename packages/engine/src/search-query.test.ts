@@ -184,4 +184,26 @@ describe("smart Markdown and code chunking", () => {
       }
     }
   });
+
+  test("separates widened fence marker from info metadata starting with the fence char", () => {
+    const md = `~~~ ~lang\n${"x".repeat(22)}~~~\n~~~`;
+    const chunks = chunkText([{ text: md }], 32);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of chunks) {
+      expect(c.text.length).toBeLessThanOrEqual(32);
+      const lines = c.text.split("\n");
+      expect(lines[0]).toBe("~~~~ ~lang");
+      expect(lines.at(-1)).toBe("~~~~");
+    }
+  });
+
+  test("preserves a code fence intact without breadcrumb when it fits cap but not cap minus breadcrumb", () => {
+    const code = `\`\`\`ts\n${"x".repeat(2989)}\n\`\`\``;
+    expect(code.length).toBe(2999);
+    const chunks = chunkText([{ text: `# A\n\n${code}` }]);
+    const withCode = chunks.filter((c) => c.text.includes("```ts"));
+    expect(withCode).toHaveLength(1);
+    expect(withCode[0]?.text).toBe(code);
+    for (const c of chunks) expect(c.text.length).toBeLessThanOrEqual(3000);
+  });
 });

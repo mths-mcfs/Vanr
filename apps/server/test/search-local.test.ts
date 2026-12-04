@@ -10,7 +10,7 @@ import { EMBED_DIMS, fakeEmbedder, localEmbedder, localReranker } from "@vanr/en
 import { newId } from "@vanr/engine/ids";
 import { eq, sql } from "drizzle-orm";
 import { loadConfig } from "../src/config";
-import { backfillSearch, reindex, searchTick } from "../src/search-index";
+import { backfillSearch, reindex, searchTick, viewerWikiEdges } from "../src/search-index";
 import { syncLinks } from "../src/wiki-links";
 import { Browser, body, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -233,6 +233,12 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       // Ana CAN read all 6 secret-ref-* pages: Guide Beta now outranks Guide Alpha for Ana!
       const anaAfter = await searchScores(ana);
       expect(anaAfter.get("page-beta") as number).toBeGreaterThan(anaAfter.get("page-alpha") as number);
+
+      // Bounded SQL loading in viewerWikiEdges respects maxEdges while excluding restricted sources/targets.
+      const caioEdges = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id }, 2);
+      expect(caioEdges).toHaveLength(1);
+      const anaBounded = await viewerWikiEdges(server.deps.db, { workspaceId, userId: ana.user.id }, 2);
+      expect(anaBounded).toHaveLength(2);
     } finally {
       await server.stop();
     }

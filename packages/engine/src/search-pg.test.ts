@@ -416,6 +416,25 @@ describe("search in SQL: beyond the contract", () => {
     expect(errors).toHaveLength(1);
     expect(String(errors[0])).toContain("reranker offline");
   });
+
+  test("a failing wikiGraph logs via onGraphError and preserves authorized wiki search results", async () => {
+    const db = await pglite();
+    const errors: unknown[] = [];
+    const index = new PgSearchIndex(db, {
+      access: worldAccess(world),
+      wikiGraph: async () => {
+        throw new Error("graph query timeout");
+      },
+      onGraphError: (err) => errors.push(err),
+    });
+    await index.upsert({ kind: "wiki", id: "g1" }, [
+      chunk({ title: "Architecture", text: "solstice protocol" }),
+    ]);
+    const hits = await index.search({ workspaceId: "o", userId: "u1" }, "solstice");
+    expect(hits.map((h) => h.source.id)).toEqual(["g1"]);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain("graph query timeout");
+  });
 });
 
 describe.skipIf(!url)("search on a real Postgres", () => {

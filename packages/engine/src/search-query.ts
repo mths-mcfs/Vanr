@@ -421,7 +421,12 @@ function chooseSafeFence(
 
   const preferredLen = origCh === "`" ? btLen : tildeLen;
   const preferredMarker = origCh.repeat(preferredLen);
-  const preferredOpen = preferredLen === origMarker.length ? openLine : `${preferredMarker}${origInfo}`;
+  const preferredOpen =
+    preferredLen === origMarker.length
+      ? openLine
+      : origInfo
+        ? `${preferredMarker} ${origInfo}`
+        : preferredMarker;
   const preferredClose = preferredLen === origMarker.length ? closeLine : preferredMarker;
   if (preferredOpen.length + preferredClose.length + 2 < budget) {
     return { open: preferredOpen, close: preferredClose };
@@ -569,7 +574,13 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
           else current = `${current}\n\n${block.text}`;
           continue;
         }
-        // Oversized code block: flush current, then split on function/blank-line boundaries with balanced fences.
+        // Fits intact within cap without breadcrumb: preserve the code fence whole before splitting.
+        if (block.text.length <= cap) {
+          flush();
+          emit(block.text);
+          continue;
+        }
+        // Oversized code block (> cap): flush current, then split on function/blank-line boundaries with balanced fences.
         flush();
         const withPrefix = splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget);
         if (withPrefix) {

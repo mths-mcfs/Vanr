@@ -60,6 +60,8 @@ interface PgSearchOptions {
   onRerankError?: (err: unknown) => void;
   /** Viewer-scoped wiki link edges (pre-filtered on both endpoints by the server layer). */
   wikiGraph?: (viewer: Viewer) => Promise<readonly GraphEdge[]>;
+  /** Called if loading the viewer wiki graph fails so the server can log it while preserving search results. */
+  onGraphError?: (err: unknown) => void;
   /** Called with the tokens of every embedder call (the server records them in the ledger). */
   onEmbed?: (e: {
     workspaceId: string;
@@ -770,8 +772,12 @@ export class PgSearchIndex implements SearchIndex {
     if (opts.mode !== "typing") {
       let ranks: Map<string, number> | undefined;
       if (this.opts.wikiGraph && candidates.some((c) => c.sourceKind === "wiki")) {
-        const edges = await this.opts.wikiGraph(viewer);
-        if (edges.length) ranks = pageRank(edges);
+        try {
+          const edges = await this.opts.wikiGraph(viewer);
+          if (edges.length) ranks = pageRank(edges);
+        } catch (err) {
+          this.opts.onGraphError?.(err);
+        }
       }
       candidates = boostWithGraph(candidates, queryText, ranks, RRF_K);
 
