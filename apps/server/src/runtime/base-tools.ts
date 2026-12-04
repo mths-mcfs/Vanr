@@ -20,7 +20,7 @@ import {
   rowCounts,
   type TableRow,
 } from "../bases/core";
-import { queryRows } from "../bases/query";
+import { queryRows, queryRowsInMemory } from "../bases/query";
 import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
@@ -199,17 +199,20 @@ function rowLine(
   row: RowRow,
   names: Awaited<ReturnType<typeof namesOf>>,
   linked: Record<string, BaseLinkedRow> = {},
+  redact?: (text: string) => string,
 ) {
+  const mask = redact ?? ((s: string) => s);
   const values: Record<string, string> = {};
   for (const def of table.defs) {
     // a relation: the title and the id of each linked row (the id is what the agent writes back)
     const ids = def.type === "relation" ? row.props[def.id] : undefined;
-    const text = Array.isArray(ids)
+    const rawText = Array.isArray(ids)
       ? ids
           .filter((id) => linked[String(id)])
           .map((id) => `${linked[String(id)]?.title} [${id}]`)
           .join(", ")
       : cellText(def, row, names);
+    const text = rawText ? mask(rawText) : "";
     if (text) values[def.name] = text.length > 500 ? `${text.slice(0, 499)}…` : text;
   }
   return JSON.stringify({ id: row.id, parentVersion: row.version, values });
@@ -238,8 +241,13 @@ const queryBase = define({
     const found = await findBase(ctx, input.base);
     const nowDate = ctx.deps.now();
     const todayDay = nowDate.toISOString().slice(0, 10);
-    const volatileStale = planFormulas(found.table.defs).volatile && found.table.calcDay !== todayDay;
-    // Pure read mode (code_run) skips persisting volatile formula refreshes to the DB and recomputes in memory instead.
+    const formulaPlan = planFormulas(found.table.defs);
+    const volatileStale = formulaPlan.volatile && found.table.calcDay !== todayDay;
+    const hasPendingCalc =
+      formulaPlan.order.length > 0 && found.table.calcDoneVersion < found.table.calcVersion;
+    const pureInMemory = !!ctx.pureRead && (volatileStale || hasPendingCalc);
+    // Pure read mode (code_run) skips persisting volatile formula refreshes to the DB and recomputes in memory
+    // BEFORE applying filter, sort, total count, and pagination.
     const table = ctx.pureRead ? found.table : await refreshVolatile(ctx.deps, found.table);
     let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
     let sorts: Sort[] | undefined = input.sorts?.map((s) => ({ prop: propOf(table, s.prop).id, dir: s.dir }));
@@ -252,26 +260,36 @@ const queryBase = define({
       filter = effectiveFilter(view.config, table.defs, filter);
       sorts ??= view.config.sorts;
     }
-    const page = await domain(
-      queryRows(
-        ctx.deps.db,
-        table,
-        { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-        { now: nowDate.getTime(), me: self(ctx) },
-      ),
-    );
     const names = await namesOf(ctx.deps.db, ctx.workspaceId);
-    const rows =
-      ctx.pureRead && volatileStale
-        ? await computeRowsInMemory(ctx.deps.db, table, page.rows, { now: nowDate.getTime(), names })
-        : page.rows;
-    const linked = await linkedTitles(ctx.deps.db, table, rows);
+    const page = await domain(
+      pureInMemory
+        ? (async () => {
+            const allRows = await ctx.deps.db.select().from(dbRows).where(eq(dbRows.tableId, table.id));
+            const freshRows = await computeRowsInMemory(ctx.deps.db, table, allRows, {
+              now: nowDate.getTime(),
+              names,
+            });
+            return queryRowsInMemory(
+              table,
+              freshRows,
+              { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+              { now: nowDate.getTime(), me: self(ctx) },
+            );
+          })()
+        : queryRows(
+            ctx.deps.db,
+            table,
+            { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+            { now: nowDate.getTime(), me: self(ctx) },
+          ),
+    );
+    const linked = await linkedTitles(ctx.deps.db, table, page.rows);
     const freshness =
       ctx.pureRead && volatileStale
         ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${table.calcDay ?? "unknown"}]`
         : "";
     const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;
-    return [head, ...rows.map((r) => rowLine(table, r, names, linked))].join("\n");
+    return [head, ...page.rows.map((r) => rowLine(table, r, names, linked, ctx.redact))].join("\n");
   },
 });
 

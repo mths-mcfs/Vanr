@@ -517,4 +517,14 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
     expect(pids).toHaveLength(2);
     expect(pids[0]).not.toBe(pids[1]);
   });
+
+  test("delivers long script error frames even when args/result/log limits are tiny", async () => {
+    const { outcome } = await runSandbox('throw new Error("E".repeat(8000));', {
+      sandbox: { maxArgsChars: 64, maxResultChars: 64, maxLogLineChars: 64 },
+    });
+    const f = failOutcome(outcome);
+    expect(f.kind).toBe("error");
+    expect(f.error.name).toBe("Error");
+    expect(f.error.message).toContain("E".repeat(100));
+  });
 });

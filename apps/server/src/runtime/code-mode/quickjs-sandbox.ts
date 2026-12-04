@@ -139,6 +139,11 @@ const DEFAULTS = {
 
 /** Most bytes the child may send in one run (calls, logs and the outcome), unless one frame needs more. */
 const MAX_CHILD_OUTPUT_BYTES = 16 * 1024 * 1024;
+/**
+ * Upper bound on characters in a child `done` error frame (`name` <= 200, `message` <= 10,000, `stack` <= 10,000)
+ * so small `maxArgsChars`/`maxResultChars`/`maxLogLineChars` still deliver script errors cleanly instead of `killed`.
+ */
+const MAX_DONE_ERROR_CHARS = 20_200;
 /** Largest `start` message: the longest accepted script, JSON-escaped, plus tool summaries and limits. */
 const MAX_START_BYTES = 6 * MAX_CODE_CHARS + 128 * 1024;
 
@@ -270,8 +275,16 @@ export class QuickJsSandbox {
     const timeoutMs = positive(opts.timeoutMs, 1);
     const deadline = startedAt + timeoutMs;
     // Each string field is bounded in characters; JSON escaping turns one character into at most 6 bytes.
+    // Include `MAX_DONE_ERROR_CHARS` so tiny script limits still deliver `done` error frames instead of `killed`.
     const maxFrameBytes =
-      6 * Math.max(limits.maxArgsChars, limits.maxResultChars, limits.maxLogLineChars + 200) + 64 * 1024;
+      6 *
+        Math.max(
+          limits.maxArgsChars,
+          limits.maxResultChars,
+          limits.maxLogLineChars + 200,
+          MAX_DONE_ERROR_CHARS,
+        ) +
+      64 * 1024;
 
     let child: ReturnType<typeof spawn>;
     try {
@@ -294,7 +307,13 @@ export class QuickJsSandbox {
       };
     });
     child.once("close", resolveReaped);
-    child.once("error", resolveReaped);
+    child.once("error", () => {
+      // Only treat `error` as reaped when the process never spawned (`pid === undefined`); if it did spawn,
+      // wait for `close` so `SIGKILL` still runs and the admission slot is never released while alive.
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+        resolveReaped();
+      }
+    });
 
     const { stdin, stdout, stderr } = child;
     if (!stdin || !stdout || !stderr) {

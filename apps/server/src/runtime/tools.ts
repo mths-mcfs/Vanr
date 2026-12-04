@@ -190,6 +190,11 @@ export interface ToolContext {
   /** Optional secret values known to this run for redaction before truncation, IPC, and persistence. */
   knownSecrets?: () => readonly string[];
   /**
+   * Optional redactor provided in `pureRead` mode so tools that truncate output internally
+   * (`short()` / cell clipping) redact known secrets BEFORE truncating.
+   */
+  redact?: (text: string) => string;
+  /**
    * A piece of the running command's raw output (the live terminal), in order: it becomes `run.tool_terminal`,
    * and the transcript is kept on the result's step.
    */
@@ -1407,6 +1412,7 @@ export type NoWaitRefusalCode =
   | "gate_ask"
   | "gate_denied"
   | "archived"
+  | "cancelled"
   | "binary_unsupported";
 
 export type NoWaitOutcome =
@@ -1472,7 +1478,7 @@ export async function runToolNoWait(
     };
   }
   const input: unknown = parsed.data;
-  const callCtx: ToolContext = { ...ctx, pureRead: true, runTools: ctx.runTools ?? tools };
+  const callCtx: ToolContext = { ...ctx, pureRead: true, redact, runTools: ctx.runTools ?? tools };
   let plan: Planned;
   try {
     plan = await planOf(callCtx, tool, input);
@@ -1511,6 +1517,12 @@ export async function runToolNoWait(
 
   if (await isArchived(callCtx)) {
     return { ok: false, code: "archived", message: "Not done: this agent was archived." };
+  }
+  if (
+    callCtx.signal.aborted ||
+    (callCtx.runDeadlineMs !== undefined && Date.now() >= callCtx.runDeadlineMs)
+  ) {
+    return { ok: false, code: "cancelled", message: "the run was stopped" };
   }
 
   let res: RanTool;

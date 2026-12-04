@@ -36,11 +36,12 @@ const SECRET_PATTERNS: readonly { pattern: RegExp; replacement: string }[] = [
   },
 ];
 
-/** The forms a secret travels in (plain, base64, base64url, percent-encoded, form-encoded). */
+/** The forms a secret travels in (plain, JSON-escaped, base64, base64url, percent-encoded, form-encoded). */
 function secretForms(secret: string): string[] {
   const encoded = encodeURIComponent(secret);
   return [
     secret,
+    JSON.stringify(secret).slice(1, -1),
     Buffer.from(secret).toString("base64"),
     Buffer.from(secret).toString("base64").replace(/=+$/, ""),
     Buffer.from(secret).toString("base64url"),

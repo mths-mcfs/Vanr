@@ -190,16 +190,21 @@ const readFile = defineStored({
   effect: "K0",
   input: z.object({ fileId: z.string().min(1), version: z.number().int().min(1).optional() }),
   async run(ctx, input) {
+    const mask = (s: string) => (ctx.redact ? ctx.redact(s) : s);
     const row = await visibleFile(ctx, input.fileId);
     const v = await domain(versionOf(ctx.deps.db, row, input.version));
     const extracted = textOf(v);
     const rawContent = contentOf(v);
-    if (ctx.pureRead && rawContent.kind === "file" && extracted === null) {
+    const extracting =
+      rawContent.kind === "file" && (rawContent.extract === "pending" || rawContent.extract === "working");
+    if (ctx.pureRead && rawContent.kind === "file" && extracted === null && !extracting) {
       throw new ToolInputError(
-        `Cannot read binary file "${row.title}" (${rawContent.contentType}) in code_run; only text and extracted documents are supported.`,
+        `Cannot read binary file "${mask(row.title)}" (${rawContent.contentType}) in code_run; only text and extracted documents are supported.`,
       );
     }
-    const text = `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(extracted ?? render(rawContent), 15_000)}`;
+    // Redact BEFORE `short()` so a secret straddling the 15k-char boundary never leaks fragments.
+    const bodyText = mask(extracted ?? render(rawContent));
+    const text = `"${mask(row.title)}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(bodyText, 15_000)}`;
     const notice = injectionNotice("file", text);
     return notice ? `${notice}\n\n${text}` : text;
   },
@@ -325,25 +330,27 @@ const readWikiPage = defineStored({
   effect: "K0",
   input: z.object({ slug: z.string().min(1).max(120) }),
   async run(ctx, input) {
+    const mask = (s: string) => (ctx.redact ? ctx.redact(s) : s);
     const page = await domain(pageBySlug(ctx.deps.db, wikiViewer(ctx), input.slug));
     // A private draft's or pure script's read leaves no trace others see (the page's readers).
     if (!ctx.draftFor && !ctx.pureRead) await recordRead(ctx.deps, page.id, self(ctx));
     const { comments, proposals } = await annotationsOf(ctx.deps.db, page);
     const open = comments.filter((c) => !c.parentId && c.status === "open");
     const pending = proposals.filter((p) => p.status === "pending").length;
+    // Redact BEFORE `short()` so secrets straddling any truncation boundary never leak fragments.
     const notes = [
       page.agentEdits === "propose" ? "This page takes changes only as proposals (propose_wiki_edit)." : "",
       pending ? `${pending} proposal(s) wait for review.` : "",
       ...open.map((c) => {
         const replies = comments.filter((r) => r.parentId === c.id).length;
         const quote = c.anchor
-          ? ` on "${short(c.anchor.quote, 120)}"${c.anchorState === "orphan" ? " (text gone)" : ""}`
+          ? ` on "${short(mask(c.anchor.quote), 120)}"${c.anchorState === "orphan" ? " (text gone)" : ""}`
           : "";
-        return `- comment ${c.id}${quote}: ${short(c.body, 300)}${replies ? ` (${replies} replies)` : ""}`;
+        return `- comment ${c.id}${quote}: ${short(mask(c.body), 300)}${replies ? ` (${replies} replies)` : ""}`;
       }),
     ].filter(Boolean);
-    const head = `# ${page.title} (version ${page.version}${page.locked ? ", locked" : ""})`;
-    return `${head}\n\n${short(page.body, 15_000)}${notes.length ? `\n\n---\n${notes.join("\n")}` : ""}`;
+    const head = `# ${mask(page.title)} (version ${page.version}${page.locked ? ", locked" : ""})`;
+    return `${head}\n\n${short(mask(page.body), 15_000)}${notes.length ? `\n\n---\n${notes.join("\n")}` : ""}`;
   },
 });
 
@@ -575,13 +582,35 @@ const listIssues = defineStored({
   input: z.object({ q: z.string().max(200).optional(), number: z.number().int().min(1).optional() }),
   async run(ctx, input) {
     const { db } = ctx.deps;
-    const columnRows = ctx.pureRead
-      ? await db
-          .select({ id: boardColumns.id, stage: boardColumns.stage })
+    if (ctx.pureRead) {
+      if (input.number) {
+        const i = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
+        const [col] = await db
+          .select({ stage: boardColumns.stage })
           .from(boardColumns)
-          .where(eq(boardColumns.workspaceId, ctx.workspaceId))
-      : await columnsOf(db, ctx.workspaceId);
-    const cols = new Map(columnRows.map((c) => [c.id, c.stage]));
+          .where(eq(boardColumns.id, i.columnId));
+        const crit = i.criteria.map((c) => `- [${c.done ? "x" : " "}] ${c.text}`).join("\n");
+        return `#${i.number} ${i.title} · ${col?.stage ?? "unknown"} · priority ${i.priority}\n\n${i.description}\n${crit}`.trim();
+      }
+      const like = input.q ? `%${escapeLike(input.q)}%` : null;
+      // Single joined read: never lazily initializes `boardColumns` and never races a newly created board.
+      const rows = await db
+        .select({ issue: issues, stage: boardColumns.stage })
+        .from(issues)
+        .leftJoin(boardColumns, eq(issues.columnId, boardColumns.id))
+        .where(
+          and(
+            eq(issues.workspaceId, ctx.workspaceId),
+            visibleIssuesSql(wikiViewer(ctx)),
+            like ? or(ilike(issues.title, like), ilike(issues.description, like)) : undefined,
+          ),
+        )
+        .orderBy(desc(issues.updatedAt))
+        .limit(40);
+      if (rows.length === 0) return "No issues found.";
+      return rows.map((r) => `#${r.issue.number} ${r.issue.title} · ${r.stage ?? "unknown"}`).join("\n");
+    }
+    const cols = new Map((await columnsOf(db, ctx.workspaceId)).map((c) => [c.id, c.stage]));
     if (input.number) {
       const i = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
       const crit = i.criteria.map((c) => `- [${c.done ? "x" : " "}] ${c.text}`).join("\n");

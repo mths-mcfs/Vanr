@@ -15,10 +15,20 @@ import { createIssue } from "../../issues";
 import { postMessage } from "../../messages";
 import type { RunningServer } from "../../server";
 import { AGENT_TOOLS } from "../content-tools";
-import { define, runTool, TOOL_OUTPUT_MAX, type ToolContext, type ToolDef } from "../tools";
+import { define, runTool, runToolNoWait, TOOL_OUTPUT_MAX, type ToolContext, type ToolDef } from "../tools";
 import { CODE_MODE_ALLOWLIST, CODE_RUN_TOOL } from "./tool";
 
-const { dbTables, files, fileVersions, gateDecisions, knowledgePages, runs, wikiPageViews } = schema;
+const {
+  boardColumns,
+  dbRows,
+  dbTables,
+  files,
+  fileVersions,
+  gateDecisions,
+  knowledgePages,
+  runs,
+  wikiPageViews,
+} = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -729,6 +739,272 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(redactOut.content).not.toContain("TOP_SECRET_VALUE");
       expect(redactOut.content).not.toContain("sk-ant-api03-abcdef123456");
       expect(redactOut.content).toContain("[redacted]");
+      const parsedRedact = parseResultJson(redactOut.content) as {
+        tail: string;
+        truncated: boolean;
+        direct: string;
+      };
+      expect(parsedRedact.truncated).toBe(true);
+      expect(parsedRedact.tail).toContain("[redacted]");
+      expect(parsedRedact.tail).not.toContain("TOP_SECRET");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Base pureRead evaluates stale volatile formulas in memory BEFORE filter, sort, total, and pagination with zero DB writes",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "VolatileFilterSort");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const { base, table } = await baseWithTypes(bApi, workspaceId, "Schedule");
+      await bApi.saveSchema(workspaceId, base.id, table.id, {
+        parentVersion: table.schemaVersion,
+        defs: [
+          ...table.defs,
+          { id: "p_today", name: "Today", type: "formula", formula: { expression: "today()" } },
+          {
+            id: "p_score",
+            name: "Score",
+            type: "formula",
+            formula: { expression: 'prop("Amount") + year(today())' },
+          },
+        ],
+      });
+      const rLow = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "Low Fresh", p_num: 10 },
+      });
+      const rHigh = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "High Fresh", p_num: 100 },
+      });
+
+      // Poison persisted `calcDay` and persisted `computed` to stale yesterday values with REVERSED scores!
+      await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_today: { start: "2020-01-01" }, p_score: 999_999 } })
+        .where(eq(dbRows.id, rLow.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_today: { start: "2020-01-01" }, p_score: 1 } })
+        .where(eq(dbRows.id, rHigh.id));
+
+      const [beforeTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
+      const beforeRows = await server.deps.db.select().from(dbRows).where(eq(dbRows.tableId, table.id));
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const out = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const page1 = await call("query_base", {
+            base: "Schedule",
+            filter: { prop: "Today", op: "eq", value: { rel: "today" } },
+            sorts: [{ prop: "Score", dir: "desc" }],
+            limit: 1,
+          });
+          const page2 = await call("query_base", {
+            base: "Schedule",
+            filter: { prop: "Today", op: "eq", value: { rel: "today" } },
+            sorts: [{ prop: "Score", dir: "desc" }],
+            limit: 1,
+            cursor: "1",
+          });
+          return { p1: page1.text, p2: page2.text };
+        `,
+      });
+      expect(out.isError).toBe(false);
+      const res = parseResultJson(out.content) as { p1: string; p2: string };
+      // Both rows match `Today == today` (would be 0 rows on stale SQL) and sort by FRESH Score desc: High Fresh first!
+      expect(res.p1).toContain("2 rows match (next cursor: 1)");
+      expect(res.p1).toContain("High Fresh");
+      expect(res.p1).not.toContain("Low Fresh");
+      expect(res.p2).toContain("2 rows match.");
+      expect(res.p2).toContain("Low Fresh");
+      expect(res.p2).not.toContain("High Fresh");
+
+      // DB tables and persisted row `computed` remain 100% untouched.
+      const [afterTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
+      const afterRows = await server.deps.db.select().from(dbRows).where(eq(dbRows.tableId, table.id));
+      expect(afterTable?.calcDay).toBe("2020-01-01");
+      expect(afterTable?.calcVersion).toBe(beforeTable?.calcVersion);
+      expect(afterRows.map((r) => ({ id: r.id, computed: r.computed }))).toEqual(
+        beforeRows.map((r) => ({ id: r.id, computed: r.computed })),
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "redacts known secrets straddling internal short() truncation in wiki, Drive, and Base cells",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "ShortRedact");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const wApi = wikiApi(ana.browser);
+      const bApi = basesApi(ana.browser);
+
+      const wikiSecret = "WIKI_STRADDLE_SECRET_445566";
+      const driveSecret = "DRIVE_STRADDLE_SECRET_778899";
+      const baseSecret = "BASE_STRADDLE_SECRET_112233";
+
+      const page = await wApi.createWikiPage(workspaceId, {
+        title: "Long Wiki",
+        body: `${"W".repeat(14_985)}${wikiSecret}TAIL`,
+      });
+      const file = await api<{ id: string }>(ana, workspaceId, "POST", "/files", {
+        title: "Long Drive",
+        content: { kind: "document", markdown: `${"D".repeat(14_985)}${driveSecret}TAIL` },
+        channelId: general,
+      });
+      const { base, table } = await baseWithTypes(bApi, workspaceId, "LongCells");
+      await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: `${"B".repeat(485)}${baseSecret}TAIL` },
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const out = await run.call(
+        CODE_RUN_TOOL,
+        {
+          code: `
+            const [w, d, b] = await Promise.all([
+              call("open_wiki_page", { slug: ${JSON.stringify(page.slug)} }),
+              call("read_drive_file", { fileId: ${JSON.stringify(file.id)} }),
+              call("query_base", { base: "LongCells" }),
+            ]);
+            return {
+              wikiTail: w.text.slice(-30),
+              driveTail: d.text.slice(-30),
+              baseText: b.text,
+            };
+          `,
+        },
+        { knownSecrets: () => [wikiSecret, driveSecret, baseSecret] },
+      );
+      expect(out.isError).toBe(false);
+      const res = parseResultJson(out.content) as { wikiTail: string; driveTail: string; baseText: string };
+      expect(res.wikiTail).toContain("[redacted]");
+      expect(res.driveTail).toContain("[redacted]");
+      expect(res.baseText).toContain("[redacted]");
+      for (const fragment of [
+        "WIKI_STRADDLE",
+        "445566",
+        "DRIVE_STRADDLE",
+        "778899",
+        "BASE_STRADDLE",
+        "112233",
+      ]) {
+        expect(out.content).not.toContain(fragment);
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "preserves retryable pending Drive extraction, keeps pureRead list_issues atomic without creating board columns, and honors abort before tool.run",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "EdgeFixes");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+
+      // 1. Pending Drive extraction returns retryable status rather than binary-unsupported.
+      const fileId = newId("fil");
+      const at = server.deps.now();
+      await server.deps.db.insert(files).values({
+        id: fileId,
+        workspaceId,
+        title: "report.pdf",
+        kind: "file",
+        version: 1,
+        channelId: general,
+        createdBy: { type: "person", id: ana.user.id },
+        updatedBy: { type: "person", id: ana.user.id },
+        createdAt: at,
+        updatedAt: at,
+      });
+      await server.deps.db.insert(fileVersions).values({
+        fileId,
+        version: 1,
+        blobKey: "uploads/report.pdf",
+        fileName: "report.pdf",
+        contentType: "application/pdf",
+        size: 4096,
+        extractStatus: "pending",
+        text: null,
+        author: { type: "person", id: ana.user.id },
+        createdAt: at,
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      // Brand-new workspace has 0 board_columns; pureRead list_issues must NOT create them!
+      expect(
+        await server.deps.db.select().from(boardColumns).where(eq(boardColumns.workspaceId, workspaceId)),
+      ).toEqual([]);
+
+      const out = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const [f, emptyIssues] = await Promise.all([
+            call("read_drive_file", { fileId: ${JSON.stringify(fileId)} }),
+            call("list_issues", {}),
+          ]);
+          return { fOk: f.ok, fText: f.text, emptyIssues: emptyIssues.text };
+        `,
+      });
+      expect(out.isError).toBe(false);
+      expect(parseResultJson(out.content)).toEqual({
+        fOk: true,
+        fText: expect.stringContaining("still being read, try again in a minute"),
+        emptyIssues: "No issues found.",
+      });
+      expect(
+        await server.deps.db.select().from(boardColumns).where(eq(boardColumns.workspaceId, workspaceId)),
+      ).toEqual([]);
+
+      // 2. After an issue exists, pureRead list_issues joins stage consistently without returning undefined.
+      const created = await createIssue(server.deps, {
+        workspaceId,
+        title: "Joined Stage Issue",
+        author: { type: "person", id: ana.user.id },
+        channelId: general,
+      });
+      const listOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const [all, one] = await Promise.all([
+            call("list_issues", {}),
+            call("list_issues", { number: ${created.number} }),
+          ]);
+          return { all: all.text, one: one.text };
+        `,
+      });
+      expect(listOut.isError).toBe(false);
+      const listRes = parseResultJson(listOut.content) as { all: string; one: string };
+      expect(listRes.all).toContain("Joined Stage Issue");
+      expect(listRes.all).not.toContain("undefined");
+      expect(listRes.one).toContain("Joined Stage Issue");
+      expect(listRes.one).not.toContain("undefined");
+
+      // 3. Re-check abort signal immediately before `tool.run` in `runToolNoWait`.
+      const controller = new AbortController();
+      let ran = 0;
+      const probeTool: ToolDef<unknown> = define({
+        name: "search",
+        description: "Probe tool",
+        effect: "K0",
+        input: z.object({ query: z.string() }),
+        async run() {
+          ran++;
+          return "should not run";
+        },
+      });
+      const ctx = run.ctx({
+        signal: controller.signal,
+        recordDecision: async () => {
+          controller.abort();
+        },
+      });
+      const cancelled = await runToolNoWait(ctx, [probeTool], CODE_MODE_ALLOWLIST, "search", { query: "hi" });
+      expect(cancelled).toEqual({ ok: false, code: "cancelled", message: "the run was stopped" });
+      expect(ran).toBe(0);
     },
     SERVER_TEST_MS,
   );

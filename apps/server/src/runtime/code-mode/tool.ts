@@ -184,6 +184,10 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
         };
       };
 
+      const scriptDeadlineMs = Date.now() + timeoutMs;
+      const effectiveDeadlineMs =
+        ctx.runDeadlineMs !== undefined ? Math.min(ctx.runDeadlineMs, scriptDeadlineMs) : scriptDeadlineMs;
+
       const onCall = async (
         toolName: string,
         args: unknown,
@@ -191,13 +195,20 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
       ): Promise<CallReply> => {
         const linked = linkSignals(ctx.signal, sessionSignal);
         try {
-          if (linked.signal.aborted) {
+          if (linked.signal.aborted || Date.now() >= effectiveDeadlineMs) {
             return {
               ok: false,
               error: { name: "ToolError", code: "cancelled", message: "the run was stopped" },
             };
           }
-          const callCtx: ToolContext = { ...ctx, signal: linked.signal, pureRead: true, runTools };
+          const callCtx: ToolContext = {
+            ...ctx,
+            signal: linked.signal,
+            pureRead: true,
+            redact,
+            runDeadlineMs: effectiveDeadlineMs,
+            runTools,
+          };
           const outcome = await runToolNoWait(callCtx, runTools, CODE_MODE_ALLOWLIST, toolName, args, {
             redact,
           });
