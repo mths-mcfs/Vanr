@@ -265,6 +265,22 @@ export function applyRunEvent(
 }
 
 /**
+ * Clears unrecoverable partial streamed text on active runs when the server signals that the
+ * channel's replay buffer was evicted (`resync`), so post-resync deltas never glue onto a gapped
+ * prefix while the authoritative active-run list is refetched over HTTP.
+ */
+export function resetStreamForResync(runs: readonly LiveRun[]): readonly LiveRun[] {
+  if (runs.length === 0) return runs;
+  let changed = false;
+  const next = runs.map((run) => {
+    if (run.endedAt !== null || (run.text === "" && run.lastSeq === -1)) return run;
+    changed = true;
+    return { ...run, text: "", lastSeq: -1 };
+  });
+  return changed ? next : runs;
+}
+
+/**
  * The runs once the server's list of active runs arrived. The list is the truth for what is running;
  * a run the list lacks stays only while it is newer than the list (it started after the list was read)
  * or is waiting for its answer to show.
@@ -274,15 +290,16 @@ export function reconcile(
   active: readonly ActiveRun[],
   readAt: number,
   ended: ReadonlySet<string> = new Set(),
+  options?: { resync?: boolean },
 ): readonly LiveRun[] {
   // A run known to have ended stays ended, even when a list read before the end still names it.
   const listed = new Map(active.filter((run) => !ended.has(run.runId)).map((run) => [run.runId, run]));
+  const forceList = options?.resync === true;
   const kept = runs.flatMap((run): LiveRun[] => {
     const row = listed.get(run.runId);
     if (row !== undefined) {
-      // Nothing heard since the list was read: its steps and plan are the latest (an event missed while
-      // offline is in them). Otherwise the events are newer, and the list only fills a line that has none.
-      const listWins = row.activities !== undefined && run.lastEventAt <= readAt;
+      // Nothing heard since the list was read (or buffer evicted): its steps and plan are the latest.
+      const listWins = row.activities !== undefined && (forceList || run.lastEventAt <= readAt);
       return [
         {
           ...run,
@@ -294,7 +311,7 @@ export function reconcile(
         },
       ];
     }
-    return run.endedAt !== null || run.lastEventAt > readAt ? [run] : [];
+    return run.endedAt !== null || (!forceList && run.lastEventAt > readAt) ? [run] : [];
   });
   const known = new Set(runs.map((run) => run.runId));
   const added = [...listed.values()]

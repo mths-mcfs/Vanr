@@ -113,6 +113,12 @@ import { cloudComputer, personMayUseRunner, type RunnerRow } from "../runners/ru
 import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
+import {
+  type CompactionEntry,
+  compactMessages,
+  computeHistoryBudget,
+  HISTORY_FETCH_LIMIT,
+} from "./compaction";
 import { HarnessError, harnessNotice, remoteProvider, type ToolInvoker } from "./remote-harness";
 import {
   personSaid,
@@ -187,7 +193,6 @@ type Answer = { answer: string; actorUserId: string } | null;
 const ACTIVE_STATUSES = ["queued", "running", "paused_for_input", "paused_for_approval"] as const;
 const MAX_TURNS = 12;
 const MAX_TOKENS = 16_000;
-const HISTORY_LIMIT = 30;
 const HEARTBEAT_MS = 15_000;
 /** The server gives up on a delegation after 15 min (the client shows up to 20). */
 const CONSULT_TIMEOUT_MS = 15 * 60_000;
@@ -506,9 +511,9 @@ export class AgentRuntime implements RuntimePort {
   /**
    * Runs that were live when the server fell don't come back: they become `failed` with `interrupted`, the
    * approvals and questions they waited on are canceled (nobody will use the decision any more) and the
-   * work asked of them is blocked.
+   * work asked of them is blocked. Must run before DBOS or any background recovery reads `runs`.
    */
-  async start(): Promise<void> {
+  async cleanupInterruptedRuns(): Promise<void> {
     const at = this.deps.now();
     const { db } = this.deps;
     const dead = await db
@@ -561,7 +566,14 @@ export class AgentRuntime implements RuntimePort {
             inArray(runs.status, [...ACTIVE_STATUSES]),
           ),
         );
-    // A debate open in the middle of a round moves again (the rounds run in memory).
+  }
+
+  /**
+   * Resumes debates (respecting DBOS ownership when DBOS is active), storage migrations, agent jobs, and
+   * starts the periodic tick sweep. Called in `server.ts` AFTER DBOS launches.
+   */
+  async startBackground(): Promise<void> {
+    // A debate open in the middle of a round moves again (DBOS owns DBOS-backed ones; legacy ones run locally).
     await resumeDebates(this.deps);
     // A Drive migration to S3 that the restart cut.
     await resumeStorageMigrations(this.deps);
@@ -572,6 +584,11 @@ export class AgentRuntime implements RuntimePort {
       // Tracked, so stop() waits for a sweep already under way before the database closes.
       this.timer = setInterval(() => this.track(this.tick(), "tick"), every);
     }
+  }
+
+  async start(): Promise<void> {
+    await this.cleanupInterruptedRuns();
+    await this.startBackground();
   }
 
   async stop(): Promise<void> {
@@ -1425,7 +1442,12 @@ export class AgentRuntime implements RuntimePort {
       })
       .returning();
     if (row)
-      this.deps.hub.toUser(live.workspaceId, forUserId, { type: "draft.created", draft: toDraft(row) });
+      this.deps.hub.toUser(
+        live.workspaceId,
+        forUserId,
+        { type: "draft.created", draft: toDraft(row) },
+        { channelId: live.channel.id },
+      );
   }
 
   /**
@@ -2101,8 +2123,12 @@ export class AgentRuntime implements RuntimePort {
       ...event,
     };
     // Draft-first: the live text is the draft itself; only the requester follows the run.
-    if (live.draftFor) this.deps.hub.toUser(live.workspaceId, live.draftFor, payload);
-    else this.deps.hub.toChannel(live.channel.id, payload);
+    // Pass `channelId` so the channel ring buffer tracks its monotonic seq with strict user-only audience.
+    if (live.draftFor) {
+      this.deps.hub.toUser(live.workspaceId, live.draftFor, payload, { channelId: live.channel.id });
+    } else {
+      this.deps.hub.toChannel(live.channel.id, payload);
+    }
   }
 
   private async execute(live: Live): Promise<void> {
@@ -2293,7 +2319,20 @@ export class AgentRuntime implements RuntimePort {
         claudeApi && this.deps.config.toolSearch === "auto"
           ? await withLoading(toolSpecs(tools), await pinnedTools(db, live.agent.id, this.deps.now()))
           : toolSpecs(tools);
-      const history = await this.history(live);
+      const historyBudget = await computeHistoryBudget({
+        model: live.agent.model,
+        maxOutputTokens: MAX_TOKENS,
+        system,
+        tools: specs,
+      });
+      let historyEntries = await this.history(live);
+      const initialCompacted = await compactMessages({
+        entries: historyEntries,
+        budgetTokens: historyBudget,
+      });
+      if (initialCompacted.compacted) {
+        historyEntries = initialCompacted.messages.map((message) => ({ message }));
+      }
       const toolCtx: ToolContext = {
         deps: this.deps,
         draftFor,
@@ -2632,7 +2671,17 @@ export class AgentRuntime implements RuntimePort {
       let finished = false;
       for (let turn = 0; turn < maxTurns; turn++) {
         turnNow = turn;
-        for (const m of live.inbox.splice(0)) history.push(await this.asModelMessage(live, m));
+        for (const m of live.inbox.splice(0)) {
+          historyEntries.push({ message: await this.asModelMessage(live, m), createdAt: m.createdAt });
+        }
+        const compacted = await compactMessages({
+          entries: historyEntries,
+          budgetTokens: historyBudget,
+        });
+        if (compacted.compacted) {
+          historyEntries = compacted.messages.map((message) => ({ message }));
+        }
+        const history = compacted.messages;
         this.emit(live, { type: "run.thinking", turn });
         turnText = "";
         typing = false;
@@ -2737,7 +2786,10 @@ export class AgentRuntime implements RuntimePort {
 
         if (result.stop === "tool_use" && calls.length > 0) {
           if (text) this.emit(live, { type: "run.commentary", turn, text });
-          history.push({ role: "assistant", content: result.content, raw: result.raw });
+          historyEntries.push({
+            message: { role: "assistant", content: result.content, raw: result.raw },
+            createdAt: this.deps.now(),
+          });
           const outputs: ModelMessage["content"] = [];
           let first = true;
           let screenFailed = false;
@@ -2775,13 +2827,19 @@ export class AgentRuntime implements RuntimePort {
               ...(out.images?.length ? { images: out.images } : {}),
             });
           }
-          history.push({ role: "user", content: outputs });
+          historyEntries.push({
+            message: { role: "user", content: outputs },
+            createdAt: this.deps.now(),
+          });
           continue;
         }
 
         // The API paused in the middle of its own tool search: hand the turn back as it came and go on.
         if (result.stop === "pause") {
-          history.push({ role: "assistant", content: result.content, raw: result.raw });
+          historyEntries.push({
+            message: { role: "assistant", content: result.content, raw: result.raw },
+            createdAt: this.deps.now(),
+          });
           continue;
         }
 
@@ -2803,7 +2861,10 @@ export class AgentRuntime implements RuntimePort {
             wholeRun: false,
             phase: "done",
           });
-          history.push({ role: "assistant", content: result.content, raw: result.raw });
+          historyEntries.push({
+            message: { role: "assistant", content: result.content, raw: result.raw },
+            createdAt: this.deps.now(),
+          });
           // An answer on the last allowed turn finishes the run; what came in during it is the next run's.
           if (turn + 1 >= maxTurns) {
             finished = true;
@@ -3080,8 +3141,8 @@ export class AgentRuntime implements RuntimePort {
     return out;
   }
 
-  /** The conversation's latest messages up to the trigger, as model turns. */
-  private async history(live: Live): Promise<ModelMessage[]> {
+  /** The conversation's latest messages up to the trigger (bounded fetch, budgeted by compaction). */
+  private async history(live: Live): Promise<CompactionEntry[]> {
     const { db } = this.deps;
     const where = live.threadId
       ? and(
@@ -3095,7 +3156,7 @@ export class AgentRuntime implements RuntimePort {
         .from(messages)
         .where(and(where, isNull(messages.deletedAt), lte(messages.createdAt, live.trigger.createdAt)))
         .orderBy(desc(messages.createdAt), desc(messages.id))
-        .limit(HISTORY_LIMIT)
+        .limit(HISTORY_FETCH_LIMIT)
     ).reverse();
     if (!rows.some((r) => r.id === live.trigger.id)) {
       // Left out of the read: older than the window, or deleted since the run started (then it stays out).
@@ -3108,16 +3169,22 @@ export class AgentRuntime implements RuntimePort {
     // An issue request no run took yet isn't this run's to read: the run that admits it works it within its cap.
     const untaken = await untakenRequests(db, rows);
     const names = await this.authorNames(live.workspaceId, rows);
-    const out: ModelMessage[] = [];
+    const out: CompactionEntry[] = [];
     for (const r of rows) {
       if (untaken.has(r.id)) continue;
       this.noteUntrusted(live, r);
       if (ownSpeech(live, r)) {
         if (out.length === 0) continue; // the first turn has to be the asker's
         // A retracted post was taken back: the agent doesn't read it again either.
-        out.push({ role: "assistant", content: [{ type: "text", text: shownBody(r) || "(no text)" }] });
+        out.push({
+          message: { role: "assistant", content: [{ type: "text", text: shownBody(r) || "(no text)" }] },
+          createdAt: r.createdAt,
+        });
       } else
-        out.push({ role: "user", content: [{ type: "text", text: speakerText(names, r, shownBody(r)) }] });
+        out.push({
+          message: { role: "user", content: [{ type: "text", text: speakerText(names, r, shownBody(r)) }] },
+          createdAt: r.createdAt,
+        });
     }
     return out;
   }

@@ -9,7 +9,13 @@ import { decodeLiveFrame } from "@vanr/contract";
 import { type Clock, systemClock } from "../clock.ts";
 import * as C from "../contract-schemas.ts";
 import * as s from "../schema.ts";
-import { BROWSER_EVENTS, type BrowserEventName, type EventPayload, isBrowserEvent } from "./events.ts";
+import {
+  BROWSER_EVENTS,
+  type BrowserEventName,
+  type ChannelResyncReason,
+  type EventPayload,
+  isBrowserEvent,
+} from "./events.ts";
 
 /** The part of a WebSocket the client uses (tests pass a fake one). */
 export interface SocketLike {
@@ -49,6 +55,10 @@ export interface RealtimeEvent<E extends BrowserEventName = BrowserEventName> {
   type: E;
   payload: EventPayload<E>;
   scope: EventScope;
+  /** Per-channel monotonic sequence number, when delivered on a channel stream. */
+  seq?: number;
+  /** True when replayed from the server's channel buffer after a reconnect. */
+  replay?: boolean;
 }
 
 export type AnyRealtimeEvent = { [E in BrowserEventName]: RealtimeEvent<E> }[BrowserEventName];
@@ -69,6 +79,11 @@ export interface RealtimeOptions {
   onIgnoredFrame?: (info: { reason: string; frame: unknown }) => void;
   /** The server stopped sending a channel (access to it was lost). */
   onUnsubscribed?: (channelId: string) => void;
+  /**
+   * The channel's replay buffer could not satisfy `afterSeq` (evicted or server restarted):
+   * the app should refetch the channel's authoritative state over HTTP.
+   */
+  onChannelResync?: (channelId: string, reason: ChannelResyncReason) => void;
 }
 
 /** Wait before reconnect attempt `attempt` (0-based): doubling from the base up to the cap, with jitter. */
@@ -81,7 +96,15 @@ export function reconnectDelay(attempt: number, random: () => number): number {
 const ServerFrame = s.union(
   s.object({ type: s.literal("ready"), workspaceId: s.string, userId: s.string }),
   s.object({ type: s.literal("pong") }),
-  s.object({ type: s.literal("subscribed", "unsubscribed"), channelId: s.string }),
+  s.object({
+    type: s.literal("subscribed"),
+    channelId: s.string,
+    seq: s.optional(s.number),
+    replayed: s.optional(s.number),
+    resync: s.optional(s.boolean),
+    reason: s.optional(s.literal("evicted", "cursor_ahead")),
+  }),
+  s.object({ type: s.literal("unsubscribed"), channelId: s.string }),
   s.object({ type: s.literal("error"), code: s.string, channelId: s.optional(s.string) }),
   s.object(
     {
@@ -93,6 +116,8 @@ const ServerFrame = s.union(
     type: s.literal("event"),
     channelId: s.optional(s.string),
     scope: s.optional(s.literal("user", "workspace")),
+    seq: s.optional(s.number),
+    replay: s.optional(s.boolean),
     event: s.object({ type: s.string }, s.unknown),
   }),
 );
@@ -150,12 +175,15 @@ export class RealtimeClient {
   private cancelStable: (() => void) | null = null;
   private lastFrameAt = 0;
   private readonly channels = new Set<string>();
+  /** Last applied monotonic sequence number per channel, sent as `afterSeq` on reconnect. */
+  private readonly channelSeq = new Map<string, number>();
   private readonly pendingUnsubscribes = new Map<string, number>();
   private readonly liveViews = new Set<string>();
   private readonly listeners = new Map<string, Set<Listener>>();
   private readonly anyListeners = new Set<Listener>();
   private readonly statusListeners = new Set<(s: RealtimeStatus) => void>();
   private readonly reconnectListeners = new Set<() => void>();
+  private readonly resyncListeners = new Set<(channelId: string, reason: ChannelResyncReason) => void>();
   private readonly clock: Clock;
   private readonly random: () => number;
   private readonly createSocket: (url: string) => SocketLike;
@@ -193,15 +221,21 @@ export class RealtimeClient {
   /** Receives the channel's events from now on, across reconnects. */
   subscribe(channelId: string): void {
     this.channels.add(channelId);
-    this.send({ type: "subscribe", channelId });
+    this.sendSubscribe(channelId);
   }
 
   unsubscribe(channelId: string): void {
     this.channels.delete(channelId);
+    this.channelSeq.delete(channelId);
     if (this.socket?.readyState === SOCKET_OPEN) {
       this.pendingUnsubscribes.set(channelId, (this.pendingUnsubscribes.get(channelId) ?? 0) + 1);
     }
     this.send({ type: "unsubscribe", channelId });
+  }
+
+  /** Last applied channel cursor, or undefined before the channel has reported a sequence. */
+  channelCursor(channelId: string): number | undefined {
+    return this.channelSeq.get(channelId);
   }
 
   /** Tells the channel the person is typing (the server throttles it). */
@@ -256,6 +290,19 @@ export class RealtimeClient {
     return () => this.reconnectListeners.delete(listener);
   }
 
+  /** Called when the server could not replay a channel continuously and the client must refetch state. */
+  onChannelResync(listener: (channelId: string, reason: ChannelResyncReason) => void): () => void {
+    this.resyncListeners.add(listener);
+    return () => this.resyncListeners.delete(listener);
+  }
+
+  private sendSubscribe(channelId: string) {
+    const afterSeq = this.channelSeq.get(channelId);
+    this.send(
+      afterSeq !== undefined ? { type: "subscribe", channelId, afterSeq } : { type: "subscribe", channelId },
+    );
+  }
+
   private setStatus(status: RealtimeStatus) {
     if (this.status === status) return;
     this.status = status;
@@ -284,8 +331,8 @@ export class RealtimeClient {
     socket.onopen = () => {
       if (this.socket !== socket) return;
       this.lastFrameAt = this.clock.now();
-      // Subscriptions don't survive a reconnect on the server: ask for all of them again.
-      for (const channelId of this.channels) this.send({ type: "subscribe", channelId });
+      // Subscriptions don't survive a reconnect on the server: ask for all of them again (with cursors).
+      for (const channelId of this.channels) this.sendSubscribe(channelId);
       for (const agentId of this.liveViews) this.send({ type: "live_view.subscribe", agentId });
       this.schedulePing();
     };
@@ -371,6 +418,7 @@ export class RealtimeClient {
         return;
       }
       case "unsubscribed": {
+        this.channelSeq.delete(frame.channelId);
         const pending = this.pendingUnsubscribes.get(frame.channelId) ?? 0;
         if (pending > 0) {
           if (pending === 1) this.pendingUnsubscribes.delete(frame.channelId);
@@ -381,13 +429,33 @@ export class RealtimeClient {
         return;
       }
       case "error":
-        if (frame.code === "forbidden" && frame.channelId && this.channels.delete(frame.channelId)) {
-          this.options.onUnsubscribed?.(frame.channelId);
+        if (frame.code === "forbidden" && frame.channelId) {
+          this.channelSeq.delete(frame.channelId);
+          if (this.channels.delete(frame.channelId)) this.options.onUnsubscribed?.(frame.channelId);
         }
         return;
       case "pong":
-      case "subscribed":
         return;
+      case "subscribed": {
+        if (frame.resync === true) {
+          const reason: ChannelResyncReason = frame.reason ?? "evicted";
+          if (frame.seq !== undefined) this.channelSeq.set(frame.channelId, frame.seq);
+          else this.channelSeq.delete(frame.channelId);
+          this.options.onChannelResync?.(frame.channelId, reason);
+          for (const l of this.resyncListeners) l(frame.channelId, reason);
+          return;
+        }
+        // Only initialize cursor on fresh subscribe (when no replay frames follow); when replaying,
+        // each replayed frame advances `channelSeq` monotonically from the previous cursor.
+        if (
+          frame.seq !== undefined &&
+          !this.channelSeq.has(frame.channelId) &&
+          !(frame.replayed && frame.replayed > 0)
+        ) {
+          this.channelSeq.set(frame.channelId, frame.seq);
+        }
+        return;
+      }
       case "event":
         return this.deliver(frame, raw);
       case "live_view.status":
@@ -412,19 +480,35 @@ export class RealtimeClient {
     frame: {
       channelId?: string;
       scope?: "user" | "workspace";
+      seq?: number;
+      replay?: boolean;
       event: { type: string } & Record<string, unknown>;
     },
     raw: unknown,
   ) {
+    if (frame.channelId !== undefined && frame.seq !== undefined) {
+      const prev = this.channelSeq.get(frame.channelId);
+      if (prev !== undefined && frame.seq <= prev) return;
+      this.channelSeq.set(frame.channelId, frame.seq);
+    }
     const { type, ...rest } = frame.event;
     if (!isBrowserEvent(type)) return this.ignore(`unknown event ${type}`, raw);
     const payload = BROWSER_EVENTS[type].check(rest, "$.event");
     if (!payload.ok) return this.ignore(`${type}: ${payload.issue.expected} at ${payload.issue.path}`, raw);
-    const scope: EventScope = frame.channelId
-      ? { kind: "channel", channelId: frame.channelId }
-      : { kind: frame.scope ?? "workspace" };
+    const scope: EventScope =
+      frame.scope !== undefined
+        ? { kind: frame.scope }
+        : frame.channelId
+          ? { kind: "channel", channelId: frame.channelId }
+          : { kind: "workspace" };
     // `payload` was checked by the schema of `type`, which is what pairs them.
-    const event = { type, payload: payload.value, scope } as AnyRealtimeEvent;
+    const event = {
+      type,
+      payload: payload.value,
+      scope,
+      ...(frame.seq !== undefined ? { seq: frame.seq } : {}),
+      ...(frame.replay === true ? { replay: true } : {}),
+    } as AnyRealtimeEvent;
     for (const l of this.listeners.get(type) ?? []) l(event);
     for (const l of this.anyListeners) l(event);
   }

@@ -6,7 +6,15 @@ import type { RealtimeClient } from "@vanr/client";
 import type { ActiveRun } from "@vanr/contract";
 import type { Clock } from "../../platform/clock.tsx";
 import { followChannel, onChannelLost } from "../../realtime/react.tsx";
-import { applyRunEvent, type LiveRun, prune, type RunEvent, type RunEventBase, reconcile } from "./live.ts";
+import {
+  applyRunEvent,
+  type LiveRun,
+  prune,
+  type RunEvent,
+  type RunEventBase,
+  reconcile,
+  resetStreamForResync,
+} from "./live.ts";
 
 const RUN_EVENTS = [
   "run.status_changed",
@@ -60,8 +68,13 @@ export class ChannelRuns {
     this.set(applyRunEvent(this.runs, base, event, this.clock.now()));
   }
 
-  list(active: readonly ActiveRun[], readAt: number): void {
-    this.set(reconcile(this.runs, active, readAt, this.ended));
+  list(active: readonly ActiveRun[], readAt: number, options?: { resync?: boolean }): void {
+    this.set(reconcile(this.runs, active, readAt, this.ended, options));
+  }
+
+  /** Clears stale partial stream text after a buffer-eviction signal before HTTP refetch lands. */
+  prepareResync(): void {
+    this.set(resetStreamForResync(this.runs));
   }
 
   /** Drops everything of the channel: the person can no longer read it. */
@@ -114,6 +127,17 @@ export function channelRuns(
           () => each.forget(),
         );
       }
+    });
+    // Buffer evicted or server restarted: reset partial stream state and refetch authoritative runs.
+    realtime.onChannelResync((id) => {
+      const each = created.channels.get(id);
+      if (!each) return;
+      each.prepareResync();
+      const at = created.clock.now();
+      created.read(id).then(
+        (active) => each.list(active, at, { resync: true }),
+        () => each.forget(),
+      );
     });
     // A channel the person lost keeps nothing of its runs.
     onChannelLost(realtime, (channelId) => created.channels.get(channelId)?.forget());

@@ -1,7 +1,11 @@
-// Event fan-out to the connected browsers. The database is the source of truth:
-// the event only signals, and the client fetches again over HTTP after reconnecting.
+// Event fan-out to the connected browsers, with a bounded per-channel sequence ring buffer for
+// audience-preserving resumable streams. The database remains the source of truth: when a client's
+// cursor is evicted or ahead of the server (e.g. after a restart), the server signals `resync: true`
+// so the browser refetches over HTTP cleanly.
+import type { AGUIEvent } from "@ag-ui/core";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
+import { toAgUiEvents } from "./ag-ui";
 import { recordEmitted } from "./coverage";
 
 export interface RealtimeEvent {
@@ -21,11 +25,57 @@ export interface BrowserSocketData {
 
 export type BrowserSocket = ServerWebSocket<BrowserSocketData>;
 
+/** Exact original audience of a buffered channel event. Enforced strictly on replay. */
+export type BufferedAudience =
+  | { kind: "channel"; exceptUserId?: string }
+  | { kind: "user"; workspaceId: string; userId: string };
+
+export interface BufferedChannelEvent {
+  seq: number;
+  channelId: string;
+  event: RealtimeEvent;
+  audience: BufferedAudience;
+  timestamp: number;
+}
+
+export interface SubscribeResult {
+  seq: number;
+  replayed: number;
+  resync: boolean;
+  reason?: "evicted" | "cursor_ahead";
+}
+
+export interface HubOptions {
+  /** Maximum buffered events retained per channel for reconnect replay. */
+  bufferSize?: number;
+}
+
+export const DEFAULT_CHANNEL_BUFFER_SIZE = 500;
+
+interface ChannelStream {
+  nextSeq: number;
+  buffer: BufferedChannelEvent[];
+}
+
 /** Who publishes events. Routes and services depend only on this; tests can record what went out. */
 interface Publisher {
   toChannel(channelId: string, event: RealtimeEvent, opts?: { exceptUserId?: string }): void;
-  toUser(workspaceId: string, userId: string, event: RealtimeEvent): void;
+  toUser(workspaceId: string, userId: string, event: RealtimeEvent, opts?: { channelId?: string }): void;
   toWorkspace(workspaceId: string, event: RealtimeEvent): void;
+}
+
+/** Strictly enforces the original event audience before replaying to a socket or viewer. */
+export function canDeliverBuffered(
+  entry: Pick<BufferedChannelEvent, "audience">,
+  viewer: { workspaceId: string; userId: string },
+): boolean {
+  if (entry.audience.kind === "user") {
+    return viewer.workspaceId === entry.audience.workspaceId && viewer.userId === entry.audience.userId;
+  }
+  if (entry.audience.exceptUserId && viewer.userId === entry.audience.exceptUserId) {
+    return false;
+  }
+  return true;
 }
 
 export class Hub implements Publisher {
@@ -33,6 +83,14 @@ export class Hub implements Publisher {
   private readonly byUser = new Map<string, Set<BrowserSocket>>();
   private readonly byWorkspace = new Map<string, Set<BrowserSocket>>();
   private readonly listeners = new Set<(target: string, event: RealtimeEvent) => void>();
+  private readonly streams = new Map<string, ChannelStream>();
+  /** Exact channel seqs already sent to a socket before a replay completes (prevents duplicate delivery without skipping lower seqs). */
+  private readonly sentSeqs = new WeakMap<BrowserSocket, Map<string, Set<number>>>();
+  private readonly bufferSize: number;
+
+  constructor(opts: HubOptions = {}) {
+    this.bufferSize = Math.max(0, opts.bufferSize ?? DEFAULT_CHANNEL_BUFFER_SIZE);
+  }
 
   /** For tests: receives everything that was published. */
   onPublish(listener: (target: string, event: RealtimeEvent) => void): () => void {
@@ -62,6 +120,120 @@ export class Hub implements Publisher {
   unsubscribe(ws: BrowserSocket, channelId: string): void {
     ws.data.channels.delete(channelId);
     remove(this.byChannel, channelId, ws);
+    this.sentSeqs.get(ws)?.delete(channelId);
+  }
+
+  /** Current highest sequence number emitted on `channelId` (0 if none yet). */
+  channelSeq(channelId: string): number {
+    const stream = this.streams.get(channelId);
+    return stream ? stream.nextSeq - 1 : 0;
+  }
+
+  /**
+   * Subscribes `ws` to `channelId` and, when `afterSeq` is supplied, synchronously replays missed
+   * audience-authorized events BEFORE joining the live fan-out so replay-before-live ordering holds
+   * without duplicates. Callers MUST verify channel read access (`canReadChannel`) before calling this.
+   */
+  subscribeWithReplay(ws: BrowserSocket, channelId: string, afterSeq?: number): SubscribeResult {
+    // Detach first if already subscribed so no live event interleaves with the synchronous replay pass.
+    if (ws.data.channels.has(channelId)) {
+      remove(this.byChannel, channelId, ws);
+    }
+
+    const stream = this.streams.get(channelId);
+    const latestSeq = stream ? stream.nextSeq - 1 : 0;
+    const oldestSeq = stream && stream.buffer.length > 0 ? (stream.buffer[0]?.seq ?? null) : null;
+
+    let resync = false;
+    let reason: "evicted" | "cursor_ahead" | undefined;
+    let toReplay: BufferedChannelEvent[] = [];
+
+    if (afterSeq !== undefined) {
+      if (afterSeq > latestSeq) {
+        resync = true;
+        reason = "cursor_ahead";
+      } else if (afterSeq < latestSeq) {
+        if (oldestSeq === null || afterSeq < oldestSeq - 1) {
+          resync = true;
+          reason = "evicted";
+        } else if (stream) {
+          const alreadySent = this.sentSeqs.get(ws)?.get(channelId);
+          toReplay = stream.buffer.filter(
+            (entry) =>
+              entry.seq > afterSeq && !alreadySent?.has(entry.seq) && canDeliverBuffered(entry, ws.data),
+          );
+        }
+      }
+    }
+
+    const ack: Record<string, unknown> = {
+      type: "subscribed",
+      channelId,
+      seq: latestSeq,
+      ...(resync ? { resync: true, reason } : {}),
+      ...(toReplay.length > 0 ? { replayed: toReplay.length } : {}),
+    };
+    send(ws, JSON.stringify(ack));
+
+    for (const entry of toReplay) {
+      const frame =
+        entry.audience.kind === "user"
+          ? {
+              type: "event",
+              scope: "user",
+              channelId,
+              seq: entry.seq,
+              replay: true,
+              event: entry.event,
+            }
+          : {
+              type: "event",
+              channelId,
+              seq: entry.seq,
+              replay: true,
+              event: entry.event,
+            };
+      send(ws, JSON.stringify(frame));
+      this.noteSent(ws, channelId, entry.seq);
+    }
+
+    this.sentSeqs.get(ws)?.delete(channelId);
+    this.subscribe(ws, channelId);
+    return {
+      seq: latestSeq,
+      replayed: toReplay.length,
+      resync,
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  /**
+   * Returns audience-filtered buffered events adapted into `@ag-ui/core@1.0.5` events for a channel
+   * after `afterSeq`. Useful for AG-UI consumers and tests verifying audience isolation.
+   */
+  replayAgUi(
+    channelId: string,
+    viewer: { workspaceId: string; userId: string },
+    afterSeq = 0,
+  ): { seq: number; resync: boolean; events: AGUIEvent[] } {
+    const stream = this.streams.get(channelId);
+    const latestSeq = stream ? stream.nextSeq - 1 : 0;
+    const oldestSeq = stream && stream.buffer.length > 0 ? (stream.buffer[0]?.seq ?? null) : null;
+    if (afterSeq > latestSeq) return { seq: latestSeq, resync: true, events: [] };
+    if (afterSeq === latestSeq || !stream) return { seq: latestSeq, resync: false, events: [] };
+    if (oldestSeq === null || afterSeq < oldestSeq - 1) return { seq: latestSeq, resync: true, events: [] };
+    const events: AGUIEvent[] = [];
+    for (const entry of stream.buffer) {
+      if (entry.seq <= afterSeq || !canDeliverBuffered(entry, viewer)) continue;
+      events.push(
+        ...toAgUiEvents(entry.event, {
+          channelId,
+          seq: entry.seq,
+          timestamp: entry.timestamp,
+        }),
+      );
+    }
+    return { seq: latestSeq, resync: false, events };
   }
 
   isOnline(workspaceId: string, userId: string): boolean {
@@ -102,15 +274,30 @@ export class Hub implements Publisher {
 
   toChannel(channelId: string, event: RealtimeEvent, opts: { exceptUserId?: string } = {}): void {
     this.emit(`channel:${channelId}`, event);
-    const frame = JSON.stringify({ type: "event", channelId, event });
+    const seq = this.recordChannelEvent(channelId, event, {
+      kind: "channel",
+      ...(opts.exceptUserId ? { exceptUserId: opts.exceptUserId } : {}),
+    });
+    const frame = JSON.stringify({ type: "event", channelId, seq, event });
     for (const ws of this.byChannel.get(channelId) ?? []) {
       if (opts.exceptUserId && ws.data.userId === opts.exceptUserId) continue;
       send(ws, frame);
+      this.noteSent(ws, channelId, seq);
     }
   }
 
-  toUser(workspaceId: string, userId: string, event: RealtimeEvent): void {
+  toUser(workspaceId: string, userId: string, event: RealtimeEvent, opts?: { channelId?: string }): void {
     this.emit(`user:${workspaceId}:${userId}`, event);
+    if (opts?.channelId) {
+      const channelId = opts.channelId;
+      const seq = this.recordChannelEvent(channelId, event, { kind: "user", workspaceId, userId });
+      const frame = JSON.stringify({ type: "event", scope: "user", channelId, seq, event });
+      for (const ws of this.byUser.get(`${workspaceId}:${userId}`) ?? []) {
+        send(ws, frame);
+        this.noteSent(ws, channelId, seq);
+      }
+      return;
+    }
     const frame = JSON.stringify({ type: "event", scope: "user", event });
     for (const ws of this.byUser.get(`${workspaceId}:${userId}`) ?? []) send(ws, frame);
   }
@@ -119,6 +306,43 @@ export class Hub implements Publisher {
     this.emit(`workspace:${workspaceId}`, event);
     const frame = JSON.stringify({ type: "event", scope: "workspace", event });
     for (const ws of this.byWorkspace.get(workspaceId) ?? []) send(ws, frame);
+  }
+
+  private recordChannelEvent(channelId: string, event: RealtimeEvent, audience: BufferedAudience): number {
+    let stream = this.streams.get(channelId);
+    if (!stream) {
+      stream = { nextSeq: 1, buffer: [] };
+      this.streams.set(channelId, stream);
+    }
+    const seq = stream.nextSeq++;
+    if (this.bufferSize > 0) {
+      stream.buffer.push({ seq, channelId, event, audience, timestamp: Date.now() });
+      if (stream.buffer.length > this.bufferSize) {
+        stream.buffer.splice(0, stream.buffer.length - this.bufferSize);
+      }
+    }
+    return seq;
+  }
+
+  private noteSent(ws: BrowserSocket, channelId: string, seq: number): void {
+    // Only need to track exact live seqs delivered while the socket is NOT yet subscribed to the channel
+    // (e.g. a `toUser(..., { channelId })` firing while `canReadChannel` is awaited before replay).
+    if (ws.data.channels.has(channelId)) return;
+    let byChannel = this.sentSeqs.get(ws);
+    if (!byChannel) {
+      byChannel = new Map();
+      this.sentSeqs.set(ws, byChannel);
+    }
+    let set = byChannel.get(channelId);
+    if (!set) {
+      set = new Set();
+      byChannel.set(channelId, set);
+    }
+    set.add(seq);
+    if (set.size > this.bufferSize + 16) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
   }
 
   private emit(target: string, event: RealtimeEvent) {

@@ -1,0 +1,271 @@
+import { describe, expect, test } from "bun:test";
+import { contextWindowOf, DEFAULT_CONTEXT_WINDOW, MODELS } from "@vanr/engine/models/catalog";
+import type { ModelMessage } from "@vanr/engine/models/types";
+import {
+  assertValidToolPairing,
+  type CompactionEntry,
+  compactMessages,
+  computeHistoryBudget,
+  HISTORY_FETCH_LIMIT,
+} from "./compaction";
+
+const textMsg = (role: "user" | "assistant", text: string): ModelMessage => ({
+  role,
+  content: [{ type: "text", text }],
+});
+
+const entry = (message: ModelMessage, iso?: string): CompactionEntry => ({
+  message,
+  ...(iso ? { createdAt: iso } : {}),
+});
+
+describe("catalog contextWindow", () => {
+  test("every catalog model defines a positive contextWindow and unknown models use the safe fallback", () => {
+    for (const m of MODELS) {
+      expect(m.contextWindow).toBeGreaterThanOrEqual(128_000);
+      expect(contextWindowOf(m.id)).toBe(m.contextWindow);
+    }
+    expect(contextWindowOf("unknown-model-xyz")).toBe(DEFAULT_CONTEXT_WINDOW);
+    expect(HISTORY_FETCH_LIMIT).toBe(200);
+  });
+
+  test("computeHistoryBudget reserves output, system, and tool tokens against contextWindow", async () => {
+    const budgetSmall = await computeHistoryBudget({
+      model: "z-ai/glm-5.3-flash",
+      maxOutputTokens: 16_000,
+      system: "You are a helpful assistant.",
+      tools: [],
+    });
+    const budgetLarge = await computeHistoryBudget({
+      model: "gemini-4-neon",
+      maxOutputTokens: 16_000,
+      system: "You are a helpful assistant.",
+      tools: [],
+    });
+    expect(budgetSmall).toBeGreaterThan(50_000);
+    expect(budgetSmall).toBeLessThan(128_000);
+    expect(budgetLarge).toBeGreaterThan(budgetSmall * 5);
+  });
+});
+
+describe("deterministic context compaction", () => {
+  test("keeps up to 200 messages untouched when within budget", async () => {
+    const entries: CompactionEntry[] = [];
+    for (let i = 0; i < 60; i++) {
+      entries.push(
+        entry(
+          textMsg(i % 2 === 0 ? "user" : "assistant", `Turn ${i}: short note`),
+          `2026-12-01T10:${String(i % 60).padStart(2, "0")}:00Z`,
+        ),
+      );
+    }
+    const res = await compactMessages({ entries, budgetTokens: 10_000 });
+    expect(res.compacted).toBe(false);
+    expect(res.omittedMessages).toBe(0);
+    expect(res.prunedToolResults).toBe(0);
+    expect(res.messages).toHaveLength(60);
+    assertValidToolPairing(res.messages);
+  });
+
+  test("Phase 1 prunes bulky stale tool_result bodies first while strictly preserving tool_use/tool_result pairing", async () => {
+    const bigPayload = "search hit line detailing quarterly kiln metrics and temperatures. ".repeat(80);
+    const recentPayload = "recent important tool output that should stay intact when stale pruning suffices.";
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", "Check the kiln logs"), "2026-12-01T09:00:00Z"),
+      entry(
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "tu_old", name: "search_wiki", input: { q: "kiln" }, toolset: "wiki" },
+          ],
+        },
+        "2026-12-01T09:00:05Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              toolUseId: "tu_old",
+              content: bigPayload,
+              isError: false,
+              toolset: "wiki",
+              searchResults: [
+                { type: "search_result", source: "/wiki/kiln", title: "Kiln", texts: [bigPayload] },
+              ],
+              images: [{ mediaType: "image/png", data: "AAAA" }],
+            },
+          ],
+        },
+        "2026-12-01T09:00:06Z",
+      ),
+      entry(
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_new", name: "read_file", input: { id: "f1" } }],
+        },
+        "2026-12-01T09:01:00Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [{ type: "tool_result", toolUseId: "tu_new", content: recentPayload, isError: false }],
+        },
+        "2026-12-01T09:01:01Z",
+      ),
+    ];
+
+    const res = await compactMessages({
+      entries,
+      budgetTokens: 450,
+      keepRecentToolTurns: 1,
+    });
+
+    expect(res.compacted).toBe(true);
+    expect(res.omittedMessages).toBe(0);
+    expect(res.prunedToolResults).toBe(1);
+    expect(res.tokensAfter).toBeLessThanOrEqual(450);
+    expect(res.messages).toHaveLength(5);
+    assertValidToolPairing(res.messages);
+
+    const oldResult = res.messages[2]?.content[0];
+    expect(oldResult?.type).toBe("tool_result");
+    if (oldResult?.type === "tool_result") {
+      expect(oldResult.toolUseId).toBe("tu_old");
+      expect(oldResult.toolset).toBe("wiki");
+      expect(oldResult.isError).toBe(false);
+      expect(oldResult.images).toBeUndefined();
+      expect(oldResult.searchResults).toBeUndefined();
+      expect(oldResult.content).toContain("[pruned tool_result: tool=search_wiki, id=tu_old");
+      expect(oldResult.content).toContain("searchResults=1");
+      expect(oldResult.content).toContain("images=1");
+    }
+
+    const recentResult = res.messages[4]?.content[0];
+    expect(recentResult?.type).toBe("tool_result");
+    if (recentResult?.type === "tool_result") {
+      expect(recentResult.content).toBe(recentPayload);
+    }
+  });
+
+  test("Phase 2 drops oldest turns with deterministic chronological header and never orphans tool_result", async () => {
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", `Old question one ${"alpha ".repeat(80)}`), "2026-12-01T08:00:00Z"),
+      entry(
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_1", name: "lookup", input: { id: 1 } }] },
+        "2026-12-01T08:01:00Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              toolUseId: "tu_1",
+              content: `result one ${"beta ".repeat(80)}`,
+              isError: false,
+            },
+          ],
+        },
+        "2026-12-01T08:01:05Z",
+      ),
+      entry(textMsg("assistant", `Old answer one ${"gamma ".repeat(80)}`), "2026-12-01T08:02:00Z"),
+      entry(textMsg("user", `Mid question two ${"delta ".repeat(80)}`), "2026-12-02T14:30:00Z"),
+      entry(textMsg("assistant", `Mid answer two ${"epsilon ".repeat(80)}`), "2026-12-02T14:31:00Z"),
+      entry(textMsg("user", "Latest question that must remain"), "2026-12-03T09:15:00Z"),
+    ];
+
+    const res1 = await compactMessages({ entries, budgetTokens: 160 });
+    const res2 = await compactMessages({ entries, budgetTokens: 160 });
+
+    // 100% deterministic
+    expect(res1).toEqual(res2);
+    expect(res1.compacted).toBe(true);
+    expect(res1.omittedMessages).toBe(6);
+    expect(res1.messages).toHaveLength(1);
+    assertValidToolPairing(res1.messages);
+
+    const first = res1.messages[0];
+    expect(first?.role).toBe("user");
+    const firstText = first?.content[0];
+    expect(firstText?.type).toBe("text");
+    if (firstText?.type === "text") {
+      expect(firstText.text).toContain("omitted 6 earlier message(s)");
+      expect(firstText.text).toContain("2026-12-01T08:00:00Z to 2026-12-02T14:31:00Z");
+    }
+    const secondBlock = first?.content[1];
+    expect(secondBlock).toEqual({ type: "text", text: "Latest question that must remain" });
+  });
+
+  test("drops whole assistant(tool_use)+user(tool_result) pairs inside a single long tool-using turn without breaking pairing", async () => {
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", "Run multi-step audit"), "2026-12-03T10:00:00Z"),
+      entry(
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_a", name: "step_a", input: { n: 1 } }] },
+        "2026-12-03T10:01:00Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", toolUseId: "tu_a", content: "output A ".repeat(120), isError: false },
+          ],
+        },
+        "2026-12-03T10:01:05Z",
+      ),
+      entry(
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_b", name: "step_b", input: { n: 2 } }] },
+        "2026-12-03T10:02:00Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", toolUseId: "tu_b", content: "output B ".repeat(120), isError: false },
+          ],
+        },
+        "2026-12-03T10:02:05Z",
+      ),
+      entry(
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_c", name: "step_c", input: { n: 3 } }] },
+        "2026-12-03T10:03:00Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [{ type: "tool_result", toolUseId: "tu_c", content: "final output C", isError: false }],
+        },
+        "2026-12-03T10:03:05Z",
+      ),
+    ];
+
+    const res = await compactMessages({ entries, budgetTokens: 150, keepRecentToolTurns: 1 });
+    expect(res.compacted).toBe(true);
+    expect(res.omittedMessages).toBeGreaterThanOrEqual(2);
+    assertValidToolPairing(res.messages);
+    // Opening user prompt and final tool pair remain intact
+    expect(res.messages[0]?.role).toBe("user");
+    const lastResult = res.messages.at(-1)?.content[0];
+    expect(lastResult?.type === "tool_result" && lastResult.toolUseId).toBe("tu_c");
+  });
+
+  test("assertValidToolPairing rejects orphaned tool_result and unmatched tool_use", () => {
+    expect(() =>
+      assertValidToolPairing([
+        {
+          role: "user",
+          content: [{ type: "tool_result", toolUseId: "tu_orphan", content: "x", isError: false }],
+        },
+      ]),
+    ).toThrow(/orphaned tool_result/);
+
+    expect(() =>
+      assertValidToolPairing([
+        textMsg("user", "hi"),
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_1", name: "x", input: {} }] },
+        textMsg("user", "no tool result here"),
+      ]),
+    ).toThrow(/no matching tool_result/);
+  });
+});

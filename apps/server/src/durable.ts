@@ -1,6 +1,6 @@
 // Durable engine (DBOS Transact 5.3.0). Whoever needs a workflow that
-// survives a crash or a deploy registers the function here (`DBOS.registerWorkflow`, when the module is imported)
-// and the server starts DBOS once with `launchDurable`. Today only the assignments use it.
+// survives a crash or a deploy registers the function here (`DBOS.registerWorkflow`, before DBOS launches)
+// and the server starts DBOS once with `launchDurable`. Used by assignments, debates, and routines.
 //
 // The rules came from tests of the engine, and each one has
 // a test in the durable engine tests or the assignment engine tests:
@@ -19,6 +19,7 @@
 // same executor (`local`): one server per database, as today.
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import postgres from "postgres";
+import type { AppDeps } from "./context";
 
 /** Name of the application in DBOS. Recovery only picks up workflows with this name: do not change it. */
 export const DURABLE_APP = "vanr";
@@ -63,10 +64,97 @@ export async function migrateDurable(url: string): Promise<void> {
 }
 
 let owner: DurableConfig | null = null;
+let launched = false;
+let depsGetter: (() => AppDeps) | null = null;
+
+/**
+ * Binds the live server's `AppDeps` getter for DBOS workflows (debates, routines). Called in `server.ts`
+ * before DBOS launches so recovered workflows immediately resolve `AppDeps`.
+ */
+export function bindDurableDeps(getDeps: () => AppDeps): () => void {
+  depsGetter = getDeps;
+  return () => {
+    if (depsGetter === getDeps) depsGetter = null;
+  };
+}
+
+/** Resolves the live `AppDeps` inside a DBOS workflow step. */
+export function getDurableDeps(): AppDeps {
+  if (!depsGetter) throw new Error("durable engine deps are not bound in this process");
+  return depsGetter();
+}
+
+/** True once DBOS has launched and durable deps are bound in this process. */
+export function isDurableActive(): boolean {
+  return launched && owner !== null && depsGetter !== null;
+}
+
+/** Active DBOS `applicationVersion` (`DURABLE_VERSION`), or null when DBOS is inactive. */
+export function durableVersion(): string | null {
+  return owner?.version ?? null;
+}
+
+/**
+ * True when a caller's `deps` should dispatch through DBOS rather than the local in-memory loop.
+ * Test doubles that wrap `db`, `now`, or `hub` (e.g. `lock-double.ts` or custom-clock sweeps) stay on
+ * the local path so their instrumentation intercepts every query.
+ */
+export function canUseDurable(deps: AppDeps): boolean {
+  if (!isDurableActive() || !depsGetter) return false;
+  const live = depsGetter();
+  return deps === live || (deps.db === live.db && deps.now === live.now && deps.hub === live.hub);
+}
+
+export interface WorkflowSummary {
+  workflowID: string;
+  fork: number;
+  status: string;
+  applicationVersion?: string;
+}
+
+/**
+ * Looks up the latest DBOS workflow for deterministic base ID `baseId` (matching `baseId` or `baseId:f<N>`).
+ * Returns null if no DBOS workflow has ever existed for `baseId` (e.g. legacy pre-upgrade rows).
+ */
+export async function findLatestWorkflow(baseId: string): Promise<WorkflowSummary | null> {
+  if (!isDurableActive()) return null;
+  const rows = await DBOS.listWorkflows({
+    workflow_id_prefix: baseId,
+    loadInput: false,
+    loadOutput: false,
+  });
+  let best: WorkflowSummary | null = null;
+  for (const row of rows) {
+    if (row.workflowID === baseId) {
+      if (!best) {
+        best = {
+          workflowID: row.workflowID,
+          fork: 0,
+          status: row.status,
+          applicationVersion: row.applicationVersion,
+        };
+      }
+      continue;
+    }
+    if (!row.workflowID.startsWith(`${baseId}:f`)) continue;
+    const suffix = row.workflowID.slice(baseId.length + 2);
+    if (!/^\d+$/.test(suffix)) continue;
+    const fork = Number(suffix);
+    if (!best || fork > best.fork) {
+      best = {
+        workflowID: row.workflowID,
+        fork,
+        status: row.status,
+        applicationVersion: row.applicationVersion,
+      };
+    }
+  }
+  return best;
+}
 
 /**
  * Starts DBOS: migration under a lock, fixed version, small pool, warning-only log. The workflows have to be
- * registered before (when the module is imported). There is one DBOS per process: a second server in the same
+ * registered before (before `launchDurable`). There is one DBOS per process: a second server in the same
  * process gets an error (the tests start one at a time).
  */
 export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promise<void> }> {
@@ -84,7 +172,9 @@ export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promi
       logLevel: "warn",
     });
     await DBOS.launch();
+    launched = true;
   } catch (err) {
+    launched = false;
     owner = null;
     throw err;
   }
@@ -93,6 +183,7 @@ export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promi
     async stop() {
       if (stopped) return;
       stopped = true;
+      launched = false;
       try {
         await DBOS.shutdown();
       } finally {

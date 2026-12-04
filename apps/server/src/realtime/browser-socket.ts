@@ -26,7 +26,11 @@ const MAX_FRAME = 64 * 1024;
 
 const ClientFrame = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ping") }),
-  z.object({ type: z.literal("subscribe"), channelId: z.string().min(1).max(64) }),
+  z.object({
+    type: z.literal("subscribe"),
+    channelId: z.string().min(1).max(64),
+    afterSeq: z.number().int().nonnegative().optional(),
+  }),
   z.object({ type: z.literal("unsubscribe"), channelId: z.string().min(1).max(64) }),
   z.object({ type: z.literal("typing"), channelId: z.string().min(1).max(64) }),
   z.object({ type: z.literal("live_view.subscribe"), agentId: z.string().min(1).max(64) }),
@@ -181,8 +185,8 @@ async function handle(deps: AppDeps, ws: BrowserSocket, frame: ClientFrame) {
       if (!(await canReadChannel(deps.db, { workspaceId, userId, channelId: frame.channelId }))) {
         return reply(ws, { type: "error", code: "forbidden", channelId: frame.channelId });
       }
-      deps.hub.subscribe(ws, frame.channelId);
-      return reply(ws, { type: "subscribed", channelId: frame.channelId });
+      deps.hub.subscribeWithReplay(ws, frame.channelId, frame.afterSeq);
+      return;
     }
     case "unsubscribe":
       deps.hub.unsubscribe(ws, frame.channelId);

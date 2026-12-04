@@ -13,8 +13,10 @@ import { createAuth, type SignupDecision } from "./auth";
 import { resumeRecalcs, stopRecalcs } from "./bases/write";
 import type { Config } from "./config";
 import type { AppDeps, RuntimePort } from "./context";
+import { registerDebateWorkflow } from "./debates";
 import { purgeTrash } from "./drive";
 import { extractPending } from "./drive-extract";
+import { bindDurableDeps } from "./durable";
 import { errorBody } from "./http";
 import { holdInstanceLock } from "./instance-lock";
 import { createGoogleCalendarApi } from "./integrations/google-calendar";
@@ -37,6 +39,7 @@ import { type BrowserSocket, type BrowserSocketData, Hub } from "./realtime/hub"
 import { isTransfer, TRANSFER_IDLE_SECONDS } from "./routes/drive";
 import { expireUploads } from "./routes/drive-upload";
 import { hasPendingInvite, INVITE_COOKIE } from "./routes/invitations";
+import { registerRoutineWorkflow } from "./routines";
 import { dropAllLiveViews } from "./runners/browser-live";
 import { type ComputerProvider, cloudProviderFor } from "./runners/cloud-provider";
 import { RunnerHub, type RunnerSocketData } from "./runners/hub";
@@ -451,14 +454,20 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     clearTimeout(timer);
     await work;
   });
-  // The formula recalculations: halted before the database closes, then the ones a crash or a deploy left
-  // halfway resume in the background.
-  // The runs a crash left on the air become `failed` before anything else reads them; the sweep starts here.
-  await runtime.start();
-  // The assignment engine resumes over those runs. Its stop is registered first: the start launches DBOS on
-  // Postgres.
+  // Boot order:
+  // 1. Fail interrupted in-memory agent runs before DBOS or any recovery inspects `runs`.
+  await runtime.cleanupInterruptedRuns();
+  // 2. Register durable workflows and bind live deps BEFORE DBOS launches so DBOS recovery immediately sees them.
+  registerDebateWorkflow();
+  registerRoutineWorkflow();
+  const unbindDurable = bindDurableDeps(() => deps);
+  undo.push(unbindDurable);
+  // 3. Launch DBOS (via assignmentEngine on Postgres) BEFORE debate/routine/background recovery starts so
+  //    DBOS owns recovery of its workflows and legacy recovery skips DBOS-owned rows (one recovery owner).
   undo.push(() => deps.assignmentEngine.stop());
   await deps.assignmentEngine.start();
+  // 4. Resume legacy/background services and start the periodic tick sweep.
+  await runtime.startBackground();
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);
   const app = createApp(deps, { firstUser, signupQueue: signupLimits });

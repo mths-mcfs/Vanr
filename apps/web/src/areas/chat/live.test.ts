@@ -1,5 +1,7 @@
 // The live runs of a conversation from their events, and against the server's list of active runs.
 import { describe, expect, test } from "bun:test";
+import { RealtimeClient } from "@vanr/client";
+import { fakeSockets, ManualClock } from "@vanr/client/testing";
 import type { ActiveRun } from "@vanr/contract";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { stepsOf } from "../../frame/RunStepsView.tsx";
@@ -10,8 +12,10 @@ import {
   type LiveRun,
   QUIET_AFTER_MS,
   reconcile,
+  resetStreamForResync,
   showing,
 } from "./live.ts";
+import { channelRuns } from "./runs-store.ts";
 
 const base = { runId: "run_1", agentId: "agt_scout", threadId: null };
 const play = (events: Parameters<typeof applyRunEvent>[2][], start: readonly LiveRun[] = [], now = 1000) =>
@@ -314,5 +318,91 @@ describe("whoever opens the conversation mid-run", () => {
     expect(runs[0]?.steps).toEqual([]);
     // An input that isn't a plan leaves the last plan as it was.
     expect(runs[0]?.plan).toEqual([{ text: "Read the log", status: "in_progress" }]);
+  });
+
+  test("two concurrent runs interleave cleanly and resync resets stale partial text before refetch", () => {
+    let runs: readonly LiveRun[] = [];
+    runs = applyRunEvent(
+      runs,
+      { runId: "run_1", agentId: "agt_a" },
+      { type: "run.text_delta", seq: 0, text: "A1 " },
+      1000,
+    );
+    runs = applyRunEvent(
+      runs,
+      { runId: "run_2", agentId: "agt_b" },
+      { type: "run.text_delta", seq: 0, text: "B1 " },
+      1001,
+    );
+    runs = applyRunEvent(
+      runs,
+      { runId: "run_1", agentId: "agt_a" },
+      { type: "run.text_delta", seq: 1, text: "A2" },
+      1002,
+    );
+    runs = applyRunEvent(
+      runs,
+      { runId: "run_2", agentId: "agt_b" },
+      { type: "run.text_delta", seq: 1, text: "B2" },
+      1003,
+    );
+    expect(runs.map((r) => [r.runId, r.text])).toEqual([
+      ["run_1", "A1 A2"],
+      ["run_2", "B1 B2"],
+    ]);
+
+    // On buffer eviction, resetStreamForResync clears partial text and reconcile(resync: true) drops runs no longer active
+    const cleared = resetStreamForResync(runs);
+    expect(cleared.map((r) => [r.runId, r.text, r.lastSeq])).toEqual([
+      ["run_1", "", -1],
+      ["run_2", "", -1],
+    ]);
+    const synced = reconcile(cleared, [row({ runId: "run_1", activities, plan })], 500, new Set(), {
+      resync: true,
+    });
+    expect(synced.map((r) => r.runId)).toEqual(["run_1"]);
+    expect(synced[0]?.steps).toHaveLength(3);
+    expect(synced[0]?.plan).toEqual(plan);
+  });
+
+  test("runs-store refetches active runs and drops stale runs on buffer-evicted resync", async () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    let refetches = 0;
+    const store = channelRuns(rt, "ch_evict", clock, async () => {
+      refetches++;
+      return [row({ runId: "run_alive", channelId: "ch_evict", activities, plan })];
+    });
+    rt.start();
+    sockets.last.open();
+    sockets.last.push({ type: "subscribed", channelId: "ch_evict", seq: 1 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_evict",
+      seq: 2,
+      event: { type: "run.text_delta", runId: "run_gone", agentId: "agt_scout", text: "partial", seq: 0 },
+    });
+    expect(store.runs.map((r) => r.runId)).toEqual(["run_gone"]);
+
+    // Server signals eviction on reconnect
+    sockets.last.push({
+      type: "subscribed",
+      channelId: "ch_evict",
+      seq: 600,
+      resync: true,
+      reason: "evicted",
+    });
+    await Bun.sleep(10);
+    expect(refetches).toBe(1);
+    expect(store.runs.map((r) => r.runId)).toEqual(["run_alive"]);
+    expect(store.runs[0]?.steps).toHaveLength(3);
+    rt.stop();
   });
 });

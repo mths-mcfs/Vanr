@@ -13,6 +13,7 @@
 // The agents' turns and the synthesis ask the runtime for a text (`complete`): without it the advance stops at
 // that step, before writing anything, and the debate waits where it is (the boot's `resumeDebates` puts it back
 // in motion). Opening a debate, a person's answer, the round closing and the deadline need no runtime.
+import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
   ActorRef,
   Debate,
@@ -62,6 +63,7 @@ import { type AgentRow, agentBudgetScope, seesSpend } from "./agents";
 import { canReadChannel, channelInWorkspace, isChannelMember, readableChannelsSql } from "./channels";
 import { type ClaimOutput, claim, forget, release, settle } from "./claims";
 import type { AppDeps, CompleteResult, WorkspaceMember } from "./context";
+import { canUseDurable, durableVersion, findLatestWorkflow, getDurableDeps } from "./durable";
 import { notFound } from "./http";
 import { type IssueViewer, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
@@ -789,6 +791,28 @@ async function callPeople(deps: AppDeps, row: DebateRow) {
 
 // ---- the rounds' engine ----
 
+export const debateWorkflowId = (debateId: string, fork = 0) =>
+  fork ? `deb:${debateId}:f${fork}` : `deb:${debateId}`;
+
+/**
+ * DBOS workflow for a debate (rule 2 in durable.ts): stable loop, every read and write of `debates` /
+ * `debate_posts` / `effect_keys` happens inside `DBOS.runStep`. Exits cleanly (`"idle"`) when the debate
+ * reaches a human turn, stalls, or closes; a later wake starts the next deterministic fork (`:f<N>`).
+ */
+async function debateWorkflowFn(debateId: string): Promise<string> {
+  for (let guard = 0; guard < 500; guard++) {
+    const more = await DBOS.runStep(() => step(getDurableDeps(), debateId), { name: "debate_step" });
+    if (!more) return "idle";
+  }
+  return "limit";
+}
+
+let registeredDebateWorkflow: ((debateId: string) => Promise<string>) | null = null;
+export function registerDebateWorkflow() {
+  registeredDebateWorkflow ??= DBOS.registerWorkflow(debateWorkflowFn, { name: "debate" });
+  return registeredDebateWorkflow;
+}
+
 const loops = new WeakMap<object, { running: Set<string>; again: Set<string> }>();
 function loopState(deps: AppDeps) {
   let state = loops.get(deps.hub);
@@ -800,8 +824,10 @@ function loopState(deps: AppDeps) {
 }
 
 /**
- * Moves the debate on in the background until someone has to act (or it ends). It is background work of the
- * runtime port, so the server's stop waits for it before the database closes.
+ * Moves the debate on in the background until someone has to act (or it ends). On Postgres with DBOS
+ * active it dispatches a deterministic DBOS workflow (`deb:<id>` / `deb:<id>:f<N>`); locally or under
+ * instrumented test doubles it uses the in-memory loop. Tracked on the runtime port so shutdown/settle
+ * waits for it before closing the database.
  */
 export function scheduleAdvance(deps: AppDeps, debateId: string) {
   const state = loopState(deps);
@@ -809,16 +835,72 @@ export function scheduleAdvance(deps: AppDeps, debateId: string) {
     state.again.add(debateId);
     return;
   }
-  deps.runtime.track(advance(deps, debateId), "debate.advance");
+  if (canUseDurable(deps)) {
+    deps.runtime.track(advanceDurable(deps, debateId), "debate.advance");
+    return;
+  }
+  deps.runtime.track(advanceLocal(deps, debateId), "debate.advance");
 }
 
-async function advance(deps: AppDeps, debateId: string) {
+async function advanceLocal(deps: AppDeps, debateId: string) {
   const state = loopState(deps);
   state.running.add(debateId);
   try {
     do {
       state.again.delete(debateId);
       for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId))) break;
+    } while (state.again.has(debateId));
+  } finally {
+    state.running.delete(debateId);
+  }
+}
+
+async function debateNeedsAction(deps: AppDeps, debateId: string): Promise<boolean> {
+  const [row] = await deps.db
+    .select({
+      status: debates.status,
+      phase: debates.phase,
+      pendingSpeakers: debates.pendingSpeakers,
+    })
+    .from(debates)
+    .where(eq(debates.id, debateId));
+  if (row?.status !== "open") return false;
+  if (
+    row.phase === "human_turn" &&
+    row.pendingSpeakers.every((s) => s.type === "person") &&
+    row.pendingSpeakers.length > 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function advanceDurable(deps: AppDeps, debateId: string) {
+  const state = loopState(deps);
+  state.running.add(debateId);
+  try {
+    do {
+      state.again.delete(debateId);
+      if (!canUseDurable(deps)) {
+        for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId))) break;
+        continue;
+      }
+      const baseId = debateWorkflowId(debateId);
+      const latest = await findLatestWorkflow(baseId);
+      const activeVersion = durableVersion();
+      if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
+        if (latest.applicationVersion === activeVersion) {
+          await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
+          if (await debateNeedsAction(deps, debateId)) state.again.add(debateId);
+          continue;
+        }
+        await DBOS.cancelWorkflow(latest.workflowID);
+      }
+      if (!(await debateNeedsAction(deps, debateId))) break;
+      const nextFork = latest ? latest.fork + 1 : 0;
+      const workflowID = debateWorkflowId(debateId, nextFork);
+      const handle = await DBOS.startWorkflow(registerDebateWorkflow(), { workflowID })(debateId);
+      await handle.getResult();
     } while (state.again.has(debateId));
   } finally {
     state.running.delete(debateId);
@@ -1635,18 +1717,29 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
   // Whether the text is the lead's own (it then signs it while it is still active).
   let leadWrote = false;
   let drafts: DebateDestinationDraft[] = [];
+  const synthKey = `debate-synth:${row.id}:${row.round}`;
+  let claimedSynth = false;
   if (lead) {
-    const names = await promptNames(deps, row, posts);
-    const result = await deps.runtime.complete({
-      agent: lead,
-      initiatedBy: row.requesterUserId,
-      source: "debate",
-      what: "Debate synthesis",
-      debateId: row.id,
-      sourceChannelId: row.channelId,
-      scopes: capScope(row),
-      ...synthesisPrompt(lead, row, transcript(posts, names)),
+    const got = await claim(db, {
+      key: synthKey,
+      workspaceId: row.workspaceId,
+      tool: "debate.synthesis",
+      leaseMs: TURN_LEASE_MS,
+      now: deps.now(),
     });
+    if (got === "held") return;
+    claimedSynth = true;
+    const result =
+      "done" in got
+        ? recordedTurn(got.done)
+        : await callClaimed(deps, row, synthKey, got.token, async () => {
+            const names = await promptNames(deps, row, posts);
+            return {
+              agent: lead,
+              what: "Debate synthesis",
+              ...synthesisPrompt(lead, row, transcript(posts, names)),
+            };
+          });
     if (result.ok) {
       const { destinations, ...said } = parseDivergenceSynthesis(result.text);
       structured = said;
@@ -1753,6 +1846,7 @@ async function synthesize(deps: AppDeps, row: DebateRow) {
       ...(proposals.length ? { destinations: [...fresh.destinations, ...proposals] } : {}),
     };
   });
+  if (claimedSynth) await forget(db, synthKey);
   if (!done) return;
   if (post) {
     await publishPost(deps, done, post);
@@ -1822,14 +1916,54 @@ export async function stopDebate(
 }
 
 /**
- * Resuming at boot: the rounds move in memory (`loops`), so a restart in the middle of a debate left the open
- * debate stopped forever. Puts every open debate in motion again; the step finds out by itself where it was
- * (missing turns, people, synthesis). The runtime's start calls it.
+ * Resuming at boot (called AFTER DBOS launches): guarantees strictly one recovery owner per open debate.
+ * - DBOS-backed debates with a `PENDING`/`ENQUEUED` workflow on the active version are left to DBOS.
+ * - DBOS-backed debates whose workflow failed/canceled or came from an older version fork cleanly in DBOS.
+ * - Legacy pre-upgrade open debates (no DBOS workflow exists) recover via the legacy local loop (zero forced cutover).
  */
 export async function resumeDebates(deps: AppDeps): Promise<number> {
-  const open = await deps.db.select({ id: debates.id }).from(debates).where(eq(debates.status, "open"));
-  for (const { id } of open) scheduleAdvance(deps, id);
-  return open.length;
+  const open = await deps.db
+    .select({ id: debates.id, phase: debates.phase, pendingSpeakers: debates.pendingSpeakers })
+    .from(debates)
+    .where(eq(debates.status, "open"));
+  if (!canUseDurable(deps)) {
+    for (const { id } of open) scheduleAdvance(deps, id);
+    return open.length;
+  }
+  const activeVersion = durableVersion();
+  let resumed = 0;
+  for (const row of open) {
+    const latest = await findLatestWorkflow(debateWorkflowId(row.id));
+    if (!latest) {
+      // Legacy pre-upgrade open debate: keep legacy local recovery owner (zero forced cutover).
+      const state = loopState(deps);
+      if (!state.running.has(row.id)) {
+        deps.runtime.track(advanceLocal(deps, row.id), "debate.legacy_resume");
+      }
+      resumed++;
+      continue;
+    }
+    if (
+      (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+      latest.applicationVersion === activeVersion
+    ) {
+      // DBOS already owns recovery of this workflow; do not double-recover.
+      continue;
+    }
+    if (latest.status === "SUCCESS") {
+      // Workflow exited cleanly (e.g. human_turn); only wake a new fork if work is actually pending.
+      if (
+        row.phase === "human_turn" &&
+        row.pendingSpeakers.length > 0 &&
+        row.pendingSpeakers.every((s) => s.type === "person")
+      ) {
+        continue;
+      }
+    }
+    scheduleAdvance(deps, row.id);
+    resumed++;
+  }
+  return resumed;
 }
 
 /** A deadline that passed ends the debate and goes to the synthesis (the runtime's tick). */
