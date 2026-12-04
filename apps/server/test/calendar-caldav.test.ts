@@ -40,7 +40,7 @@ describe("CalDAV busy-time sync", () => {
   const trapRequests: { method: string; path: string; auth: string | null }[] = [];
   const caldavRequests: { method: string; path: string; auth: string | null }[] = [];
   let reportEventsXml = "";
-  let multiHomeOneBroken = false;
+  let multiHomeOneOverride: string | null = null;
 
   const makeWorkReportXml = (
     summary: string,
@@ -292,8 +292,8 @@ END:VCALENDAR</cal:calendar-data>
         if (multiHome && req.method === "PROPFIND") {
           const which = multiHome[1];
           const body =
-            which === "one" && multiHomeOneBroken
-              ? `<d:response><d:href>/dav/multi-home/one/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response/>`
+            which === "one" && multiHomeOneOverride !== null
+              ? multiHomeOneOverride
               : `<d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${body}</d:multistatus>`,
@@ -1003,10 +1003,16 @@ END:VCALENDAR</c:calendar-data>
       ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
-      // S1: Empty `<d:response/>` and malformed `<d:propstat/>` must fail incomplete, preserve busy times, and clear readAt.
+      // S1: Empty/attributed response or propstat and malformed optional-prop status must fail incomplete, preserve busy times, and clear readAt.
+      const okCalPropstat = `<d:propstat><d:prop><cal:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bad-status-1\r\nDTSTART:20261103T140000Z\r\nDTEND:20261103T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</cal:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`;
       for (const badXml of [
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response/></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response xml:lang="en"/></d:multistatus>`,
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href><d:propstat/></d:response></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat xml:lang="en"/></d:response></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat><d:prop><d:getetag/></d:prop><d:status><x/></d:status></d:propstat></d:response></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 200 OK<x/></d:status></d:propstat></d:response></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>`,
       ]) {
         reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
         expect(
@@ -1109,6 +1115,7 @@ END:VCALENDAR</cal:calendar-data>
         await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
       );
       expect(okMissingEtag).toMatchObject({ error: null, busyCount: 1 });
+      expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
     } finally {
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
     }
@@ -1372,20 +1379,39 @@ END:VCALENDAR</c:calendar-data>
       return { u, workspaceId, addDav };
     };
 
-    // S2: Two homes sync 2 intervals, then home one returns self-row + `<d:response/>` -> incomplete, keeps 2 busy, marks unread.
+    // S2: Two homes sync 2 intervals, then malformed discovery entries in home one must fail incomplete, keep 2 busy, and mark unread.
     const s2 = await makeUser("S2MalformedHome");
     const mh = await s2.addDav("Two Homes", "/dav/multi-home/");
     expect(mh).toMatchObject({ error: null, busyCount: 2 });
     expect(await unreadOutside(server.deps, s2.workspaceId, [s2.u.user.id], until)).toEqual([]);
+    const selfColPs = `<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`;
     try {
-      multiHomeOneBroken = true;
-      const refreshed = ok<OutsideCalendar>(
-        await call(s2.u, "POST", `${ws(s2.workspaceId)}/calendar/outside-calendars/${mh.id}/refresh`),
-      );
-      expect(refreshed).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 2 });
-      expect(await unreadOutside(server.deps, s2.workspaceId, [s2.u.user.id], until)).toEqual([s2.u.user.id]);
+      for (const badHome of [
+        `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}</d:response><d:response/>`,
+        `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}</d:response><d:response xml:lang="en"/>`,
+        `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat xml:lang="en"/></d:response>`,
+        `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status><x/></d:status></d:propstat></d:response>`,
+        `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat><d:prop xml:lang="en"/><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>`,
+      ]) {
+        multiHomeOneOverride = null;
+        expect(
+          ok<OutsideCalendar>(
+            await call(s2.u, "POST", `${ws(s2.workspaceId)}/calendar/outside-calendars/${mh.id}/refresh`),
+          ),
+        ).toMatchObject({ error: null, busyCount: 2 });
+        expect(await unreadOutside(server.deps, s2.workspaceId, [s2.u.user.id], until)).toEqual([]);
+
+        multiHomeOneOverride = badHome;
+        const refreshed = ok<OutsideCalendar>(
+          await call(s2.u, "POST", `${ws(s2.workspaceId)}/calendar/outside-calendars/${mh.id}/refresh`),
+        );
+        expect(refreshed).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 2 });
+        expect(await unreadOutside(server.deps, s2.workspaceId, [s2.u.user.id], until)).toEqual([
+          s2.u.user.id,
+        ]);
+      }
     } finally {
-      multiHomeOneBroken = false;
+      multiHomeOneOverride = null;
     }
 
     // S8: Nested calendar under an ordinary collection and cyclic collection links both discover and sync cleanly.

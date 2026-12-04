@@ -120,12 +120,47 @@ function textOf(node: unknown): string | null {
   return null;
 }
 
-function isOkStatus(status: unknown): boolean {
-  if (status === undefined) return true;
-  const text = textOf(status);
-  if (text === null) return false;
-  const trimmed = text.trim();
-  return /^HTTP\/\d(?:\.\d)?\s+2\d\d(?:\s|$)/i.test(trimmed) || /^2\d\d(?:\s|$)/.test(trimmed);
+function incompleteDav(msg: string): HttpError {
+  return new HttpError(502, "calendar.outside_incomplete", msg);
+}
+
+function pureTextOf(node: unknown): string | null {
+  if (typeof node === "string") return node;
+  if (!isRecord(node)) return null;
+  for (const key of Object.keys(node)) {
+    if (key !== "#text" && !key.startsWith("@_")) return null;
+  }
+  return typeof node["#text"] === "string" ? node["#text"] : null;
+}
+
+function parseDavStatus(node: unknown, required: boolean): { ok: boolean; status: string | null } {
+  if (node === undefined) {
+    if (required) throw incompleteDav("Missing status in CalDAV propstat");
+    return { ok: true, status: null };
+  }
+  const raw = pureTextOf(node);
+  if (raw === null) throw incompleteDav("Malformed status in CalDAV response");
+  const trimmed = raw.trim();
+  const match =
+    /^HTTP\/\d(?:\.\d)?[ \t]+(\d{3})(?:[ \t]+[^\r\n]*)?$/i.exec(trimmed) ??
+    /^(\d{3})(?:[ \t]+[^\r\n]*)?$/.exec(trimmed);
+  if (!match) throw incompleteDav("Invalid status in CalDAV response");
+  const code = Number(match[1]);
+  if (code < 100 || code > 599) throw incompleteDav("Invalid status code in CalDAV response");
+  return { ok: code >= 200 && code < 300, status: trimmed };
+}
+
+function parseDavProp(node: unknown): Record<string, unknown> | null {
+  if (typeof node === "string") {
+    if (!node.trim()) return null;
+    throw incompleteDav("Malformed prop in CalDAV propstat");
+  }
+  if (!isRecord(node)) throw incompleteDav("Malformed prop in CalDAV propstat");
+  if (node["#text"] !== undefined && (typeof node["#text"] !== "string" || node["#text"].trim() !== "")) {
+    throw incompleteDav("Malformed prop in CalDAV propstat");
+  }
+  const hasChild = Object.keys(node).some((k) => k !== "#text" && !k.startsWith("@_"));
+  return hasChild ? node : null;
 }
 
 interface DavPropStat {
@@ -166,23 +201,32 @@ function parseMultiStatus(xml: string, maxBytes: number): DavResponse[] {
   if (!Object.hasOwn(ms, "response")) return responses;
   const rawResponses = Array.isArray(ms.response) ? ms.response : [ms.response];
   for (const item of rawResponses) {
-    if (!isRecord(item)) {
-      throw new HttpError(502, "calendar.outside_incomplete", "Malformed CalDAV response entry");
+    if (!isRecord(item)) throw incompleteDav("Malformed CalDAV response entry");
+    const hasPropstat = Object.hasOwn(item, "propstat");
+    const hasStatus = Object.hasOwn(item, "status");
+    if ((!hasPropstat && !hasStatus) || !Object.hasOwn(item, "href")) {
+      throw incompleteDav("Malformed CalDAV response entry");
     }
-    const href = textOf(item.href)?.trim() || null;
-    const status = textOf(item.status)?.trim() || null;
-    const ok = isOkStatus(item.status);
+    if (hasPropstat && Array.isArray(item.href)) {
+      throw incompleteDav("Malformed href in CalDAV response");
+    }
+    let href: string | null = null;
+    for (const h of Array.isArray(item.href) ? item.href : [item.href]) {
+      const parsedHref = pureTextOf(h)?.trim();
+      if (!parsedHref) throw incompleteDav("Malformed href in CalDAV response");
+      if (href === null) href = parsedHref;
+    }
+    const { ok, status } = parseDavStatus(hasStatus ? item.status : undefined, false);
     const props: Record<string, unknown>[] = [];
     const propstats: DavPropStat[] = [];
-    if (Object.hasOwn(item, "propstat")) {
+    if (hasPropstat) {
       const rawPropstats = Array.isArray(item.propstat) ? item.propstat : [item.propstat];
       for (const ps of rawPropstats) {
-        if (!isRecord(ps)) {
-          throw new HttpError(502, "calendar.outside_incomplete", "Malformed CalDAV propstat entry");
+        if (!isRecord(ps) || !Object.hasOwn(ps, "prop") || !Object.hasOwn(ps, "status")) {
+          throw incompleteDav("Malformed CalDAV propstat entry");
         }
-        const psStatus = textOf(ps.status)?.trim() || null;
-        const psOk = isOkStatus(ps.status);
-        const prop = isRecord(ps.prop) ? ps.prop : null;
+        const { ok: psOk, status: psStatus } = parseDavStatus(ps.status, true);
+        const prop = parseDavProp(ps.prop);
         propstats.push({ ok: psOk, status: psStatus, prop });
         if (ok && psOk && prop) props.push(prop);
       }
@@ -542,7 +586,12 @@ export async function fetchCalDavBusy(
       for (const r of parseMultiStatus(listRes.xml, opts.maxBytes)) {
         if (!r.ok) throw incomplete(`The calendar answered ${r.status ?? "error"}`);
         for (const ps of r.propstats) {
-          if (!ps.ok && (!ps.prop || Object.hasOwn(ps.prop, "resourcetype")))
+          if (
+            !ps.ok &&
+            (!ps.prop ||
+              Object.hasOwn(ps.prop, "resourcetype") ||
+              !Object.hasOwn(ps.prop, "supported-calendar-component-set"))
+          )
             throw incomplete(`Failed to read resourcetype (${ps.status ?? "error"})`);
         }
         let sawResourceType = false;
