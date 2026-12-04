@@ -1,6 +1,12 @@
-// How a message's text is read: blocks, inline marks, links that open only when safe, and mentions.
+// How a message's text is read: blocks, fence languages, GFM tables and task lists, inline marks,
+// links that open only when safe, mentions, and preserved #channel / [[wiki]] tokens.
 import { describe, expect, test } from "bun:test";
-import { blocksOf, inlineOf } from "./body.tsx";
+import { render, within } from "@testing-library/react";
+import { createElement } from "react";
+import { blocksOf, inlineOf, isSafeHref, type MentionLookup, MessageBody } from "./body.tsx";
+
+const mention: MentionLookup = (handle) =>
+  handle === "scout" ? { name: "Scout", kind: "agent" } : undefined;
 
 describe("a message's text", () => {
   test("splits into paragraphs, quotes, lists and fenced code", () => {
@@ -13,8 +19,59 @@ describe("a message's text", () => {
     ]);
   });
 
+  test("preserves fence language tags and supports tilde fences", () => {
+    expect(blocksOf("```ts\nconst n = 1;\n```\n\n~~~diff\n-old\n+new\n~~~")).toEqual([
+      { kind: "code", lang: "ts", text: "const n = 1;" },
+      { kind: "code", lang: "diff", text: "-old\n+new" },
+    ]);
+  });
+
   test("an unclosed fence runs to the end, and nothing inside it is read", () => {
     expect(blocksOf("```\n**not bold**")).toEqual([{ kind: "code", text: "**not bold**" }]);
+    expect(blocksOf("```python\nprint('hi')")).toEqual([
+      { kind: "code", lang: "python", text: "print('hi')" },
+    ]);
+  });
+
+  test("parses GFM pipe tables with alignments, escaped pipes and inline code pipes", () => {
+    const md = [
+      "| Service | Status | Ratio |",
+      "|:--------|:------:|------:|",
+      "| `a | b` | OK | 99\\% |",
+      "| API \\| v2 | Ready | 100% |",
+    ].join("\n");
+    expect(blocksOf(md)).toEqual([
+      {
+        kind: "table",
+        headers: ["Service", "Status", "Ratio"],
+        alignments: ["left", "center", "right"],
+        rows: [
+          ["`a | b`", "OK", "99\\%"],
+          ["API | v2", "Ready", "100%"],
+        ],
+      },
+    ]);
+  });
+
+  test("does not turn lines with pipes into a table without a valid delimiter row", () => {
+    expect(blocksOf("a | b\nnot a delimiter")).toEqual([
+      { kind: "paragraph", lines: ["a | b", "not a delimiter"] },
+    ]);
+  });
+
+  test("parses GFM task lists separately from regular bullet lists", () => {
+    const md = "- plain\n- [ ] open task\n- [x] done task\n* [X] uppercase done";
+    expect(blocksOf(md)).toEqual([
+      { kind: "list", ordered: false, items: ["plain"] },
+      {
+        kind: "taskList",
+        items: [
+          { checked: false, text: "open task" },
+          { checked: true, text: "done task" },
+          { checked: true, text: "uppercase done" },
+        ],
+      },
+    ]);
   });
 
   test("nested marks end where they should, however many there are", () => {
@@ -54,5 +111,65 @@ describe("a message's text", () => {
       },
       { kind: "text", text: "." },
     ]);
+  });
+
+  test("URL allowlist permits only http, https and mailto and rejects XSS schemes", () => {
+    expect(isSafeHref("https://vanr.test/docs")).toBe(true);
+    expect(isSafeHref("http://localhost:3000")).toBe(true);
+    expect(isSafeHref("mailto:ana@vanr.test")).toBe(true);
+    expect(isSafeHref("javascript:alert(1)")).toBe(false);
+    expect(isSafeHref("JAVASCRIPT:alert(1)")).toBe(false);
+    expect(isSafeHref("data:text/html,<script>alert(1)</script>")).toBe(false);
+    expect(isSafeHref("vbscript:msgbox(1)")).toBe(false);
+    expect(isSafeHref("file:///etc/passwd")).toBe(false);
+    expect(isSafeHref("java\nscript:alert(1)")).toBe(false);
+    expect(isSafeHref("//evil.example/x")).toBe(false);
+  });
+
+  test("renders tables, task lists, mentions, #channel, [[wiki]] and never injects raw HTML", () => {
+    const text = [
+      "Check #general with @scout and [[Kiln Runbook]] plus <img src=x onerror=alert(1)>.",
+      "",
+      "| Owner | Note | Link |",
+      "|:------|:----:|-----:|",
+      "| @scout | #general [[Kiln Runbook]] | [evil](javascript:alert(1)) |",
+      "| Ana | <script>alert(1)</script> | [safe](https://vanr.test/ok) |",
+      "",
+      "- [ ] Review [[Kiln Runbook]] in #general",
+      "- [x] Ping @scout",
+    ].join("\n");
+    const { container } = render(createElement(MessageBody, { text, mention }));
+
+    // Zero raw HTML elements injected.
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+
+    // Only the safe link became an anchor; javascript: became plain text.
+    const links = [...container.querySelectorAll("a")];
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute("href")).toBe("https://vanr.test/ok");
+    expect(container.textContent).toContain("evil");
+
+    // Table rendered as real semantic table with alignments and mentions/wiki/channel intact.
+    const table = within(container).getByRole("table");
+    expect(within(table).getByRole("columnheader", { name: "Owner" }).getAttribute("data-align")).toBe(
+      "left",
+    );
+    expect(within(table).getByRole("columnheader", { name: "Note" }).getAttribute("data-align")).toBe(
+      "center",
+    );
+    expect(within(table).getByRole("columnheader", { name: "Link" }).getAttribute("data-align")).toBe(
+      "right",
+    );
+    expect(table.textContent).toContain("#general");
+    expect(table.textContent).toContain("[[Kiln Runbook]]");
+    expect(table.querySelector(".chat-mention")?.textContent).toBe("@scout");
+
+    // Task list rendered with accessible read-only checkboxes.
+    const boxes = within(container).getAllByRole("checkbox");
+    expect(boxes).toHaveLength(2);
+    expect((boxes[0] as HTMLInputElement).checked).toBe(false);
+    expect((boxes[1] as HTMLInputElement).checked).toBe(true);
+    expect(container.querySelectorAll(".chat-mention")).toHaveLength(3);
   });
 });

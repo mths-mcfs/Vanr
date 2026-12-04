@@ -38,24 +38,68 @@ export function useTicker(on: boolean, ms: number): number {
   return on ? now : clock.now();
 }
 
+type ScrollOwner = {
+  toEnd: () => void;
+  sync: () => void;
+  setPrepending: (active: boolean) => void;
+};
+
+const scrollOwners = new WeakMap<HTMLElement, ScrollOwner>();
+
+/** Moves a conversation scroller to its end through its single scroll owner, keeping its baseline current. */
+export function scrollToEnd(box: HTMLElement | null): void {
+  if (box === null) return;
+  const owner = scrollOwners.get(box);
+  if (owner !== undefined) owner.toEnd();
+  else box.scrollTop = box.scrollHeight;
+}
+
+/** Records the scroller's current offset after an explicit jump (New line, recap focus, or prepend). */
+export function syncScrollOwner(box: HTMLElement | null): void {
+  if (box === null) return;
+  scrollOwners.get(box)?.sync();
+}
+
+/** Tells the scroll owner while older messages are prepending so resize follow never yanks to the bottom. */
+export function setScrollPrepending(box: HTMLElement | null, active: boolean): void {
+  if (box === null) return;
+  scrollOwners.get(box)?.setPrepending(active);
+}
+
 /**
- * Keeps a person who is at the end of a history there: as an answer streams, and as what stands around the
- * history takes room or gives it back. Scrolling up leaves the end, and so does opening something in the
- * history that doesn't fit: it stays where it was pressed. Scrolling back down follows again. `loaded` is
- * whether the messages are drawn now: what stands in their place (loading, an error) says nothing of where
- * the person is.
+ * Keeps a person who is at the end of a history there: as an answer streams, as async blocks reflow,
+ * and as what stands around the history takes room or gives it back. Scrolling up leaves the end, and
+ * so does opening something in the history that doesn't fit: it stays where it was pressed. Scrolling
+ * back down follows again. `loaded` is whether the messages are drawn now: what stands in their place
+ * (loading, an error) says nothing of where the person is.
  */
 export function useFollowEnd(loaded: boolean) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
   const lastTop = useRef(0);
+  const prepending = useRef(false);
   useEffect(() => {
     const [box, inner] = [scroller.current, content.current];
     if (!loaded || box === null || inner === null) return;
     const below = () => box.scrollHeight - box.scrollTop - box.clientHeight;
+    const sync = () => {
+      lastTop.current = box.scrollTop;
+    };
+    const toEnd = () => {
+      if (prepending.current) return;
+      box.scrollTop = box.scrollHeight;
+      lastTop.current = box.scrollTop;
+    };
+    const setPrepending = (active: boolean) => {
+      prepending.current = active;
+      if (active) atEnd.current = false;
+    };
+    sync();
+    const owner: ScrollOwner = { toEnd, sync, setPrepending };
+    scrollOwners.set(box, owner);
     const follow = new ResizeObserver(() => {
-      if (atEnd.current) box.scrollTop = box.scrollHeight;
+      if (atEnd.current && !prepending.current) toEnd();
     });
     follow.observe(box);
     follow.observe(inner);
@@ -67,19 +111,31 @@ export function useFollowEnd(loaded: boolean) {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         if (below() <= 1) atEnd.current = true;
+        sync();
       });
     };
+    const onWheel = (event: WheelEvent) => {
+      // Scrolling up with the wheel leaves the end before a concurrent streaming chunk or reflow lands.
+      if (event.deltaY < 0 && box.scrollHeight > box.clientHeight) atEnd.current = false;
+    };
     box.addEventListener("click", onClick);
+    box.addEventListener("wheel", onWheel, { passive: true });
     return () => {
       cancelAnimationFrame(frame);
       follow.disconnect();
       box.removeEventListener("click", onClick);
+      box.removeEventListener("wheel", onWheel);
+      if (scrollOwners.get(box) === owner) scrollOwners.delete(box);
     };
   }, [loaded]);
   const onScroll = useCallback(
     (event: UIEvent<HTMLElement>) => {
       if (!loaded) return;
       const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+      if (prepending.current) {
+        lastTop.current = scrollTop;
+        return;
+      }
       // Only going up leaves the end: something new below, not followed yet, does not.
       if (scrollHeight - scrollTop - clientHeight < NEAR_END_PX) atEnd.current = true;
       else if (scrollTop < lastTop.current) atEnd.current = false;

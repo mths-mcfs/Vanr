@@ -10,6 +10,7 @@ import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, us
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
+import { scrollToEnd, setScrollPrepending, syncScrollOwner } from "./hooks.ts";
 
 /** Two messages of one author closer than this read as one. */
 const RUN_OF_MESSAGES_MS = 5 * 60_000;
@@ -128,16 +129,77 @@ export function MessageLog({
     if (top !== startMargin) setStartMargin(top);
   });
 
-  const toEnd = () => {
-    const element = scroller.current;
-    if (element !== null) element.scrollTop = element.scrollHeight;
-  };
+  const toEnd = () => scrollToEnd(scroller.current);
   /** Brings a row on screen: by index in the virtual list, by its element otherwise. */
   const bring = (index: number, align: "start" | "center") => {
     if (virtual) list.current?.scrollToIndex(index, { align });
     else
       log.current?.querySelector(`[data-row="${rows[index]?.key ?? ""}"]`)?.scrollIntoView({ block: align });
+    syncScrollOwner(scroller.current);
   };
+
+  // Detect an older-page prepend even if the parent cleared `prepending` on `loadingOlder` before rows landed.
+  const firstId = messages[0]?.id;
+  const tailId = messages.at(-1)?.id;
+  const prependAnchor = useRef<{
+    firstId: string | undefined;
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  const lastMetrics = useRef<{
+    firstId: string | undefined;
+    tailId: string | undefined;
+    count: number;
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  const prepended =
+    lastMetrics.current !== null &&
+    firstId !== undefined &&
+    lastMetrics.current.firstId !== undefined &&
+    firstId !== lastMetrics.current.firstId &&
+    tailId !== undefined &&
+    tailId === lastMetrics.current.tailId &&
+    messages.length > lastMetrics.current.count;
+  const shifting = prepending.current || prepended;
+  useLayoutEffect(() => {
+    const box = scroller.current;
+    if (shifting) {
+      setScrollPrepending(box, true);
+      const anchor =
+        prependAnchor.current ??
+        (prepended && lastMetrics.current !== null
+          ? {
+              firstId: lastMetrics.current.firstId,
+              scrollHeight: lastMetrics.current.scrollHeight,
+              scrollTop: lastMetrics.current.scrollTop,
+            }
+          : null);
+      if (anchor === null && box !== null) {
+        prependAnchor.current = { firstId, scrollHeight: box.scrollHeight, scrollTop: box.scrollTop };
+      } else if (anchor !== null && firstId !== anchor.firstId) {
+        if (!virtual && box !== null) {
+          const delta = box.scrollHeight - anchor.scrollHeight;
+          if (delta > 0) box.scrollTop = anchor.scrollTop + delta;
+        }
+        syncScrollOwner(box);
+        prependAnchor.current = null;
+        setScrollPrepending(box, false);
+      }
+    } else {
+      prependAnchor.current = null;
+      setScrollPrepending(box, false);
+    }
+    if (box !== null) {
+      lastMetrics.current = {
+        firstId,
+        tailId,
+        count: messages.length,
+        scrollHeight: box.scrollHeight,
+        scrollTop: box.scrollTop,
+      };
+    }
+  });
 
   // The first place: the "New" line near the top of the screen, else the end.
   const placed = useRef(false);
@@ -159,6 +221,7 @@ export function MessageLog({
     lastId.current = last.id;
     const mine = last.author.type === "person" && last.author.id === me.userId;
     if (atEnd.current || mine) {
+      if (mine) setScrollPrepending(scroller.current, false);
       atEnd.current = true;
       toEnd();
     } else setUnseen((count) => count + 1);
@@ -209,11 +272,11 @@ export function MessageLog({
           ref={list}
           scrollRef={scroller}
           startMargin={startMargin}
-          shift={prepending.current}
+          shift={shifting}
           bufferSize={BUFFER_PX}
-          // A message measured taller (an image, a card) must not leave the person short of the end.
+          // A message measured taller (an image, a card, a code block) must not leave the person short of the end.
           onResize={() => {
-            if (atEnd.current) toEnd();
+            if (atEnd.current && !shifting) toEnd();
           }}
         >
           {drawn}
@@ -226,6 +289,7 @@ export function MessageLog({
           type="button"
           className="chat-unseen"
           onClick={() => {
+            setScrollPrepending(scroller.current, false);
             atEnd.current = true;
             setUnseen(0);
             toEnd();

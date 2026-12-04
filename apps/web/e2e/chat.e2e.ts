@@ -407,4 +407,197 @@ test.describe("chat", () => {
     // One run took both: Kiln answers, and the member reads it.
     await expect.poll(agentPostsSeen, { timeout: 30_000 }).toBeGreaterThan(1);
   });
+
+  test("editorial chat renders highlighted code, copy button, GFM tables/diffs with contrast across themes and accents, and preserves scroll on prepend and streaming", async ({
+    page,
+    context,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const owner = await seedUser({ workspace: "Editorial Chat Journey" });
+    const member = await seedUser({ joins: { by: owner } });
+    const api = await apiAs(owner);
+    const other = await apiAs(member);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const { general } = await channelsOf(api, owner);
+    const agent = await agentIn(api, owner, "Kiln", [general]);
+
+    // Seed 105 messages so the channel has an older page (> PAGE = 100) to prepend.
+    const batch = async (from: number, to: number) => {
+      for (let i = from; i <= to; i++) {
+        const res = await api.post(`${base}/channels/${general}/messages`, {
+          data: { body: `History entry #${i}`, clientId: `hist-${i}` },
+        });
+        expect(res.ok()).toBe(true);
+      }
+    };
+    await batch(1, 105);
+
+    const editorialBody = [
+      "Review #general and [[Kiln Spec]] with [guide](https://vanr.test/kiln) and [blocked](javascript:alert(1)).",
+      "",
+      "```ts",
+      "const kilnTemp: number = 1220;",
+      "export function targetZone(name: string) {",
+      '  return name + ":" + kilnTemp;',
+      "}",
+      "```",
+      "",
+      "```diff",
+      "--- a/kiln.ts",
+      "+++ b/kiln.ts",
+      "@@ -1,2 +1,2 @@",
+      "-const kilnTemp = 1180;",
+      "+const kilnTemp = 1220;",
+      "```",
+      "",
+      "| Zone | Target |",
+      "|:-----|-------:|",
+      "| Upper | 1220 |",
+      "| Lower | 1180 |",
+      "",
+      "- [ ] Check pyrometer",
+      "- [x] Seal damper",
+    ].join("\n");
+
+    const posted = await api.post(`${base}/channels/${general}/messages`, {
+      data: { body: editorialBody, clientId: "editorial-msg" },
+    });
+    expect(posted.ok()).toBe(true);
+
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
+
+    const log = page.getByRole("log", { name: t("chat", "history.label") });
+    const tsBlock = log.locator('.chat-code[data-lang="typescript"]');
+    await expect(tsBlock).toBeVisible();
+    await expect(tsBlock).toHaveAttribute("data-highlighted", "true", { timeout: 15_000 });
+    expect(await tsBlock.locator(".chat-code__token").count()).toBeGreaterThan(4);
+
+    // Copy button copies the raw TypeScript snippet and shows localized copied feedback.
+    const copyBtn = tsBlock.getByRole("button", { name: t("chat", "code.copyLabel") });
+    await copyBtn.click();
+    await expect(tsBlock.getByRole("button", { name: t("chat", "code.copiedLabel") })).toHaveAttribute(
+      "data-copied",
+      "true",
+    );
+    const clip = await page.evaluate(() => navigator.clipboard.readText());
+    expect(clip).toContain("const kilnTemp: number = 1220;");
+
+    // GFM table, task list, and URL allowlist render cleanly.
+    const table = log.getByRole("table");
+    await expect(table).toBeVisible();
+    await expect(table.getByRole("cell", { name: "Upper" })).toBeVisible();
+    const checks = log.getByRole("checkbox");
+    await expect(checks).toHaveCount(2);
+    await expect(checks.nth(0)).not.toBeChecked();
+    await expect(checks.nth(1)).toBeChecked();
+    await expect(log.locator('a[href^="javascript:"]')).toHaveCount(0);
+    await expect(log.locator('a[href="https://vanr.test/kiln"]')).toHaveCount(1);
+
+    // Diff & highlighted code contrast >= 4.5:1 across light/dark and all 4 accents with data-grain="off".
+    const lowestContrast = (elements: Element[]) => {
+      const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
+      const lum = (color: string) => {
+        const [r = 0, g = 0, b = 0] = channels(color).map((each) => {
+          const part = each / 255;
+          return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      return Math.min(
+        ...elements.map((element) => {
+          let box: Element | null = element;
+          while (box !== null && channels(getComputedStyle(box).backgroundColor)[3] === 0) {
+            box = box.parentElement;
+          }
+          const fg = lum(getComputedStyle(element).color);
+          const bg = lum(getComputedStyle(box ?? document.body).backgroundColor);
+          return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+        }),
+      );
+    };
+
+    const selectors = [
+      '.chat-diff__line[data-diff="add"]',
+      '.chat-diff__line[data-diff="del"]',
+      '.chat-diff__line[data-diff="hunk"]',
+      '.chat-diff__line[data-diff="meta"]',
+      '.chat-code[data-lang="typescript"] .chat-code__token',
+      ".chat-table th",
+      ".chat-table td",
+    ];
+    for (const theme of ["light", "dark"] as const) {
+      for (const accent of ["", "violet", "amber", "sage"] as const) {
+        await page.evaluate(
+          ({ th, ac }) => {
+            const root = document.documentElement;
+            root.setAttribute("data-theme", th);
+            root.setAttribute("data-grain", "off");
+            if (ac === "") root.removeAttribute("data-accent");
+            else root.setAttribute("data-accent", ac);
+          },
+          { th: theme, ac: accent },
+        );
+        for (const selector of selectors) {
+          const ratio = await log.locator(selector).evaluateAll(lowestContrast);
+          expect(ratio, `${theme}/${accent || "default"} ${selector}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+
+    // Scroll preservation on older-page prepend: scroll to top, record anchor row, click "Show earlier messages".
+    const scroller = page.locator(".chat__scroll");
+    await scroller.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    const olderButton = page.getByRole("button", { name: t("chat", "history.older") });
+    await expect(olderButton).toBeVisible();
+    const anchor = log.getByRole("article").filter({ hasText: "History entry #7" }).first();
+    await expect(anchor).toBeVisible();
+    const anchorBeforeY = (await anchor.boundingBox())?.y ?? 0;
+
+    await olderButton.click();
+    // Wait until older messages load (the button disappears once all 105 are loaded) and scrollTop shifts down.
+    await expect(olderButton).toHaveCount(0, { timeout: 15_000 });
+    const afterPrepend = await scroller.evaluate((el) => ({
+      top: el.scrollTop,
+      max: el.scrollHeight - el.clientHeight,
+    }));
+    // Must not reset to 0 and must not yank to the bottom!
+    expect(afterPrepend.top).toBeGreaterThan(50);
+    expect(afterPrepend.max - afterPrepend.top).toBeGreaterThan(200);
+    const anchorAfterY = (await anchor.boundingBox())?.y ?? 0;
+    expect(Math.abs(anchorAfterY - anchorBeforeY)).toBeLessThan(80);
+
+    // Scroll preservation while another person triggers a streaming agent run: stay scrolled up.
+    const readingTop = await scroller.evaluate((el) => {
+      el.scrollTop = 180;
+      return el.scrollTop;
+    });
+    const triggered = await other.post(`${base}/channels/${general}/messages`, {
+      data: {
+        body: `@${agent.handle} [[slow:800]] stream a long kiln update`,
+        clientId: `stream-${Date.now()}`,
+      },
+    });
+    expect(triggered.ok()).toBe(true);
+    // Unseen pill shows up because the person is scrolled up; scrollTop stays preserved through streaming!
+    const unseen = log.locator(".chat-unseen");
+    await expect(unseen).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) })).toBeAttached({
+      timeout: 20_000,
+    });
+    const topDuringStream = await scroller.evaluate((el) => el.scrollTop);
+    expect(Math.abs(topDuringStream - readingTop)).toBeLessThan(40);
+
+    // Clicking the unseen pill returns to the bottom and stays anchored at the end.
+    await unseen.click();
+    await expect(unseen).toHaveCount(0);
+    const atBottom = await scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+    expect(atBottom).toBeLessThan(48);
+  });
 });

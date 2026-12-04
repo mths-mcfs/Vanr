@@ -35,7 +35,7 @@ import {
   Trash2,
   TriangleAlert,
 } from "lucide-react";
-import { type KeyboardEvent, memo, useState } from "react";
+import { type KeyboardEvent, memo, useMemo, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
@@ -657,6 +657,18 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
   const failed = message.local === "failed";
   const deleted = message.deletedAt != null;
   const [editing, setEditing] = useState(false);
+  const codeLabels = useMemo(
+    () => ({
+      copy: t("code.copy"),
+      copied: t("code.copied"),
+      copyFailed: t("code.copyFailed"),
+      copyLabel: t("code.copyLabel"),
+      copiedLabel: t("code.copiedLabel"),
+      plain: t("code.plain"),
+      diff: t("code.diff"),
+    }),
+    [t],
+  );
 
   return (
     <article
@@ -712,7 +724,7 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
               </blockquote>
             )}
             {(templated ?? message.body) !== "" && (
-              <MessageBody text={templated ?? message.body} mention={mention} />
+              <MessageBody text={templated ?? message.body} mention={mention} codeLabels={codeLabels} />
             )}
             <Files message={message} />
             {meta.canceled === true && <p className="chat-note">{t("post.stopped")}</p>}
