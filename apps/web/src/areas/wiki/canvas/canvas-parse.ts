@@ -208,6 +208,35 @@ function matchAttachment(
     : { status: "none" };
 }
 
+function matchQualifiedWikiPage(
+  withoutExt: string,
+  pages: readonly WikiPageSummary[],
+): WikiPageSummary | undefined {
+  const slash = withoutExt.lastIndexOf("/");
+  const folder = withoutExt.slice(0, slash).toLowerCase();
+  const leaf = withoutExt.slice(slash + 1).toLowerCase();
+  const full = withoutExt.toLowerCase();
+  const norm = (f: string) =>
+    f
+      .replace(/\\/g, "/")
+      .split("/")
+      .filter((p) => p !== "" && p !== ".")
+      .join("/")
+      .toLowerCase();
+  const sameFolder = pages.filter((page) => norm(page.folder) === folder);
+  const byPriority = (a: WikiPageSummary, b: WikiPageSummary) =>
+    Number(a.restricted) - Number(b.restricted) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+  for (const ok of [
+    (p: WikiPageSummary) => p.title.toLowerCase() === leaf,
+    (p: WikiPageSummary) => p.altTitles.some((alt) => alt.toLowerCase() === leaf),
+    (p: WikiPageSummary) => p.slug.toLowerCase() === leaf || p.slug.toLowerCase() === full,
+  ]) {
+    const hit = sameFolder.filter(ok).sort(byPriority)[0];
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
 /**
  * Resolves a JSON Canvas `file` node strictly against viewer-accessible workspace resources.
  * Missing or inaccessible targets resolve to `{ status: "unavailable" }` without leaking titles.
@@ -221,8 +250,11 @@ export function resolveCanvasFileNode(
 
   // 1. Check accessible wiki pages (for .md files or extensionless Obsidian note refs).
   const isMarkdownRef = /\.md$/i.test(normalized) || !normalized.split("/").pop()?.includes(".");
-  if (isMarkdownRef) {
-    const withoutExt = normalized.replace(/\.md$/i, "");
+  const withoutExt = isMarkdownRef ? normalized.replace(/\.md$/i, "") : null;
+  if (withoutExt?.includes("/")) {
+    const page = matchQualifiedWikiPage(withoutExt, resources.pages);
+    if (page !== undefined) return { status: "wiki", slug: page.slug, title: page.title };
+  } else if (withoutExt !== null) {
     const candidates = resources.pages.map((page) => ({
       slug: page.slug,
       title: page.title,
@@ -298,7 +330,7 @@ export function missingCanvasAttachmentFileIds(
   return missing;
 }
 
-/** Parses and validates raw JSON Canvas 1.0 text, ordering groups beneath cards and dropping dangling edges. */
+/** Parses and validates raw JSON Canvas 1.0 text, preserving node array order and dropping dangling edges. */
 export function parseCanvas(raw: string): CanvasParseResult {
   let json: unknown;
   try {
@@ -311,7 +343,7 @@ export function parseCanvas(raw: string): CanvasParseResult {
     return { ok: false, error: "invalid_schema" };
   }
 
-  // Deduplicate node IDs (first wins) and place group nodes behind content nodes.
+  // Deduplicate node IDs (first wins) while preserving JSON Canvas 1.0 input array stacking order.
   const seen = new Set<string>();
   const uniqueNodes: CanvasNode[] = [];
   for (const node of parsed.data.nodes) {
@@ -319,16 +351,12 @@ export function parseCanvas(raw: string): CanvasParseResult {
     seen.add(node.id);
     uniqueNodes.push(node);
   }
-  const orderedNodes = [
-    ...uniqueNodes.filter((node) => node.type === "group"),
-    ...uniqueNodes.filter((node) => node.type !== "group"),
-  ];
 
   // Drop edges referencing missing nodes.
   const validEdges = parsed.data.edges.filter((edge) => seen.has(edge.fromNode) && seen.has(edge.toNode));
 
   return {
     ok: true,
-    canvas: { nodes: orderedNodes, edges: validEdges },
+    canvas: { nodes: uniqueNodes, edges: validEdges },
   };
 }

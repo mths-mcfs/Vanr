@@ -135,7 +135,7 @@ describe("GraphCanvas layout and edge styling", () => {
     expect(b?.style).toEqual({ width: 248, height: 112 });
   });
 
-  test("layoutPreserved keeps exact saved coordinates and puts groups beneath cards", () => {
+  test("layoutPreserved keeps exact saved coordinates and honors array-order or explicit zIndex", () => {
     const laid = layoutPreserved([
       {
         id: "g1",
@@ -145,13 +145,22 @@ describe("GraphCanvas layout and edge styling", () => {
         data: { title: "Group", isGroup: true },
       },
       { id: "n1", position: { x: 125, y: 88 }, width: 220, height: 140, data: { title: "Card" } },
+      {
+        id: "g2",
+        position: { x: 0, y: 0 },
+        width: 200,
+        height: 100,
+        zIndex: 5,
+        data: { title: "Top", isGroup: true },
+      },
     ]);
     expect(laid[0]?.position).toEqual({ x: -40, y: 12 });
     expect(laid[0]?.style).toEqual({ width: 500, height: 320 });
     expect(laid[0]?.zIndex).toBe(0);
     expect(laid[1]?.position).toEqual({ x: 125, y: 88 });
     expect(laid[1]?.style).toEqual({ width: 220, height: 140 });
-    expect(laid[1]?.zIndex).toBe(10);
+    expect(laid[1]?.zIndex).toBe(1);
+    expect(laid[2]?.zIndex).toBe(5);
   });
 
   test("buildFlowEdges uses #193 CSS custom property strokes and never animates edges", () => {
@@ -295,13 +304,16 @@ describe("buildAssignmentGraph", () => {
       "command:cmd_pending",
     ]);
 
-    // Real fixes edge: item_2 fixes item_1
+    // Real fixes edge: item_2 fixes item_1 AND retains its milestone edge independently.
     const fixEdge = graph.edges.find((e) => e.source === "item:item_2" && e.target === "item:item_1");
     expect(fixEdge?.label).toBe("fixes");
     expect(fixEdge?.dashed).toBe(true);
+    expect(graph.edges.some((e) => e.source === "milestone:0" && e.target === "item:item_2")).toBe(true);
 
-    // Real milestone grouping: assignment -> milestone:0 -> item_1 (not invented item_1 -> item_3!)
+    // Real milestone grouping: assignment -> milestone:0 -> item_1 (not invented item_1 -> item_3!),
+    // and item_3 (neither milestone nor fix) connects from assignment root.
     expect(graph.edges.some((e) => e.source === "milestone:0" && e.target === "item:item_1")).toBe(true);
+    expect(graph.edges.some((e) => e.source === "assignment:asg_1" && e.target === "item:item_3")).toBe(true);
     expect(graph.edges.some((e) => e.source === "item:item_1" && e.target === "item:item_3")).toBe(false);
 
     // Strict #193 amber rail: ONLY blocked_on_you item, pending decision, and pending command
@@ -482,7 +494,7 @@ describe("buildDebateGraph", () => {
       waitingUserIds: ["usr_ana"],
     };
 
-    const graph = buildDebateGraph(debate, {
+    const labels: Parameters<typeof buildDebateGraph>[1] = {
       question: "Question",
       participant: "Participant",
       roundName: (r) => (r === 0 ? "Opening" : `Round ${r}`),
@@ -505,7 +517,8 @@ describe("buildDebateGraph", () => {
       issue: "Issue",
       majorityLabel: "Majority",
       majorityText: () => "No votes",
-    });
+    };
+    const graph = buildDebateGraph(debate, labels);
 
     // Blind agent participant MUST NOT leak agentId ("agt_scout") or real name ("Scout")!
     const blindParticipant = graph.nodes.find((n) => n.id === "participant:letter:A");
@@ -529,6 +542,63 @@ describe("buildDebateGraph", () => {
         (e) => e.source === "post:post_a1" && e.target === "post:post_a0" && e.label === "reply",
       ),
     ).toBe(true);
+
+    // S6: visible comment replies & chains targeting plotted posts preserve blind anonymity.
+    const base = debate.posts[0];
+    if (base === undefined) throw new Error("expected first post");
+    const c1 = {
+      ...base,
+      id: "post_c1",
+      kind: "comment" as const,
+      author: null,
+      pseudonym: "B",
+      claimData: null,
+      replyTo: "post_a0",
+      body: "c1",
+    };
+    const c2 = {
+      ...c1,
+      id: "post_c2",
+      author: { type: "person" as const, id: "usr_ana" },
+      pseudonym: null,
+      replyTo: "post_c1",
+      body: "c2",
+    };
+    const replyGraph = buildDebateGraph({ ...debate, posts: [...debate.posts, c1, c2] }, labels);
+    const blindReply = replyGraph.nodes.find((n) => n.id === "post:post_c1");
+    expect([blindReply?.data.title, blindReply?.data.agent, blindReply?.data.letter]).toEqual([
+      "Participant B",
+      undefined,
+      "B",
+    ]);
+    const replyPairs = replyGraph.edges.map((e) => `${e.source}->${e.target}`);
+    expect(replyPairs).toContain("post:post_c1->post:post_a0");
+    expect(replyPairs).toContain("post:post_c2->post:post_c1");
+
+    // S5: early-concluded debate with zero recorded rounds renders synthesis/outcome and pending verdict.
+    const earlyGraph = buildDebateGraph(
+      {
+        ...debate,
+        status: "done",
+        posts: [],
+        track: { roundLimit: [], synthesis: null },
+        synthesis: {
+          format: "decision",
+          revision: 1,
+          structured: { decision: "Keep HNSW", summary: "Closed early." },
+        },
+      },
+      labels,
+    );
+    const outcome = earlyGraph.nodes.find((n) => n.id === "outcome:deb_1");
+    expect([outcome?.data.title, outcome?.data.badge, outcome?.data.awaitingDecision]).toEqual([
+      "Keep HNSW",
+      "Pending verdict",
+      true,
+    ]);
+    const earlyPairs = earlyGraph.edges.map((e) => `${e.source}->${e.target}`);
+    expect(earlyPairs).toContain("seat:agent:agt_scout->outcome:deb_1");
+    expect(earlyPairs).toContain("seat:person:usr_ana->outcome:deb_1");
   });
 });
 
@@ -693,5 +763,38 @@ describe("List/Graph screen toggles", () => {
     held.release();
     // Webhook stayed mounted, so the one-time secret dialog still appears and is never lost!
     expect(await screen.findByRole("dialog", { name: "The webhook's secret" })).toBeDefined();
+  });
+
+  test("assignment preserves unsaved Settings input across List <-> Graph toggles and supports keyboard node inspection", async () => {
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/assignments/asg_paper",
+      signedInAs: "usr_ana",
+    });
+    await screen.findByRole("heading", { level: 1, name: "Restock the paper room" });
+    await app.user.click(screen.getByRole("tab", { name: "Settings" }));
+    const minutes = await screen.findByRole("textbox", { name: /Minutes/i });
+    await app.user.clear(minutes);
+    await app.user.type(minutes, "45");
+
+    const mode = screen.getByRole("group", { name: "View mode" });
+    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    const graphRegion = await screen.findByRole("region", { name: "Assignment graph" });
+
+    // S3: focusing a node and pressing Enter or Space opens the inspector.
+    const node = graphRegion.querySelector<HTMLElement>(".react-flow__node[data-id]");
+    expect(node).not.toBeNull();
+    node?.focus();
+    await app.user.keyboard("{Enter}");
+    expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Selected node" })).toBeNull());
+    node?.focus();
+    await app.user.keyboard(" ");
+    expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
+
+    // S2: switching back to List keeps the unsaved Settings minutes value intact.
+    await app.user.click(within(mode).getByRole("button", { name: "List" }));
+    const after = await screen.findByRole("textbox", { name: /Minutes/i });
+    expect((after as HTMLInputElement).value).toBe("45");
   });
 });

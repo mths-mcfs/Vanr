@@ -89,13 +89,14 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
         </div>
         <p className="page__muted">{assignment.data.goal}</p>
       </header>
-      {view === "list" ? (
-        <AssignmentPanel workspaceId={workspaceId} assignmentId={assignmentId} />
-      ) : (
+      {view === "graph" && (
         <Suspense fallback={<PartLoading />}>
           <AssignmentGraph workspaceId={workspaceId} assignment={assignment.data} />
         </Suspense>
       )}
+      <div className="work-assignment__list" hidden={view !== "list"}>
+        <AssignmentPanel workspaceId={workspaceId} assignmentId={assignmentId} />
+      </div>
     </div>
   );
 }

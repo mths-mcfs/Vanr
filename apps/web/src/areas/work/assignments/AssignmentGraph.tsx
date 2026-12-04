@@ -139,7 +139,11 @@ export function buildAssignmentGraph(input: {
       },
     });
 
-    if (item.fixes !== null && itemIds.has(item.fixes)) {
+    const hasValidFix = item.fixes !== null && itemIds.has(item.fixes);
+    const ms = item.milestone?.trim() ?? "";
+    const milestoneId = ms !== "" ? milestoneIds.get(ms) : undefined;
+
+    if (hasValidFix && item.fixes !== null) {
       edges.push({
         id: `edge:fix:${item.id}->${item.fixes}`,
         source: nodeId,
@@ -148,12 +152,18 @@ export function buildAssignmentGraph(input: {
         tone: "warning",
         dashed: true,
       });
-    } else {
-      const ms = item.milestone?.trim() ?? "";
-      const parentId = ms !== "" ? (milestoneIds.get(ms) ?? rootId) : rootId;
+    }
+    if (milestoneId !== undefined) {
       edges.push({
-        id: `edge:${parentId}->${nodeId}`,
-        source: parentId,
+        id: `edge:${milestoneId}->${nodeId}`,
+        source: milestoneId,
+        target: nodeId,
+        tone: waiting ? "decision" : "neutral",
+      });
+    } else if (!hasValidFix) {
+      edges.push({
+        id: `edge:${rootId}->${nodeId}`,
+        source: rootId,
         target: nodeId,
         tone: waiting ? "decision" : "neutral",
       });

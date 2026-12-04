@@ -169,14 +169,15 @@ export function layoutWithDagre(
       targetPosition,
       style: { width, height },
       ...(node.zIndex !== undefined && { zIndex: node.zIndex }),
+      ...(node.data.title !== "" && { ariaLabel: node.data.title }),
       data: node.data,
     };
   });
 }
 
-/** Preserves exact saved x/y/width/height coordinates (used by JSON Canvas 1.0 .canvas previews). */
+/** Preserves exact saved x/y/width/height coordinates and array-order zIndex (used by JSON Canvas 1.0). */
 export function layoutPreserved(nodes: readonly GraphNodeInput[]): Node<GraphCardNodeData>[] {
-  return nodes.map((node) => {
+  return nodes.map((node, index) => {
     const isGroup = node.data.isGroup === true;
     const width = node.width ?? DEFAULT_WIDTH;
     const height = node.height ?? DEFAULT_HEIGHT;
@@ -185,7 +186,8 @@ export function layoutPreserved(nodes: readonly GraphNodeInput[]): Node<GraphCar
       type: isGroup ? "vanrGroup" : "vanrCard",
       position: node.position ?? { x: 0, y: 0 },
       style: { width, height },
-      zIndex: node.zIndex ?? (isGroup ? 0 : 10),
+      zIndex: node.zIndex ?? index,
+      ...(node.data.title !== "" && { ariaLabel: node.data.title }),
       data: node.data,
     };
   });
@@ -404,6 +406,22 @@ function GraphCanvasInner({
     setSelectedId(node.id);
   }, []);
 
+  const handleFlowKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") {
+      setSelectedId(null);
+      return;
+    }
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest("button, a, input, textarea, select") !== null) return;
+    const nodeEl = target?.closest<HTMLElement>(".react-flow__node[data-id]") ?? null;
+    const nodeId = nodeEl?.dataset.id;
+    if (nodeId !== undefined && nodeId !== "") {
+      event.preventDefault();
+      setSelectedId(nodeId);
+    }
+  }, []);
+
   if (nodes.length === 0) {
     return <p className="page__muted">{emptyLabel ?? t("graph.empty")}</p>;
   }
@@ -423,8 +441,10 @@ function GraphCanvasInner({
           nodesConnectable={false}
           edgesFocusable={false}
           elementsSelectable
+          elevateNodesOnSelect={layout !== "preserved"}
           proOptions={{ hideAttribution: true }}
           onNodeClick={handleNodeClick}
+          onKeyDown={handleFlowKeyDown}
           onPaneClick={() => setSelectedId(null)}
         >
           <Background variant={BackgroundVariant.Dots} gap={20} size={1} />

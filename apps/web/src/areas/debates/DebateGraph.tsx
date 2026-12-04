@@ -63,6 +63,8 @@ export function buildDebateGraph(
   const finished = isFinished(debate);
   const waitingSet = new Set(debate.status === "open" ? debate.waitingUserIds : []);
 
+  const lastNodePerLane: string[] = [];
+
   if (rounds.length === 0) {
     const rootId = `question:${debate.id}`;
     nodes.push({
@@ -95,8 +97,11 @@ export function buildDebateGraph(
         target: seatId,
         tone: waiting ? "decision" : "neutral",
       });
+      lastNodePerLane.push(seatId);
     }
-    return { nodes, edges };
+    if (lastNodePerLane.length === 0) {
+      lastNodePerLane.push(rootId);
+    }
   }
 
   const byId = new Map(debate.posts.map((post) => [post.id, post]));
@@ -124,7 +129,7 @@ export function buildDebateGraph(
   }
 
   // Ensure any person currently waited on appears even before they post in the current round.
-  for (const userId of waitingSet) {
+  for (const userId of rounds.length > 0 ? waitingSet : []) {
     const key = `person:${userId}`;
     if (!lanes.has(key)) {
       lanes.set(key, {
@@ -149,7 +154,6 @@ export function buildDebateGraph(
   );
 
   const postNodeIds = new Set<string>();
-  const lastNodePerLane: string[] = [];
 
   for (const lane of sortedLanes) {
     const participantId = `participant:${lane.key}`;
@@ -224,7 +228,48 @@ export function buildDebateGraph(
     lastNodePerLane.push(prevId);
   }
 
-  // Real reply edges between posts in the debate.
+  // Include visible reply posts (e.g. comments) whose replyTo resolves to a plotted post or reply chain.
+  const replyPosts: DebatePost[] = [];
+  let added = true;
+  while (added) {
+    added = false;
+    for (const post of debate.posts) {
+      if (post.kind === "synthesis" || postNodeIds.has(post.id)) continue;
+      if (post.replyTo !== null && postNodeIds.has(post.replyTo)) {
+        postNodeIds.add(post.id);
+        replyPosts.push(post);
+        added = true;
+      }
+    }
+  }
+
+  for (const post of replyPosts) {
+    const speaker = labels.speakerName(post);
+    nodes.push({
+      id: `post:${post.id}`,
+      data: {
+        eyebrow: labels.replyEdge,
+        title: speaker,
+        badge: labels.roundName(post.round),
+        ...(post.body.trim() !== "" && { body: post.body }),
+        ...(post.author?.type === "agent"
+          ? { agent: { id: post.author.id, name: speaker } }
+          : post.author?.type === "person"
+            ? { person: { name: speaker } }
+            : post.pseudonym !== null
+              ? { letter: post.pseudonym }
+              : {}),
+        tone: "info",
+        awaitingDecision: false,
+        ...(onJumpToPost !== undefined &&
+          labels.jumpToPost !== undefined && {
+            action: { label: labels.jumpToPost, onActivate: () => onJumpToPost(post.id) },
+          }),
+      },
+    });
+  }
+
+  // Real reply edges between plotted posts (positions and reply chains).
   for (const post of debate.posts) {
     if (post.replyTo !== null && postNodeIds.has(post.id) && postNodeIds.has(post.replyTo)) {
       edges.push({

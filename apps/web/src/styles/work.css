@@ -2444,7 +2444,8 @@
     gap: var(--vr-space-4);
   }
 
-  .work-routine__list[hidden] {
+  .work-routine__list[hidden],
+  .work-assignment__list[hidden] {
     display: none;
   }
 

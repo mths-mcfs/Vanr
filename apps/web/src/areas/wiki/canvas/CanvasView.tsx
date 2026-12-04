@@ -43,17 +43,18 @@ export function buildCanvasGraph(input: {
 }): { nodes: GraphNodeInput[]; edges: GraphEdgeInput[] } {
   const { canvas, resources, labels, onOpenPage, onOpenFile } = input;
 
-  const nodes: GraphNodeInput[] = canvas.nodes.map((node): GraphNodeInput => {
+  const nodes: GraphNodeInput[] = canvas.nodes.map((node, index): GraphNodeInput => {
     const tone = canvasColorToTone(node.color);
     const position = { x: node.x, y: node.y };
     const size = { width: node.width, height: node.height };
+    const zIndex = index;
 
     if (node.type === "group") {
       return {
         id: node.id,
         position,
         ...size,
-        zIndex: 0,
+        zIndex,
         data: {
           eyebrow: labels.kindGroup,
           title: node.label ?? "",
@@ -72,7 +73,7 @@ export function buildCanvasGraph(input: {
         id: node.id,
         position,
         ...size,
-        zIndex: 10,
+        zIndex,
         data: {
           eyebrow: labels.kindText,
           title: firstLine !== "" ? firstLine : labels.kindText,
@@ -90,7 +91,7 @@ export function buildCanvasGraph(input: {
           id: node.id,
           position,
           ...size,
-          zIndex: 10,
+          zIndex,
           data: {
             eyebrow: labels.kindLink,
             title: labels.linkBlocked,
@@ -105,7 +106,7 @@ export function buildCanvasGraph(input: {
         id: node.id,
         position,
         ...size,
-        zIndex: 10,
+        zIndex,
         data: {
           eyebrow: labels.kindLink,
           title: host,
@@ -124,7 +125,7 @@ export function buildCanvasGraph(input: {
         id: node.id,
         position,
         ...size,
-        zIndex: 10,
+        zIndex,
         data: {
           eyebrow: labels.kindFile,
           title: resolved.title,
@@ -142,7 +143,7 @@ export function buildCanvasGraph(input: {
         id: node.id,
         position,
         ...size,
-        zIndex: 10,
+        zIndex,
         data: {
           eyebrow: labels.kindFile,
           title: resolved.title,
@@ -159,7 +160,7 @@ export function buildCanvasGraph(input: {
       id: node.id,
       position,
       ...size,
-      zIndex: 10,
+      zIndex,
       data: {
         eyebrow: labels.kindFile,
         title: labels.fileUnavailable,

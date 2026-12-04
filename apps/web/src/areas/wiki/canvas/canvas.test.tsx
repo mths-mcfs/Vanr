@@ -95,7 +95,7 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
     });
   });
 
-  test("parses valid JSON Canvas 1.0, orders groups first, and drops dangling edges", () => {
+  test("parses valid JSON Canvas 1.0, preserves node array order, and drops dangling edges", () => {
     const raw = JSON.stringify({
       nodes: [
         { id: "n1", type: "text", text: "# Note\nBody", x: 40, y: 80, width: 260, height: 140, color: "4" },
@@ -109,7 +109,7 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
     const parsed = parseCanvas(raw);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.canvas.nodes.map((n) => n.id)).toEqual(["g1", "n1"]);
+    expect(parsed.canvas.nodes.map((n) => n.id)).toEqual(["n1", "g1"]);
     expect(parsed.canvas.edges.map((e) => e.id)).toEqual(["e1"]);
   });
 
@@ -169,6 +169,32 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
     expect(resolveCanvasFileNode("private/secret-roadmap.pdf", res)).toEqual({ status: "unavailable" });
     // Restricted or missing wiki note -> unavailable!
     expect(resolveCanvasFileNode("HR/Layoffs 2026.md", res)).toEqual({ status: "unavailable" });
+  });
+
+  test("folder-qualified Markdown refs require matching folder and never match unrelated root slugs", () => {
+    const base = sampleResources().pages[0];
+    if (base === undefined) throw new Error("expected sample page");
+    const page = (folder: string, slug: string, title: string, altTitles: string[] = []) => ({
+      ...base,
+      folder,
+      slug,
+      title,
+      altTitles,
+    });
+    const root = page("", "archive-quarterly-report", "Archive Quarterly Report");
+    const nested = page("Archive", "quarterly-report", "Quarterly Report", ["Q4 Summary"]);
+    const res = (...pages: WikiPageSummary[]) => ({ pages, attachments: [], files: [] });
+    const rootRes = res(root);
+    expect(resolveCanvasFileNode("Archive/Quarterly Report.md", rootRes)).toEqual({ status: "unavailable" });
+    expect(resolveCanvasFileNode("Archive Quarterly Report.md", rootRes)).toEqual({
+      status: "wiki",
+      slug: root.slug,
+      title: root.title,
+    });
+    const both = res(root, nested);
+    const want = { status: "wiki", slug: nested.slug, title: nested.title } as const;
+    expect(resolveCanvasFileNode("Archive/Quarterly Report.md", both)).toEqual(want);
+    expect(resolveCanvasFileNode("Archive/Q4 Summary.md", both)).toEqual(want);
   });
 
   test("directory-qualified paths require a full-path match and unqualified basename fallback requires uniqueness", () => {
@@ -386,6 +412,21 @@ describe("buildCanvasGraph: preserved layout & safe rendering", () => {
     expect(secretFile?.data.title).toBe("Unavailable file");
     expect(JSON.stringify(secretFile)).not.toContain("Salary-Plan");
     expect(JSON.stringify(secretFile)).not.toContain("Confidential");
+  });
+
+  test("derives zIndex from canvas.nodes array order including groups placed after cards", () => {
+    const parsed = parseCanvas(
+      JSON.stringify({
+        nodes: [
+          { id: "card_0", type: "text", text: "Under", x: 0, y: 0, width: 200, height: 100 },
+          { id: "grp_1", type: "group", label: "Overlay Group", x: 10, y: 10, width: 240, height: 140 },
+          { id: "card_2", type: "text", text: "Top", x: 20, y: 20, width: 200, height: 100 },
+        ],
+      }),
+    );
+    if (!parsed.ok) throw new Error("expected valid canvas");
+    const graph = buildCanvasGraph({ canvas: parsed.canvas, resources: sampleResources(), labels: LABELS });
+    expect(graph.nodes.map((n) => `${n.id}:${n.zIndex}`)).toEqual(["card_0:0", "grp_1:1", "card_2:2"]);
   });
 });
 
