@@ -62,52 +62,46 @@ export const FRAME_SHORTCUTS: readonly FrameShortcutItem[] = [
   { id: "assignments", group: "navigation", labelKey: "route.assignments", hotkeys: [["G", "A"]] },
 ];
 
-/** Whether a node or any of its ancestors (across shadow roots) is a text/editor/terminal surface. */
-export function isTextSurface(node: EventTarget | null): boolean {
-  let current: EventTarget | null = node;
-  while (current !== null) {
-    if (current instanceof Element) {
-      if (
-        (current instanceof HTMLElement && current.isContentEditable) ||
-        current.closest(TEXT_SURFACE_SELECTOR) !== null
-      ) {
-        return true;
-      }
-      const root = current.getRootNode();
-      current = typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null;
-      continue;
-    }
-    if (typeof Node !== "undefined" && current instanceof Node) {
-      current = current.parentElement;
-      continue;
-    }
-    return false;
+/** Steps one level up the composed DOM tree, traversing assigned `<slot>`s and shadow roots. */
+function nextComposedParent(node: Node): Node | null {
+  if ("assignedSlot" in node) {
+    const slot = (node as Element | Text).assignedSlot;
+    if (slot !== null && slot !== undefined) return slot;
+  }
+  if (typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot) return node.host;
+  return node.parentNode;
+}
+
+function someComposedAncestor(node: EventTarget | null, test: (element: Element) => boolean): boolean {
+  let current: Node | null = typeof Node !== "undefined" && node instanceof Node ? node : null;
+  const seen = new Set<Node>();
+  while (current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof Element && test(current)) return true;
+    current = nextComposedParent(current);
   }
   return false;
 }
 
-/** Whether a node or any of its ancestors (across shadow roots) is an open modal/dialog/menu overlay. */
+/** Whether a node or any of its composed ancestors (across `<slot>` and shadow roots) is a text/editor surface. */
+export function isTextSurface(node: EventTarget | null): boolean {
+  return someComposedAncestor(
+    node,
+    (element) =>
+      (element instanceof HTMLElement && element.isContentEditable) || element.matches(TEXT_SURFACE_SELECTOR),
+  );
+}
+
+/** Whether a node or any of its composed ancestors (across `<slot>` and shadow roots) is an open overlay. */
 export function isOverlaySurface(node: EventTarget | null): boolean {
-  let current: EventTarget | null = node;
-  while (current !== null) {
-    if (current instanceof Element) {
-      if (current.closest(OPEN_OVERLAY_SELECTOR) !== null) return true;
-      try {
-        if (current.closest("dialog:modal") !== null) return true;
-      } catch {
-        // Environments without :modal pseudo-class support fall back to OPEN_OVERLAY_SELECTOR.
-      }
-      const root = current.getRootNode();
-      current = typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null;
-      continue;
+  return someComposedAncestor(node, (element) => {
+    if (element.matches(OPEN_OVERLAY_SELECTOR)) return true;
+    try {
+      return element.matches("dialog:modal");
+    } catch {
+      return false;
     }
-    if (typeof Node !== "undefined" && current instanceof Node) {
-      current = current.parentElement;
-      continue;
-    }
-    return false;
-  }
-  return false;
+  });
 }
 
 /** Resolves the deepest focused element across nested open shadow roots. */

@@ -820,6 +820,88 @@ describe("global navigation chords and shortcuts dialog", () => {
       }
     }
   });
+
+  test("slotted light-DOM controls inside a shadow dialog or shadow text surface block g, Mod+B, and deferred ?", async () => {
+    const app = await open(`${HOME}/wiki`);
+    await screen.findByRole("heading", { level: 1, name: "Wiki" });
+
+    // happy-dom does not compute Element.assignedSlot; attach the slot link when absent.
+    const assignSlot = (el: Element, slot: HTMLSlotElement) => {
+      if (el.assignedSlot !== slot)
+        Object.defineProperty(el, "assignedSlot", { value: slot, configurable: true });
+    };
+
+    // Direct slotted button and nested light-DOM wrapper inside shadow <dialog><slot></slot></dialog>.
+    const host = document.createElement("div");
+    const shadow = host.attachShadow({ mode: "open" });
+    const dialog = document.createElement("dialog");
+    const dialogSlot = document.createElement("slot");
+    dialog.append(dialogSlot);
+    shadow.append(dialog);
+    const directBtn = document.createElement("button");
+    const wrap = document.createElement("div");
+    const nestedBtn = document.createElement("button");
+    wrap.append(nestedBtn);
+    const outsideBtn = document.createElement("button");
+    host.append(directBtn, wrap);
+    assignSlot(directBtn, dialogSlot);
+    assignSlot(wrap, dialogSlot);
+    document.body.append(host, outsideBtn);
+
+    // Sol R2 repro: external button focused; window keydown opens shadow dialog & focuses slotted button.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "?") return;
+      dialog.setAttribute("open", "");
+      directBtn.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    try {
+      outsideBtn.focus();
+      sendKey(outsideBtn, "?", { shiftKey: true });
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+
+      for (const target of [directBtn, nestedBtn]) {
+        target.focus();
+        expect(sendKey(target, "g", { composed: true }).defaultPrevented).toBe(false);
+        expect(sendKey(target, "h", { composed: true }).defaultPrevented).toBe(false);
+        expect(app.address()).toBe(`${HOME}/wiki`);
+        expect(sendKey(target, "b", { ctrlKey: true, composed: true }).defaultPrevented).toBe(false);
+        expect(list() === null).toBe(false);
+      }
+    } finally {
+      window.removeEventListener("keydown", onKey);
+      host.remove();
+      outsideBtn.remove();
+    }
+
+    // Slotted light-DOM content inside a shadow editor surface and slotted <input> block via isTextSurface.
+    const editorHost = document.createElement("div");
+    const editorShadow = editorHost.attachShadow({ mode: "open" });
+    const milkdown = document.createElement("div");
+    milkdown.className = "milkdown";
+    const editorSlot = document.createElement("slot");
+    milkdown.append(editorSlot);
+    editorShadow.append(milkdown);
+    const slottedNode = document.createElement("div");
+    slottedNode.tabIndex = 0;
+    const slottedInput = document.createElement("input");
+    editorHost.append(slottedNode, slottedInput);
+    assignSlot(slottedNode, editorSlot);
+    assignSlot(slottedInput, editorSlot);
+    document.body.append(editorHost);
+    try {
+      for (const target of [slottedNode, slottedInput]) {
+        target.focus();
+        expect(sendKey(target, "g", { composed: true }).defaultPrevented).toBe(false);
+        expect(sendKey(target, "h", { composed: true }).defaultPrevented).toBe(false);
+        expect(app.address()).toBe(`${HOME}/wiki`);
+      }
+    } finally {
+      slottedInput.blur();
+      editorHost.remove();
+    }
+  });
 });
 
 describe("Personalize", () => {
