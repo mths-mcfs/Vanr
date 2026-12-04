@@ -48,6 +48,7 @@ export default {
   "palette.title": "Search or jump to",
   "palette.placeholder": "A channel, an agent, an area or an action",
   "palette.results": "Places and actions",
+  "palette.tabs": "Open tabs",
   "palette.channels": "Channels",
   "palette.agents": "Agents",
   "palette.areas": "Areas",
@@ -57,6 +58,14 @@ export default {
   "palette.dark": "Use the dark theme",
   "palette.light": "Use the light theme",
   "palette.none": "No place or action has that name.",
+
+  "shortcuts.title": "Keyboard shortcuts",
+  "shortcuts.description": "Move around the workspace without leaving the keyboard.",
+  "shortcuts.group.general": "General",
+  "shortcuts.group.navigation": "Go to",
+  "shortcuts.toggleSidebar": "Show or hide navigation",
+  "shortcuts.then": "then",
+  "shortcuts.or": "or",
 
   "look.title": "Personalize",
   "look.theme": "Theme",

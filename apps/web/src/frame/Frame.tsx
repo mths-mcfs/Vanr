@@ -10,7 +10,7 @@ import { Menu, PanelLeft, Plus } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../app/context.tsx";
-import { AppLink } from "../app/navigation.tsx";
+import { AppLink, useGo } from "../app/navigation.tsx";
 import { StandalonePage } from "../app/Standalone.tsx";
 import { ScreenLoading, TitleScopeProvider } from "../app/screens.tsx";
 import { useAppearance } from "../app/theme.tsx";
@@ -30,12 +30,12 @@ import { CommandPalette } from "./CommandPalette.tsx";
 import {
   DOCKED_SIDEBAR_QUERY,
   FrameLayoutContext,
-  useCommandKey,
-  useListKey,
+  useFrameHotkeys,
   useMediaQuery,
   useOnNavigate,
   useTabs,
 } from "./hooks.ts";
+import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 import { TabBar } from "./TabBar.tsx";
 
@@ -118,6 +118,7 @@ function ConnectionBanner() {
 
 function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   const t = useMessages("shell");
+  const go = useGo();
   const { store } = useRuntime();
   const workspaceId = workspace.id;
   const scope = { workspaceId };
@@ -128,6 +129,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [run, setRun] = useState<{ workspaceId: string; runId: string } | null>(null);
   const runId = run?.workspaceId === workspaceId ? run.runId : undefined;
   const content = useRef<HTMLElement>(null);
@@ -203,13 +205,35 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     setDrawerOpen(!drawerOpen);
   }, [docked, hidden, drawerOpen, store]);
   const togglePalette = useCallback(() => {
-    // Opened from the drawer, it takes its place: closed, focus goes to what had opened the drawer.
-    if (!paletteOpen && !drawerOpen) opener.current = document.activeElement;
+    // Opened from the drawer or shortcuts dialog, it takes their place: closed, focus returns to
+    // what opened the first overlay.
+    if (!paletteOpen && !drawerOpen && !shortcutsOpen) opener.current = document.activeElement;
     setDrawerOpen(false);
+    setShortcutsOpen(false);
     setPaletteOpen(!paletteOpen);
-  }, [paletteOpen, drawerOpen]);
-  useCommandKey(togglePalette);
-  useListKey(toggleList);
+  }, [paletteOpen, drawerOpen, shortcutsOpen]);
+  const openShortcuts = useCallback(() => {
+    if (!shortcutsOpen && !drawerOpen && !paletteOpen) opener.current = document.activeElement;
+    setDrawerOpen(false);
+    setPaletteOpen(false);
+    setShortcutsOpen(true);
+  }, [shortcutsOpen, drawerOpen, paletteOpen]);
+  const goChat = useCallback(() => {
+    const joined = channels?.filter((channel) => channel.isMember);
+    const channelId = (joined?.find((channel) => channel.isGeneral) ?? joined?.[0])?.id;
+    if (channelId !== undefined) void go("channel", { workspaceId, channelId });
+    else void go("threads", { workspaceId });
+  }, [channels, go, workspaceId]);
+  useFrameHotkeys({
+    togglePalette,
+    toggleList,
+    openShortcuts,
+    goHome: () => void go("home", { workspaceId }),
+    goChat,
+    goWiki: () => void go("wiki", { workspaceId }),
+    goFiles: () => void go("files", { workspaceId }),
+    goWork: () => void go("assignments", { workspaceId }),
+  });
 
   const openRunPanel = useCallback((next: string) => setRun({ workspaceId, runId: next }), [workspaceId]);
   const closeRunPanel = useCallback(() => setRun(null), []);
@@ -346,8 +370,19 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
           onOpenChange={setPaletteOpen}
           listCollapsed={listCollapsed}
           onToggleList={toggleList}
+          onOpenShortcuts={openShortcuts}
+          tabs={tabs.tabs}
+          activeTab={active}
+          heard={heard}
           focusContent={focusContent}
           focusOpener={focusOpener}
+        />
+        <ShortcutsDialog
+          open={shortcutsOpen}
+          onOpenChange={setShortcutsOpen}
+          focusOpener={() => {
+            if (!paletteOpen) focusOpener();
+          }}
         />
       </div>
     </FrameLayoutContext.Provider>
