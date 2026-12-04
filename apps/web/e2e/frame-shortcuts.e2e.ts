@@ -28,92 +28,140 @@ async function seedShortcutsWorkspace(api: APIRequestContext, owner: SeededMembe
   expect(pageRes.ok()).toBe(true);
   const { slug: wikiSlug } = (await pageRes.json()) as { slug: string };
 
-  return { generalId, agentId, wikiSlug };
+  const baseRes = await api.post(`${base}/bases/import`, {
+    data: { title: "Metrics", csv: "Name,Value\nItem,1" },
+  });
+  expect(baseRes.ok()).toBe(true);
+  const { id: baseId } = (await baseRes.json()) as { id: string };
+
+  return { generalId, agentId, wikiSlug, baseId };
 }
 
-/** Verifies computed WCAG >= 4.5:1 text contrast on ShortcutsDialog across themes and all 4 accents. */
+/** Verifies computed WCAG >= 4.5:1 text and >= 3:1 UI contrast on ShortcutsDialog across themes and all 4 accents. */
 async function assertShortcutsDialogContrast(page: Page) {
   const themes = ["light", "dark"] as const;
   const accents = ["mono", "violet", "amber", "sage"] as const;
 
-  for (const theme of themes) {
-    for (const accent of accents) {
-      const results = await page.evaluate(
-        ({ themeName, accentName }) => {
-          const root = document.documentElement;
-          root.setAttribute("data-theme", themeName);
-          root.setAttribute("data-grain", "off");
-          if (accentName === "mono") root.removeAttribute("data-accent");
-          else root.setAttribute("data-accent", accentName);
+  // Disable color transitions while synchronously cycling themes/accents so getComputedStyle reads settled tokens.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  try {
+    for (const theme of themes) {
+      for (const accent of accents) {
+        const results = await page.evaluate(
+          ({ themeName, accentName }) => {
+            const root = document.documentElement;
+            root.setAttribute("data-theme", themeName);
+            root.setAttribute("data-grain", "off");
+            if (accentName === "mono") root.removeAttribute("data-accent");
+            else root.setAttribute("data-accent", accentName);
 
-          const parseRgb = (cssColor: string): [number, number, number, number] | null => {
-            const match = cssColor.match(
-              /rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,\s/]+([0-9.]+))?\s*\)/i,
-            );
-            if (!match) return null;
-            return [
-              Number(match[1]),
-              Number(match[2]),
-              Number(match[3]),
-              match[4] === undefined ? 1 : Number(match[4]),
+            const parseRgb = (cssColor: string): [number, number, number, number] | null => {
+              const match = cssColor.match(
+                /rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,\s/]+([0-9.]+))?\s*\)/i,
+              );
+              if (!match) return null;
+              return [
+                Number(match[1]),
+                Number(match[2]),
+                Number(match[3]),
+                match[4] === undefined ? 1 : Number(match[4]),
+              ];
+            };
+
+            const luminance = (r: number, g: number, b: number): number => {
+              const channel = (v: number) => {
+                const s = v / 255;
+                return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+              };
+              return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+            };
+
+            const contrastRatio = (fg: [number, number, number], bg: [number, number, number]): number => {
+              const l1 = luminance(fg[0], fg[1], fg[2]);
+              const l2 = luminance(bg[0], bg[1], bg[2]);
+              const lighter = Math.max(l1, l2);
+              const darker = Math.min(l1, l2);
+              return (lighter + 0.05) / (darker + 0.05);
+            };
+
+            const opaqueBgOf = (el: Element): [number, number, number] => {
+              let cur: Element | null = el;
+              while (cur) {
+                const parsed = parseRgb(getComputedStyle(cur).backgroundColor);
+                if (parsed && parsed[3] >= 0.99) return [parsed[0], parsed[1], parsed[2]];
+                cur = cur.parentElement;
+              }
+              return themeName === "dark" ? [25, 25, 25] : [246, 244, 236];
+            };
+
+            const dialog = document.querySelector('[role="dialog"].shortcuts');
+            if (!dialog)
+              return { text: [{ selector: "dialog", ratio: 0 }], ui: [{ selector: "dialog", ratio: 0 }] };
+
+            const selectors = [
+              ".vr-dialog__title",
+              ".vr-dialog__description",
+              ".shortcuts__heading",
+              ".shortcuts__label",
+              ".shortcut__key",
+              ".shortcut__then",
             ];
-          };
+            const text = selectors.map((selector) => {
+              const node = dialog.querySelector(selector);
+              if (!node) return { selector, ratio: 0 };
+              const fg = parseRgb(getComputedStyle(node).color);
+              const bg = opaqueBgOf(node);
+              return {
+                selector,
+                ratio: fg ? contrastRatio([fg[0], fg[1], fg[2]], bg) : 0,
+              };
+            });
 
-          const luminance = (r: number, g: number, b: number): number => {
-            const channel = (v: number) => {
-              const s = v / 255;
-              return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-            };
-            return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
-          };
-
-          const contrastRatio = (fg: [number, number, number], bg: [number, number, number]): number => {
-            const l1 = luminance(fg[0], fg[1], fg[2]);
-            const l2 = luminance(bg[0], bg[1], bg[2]);
-            const lighter = Math.max(l1, l2);
-            const darker = Math.min(l1, l2);
-            return (lighter + 0.05) / (darker + 0.05);
-          };
-
-          const opaqueBgOf = (el: Element): [number, number, number] => {
-            let cur: Element | null = el;
-            while (cur) {
-              const parsed = parseRgb(getComputedStyle(cur).backgroundColor);
-              if (parsed && parsed[3] >= 0.99) return [parsed[0], parsed[1], parsed[2]];
-              cur = cur.parentElement;
+            const ui: { selector: string; ratio: number }[] = [];
+            const keycap = dialog.querySelector(".shortcut__key");
+            if (keycap) {
+              const border = parseRgb(getComputedStyle(keycap).borderTopColor);
+              const keyBg = opaqueBgOf(keycap);
+              const parentBg = keycap.parentElement ? opaqueBgOf(keycap.parentElement) : keyBg;
+              ui.push({
+                selector: ".shortcut__key border vs parent",
+                ratio: border ? contrastRatio([border[0], border[1], border[2]], parentBg) : 0,
+              });
+              ui.push({
+                selector: ".shortcut__key border vs fill",
+                ratio: border ? contrastRatio([border[0], border[1], border[2]], keyBg) : 0,
+              });
+            } else {
+              ui.push({ selector: ".shortcut__key", ratio: 0 });
             }
-            return themeName === "dark" ? [25, 25, 25] : [246, 244, 236];
-          };
 
-          const dialog = document.querySelector('[role="dialog"].shortcuts');
-          if (!dialog) return [{ selector: "dialog", ratio: 0 }];
+            const closeBtn = dialog.querySelector(".vr-dialog__header button");
+            if (closeBtn) {
+              const fg = parseRgb(getComputedStyle(closeBtn).color);
+              const bg = opaqueBgOf(closeBtn);
+              ui.push({
+                selector: ".vr-dialog__header button icon",
+                ratio: fg ? contrastRatio([fg[0], fg[1], fg[2]], bg) : 0,
+              });
+            } else {
+              ui.push({ selector: ".vr-dialog__header button", ratio: 0 });
+            }
 
-          const selectors = [
-            ".vr-dialog__title",
-            ".vr-dialog__description",
-            ".shortcuts__heading",
-            ".shortcuts__label",
-            ".shortcut__key",
-            ".shortcut__then",
-          ];
-          return selectors.map((selector) => {
-            const node = dialog.querySelector(selector);
-            if (!node) return { selector, ratio: 0 };
-            const fg = parseRgb(getComputedStyle(node).color);
-            const bg = opaqueBgOf(node);
-            return {
-              selector,
-              ratio: fg ? contrastRatio([fg[0], fg[1], fg[2]], bg) : 0,
-            };
-          });
-        },
-        { themeName: theme, accentName: accent },
-      );
+            return { text, ui };
+          },
+          { themeName: theme, accentName: accent },
+        );
 
-      for (const { selector, ratio } of results) {
-        expect(ratio, `${theme}/${accent} ${selector} WCAG contrast`).toBeGreaterThanOrEqual(4.5);
+        for (const { selector, ratio } of results.text) {
+          expect(ratio, `${theme}/${accent} ${selector} WCAG text contrast`).toBeGreaterThanOrEqual(4.5);
+        }
+        for (const { selector, ratio } of results.ui) {
+          expect(ratio, `${theme}/${accent} ${selector} WCAG UI contrast`).toBeGreaterThanOrEqual(3);
+        }
       }
     }
+  } finally {
+    await page.emulateMedia({ reducedMotion: null });
   }
 }
 
@@ -126,7 +174,7 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
 }) => {
   const owner = await seedUser({ workspace: "Shortcuts Studio" });
   const api = await apiAs(owner);
-  const { generalId, agentId, wikiSlug } = await seedShortcutsWorkspace(api, owner);
+  const { generalId, agentId, wikiSlug, baseId } = await seedShortcutsWorkspace(api, owner);
   const wsHome = `/workspace/${owner.workspace.id}`;
 
   await signIn(owner);
@@ -232,4 +280,20 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await expect(shortcutsDialog).toBeHidden();
   await expect(page.getByRole("region", { name: t("shell", "channels.title") })).toBeVisible();
   await expect(composer).toHaveValue(/gh\? \*\*/);
+
+  // 6. Typing g, h, ? and pressing Mod+B inside the real Base CodeMirror formula editor stays untouched.
+  await page.goto(`${wsHome}/bases/${baseId}`);
+  await page.getByRole("button", { name: t("files", "property.new") }).click();
+  const propertyDialog = page.getByRole("dialog", { name: t("files", "property.new") });
+  await propertyDialog
+    .getByRole("combobox", { name: t("files", "property.type") })
+    .selectOption({ label: t("files", "type.formula") });
+  const formula = propertyDialog.getByRole("textbox", { name: t("files", "formula.label") });
+  await expect(formula).toBeVisible();
+  await formula.click();
+  await page.keyboard.type('"gh?"');
+  await page.keyboard.press("ControlOrMeta+b");
+  await expect(page).toHaveURL(new RegExp(`${wsHome}/bases/${baseId}(?:\\?|$)`));
+  await expect(shortcutsDialog).toBeHidden();
+  await expect(formula).toHaveText('"gh?"');
 });

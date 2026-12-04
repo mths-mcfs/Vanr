@@ -400,8 +400,8 @@ function createVanrMcpServer() {
       mimeType: "text/markdown",
       list: async () => {
         const { deps, me } = requireCtx();
-        const pages = await allPages(deps.db, viewerOf(me));
-        return pages.slice(0, MAX_LIST_RESOURCES).map((p) => {
+        const pages = await allPages(deps.db, viewerOf(me), { limit: MAX_LIST_RESOURCES });
+        return pages.map((p) => {
           const excerpt = excerptOf(p.body);
           return {
             uri: `vanr://wiki/${encodeURIComponent(p.slug)}`,

@@ -256,8 +256,12 @@ describe("localEmbedder and localReranker", () => {
     });
     const prevHttp = process.env.HTTP_PROXY;
     const prevLower = process.env.http_proxy;
+    const prevNoProxy = process.env.NO_PROXY;
+    const prevNoProxyLower = process.env.no_proxy;
     process.env.HTTP_PROXY = `http://127.0.0.1:${proxyServer.port}`;
     process.env.http_proxy = `http://127.0.0.1:${proxyServer.port}`;
+    delete process.env.NO_PROXY;
+    delete process.env.no_proxy;
     try {
       const emb = localEmbedder({ url: `http://127.0.0.1:${providerServer.port}`, model: "local-m" });
       const rr = localReranker({ url: `http://127.0.0.1:${providerServer.port}`, protocol: "tei" });
@@ -273,6 +277,10 @@ describe("localEmbedder and localReranker", () => {
       else process.env.HTTP_PROXY = prevHttp;
       if (prevLower === undefined) delete process.env.http_proxy;
       else process.env.http_proxy = prevLower;
+      if (prevNoProxy === undefined) delete process.env.NO_PROXY;
+      else process.env.NO_PROXY = prevNoProxy;
+      if (prevNoProxyLower === undefined) delete process.env.no_proxy;
+      else process.env.no_proxy = prevNoProxyLower;
       proxyServer.stop(true);
       providerServer.stop(true);
     }
@@ -340,6 +348,61 @@ describe("localEmbedder and localReranker", () => {
     const rr = localReranker({ url: "http://127.0.0.1:8081", fetch: redirectingFetch });
     await expect(rr.rerank("secret", ["doc a", "doc b"])).rejects.toThrow("loopback");
     expect(externalCalls).toEqual([]);
+  });
+
+  test("strips Authorization on cross-port loopback redirects and omits raw error bodies from local errors", async () => {
+    const seenAuth: { url: string; auth: string | null }[] = [];
+    const crossPortFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      const auth = new Headers(init?.headers).get("authorization");
+      seenAuth.push({ url: target, auth });
+      if (target === "http://127.0.0.1:11434/v1/embeddings") {
+        return new Response(null, {
+          status: 307,
+          headers: { location: "http://127.0.0.1:11434/alt/embeddings" },
+        });
+      }
+      if (target === "http://127.0.0.1:11434/alt/embeddings") {
+        return new Response(null, {
+          status: 308,
+          headers: { location: "http://127.0.0.1:11435/v1/embeddings" },
+        });
+      }
+      return Response.json({ data: [{ index: 0, embedding: [1, 0, 0, 0] }], usage: { total_tokens: 1 } });
+    }) as typeof fetch;
+
+    const emb = localEmbedder({
+      url: "http://127.0.0.1:11434",
+      model: "local-m",
+      apiKey: "secret-local-token",
+      fetch: crossPortFetch,
+    });
+    const res = await emb.embed(["hello"], "document");
+    expect(res.vectors).toHaveLength(1);
+    expect(seenAuth).toEqual([
+      { url: "http://127.0.0.1:11434/v1/embeddings", auth: "Bearer secret-local-token" },
+      { url: "http://127.0.0.1:11434/alt/embeddings", auth: "Bearer secret-local-token" },
+      { url: "http://127.0.0.1:11435/v1/embeddings", auth: null },
+    ]);
+
+    const leakingFetch = (async () =>
+      new Response("PRIVATE_DM_ECHOED_SECRET", { status: 500 })) as unknown as typeof fetch;
+    const failingEmb = localEmbedder({
+      url: "http://127.0.0.1:11434",
+      model: "local-m",
+      fetch: leakingFetch,
+    });
+    const failingRr = localReranker({ url: "http://127.0.0.1:8081", fetch: leakingFetch });
+
+    const embErr = await failingEmb.embed(["PRIVATE_DM_ECHOED_SECRET"], "document").catch((e: unknown) => e);
+    expect(embErr).toBeInstanceOf(Error);
+    expect((embErr as Error).message).toBe("local embedder: HTTP 500");
+    expect((embErr as Error).message).not.toContain("PRIVATE_DM_ECHOED_SECRET");
+
+    const rrErr = await failingRr.rerank("q", ["PRIVATE_DM_ECHOED_SECRET", "b"]).catch((e: unknown) => e);
+    expect(rrErr).toBeInstanceOf(Error);
+    expect((rrErr as Error).message).toBe("local reranker: HTTP 500");
+    expect((rrErr as Error).message).not.toContain("PRIVATE_DM_ECHOED_SECRET");
   });
 
   test("localReranker sends Cohere documents payload or TEI texts payload per protocol and validates indices", async () => {

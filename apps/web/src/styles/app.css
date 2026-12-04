@@ -994,7 +994,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 1.5rem;
+    min-width: var(--vr-control-sm);
     height: var(--vr-control-sm);
     padding-inline: var(--vr-space-2);
     border: var(--vr-border) solid var(--vr-line-control);

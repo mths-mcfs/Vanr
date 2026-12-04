@@ -597,6 +597,164 @@ describe("connecting calendars", () => {
     expect(dialog.queryByRole("heading", { name: "Google Calendar" }) === null).toBe(true);
   });
 
+  test("outside calendars default to iCal and can add a CalDAV calendar with credentials", async () => {
+    const server = newServer();
+    server.work.googleConfigured = false;
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+
+    expect(dialog.getByRole("radio", { name: "iCal (.ics)" }).getAttribute("aria-checked")).toBe("true");
+    expect(dialog.queryByRole("textbox", { name: "Username" }) === null).toBe(true);
+    expect(dialog.queryByLabelText("Password") === null).toBe(true);
+
+    await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
+    expect(dialog.getByRole("textbox", { name: "CalDAV address" })).toBeDefined();
+    const userField = dialog.getByRole("textbox", { name: "Username" }) as HTMLInputElement;
+    const passField = dialog.getByLabelText("Password") as HTMLInputElement;
+    expect(passField.type).toBe("password");
+    expect(passField.getAttribute("autocomplete")).toBe("off");
+
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Fastmail");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "CalDAV address" }),
+      "https://caldav.fastmail.com/dav/calendars/user/ana/",
+    );
+    await app.user.type(passField, "app-secret-token");
+    expect(dialog.getByText("Enter a username to use with this password.")).toBeDefined();
+    expect(dialog.getByRole("button", { name: "Add calendar" }).hasAttribute("disabled")).toBe(true);
+
+    await app.user.type(userField, "ana@birchwood.example");
+    await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
+    expect(await screen.findByText("“Fastmail” added")).toBeDefined();
+
+    const call = server.calls.find((each) => each.method === "addOutsideCalendar");
+    expect(call?.params).toMatchObject({
+      workspaceId: "workspace_birchwood",
+      kind: "caldav",
+      name: "Fastmail",
+      url: "https://caldav.fastmail.com/dav/calendars/user/ana/",
+      username: "ana@birchwood.example",
+      password: "app-secret-token",
+    });
+    expect(userField.value).toBe("");
+    expect(passField.value).toBe("");
+    expect(dialog.getByText("caldav.fastmail.com · CalDAV")).toBeDefined();
+
+    await app.user.click(dialog.getByRole("radio", { name: "iCal (.ics)" }));
+    expect(dialog.queryByRole("textbox", { name: "Username" }) === null).toBe(true);
+    expect(dialog.getByRole("textbox", { name: "iCal address" })).toBeDefined();
+  });
+
+  test("CalDAV password clears immediately while in-flight and never lingers in the mutation cache", async () => {
+    const secret = "caldav-never-cache-me-9f8e7d";
+    const server = newServer();
+    server.work.googleConfigured = false;
+    const held = server.hold("addOutsideCalendar");
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+
+    await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Nextcloud");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "CalDAV address" }),
+      "https://cloud.example/remote.php/dav/",
+    );
+    await app.user.type(dialog.getByRole("textbox", { name: "Username" }), "ana");
+    const passField = dialog.getByLabelText("Password") as HTMLInputElement;
+    await app.user.type(passField, secret);
+
+    await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
+    // Password input is cleared immediately before the delayed network request settles,
+    // and the mutation cache does not retain the plaintext password even while pending.
+    expect(passField.value).toBe("");
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    held.release();
+    expect(await screen.findByText("“Nextcloud” added")).toBeDefined();
+    expect(server.calls.find((each) => each.method === "addOutsideCalendar")?.params.password).toBe(secret);
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    await app.user.click(dialog.getByRole("radio", { name: "iCal (.ics)" }));
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    await app.user.click(dialog.getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Connect calendars" }) === null).toBe(true),
+    );
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+  });
+
+  test("switching kind while a CalDAV request is in-flight cannot unlock pending state or double-submit", async () => {
+    const secret = "caldav-inflight-lock-7c6b5a";
+    const server = newServer();
+    server.work.googleConfigured = false;
+    const held = server.hold("addOutsideCalendar");
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+
+    await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Nextcloud");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "CalDAV address" }),
+      "https://cloud.example/remote.php/dav/",
+    );
+    await app.user.type(dialog.getByRole("textbox", { name: "Username" }), "ana");
+    const passField = dialog.getByLabelText("Password") as HTMLInputElement;
+    await app.user.type(passField, secret);
+
+    const addButton = dialog.getByRole("button", { name: "Add calendar" });
+    await app.user.click(addButton);
+    expect(passField.value).toBe("");
+
+    const icsRadio = dialog.getByRole("radio", { name: "iCal (.ics)" }) as HTMLButtonElement;
+    const caldavRadio = dialog.getByRole("radio", { name: "CalDAV" }) as HTMLButtonElement;
+    expect(icsRadio.disabled).toBe(true);
+    expect(caldavRadio.disabled).toBe(true);
+    expect(addButton.getAttribute("aria-busy")).toBe("true");
+
+    // Clicking the iCal radio and trying to re-submit while held must neither switch kind nor fire a second call.
+    await app.user.click(icsRadio);
+    expect(caldavRadio.getAttribute("aria-checked")).toBe("true");
+    expect(dialog.getByRole("textbox", { name: "Username" })).toBeDefined();
+    expect(addButton.getAttribute("aria-busy")).toBe("true");
+    await app.user.click(addButton);
+    expect(server.calls.filter((each) => each.method === "addOutsideCalendar").length).toBe(1);
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    held.release();
+    expect(await screen.findByText("“Nextcloud” added")).toBeDefined();
+    expect(server.calls.filter((each) => each.method === "addOutsideCalendar").length).toBe(1);
+    expect(icsRadio.disabled).toBe(false);
+
+    // Once settled, switching to iCal and submitting a new calendar works cleanly without leaking the prior secret.
+    await app.user.click(icsRadio);
+    expect(dialog.getByRole("textbox", { name: "iCal address" })).toBeDefined();
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Holidays");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "iCal address" }),
+      "https://holidays.example/br.ics",
+    );
+    await app.user.click(addButton);
+    expect(await screen.findByText("“Holidays” added")).toBeDefined();
+
+    const addCalls = server.calls.filter((each) => each.method === "addOutsideCalendar");
+    expect(addCalls.length).toBe(2);
+    expect(addCalls[0]?.params.password).toBe(secret);
+    expect(addCalls[1]?.params).toMatchObject({
+      workspaceId: "workspace_birchwood",
+      name: "Holidays",
+      url: "https://holidays.example/br.ics",
+    });
+    expect(addCalls[1]?.params.password).toBeUndefined();
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+  });
+
   test("Google, connected, syncs and says it checks every 15 minutes without a public address", async () => {
     const server = newServer();
     server.work.googleBy.set("workspace_birchwood|usr_ana", {

@@ -1,11 +1,12 @@
 // Connecting calendars, for the person who opens it: the address that shows this calendar in another app
 // (shown once, when made), the other calendars whose busy times come in (never their titles), and Google
 // Calendar both ways. Google only shows when the server has it set up.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { OutsideCalendar } from "@vanr/contract";
-import { Button, Dialog, DialogContent, Field, Input } from "@vanr/ui";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import type { OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
+import { Button, Dialog, DialogContent, Field, Input, Radio, RadioGroup } from "@vanr/ui";
 import { RefreshCw, Trash2 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../issues/shared.tsx";
@@ -119,26 +120,115 @@ function Feed({ workspaceId }: { workspaceId: string }) {
 function Outside({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("work");
   const outcome = useOutcome();
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
   const list = useApiQuery("listOutsideCalendars", { workspaceId });
+  const [kind, setKind] = useState<"ics" | "caldav">("ics");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
-  const invalidates = () => [
-    { method: "listOutsideCalendars" as const, args: { workspaceId } },
-    { method: "getCalendar" as const, args: { workspaceId } },
-  ];
-  const add = useApiMutation("addOutsideCalendar", {
-    invalidates,
-    onSuccess: (added) => {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  // Keep CalDAV password out of TanStack Query mutation variables so it is never retained in mutationCache.
+  const pendingPassword = useRef<string | undefined>(undefined);
+  const inFlightRef = useRef(0);
+  const requestIdRef = useRef(0);
+  const add = useMutation({
+    gcTime: 0,
+    mutationFn: async (input: {
+      requestId: number;
+      workspaceId: string;
+      body: Omit<OutsideCalendarInput, "password">;
+    }) => {
+      const secret = pendingPassword.current;
+      pendingPassword.current = undefined;
+      try {
+        return await client.call("addOutsideCalendar", {
+          workspaceId: input.workspaceId,
+          body: secret !== undefined ? { ...input.body, password: secret } : input.body,
+        });
+      } finally {
+        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      }
+    },
+    onSuccess: async (added) => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: prefixKey(client, { method: "listOutsideCalendars", args: { workspaceId } }),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: prefixKey(client, { method: "getCalendar", args: { workspaceId } }),
+        }),
+      ]);
       setName("");
       setUrl("");
+      setUsername("");
+      setPassword("");
       outcome.done(t("outside.added", { name: added.name }));
     },
     onError: (error) => outcome.failed(error),
+    onSettled: (_data, _error, input) => {
+      pendingPassword.current = undefined;
+      if (input.requestId === requestIdRef.current && inFlightRef.current === 0) {
+        add.reset();
+      }
+    },
   });
+  const resetMutation = useRef(add.reset);
+  resetMutation.current = add.reset;
+  useEffect(() => {
+    return () => {
+      pendingPassword.current = undefined;
+      resetMutation.current();
+    };
+  }, []);
+  const missingUsername = kind === "caldav" && password !== "" && username.trim() === "";
+  const changeKind = (value: string) => {
+    if (add.isPending || inFlightRef.current > 0) return;
+    const next = value === "caldav" ? "caldav" : "ics";
+    setKind(next);
+    if (next === "ics") {
+      setUsername("");
+      setPassword("");
+      pendingPassword.current = undefined;
+      add.reset();
+    }
+  };
+  const reset = () => {
+    if (add.isPending || inFlightRef.current > 0) return;
+    setKind("ics");
+    setName("");
+    setUrl("");
+    setUsername("");
+    setPassword("");
+    pendingPassword.current = undefined;
+    add.reset();
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (name.trim() === "" || url.trim() === "") return;
-    add.mutate({ workspaceId, body: { name: name.trim(), url: url.trim() } });
+    if (
+      add.isPending ||
+      inFlightRef.current > 0 ||
+      name.trim() === "" ||
+      url.trim() === "" ||
+      missingUsername
+    )
+      return;
+    const trimmedUser = username.trim();
+    const secret = kind === "caldav" && password !== "" ? password : undefined;
+    setPassword("");
+    pendingPassword.current = secret;
+    const requestId = ++requestIdRef.current;
+    inFlightRef.current += 1;
+    const body =
+      kind === "caldav"
+        ? {
+            kind: "caldav" as const,
+            name: name.trim(),
+            url: url.trim(),
+            ...(trimmedUser !== "" ? { username: trimmedUser } : {}),
+          }
+        : { name: name.trim(), url: url.trim() };
+    add.mutate({ requestId, workspaceId, body });
   };
   return (
     <section className="work-connect__part" aria-labelledby="cal-outside">
@@ -159,11 +249,21 @@ function Outside({ workspaceId }: { workspaceId: string }) {
           </ul>
         )
       )}
-      <form className="work-connect__form" onSubmit={submit}>
+      <form className="work-connect__form" onSubmit={submit} onReset={reset}>
+        <RadioGroup
+          className="work-connect__kind"
+          aria-label={t("outside.kind")}
+          value={kind}
+          disabled={add.isPending}
+          onValueChange={changeKind}
+        >
+          <Radio value="ics" label={t("outside.kind.ics")} />
+          <Radio value="caldav" label={t("outside.kind.caldav")} />
+        </RadioGroup>
         <Field label={t("outside.name")}>
           <Input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} />
         </Field>
-        <Field label={t("outside.url")}>
+        <Field label={kind === "caldav" ? t("outside.caldavUrl") : t("outside.url")}>
           <Input
             value={url}
             maxLength={2000}
@@ -175,10 +275,36 @@ function Outside({ workspaceId }: { workspaceId: string }) {
           type="submit"
           size="sm"
           loading={add.isPending}
-          disabled={name.trim() === "" || url.trim() === ""}
+          disabled={name.trim() === "" || url.trim() === "" || missingUsername}
         >
           {t("outside.add")}
         </Button>
+        {kind === "caldav" && (
+          <div className="work-connect__creds">
+            <Field
+              label={t("outside.username")}
+              {...(missingUsername
+                ? { error: t("outside.passwordNeedsUsername") }
+                : { hint: t("outside.credentialsHint") })}
+            >
+              <Input
+                value={username}
+                maxLength={320}
+                autoComplete="off"
+                onChange={(event) => setUsername(event.target.value)}
+              />
+            </Field>
+            <Field label={t("outside.password")}>
+              <Input
+                type="password"
+                value={password}
+                maxLength={500}
+                autoComplete="off"
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </Field>
+          </div>
+        )}
       </form>
     </section>
   );
@@ -220,7 +346,11 @@ function OutsideRow({ workspaceId, calendar }: { workspaceId: string; calendar: 
     <li className="work-connect__row">
       <div>
         <p className="work-connect__name">
-          {calendar.name} <span className="page__muted">{calendar.host}</span>
+          {calendar.name}{" "}
+          <span className="page__muted">
+            {calendar.host}
+            {calendar.kind === "caldav" ? ` · ${t("outside.kind.caldav")}` : ""}
+          </span>
         </p>
         <p className={problem === null ? "page__muted" : "work-connect__error"}>{problem ?? read}</p>
       </div>

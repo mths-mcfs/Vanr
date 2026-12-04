@@ -76,7 +76,7 @@ jobs:
     # on a fresh in-memory PGlite (apps/web/e2e/server.ts). The trace of every journey and the HTML report
     # are kept as an artifact, whether the run passed or not.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
