@@ -131,11 +131,25 @@ export async function loadLinked(
   return { tables, rows: out };
 }
 
+function isTargetFormulaVolatile(defs: readonly PropDef[], targetId: string): boolean {
+  const plan = planFormulas(defs);
+  const byId = new Map(plan.order.map((f) => [f.propId, f]));
+  const seen = new Set<string>();
+  const walksVolatile = (id: string): boolean => {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    const f = byId.get(id);
+    if (!f) return false;
+    return f.volatile || f.deps.some(walksVolatile);
+  };
+  return walksVolatile(targetId);
+}
+
 /**
  * Detects whether any rollup on `table` targets a computed property (`formula` or `rollup`) on a
  * linked table whose persisted calculations are pending (`calcDoneVersion < calcVersion`, or stale
- * volatile `calcDay`). Returns a concise reason when stale, or `null` when fresh (including when
- * rollups only target plain stored fields).
+ * volatile `calcDay` when the targeted formula itself depends on the clock). Returns a concise
+ * reason when stale, or `null` when fresh (including when rollups only target plain stored fields).
  */
 export async function staleLinkedRollupReason(
   db: Q,
@@ -173,7 +187,10 @@ export async function staleLinkedRollupReason(
     if (!target || (target.type !== "formula" && target.type !== "rollup")) continue;
     const pending = lt.calcDoneVersion < lt.calcVersion;
     const volatileStale =
-      !pending && target.type === "formula" && planFormulas(lt.defs).volatile && lt.calcDay !== todayDay;
+      !pending &&
+      target.type === "formula" &&
+      lt.calcDay !== todayDay &&
+      isTargetFormulaVolatile(lt.defs, target.id);
     if (pending || volatileStale) staleTables.add(lt.name || lt.id);
   }
   if (!staleTables.size) return null;

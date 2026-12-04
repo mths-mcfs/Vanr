@@ -14,7 +14,7 @@ import { seedAgent, toolRun } from "../../../test/tool-run";
 import { wikiApi } from "../../../test/wiki-api";
 import { namesOf } from "../../bases/core";
 import { queryRowsInMemory } from "../../bases/query";
-import { computeRowsInMemory } from "../../bases/write";
+import { computeRowsInMemory, runRecalc, saveSchema, stopRecalcs } from "../../bases/write";
 import { createIssue } from "../../issues";
 import { postMessage } from "../../messages";
 import { createSearchIndex } from "../../search-index";
@@ -1485,69 +1485,72 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const r1 = await bApi.createRow(workspaceId, base.id, table.id, {
         props: { [table.titlePropId]: "First Row" },
       });
+      const r2 = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "Second Row" },
+      });
 
       // Poison table as stale volatile so pureRead enters the recomputation path.
       await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
-      await server.deps.db
-        .update(dbRows)
-        .set({ computed: { p_today: { start: "2020-01-01" } } })
-        .where(eq(dbRows.id, r1.id));
+      for (const row of [r1, r2]) {
+        await server.deps.db
+          .update(dbRows)
+          .set({ computed: { p_today: { start: "2020-01-01" } } })
+          .where(eq(dbRows.id, row.id));
+      }
 
-      // Proxy db.select so immediately after `count()` returns 1 (<= cap of 1), a concurrent row is inserted
-      // before the recomputation SELECT runs. The `.limit(cap + 1)` guard must catch it and fall back to SQL stale.
-      let injectedConcurrentRow = false;
+      // Proxy tx.select inside db.transaction so `count()` reports 1 (<= cap of 1) while 2 rows exist in db_rows.
+      // The `.limit(cap + 1)` guard on the recomputation SELECT must catch `allRows.length > maxRecomputeRows`
+      // and fall back to SQL paged query with `freshness: "stale"`.
+      let bypassedCount = false;
       const realDb = server.deps.db;
-      const racingDb = new Proxy(realDb, {
-        get(target, prop, receiver) {
-          if (prop !== "select") return Reflect.get(target, prop, receiver);
-          return (...args: unknown[]) => {
-            const builder = (target.select as (...a: unknown[]) => unknown)(...args);
-            const firstArg = args[0] as Record<string, unknown> | undefined;
-            if (!injectedConcurrentRow && firstArg && "n" in firstArg && Object.keys(firstArg).length === 1) {
-              return new Proxy(builder as object, {
-                get(bTarget, bProp, bRecv) {
-                  if (bProp !== "from") return Reflect.get(bTarget, bProp, bRecv);
-                  return (...fromArgs: unknown[]) => {
-                    const q = (bTarget as { from: (...a: unknown[]) => unknown }).from(...fromArgs);
-                    return new Proxy(q as object, {
-                      get(qTarget, qProp, qRecv) {
-                        if (qProp !== "where") return Reflect.get(qTarget, qProp, qRecv);
-                        return (...whereArgs: unknown[]) => {
-                          const exec = (qTarget as { where: (...a: unknown[]) => Promise<unknown> }).where(
-                            ...whereArgs,
-                          );
-                          return exec.then(async (rows) => {
-                            if (!injectedConcurrentRow && fromArgs[0] === dbRows) {
-                              injectedConcurrentRow = true;
-                              const at = server.deps.now();
-                              await realDb.insert(dbRows).values({
-                                id: newId("dbr"),
-                                workspaceId,
-                                tableId: table.id,
-                                position: "z999",
-                                props: { [table.titlePropId]: "Concurrent Row" },
-                                computed: { p_today: { start: "2020-01-01" } },
-                                version: 1,
-                                calcVersion: 1,
-                                createdBy: { type: "person", id: ana.user.id },
-                                editedBy: { type: "person", id: ana.user.id },
-                                createdAt: at,
-                                editedAt: at,
-                              });
-                            }
-                            return rows;
-                          });
-                        };
-                      },
-                    });
-                  };
-                },
-              });
+      const wrapSelect = (dbLike: typeof realDb) =>
+        new Proxy(dbLike, {
+          get(target, prop, receiver) {
+            if (prop === "transaction") {
+              return (fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+                (
+                  target.transaction as (
+                    f: (tx: unknown) => Promise<unknown>,
+                    c?: unknown,
+                  ) => Promise<unknown>
+                )((tx) => fn(wrapSelect(tx as typeof realDb)), config);
             }
-            return builder;
-          };
-        },
-      });
+            if (prop !== "select") return Reflect.get(target, prop, receiver);
+            return (...args: unknown[]) => {
+              const builder = (target.select as (...a: unknown[]) => unknown)(...args);
+              const firstArg = args[0] as Record<string, unknown> | undefined;
+              if (!bypassedCount && firstArg && "n" in firstArg && Object.keys(firstArg).length === 1) {
+                return new Proxy(builder as object, {
+                  get(bTarget, bProp, bRecv) {
+                    if (bProp !== "from") return Reflect.get(bTarget, bProp, bRecv);
+                    return (...fromArgs: unknown[]) => {
+                      const q = (bTarget as { from: (...a: unknown[]) => unknown }).from(...fromArgs);
+                      return new Proxy(q as object, {
+                        get(qTarget, qProp, qRecv) {
+                          if (qProp !== "where") return Reflect.get(qTarget, qProp, qRecv);
+                          return (...whereArgs: unknown[]) => {
+                            const exec = (qTarget as { where: (...a: unknown[]) => Promise<unknown> }).where(
+                              ...whereArgs,
+                            );
+                            return exec.then((rows) => {
+                              if (!bypassedCount && fromArgs[0] === dbRows) {
+                                bypassedCount = true;
+                                return [{ n: 1 }];
+                              }
+                              return rows;
+                            });
+                          };
+                        },
+                      });
+                    };
+                  },
+                });
+              }
+              return builder;
+            };
+          },
+        });
+      const racingDb = wrapSelect(realDb);
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
       const out = await run.call(
@@ -1561,7 +1564,7 @@ describe("code_run: server workspace integration (PGlite)", () => {
         { deps: { ...server.deps, db: racingDb }, pureReadRecomputeMaxRows: 1 },
       );
 
-      expect(injectedConcurrentRow).toBe(true);
+      expect(bypassedCount).toBe(true);
       expect(out.isError).toBe(false);
       const parsed = parseResultJson(out.content) as { ok: boolean; text: string };
       expect(parsed.ok).toBe(true);
@@ -1820,6 +1823,208 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(afterTasks?.calcDoneVersion).toBe(9);
       expect(afterProjects?.calcDoneVersion).toBe(9);
       expect(afterProjRow?.computed).toEqual({ p_wsum: 0 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 #1: pureRead query_base reads rollup inputs and linked freshness from one REPEATABLE READ snapshot and ignores unrelated linked volatile formulas",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "SnapshotRecalcRace");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      // Linked table with non-volatile `Weighted = Hours * 2` AND an unrelated volatile `Today = today()`.
+      const tasksBase = await bApi.create(workspaceId, { title: "RaceTasks" });
+      const tasksInitial = tasksBase.tables[0];
+      if (!tasksInitial) throw new Error("RaceTasks missing");
+      const tasksTable = await bApi.saveSchema(workspaceId, tasksBase.id, tasksInitial.id, {
+        parentVersion: tasksInitial.schemaVersion,
+        defs: [
+          ...tasksInitial.defs,
+          { id: "p_hours", name: "Hours", type: "number" },
+          {
+            id: "p_weighted",
+            name: "Weighted",
+            type: "formula",
+            formula: { expression: 'prop("Hours") * 2' },
+          },
+          {
+            id: "p_unrelated_today",
+            name: "UnrelatedToday",
+            type: "formula",
+            formula: { expression: "today()" },
+          },
+        ],
+      });
+      const t1 = await bApi.createRow(workspaceId, tasksBase.id, tasksTable.id, {
+        props: { [tasksTable.titlePropId]: "T1", p_hours: 1 },
+      });
+      const t2 = await bApi.createRow(workspaceId, tasksBase.id, tasksTable.id, {
+        props: { [tasksTable.titlePropId]: "T2", p_hours: 2 },
+      });
+
+      const projectsBase = await bApi.create(workspaceId, { title: "RaceProjects" });
+      const projectsInitial = projectsBase.tables[0];
+      if (!projectsInitial) throw new Error("RaceProjects missing");
+      const projectsTable = await bApi.saveSchema(workspaceId, projectsBase.id, projectsInitial.id, {
+        parentVersion: projectsInitial.schemaVersion,
+        defs: [
+          ...projectsInitial.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: tasksTable.id } },
+          {
+            id: "p_total",
+            name: "Total",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_weighted", fn: "sum" },
+          },
+        ],
+      });
+      await bApi.createRow(workspaceId, projectsBase.id, projectsTable.id, {
+        props: { [projectsTable.titlePropId]: "P1", p_tasks: [t1.id, t2.id] },
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // 1. Unrelated volatile formula on linked table with stale calcDay must NOT falsely mark rollup stale.
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcDay: "2020-01-01" })
+        .where(eq(dbTables.id, tasksTable.id));
+      const unrelatedOut = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "RaceProjects" })).text;',
+      });
+      expect(unrelatedOut.isError).toBe(false);
+      const unrelatedText = parseResultJson(unrelatedOut.content) as string;
+      expect(unrelatedText).toContain('"Total":"6"');
+      expect(unrelatedText).not.toContain('freshness: "stale"');
+
+      // 2. Race real `runRecalc` concurrently with `code_run` `query_base` when Tasks has stale cached 99 -> 6.
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 10, calcDoneVersion: 9 })
+        .where(eq(dbTables.id, tasksTable.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ calcVersion: 9, computed: { p_weighted: 99 } })
+        .where(eq(dbRows.id, t1.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ calcVersion: 9, computed: { p_weighted: 0 } })
+        .where(eq(dbRows.id, t2.id));
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 10, calcDoneVersion: 9 })
+        .where(eq(dbTables.id, projectsTable.id));
+
+      // Trigger real `runRecalc` as soon as the read-only snapshot transaction starts, verifying `tx`
+      // never mixes pre-recalc linked rows (`Total=99`) with post-recalc freshness metadata (no stale marker).
+      let kickedRecalc: Promise<void> | null = null;
+      const realDb = server.deps.db;
+      const wrappedDb = new Proxy(realDb, {
+        get(target, prop, receiver) {
+          if (prop !== "transaction") return Reflect.get(target, prop, receiver);
+          return (fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+            (target.transaction as (f: (tx: unknown) => Promise<unknown>, c?: unknown) => Promise<unknown>)(
+              async (tx) => {
+                if (!kickedRecalc) kickedRecalc = runRecalc(server.deps, tasksTable.id);
+                return await fn(tx);
+              },
+              config,
+            );
+        },
+      });
+
+      const out = await run.call(
+        CODE_RUN_TOOL,
+        { code: 'return (await call("query_base", { base: "RaceProjects" })).text;' },
+        { deps: { ...server.deps, db: wrappedDb } },
+      );
+      if (kickedRecalc) await kickedRecalc;
+      expect(out.isError).toBe(false);
+      const text = parseResultJson(out.content) as string;
+      const hasStale = text.includes('freshness: "stale"');
+      const isOld99 = text.includes('"Total":"99"');
+      const isFresh6 = text.includes('"Total":"6"');
+      // Returned values and freshness MUST agree from one snapshot: never old 99 without `freshness: "stale"`.
+      expect(isOld99 || isFresh6).toBe(true);
+      if (isOld99) expect(hasStale).toBe(true);
+      if (isFresh6) expect(hasStale).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 #2: pending invalid formula after real schema save recomputes error within cap and marks stale above cap",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "PendingInvalidFormula");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const base = await bApi.create(workspaceId, { title: "InvalidFormulaBase" });
+      const initialTable = base.tables[0];
+      if (!initialTable) throw new Error("InvalidFormulaBase missing");
+      const validTable = await bApi.saveSchema(workspaceId, base.id, initialTable.id, {
+        parentVersion: initialTable.schemaVersion,
+        defs: [
+          ...initialTable.defs,
+          { id: "p_val", name: "Val", type: "formula", formula: { expression: "10" } },
+        ],
+      });
+      const r1 = await bApi.createRow(workspaceId, base.id, validTable.id, {
+        props: { [validTable.titlePropId]: "Row A" },
+      });
+      const r2 = await bApi.createRow(workspaceId, base.id, validTable.id, {
+        props: { [validTable.titlePropId]: "Row B" },
+      });
+
+      // Perform a real `saveSchema` replacing the only formula `10` with invalid `10 +` while the
+      // recalc worker is paused, capturing the exact state between schema commit and worker run.
+      const pausedDeps = { ...server.deps };
+      await stopRecalcs(pausedDeps);
+      const [beforeRow] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, validTable.id));
+      if (!beforeRow) throw new Error("table row missing");
+
+      const savedTable = await saveSchema(pausedDeps, beforeRow, {
+        parentVersion: beforeRow.schemaVersion,
+        defs: beforeRow.defs.map((d) => (d.id === "p_val" ? { ...d, formula: { expression: "10 +" } } : d)),
+      });
+      const plan = planFormulas(savedTable.defs);
+      expect(plan.order).toHaveLength(0);
+      expect(plan.errors.size).toBe(1);
+      expect(savedTable.calcDoneVersion).toBeLessThan(savedTable.calcVersion);
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // 1. Within row cap: recomputes in memory so Val reflects the formula error (NOT stale "10"), zero DB writes.
+      const withinCapOut = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "InvalidFormulaBase" })).text;',
+      });
+      expect(withinCapOut.isError).toBe(false);
+      const withinText = parseResultJson(withinCapOut.content) as string;
+      expect(withinText).not.toContain('"Val":"10"');
+      expect(withinText).toContain('"Val":"#');
+
+      // 2. Above row cap (cap=1, 2 rows): falls back to SQL with explicit `freshness: "stale"`, zero DB writes.
+      const aboveCapOut = await run.call(
+        CODE_RUN_TOOL,
+        { code: 'return (await call("query_base", { base: "InvalidFormulaBase", limit: 2 })).text;' },
+        { pureReadRecomputeMaxRows: 1 },
+      );
+      expect(aboveCapOut.isError).toBe(false);
+      const aboveText = parseResultJson(aboveCapOut.content) as string;
+      expect(aboveText).toContain('freshness: "stale"');
+      expect(aboveText).toContain('"Val":"10"');
+
+      // Verify zero DB writes occurred during both pureRead queries.
+      const [afterTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, validTable.id));
+      const [afterR1] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r1.id));
+      const [afterR2] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r2.id));
+      expect(afterTable?.calcDoneVersion).toBe(savedTable.calcDoneVersion);
+      expect(afterR1?.computed).toEqual({ p_val: 10 });
+      expect(afterR2?.computed).toEqual({ p_val: 10 });
     },
     SERVER_TEST_MS,
   );

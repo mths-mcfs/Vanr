@@ -551,11 +551,11 @@ export async function computeRowsInMemory<R extends CalcRow & { computed: Record
   db: Db,
   table: TableRow,
   rows: readonly R[],
-  ctx: { now: number; names: Names; signal?: AbortSignal },
+  ctx: { now: number; names: Names; signal?: AbortSignal; linked?: Linked },
 ): Promise<R[]> {
   if (!rows.length) return [];
   throwIfAborted(ctx.signal);
-  const linked = await loadLinked(db, table, rows, ctx.signal);
+  const linked = ctx.linked ?? (await loadLinked(db, table, rows, ctx.signal));
   throwIfAborted(ctx.signal);
   const plan = planFormulas(table.defs);
   const out: R[] = [];

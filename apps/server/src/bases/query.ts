@@ -27,7 +27,7 @@ import type { PropDef } from "@vanr/engine/props";
 import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { HttpError } from "../http";
-import type { RowRow, TableRow } from "./core";
+import type { RowRow, TableRow, Tx } from "./core";
 
 const { dbRows: R } = schema;
 
@@ -403,7 +403,7 @@ function rowsWhere(table: TableRow, q: Narrowing, ctx: QueryCtx): SQL {
   return and(...conds) as SQL;
 }
 
-export async function queryRows(db: Db, table: TableRow, q: RowQuery, ctx: QueryCtx): Promise<RowPage> {
+export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: QueryCtx): Promise<RowPage> {
   const defs = table.defs;
   validateSorts(q.sorts, defs);
   const where = rowsWhere(table, q, ctx);
@@ -672,7 +672,7 @@ export async function queryRowsInMemory<R extends InMemoryRow>(
 }
 
 /** Rows in the order of the ids asked for. */
-async function rowsById(db: Db, tableId: string, ids: string[]): Promise<RowRow[]> {
+async function rowsById(db: Db | Tx, tableId: string, ids: string[]): Promise<RowRow[]> {
   if (!ids.length) return [];
   const rows = await db
     .select()
