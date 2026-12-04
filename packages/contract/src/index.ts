@@ -350,12 +350,16 @@ export type {
 export type { LiveFrameHeader } from "./live-frame.ts";
 export { decodeLiveFrame, encodeLiveFrame } from "./live-frame.ts";
 export type {
+  ConflictingMemory,
   ConsolidatedMemoryItem,
   Memory,
   MemoryConsolidation,
+  MemoryConsolidationTier1,
   MemoryKind,
   MemoryOrigin,
   MemoryReview,
+  MemoryReviewReason,
+  MemoryReviewResolution,
   MemoryScope,
   MemoryVersion,
 } from "./memory.ts";

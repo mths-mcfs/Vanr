@@ -17,6 +17,7 @@ import {
   consolidationsOf,
   discardConsolidation,
   normalizeItems,
+  runTier1PrePass,
   startConsolidation,
   toConsolidation,
 } from "./memory-consolidation";
@@ -63,7 +64,13 @@ const author = () => ({ type: "person" as const, id: me.userId });
 function remember(
   agent: AgentRow,
   text: string,
-  extra: { path?: string; pinned?: boolean; untrusted?: boolean } = {},
+  extra: {
+    path?: string;
+    pinned?: boolean;
+    untrusted?: boolean;
+    validUntil?: Date | null;
+    replaces?: string | null;
+  } = {},
 ) {
   return createMemory(
     server.deps.db,
@@ -77,6 +84,8 @@ function remember(
       kind: "fact",
       pinned: extra.pinned ?? false,
       untrustedSource: extra.untrusted ?? false,
+      validUntil: extra.validUntil ?? null,
+      replaces: extra.replaces ?? null,
       source: "manual",
       origin: { by: author(), name: null, channel: null, at: server.deps.now().toISOString() },
     },
@@ -133,7 +142,7 @@ describe("starting", () => {
   test("starting a consolidation asks the runtime for the proposal, which comes back ready to review", async () => {
     const agent = await newAgent("lia");
     await remember(agent, "The office opens at 9.");
-    await remember(agent, "the office opens at 9.");
+    await remember(agent, "The office closes at 6.");
     const row = await startConsolidation(server.deps, me, agent);
     await server.deps.runtime.settle();
     const [ready] = await consolidationsOf(server.deps.db, agent);
@@ -149,7 +158,7 @@ describe("starting", () => {
   test("a rejected completion fails the job and allows another consolidation to start", async () => {
     const agent = await newAgent("rejected");
     await remember(agent, "Office opens at 9");
-    await remember(agent, "office opens at 9");
+    await remember(agent, "Office closes at 6");
     const deps = {
       ...server.deps,
       runtime: {
@@ -167,6 +176,110 @@ describe("starting", () => {
     const next = await startConsolidation(deps, me, agent);
     await deps.runtime.settle();
     expect(next.id).not.toBe(row.id);
+  });
+
+  test("Tier-1 pre-pass resolves expired, duplicate, and superseded items deterministically and skips Tier-2 LLM", async () => {
+    const agent = await newAgent("tier1_skip");
+    const past = new Date(server.deps.now().getTime() - 60_000);
+    const expired = await remember(agent, "Old temporary promo code.", { validUntil: past });
+    const dup1 = await remember(agent, "The office opens at 9.");
+    const dup2 = await remember(agent, "  the   office opens at 9! ", { untrusted: true });
+    const pre = runTier1PrePass([expired, dup1, dup2], server.deps.now());
+    expect(pre.stats.expired).toBe(1);
+    expect(pre.stats.deduplicated).toBe(1);
+    expect(pre.stats.skippedLlm).toBe(true);
+    expect(pre.stats.savedBytes).toBeGreaterThan(0);
+    expect(pre.remaining).toHaveLength(0);
+
+    let llmCalls = 0;
+    const deps = {
+      ...server.deps,
+      runtime: {
+        ...server.deps.runtime,
+        complete: async () => {
+          llmCalls++;
+          throw new Error("Tier-2 should have been skipped");
+        },
+      },
+    };
+    const started = await startConsolidation(deps, me, agent);
+    await deps.runtime.settle();
+    expect(llmCalls).toBe(0);
+    const [ready] = await consolidationsOf(deps.db, agent);
+    if (!ready) throw new Error("expected ready consolidation");
+    expect(ready.id).toBe(started.id);
+    expect(ready.status).toBe("ready");
+    expect(ready.tier1Stats?.skippedLlm).toBe(true);
+    expect(ready.tier1Stats?.expired).toBe(1);
+    expect(ready.tier1Stats?.deduplicated).toBe(1);
+    expect(toConsolidation(ready).tier1?.skippedLlm).toBe(true);
+
+    // Applying archives the expired item and supersedes duplicates with bitemporal lineage.
+    const applied = await applyConsolidation(deps, me, agent, started.id);
+    expect(applied.status).toBe("applied");
+    expect((await memoryOf(expired.id)).archived).toBe(true);
+    const dup1After = await memoryOf(dup1.id);
+    const dup2After = await memoryOf(dup2.id);
+    expect(dup1After.archived).toBe(true);
+    expect(dup1After.supersededBy).toBeTruthy();
+    expect(dup2After.supersededBy).toBe(dup1After.supersededBy);
+    if (!dup1After.supersededBy) throw new Error("expected supersededBy");
+    const merged = await memoryOf(dup1After.supersededBy);
+    expect(merged.untrustedSource).toBe(true);
+  });
+
+  test("Tier-1 pre-pass filters expired/superseded/duplicate items before sending remaining items to Tier-2 LLM", async () => {
+    const agent = await newAgent("tier1_partial");
+    const past = new Date(server.deps.now().getTime() - 60_000);
+    const expired = await remember(agent, "Expired banner text", { validUntil: past });
+    const oldLink = await remember(agent, "Legacy API host");
+    const newerLink = await remember(agent, "New API host", { replaces: oldLink.id });
+    const uniqueA = await remember(agent, "Billing runs on Fridays.");
+    const uniqueB = await remember(agent, "Support hours are 8am to 5pm.");
+
+    const sentPrompts: string[] = [];
+    const deps = {
+      ...server.deps,
+      runtime: {
+        ...server.deps.runtime,
+        complete: async (req: { prompt: string }) => {
+          sentPrompts.push(req.prompt);
+          return {
+            ok: true as const,
+            runId: newId("run"),
+            text: JSON.stringify({
+              items: [
+                { action: "keep", sources: [newerLink.id] },
+                { action: "keep", sources: [uniqueA.id] },
+                { action: "keep", sources: [uniqueB.id] },
+              ],
+            }),
+          };
+        },
+      },
+    };
+    await startConsolidation(deps, me, agent);
+    await deps.runtime.settle();
+    expect(sentPrompts).toHaveLength(1);
+    // Expired and superseded items must NOT be sent to Tier-2 LLM!
+    expect(sentPrompts[0]).not.toContain(expired.id);
+    expect(sentPrompts[0]).not.toContain(oldLink.id);
+    expect(sentPrompts[0]).toContain(uniqueA.id);
+    expect(sentPrompts[0]).toContain(uniqueB.id);
+    const [ready] = await consolidationsOf(deps.db, agent);
+    expect(ready?.status).toBe("ready");
+    expect(ready?.tier1Stats).toMatchObject({
+      expired: 1,
+      superseded: 1,
+      skippedLlm: false,
+    });
+    expect(ready?.tier1Stats?.savedBytes).toBeGreaterThan(0);
+    expect(
+      ready?.items
+        .filter((i) => i.action === "drop")
+        .map((i) => i.sources[0])
+        .sort(),
+    ).toEqual([expired.id, oldLink.id].sort());
   });
 
   test("an agent has one open consolidation at most: a second open one is rejected by the database", async () => {

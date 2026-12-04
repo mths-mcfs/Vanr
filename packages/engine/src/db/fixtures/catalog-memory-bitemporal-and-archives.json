@@ -1,0 +1,301 @@
+{
+  "extensions": [],
+  "tables": ["thread_compaction_archives"],
+  "columns": [
+    {
+      "table": "memories",
+      "name": "confidence",
+      "type": "double precision",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "memories",
+      "name": "superseded_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memories",
+      "name": "valid_from",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memories",
+      "name": "valid_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memory_consolidations",
+      "name": "tier1_stats",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memory_reviews",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memory_reviews",
+      "name": "conflicting_memory_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memory_reviews",
+      "name": "reason",
+      "type": "text",
+      "notNull": true,
+      "default": "'untrusted_source'::text",
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "audience_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "entries_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "run_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "source_channel_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "span_hash",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "summary",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "token_count",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "memories",
+      "name": "memories_confidence_not_null",
+      "type": "n",
+      "definition": "NOT NULL confidence"
+    },
+    {
+      "table": "memories",
+      "name": "memories_superseded_by_memories_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (superseded_by) REFERENCES memories(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "memory_reviews",
+      "name": "memory_reviews_conflicting_memory_id_memories_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (conflicting_memory_id) REFERENCES memories(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "memory_reviews",
+      "name": "memory_reviews_reason_chk",
+      "type": "c",
+      "definition": "CHECK ((reason = ANY (ARRAY['untrusted_source'::text, 'contradiction'::text])))"
+    },
+    {
+      "table": "memory_reviews",
+      "name": "memory_reviews_reason_not_null",
+      "type": "n",
+      "definition": "NOT NULL reason"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_channel_id_channels_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_channel_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL channel_id"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_entries_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL entries_json"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_run_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL run_id"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_source_channel_id_channels_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (source_channel_id) REFERENCES channels(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_span_hash_not_null",
+      "type": "n",
+      "definition": "NOT NULL span_hash"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_summary_not_null",
+      "type": "n",
+      "definition": "NOT NULL summary"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_token_count_not_null",
+      "type": "n",
+      "definition": "NOT NULL token_count"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "memories",
+      "name": "memories_valid_until_idx",
+      "definition": "CREATE INDEX memories_valid_until_idx ON public.memories USING btree (workspace_id, valid_until) WHERE (valid_until IS NOT NULL)"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_pkey",
+      "definition": "CREATE UNIQUE INDEX thread_compaction_archives_pkey ON public.thread_compaction_archives USING btree (id)"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_run_span_uq",
+      "definition": "CREATE UNIQUE INDEX thread_compaction_archives_run_span_uq ON public.thread_compaction_archives USING btree (run_id, span_hash)"
+    },
+    {
+      "table": "thread_compaction_archives",
+      "name": "thread_compaction_archives_scope_idx",
+      "definition": "CREATE INDEX thread_compaction_archives_scope_idx ON public.thread_compaction_archives USING btree (workspace_id, channel_id, thread_id, created_at)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

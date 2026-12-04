@@ -3,11 +3,12 @@
 // fails the review without applying anything.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
-import { createMemory } from "./agent-memory";
+import { createMemory, memoriesAt, memoryVersionsOf } from "./agent-memory";
 import type { WorkspaceMember } from "./context";
 import { HttpError } from "./http";
 import { createWorkspace, joinWorkspace } from "./members";
@@ -19,6 +20,7 @@ import {
   reviewsFor,
 } from "./memory-reviews";
 import { viewMemoryReview } from "./memory-view";
+import { BUILTIN_TOOLS, runTool, type ToolContext } from "./runtime/tools";
 import type { RunningServer } from "./server";
 
 let server: RunningServer;
@@ -227,5 +229,256 @@ describe("memory reviews", () => {
       baseSha256: contentSha256("Old"),
     });
     expect(await code(approveReview(server.deps, ana, edit.id))).toBe("ok");
+  });
+
+  test("contradiction flow: remember routes conflict to review, supersede preserves asOf history and path uniqueness", async () => {
+    const t1 = new Date("2026-12-01T10:00:00.000Z");
+    const t2 = new Date("2026-12-01T11:00:00.000Z");
+    const t3 = new Date("2026-12-01T12:00:00.000Z");
+    const channelId = newId("ch");
+    await server.deps.db.insert(schema.channels).values({
+      id: channelId,
+      workspaceId,
+      name: `ops-${newId("c")}`,
+      visibility: "public",
+    });
+    const [channel] = await server.deps.db
+      .select()
+      .from(schema.channels)
+      .where(eq(schema.channels.id, channelId));
+    const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, agentId));
+    if (!channel || !agent) throw new Error("missing fixtures");
+
+    const oldMem = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "office-hours",
+        text: "Office opens at 9am.",
+        kind: "fact",
+        source: "conversation",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: { type: "person", id: ana.userId }, channel: null, name: "Ana" },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+
+    const makeCtx = (nowAt: Date): ToolContext => ({
+      deps: { ...server.deps, now: () => nowAt },
+      workspaceId,
+      agent,
+      channel,
+      runId: newId("run"),
+      threadId: null,
+      trigger: { id: newId("msg"), authorId: ana.userId, authorName: "Ana" },
+      personId: ana.userId,
+      signal: new AbortController().signal,
+      risk: new RiskTracker(),
+      delegate: async () => "",
+      requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
+      settleApproval: async () => {},
+      recordDecision: async () => {},
+      standingRule: async () => null,
+      review: async () => null,
+      ask: async () => null,
+      recordAction: async () => {},
+      postCard: async () => {
+        throw new Error("unexpected card");
+      },
+      toolTerminal: () => {},
+    });
+
+    // Trusted run writes a contradicting memory -> routed to memory_reviews with reason="contradiction".
+    const res = await runTool(makeCtx(t2), BUILTIN_TOOLS, "remember", {
+      about: "office-hours",
+      text: "Office opens at 10am.",
+      kind: "fact",
+    });
+    expect(res.isError).toBe(false);
+    expect(res.content).toContain("contradicts");
+
+    const pending = await reviewsFor(server.deps.db, ana, agentId);
+    const conflictReview = pending.find((r) => r.conflictingMemoryId === oldMem.id);
+    if (!conflictReview) throw new Error("expected contradiction review");
+    expect(conflictReview.reason).toBe("contradiction");
+
+    const viewed = await viewMemoryReview(server.deps.db, ana, conflictReview);
+    expect(viewed.reason).toBe("contradiction");
+    expect(viewed.reasons).toContain("contradiction");
+    expect(viewed.conflictingMemoryId).toBe(oldMem.id);
+    expect(viewed.conflictingMemory?.text).toBe("Office opens at 9am.");
+
+    // Resolve via "supersede" at t3.
+    const depsAtT3 = { ...server.deps, now: () => t3 };
+    const resolved = await approveReview(depsAtT3, ana, conflictReview.id, "supersede");
+    expect(resolved.status).toBe("approved");
+    expect(resolved.note).toBe("supersede");
+    expect(resolved.resultMemoryId).toBeTruthy();
+
+    const [oldAfter] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, oldMem.id));
+    const [newAfter] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, resolved.resultMemoryId ?? ""));
+    if (!newAfter) throw new Error("expected new memory");
+    expect(oldAfter?.archived).toBe(true);
+    expect(oldAfter?.validUntil?.toISOString()).toBe(t3.toISOString());
+    expect(oldAfter?.supersededBy).toBe(newAfter.id);
+    expect(newAfter.text).toBe("Office opens at 10am.");
+    expect(newAfter.validFrom?.toISOString()).toBe(t3.toISOString());
+    // Pure contradiction (no flag A) stays trusted (`untrustedSource: false`).
+    expect(newAfter.untrustedSource).toBe(false);
+
+    // Both old and new have immutable memory_versions recorded.
+    expect((await memoryVersionsOf(server.deps.db, oldMem.id)).map((v) => v.op)).toEqual([
+      "create",
+      "archive",
+    ]);
+    expect((await memoryVersionsOf(server.deps.db, newAfter.id)).map((v) => v.op)).toEqual(["create"]);
+
+    // Bitemporal asOf read: before t3 returns old fact; at/after t3 returns new fact.
+    const scopeWhere = eq(schema.memories.about, "office-hours");
+    const atT2 = await memoriesAt(server.deps.db, scopeWhere, { asOf: t2 });
+    expect(atT2.map((m) => m.text)).toEqual(["Office opens at 9am."]);
+    const atT3 = await memoriesAt(server.deps.db, scopeWhere, { asOf: t3 });
+    expect(atT3.map((m) => m.text)).toEqual(["Office opens at 10am."]);
+
+    // Named path supersession: replacing a named file at the same path hits zero unique index collision.
+    const namedOld = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        path: "clients/acme-policy.md",
+        text: "Billing currency is USD.",
+        kind: "fact",
+        source: "memory_tool",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const namedConflict = await review({
+      path: "clients/acme-policy.md",
+      text: "Billing currency is EUR.",
+      reason: "contradiction",
+      conflictingMemoryId: namedOld.id,
+      baseSha256: contentSha256(namedOld.text),
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t2.toISOString(), by: null, channel: null, name: null },
+    });
+    const namedDone = await approveReview(depsAtT3, ana, namedConflict.id, "supersede");
+    expect(namedDone.status).toBe("approved");
+    const [namedOldAfter] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, namedOld.id));
+    expect(namedOldAfter?.archived).toBe(true);
+    expect(namedOldAfter?.supersededBy).toBe(namedDone.resultMemoryId);
+  });
+
+  test("contradiction resolution actions: keep_both preserves both memories; stale conflict fails atomically", async () => {
+    const existing = await createMemory(
+      server.deps.db,
+      server.deps.now(),
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "deploy-window",
+        text: "Always deploy on Tuesdays.",
+        kind: "decision",
+        source: "manual",
+        origin: { at: server.deps.now().toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const keepBothRev = await review({
+      path: null,
+      about: "deploy-window",
+      text: "Never deploy on Tuesdays for billing.",
+      reason: "contradiction",
+      conflictingMemoryId: existing.id,
+      baseSha256: contentSha256(existing.text),
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: server.deps.now().toISOString(), by: null, channel: null, name: null },
+    });
+    const kept = await approveReview(server.deps, ana, keepBothRev.id, "keep_both");
+    expect(kept.status).toBe("approved");
+    expect(kept.note).toBe("keep_both");
+    const [origStillActive] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, existing.id));
+    const [addedActive] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, kept.resultMemoryId ?? ""));
+    expect(origStillActive?.archived).toBe(false);
+    expect(origStillActive?.supersededBy).toBeNull();
+    expect(addedActive?.archived).toBe(false);
+
+    // Stale conflict: conflicting memory changed since review was queued -> supersede fails atomically.
+    const staleRev = await review({
+      path: null,
+      about: "deploy-window",
+      text: "Always deploy on Wednesdays.",
+      reason: "contradiction",
+      conflictingMemoryId: existing.id,
+      baseSha256: contentSha256("Outdated text"),
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: server.deps.now().toISOString(), by: null, channel: null, name: null },
+    });
+    expect(await code(approveReview(server.deps, ana, staleRev.id, "supersede"))).toBe(
+      "memory_review.changed",
+    );
+    const [failedRow] = await server.deps.db
+      .select()
+      .from(schema.memoryReviews)
+      .where(eq(schema.memoryReviews.id, staleRev.id));
+    expect(failedRow).toMatchObject({ status: "failed", note: "changed_since" });
+    const [untouched] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, existing.id));
+    expect(untouched?.archived).toBe(false);
+    expect(untouched?.supersededBy).toBeNull();
+  });
+
+  test("strict D5-2 audience scoping: workspace reviews are admin-only and person reviews hide from admins", async () => {
+    const wsRev = await review({
+      scope: "workspace",
+      path: `ws/${newId("w")}.md`,
+      text: "Workspace policy v2.",
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: server.deps.now().toISOString(), by: null, channel: null, name: null },
+    });
+    const betoPersonal = await review({
+      scope: "person",
+      ownerUserId: beto.userId,
+      path: `me/${newId("u")}.md`,
+      text: "Beto prefers morning standups.",
+    });
+
+    // Beto (member, even though he owns the agent) cannot see or decide workspace reviews.
+    expect((await reviewsFor(server.deps.db, beto)).some((r) => r.id === wsRev.id)).toBe(false);
+    expect(await code(approveReview(server.deps, beto, wsRev.id))).toBe("forbidden");
+    // Ana (workspace owner/admin) CAN see and decide workspace reviews, but CANNOT see Beto's person review.
+    expect((await reviewsFor(server.deps.db, ana)).some((r) => r.id === wsRev.id)).toBe(true);
+    expect((await reviewsFor(server.deps.db, ana)).some((r) => r.id === betoPersonal.id)).toBe(false);
+    expect(await code(approveReview(server.deps, ana, betoPersonal.id))).toBe("not_found");
+
+    // Ana approves workspace review; Beto approves his own person review.
+    expect((await approveReview(server.deps, ana, wsRev.id)).status).toBe("approved");
+    expect((await approveReview(server.deps, beto, betoPersonal.id)).status).toBe("approved");
   });
 });

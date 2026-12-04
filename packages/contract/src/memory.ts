@@ -13,6 +13,15 @@ export interface ConsolidatedMemoryItem {
   untrustedSource: boolean;
 }
 
+export interface MemoryConsolidationTier1 {
+  deduplicated: number;
+  expired: number;
+  resolvedItems: number;
+  savedBytes: number;
+  skippedLlm: boolean;
+  superseded: number;
+}
+
 /** New set proposed for the agent's memory. Nothing changes until it is applied. */
 export interface MemoryConsolidation {
   id: string;
@@ -24,10 +33,29 @@ export interface MemoryConsolidation {
   error: string | null;
   items: ConsolidatedMemoryItem[];
   status: "applied" | "discarded" | "failed" | "ready" | "running";
+  /** Deterministic Tier-1 pre-pass savings reported before Tier-2 LLM synthesis. */
+  tier1?: MemoryConsolidationTier1 | null;
   total: number;
 }
 
 export type MemoryKind = "decision" | "fact" | "lesson" | "preference";
+
+export type MemoryReviewReason = "contradiction" | "untrusted_source";
+
+export type MemoryReviewResolution = "keep_both" | "supersede";
+
+/** Snapshot of an existing active memory contradicted by a pending review candidate. */
+export interface ConflictingMemory {
+  id: string;
+  about: string | null;
+  confidence: number;
+  kind: MemoryKind;
+  path: string | null;
+  text: string;
+  updatedAt: string;
+  validFrom: string | null;
+  validUntil: string | null;
+}
 
 /** Memory store: the agent's, the person's (only they see it) or the workspace's (the agent only reads). */
 export type MemoryScope = "agent" | "person" | "workspace";
@@ -49,6 +77,7 @@ export interface Memory {
   /** Owner in the agent store; writer in the person store; null in the workspace store. */
   agentId: string | null;
   archived: boolean;
+  confidence?: number;
   createdAt: string;
   editorUserId: string | null;
   kind: MemoryKind;
@@ -62,10 +91,13 @@ export interface Memory {
   /** SHA-256 of the text: send it back in `updateMemory` so you do not overwrite someone else's change. */
   sha256: string;
   source: string | null;
+  supersededBy?: string | null;
   text: string;
   untrustedSource: boolean;
   updatedAt: string;
   uses: number;
+  validFrom?: string | null;
+  validUntil?: string | null;
   verified: boolean;
 }
 
@@ -87,11 +119,13 @@ export interface MemoryVersion {
   text: string;
 }
 
-/** Memory write from a run that read outside content: waits for a person. */
+/** Memory write from a run that read outside content or contradicted an active memory: waits for a person. */
 export interface MemoryReview {
   id: string;
   about: string | null;
   agentId: string;
+  conflictingMemory?: ConflictingMemory | null;
+  conflictingMemoryId?: string | null;
   createdAt: string;
   decidedAt: string | null;
   deciderUserId: string | null;
@@ -102,11 +136,12 @@ export interface MemoryReview {
   op: "archive" | "create" | "rename" | "update";
   origin: MemoryOrigin;
   path: string | null;
-  /** What raised flag A (`mail_read inbox/INBOX/42`). */
+  reason?: MemoryReviewReason;
+  /** What raised flag A (`mail_read inbox/INBOX/42`) and/or `contradiction`. */
   reasons: string[];
   resultMemoryId: string | null;
   runId: string | null;
-  scope: "agent" | "person";
+  scope: MemoryScope;
   status: "approved" | "failed" | "pending" | "rejected";
   /** The text that stays if approved. */
   text: string;

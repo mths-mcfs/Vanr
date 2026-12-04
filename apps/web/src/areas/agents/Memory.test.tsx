@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
+import { endpoints } from "@vanr/client";
+import type { MemoryReview } from "@vanr/contract";
 import { newServer, renderApp } from "../../../test/app.tsx";
 
 const BASE = "/workspace/workspace_birchwood/agents/agt_scout";
@@ -144,5 +146,245 @@ describe("the agent's memory", () => {
     expect(files.textContent).toContain("clients/acme.md");
     await app.user.click(screen.getByRole("link", { name: /Back to Scout/ }));
     await screen.findByRole("heading", { level: 1, name: "Scout" });
+  });
+
+  test("contradiction review queue renders Existing vs Proposed side by side and resolves via Keep existing, Supersede old, and Keep both", async () => {
+    const server = newServer();
+    const now = "2026-11-14T12:00:00.000Z";
+    const pendingReviews: MemoryReview[] = [
+      {
+        id: "mrv_1",
+        about: "paper",
+        agentId: "agt_scout",
+        conflictingMemoryId: "mem_paper",
+        conflictingMemory: {
+          id: "mem_paper",
+          about: "paper",
+          confidence: 1,
+          kind: "fact",
+          path: null,
+          text: "The shop orders paper on Mondays.",
+          updatedAt: now,
+          validFrom: null,
+          validUntil: null,
+        },
+        createdAt: now,
+        decidedAt: null,
+        deciderUserId: null,
+        kind: "fact",
+        memoryId: null,
+        newPath: null,
+        note: null,
+        op: "create",
+        origin: { at: now, by: null, channel: "#general", name: null },
+        path: null,
+        reason: "contradiction",
+        reasons: ["contradiction"],
+        resultMemoryId: null,
+        runId: null,
+        scope: "agent",
+        status: "pending",
+        text: "The shop orders paper on Fridays.",
+        tool: "remember",
+      },
+      {
+        id: "mrv_2",
+        about: "hours",
+        agentId: "agt_scout",
+        conflictingMemoryId: "mem_hours",
+        conflictingMemory: {
+          id: "mem_hours",
+          about: "hours",
+          confidence: 1,
+          kind: "fact",
+          path: null,
+          text: "Shop opens at 9am.",
+          updatedAt: now,
+          validFrom: null,
+          validUntil: null,
+        },
+        createdAt: now,
+        decidedAt: null,
+        deciderUserId: null,
+        kind: "fact",
+        memoryId: null,
+        newPath: null,
+        note: null,
+        op: "create",
+        origin: { at: now, by: null, channel: "#general", name: null },
+        path: null,
+        reason: "contradiction",
+        reasons: ["contradiction"],
+        resultMemoryId: null,
+        runId: null,
+        scope: "agent",
+        status: "pending",
+        text: "Shop opens at 10am.",
+        tool: "remember",
+      },
+      {
+        id: "mrv_3",
+        about: "shipping",
+        agentId: "agt_scout",
+        conflictingMemoryId: "mem_ship",
+        conflictingMemory: {
+          id: "mem_ship",
+          about: "shipping",
+          confidence: 1,
+          kind: "decision",
+          path: null,
+          text: "Use carrier A for local orders.",
+          updatedAt: now,
+          validFrom: null,
+          validUntil: null,
+        },
+        createdAt: now,
+        decidedAt: null,
+        deciderUserId: null,
+        kind: "decision",
+        memoryId: null,
+        newPath: null,
+        note: null,
+        op: "create",
+        origin: { at: now, by: null, channel: "#general", name: null },
+        path: null,
+        reason: "contradiction",
+        reasons: ["contradiction"],
+        resultMemoryId: null,
+        runId: null,
+        scope: "agent",
+        status: "pending",
+        text: "Use carrier B for urgent orders.",
+        tool: "remember",
+      },
+    ];
+    const decisions: { id: string; action: string; body: Record<string, unknown> }[] = [];
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const base = origFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "https://vanr.test");
+        if (parsed.pathname.endsWith("/memory-reviews") && (init.method ?? "GET") === "GET") {
+          return Response.json({ reviews: pendingReviews.filter((r) => r.status === "pending") });
+        }
+        const match = /\/memory-reviews\/([^/]+)\/(approve|reject)$/.exec(parsed.pathname);
+        if (match && (init.method ?? "GET") === "POST") {
+          const [, id = "", action = ""] = match;
+          const body = typeof init.body === "string" && init.body ? JSON.parse(init.body) : {};
+          decisions.push({ id, action, body });
+          const target = pendingReviews.find((r) => r.id === id);
+          if (target) target.status = action === "approve" ? "approved" : "rejected";
+          return Response.json(target ?? {});
+        }
+        return base(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("list", { name: "Pending reviews (3)" });
+    const cards = within(queue).getAllByRole("listitem");
+    expect(cards).toHaveLength(3);
+    // Uses #193 decision Callout with Existing vs Proposed comparison.
+    expect(cards[0]?.querySelector('[data-tone="decision"]')).not.toBeNull();
+    expect(cards[0]?.textContent).toContain("Existing");
+    expect(cards[0]?.textContent).toContain("The shop orders paper on Mondays.");
+    expect(cards[0]?.textContent).toContain("Proposed");
+    expect(cards[0]?.textContent).toContain("The shop orders paper on Fridays.");
+
+    // 1. Supersede old on mrv_1
+    await app.user.click(within(cards[0] as HTMLElement).getByRole("button", { name: "Supersede old" }));
+    expect(await screen.findByText("Superseded the old memory")).toBeDefined();
+    await waitFor(() => expect(screen.getByRole("list", { name: "Pending reviews (2)" })).toBeDefined());
+
+    // 2. Keep existing on mrv_2
+    const afterOne = within(screen.getByRole("list", { name: "Pending reviews (2)" })).getAllByRole(
+      "listitem",
+    );
+    await app.user.click(within(afterOne[0] as HTMLElement).getByRole("button", { name: "Keep existing" }));
+    expect(await screen.findByText("Kept the existing memory")).toBeDefined();
+    await waitFor(() => expect(screen.getByRole("list", { name: "Pending reviews (1)" })).toBeDefined());
+
+    // 3. Keep both on mrv_3
+    const afterTwo = within(screen.getByRole("list", { name: "Pending reviews (1)" })).getAllByRole(
+      "listitem",
+    );
+    await app.user.click(within(afterTwo[0] as HTMLElement).getByRole("button", { name: "Keep both" }));
+    expect(await screen.findByText("Kept both memories")).toBeDefined();
+    await waitFor(() => expect(screen.queryByRole("list", { name: /^Pending reviews/ })).toBeNull());
+
+    expect(decisions).toEqual([
+      { id: "mrv_1", action: "approve", body: { resolution: "supersede" } },
+      { id: "mrv_2", action: "reject", body: { note: "keep_existing" } },
+      { id: "mrv_3", action: "approve", body: { resolution: "keep_both" } },
+    ]);
+  });
+
+  test("rolling-upgrade wire decoders default missing bitemporal and contradiction fields cleanly", () => {
+    const listMem = endpoints.listAgentMemories.reply;
+    const listRev = endpoints.listMemoryReviews.reply;
+    if (listMem.kind !== "json" || listRev.kind !== "json") throw new Error("expected json replies");
+    const legacyMemory = {
+      id: "mem_legacy",
+      about: "paper",
+      agentId: "agt_scout",
+      archived: false,
+      createdAt: "2026-11-01T00:00:00.000Z",
+      editorUserId: null,
+      kind: "fact",
+      lastUsedAt: null,
+      origin: null,
+      path: null,
+      pinned: false,
+      replaces: null,
+      scope: "agent",
+      sha256: "abc",
+      source: null,
+      text: "Legacy fact",
+      untrustedSource: false,
+      updatedAt: "2026-11-01T00:00:00.000Z",
+      uses: 0,
+      verified: false,
+    };
+    const decodedMem = listMem.schema.check({ memories: [legacyMemory] }, "$");
+    expect(decodedMem.ok).toBe(true);
+    if (decodedMem.ok) {
+      expect(decodedMem.value[0]).toMatchObject({
+        validFrom: null,
+        validUntil: null,
+        supersededBy: null,
+        confidence: 1,
+      });
+    }
+    const legacyReview = {
+      id: "mrv_legacy",
+      about: null,
+      agentId: "agt_scout",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      decidedAt: null,
+      deciderUserId: null,
+      kind: "fact",
+      memoryId: null,
+      newPath: null,
+      note: null,
+      op: "create",
+      origin: { at: "2026-11-01T00:00:00.000Z", by: null, channel: null, name: null },
+      path: null,
+      reasons: ["mail_read inbox/1"],
+      resultMemoryId: null,
+      runId: null,
+      scope: "agent",
+      status: "pending",
+      text: "Legacy candidate",
+      tool: "remember",
+    };
+    const decodedRev = listRev.schema.check({ reviews: [legacyReview] }, "$");
+    expect(decodedRev.ok).toBe(true);
+    if (decodedRev.ok) {
+      expect(decodedRev.value[0]).toMatchObject({
+        reason: "untrusted_source",
+        conflictingMemoryId: null,
+        conflictingMemory: null,
+      });
+    }
   });
 });

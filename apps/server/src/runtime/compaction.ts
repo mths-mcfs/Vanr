@@ -9,9 +9,16 @@
 // 4. Next drops oldest turns/pairs (accounting for the omission header cost) BEFORE touching freshly
 //    arrived unconsumed `tool_result` blocks, preserving `createdAt` metadata on surviving entries.
 // 5. Only prunes remaining recent bulky `tool_result` bodies as a last resort if still over budget.
+import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { contentSha256 } from "@vanr/engine/memory";
 import { contextWindowOf } from "@vanr/engine/models/catalog";
 import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
+import { pgCode } from "../db-errors";
+
+const { threadCompactionArchives } = schema;
+export type ArchivedCompactionEntry = schema.ArchivedCompactionEntry;
 
 /** Maximum recent channel/thread messages fetched before deterministic token-budget compaction. */
 export const HISTORY_FETCH_LIMIT = 200;
@@ -52,6 +59,12 @@ export interface CompactResult {
   messages: ModelMessage[];
   /** Surviving entries with their original `createdAt` metadata preserved for subsequent compactions. */
   entries: CompactionEntry[];
+  /** Exact original pre-compaction entries that were dropped or had tool results pruned, in chronological order. */
+  archivedEntries: ArchivedCompactionEntry[];
+  /** Token count of the original unpruned entries captured in `archivedEntries`. */
+  archivedTokenCount: number;
+  /** Deterministic summary describing the archived span. */
+  archiveSummary: string;
   tokensBefore: number;
   tokensAfter: number;
   prunedToolResults: number;
@@ -243,6 +256,9 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     return {
       messages: [],
       entries: [],
+      archivedEntries: [],
+      archivedTokenCount: 0,
+      archiveSummary: "",
       tokensBefore: 0,
       tokensAfter: 0,
       prunedToolResults: 0,
@@ -251,15 +267,21 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     };
   }
 
-  // Clone array of entries; individual messages are only cloned when modified.
+  // Clone array of entries; track each entry's original index so archives always capture original unpruned data.
   const working: CompactionEntry[] = input.entries.map((e) => ({ ...e }));
+  const workingOrigins: number[] = input.entries.map((_, idx) => idx);
+  const prunedOriginIndices = new Set<number>();
   const tokenCounts = await Promise.all(working.map((e) => countMessageTokens(e.message, count)));
+  const originalTokenCounts = [...tokenCounts];
   const tokensBefore = tokenCounts.reduce((a, b) => a + b, 0);
 
   if (tokensBefore <= budget) {
     return {
       messages: working.map((e) => e.message),
       entries: working,
+      archivedEntries: [],
+      archivedTokenCount: 0,
+      archiveSummary: "",
       tokensBefore,
       tokensAfter: tokensBefore,
       prunedToolResults: 0,
@@ -317,6 +339,8 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
         nextContent.push(block);
       }
       if (changed) {
+        const originIdx = workingOrigins[idx];
+        if (originIdx !== undefined) prunedOriginIndices.add(originIdx);
         const nextMsg: ModelMessage = { role: entry.message.role, content: nextContent };
         const nextTokens = await countMessageTokens(nextMsg, count);
         totalTokens += nextTokens - (tokenCounts[idx] ?? 0);
@@ -340,6 +364,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
 
   // Phase 2: Drop oldest turns BEFORE pruning newly arrived unconsumed `tool_result` blocks.
   const omitted: CompactionEntry[] = [];
+  const omittedOriginIndices: number[] = [];
   if (totalTokens > budget && working.length > 1) {
     // 2a. Find valid turn-boundary suffix starts: a `user` message without `tool_result` blocks
     //     immediately following a completed non-tool `assistant` turn (never splitting at a mid-turn
@@ -378,6 +403,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
 
     if (chosenStart > 0) {
       omitted.push(...working.splice(0, chosenStart));
+      omittedOriginIndices.push(...workingOrigins.splice(0, chosenStart));
       const droppedTokens = tokenCounts.splice(0, chosenStart).reduce((a, b) => a + b, 0);
       totalTokens -= droppedTokens;
     }
@@ -403,6 +429,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       const dropAt = pairIndices[0];
       if (dropAt === undefined) break;
       omitted.push(...working.splice(dropAt, 2));
+      omittedOriginIndices.push(...workingOrigins.splice(dropAt, 2));
       const droppedTokens = tokenCounts.splice(dropAt, 2).reduce((a, b) => a + b, 0);
       totalTokens -= droppedTokens;
     }
@@ -433,15 +460,104 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   }
 
+  // Build lossless archive of original pre-compaction entries (both dropped turns and pruned tool results).
+  const archivedKinds = new Map<number, "omitted" | "pruned">();
+  for (const originIdx of omittedOriginIndices) archivedKinds.set(originIdx, "omitted");
+  for (const originIdx of prunedOriginIndices) {
+    if (!archivedKinds.has(originIdx)) archivedKinds.set(originIdx, "pruned");
+  }
+  const sortedArchivedIndices = [...archivedKinds.keys()].sort((a, b) => a - b);
+  const archivedEntries: ArchivedCompactionEntry[] = [];
+  let archivedTokenCount = 0;
+  for (const originIdx of sortedArchivedIndices) {
+    const orig = input.entries[originIdx];
+    if (!orig) continue;
+    archivedTokenCount += originalTokenCounts[originIdx] ?? 0;
+    const createdAtIso = orig.createdAt !== undefined ? (formatUtc(orig.createdAt) ?? undefined) : undefined;
+    archivedEntries.push({
+      role: orig.message.role,
+      content: orig.message.content,
+      ...(createdAtIso ? { createdAt: createdAtIso } : {}),
+      ...(orig.incompleteTurn ? { incompleteTurn: true } : {}),
+      ...(archivedKinds.get(originIdx) === "pruned" ? { pruned: true } : {}),
+    });
+  }
+  const compacted = prunedToolResults > 0 || omitted.length > 0;
+  const archiveSummary =
+    omitted.length > 0
+      ? buildOmissionHeader(omitted, prunedToolResults)
+      : prunedToolResults > 0
+        ? `[Context compacted: pruned ${prunedToolResults} stale tool result(s)]`
+        : "";
+
   return {
     messages: working.map((e) => e.message),
     entries: working,
+    archivedEntries,
+    archivedTokenCount,
+    archiveSummary,
     tokensBefore,
     tokensAfter: totalTokens,
     prunedToolResults,
     omittedMessages: omitted.length,
-    compacted: prunedToolResults > 0 || omitted.length > 0,
+    compacted,
   };
+}
+
+export interface CompactionArchiveScope {
+  workspaceId: string;
+  channelId: string;
+  threadId: string | null;
+  runId: string;
+  audienceUserId: string | null;
+  sourceChannelId: string | null;
+}
+
+/**
+ * Persists a lossless compaction archive span idempotently per `(runId, spanHash)`. Retrying the same
+ * compaction pass within a run never inserts duplicate archive rows; concurrent channel deletion fails closed.
+ */
+export async function archiveCompactedSpan(
+  db: Db,
+  scope: CompactionArchiveScope,
+  compacted: Pick<CompactResult, "compacted" | "archivedEntries" | "archivedTokenCount" | "archiveSummary">,
+  at: Date,
+): Promise<{ id: string; inserted: boolean } | null> {
+  if (!compacted.compacted || compacted.archivedEntries.length === 0) return null;
+  const spanHash = contentSha256(
+    JSON.stringify({
+      summary: compacted.archiveSummary,
+      entries: compacted.archivedEntries,
+    }),
+  );
+  try {
+    const [inserted] = await db
+      .insert(threadCompactionArchives)
+      .values({
+        id: newId("cmp"),
+        workspaceId: scope.workspaceId,
+        channelId: scope.channelId,
+        threadId: scope.threadId,
+        runId: scope.runId,
+        audienceUserId: scope.audienceUserId,
+        sourceChannelId: scope.sourceChannelId,
+        spanHash,
+        summary: compacted.archiveSummary,
+        entriesJson: compacted.archivedEntries,
+        tokenCount: compacted.archivedTokenCount,
+        createdAt: at,
+      })
+      .onConflictDoNothing({
+        target: [threadCompactionArchives.runId, threadCompactionArchives.spanHash],
+      })
+      .returning({ id: threadCompactionArchives.id });
+    if (inserted) return { id: inserted.id, inserted: true };
+    return { id: "", inserted: false };
+  } catch (err) {
+    // Channel/workspace deleted concurrently during compaction: fail closed without crashing the run cleanup.
+    if (pgCode(err) === "23503") return null;
+    throw err;
+  }
 }
 
 /**

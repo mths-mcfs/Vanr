@@ -3,6 +3,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   doublePrecision,
   index,
   integer,
@@ -12,6 +13,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { agents, type MemoryOrigin, memories } from "./agents";
+import { channels } from "./chat";
 import { createdAt, ts, updatedAt } from "./columns";
 import { workspaces } from "./workspaces";
 
@@ -93,11 +95,17 @@ export const memoryReviews = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
     runId: text("run_id"),
-    scope: text("scope", { enum: ["agent", "person"] }).notNull(),
+    scope: text("scope", { enum: ["agent", "person", "workspace"] }).notNull(),
     ownerUserId: text("owner_user_id"),
+    /** Confined channel visibility for reviews raised from channel-confined writes. */
+    channelId: text("channel_id"),
     op: text("op", { enum: ["create", "update", "archive", "rename"] }).notNull(),
     /** Item being changed; null on `create`. */
     memoryId: text("memory_id"),
+    /** Existing active memory contradicted by this candidate, when `reason = 'contradiction'`. */
+    conflictingMemoryId: text("conflicting_memory_id").references(() => memories.id, {
+      onDelete: "set null",
+    }),
     path: text("path"),
     newPath: text("new_path"),
     text: text("text").notNull(),
@@ -106,9 +114,13 @@ export const memoryReviews = pgTable(
       .default("fact"),
     about: text("about"),
     replaces: text("replaces"),
-    /** SHA-256 of the item text when the run asked (null on `create`). */
+    /** SHA-256 of the item text when the run asked (or of the conflicting item on contradiction). */
     baseSha256: text("base_sha256"),
-    /** What turned flag A on in the run (`mail_read account/INBOX/42`). */
+    /** Checked review category: existing rows default to `untrusted_source`. */
+    reason: text("reason", { enum: ["untrusted_source", "contradiction"] })
+      .notNull()
+      .default("untrusted_source"),
+    /** What turned flag A on in the run (`mail_read account/INBOX/42`) and/or `contradiction`. */
     reasons: jsonb("reasons").$type<{ flag: string; source: string }[]>().notNull().default([]),
     origin: jsonb("origin").$type<MemoryOrigin>().notNull(),
     tool: text("tool").notNull(),
@@ -117,12 +129,15 @@ export const memoryReviews = pgTable(
       .default("pending"),
     deciderUserId: text("decider_user_id"),
     decidedAt: ts("decided_at"),
-    /** Reason for the rejection or for the error when applying (`changed_since`). */
+    /** Reason for the rejection, resolution mode, or error when applying (`changed_since`). */
     note: text("note"),
     resultMemoryId: text("result_memory_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("memory_reviews_pending_idx").on(t.workspaceId, t.agentId).where(sql`status = 'pending'`)],
+  (t) => [
+    index("memory_reviews_pending_idx").on(t.workspaceId, t.agentId).where(sql`status = 'pending'`),
+    check("memory_reviews_reason_chk", sql`${t.reason} in ('untrusted_source', 'contradiction')`),
+  ],
 );
 
 /**
@@ -217,6 +232,16 @@ export interface ConsolidatedItem {
   untrustedSource: boolean;
 }
 
+/** Deterministic Tier-1 pre-pass savings recorded on a consolidation. */
+export interface ConsolidationTier1Stats {
+  expired: number;
+  deduplicated: number;
+  superseded: number;
+  resolvedItems: number;
+  savedBytes: number;
+  skippedLlm: boolean;
+}
+
 /**
  * Consolidation of an agent's memory: a server-side job reads the store and proposes a new set. Nothing
  * changes until a person applies it; applying checks that no source item changed.
@@ -235,6 +260,8 @@ export const memoryConsolidations = pgTable(
     items: jsonb("items").$type<ConsolidatedItem[]>().notNull().default([]),
     /** SHA-256 of each read item's text, by id: applying only works if all still match. */
     bases: jsonb("bases").$type<Record<string, string>>().notNull().default({}),
+    /** Deterministic Tier-1 pre-pass stats before Tier-2 LLM synthesis (null on pre-0016 rows). */
+    tier1Stats: jsonb("tier1_stats").$type<ConsolidationTier1Stats | null>(),
     /** Items read and items active in the store (reading is capped). */
     covered: integer("covered").notNull().default(0),
     total: integer("total").notNull().default(0),
@@ -248,5 +275,45 @@ export const memoryConsolidations = pgTable(
   (t) => [
     index("memory_consolidations_agent_idx").on(t.agentId, t.createdAt),
     uniqueIndex("memory_consolidations_open_uq").on(t.agentId).where(sql`status in ('running', 'ready')`),
+  ],
+);
+
+/** One original pre-compaction message stored losslessly in `thread_compaction_archives`. */
+export interface ArchivedCompactionEntry {
+  role: "user" | "assistant";
+  content: unknown[];
+  createdAt?: string;
+  pruned?: boolean;
+  incompleteTurn?: boolean;
+}
+
+/**
+ * Lossless archive of original conversation turns and tool results dropped or pruned during context
+ * compaction. Strictly scoped to tenant, channel, thread, and private draft/source-channel audience.
+ */
+export const threadCompactionArchives = pgTable(
+  "thread_compaction_archives",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    threadId: text("thread_id"),
+    runId: text("run_id").notNull(),
+    /** Private draft / personal-memory audience user; null for shared channel history. */
+    audienceUserId: text("audience_user_id"),
+    /** Originating channel when a run was delegated from another channel. */
+    sourceChannelId: text("source_channel_id").references(() => channels.id, { onDelete: "cascade" }),
+    /** SHA-256 of the archived span inside this run, keeping retries idempotent. */
+    spanHash: text("span_hash").notNull(),
+    summary: text("summary").notNull(),
+    entriesJson: jsonb("entries_json").$type<ArchivedCompactionEntry[]>().notNull().default([]),
+    tokenCount: integer("token_count").notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("thread_compaction_archives_scope_idx").on(t.workspaceId, t.channelId, t.threadId, t.createdAt),
+    uniqueIndex("thread_compaction_archives_run_span_uq").on(t.runId, t.spanHash),
   ],
 );

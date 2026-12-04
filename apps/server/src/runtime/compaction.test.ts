@@ -1,7 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { schema } from "@vanr/engine/db";
+import { RiskTracker } from "@vanr/engine/effects";
+import { newId } from "@vanr/engine/ids";
 import { contextWindowOf, DEFAULT_CONTEXT_WINDOW, MODELS } from "@vanr/engine/models/catalog";
 import type { ModelMessage } from "@vanr/engine/models/types";
+import { eq } from "drizzle-orm";
+import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { createWorkspace, joinWorkspace } from "../members";
+import type { RunningServer } from "../server";
 import {
+  archiveCompactedSpan,
   assertValidToolPairing,
   type CompactionEntry,
   compactMessages,
@@ -9,6 +17,7 @@ import {
   countMessageTokens,
   HISTORY_FETCH_LIMIT,
 } from "./compaction";
+import { recallCompactedHistory, runTool, type ToolContext } from "./tools";
 
 const textMsg = (role: "user" | "assistant", text: string): ModelMessage => ({
   role,
@@ -582,5 +591,341 @@ describe("deterministic context compaction", () => {
     expect(hasToolResultBlock).toBe(true);
     const lastText = res.messages.at(-1)?.content[0];
     expect(lastText?.type === "text" && lastText.text).toBe("Focus only on 5xx responses");
+  });
+
+  test("returns lossless original archivedEntries for both dropped turns and pruned tool results", async () => {
+    const bigToolOutput = `EXACT_SECRET_AUDIT_MARKER_42: ${"kiln metric row ".repeat(90)}`;
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", `Old opening question ${"alpha ".repeat(80)}`), "2026-12-01T08:00:00Z"),
+      entry(textMsg("assistant", `Old opening answer ${"beta ".repeat(80)}`), "2026-12-01T08:01:00Z"),
+      entry(textMsg("user", "Inspect kiln audit"), "2026-12-02T09:00:00Z"),
+      entry(
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_k1", name: "read_log", input: { id: 1 } }],
+        },
+        "2026-12-02T09:00:05Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [{ type: "tool_result", toolUseId: "tu_k1", content: bigToolOutput, isError: false }],
+        },
+        "2026-12-02T09:00:06Z",
+      ),
+      entry(
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_k2", name: "read_log", input: { id: 2 } }],
+        },
+        "2026-12-02T09:01:00Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", toolUseId: "tu_k2", content: "recent small result", isError: false },
+          ],
+        },
+        "2026-12-02T09:01:01Z",
+      ),
+    ];
+
+    const res = await compactMessages({ entries, budgetTokens: 320, keepRecentToolTurns: 1 });
+    expect(res.compacted).toBe(true);
+    expect(res.archivedEntries.length).toBeGreaterThanOrEqual(2);
+    expect(res.archivedTokenCount).toBeGreaterThan(0);
+    expect(res.archiveSummary).toContain("Context compacted");
+    // Exact pre-pruning tool_result content MUST be preserved losslessly in archivedEntries!
+    const archivedJson = JSON.stringify(res.archivedEntries);
+    expect(archivedJson).toContain("EXACT_SECRET_AUDIT_MARKER_42");
+    expect(archivedJson).toContain("Old opening question");
+  });
+});
+
+describe("lossless compaction archives & recall_compacted_history isolation", () => {
+  let server: RunningServer;
+  let workspaceA: string;
+  let workspaceB: string;
+  let anaId: string;
+  let betoId: string;
+  let agentA: typeof schema.agents.$inferSelect;
+  let channelA: typeof schema.channels.$inferSelect;
+  let channelB: typeof schema.channels.$inferSelect;
+  let channelSource: typeof schema.channels.$inferSelect;
+  let channelOtherWs: typeof schema.channels.$inferSelect;
+
+  beforeAll(async () => {
+    server = await startTestServer();
+    const ana = await signedIn(server, "Ana", "ana@compaction.test");
+    const beto = await signedIn(server, "Beto", "beto@compaction.test");
+    anaId = ana.user.id;
+    betoId = beto.user.id;
+    ({ workspaceId: workspaceA } = await createWorkspace(server.deps.db, {
+      name: "CompA",
+      context: "",
+      user: ana.user,
+    }));
+    await joinWorkspace(server.deps.db, {
+      workspaceId: workspaceA,
+      userId: betoId,
+      name: "Beto",
+      role: "member",
+    });
+    ({ workspaceId: workspaceB } = await createWorkspace(server.deps.db, {
+      name: "CompB",
+      context: "",
+      user: ana.user,
+    }));
+    const [ag] = await server.deps.db
+      .insert(schema.agents)
+      .values({
+        id: newId("agt"),
+        workspaceId: workspaceA,
+        name: "Archivist",
+        handle: "archivist",
+        model: "claude-haiku-5-5",
+        ownerUserId: anaId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      })
+      .returning();
+    if (!ag) throw new Error("missing agent");
+    agentA = ag;
+    const [cA, cB, cSrc] = await server.deps.db
+      .insert(schema.channels)
+      .values([
+        { id: newId("ch"), workspaceId: workspaceA, name: "chan-a", visibility: "public" },
+        { id: newId("ch"), workspaceId: workspaceA, name: "chan-b", visibility: "public" },
+        { id: newId("ch"), workspaceId: workspaceA, name: "chan-src", visibility: "private" },
+      ])
+      .returning();
+    if (!cA || !cB || !cSrc) throw new Error("missing channels");
+    channelA = cA;
+    channelB = cB;
+    channelSource = cSrc;
+    const [cOther] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceB, name: "chan-other", visibility: "public" })
+      .returning();
+    if (!cOther) throw new Error("missing other channel");
+    channelOtherWs = cOther;
+  }, SERVER_TEST_MS);
+
+  afterAll(() => server.stop(), SERVER_TEST_MS);
+
+  const ctxFor = (opts: {
+    workspaceId?: string;
+    channel?: typeof schema.channels.$inferSelect;
+    threadId?: string | null;
+    runId?: string;
+    draftFor?: string | null;
+    sourceChannelId?: string | null;
+  }): ToolContext => ({
+    deps: server.deps,
+    workspaceId: opts.workspaceId ?? workspaceA,
+    agent: agentA,
+    channel: opts.channel ?? channelA,
+    runId: opts.runId ?? newId("run"),
+    threadId: opts.threadId ?? null,
+    trigger: { id: newId("msg"), authorId: anaId, authorName: "Ana" },
+    personId: anaId,
+    draftFor: opts.draftFor ?? null,
+    sourceChannelId: opts.sourceChannelId ?? null,
+    signal: new AbortController().signal,
+    risk: new RiskTracker(),
+    delegate: async () => "",
+    requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
+    settleApproval: async () => {},
+    recordDecision: async () => {},
+    standingRule: async () => null,
+    review: async () => null,
+    ask: async () => null,
+    recordAction: async () => {},
+    postCard: async () => {
+      throw new Error("no card");
+    },
+    toolTerminal: () => {},
+  });
+
+  test("persists idempotently on retry, isolates workspace/channel/thread/draft/sourceChannel, and cascades on channel delete", async () => {
+    const compacted = await compactMessages({
+      entries: [
+        entry(textMsg("user", `Historical invoice #7781: ${"line ".repeat(100)}`), "2026-12-01T08:00:00Z"),
+        entry(textMsg("assistant", `Reviewed invoice #7781: ${"note ".repeat(100)}`), "2026-12-01T08:01:00Z"),
+        entry(textMsg("user", "Latest message"), "2026-12-01T09:00:00Z"),
+      ],
+      budgetTokens: 80,
+    });
+    expect(compacted.compacted).toBe(true);
+
+    const run1 = newId("run");
+    const scope1 = {
+      workspaceId: workspaceA,
+      channelId: channelA.id,
+      threadId: "thr_alpha",
+      runId: run1,
+      audienceUserId: null,
+      sourceChannelId: null,
+    };
+
+    // Retry idempotency: persisting the exact same span twice in one run writes exactly one archive row.
+    const first = await archiveCompactedSpan(server.deps.db, scope1, compacted, server.deps.now());
+    const retry = await archiveCompactedSpan(server.deps.db, scope1, compacted, server.deps.now());
+    expect(first?.inserted).toBe(true);
+    expect(retry?.inserted).toBe(false);
+    const rowsForRun = await server.deps.db
+      .select()
+      .from(schema.threadCompactionArchives)
+      .where(eq(schema.threadCompactionArchives.runId, run1));
+    expect(rowsForRun).toHaveLength(1);
+
+    // Same workspace + channel + thread recalls exact pre-compaction passage.
+    const recalled = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha" }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {
+        query: "7781",
+      },
+    );
+    expect(recalled.isError).toBe(false);
+    expect(recalled.content).toContain("Historical invoice #7781");
+
+    // Cross-thread, main-feed, cross-channel, and cross-workspace isolation: ZERO leakage!
+    for (const isolated of [
+      ctxFor({ channel: channelA, threadId: "thr_beta" }),
+      ctxFor({ channel: channelA, threadId: null }),
+      ctxFor({ channel: channelB, threadId: "thr_alpha" }),
+      ctxFor({ workspaceId: workspaceB, channel: channelOtherWs, threadId: "thr_alpha" }),
+    ]) {
+      const out = await runTool(isolated, [recallCompactedHistory], "recall_compacted_history", {
+        query: "7781",
+      });
+      expect(out.content).not.toContain("7781");
+    }
+
+    // Draft-audience isolation: Ana's draft archive is visible ONLY to Ana's draft runs, never Beto's or public runs!
+    const draftCompacted = await compactMessages({
+      entries: [
+        entry(textMsg("user", `ANA_PRIVATE_DRAFT_SECRET: ${"detail ".repeat(100)}`), "2026-12-01T10:00:00Z"),
+        entry(textMsg("assistant", `Draft answer ${"detail ".repeat(100)}`), "2026-12-01T10:01:00Z"),
+        entry(textMsg("user", "Refine draft"), "2026-12-01T10:05:00Z"),
+      ],
+      budgetTokens: 80,
+    });
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: channelA.id,
+        threadId: "thr_alpha",
+        runId: newId("run"),
+        audienceUserId: anaId,
+        sourceChannelId: null,
+      },
+      draftCompacted,
+      server.deps.now(),
+    );
+    const anaDraftOut = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha", draftFor: anaId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "ANA_PRIVATE_DRAFT_SECRET" },
+    );
+    expect(anaDraftOut.content).toContain("ANA_PRIVATE_DRAFT_SECRET");
+
+    const betoDraftOut = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha", draftFor: betoId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoDraftOut.content).not.toContain("ANA_PRIVATE_DRAFT_SECRET");
+    const betoDraftQuery = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha", draftFor: betoId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "ANA_PRIVATE_DRAFT_SECRET" },
+    );
+    expect(betoDraftQuery.content).toContain("No compacted history");
+
+    const publicRunOut = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha", draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(publicRunOut.content).not.toContain("ANA_PRIVATE_DRAFT_SECRET");
+
+    // Source-channel isolation: archives tagged with a delegated sourceChannelId stay isolated from direct runs.
+    const delegatedCompacted = await compactMessages({
+      entries: [
+        entry(textMsg("user", `DELEGATED_SOURCE_FACT_99: ${"x ".repeat(120)}`), "2026-12-01T11:00:00Z"),
+        entry(textMsg("assistant", `Ack ${"x ".repeat(120)}`), "2026-12-01T11:01:00Z"),
+        entry(textMsg("user", "Continue"), "2026-12-01T11:05:00Z"),
+      ],
+      budgetTokens: 80,
+    });
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: channelA.id,
+        threadId: "thr_alpha",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: channelSource.id,
+      },
+      delegatedCompacted,
+      server.deps.now(),
+    );
+    const directRun = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha", sourceChannelId: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(directRun.content).not.toContain("DELEGATED_SOURCE_FACT_99");
+    const matchingDelegated = await runTool(
+      ctxFor({ channel: channelA, threadId: "thr_alpha", sourceChannelId: channelSource.id }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "DELEGATED_SOURCE_FACT_99" },
+    );
+    expect(matchingDelegated.content).toContain("DELEGATED_SOURCE_FACT_99");
+
+    // Channel deletion cascades all archives and recall fails closed cleanly.
+    const [ephemeralChan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "ephemeral-chan", visibility: "private" })
+      .returning();
+    if (!ephemeralChan) throw new Error("missing ephemeral channel");
+    const ephRun = newId("run");
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: ephemeralChan.id,
+        threadId: null,
+        runId: ephRun,
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      compacted,
+      server.deps.now(),
+    );
+    await server.deps.db.delete(schema.channels).where(eq(schema.channels.id, ephemeralChan.id));
+    const remaining = await server.deps.db
+      .select()
+      .from(schema.threadCompactionArchives)
+      .where(eq(schema.threadCompactionArchives.runId, ephRun));
+    expect(remaining).toHaveLength(0);
+    const afterDelete = await runTool(
+      ctxFor({ channel: ephemeralChan, threadId: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "7781" },
+    );
+    expect(afterDelete.content).toContain("No compacted history");
   });
 });

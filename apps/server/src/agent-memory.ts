@@ -5,12 +5,28 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import {
   contentSha256,
+  detectMemoryContradiction,
   MEMORY_ITEM_MAX_BYTES,
   MEMORY_STORE_MAX_ITEMS,
   utf8Bytes,
   virtualPath,
 } from "@vanr/engine/memory";
-import { and, count, desc, eq, inArray, isNotNull, isNull, max, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  max,
+  ne,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { readableChannelsSql } from "./channels";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, HttpError, notFound } from "./http";
@@ -200,6 +216,159 @@ export function storeWhere(store: Store): SQL {
   }
 }
 
+/**
+ * Active right now: not archived, valid-time start reached (null means valid since creation without clock-skew
+ * sensitivity), and valid-time end still in the future (or open).
+ */
+export const activeAtSql = (at: Date): SQL =>
+  and(
+    eq(memories.archived, false),
+    or(isNull(memories.validFrom), lte(memories.validFrom, at)),
+    or(isNull(memories.validUntil), gt(memories.validUntil, at)),
+  ) as SQL;
+
+/**
+ * Valid-time window at an explicit historical point `asOf`: `coalesce(valid_from, created_at) <= asOf` and
+ * `valid_until is null or valid_until > asOf`. Superseded/expired rows remain queryable before their `valid_until`.
+ */
+export const validAtSql = (asOf: Date): SQL =>
+  and(
+    or(
+      and(isNotNull(memories.validFrom), lte(memories.validFrom, asOf)),
+      and(isNull(memories.validFrom), lte(memories.createdAt, asOf)),
+    ),
+    or(isNull(memories.validUntil), gt(memories.validUntil, asOf)),
+    or(eq(memories.archived, false), isNotNull(memories.validUntil), isNotNull(memories.supersededBy)),
+  ) as SQL;
+
+/** Exact channel-visibility predicate for contradiction matching (never crosses private/public boundaries). */
+export const exactChannelSql = (channelId: string | null): SQL =>
+  (channelId === null ? isNull(memories.channelId) : eq(memories.channelId, channelId)) as SQL;
+
+/**
+ * Bitemporal query: valid-time (`asOf` over `valid_from`..`valid_until`) combined with recorded-time
+ * (`recordedAt` over immutable `memory_versions.created_at`).
+ */
+export async function memoriesAt(
+  db: Db,
+  baseWhere: SQL,
+  opts: { asOf?: Date; recordedAt?: Date; limit?: number } = {},
+): Promise<MemoryRow[]> {
+  const { asOf, recordedAt, limit } = opts;
+  const where = and(
+    baseWhere,
+    asOf ? validAtSql(asOf) : undefined,
+    recordedAt ? lte(memories.createdAt, recordedAt) : undefined,
+  );
+  const query = db
+    .select()
+    .from(memories)
+    .where(where)
+    .orderBy(desc(memories.pinned), desc(memories.updatedAt));
+  const rows = limit !== undefined ? await query.limit(limit) : await query;
+  if (!recordedAt || rows.length === 0) return rows;
+
+  const versions = await db
+    .select()
+    .from(memoryVersions)
+    .where(
+      and(
+        inArray(
+          memoryVersions.memoryId,
+          rows.map((r) => r.id),
+        ),
+        lte(memoryVersions.createdAt, recordedAt),
+      ),
+    )
+    .orderBy(desc(memoryVersions.seq));
+
+  const latestByMemory = new Map<string, MemoryVersionRow>();
+  for (const v of versions) {
+    if (!latestByMemory.has(v.memoryId)) latestByMemory.set(v.memoryId, v);
+  }
+
+  const out: MemoryRow[] = [];
+  for (const row of rows) {
+    const v = latestByMemory.get(row.id);
+    if (!v) {
+      // Legacy pre-versioning item created before recordedAt keeps its stored fields.
+      if (row.createdAt.getTime() <= recordedAt.getTime()) out.push(row);
+      continue;
+    }
+    if (v.archived && !asOf) continue;
+    out.push({
+      ...row,
+      text: v.text,
+      path: v.path,
+      archived: v.archived,
+      updatedAt: v.createdAt,
+    });
+  }
+  return out;
+}
+
+export interface ContradictionTarget {
+  workspaceId: string;
+  scope: MemoryRow["scope"];
+  agentId: string | null;
+  ownerUserId: string | null;
+  channelId: string | null;
+  text: string;
+  about?: string | null;
+  path?: string | null;
+  kind?: MemoryRow["kind"];
+  excludeId?: string | null;
+  replaces?: string | null;
+}
+
+const CONTRADICTION_SCAN_LIMIT = 250;
+
+/**
+ * Checks active memories inside the exact same store and channel visibility for a contradiction with the
+ * candidate. Returns the newest conflicting active memory, or null when none conflicts.
+ */
+export async function findConflictingMemory(
+  db: Db,
+  target: ContradictionTarget,
+  at: Date,
+): Promise<{ memory: MemoryRow; detail: string } | null> {
+  const storeFilter =
+    target.scope === "agent"
+      ? and(
+          eq(memories.workspaceId, target.workspaceId),
+          eq(memories.scope, "agent"),
+          eq(memories.agentId, target.agentId ?? ""),
+        )
+      : target.scope === "person"
+        ? and(
+            eq(memories.workspaceId, target.workspaceId),
+            eq(memories.scope, "person"),
+            eq(memories.ownerUserId, target.ownerUserId ?? ""),
+          )
+        : and(eq(memories.workspaceId, target.workspaceId), eq(memories.scope, "workspace"));
+
+  const rows = await db
+    .select()
+    .from(memories)
+    .where(
+      and(
+        storeFilter,
+        exactChannelSql(target.channelId),
+        activeAtSql(at),
+        target.excludeId ? ne(memories.id, target.excludeId) : undefined,
+        target.replaces ? ne(memories.id, target.replaces) : undefined,
+      ),
+    )
+    .orderBy(desc(memories.updatedAt), desc(memories.id))
+    .limit(CONTRADICTION_SCAN_LIMIT);
+
+  for (const existing of rows) {
+    const match = detectMemoryContradiction(existing, target);
+    if (match.contradicts) return { memory: existing, detail: match.detail };
+  }
+  return null;
+}
+
 function storeOf(row: Pick<MemoryRow, "scope" | "workspaceId" | "agentId" | "ownerUserId">): Store {
   if (row.scope === "person")
     return { scope: "person", workspaceId: row.workspaceId, userId: row.ownerUserId ?? "" };
@@ -247,6 +416,7 @@ async function insertVersion(
 }
 
 type NewMemory = Omit<typeof memories.$inferInsert, "id" | "createdAt" | "updatedAt"> & {
+  id?: string;
   origin: NonNullable<(typeof memories.$inferInsert)["origin"]>;
 };
 
@@ -261,12 +431,12 @@ const storeKey = (store: Store) =>
  * Is there room for one more active item in the store? Locks the store until the end of the transaction
  * (`pg_advisory_xact_lock`); otherwise two creations at once count the same number and both pass the cap.
  */
-async function ensureRoom(tx: Tx, store: Store) {
+async function ensureRoom(tx: Tx, store: Store, at: Date) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${storeKey(store)}))`);
   const [n] = await tx
     .select({ n: count() })
     .from(memories)
-    .where(and(storeWhere(store), eq(memories.archived, false)));
+    .where(and(storeWhere(store), activeAtSql(at)));
   if ((n?.n ?? 0) >= MEMORY_STORE_MAX_ITEMS)
     throw conflict("memory.store_full", `A memory store holds up to ${MEMORY_STORE_MAX_ITEMS} items`);
 }
@@ -289,10 +459,37 @@ export async function createMemory(
     return await db.transaction(async (tx) => {
       // An archived agent's store is read-only: a lesson, a remembered fact or an undo don't land in it.
       if (store.scope === "agent") await lockActiveAgent(tx, store.agentId);
-      await ensureRoom(tx, store);
+      await ensureRoom(tx, store, at);
+      // If a past-validUntil named item still has archived=false, retire it before inserting at the same path
+      // so the rolling-upgrade-safe partial unique index (`archived = false`) never collides with expired rows.
+      if (values.path) {
+        const [expired] = await tx
+          .select({ id: memories.id })
+          .from(memories)
+          .where(
+            and(
+              storeWhere(store),
+              eq(memories.archived, false),
+              eq(memories.path, values.path),
+              isNotNull(memories.validUntil),
+              lte(memories.validUntil, at),
+            ),
+          )
+          .for("update");
+        if (expired) {
+          await changeMemory(
+            tx,
+            at,
+            expired.id,
+            { archived: true },
+            { op: "archive", author: { type: "system" }, reason: "expired", store },
+          );
+        }
+      }
+      const { id: explicitId, ...rest } = values;
       const [row] = await tx
         .insert(memories)
-        .values({ ...values, id: newId("mem"), createdAt: at, updatedAt: at })
+        .values({ ...rest, id: explicitId ?? newId("mem"), createdAt: at, updatedAt: at })
         .returning();
       if (!row) throw new Error("memory insert returned nothing");
       await insertVersion(tx, row, "create", meta, 1, at);
@@ -314,6 +511,10 @@ interface MemoryChange {
   pinned?: boolean;
   untrustedSource?: boolean;
   replaces?: string | null;
+  validFrom?: Date | null;
+  validUntil?: Date | null;
+  supersededBy?: string | null;
+  confidence?: number;
 }
 
 /**
@@ -354,7 +555,7 @@ export async function changeMemory(
       if (meta.expectArchived !== undefined && row.archived !== meta.expectArchived) throw memoryChanged();
       if (meta.expectedPath !== undefined && row.path !== meta.expectedPath) throw memoryChanged();
       // Coming back from the archive (unarchive, restore, redo) also takes a place in the store.
-      if (row.archived && change.archived === false) await ensureRoom(tx, storeOf(row));
+      if (row.archived && change.archived === false) await ensureRoom(tx, storeOf(row), at);
       const [last] = await tx
         .select({ seq: max(memoryVersions.seq) })
         .from(memoryVersions)
@@ -416,48 +617,139 @@ export async function restoreMemory(
   );
 }
 
+/**
+ * Atomically supersedes `oldId` with a new memory in one transaction (append-only, never hard-deleting).
+ * Sets `archived = true`, `validUntil = at`, and `supersededBy = created.id` on the old row so old binaries
+ * and partial unique path indexes stay conflict-free during rolling upgrades, while bitemporal `asOf` reads
+ * before `at` still return the superseded fact.
+ */
+export async function supersedeMemory(
+  db: Db,
+  at: Date,
+  oldId: string,
+  values: NewMemory,
+  meta: VersionMeta & {
+    expectedSha256?: string;
+    expectedPath?: string | null;
+    store?: Store;
+  },
+): Promise<{ created: MemoryRow; superseded: MemoryRow }> {
+  const nextId = values.id ?? newId("mem");
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select({
+        id: memories.id,
+        archived: memories.archived,
+        validUntil: memories.validUntil,
+        supersededBy: memories.supersededBy,
+        channelId: memories.channelId,
+      })
+      .from(memories)
+      .where(and(eq(memories.id, oldId), meta.store ? storeWhere(meta.store) : undefined))
+      .for("update");
+    if (!existing) throw notFound("Memory not found");
+    if (
+      existing.archived ||
+      existing.supersededBy !== null ||
+      (existing.validUntil !== null && existing.validUntil.getTime() <= at.getTime())
+    ) {
+      throw memoryChanged();
+    }
+    // Release any path slot first while checking preconditions and recording the archive version on the old row.
+    await changeMemory(
+      tx,
+      at,
+      oldId,
+      { archived: true, validUntil: at },
+      {
+        ...meta,
+        op: "archive",
+        expectArchived: false,
+        reason: meta.reason ? `${meta.reason} (superseded by ${nextId})` : `superseded by ${nextId}`,
+      },
+    );
+    const created = await createMemory(
+      tx,
+      at,
+      {
+        ...values,
+        id: nextId,
+        validFrom: values.validFrom ?? at,
+        channelId: values.channelId !== undefined ? values.channelId : existing.channelId,
+        replaces: oldId,
+      },
+      meta,
+    );
+    // Attach the foreign-key lineage link now that `created` exists (no text/path/archived change, so no extra version).
+    const superseded = await changeMemory(
+      tx,
+      at,
+      oldId,
+      { supersededBy: created.id },
+      { ...meta, op: "archive", store: meta.store },
+    );
+    return { created, superseded };
+  });
+}
+
 /** Active items of the store without the text: path (null for a short note) and size, to list folders. */
 export async function storeEntries(
   db: Db,
   store: Store,
+  at: Date = new Date(),
 ): Promise<{ id: string; path: string | null; bytes: number }[]> {
   const rows = await db
     .select({ id: memories.id, path: memories.path, bytes: sql<number>`octet_length(${memories.text})` })
     .from(memories)
-    .where(and(storeWhere(store), eq(memories.archived, false)))
+    .where(and(storeWhere(store), activeAtSql(at)))
     .orderBy(memories.path, memories.createdAt);
   return rows.map((r) => ({ ...r, bytes: Number(r.bytes) }));
 }
 
 /** Active items with a path inside the folder (an empty `dir` doesn't do: deleting the whole store doesn't exist). */
-export async function itemsUnder(db: Db, store: Store, dir: string): Promise<MemoryRow[]> {
+export async function itemsUnder(
+  db: Db,
+  store: Store,
+  dir: string,
+  at: Date = new Date(),
+): Promise<MemoryRow[]> {
   return db
     .select()
     .from(memories)
     .where(
       and(
         storeWhere(store),
-        eq(memories.archived, false),
+        activeAtSql(at),
         or(eq(memories.path, dir), sql`starts_with(${memories.path}, ${`${dir}/`})`),
       ),
     )
     .orderBy(memories.path);
 }
 
-export async function itemAtPath(db: Db, store: Store, path: string): Promise<MemoryRow | undefined> {
+export async function itemAtPath(
+  db: Db,
+  store: Store,
+  path: string,
+  at: Date = new Date(),
+): Promise<MemoryRow | undefined> {
   const [row] = await db
     .select()
     .from(memories)
-    .where(and(storeWhere(store), eq(memories.archived, false), eq(memories.path, path)));
+    .where(and(storeWhere(store), activeAtSql(at), eq(memories.path, path)));
   return row;
 }
 
 /** Short note from `remember` by id (in the tree, `remembered/<id>.md`). */
-export async function rememberedItem(db: Db, store: Store, id: string): Promise<MemoryRow | undefined> {
+export async function rememberedItem(
+  db: Db,
+  store: Store,
+  id: string,
+  at: Date = new Date(),
+): Promise<MemoryRow | undefined> {
   const [row] = await db
     .select()
     .from(memories)
-    .where(and(storeWhere(store), eq(memories.archived, false), eq(memories.id, id), isNull(memories.path)));
+    .where(and(storeWhere(store), activeAtSql(at), eq(memories.id, id), isNull(memories.path)));
   return row;
 }
 
@@ -470,6 +762,7 @@ const FILES_IN_PROMPT = 50;
  */
 async function memoryFilesFor(
   db: Db,
+  at: Date,
   run: { workspaceId: string; agentId: string; personId: string | null; channelId: string | null },
 ): Promise<string[]> {
   const stores: Store[] = [
@@ -487,7 +780,7 @@ async function memoryFilesFor(
       const [row] = await db
         .select({ n: sql<number>`count(*)` })
         .from(memories)
-        .where(and(storeWhere(store), eq(memories.archived, false), isNotNull(memories.path)));
+        .where(and(storeWhere(store), activeAtSql(at), isNotNull(memories.path)));
       const n = Number(row?.n ?? 0);
       if (n > 0)
         out.push(`- ${virtualPath("person", "")}/: ${n} file(s) about the person who asked you (use view)`);
@@ -496,7 +789,7 @@ async function memoryFilesFor(
     const rows = await db
       .select({ path: memories.path, bytes: sql<number>`octet_length(${memories.text})` })
       .from(memories)
-      .where(and(storeWhere(store), eq(memories.archived, false), isNotNull(memories.path)))
+      .where(and(storeWhere(store), activeAtSql(at), isNotNull(memories.path)))
       .orderBy(memories.path)
       .limit(FILES_IN_PROMPT + 1);
     for (const r of rows.slice(0, FILES_IN_PROMPT))
@@ -530,7 +823,7 @@ export async function memoryPrompt(
           agentId: run.agentId,
           seenFrom: run.channelId,
         }),
-        eq(memories.archived, false),
+        activeAtSql(at),
         isNull(memories.path),
       ),
     )
@@ -546,7 +839,7 @@ export async function memoryPrompt(
           mems.map((m) => m.id),
         ),
       );
-  const files = await memoryFilesFor(db, run);
+  const files = await memoryFilesFor(db, at, run);
   const parts = [
     mems.length
       ? `# What you remember\n${mems

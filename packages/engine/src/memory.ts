@@ -106,3 +106,202 @@ export function numberLines(text: string, range?: readonly [number, number]): st
   for (let i = start; i <= end; i++) out.push(`${String(i).padStart(6, " ")}\t${lines[i - 1] ?? ""}`);
   return out.join("\n");
 }
+
+/** Normalized text for deterministic duplicate detection and contradiction comparison. */
+export function normalizeMemoryText(text: string): string {
+  return text
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/[.!?]+$/g, "")
+    .toLocaleLowerCase();
+}
+
+/** Normalized subject (`about` or path stem) for matching memories on the same topic. */
+export function normalizeMemorySubject(subject: string | null | undefined): string | null {
+  if (!subject) return null;
+  const cleaned = subject
+    .normalize("NFKC")
+    .trim()
+    .replace(/^[@#]+/, "")
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase();
+  return cleaned || null;
+}
+
+const NEGATION_PATTERN =
+  /\b(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|avoid|disabled|disallowed|forbidden|off|false|não|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem)\b/iu;
+
+const AFFIRMATION_OPPOSITE_PATTERN =
+  /\b(?:always|enabled|allowed|on|true|sempre|ativad[oa]|habilitad[oa]|permitid[oa])\b/iu;
+
+const NEGATION_STRIP =
+  /\b(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|always|avoid|não|nao|nunca|jamais|sempre|evitar|evite)\b/giu;
+
+const STOP_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "to",
+  "of",
+  "in",
+  "on",
+  "at",
+  "for",
+  "by",
+  "with",
+  "from",
+  "that",
+  "this",
+  "it",
+  "as",
+  "and",
+  "or",
+  "do",
+  "does",
+  "did",
+  "o",
+  "os",
+  "as",
+  "um",
+  "uma",
+  "de",
+  "do",
+  "da",
+  "dos",
+  "das",
+  "em",
+  "no",
+  "na",
+  "nos",
+  "nas",
+  "para",
+  "por",
+  "com",
+  "que",
+  "é",
+  "são",
+  "e",
+  "ou",
+]);
+
+/** Extracts `<key/predicate>` + `<value>` from declarative statements like "Office opens at 9" or "Language: English". */
+const PREDICATE_VALUE_RE =
+  /^(.+?)\s*(?::|=|\b(?:is|are|was|were|opens\s+at|closes\s+at|prefers?|uses?|runs\s+on|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|são|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|usa|fica\s+em|custa|definid[oa]\s+como)\b)\s+(.+)$/iu;
+
+function contentTokens(text: string): string[] {
+  const stripped = normalizeMemoryText(text).replace(NEGATION_STRIP, " ");
+  return (stripped.match(/[\p{L}\p{N}_-]+/gu) ?? []).filter((w) => w.length > 1 && !STOP_WORDS.has(w));
+}
+
+function splitPredicateValue(text: string): { predicate: string; value: string } | null {
+  const norm = normalizeMemoryText(text);
+  const match = PREDICATE_VALUE_RE.exec(norm);
+  if (!match?.[1] || !match[2]) return null;
+  const verbSlice = norm.slice(match[1].length, norm.length - match[2].length).trim();
+  const predicate = `${match[1].trim()} ${verbSlice}`.replace(/\s+/g, " ").trim();
+  const value = match[2].trim();
+  if (!predicate || !value) return null;
+  return { predicate, value };
+}
+
+function hasNegation(text: string): boolean {
+  return NEGATION_PATTERN.test(text);
+}
+
+function sharedTokenRatio(a: readonly string[], b: readonly string[]): { shared: number; ratio: number } {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size === 0 || setB.size === 0) return { shared: 0, ratio: 0 };
+  let shared = 0;
+  for (const token of setA) if (setB.has(token)) shared++;
+  const union = setA.size + setB.size - shared;
+  return { shared, ratio: union === 0 ? 0 : shared / union };
+}
+
+export interface ContradictionCandidate {
+  text: string;
+  about?: string | null;
+  path?: string | null;
+  kind?: string;
+}
+
+export interface ContradictionMatch {
+  contradicts: boolean;
+  detail: string;
+}
+
+/**
+ * Deterministic contradiction check between two memories in the same store and channel visibility.
+ * Identical normalized text is a duplicate, not a contradiction. Flags opposing polarity or conflicting
+ * values on the same subject (`about`, `path`, or matching declarative predicate).
+ */
+export function detectMemoryContradiction(
+  existing: ContradictionCandidate,
+  candidate: ContradictionCandidate,
+): ContradictionMatch {
+  const normA = normalizeMemoryText(existing.text);
+  const normB = normalizeMemoryText(candidate.text);
+  if (!normA || !normB || normA === normB) return { contradicts: false, detail: "" };
+
+  const aboutA = normalizeMemorySubject(existing.about);
+  const aboutB = normalizeMemorySubject(candidate.about);
+  const pathA = normalizeMemorySubject(existing.path);
+  const pathB = normalizeMemorySubject(candidate.path);
+  const sameAbout = aboutA !== null && aboutB !== null && aboutA === aboutB;
+  const samePath = pathA !== null && pathB !== null && pathA === pathB;
+  const sameSubject = sameAbout || samePath;
+
+  const predA = splitPredicateValue(existing.text);
+  const predB = splitPredicateValue(candidate.text);
+
+  // 1. Same declarative predicate/key with a conflicting value (even when `about` is unset).
+  if (predA && predB && predA.predicate === predB.predicate && predA.value !== predB.value) {
+    return {
+      contradicts: true,
+      detail: `conflicting value for "${predA.predicate}"`,
+    };
+  }
+
+  // 2. Polarity opposition (negation vs affirmation) on matching subject or strongly overlapping statement.
+  const negA = hasNegation(existing.text);
+  const negB = hasNegation(candidate.text);
+  const tokensA = contentTokens(existing.text);
+  const tokensB = contentTokens(candidate.text);
+  const { shared, ratio } = sharedTokenRatio(tokensA, tokensB);
+  const opposingPolarity =
+    negA !== negB ||
+    (AFFIRMATION_OPPOSITE_PATTERN.test(existing.text) && negB) ||
+    (AFFIRMATION_OPPOSITE_PATTERN.test(candidate.text) && negA);
+
+  if (opposingPolarity) {
+    const minShared = sameSubject ? 1 : 2;
+    const minRatio = sameSubject ? 0.35 : 0.5;
+    if (shared >= minShared && ratio >= minRatio) {
+      return {
+        contradicts: true,
+        detail: sameAbout
+          ? `opposing polarity about "${aboutA}"`
+          : samePath
+            ? `opposing polarity for "${pathA}"`
+            : "opposing polarity on matching statement",
+      };
+    }
+  }
+
+  // 3. Same explicit `about` or `path` with high structural overlap and a differing value token
+  //    (e.g., "The shop orders paper on Mondays" vs "The shop orders paper on Tuesdays").
+  if (sameSubject && shared >= 2 && ratio >= 0.5) {
+    return {
+      contradicts: true,
+      detail: sameAbout ? `conflicting statement about "${aboutA}"` : `conflicting statement for "${pathA}"`,
+    };
+  }
+
+  return { contradicts: false, detail: "" };
+}

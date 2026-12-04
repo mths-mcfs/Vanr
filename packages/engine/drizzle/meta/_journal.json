@@ -113,6 +113,13 @@
       "when": 1796406643793,
       "tag": "0015_mcp_token_scopes",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796425513443,
+      "tag": "0016_memory_bitemporal_and_archives",
+      "breakpoints": true
     }
   ]
 }

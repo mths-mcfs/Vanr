@@ -114,6 +114,7 @@ import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
 import {
+  archiveCompactedSpan,
   type CompactionEntry,
   compactMessages,
   computeHistoryBudget,
@@ -388,6 +389,8 @@ interface Live {
   browser: boolean;
   /** Draft-first: the run talks to this person alone (their events; its answer becomes their draft). */
   draftFor: string | null;
+  /** Originating channel when delegated from another channel (null for direct channel runs). */
+  sourceChannelId?: string | null;
   /** The agent's assignment thread: the calls also reserve on its cap and go into the ledger as `assignment`. */
   assignment: { assignmentId: string; scope: BudgetScope | null } | null;
   /** The end's code (a failure), for the end-of-run notice. */
@@ -2326,6 +2329,14 @@ export class AgentRuntime implements RuntimePort {
         system,
         tools: specs,
       });
+      const archiveScope = () => ({
+        workspaceId: live.workspaceId,
+        channelId: live.channel.id,
+        threadId: live.threadId,
+        runId: live.runId,
+        audienceUserId: live.draftFor ?? (live.person.pinned ? live.person.id : null),
+        sourceChannelId: live.sourceChannelId ?? null,
+      });
       let historyEntries = await this.history(live);
       const initialCompacted = await compactMessages({
         entries: historyEntries,
@@ -2333,10 +2344,12 @@ export class AgentRuntime implements RuntimePort {
       });
       if (initialCompacted.compacted) {
         historyEntries = initialCompacted.entries;
+        await archiveCompactedSpan(db, archiveScope(), initialCompacted, this.deps.now());
       }
       const toolCtx: ToolContext = {
         deps: this.deps,
         draftFor,
+        sourceChannelId: live.sourceChannelId ?? null,
         workspaceId: live.workspaceId,
         agent: live.agent,
         channel: live.channel,
@@ -2682,6 +2695,7 @@ export class AgentRuntime implements RuntimePort {
         });
         if (compacted.compacted) {
           historyEntries = compacted.entries;
+          await archiveCompactedSpan(db, archiveScope(), compacted, this.deps.now());
         }
         const history = compacted.messages;
         this.emit(live, { type: "run.thinking", turn });

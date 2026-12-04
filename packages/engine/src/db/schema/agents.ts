@@ -1,6 +1,7 @@
 import { type AgentAppearance, CREDENTIAL_PROVIDERS } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   boolean,
   doublePrecision,
   index,
@@ -230,12 +231,21 @@ export const memories = pgTable(
     /** Text before a person's last edit: "revert" goes back to it. */
     textBefore: text("text_before"),
     editorUserId: text("editor_user_id"),
+    /** Valid-time start (null falls back to `createdAt` for pre-0016 rows). */
+    validFrom: ts("valid_from"),
+    /** Valid-time end (null = still valid; supersession sets both `validUntil` and `archived = true`). */
+    validUntil: ts("valid_until"),
+    /** Newer memory item that superseded this one (append-only lineage). */
+    supersededBy: text("superseded_by").references((): AnyPgColumn => memories.id, { onDelete: "set null" }),
+    /** Confidence score in [0, 1] (defaults to 1.0 for existing rows). */
+    confidence: doublePrecision("confidence").notNull().default(1),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => [
     index("memories_agent_idx").on(t.agentId),
     index("memories_store_idx").on(t.workspaceId, t.scope, t.ownerUserId),
+    index("memories_valid_until_idx").on(t.workspaceId, t.validUntil).where(sql`valid_until is not null`),
     uniqueIndex("memories_agent_path_uq")
       .on(t.agentId, t.path)
       .where(sql`scope = 'agent' and archived = false and path is not null`),

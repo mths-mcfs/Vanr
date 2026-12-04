@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { RiskTracker } from "./effects";
 import {
   contentSha256,
+  detectMemoryContradiction,
   isUnder,
   MemoryPathError,
   memoryWriteNeedsReview,
+  normalizeMemorySubject,
+  normalizeMemoryText,
   numberLines,
   parseMemoryPath,
   untrustedSources,
@@ -76,4 +79,67 @@ test("hash and numbered lines in the memory tool format", () => {
   expect(numberLines("a\nb\nc")).toBe("     1\ta\n     2\tb\n     3\tc");
   expect(numberLines("a\nb\nc", [2, -1])).toBe("     2\tb\n     3\tc");
   expect(numberLines("a\nb\nc", [1, 2])).toBe("     1\ta\n     2\tb");
+});
+
+describe("normalization and contradiction detection", () => {
+  test("normalizes text and subjects consistently", () => {
+    expect(normalizeMemoryText("  The office opens at 9.  ")).toBe("the office opens at 9");
+    expect(normalizeMemoryText("THE   OFFICE OPENS AT 9!")).toBe("the office opens at 9");
+    expect(normalizeMemorySubject("  @Acme  ")).toBe("acme");
+    expect(normalizeMemorySubject("   ")).toBeNull();
+  });
+
+  test("flags conflicting values and opposing polarity on the same subject or predicate", () => {
+    expect(
+      detectMemoryContradiction(
+        { about: "office", text: "Office opens at 9am." },
+        { about: "office", text: "Office opens at 10am." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "deploy", text: "Always deploy on Fridays." },
+        { about: "deploy", text: "Never deploy on Fridays." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "Billing currency is USD" },
+        { about: null, text: "Billing currency is EUR" },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "paper", text: "The shop orders paper on Mondays." },
+        { about: "paper", text: "The shop orders paper on Tuesdays." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "cliente", text: "O cliente prefere e-mail." },
+        { about: "cliente", text: "O cliente prefere telefone." },
+      ).contradicts,
+    ).toBe(true);
+  });
+
+  test("does not flag exact duplicates or orthogonal additive facts on the same subject", () => {
+    expect(
+      detectMemoryContradiction(
+        { about: "office", text: "Office opens at 9am." },
+        { about: "office", text: "  office opens at 9am  " },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme headquarters is in Austin." },
+        { about: "acme", text: "Acme uses Stripe for billing." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "ops", text: "Deploy pipeline uses Docker." },
+        { about: "billing", text: "Invoices are sent monthly." },
+      ).contradicts,
+    ).toBe(false);
+  });
 });

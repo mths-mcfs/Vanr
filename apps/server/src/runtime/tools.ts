@@ -38,12 +38,13 @@ import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
 import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   type Author,
   changeMemory,
   createMemory,
+  findConflictingMemory,
   type MemoryRow,
   type Store,
   storeWhere,
@@ -74,6 +75,7 @@ const {
   proposals,
   workspaces,
   effectKeys,
+  threadCompactionArchives,
 } = schema;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -177,6 +179,8 @@ export interface ToolContext {
    * `runTool` refuses every tool off the draft allowlist (`allowedInDraft`).
    */
   draftFor?: string | null;
+  /** Originating channel when delegated from another channel; used to isolate compacted history recall. */
+  sourceChannelId?: string | null;
   /**
    * Set when invoked from `code_run`: workspace read tools must avoid hidden DB side effects
    * (no wiki view recording, no persisted base formula refresh, no lazy board column creation)
@@ -450,7 +454,7 @@ const agentStore = (ctx: ToolContext): Store => ({
 });
 const agentAuthor = (ctx: ToolContext): Author => ({ type: "agent", id: ctx.agent.id, runId: ctx.runId });
 
-/** A write with flag A: it becomes a request in the review queue and the model knows nothing changed yet. */
+/** A write with flag A and/or a contradiction: becomes a request in the review queue so nothing changes yet. */
 async function queueForReview(
   ctx: ToolContext,
   tool: string,
@@ -461,32 +465,49 @@ async function queueForReview(
     kind?: MemoryRow["kind"];
     about?: string | null;
     replaces?: string | null;
+    channelId?: string | null;
+    conflict?: { memory: MemoryRow; detail: string } | null;
   },
 ): Promise<string> {
-  const reasons = ctx.risk.reasons.filter((r) => r.flag === "A");
+  const flagAReasons = ctx.risk.reasons.filter((r) => r.flag === "A");
+  const reasons = [
+    ...flagAReasons,
+    ...(values.conflict ? [{ flag: "contradiction", source: "contradiction" }] : []),
+  ];
   await queueMemoryReview(ctx.deps, {
     workspaceId: ctx.workspaceId,
     agentId: ctx.agent.id,
     runId: ctx.runId,
     scope: "agent",
     ownerUserId: null,
+    channelId: values.channelId ?? values.current?.channelId ?? null,
     op,
     memoryId: values.current?.id ?? null,
+    conflictingMemoryId: values.conflict?.memory.id ?? null,
     path: values.current?.path ?? null,
     text: values.text,
     kind: values.kind ?? values.current?.kind ?? "fact",
     about: values.about ?? values.current?.about ?? null,
     replaces: values.replaces ?? null,
-    baseSha256: values.current ? contentSha256(values.current.text) : null,
+    baseSha256: values.current
+      ? contentSha256(values.current.text)
+      : values.conflict
+        ? contentSha256(values.conflict.memory.text)
+        : null,
+    reason: values.conflict ? "contradiction" : "untrusted_source",
     reasons,
     origin: await agentOrigin(ctx),
     tool,
   });
-  const from = reasons
+  if (values.conflict && flagAReasons.length === 0) {
+    return `Not saved yet: this contradicts an existing memory (${values.conflict.memory.id}: ${values.conflict.detail}), so it waits in the memory review queue for a person to decide. It is not active until resolved.`;
+  }
+  const from = flagAReasons
     .map((r) => r.source)
     .slice(0, 3)
     .join("; ");
-  return `Not saved yet: this run read content from outside (${from}), so this memory change waits for a person to review it. It is not in your memory until approved; don't rely on it.`;
+  const extra = values.conflict ? ` and contradicts memory ${values.conflict.memory.id}` : "";
+  return `Not saved yet: this run read content from outside (${from})${extra}, so this memory change waits for a person to review it. It is not in your memory until approved; don't rely on it.`;
 }
 
 /** memory.recorded in the run's channel: a memory from another channel (the one replaced) goes without its name. */
@@ -511,15 +532,33 @@ const remember = define({
   }),
   async run(ctx, input) {
     const { db, hub, now } = ctx.deps;
+    const at = now();
     const old = input.replaces ? await ownMemory(ctx, input.replaces) : undefined;
-    if (memoryWriteNeedsReview(ctx.risk))
+    const targetChannelId = old?.channelId ?? null;
+    const conflictFound = await findConflictingMemory(
+      db,
+      {
+        workspaceId: ctx.workspaceId,
+        scope: "agent",
+        agentId: ctx.agent.id,
+        ownerUserId: null,
+        channelId: targetChannelId,
+        text: input.text,
+        about: input.about ?? null,
+        kind: input.kind,
+        replaces: old?.id ?? null,
+      },
+      at,
+    );
+    if (memoryWriteNeedsReview(ctx.risk) || conflictFound)
       return queueForReview(ctx, "remember", "create", {
         text: input.text,
         kind: input.kind,
         about: input.about ?? null,
         replaces: old?.id ?? null,
+        channelId: targetChannelId,
+        conflict: conflictFound,
       });
-    const at = now();
     const author = agentAuthor(ctx);
     const row = await createMemory(
       db,
@@ -535,8 +574,9 @@ const remember = define({
         origin: await agentOrigin(ctx),
         originMessageId: ctx.trigger?.id ?? null,
         // What replaces a lesson confined to this channel stays confined with it.
-        channelId: old?.channelId ?? null,
+        channelId: targetChannelId,
         replaces: old?.id ?? null,
+        validFrom: at,
       },
       { author, reason: "remember" },
     );
@@ -545,7 +585,7 @@ const remember = define({
         db,
         at,
         old.id,
-        { archived: true },
+        { archived: true, validUntil: at, supersededBy: row.id },
         {
           op: "archive",
           author,
@@ -610,11 +650,33 @@ const updateMemory = define({
   input: z.object({ id: z.string().min(1).max(64), text: z.string().trim().min(1).max(4000) }),
   async run(ctx, input) {
     const current = await ownMemory(ctx, input.id);
-    if (memoryWriteNeedsReview(ctx.risk))
-      return queueForReview(ctx, "edit_memory", "update", { current, text: input.text });
+    const at = ctx.deps.now();
+    const conflictFound = await findConflictingMemory(
+      ctx.deps.db,
+      {
+        workspaceId: ctx.workspaceId,
+        scope: "agent",
+        agentId: ctx.agent.id,
+        ownerUserId: null,
+        channelId: current.channelId,
+        text: input.text,
+        about: current.about,
+        path: current.path,
+        kind: current.kind,
+        excludeId: current.id,
+      },
+      at,
+    );
+    if (memoryWriteNeedsReview(ctx.risk) || conflictFound)
+      return queueForReview(ctx, "edit_memory", "update", {
+        current,
+        text: input.text,
+        channelId: current.channelId,
+        conflict: conflictFound,
+      });
     const row = await changeMemory(
       ctx.deps.db,
-      ctx.deps.now(),
+      at,
       current.id,
       { text: input.text, textBefore: current.text },
       { op: "update", author: agentAuthor(ctx), reason: "edit_memory", store: agentStore(ctx) },
@@ -1115,6 +1177,119 @@ const updatePlan = define({
   async run(_ctx, input) {
     const done = input.steps.filter((s) => s.status === "done").length;
     return `Plan updated (${done}/${input.steps.length} done).`;
+  },
+});
+
+function formatArchivedBlock(block: unknown): string {
+  if (typeof block !== "object" || block === null) return String(block ?? "");
+  const rec = block as Record<string, unknown>;
+  if (rec.type === "text" && typeof rec.text === "string") return rec.text;
+  if (rec.type === "tool_use") {
+    const name = typeof rec.name === "string" ? rec.name : "tool";
+    return `[tool_use ${name}(${JSON.stringify(rec.input ?? {})})]`;
+  }
+  if (rec.type === "tool_result") {
+    const id = typeof rec.toolUseId === "string" ? rec.toolUseId : "";
+    const body = typeof rec.content === "string" ? rec.content : JSON.stringify(rec.content ?? "");
+    return `[tool_result ${id}: ${body}]`;
+  }
+  if (rec.type === "search_result") {
+    const title = typeof rec.title === "string" ? rec.title : "";
+    return `[search_result ${title}]`;
+  }
+  if (rec.type === "image") return "[image]";
+  return JSON.stringify(block);
+}
+
+function formatArchivedEntry(entry: schema.ArchivedCompactionEntry): string {
+  const when = entry.createdAt ? `[${entry.createdAt}] ` : "";
+  const tag = entry.pruned ? " (pruned tool_result)" : "";
+  const body = entry.content.map(formatArchivedBlock).filter(Boolean).join("\n");
+  return `${when}${entry.role}${tag}: ${body}`;
+}
+
+/**
+ * Read-only tool to recall original pre-compaction messages and tool outputs from `thread_compaction_archives`.
+ * Strictly scoped to the calling run's tenant, channel, thread, private draft audience, and source channel.
+ * Registered in `MEMORY_TOOLS` so `BUILTIN_TOOLS` vocabulary tests stay untouched while all runs receive it.
+ */
+export const recallCompactedHistory = define({
+  name: "recall_compacted_history",
+  description:
+    "Retrieve exact earlier messages or pruned tool results that were compacted out of this conversation's context. Strictly scoped to the current channel, thread, and audience. Pass an optional query to filter passages or archiveId to inspect one archive.",
+  effect: "K0",
+  draftSafe: true,
+  input: z.object({
+    query: z.string().trim().max(200).optional(),
+    archiveId: z.string().trim().min(1).max(64).optional(),
+    limit: z.number().int().min(1).max(10).default(5),
+  }),
+  async run(ctx, input) {
+    const { db } = ctx.deps;
+    // Fail closed if the channel no longer exists (e.g. deleted concurrently).
+    const [chan] = await db
+      .select({ id: channels.id })
+      .from(channels)
+      .where(and(eq(channels.id, ctx.channel.id), eq(channels.workspaceId, ctx.workspaceId)));
+    if (!chan) return "No compacted history available for this conversation.";
+
+    const threadGuard =
+      ctx.threadId === null
+        ? isNull(threadCompactionArchives.threadId)
+        : eq(threadCompactionArchives.threadId, ctx.threadId);
+    // Strict audience isolation (Decision D5-2):
+    // - Draft runs see shared archives (audienceUserId IS NULL) and ONLY their own draft user's archives.
+    // - Public/non-draft runs NEVER see another run's private draft/personal-memory archives.
+    const audienceGuard = ctx.draftFor
+      ? or(
+          isNull(threadCompactionArchives.audienceUserId),
+          eq(threadCompactionArchives.audienceUserId, ctx.draftFor),
+        )
+      : or(isNull(threadCompactionArchives.audienceUserId), eq(threadCompactionArchives.runId, ctx.runId));
+    const sourceChannelGuard = ctx.sourceChannelId
+      ? eq(threadCompactionArchives.sourceChannelId, ctx.sourceChannelId)
+      : isNull(threadCompactionArchives.sourceChannelId);
+
+    const rows = await db
+      .select()
+      .from(threadCompactionArchives)
+      .where(
+        and(
+          eq(threadCompactionArchives.workspaceId, ctx.workspaceId),
+          eq(threadCompactionArchives.channelId, ctx.channel.id),
+          threadGuard,
+          audienceGuard,
+          sourceChannelGuard,
+          input.archiveId ? eq(threadCompactionArchives.id, input.archiveId) : undefined,
+        ),
+      )
+      .orderBy(desc(threadCompactionArchives.createdAt), desc(threadCompactionArchives.id))
+      .limit(input.query ? 25 : input.limit);
+
+    if (rows.length === 0) return "No compacted history found for this conversation.";
+
+    const needle = input.query?.toLocaleLowerCase() ?? "";
+    const sections: string[] = [];
+    for (const archive of rows) {
+      if (sections.length >= input.limit) break;
+      const rendered = archive.entriesJson.map(formatArchivedEntry);
+      const matched = needle
+        ? rendered.filter((line) => line.toLocaleLowerCase().includes(needle))
+        : rendered;
+      if (needle && matched.length === 0 && !archive.summary.toLocaleLowerCase().includes(needle)) {
+        continue;
+      }
+      const lines = matched.length > 0 ? matched : rendered.slice(0, 3);
+      sections.push(
+        `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`,
+      );
+    }
+
+    if (sections.length === 0) {
+      return `No compacted history matched "${input.query}".`;
+    }
+    const text = sections.join("\n\n---\n\n");
+    return ctx.redact ? ctx.redact(text) : text;
   },
 });
 
