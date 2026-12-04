@@ -110,7 +110,9 @@ export function McpAccessSection() {
             setSelected([...DEFAULT_MCP_SCOPES]);
           }
         },
-        (error: unknown) => outcome.failed(error),
+        (error: unknown) => {
+          if (mountedRef.current) outcome.failed(error);
+        },
       ),
     );
   };
@@ -123,7 +125,9 @@ export function McpAccessSection() {
             setBanner((cur) => (cur?.token.id === tokenId ? null : cur));
           }
         },
-        (error: unknown) => outcome.failed(error),
+        (error: unknown) => {
+          if (mountedRef.current) outcome.failed(error);
+        },
       ),
     );
 

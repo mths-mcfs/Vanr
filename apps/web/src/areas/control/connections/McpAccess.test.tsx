@@ -317,4 +317,89 @@ describe("tokens for outside agents", () => {
     expect(nameInput.value).toBe("Token B");
     expect(mutationCacheText(app)).not.toContain("vanrmcp_");
   });
+
+  test("a failed create that settles after navigating to General shows no danger toast", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+
+    server.force("createMcpToken", {
+      kind: "error",
+      status: 409,
+      code: "mcp.too_many_tokens",
+      message: "At most 10 tokens",
+    });
+    const heldCreate = server.hold("createMcpToken");
+    await app.user.type(within(part).getByLabelText("Name"), "Late 409");
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "createMcpToken")).toHaveLength(1),
+    );
+
+    await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/settings/general` }));
+    await screen.findByRole("heading", { level: 2, name: "General" });
+    expect(screen.queryByRole("region", { name: "Tokens for outside agents" })).toBeNull();
+
+    await act(async () => {
+      heldCreate.release();
+    });
+    await waitFor(() =>
+      expect(
+        app.runtime.queryClient
+          .getMutationCache()
+          .getAll()
+          .some((each) => each.state.status === "pending"),
+      ).toBe(false),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("At most 10 tokens");
+  });
+
+  test("a failed revoke that settles after navigating to General shows no danger toast", async () => {
+    const server = newServer();
+    server.agentAccess.mcpTokens.push({
+      id: "mcpt_unmount",
+      workspaceId: WS,
+      userId: "usr_iris",
+      name: "Existing",
+      hint: "1234",
+      scopes: ["chat", "wiki", "issues"],
+      createdAt: "2026-11-01T09:00:00.000Z",
+      expiresAt: "2027-01-30T09:00:00.000Z",
+      lastUsedAt: null,
+    });
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+    const list = await within(part).findByRole("list", { name: "Your tokens" });
+
+    server.force("revokeMcpToken", { kind: "error", status: 500, code: "internal" });
+    const heldRevoke = server.hold("revokeMcpToken");
+    await app.user.click(within(list).getByRole("button", { name: "Revoke Existing" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(1),
+    );
+
+    await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/settings/general` }));
+    await screen.findByRole("heading", { level: 2, name: "General" });
+    expect(screen.queryByRole("region", { name: "Tokens for outside agents" })).toBeNull();
+
+    await act(async () => {
+      heldRevoke.release();
+    });
+    await waitFor(() =>
+      expect(
+        app.runtime.queryClient
+          .getMutationCache()
+          .getAll()
+          .some((each) => each.state.status === "pending"),
+      ).toBe(false),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+  });
 });
