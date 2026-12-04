@@ -954,6 +954,7 @@ async function debateNeedsAction(deps: AppDeps, debateId: string): Promise<boole
 async function advanceDurable(deps: AppDeps, debateId: string) {
   const state = loopState(deps);
   state.running.add(debateId);
+  let waitRetries = 0;
   try {
     do {
       state.again.delete(debateId);
@@ -970,7 +971,13 @@ async function advanceDurable(deps: AppDeps, debateId: string) {
             await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
           } catch (err) {
             log.warn("debate.workflow_wait_failed", { debateId, workflowID: latest.workflowID, err });
-            break;
+            if (isDurableStopping() || waitRetries >= 1) break;
+            if (!(await debateNeedsAction(deps, debateId))) break;
+            waitRetries++;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            if (isDurableStopping()) break;
+            state.again.add(debateId);
+            continue;
           }
           if (await debateNeedsAction(deps, debateId)) state.again.add(debateId);
           continue;
@@ -985,6 +992,7 @@ async function advanceDurable(deps: AppDeps, debateId: string) {
     } while (state.again.has(debateId));
   } finally {
     state.running.delete(debateId);
+    state.again.delete(debateId);
   }
 }
 
@@ -2156,6 +2164,30 @@ export async function debateDeadlines(deps: AppDeps) {
       scheduleAdvance(deps, debateId);
     } else if (!row) {
       await deps.db.delete(schema.effectKeys).where(eq(schema.effectKeys.key, key));
+    }
+  }
+  // Recover open durable debates (even with no deadline) whose workflow errored or exited while still actionable.
+  if (canUseDurable(deps) && !isDurableStopping()) {
+    const activeVersion = durableVersion();
+    const state = loopState(deps);
+    const open = await deps.db
+      .select({ id: debates.id })
+      .from(debates)
+      .where(eq(debates.status, "open"))
+      .orderBy(asc(sql`case when ${debates.phase} = 'human_turn' then 1 else 0 end`), asc(debates.updatedAt))
+      .limit(20);
+    for (const { id } of open) {
+      if (state.running.has(id)) continue;
+      const latest = await findLatestWorkflow(debateWorkflowId(id));
+      if (!latest) continue;
+      if (
+        (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+        latest.applicationVersion === activeVersion
+      ) {
+        continue;
+      }
+      if (!(await debateNeedsAction(deps, id))) continue;
+      scheduleAdvance(deps, id);
     }
   }
 }

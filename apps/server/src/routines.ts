@@ -1839,8 +1839,16 @@ async function execute(
       ],
     };
   if (target.kind === "debate") {
+    const debateId = `deb_${root}`;
+    const [existingDebate] = await db
+      .select({ id: schema.debates.id })
+      .from(schema.debates)
+      .where(and(eq(schema.debates.workspaceId, row.workspaceId), eq(schema.debates.id, debateId)));
+    if (!existingDebate && remainingTimeoutMs() <= 0) {
+      return fail("routines.run.time_limit", "The routine reached its time limit", "time_limit");
+    }
     const debate = await openDebate(deps, {
-      id: `deb_${root}`,
+      id: debateId,
       workspaceId: row.workspaceId,
       title: row.name,
       goal: prompt,

@@ -2839,6 +2839,7 @@ export class AgentRuntime implements RuntimePort {
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
+            incompleteTurn: true,
           });
           continue;
         }

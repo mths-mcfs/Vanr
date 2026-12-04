@@ -34,6 +34,8 @@ export type TokenCounter = (text: string) => number | Promise<number>;
 export interface CompactionEntry {
   message: ModelMessage;
   createdAt?: Date | string;
+  /** True for mid-turn assistant frames (e.g. tool-search `pause`) that must never end a turn. */
+  incompleteTurn?: boolean;
 }
 
 export interface CompactInput {
@@ -341,12 +343,21 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
   if (totalTokens > budget && working.length > 1) {
     // 2a. Find valid turn-boundary suffix starts: a `user` message without `tool_result` blocks
     //     immediately following a completed non-tool `assistant` turn (never splitting at a mid-turn
-    //     inbox steer appended right after `user(tool_result)` or another `user` message).
+    //     inbox steer appended right after `user(tool_result)`, another `user` message, or a
+    //     tool-search `pause` frame marked `incompleteTurn: true`).
     const validStarts: number[] = [];
     for (let i = 1; i < working.length; i++) {
       const m = working[i]?.message;
-      const prev = working[i - 1]?.message;
-      if (m && m.role === "user" && !hasToolResult(m) && prev?.role === "assistant" && !hasToolUse(prev)) {
+      const prevEntry = working[i - 1];
+      const prev = prevEntry?.message;
+      if (
+        m &&
+        m.role === "user" &&
+        !hasToolResult(m) &&
+        prev?.role === "assistant" &&
+        !hasToolUse(prev) &&
+        !prevEntry?.incompleteTurn
+      ) {
         validStarts.push(i);
       }
     }

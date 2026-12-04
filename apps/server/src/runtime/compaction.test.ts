@@ -524,4 +524,63 @@ describe("deterministic context compaction", () => {
     const lastText = res.messages.at(-1)?.content[0];
     expect(lastText?.type === "text" && lastText.text).toBe("Please keep it short");
   });
+
+  test("Phase 2a never treats a tool-search pause (incompleteTurn: true) before a steer as a turn boundary", async () => {
+    const budget = await computeHistoryBudget({
+      model: "z-ai/glm-5.3-flash",
+      maxOutputTokens: 100_000,
+      system: "You are a helpful workspace assistant.",
+      tools: [],
+    });
+    // Use production tokenizer (`estimateTokens`, no custom `tokenCounter`) and real catalog budget.
+    const activePrompt = `Investigate production incident #42: ${"detailed stack trace and metric context ".repeat(900)}`;
+    const toolResultBody = `tool output payload: ${"service telemetry line with latency and error code ".repeat(700)}`;
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", activePrompt), "2026-12-03T12:00:00Z"),
+      entry(
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_pause_1", name: "fetch_logs", input: { svc: "api" } }],
+        },
+        "2026-12-03T12:00:05Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", toolUseId: "tu_pause_1", content: toolResultBody, isError: false },
+          ],
+        },
+        "2026-12-03T12:00:06Z",
+      ),
+      // Runtime `result.stop === "pause"` pushes an assistant frame with NO `tool_use` and `incompleteTurn: true`.
+      {
+        message: textMsg("assistant", "Searching additional tools..."),
+        createdAt: "2026-12-03T12:00:07Z",
+        incompleteTurn: true,
+      },
+      entry(textMsg("user", "Focus only on 5xx responses"), "2026-12-03T12:00:08Z"),
+    ];
+
+    const res = await compactMessages({
+      entries,
+      budgetTokens: budget,
+      keepRecentToolTurns: 1,
+    });
+
+    expect(res.tokensBefore).toBeGreaterThan(budget);
+    expect(res.tokensAfter).toBeLessThanOrEqual(budget);
+    expect(res.omittedMessages).toBe(0);
+    assertValidToolPairing(res.messages);
+    const firstText = res.messages[0]?.content.find(
+      (c) => c.type === "text" && c.text.includes("Investigate production incident #42"),
+    );
+    expect(firstText).toBeDefined();
+    const hasToolResultBlock = res.messages.some((m) =>
+      m.content.some((c) => c.type === "tool_result" && c.toolUseId === "tu_pause_1"),
+    );
+    expect(hasToolResultBlock).toBe(true);
+    const lastText = res.messages.at(-1)?.content[0];
+    expect(lastText?.type === "text" && lastText.text).toBe("Focus only on 5xx responses");
+  });
 });
