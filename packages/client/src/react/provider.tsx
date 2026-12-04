@@ -5,7 +5,7 @@ import { type QueryClient, QueryClientProvider, useQueryClient } from "@tanstack
 import { createContext, type ReactNode, useContext, useEffect, useMemo } from "react";
 import type { VanrClient } from "../client.ts";
 import type { RealtimeClient } from "../realtime/socket.ts";
-import { invalidateForEvent } from "./invalidation.ts";
+import { invalidateForChannelResync, invalidateForEvent } from "./invalidation.ts";
 import { clientKey } from "./keys.ts";
 
 interface VanrContextValue {
@@ -43,6 +43,9 @@ function RealtimeBridge({ realtime }: { realtime: RealtimeClient | null }) {
     const offEvent = realtime.onAny((event) => {
       void invalidateForEvent(qc, event, realtime.workspaceId, client);
     });
+    const offResync = realtime.onChannelResync((channelId) => {
+      void invalidateForChannelResync(qc, realtime.workspaceId, channelId, client);
+    });
     const offReady = realtime.onStatus((status) => {
       if (status === "open") void qc.invalidateQueries({ queryKey: clientKey(client) });
     });
@@ -55,6 +58,7 @@ function RealtimeBridge({ realtime }: { realtime: RealtimeClient | null }) {
     return () => {
       live = false;
       offEvent();
+      offResync();
       offReady();
       realtime.stop();
     };

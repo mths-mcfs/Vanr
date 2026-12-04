@@ -1,24 +1,30 @@
 // Where a message is written: text with light formatting (its buttons show on demand), a quoted message,
-// emoji, attachments, messages to begin with, and @mentions picked from the people and agents of the
-// conversation. Enter sends and Shift+Enter breaks the line, except while a mention list is open or a
-// character is being composed. The text is kept as a draft per conversation. Before it is sent, the agents
-// that will answer are named above the field, by the server's own rule (each agent's mode in the channel,
-// the thread, the mute); when one of them is already at work here, the person picks whether the message
-// joins its run now or waits for its end.
-import type { DirectoryMember, Message } from "@vanr/contract";
+// emoji, attachments, structured context chips (#channel, [[wiki page]]), messages to begin with, and
+// @mentions picked from the people and agents of the conversation. Enter sends and Shift+Enter breaks
+// the line, except while a picker option is active or a character is being composed. The text and chips
+// are kept as a draft per conversation. Before it is sent, the agents that will answer are named above
+// the field, by the server's own rule (each agent's mode in the channel, the thread, the mute); when one
+// of them is already at work here, the person picks whether the message joins its run now or waits for
+// its end.
+import { useApiQuery } from "@vanr/client/react";
+import type { Channel, DirectoryMember, Message, WikiPageSummary } from "@vanr/contract";
 import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
 import { parseMentions } from "@vanr/engine/text";
-import { AgentSigil, Avatar, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
+import { AgentSigil, Avatar, Chip, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
 import {
   ArrowUp,
   AtSign,
   Bold,
+  BookOpen,
   Code,
+  Hash,
   Italic,
   Link,
   List,
   ListOrdered,
+  Lock,
   type LucideIcon,
+  MessagesSquare,
   Paperclip,
   Quote,
   Smile,
@@ -27,7 +33,7 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useDraft } from "../../session/react.tsx";
 import { AttachmentStrip, type AttachTarget, MAX_ATTACHMENTS, useAttachments } from "./attachments.tsx";
@@ -94,6 +100,29 @@ export function mentionAt(text: string, caret: number): { from: number; query: s
   return { from: caret - (match[2] ?? "").length - 1, query: match[2] ?? "" };
 }
 
+export type PickerTrigger = {
+  kind: "mention" | "channel" | "wiki";
+  from: number;
+  query: string;
+};
+
+/** The active autocomplete trigger just before the caret: `[[` wiki page, `#` channel, or `@` mention. */
+export function pickerTriggerAt(text: string, caret: number): PickerTrigger | null {
+  const before = text.slice(0, caret);
+  const wiki = /\[\[([^[\]\n]*)$/.exec(before);
+  if (wiki !== null) {
+    const query = wiki[1] ?? "";
+    return { kind: "wiki", from: caret - query.length - 2, query };
+  }
+  const channel = /(^|\s)#([\p{L}\p{N}_-]*)$/u.exec(before);
+  if (channel !== null) {
+    const query = channel[2] ?? "";
+    return { kind: "channel", from: caret - query.length - 1, query };
+  }
+  const mention = mentionAt(text, caret);
+  return mention === null ? null : { kind: "mention", ...mention };
+}
+
 /** Who matches a query by name or handle: agents first, then people, at most MENTIONS. */
 export function mentionChoices(
   people: readonly DirectoryMember[],
@@ -109,6 +138,107 @@ export function mentionChoices(
     ...pool.filter((entry) => entry.type === "person"),
   ].slice(0, MENTIONS);
 }
+
+/** Channels matching a `#` query: prefix name matches first, then substring/topic matches. */
+export function channelChoices(channels: readonly Channel[], query: string): Channel[] {
+  const q = query.trim().toLowerCase();
+  if (q === "") return channels.slice(0, MENTIONS);
+  const prefix: Channel[] = [];
+  const rest: Channel[] = [];
+  for (const channel of channels) {
+    const name = channel.name.toLowerCase();
+    if (name.startsWith(q)) prefix.push(channel);
+    else if (name.includes(q) || channel.topic.toLowerCase().includes(q)) rest.push(channel);
+  }
+  return [...prefix, ...rest].slice(0, MENTIONS);
+}
+
+/** Wiki pages matching a `[[` query: prefix title matches first, then title/slug/folder/altTitle matches. */
+export function wikiChoices(pages: readonly WikiPageSummary[], query: string): WikiPageSummary[] {
+  const q = query.trim().toLowerCase();
+  if (q === "") return pages.slice(0, MENTIONS);
+  const prefix: WikiPageSummary[] = [];
+  const rest: WikiPageSummary[] = [];
+  for (const page of pages) {
+    const title = page.title.toLowerCase();
+    if (title.startsWith(q)) prefix.push(page);
+    else if (
+      title.includes(q) ||
+      page.slug.toLowerCase().includes(q) ||
+      page.folder.toLowerCase().includes(q) ||
+      page.altTitles.some((alt) => alt.toLowerCase().includes(q))
+    )
+      rest.push(page);
+  }
+  return [...prefix, ...rest].slice(0, MENTIONS);
+}
+
+/** A structured context reference attached as a removable pill chip inside the Composer. */
+export type ContextChip =
+  | { kind: "channel"; id: string; name: string }
+  | { kind: "wiki"; slug: string; title: string; folder?: string };
+
+const chipKey = (chip: ContextChip) => (chip.kind === "channel" ? `ch:${chip.id}` : `wiki:${chip.slug}`);
+
+const chipReference = (chip: ContextChip) =>
+  chip.kind === "channel" ? `#${chip.name}` : `[[${chip.title}]]`;
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function bodyContainsChip(body: string, chip: ContextChip): boolean {
+  if (chip.kind === "wiki") {
+    return body.toLowerCase().includes(`[[${chip.title.toLowerCase()}]]`);
+  }
+  const pattern = new RegExp(`(^|[\\s([{>"'*_~])#${escapeRegExp(chip.name)}(?=$|[\\s)\\]}<.,;:!?'"])`, "i");
+  return pattern.test(body);
+}
+
+/** Serializes the composer text and selected context chips into a clean body-only message string. */
+export function serializeBodyWithChips(text: string, chips: readonly ContextChip[]): string {
+  const trimmed = text.trim();
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  for (const chip of chips) {
+    const key = chipKey(chip);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!bodyContainsChip(trimmed, chip)) refs.push(chipReference(chip));
+  }
+  if (refs.length === 0) return trimmed;
+  if (trimmed === "") return refs.join(" ");
+  return `${trimmed}\n\n${refs.join(" ")}`;
+}
+
+function parseDraftChips(raw: string): ContextChip[] {
+  if (raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: ContextChip[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.kind === "channel" && typeof rec.id === "string" && typeof rec.name === "string") {
+        out.push({ kind: "channel", id: rec.id, name: rec.name });
+      } else if (rec.kind === "wiki" && typeof rec.slug === "string" && typeof rec.title === "string") {
+        out.push({
+          kind: "wiki",
+          slug: rec.slug,
+          title: rec.title,
+          ...(typeof rec.folder === "string" && rec.folder !== "" ? { folder: rec.folder } : {}),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+type PickerOption =
+  | { kind: "mention"; entry: DirectoryMember }
+  | { kind: "channel"; entry: Channel }
+  | { kind: "wiki"; entry: WikiPageSummary };
 
 const handleOf = (entry: DirectoryMember) => entry.handle ?? entry.name.replace(/\s+/g, "");
 
@@ -196,25 +326,89 @@ export function Composer({
   starters?: readonly string[];
 }) {
   const t = useMessages("chat");
-  const { people, me, directory } = useConversation();
+  const { workspaceId, people, channels, channelsLoading, me, directory } = useConversation();
   const files = useAttachments(attach);
   const [delivery, setDelivery] = useState<Delivery>("now");
   const authorName = useAuthorName();
   const [text, setText, discard] = useDraft(draftId);
+  const [rawChips, setRawChips, discardChips] = useDraft(`${draftId}:context`);
+  const chips = useMemo(() => parseDraftChips(rawChips), [rawChips]);
   const field = useRef<HTMLTextAreaElement>(null);
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const [active, setActive] = useState(0);
   const [formatting, setFormatting] = useState(false);
+  const [wikiRequested, setWikiRequested] = useState(false);
   const list = useId();
   const marks = useId();
   const pending = useRef<{ start: number; end: number } | null>(null);
 
-  const typed = mentionAt(text, caret);
-  const choices =
-    typed === null || dismissed === typed.from ? [] : mentionChoices(people, typed.query, me.userId);
-  const open = choices.length > 0;
-  const selected = Math.min(active, Math.max(0, choices.length - 1));
+  const typed = pickerTriggerAt(text, caret);
+  const activeTrigger = typed !== null && dismissed !== typed.from ? typed : null;
+  const wikiQuery = useApiQuery(
+    "listWikiPages",
+    { workspaceId },
+    { enabled: activeTrigger?.kind === "wiki" || wikiRequested },
+  );
+
+  const options: PickerOption[] = useMemo(() => {
+    if (activeTrigger === null) return [];
+    if (activeTrigger.kind === "mention") {
+      return mentionChoices(people, activeTrigger.query, me.userId).map((entry) => ({
+        kind: "mention" as const,
+        entry,
+      }));
+    }
+    if (activeTrigger.kind === "channel") {
+      return channelChoices(channels, activeTrigger.query).map((entry) => ({
+        kind: "channel" as const,
+        entry,
+      }));
+    }
+    return wikiChoices(wikiQuery.data ?? [], activeTrigger.query).map((entry) => ({
+      kind: "wiki" as const,
+      entry,
+    }));
+  }, [activeTrigger, people, me.userId, channels, wikiQuery.data]);
+
+  const pickerStatus: string | null = useMemo(() => {
+    if (activeTrigger === null || activeTrigger.kind === "mention" || options.length > 0) return null;
+    if (activeTrigger.kind === "channel") {
+      if (channelsLoading) return t("composer.channelsLoading");
+      return activeTrigger.query === ""
+        ? t("composer.channelsEmpty")
+        : t("composer.noMatches", { query: activeTrigger.query });
+    }
+    if (wikiQuery.isPending) return t("composer.wikiLoading");
+    if (wikiQuery.isError) return t("composer.wikiFailed");
+    return activeTrigger.query === ""
+      ? t("composer.wikiEmpty")
+      : t("composer.noMatches", { query: activeTrigger.query });
+  }, [activeTrigger, options.length, channelsLoading, wikiQuery.isPending, wikiQuery.isError, t]);
+
+  const open = activeTrigger !== null && (options.length > 0 || pickerStatus !== null);
+  const selected = Math.min(active, Math.max(0, options.length - 1));
+
+  const saveChips = (next: readonly ContextChip[]) => {
+    if (next.length === 0) {
+      setRawChips("");
+      discardChips();
+    } else {
+      setRawChips(JSON.stringify(next));
+    }
+  };
+
+  const addChip = (chip: ContextChip) => {
+    const key = chipKey(chip);
+    if (chips.some((existing) => chipKey(existing) === key)) return;
+    saveChips([...chips, chip]);
+  };
+
+  const removeChip = (chip: ContextChip) => {
+    const key = chipKey(chip);
+    saveChips(chips.filter((existing) => chipKey(existing) !== key));
+    field.current?.focus();
+  };
 
   // The field grows with its text up to the height the stylesheet allows, then scrolls.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the height follows the text.
@@ -263,11 +457,33 @@ export function Composer({
     insert(/(^|\s)$/.test(written.slice(0, start)) ? "@" : " @");
   };
 
-  const pick = (entry: DirectoryMember) => {
-    if (typed === null) return;
-    const insert = `@${handleOf(entry)} `;
-    const next = text.slice(0, typed.from) + insert + text.slice(caret);
-    const at = typed.from + insert.length;
+  const pickOption = (option: PickerOption) => {
+    if (activeTrigger === null) return;
+    if (option.kind === "mention") {
+      const inserted = `@${handleOf(option.entry)} `;
+      const next = text.slice(0, activeTrigger.from) + inserted + text.slice(caret);
+      const at = activeTrigger.from + inserted.length;
+      applyEdit({ text: next, start: at, end: at });
+      setActive(0);
+      return;
+    }
+    const beforeToken = text.slice(0, activeTrigger.from);
+    let afterToken = text.slice(caret);
+    if (option.kind === "wiki" && afterToken.startsWith("]]")) afterToken = afterToken.slice(2);
+    const trimmedAfter =
+      beforeToken.endsWith(" ") && afterToken.startsWith(" ") ? afterToken.slice(1) : afterToken;
+    const next = beforeToken + trimmedAfter;
+    const at = beforeToken.length;
+    if (option.kind === "channel") {
+      addChip({ kind: "channel", id: option.entry.id, name: option.entry.name });
+    } else {
+      addChip({
+        kind: "wiki",
+        slug: option.entry.slug,
+        title: option.entry.title,
+        ...(option.entry.folder !== "" ? { folder: option.entry.folder } : {}),
+      });
+    }
     applyEdit({ text: next, start: at, end: at });
     setActive(0);
   };
@@ -277,7 +493,7 @@ export function Composer({
   const busyAgent = answer.ids.find((agentId) => liveAgents?.has(agentId) === true);
 
   const send = () => {
-    const body = text.trim();
+    const body = serializeBodyWithChips(text, chips);
     if (files.busy) {
       files.setNotice("wait");
       return;
@@ -300,6 +516,8 @@ export function Composer({
     });
     setText("");
     discard();
+    setRawChips("");
+    discardChips();
     onClearQuote();
     files.clear();
     setDelivery("now");
@@ -308,22 +526,24 @@ export function Composer({
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
     if (open) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const step = event.key === "ArrowDown" ? 1 : -1;
-        setActive((selected + step + choices.length) % choices.length);
-        return;
-      }
-      if (event.key === "Enter" || event.key === "Tab") {
-        event.preventDefault();
-        const entry = choices[selected];
-        if (entry !== undefined) pick(entry);
-        return;
-      }
       if (event.key === "Escape") {
         event.preventDefault();
-        if (typed !== null) setDismissed(typed.from);
+        if (activeTrigger !== null) setDismissed(activeTrigger.from);
         return;
+      }
+      if (options.length > 0) {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          setActive((selected + step + options.length) % options.length);
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          const entry = options[selected];
+          if (entry !== undefined) pickOption(entry);
+          return;
+        }
       }
     }
     if ((event.metaKey || event.ctrlKey) && (event.key === "b" || event.key === "i")) {
@@ -339,7 +559,13 @@ export function Composer({
 
   const answerers = answer.ids;
   const names = (ids: readonly string[]) => ids.map((agentId) => directory.agentName(agentId)).join(", ");
-  const canSend = text.trim() !== "" || files.ready.length > 0;
+  const canSend = text.trim() !== "" || chips.length > 0 || files.ready.length > 0;
+  const pickerLabel =
+    activeTrigger?.kind === "channel"
+      ? t("composer.channels")
+      : activeTrigger?.kind === "wiki"
+        ? t("composer.wikiPages")
+        : t("composer.mentions");
 
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: dropping files is a shortcut; the button attaches too.
@@ -409,7 +635,7 @@ export function Composer({
         </div>
       )}
       {/* Only into an empty field: one never lands in, or over, what the person wrote. */}
-      {text.trim() === "" && starters.length > 0 && (
+      {text.trim() === "" && chips.length === 0 && starters.length > 0 && (
         <ul className="chat-starters" aria-label={t("composer.starters")}>
           {starters.map((starter) => (
             <li key={starter}>
@@ -422,30 +648,85 @@ export function Composer({
       )}
       <div className="chat-composer__box">
         {open && (
-          <div className="chat-mentions" id={list} role="listbox" aria-label={t("composer.mentions")}>
-            {choices.map((entry, index) => (
-              <div
-                key={`${entry.type}-${entry.id}`}
-                id={`${list}-${index}`}
-                role="option"
-                tabIndex={-1}
-                aria-selected={index === selected}
-                className="chat-mentions__option"
-                onMouseDown={(event) => {
-                  event.preventDefault();
-                  pick(entry);
-                }}
-              >
-                {entry.type === "agent" ? (
-                  <AgentSigil agentId={entry.id} name="" size="sm" aria-hidden="true" />
-                ) : (
-                  <Avatar name={entry.name} size="sm" aria-hidden="true" />
-                )}
-                <span>{entry.name}</span>
-                <span className="chat-mentions__handle">@{handleOf(entry)}</span>
+          <div className="chat-mentions" id={list} role="listbox" aria-label={pickerLabel}>
+            {options.length > 0 ? (
+              options.map((option, index) => {
+                const key =
+                  option.kind === "mention"
+                    ? `m-${option.entry.type}-${option.entry.id}`
+                    : option.kind === "channel"
+                      ? `c-${option.entry.id}`
+                      : `w-${option.entry.slug}`;
+                return (
+                  <div
+                    key={key}
+                    id={`${list}-${index}`}
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={index === selected}
+                    className="chat-mentions__option"
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      pickOption(option);
+                    }}
+                  >
+                    {option.kind === "mention" ? (
+                      <>
+                        {option.entry.type === "agent" ? (
+                          <AgentSigil agentId={option.entry.id} name="" size="sm" aria-hidden="true" />
+                        ) : (
+                          <Avatar name={option.entry.name} size="sm" aria-hidden="true" />
+                        )}
+                        <span className="chat-mentions__title">{option.entry.name}</span>
+                        <span className="chat-mentions__handle">@{handleOf(option.entry)}</span>
+                      </>
+                    ) : option.kind === "channel" ? (
+                      <>
+                        <Icon icon={option.entry.visibility === "private" ? Lock : Hash} size="sm" />
+                        <span className="chat-mentions__title">#{option.entry.name}</span>
+                        {option.entry.topic !== "" && (
+                          <span className="chat-mentions__handle">{option.entry.topic}</span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <Icon icon={BookOpen} size="sm" />
+                        <span className="chat-mentions__title">{option.entry.title}</span>
+                        {option.entry.folder !== "" && (
+                          <span className="chat-mentions__handle">{option.entry.folder}</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="chat-mentions__state" role="status">
+                {pickerStatus}
               </div>
-            ))}
+            )}
           </div>
+        )}
+        {chips.length > 0 && (
+          <ul className="chat-context-chips" aria-label={t("composer.contextList")}>
+            {chips.map((chip) => {
+              const label = chip.kind === "channel" ? `#${chip.name}` : chip.title;
+              return (
+                <li key={chipKey(chip)}>
+                  <Chip
+                    className="chat-context-chip"
+                    data-kind={chip.kind}
+                    title={chipReference(chip)}
+                    icon={<Icon icon={chip.kind === "channel" ? MessagesSquare : BookOpen} size="sm" />}
+                    removeLabel={t("composer.removeContext", { label })}
+                    onRemove={() => removeChip(chip)}
+                  >
+                    {label}
+                  </Chip>
+                </li>
+              );
+            })}
+          </ul>
         )}
         <AttachmentStrip files={files} />
         {files.notice !== null && (
@@ -512,11 +793,17 @@ export function Composer({
             aria-label={placeholder}
             aria-autocomplete="list"
             aria-controls={open ? list : undefined}
-            aria-activedescendant={open ? `${list}-${selected}` : undefined}
+            aria-activedescendant={open && options.length > 0 ? `${list}-${selected}` : undefined}
             onChange={(event) => {
-              change(event.target.value);
-              setCaret(event.target.selectionStart);
+              const nextValue = event.target.value;
+              const nextCaret = event.target.selectionStart;
+              change(nextValue);
+              setCaret(nextCaret);
               setDismissed(null);
+              setActive(0);
+              if (!wikiRequested && pickerTriggerAt(nextValue, nextCaret)?.kind === "wiki") {
+                setWikiRequested(true);
+              }
             }}
             onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
             onKeyDown={onKeyDown}

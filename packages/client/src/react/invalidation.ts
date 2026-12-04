@@ -1,12 +1,15 @@
 // What each realtime event makes stale, as a table: event -> the cache keys to refetch. An event that
-// changes nothing cached says why instead. A test walks the server's event table and fails if an event
-// is in neither place.
+// changes nothing cached says why instead. High-frequency message events (`message.posted`,
+// `message.updated`, `message.deleted`) surgically patch existing matching message pages in place
+// while still invalidating derived lists (unread counts, pins, threads, filtered views). A test walks
+// the server's event table and fails if an event is in neither place.
 import type { QueryClient } from "@tanstack/react-query";
+import type { Message } from "@vanr/contract";
 import type { MethodName } from "../api/index.ts";
 import type { VanrClient } from "../client.ts";
 import type { BrowserEventName, EventPayload } from "../realtime/events.ts";
 import type { AnyRealtimeEvent, EventScope } from "../realtime/socket.ts";
-import { type KeyPrefix, prefixKey } from "./keys.ts";
+import { clientKey, KEY_ROOT, type KeyPrefix, prefixKey } from "./keys.ts";
 
 export interface InvalidationContext {
   workspaceId: string;
@@ -306,12 +309,274 @@ export function keysForEvent(event: AnyRealtimeEvent, workspaceId: string): KeyP
   });
 }
 
+const SUPPORTED_MESSAGE_QUERY_KEYS = new Set(["before", "limit", "threadId"]);
+
+interface ParsedMessageKey {
+  workspaceId: string;
+  channelId: string;
+  before?: string;
+  limit?: number;
+  threadId?: string;
+  hasExtraFilters: boolean;
+}
+
+function parseMessageQueryKey(
+  key: readonly unknown[],
+  expectedScope: number,
+  expectedWorkspaceId: string,
+  expectedChannelId?: string,
+): ParsedMessageKey | null {
+  if (key.length !== 4 || key[0] !== KEY_ROOT || key[1] !== expectedScope || key[2] !== "listChannelMessages")
+    return null;
+  const args = key[3];
+  if (typeof args !== "object" || args === null) return null;
+  const record = args as Record<string, unknown>;
+  if (record.workspaceId !== expectedWorkspaceId || typeof record.channelId !== "string") return null;
+  if (expectedChannelId !== undefined && record.channelId !== expectedChannelId) return null;
+
+  const rawQuery = record.query;
+  if (
+    rawQuery !== undefined &&
+    (typeof rawQuery !== "object" || rawQuery === null || Array.isArray(rawQuery))
+  ) {
+    return { workspaceId: expectedWorkspaceId, channelId: record.channelId, hasExtraFilters: true };
+  }
+  const q = (rawQuery ?? {}) as Record<string, unknown>;
+  let hasExtraFilters = false;
+  for (const [k, v] of Object.entries(q)) {
+    if (v !== undefined && !SUPPORTED_MESSAGE_QUERY_KEYS.has(k)) {
+      hasExtraFilters = true;
+      break;
+    }
+  }
+  const before = typeof q.before === "string" && q.before !== "" ? q.before : undefined;
+  const limit =
+    typeof q.limit === "number" && Number.isFinite(q.limit) && q.limit > 0 ? Math.floor(q.limit) : undefined;
+  const threadId = typeof q.threadId === "string" && q.threadId !== "" ? q.threadId : undefined;
+  return {
+    workspaceId: expectedWorkspaceId,
+    channelId: record.channelId,
+    ...(before !== undefined ? { before } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(threadId !== undefined ? { threadId } : {}),
+    hasExtraFilters,
+  };
+}
+
+const byMessageTime = (a: Message, b: Message) =>
+  a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt < b.createdAt ? -1 : 1;
+
+function insertChronological(list: readonly Message[], message: Message): Message[] {
+  const last = list.at(-1);
+  if (last === undefined || byMessageTime(last, message) <= 0) return [...list, message];
+  const next = list.slice();
+  let at = next.length;
+  while (at > 0) {
+    const prev = next[at - 1];
+    if (prev === undefined || byMessageTime(prev, message) <= 0) break;
+    at -= 1;
+  }
+  next.splice(at, 0, message);
+  return next;
+}
+
+function sameList(a: readonly Message[], b: readonly Message[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function patchPosted(
+  current: readonly Message[],
+  message: Message,
+  parsed: ParsedMessageKey,
+): readonly Message[] {
+  // Never append into historical cursor pages (`before` set): preserve pagination boundaries.
+  if (parsed.before !== undefined) return current;
+  if (parsed.threadId === undefined) {
+    // Channel main feed excludes thread replies and routine test openers.
+    if (message.threadId !== null || message.meta?.routine?.test === true) return current;
+  } else if (message.threadId !== parsed.threadId && message.id !== parsed.threadId) {
+    return current;
+  }
+
+  const existingIndex = current.findIndex((m) => m.id === message.id);
+  if (existingIndex >= 0) {
+    const existing = current[existingIndex];
+    // Keep a deleted tombstone even if a late post echo arrives afterwards.
+    if (existing?.deletedAt && !message.deletedAt) return current;
+    const next = current.slice();
+    next[existingIndex] = message;
+    return next;
+  }
+
+  if (parsed.threadId !== undefined) {
+    if (message.id === parsed.threadId) return [message, ...current];
+    const hasRoot = current[0]?.id === parsed.threadId;
+    const root = hasRoot ? current[0] : undefined;
+    let replies = insertChronological(hasRoot ? current.slice(1) : current, message);
+    if (parsed.limit !== undefined && replies.length > parsed.limit) replies = replies.slice(-parsed.limit);
+    const out = root ? [root, ...replies] : replies;
+    return sameList(current, out) ? current : out;
+  }
+
+  let next = insertChronological(current, message);
+  if (parsed.limit !== undefined && next.length > parsed.limit) next = next.slice(-parsed.limit);
+  return sameList(current, next) ? current : next;
+}
+
+function patchUpdated(current: readonly Message[], message: Message): readonly Message[] {
+  const index = current.findIndex((m) => m.id === message.id);
+  if (index === -1) return current;
+  const existing = current[index];
+  if (existing?.deletedAt && !message.deletedAt) return current;
+  const next = current.slice();
+  next[index] = message;
+  return next;
+}
+
+function patchDeleted(current: readonly Message[], messageId: string): readonly Message[] {
+  let changed = false;
+  const next = current.map((m) => {
+    if (m.id === messageId) {
+      changed = true;
+      return {
+        ...m,
+        body: "",
+        agentMentionIds: [],
+        deletedAt: m.deletedAt ?? new Date().toISOString(),
+        meta: {},
+        reactions: [],
+      };
+    }
+    const quote = m.meta?.replyTo;
+    if (quote !== undefined && quote.messageId === messageId && quote.excerpt !== "") {
+      changed = true;
+      return {
+        ...m,
+        meta: { ...m.meta, replyTo: { ...quote, excerpt: "" } },
+      };
+    }
+    return m;
+  });
+  return changed ? next : current;
+}
+
+type PatchableMessageEvent = Extract<
+  AnyRealtimeEvent,
+  { type: "message.posted" | "message.updated" | "message.deleted" }
+>;
+
+function isPatchableMessageEvent(event: AnyRealtimeEvent): event is PatchableMessageEvent {
+  return (
+    event.type === "message.posted" || event.type === "message.updated" || event.type === "message.deleted"
+  );
+}
+
+interface PatchOutcome {
+  /** Non-standard or filtered message queries that need standard invalidation. */
+  fallbackKeys: (readonly unknown[])[];
+  /** Matching message queries with an in-flight fetch that could overwrite our patch with stale data. */
+  inFlightKeys: (readonly unknown[])[];
+}
+
+/**
+ * Surgically updates existing cached `listChannelMessages` pages for `message.posted`, `message.updated`,
+ * and `message.deleted`. Returns keys of filtered/non-standard queries and in-flight queries that still
+ * need reconciliation.
+ */
+export function patchMessageCacheForEvent(
+  qc: QueryClient,
+  event: PatchableMessageEvent,
+  workspaceId: string,
+  client: VanrClient,
+): PatchOutcome {
+  const scopeId = clientKey(client)[1];
+  const channelId =
+    event.type === "message.deleted"
+      ? (event.payload.channelId ?? (event.scope.kind === "channel" ? event.scope.channelId : undefined))
+      : event.payload.message.channelId;
+
+  const prefix = prefixKey(client, {
+    method: "listChannelMessages",
+    args: channelId ? { workspaceId, channelId } : { workspaceId },
+  });
+  const queries = qc.getQueryCache().findAll({ queryKey: prefix });
+  const fallbackKeys: (readonly unknown[])[] = [];
+  const inFlightKeys: (readonly unknown[])[] = [];
+
+  for (const query of queries) {
+    const parsed = parseMessageQueryKey(query.queryKey, scopeId, workspaceId, channelId);
+    if (parsed === null || parsed.hasExtraFilters) {
+      fallbackKeys.push(query.queryKey);
+      continue;
+    }
+    const inFlight = query.state.fetchStatus === "fetching";
+    if (query.state.status !== "success" || !Array.isArray(query.state.data)) {
+      if (inFlight && parsed.before === undefined) inFlightKeys.push(query.queryKey);
+      continue;
+    }
+
+    const current = query.state.data as readonly Message[];
+    const next =
+      event.type === "message.posted"
+        ? patchPosted(current, event.payload.message, parsed)
+        : event.type === "message.updated"
+          ? patchUpdated(current, event.payload.message)
+          : patchDeleted(current, event.payload.messageId);
+
+    if (next !== current) {
+      qc.setQueryData(query.queryKey, next);
+      // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
+      if (inFlight) inFlightKeys.push(query.queryKey);
+    }
+  }
+
+  return { fallbackKeys, inFlightKeys };
+}
+
+/** Refetches all channel-scoped and derived queries after a realtime channel resync signal. */
+export async function invalidateForChannelResync(
+  qc: QueryClient,
+  workspaceId: string,
+  channelId: string,
+  client: VanrClient,
+) {
+  const prefixes: KeyPrefix[] = [
+    { method: "listChannelMessages", args: { workspaceId, channelId } },
+    { method: "listChannelPinnedMessages", args: { workspaceId, channelId } },
+    { method: "listChannelThreads", args: { workspaceId, channelId } },
+    { method: "listChannelActiveRuns", args: { workspaceId, channelId } },
+    { method: "listChannelDrafts", args: { workspaceId, channelId } },
+    { method: "getThread", args: { workspaceId } },
+    { method: "listChannels", args: { workspaceId } },
+    { method: "getDms", args: { workspaceId } },
+    { method: "listThreads", args: { workspaceId } },
+  ];
+  await Promise.all(prefixes.map((p) => qc.invalidateQueries({ queryKey: prefixKey(client, p) })));
+}
+
 export async function invalidateForEvent(
   qc: QueryClient,
   event: AnyRealtimeEvent,
   workspaceId: string,
   client: VanrClient,
 ) {
+  if (isPatchableMessageEvent(event)) {
+    const { fallbackKeys, inFlightKeys } = patchMessageCacheForEvent(qc, event, workspaceId, client);
+    const derived = keysForEvent(event, workspaceId).filter((p) => p.method !== "listChannelMessages");
+    await Promise.all([
+      ...derived.map((p) => qc.invalidateQueries({ queryKey: prefixKey(client, p) })),
+      ...fallbackKeys.map((queryKey) => qc.invalidateQueries({ queryKey, exact: true })),
+      ...inFlightKeys.map(async (queryKey) => {
+        await qc.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+        await qc.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: true });
+      }),
+    ]);
+    return;
+  }
   await Promise.all(
     keysForEvent(event, workspaceId).map((p) => qc.invalidateQueries({ queryKey: prefixKey(client, p) })),
   );

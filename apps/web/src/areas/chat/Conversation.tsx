@@ -185,6 +185,9 @@ function History({
   const lastServer = [...messages].reverse().find((message) => message.local === undefined);
   useMarkRead(workspaceId, channelId, member, lastServer?.id);
   const answers = new Set(messages.map((message) => message.id));
+  const shownApprovalIds = new Set(
+    messages.flatMap((message) => (message.meta.approvalId !== undefined ? [message.meta.approvalId] : [])),
+  );
   const { lost } = history;
   useEffect(() => {
     if (lost) onLost();
@@ -276,7 +279,13 @@ function History({
               )}
             />
           )}
-          <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={root} />
+          <LiveRuns
+            runs={live}
+            now={now}
+            onCheck={() => void active.refetch()}
+            scope={root}
+            shownApprovalIds={shownApprovalIds}
+          />
           <Drafts threadId={null} />
         </div>
       </div>

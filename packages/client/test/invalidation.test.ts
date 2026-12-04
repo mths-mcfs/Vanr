@@ -3,14 +3,41 @@
 // the queries under its keys.
 import { describe, expect, test } from "bun:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import type { Message } from "@vanr/contract";
 import { endpoints } from "../src/api/index.ts";
 import { createClient, type ResultOf } from "../src/client.ts";
-import { INVALIDATION, invalidateForEvent, keysForEvent } from "../src/react/invalidation.ts";
+import {
+  INVALIDATION,
+  invalidateForChannelResync,
+  invalidateForEvent,
+  keysForEvent,
+} from "../src/react/invalidation.ts";
 import { queryKey } from "../src/react/keys.ts";
 import { BROWSER_EVENTS, type BrowserEventName, NOT_BROWSER_EVENTS } from "../src/realtime/events.ts";
 import type { AnyRealtimeEvent } from "../src/realtime/socket.ts";
 import { parse } from "../src/schema.ts";
 import table from "./event-table.json";
+
+function makeMessage(fields: Partial<Message> & Pick<Message, "id" | "body">): Message {
+  return {
+    actions: [],
+    agentMentionIds: [],
+    author: { type: "person", id: "usr_ada" },
+    channelId: "ch_1",
+    clientId: null,
+    createdAt: "2026-11-03T10:00:00.000Z",
+    editedAt: null,
+    memories: [],
+    meta: {},
+    reactions: [],
+    receipts: { claimedBy: [], handled: [], viewedBy: [] },
+    replyCount: 0,
+    runId: null,
+    threadId: null,
+    usage: null,
+    ...fields,
+  };
+}
 
 /** A payload that answers any field with another such value, so every rule can run without real data. */
 function anyPayload(): unknown {
@@ -159,5 +186,350 @@ describe("invalidation table", () => {
       scope: { kind: "workspace" },
     } as const;
     expect(keysForEvent(event, "w")).toEqual([]);
+  });
+});
+
+describe("incremental message cache patching", () => {
+  test("message.posted patches active live page without refetching, preserves cursor pages, thread isolation, dedupe, and client/workspace scope", async () => {
+    const qc = new QueryClient();
+    let fetches = 0;
+    const client = createClient({
+      fetch: async () => {
+        fetches += 1;
+        return Response.json({ messages: [] });
+      },
+    });
+    const otherClient = createClient();
+
+    const m1 = makeMessage({ id: "msg_1", body: "older", createdAt: "2026-11-03T09:00:00.000Z" });
+    const m2 = makeMessage({ id: "msg_2", body: "latest", createdAt: "2026-11-03T10:00:00.000Z" });
+    const root = makeMessage({ id: "msg_root", body: "thread root", createdAt: "2026-11-03T09:30:00.000Z" });
+    const reply1 = makeMessage({
+      id: "msg_r1",
+      body: "first reply",
+      threadId: "msg_root",
+      createdAt: "2026-11-03T09:35:00.000Z",
+    });
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 2 },
+    });
+    const cursorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { before: "msg_2", limit: 2 },
+    });
+    const threadKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { threadId: "msg_root", limit: 2 },
+    });
+    const otherThreadKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { threadId: "msg_other", limit: 2 },
+    });
+    const otherChannelKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_2",
+      query: { limit: 2 },
+    });
+    const otherWsKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w2",
+      channelId: "ch_1",
+      query: { limit: 2 },
+    });
+    const otherClientKey = queryKey(otherClient, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 2 },
+    });
+    const channelsKey = queryKey(client, "listChannels", { workspaceId: "w" });
+    const dmsKey = queryKey(client, "getDms", { workspaceId: "w" });
+    const getThreadKey = queryKey(client, "getThread", { workspaceId: "w", threadId: "msg_root" });
+    const listThreadsKey = queryKey(client, "listThreads", { workspaceId: "w" });
+
+    // Mount an active observer on liveKey so any invalidation would trigger a real fetch.
+    const liveObserver = new QueryObserver(qc, {
+      queryKey: liveKey,
+      queryFn: () =>
+        client.api.listChannelMessages({ workspaceId: "w", channelId: "ch_1", query: { limit: 2 } }),
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    qc.setQueryData(liveKey, [m1, m2]);
+    qc.setQueryData(cursorKey, [m1]);
+    qc.setQueryData(threadKey, [root, reply1]);
+    qc.setQueryData(otherThreadKey, []);
+    qc.setQueryData(otherChannelKey, [m1]);
+    qc.setQueryData(otherWsKey, [m1]);
+    qc.setQueryData(otherClientKey, [m1]);
+    qc.setQueryData(channelsKey, []);
+    qc.setQueryData(dmsKey, []);
+    qc.setQueryData(getThreadKey, {});
+    qc.setQueryData(listThreadsKey, { threads: [], nextCursor: null });
+    const off = liveObserver.subscribe(() => {});
+
+    // 1. Main feed message arrives: appended to live page (trimmed to limit: 2), zero refetch.
+    const m3 = makeMessage({ id: "msg_3", body: "brand new", createdAt: "2026-11-03T10:05:00.000Z" });
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: m3 }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    expect(fetches).toBe(0);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_2", "msg_3"]);
+    // Historical cursor page, threads, other channels/workspaces/clients are untouched.
+    expect((qc.getQueryData(cursorKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
+    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(threadKey) as Message[]).map((m) => m.id)).toEqual(["msg_root", "msg_r1"]);
+    expect((qc.getQueryData(otherChannelKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
+    expect((qc.getQueryData(otherWsKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
+    expect((qc.getQueryData(otherClientKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
+    // Derived unread/list invalidations are preserved.
+    expect(qc.getQueryState(channelsKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(dmsKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(getThreadKey)?.isInvalidated).toBe(false);
+
+    // 2. Duplicate message.posted with same id deduplicates in place.
+    const m3Dup = makeMessage({
+      id: "msg_3",
+      body: "brand new",
+      createdAt: "2026-11-03T10:05:00.000Z",
+      replyCount: 1,
+    });
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: m3Dup }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => [m.id, m.replyCount])).toEqual([
+      ["msg_2", 0],
+      ["msg_3", 1],
+    ]);
+
+    // 3. Routine test opener stays out of the main feed.
+    const routineTest = makeMessage({
+      id: "msg_rt",
+      body: "routine test",
+      createdAt: "2026-11-03T10:06:00.000Z",
+      meta: { routine: { routineId: "rtn_1", name: "Digest", test: true } },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: routineTest },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_2", "msg_3"]);
+
+    // 4. Thread reply patches ONLY its thread page (preserving root + limit cap) and invalidates thread summaries.
+    const reply2 = makeMessage({
+      id: "msg_r2",
+      body: "second reply",
+      threadId: "msg_root",
+      createdAt: "2026-11-03T10:07:00.000Z",
+    });
+    const reply3 = makeMessage({
+      id: "msg_r3",
+      body: "third reply",
+      threadId: "msg_root",
+      createdAt: "2026-11-03T10:08:00.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: reply2 }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: reply3 }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(threadKey) as Message[]).map((m) => m.id)).toEqual([
+      "msg_root",
+      "msg_r2",
+      "msg_r3",
+    ]);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_2", "msg_3"]);
+    expect((qc.getQueryData(otherThreadKey) as Message[]).map((m) => m.id)).toEqual([]);
+    expect(qc.getQueryState(getThreadKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(listThreadsKey)?.isInvalidated).toBe(true);
+    expect(fetches).toBe(0);
+
+    off();
+    qc.clear();
+  });
+
+  test("message.updated and message.deleted patch live and cursor pages in place, scrub quotes, protect tombstones, and keep derived invalidations", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const m1 = makeMessage({ id: "msg_1", body: "v1", createdAt: "2026-11-03T09:00:00.000Z" });
+    const m2 = makeMessage({
+      id: "msg_2",
+      body: "replying to v1",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "v1",
+          messageId: "msg_1",
+          threadId: null,
+        },
+      },
+    });
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const cursorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { before: "msg_2", limit: 50 },
+    });
+    const pinsKey = queryKey(client, "listChannelPinnedMessages", { workspaceId: "w", channelId: "ch_1" });
+    const threadKey = queryKey(client, "getThread", { workspaceId: "w", threadId: "msg_root" });
+    const threadsKey = queryKey(client, "listThreads", { workspaceId: "w" });
+
+    qc.setQueryData(liveKey, [m1, m2]);
+    qc.setQueryData(cursorKey, [m1]);
+    qc.setQueryData(pinsKey, []);
+    qc.setQueryData(threadKey, {});
+    qc.setQueryData(threadsKey, { threads: [], nextCursor: null });
+
+    // Edit existing message: updated in both live and cursor pages without invalidating message lists.
+    const edited = { ...m1, body: "v2", editedAt: "2026-11-03T10:02:00.000Z" };
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: edited },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("v2");
+    expect((qc.getQueryData(cursorKey) as Message[])[0]?.body).toBe("v2");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
+
+    // Edit for a message not present in cache never inserts it.
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: makeMessage({ id: "msg_ghost", body: "ghost" }) },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
+
+    // Delete marks msg_1 as tombstone, scrubs quoting excerpt on msg_2, and invalidates pins/thread lists.
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.deleted",
+        payload: { messageId: "msg_1", channelId: "ch_1", threadId: "msg_root" },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    const liveAfterDelete = qc.getQueryData(liveKey) as Message[];
+    expect(liveAfterDelete[0]?.body).toBe("");
+    expect(liveAfterDelete[0]?.deletedAt).toBeTruthy();
+    expect(liveAfterDelete[1]?.meta.replyTo?.excerpt).toBe("");
+    expect((qc.getQueryData(cursorKey) as Message[])[0]?.deletedAt).toBeTruthy();
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(pinsKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(threadKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(threadsKey)?.isInvalidated).toBe(true);
+
+    // Late post echo cannot resurrect the deleted tombstone.
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: edited }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("");
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.deletedAt).toBeTruthy();
+
+    qc.clear();
+  });
+
+  test("filtered message queries and issue.updated fall back to standard invalidation, and channel resync refetches the channel", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const filteredKey = [
+      ...queryKey(client, "listChannelMessages", {
+        workspaceId: "w",
+        channelId: "ch_1",
+        query: { limit: 20, authorId: "usr_ada" } as never,
+      }),
+    ] as const;
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 20 },
+    });
+    const otherChannelKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_2",
+      query: { limit: 20 },
+    });
+    const issuesKey = queryKey(client, "listIssues", { workspaceId: "w" });
+
+    qc.setQueryData(filteredKey, []);
+    qc.setQueryData(liveKey, []);
+    qc.setQueryData(otherChannelKey, []);
+    qc.setQueryData(issuesKey, []);
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: makeMessage({ id: "msg_1", body: "hi" }) },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect(qc.getQueryState(filteredKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
+
+    await invalidateForEvent(
+      qc,
+      { type: "issue.updated", payload: { issueId: "iss_1" }, scope: { kind: "workspace" } },
+      "w",
+      client,
+    );
+    expect(qc.getQueryState(issuesKey)?.isInvalidated).toBe(true);
+
+    // Channel resync invalidates ch_1's message cache while leaving ch_2 intact.
+    await invalidateForChannelResync(qc, "w", "ch_1", client);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(otherChannelKey)?.isInvalidated).toBe(false);
+
+    qc.clear();
   });
 });

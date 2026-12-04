@@ -135,6 +135,77 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     expect(t.sockets.last.closedWith?.code).toBe(1000);
   });
 
+  test("message.posted patches active cache with zero list refetch, while channel resync triggers full refetch", async () => {
+    const t = setup();
+    const workspaceId = t.server.sample.workspaceId;
+    const channelId = t.server.sample.defaultChannelId;
+    let messageFetches = 0;
+    const countingFetch: typeof t.server.fetch = (input, init) => {
+      if (input.includes(`/channels/${channelId}/messages`) && (init?.method ?? "GET") === "GET") {
+        messageFetches += 1;
+      }
+      return t.server.fetch(input, init);
+    };
+    const client = createClient({ fetch: countingFetch });
+    function Messages() {
+      const q = useApiQuery("listChannelMessages", { workspaceId, channelId, query: { limit: 50 } });
+      return (
+        <ul>
+          {q.data?.map((m) => (
+            <li key={m.id}>{m.body}</li>
+          ))}
+        </ul>
+      );
+    }
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={client} realtime={t.realtime} queryClient={t.queryClient}>
+          <Messages />
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    await act(() => t.sockets.last.open());
+    await settle();
+    const fetchesBeforeEvent = messageFetches;
+
+    // Live message.posted updates the UI via setQueryData with zero extra GET /messages requests.
+    const posted = await createClient({ fetch: t.server.fetch }).api.createChannelMessage({
+      workspaceId,
+      channelId,
+      body: { body: "Patched live without refetch.", clientId: "p_patch_1" },
+    });
+    await act(() =>
+      t.sockets.last.push({ type: "event", channelId, event: { type: "message.posted", message: posted } }),
+    );
+    await settle();
+    expect(t.host.textContent).toContain("Patched live without refetch.");
+    expect(messageFetches).toBe(fetchesBeforeEvent);
+
+    // A channel resync signal (e.g. evicted buffer) forces an authoritative HTTP refetch.
+    await createClient({ fetch: t.server.fetch }).api.createChannelMessage({
+      workspaceId,
+      channelId,
+      body: { body: "Recovered on resync.", clientId: "p_resync_1" },
+    });
+    await act(() =>
+      t.sockets.last.push({
+        type: "subscribed",
+        channelId,
+        seq: 10,
+        epoch: "ep_2",
+        resync: true,
+        reason: "evicted",
+      }),
+    );
+    await settle();
+    expect(messageFetches).toBeGreaterThan(fetchesBeforeEvent);
+    expect(t.host.textContent).toContain("Recovered on resync.");
+
+    await act(() => t.root.unmount());
+    t.queryClient.clear();
+  });
+
   test("a mutation refetches what it declares, and a reconnect refetches everything", async () => {
     const t = setup();
     const workspaceId = t.server.sample.workspaceId;

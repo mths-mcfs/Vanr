@@ -2,7 +2,7 @@
 // names of the people and agents in it, the channels this person can read (a card links only to
 // those), and whether they are a member. The server decides every action; these only hide controls.
 import { useApiQuery } from "@vanr/client/react";
-import type { DirectoryMember } from "@vanr/contract";
+import type { Channel, DirectoryMember } from "@vanr/contract";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 import { mayStopRun } from "../../frame/RunControls.tsx";
 import { useDirectory, useMe } from "../control/cards.ts";
@@ -16,6 +16,9 @@ export type Conversation = {
   directory: Directory;
   /** The people and agents of this conversation, for mentions and who answers. */
   people: readonly DirectoryMember[];
+  /** Channels this person can read in the workspace, for `#channel` context chips and link checks. */
+  channels: readonly Channel[];
+  channelsLoading: boolean;
   readableChannels: ReadonlySet<string>;
   member: boolean;
   mention: MentionLookup;
@@ -52,6 +55,7 @@ export function ConversationProvider({
   const channels = useApiQuery("listChannels", { workspaceId });
   const people = listed.data;
   const channelList = channels.data;
+  const channelsLoading = channels.isPending;
   const value = useMemo((): Conversation => {
     const byHandle = new Map(
       (people ?? []).flatMap((entry) =>
@@ -64,6 +68,8 @@ export function ConversationProvider({
       me,
       directory,
       people: people ?? [],
+      channels: channelList ?? [],
+      channelsLoading,
       readableChannels: new Set((channelList ?? []).map((channel) => channel.id)),
       member,
       mention: (handle) => {
@@ -73,6 +79,6 @@ export function ConversationProvider({
       mayStop: (agentId, initiatedBy) =>
         mayStopRun(me, { ownerUserId: directory.agentOwner(agentId), initiatedBy }),
     };
-  }, [workspaceId, channelId, me, directory, people, channelList, member]);
+  }, [workspaceId, channelId, me, directory, people, channelList, channelsLoading, member]);
   return <ConversationContext.Provider value={value}>{children}</ConversationContext.Provider>;
 }
