@@ -6,8 +6,16 @@
 // leaves retracted text in the search: a backfill that read before waits for the lock and reads again.
 import type { ActorRef } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { type Embedder, fakeEmbedder, voyageEmbedder } from "@vanr/engine/embeddings";
-import type { ChunkInput, SearchFilters, SourceKind, SourceRef } from "@vanr/engine/search";
+import {
+  type Embedder,
+  fakeEmbedder,
+  localEmbedder,
+  localReranker,
+  type Reranker,
+  voyageEmbedder,
+} from "@vanr/engine/embeddings";
+import type { ChunkInput, SearchFilters, SourceKind, SourceRef, Viewer } from "@vanr/engine/search";
+import type { GraphEdge } from "@vanr/engine/search-graph";
 import { PgSearchIndex, type SearchAccess } from "@vanr/engine/search-pg";
 import {
   chunkText,
@@ -18,14 +26,14 @@ import {
   textFacets,
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
+import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
 import { contentOf } from "./drive";
 import { log } from "./logger";
-import { accessScope } from "./wiki-access";
-import { wikiChunks } from "./wiki-search";
+import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
 
 const {
   channels,
@@ -34,6 +42,7 @@ const {
   agents,
   messages,
   knowledgePages,
+  pageLinks,
   files,
   fileVersions,
   issues,
@@ -95,6 +104,12 @@ export function dbAccess(db: Db): SearchAccess {
         .where(eq(channels.id, channelId));
       return c?.kind === "channel" && c.visibility === "public";
     },
+    publicChannelSql(channelIdColumn) {
+      return sql`exists (
+        select 1 from ${channels} ch
+        where ch.id = ${channelIdColumn} and ch.kind = 'channel' and ch.visibility = 'public'
+      )`;
+    },
   };
 }
 
@@ -104,12 +119,235 @@ export function rowsOf(result: unknown): Record<string, any>[] {
   return (result as { rows?: Record<string, unknown>[] }).rows ?? [];
 }
 
-/** The embedder from the configuration: Voyage with a key, the fake one only when asked for (tests, dev). */
+/** The embedder from the configuration: Voyage with a key, loopback local endpoint, or fake (tests, dev). */
 export function embedderFor(config: Config, fetchImpl?: typeof fetch): Embedder | null {
   const e = config.search.embedder;
   if (e.kind === "voyage") return voyageEmbedder({ apiKey: e.apiKey, fetch: fetchImpl });
+  if (e.kind === "local") return localEmbedder({ url: e.url, model: e.model, fetch: fetchImpl });
   if (e.kind === "fake") return fakeEmbedder();
   return null;
+}
+
+/** Optional local loopback reranker from the configuration. */
+export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker | null {
+  const r = config.search.reranker;
+  if (!r) return null;
+  return localReranker({
+    url: r.url,
+    model: r.model ?? undefined,
+    protocol: r.protocol,
+    fetch: fetchImpl,
+  });
+}
+
+const MAX_GRAPH_EDGES = 10_000;
+const MAX_SHADOW_SCAN = 50_000;
+/** Exact ECMAScript `String.prototype.trim()` whitespace + line-terminator set for locale-independent SQL `btrim`. */
+const JS_TRIM_CHARS =
+  " \t\n\r\f\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/**
+ * Resolves shadow links among live (`deletedAt IS NULL`) readable pages only: prefers the stored
+ * `targetId` iff that page is both alive and readable to `viewer`, otherwise resolves `targetText`.
+ */
+async function resolveShadowTargets(
+  db: Db,
+  viewer: WikiViewer,
+  links: readonly { targetId: string | null; targetText: string }[],
+): Promise<(string | null)[]> {
+  const stored = [...new Set(links.flatMap((l) => (l.targetId ? [l.targetId] : [])))];
+  const liveReadable = new Set(
+    stored.length
+      ? (
+          await db
+            .select({ id: knowledgePages.id })
+            .from(knowledgePages)
+            .where(
+              and(
+                eq(knowledgePages.workspaceId, viewer.workspaceId),
+                isNull(knowledgePages.deletedAt),
+                inArray(knowledgePages.id, stored),
+                readablePagesSql(viewer),
+              ),
+            )
+        ).map((r) => r.id)
+      : [],
+  );
+  const texts = [
+    ...new Set(links.filter((l) => l.targetId && !liveReadable.has(l.targetId)).map((l) => l.targetText)),
+  ];
+  if (!texts.length)
+    return links.map((l) => (l.targetId && liveReadable.has(l.targetId) ? l.targetId : null));
+  const names = [...new Set(texts.map((t) => stripMd(t).toLowerCase()))];
+  const titles = [
+    ...new Set(
+      names.flatMap((n) => [
+        n,
+        ...[...n.matchAll(/\//g)].flatMap((m) =>
+          n.length - (m.index ?? 0) - 1 <= 300 ? [n.slice((m.index ?? 0) + 1)] : [],
+        ),
+      ]),
+    ),
+  ];
+  const slugs = [...new Set([...names, ...texts.map((t) => slugify(stripMd(t)))])];
+  const pages = await db
+    .select({
+      id: knowledgePages.id,
+      slug: knowledgePages.slug,
+      title: knowledgePages.title,
+      folder: knowledgePages.folder,
+      aliases: knowledgePages.aliases,
+      restricted: sql<boolean>`${knowledgePages.access} is not null`,
+    })
+    .from(knowledgePages)
+    .where(
+      and(
+        eq(knowledgePages.workspaceId, viewer.workspaceId),
+        isNull(knowledgePages.deletedAt),
+        readablePagesSql(viewer),
+        sql`(
+          lower(${knowledgePages.title}) in ${titles}
+          or ${knowledgePages.slug} in ${slugs}
+          or exists (select 1 from jsonb_array_elements_text(${knowledgePages.aliases}) a where lower(a) in ${titles})
+        )`,
+      ),
+    );
+  return links.map((l) => {
+    if (!l.targetId || liveReadable.has(l.targetId)) return l.targetId;
+    return resolveTarget(l.targetText, pages)?.id ?? null;
+  });
+}
+
+/**
+ * Viewer-scoped wiki link edges as page IDs for PageRank. Filters BOTH source and target pages
+ * directly in SQL via `readablePagesSql` BEFORE applying `LIMIT maxEdges`, so unreadable links
+ * never consume the scan budget or alter another viewer's graph.
+ */
+export async function viewerWikiEdges(
+  db: Db,
+  viewer: Viewer,
+  maxEdges = MAX_GRAPH_EDGES,
+): Promise<GraphEdge[]> {
+  if ((!viewer.userId && !viewer.agentId) || maxEdges <= 0) return [];
+  const wikiViewer: WikiViewer = {
+    workspaceId: viewer.workspaceId,
+    ...(viewer.userId ? { userId: viewer.userId } : {}),
+    ...(viewer.agentId ? { agentId: viewer.agentId } : {}),
+  };
+  const direct = rowsOf(
+    await db.execute(sql`
+      with readable_pages as (
+        select ${knowledgePages.id} as id
+        from ${knowledgePages}
+        where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
+          and ${knowledgePages.deletedAt} is null
+          and ${readablePagesSql(wikiViewer)}
+      )
+      select distinct pl.source_id, pl.target_id
+      from ${pageLinks} pl
+      join readable_pages src on src.id = pl.source_id
+      join readable_pages tgt on tgt.id = pl.target_id
+      where pl.workspace_id = ${viewer.workspaceId}
+        and pl.source_id <> pl.target_id
+      order by pl.source_id, pl.target_id
+      limit ${maxEdges}`),
+  );
+  const seen = new Set<string>();
+  const edges: GraphEdge[] = [];
+  for (const r of direct) {
+    const from = String(r.source_id);
+    const to = String(r.target_id);
+    const key = `${from}\n${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({ from, to });
+  }
+  if (edges.length >= maxEdges) return edges;
+
+  // Shadow re-resolution: paginate candidate links whose stored targetId is unreadable or soft-deleted
+  // using a keyset cursor and bounded scan cap so duplicate resolved (source, target) pairs never
+  // consume unique edge budget before `seen` deduplication.
+  const maxScan = Math.min(Math.max(maxEdges * 8, 256), MAX_SHADOW_SCAN);
+  let scanned = 0;
+  let cursor: { sourceId: string; ordinal: number } | null = null;
+  while (edges.length < maxEdges && scanned < maxScan) {
+    const pageLimit = Math.min(Math.max(maxEdges - edges.length, 64), maxScan - scanned);
+    const cursorSql = cursor
+      ? sql`and (pl.source_id > ${cursor.sourceId} or (pl.source_id = ${cursor.sourceId} and pl.ordinal > ${cursor.ordinal}))`
+      : sql``;
+    const shadowRows = rowsOf(
+      await db.execute(sql`
+        with readable_pages as (
+          select ${knowledgePages.id} as id,
+            ${knowledgePages.slug} as slug,
+            coalesce(lower(${knowledgePages.folder}), '') as folder_l,
+            lower(${knowledgePages.title}) as title_l,
+            ${knowledgePages.aliases} as aliases
+          from ${knowledgePages}
+          where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
+            and ${knowledgePages.deletedAt} is null
+            and ${readablePagesSql(wikiViewer)}
+        )
+        select pl.source_id, pl.ordinal, pl.target_id, pl.target_text
+        from ${pageLinks} pl
+        join readable_pages src on src.id = pl.source_id
+        cross join lateral (
+          select case
+            when lower(right(pl.target_text, 3)) = '.md'
+              then lower(btrim(left(pl.target_text, length(pl.target_text) - 3), ${JS_TRIM_CHARS}))
+            else lower(btrim(pl.target_text, ${JS_TRIM_CHARS}))
+          end as norm_t
+        ) nt
+        where pl.workspace_id = ${viewer.workspaceId}
+          and pl.target_id is not null
+          and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
+          and exists (
+            select 1 from readable_pages cand
+            where cand.id <> pl.source_id
+              and (
+                cand.slug = pl.target_slug
+                or (nt.norm_t <> '' and (
+                  cand.slug = nt.norm_t
+                  or cand.title_l = nt.norm_t
+                  or (cand.folder_l <> '' and (cand.folder_l || '/' || cand.title_l) = nt.norm_t)
+                  or exists (
+                    select 1 from jsonb_array_elements_text(cand.aliases) a
+                    where lower(a) = nt.norm_t
+                  )
+                  or (cand.folder_l <> '' and exists (
+                    select 1 from jsonb_array_elements_text(cand.aliases) a
+                    where (cand.folder_l || '/' || lower(a)) = nt.norm_t
+                  ))
+                ))
+              )
+          )
+          ${cursorSql}
+        order by pl.source_id, pl.ordinal
+        limit ${pageLimit}`),
+    );
+    if (!shadowRows.length) break;
+    scanned += shadowRows.length;
+    const last = shadowRows.at(-1);
+    cursor = { sourceId: String(last?.source_id), ordinal: Number(last?.ordinal) };
+    const links = shadowRows.map((r) => ({
+      sourceId: String(r.source_id),
+      ordinal: Number(r.ordinal),
+      targetId: r.target_id ? String(r.target_id) : null,
+      targetText: String(r.target_text),
+    }));
+    const resolved = await resolveShadowTargets(db, wikiViewer, links);
+    for (let i = 0; i < links.length && edges.length < maxEdges; i++) {
+      const from = links[i]?.sourceId;
+      const to = resolved[i];
+      if (!from || !to || from === to) continue;
+      const key = `${from}\n${to}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ from, to });
+    }
+    if (shadowRows.length < pageLimit) break;
+  }
+  return edges;
 }
 
 /** Transaction copies keep pgvector state and read permissions on that same connection. */
@@ -123,13 +361,17 @@ class ServerSearchIndex extends PgSearchIndex {
 
   override withDb(db: Db): PgSearchIndex {
     const state = super.withDb(db);
-    const index = new PgSearchIndex(db, { ...this.options, access: dbAccess(db) });
+    const index = new PgSearchIndex(db, {
+      ...this.options,
+      access: dbAccess(db),
+      wikiGraph: (viewer) => viewerWikiEdges(db, viewer),
+    });
     index.ensureVector = () => state.ensureVector();
     return index;
   }
 }
 
-/** The server's index. Embeddings go into the ledger as `embedding`, paid by the platform, outside the month's budget. */
+/** The server's index. Embeddings go into the ledger as `embedding` (0 USD when local). */
 export function createSearchIndex(
   deps: Pick<AppDeps, "db" | "config" | "ledger" | "now">,
   fetchImpl?: typeof fetch,
@@ -137,6 +379,11 @@ export function createSearchIndex(
   return new ServerSearchIndex(deps.db, {
     access: dbAccess(deps.db),
     embedder: embedderFor(deps.config, fetchImpl),
+    reranker: rerankerFor(deps.config, fetchImpl),
+    onRerankError: (err) => log.warn("search.rerank_failed", { err }),
+    wikiGraph: (viewer) => viewerWikiEdges(deps.db, viewer),
+    onGraphError: (err) => log.warn("search.graph_failed", { err }),
+    onEmbedError: (err) => log.warn("search.query_embed_failed", { err }),
     now: deps.now,
     onEmbed: async (e) => {
       await deps.ledger.record(
@@ -147,6 +394,7 @@ export function createSearchIndex(
           runId: null,
           source: "embedding",
           model: e.model,
+          ...(e.isLocal ? { keySource: "plan" as const } : {}),
           usage: { inputTokens: e.tokens, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
           at: deps.now(),
         },
@@ -254,6 +502,9 @@ export async function resolveFilters(
 
 // ---- What becomes a chunk ----
 
+const WIKI_CHUNK_CHARS = 1500;
+const WIKI_MAX_CHUNKS = 400;
+
 function chunksOf(
   base: Omit<ChunkInput, "ordinal" | "text" | "page">,
   parts: readonly TextPart[],
@@ -355,8 +606,10 @@ async function build(tx: Tx, ref: { kind: IndexedKind; id: string }): Promise<Ch
         createdAt: page.createdAt.toISOString(),
         facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
       };
-      // Chunks per section, without splitting a code block (wiki-search.ts).
-      return wikiChunks(page).map((c) => ({ ...base, ordinal: c.ordinal, text: c.text }));
+      // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
+      const pieces = chunkText([{ text: page.body }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
+      if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
+      return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
     }
     case "file": {
       const [row] = await tx.select().from(files).where(eq(files.id, ref.id)).for("share");
@@ -525,8 +778,10 @@ export async function unindex(tx: Db, deps: Pick<AppDeps, "search">, ref: Source
  * missing base rows.
  */
 export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch = 500): Promise<number> {
+  // Reconcile stored vectors first so pre-upgrade untagged Voyage rows are tagged in-place before
+  // live files are replayed (zero vectors wiped and zero paid re-embeds on upgrade).
+  let n = await deps.search.reconcileEmbeddings(batch);
   let after = "";
-  let n = 0;
   for (;;) {
     const rows = await deps.db
       .select({ id: files.id })
@@ -575,6 +830,32 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     }
     n += ids.length;
   }
+  // Existing chat history missing from search_chunks (non-retracted messages).
+  let msgAfter = "";
+  for (;;) {
+    const rows = rowsOf(
+      await deps.db.execute(sql`
+        select m.id from ${messages} m
+        where m.id > ${msgAfter}
+          and (m.meta->'retracted' is null or m.meta->'retracted' = 'false'::jsonb or m.meta->'retracted' = 'null'::jsonb)
+          and not exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'message' and c.source_id = m.id
+          )
+        order by m.id
+        limit ${batch}`),
+    );
+    if (!rows.length) break;
+    for (const r of rows) {
+      const id = String(r.id);
+      await reindex(deps, { kind: "message", id });
+      msgAfter = id;
+      n++;
+    }
+  }
+  // Reconcile existing chunks (including chat history) whose vectors do not match the active embedder's model
+  // or privacy boundary (Voyage <-> local, or local model switch).
+  n += await deps.search.reconcileEmbeddings(batch);
   return n;
 }
 

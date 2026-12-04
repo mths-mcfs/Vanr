@@ -229,32 +229,481 @@ export interface TextPart {
   page?: number;
 }
 
+const HEADING_LINE_RE = /^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const CODE_BOUNDARY_RE =
+  /^ {0,4}(?:(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\b|class\b|interface\b|type\b|enum\b|const\s+\w+\s*=\s*(?:async\s*)?\()|(?:async\s+)?def\s+|func\s+|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl)\b|module\s+|class\s+)/;
+
+type Block =
+  | { kind: "heading"; text: string; ancestors: readonly string[]; headings: readonly string[] }
+  | {
+      kind: "code";
+      text: string;
+      openLine: string;
+      closeLine: string;
+      lines: readonly string[];
+      headings: readonly string[];
+    }
+  | { kind: "prose"; text: string; headings: readonly string[] };
+
+/** Scans Markdown into heading, fenced-code and prose blocks while tracking active heading breadcrumbs. */
+function parseBlocks(text: string): Block[] {
+  const lines = text.split("\n");
+  const blocks: Block[] = [];
+  const stack: { level: number; text: string }[] = [];
+  let prose: string[] = [];
+
+  const currentHeadings = () => stack.map((h) => h.text);
+  const flushProse = () => {
+    const joined = prose.join("\n").trim();
+    if (joined) blocks.push({ kind: "prose", text: joined, headings: currentHeadings() });
+    prose = [];
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] as string;
+    const fence = FENCE_OPEN_RE.exec(line);
+    if (fence) {
+      const marker = fence[1] as string;
+      const ch = marker[0] as "`" | "~";
+      const info = fence[2] ?? "";
+      // CommonMark: backtick info strings cannot contain backticks.
+      if (!(ch === "`" && info.includes("`"))) {
+        flushProse();
+        const openLine = line;
+        const inner: string[] = [];
+        let closeLine = ch.repeat(marker.length);
+        i++;
+        while (i < lines.length) {
+          const cur = lines[i] as string;
+          const close = FENCE_OPEN_RE.exec(cur);
+          if (
+            close &&
+            (close[1] as string)[0] === ch &&
+            (close[1] as string).length >= marker.length &&
+            (close[2] ?? "").trim() === ""
+          ) {
+            closeLine = cur;
+            i++;
+            break;
+          }
+          inner.push(cur);
+          i++;
+        }
+        const full = inner.length
+          ? `${openLine}\n${inner.join("\n")}\n${closeLine}`
+          : `${openLine}\n${closeLine}`;
+        blocks.push({
+          kind: "code",
+          text: full,
+          openLine,
+          closeLine,
+          lines: inner,
+          headings: currentHeadings(),
+        });
+        continue;
+      }
+    }
+
+    const heading = HEADING_LINE_RE.exec(line);
+    if (heading) {
+      flushProse();
+      const level = (heading[1] as string).length;
+      const title = (heading[2] as string).trim();
+      while (stack.length && (stack.at(-1)?.level ?? 0) >= level) stack.pop();
+      const ancestors = currentHeadings();
+      stack.push({ level, text: title });
+      blocks.push({ kind: "heading", text: line.trim(), ancestors, headings: currentHeadings() });
+      i++;
+      continue;
+    }
+
+    if (line.trim() === "") {
+      flushProse();
+      i++;
+      continue;
+    }
+
+    prose.push(line);
+    i++;
+  }
+  flushProse();
+  return blocks;
+}
+
+function formatBreadcrumb(headings: readonly string[], maxPrefix: number): string {
+  if (!headings.length || maxPrefix < 4) return "";
+  const innerMax = maxPrefix - 2;
+  const full = headings.join(" > ");
+  if (full.length <= innerMax) return `# ${full}`;
+  // Keep the most specific trailing heading when the full path is long.
+  const tail = headings.at(-1) ?? full;
+  if (tail.length <= innerMax) return `# ${tail}`;
+  if (innerMax < 2) return "";
+  return `# ${tail.slice(0, innerMax - 1)}…`;
+}
+
+/** Picks a breadcrumb prefix and remaining body budget such that `prefix + sep + body <= cap`. */
+function fitPrefix(
+  headings: readonly string[],
+  cap: number,
+  sepLen: number,
+  minBody: number,
+): { prefix: string; budget: number } {
+  const maxPrefix = Math.max(0, Math.min(Math.floor(cap / 3), cap - minBody - sepLen));
+  const prefix = formatBreadcrumb(headings, maxPrefix);
+  const cost = prefix ? prefix.length + sepLen : 0;
+  return { prefix, budget: cap - cost };
+}
+
+/** Finds the best cut point within `budget` characters of `text` starting at `at`. */
+function proseCutEnd(text: string, at: number, budget: number): number {
+  const safeBudget = Math.max(1, budget);
+  let end = Math.min(text.length, at + safeBudget);
+  if (end < text.length) {
+    const win = text.slice(at, end);
+    const cut = Math.max(win.lastIndexOf("\n\n"), win.lastIndexOf(". "), win.lastIndexOf("\n"));
+    const space = win.lastIndexOf(" ");
+    const best = cut > safeBudget / 2 ? cut + 1 : space > safeBudget / 2 ? space : -1;
+    if (best > 0) end = at + best;
+  }
+  return end;
+}
+
+/** Advances `at` after emitting `text.slice(at, end)` with bounded overlap aligned to a word start. */
+function proseNextAt(text: string, at: number, end: number, budget: number): number {
+  const overlap = Math.min(CHUNK_OVERLAP, Math.floor(Math.max(1, budget) / 4));
+  let nextAt = Math.max(at + 1, end - overlap);
+  const sp = text.indexOf(" ", nextAt);
+  if (sp > 0 && sp < end) nextAt = sp + 1;
+  return nextAt > at ? nextAt : end;
+}
+
+/** Splits a single prose block that exceeds the available budget, cutting at paragraph/sentence/line/word. */
+function splitProse(text: string, budget: number): string[] {
+  const pieces: string[] = [];
+  let at = 0;
+  while (at < text.length) {
+    const end = proseCutEnd(text, at, budget);
+    const piece = text.slice(at, end).trim();
+    if (piece) pieces.push(piece);
+    if (end >= text.length) break;
+    at = proseNextAt(text, at, end, budget);
+  }
+  return pieces;
+}
+
+/** Longest contiguous run of `ch` anywhere inside `lines`. */
+function maxCharRun(lines: readonly string[], ch: "`" | "~"): number {
+  let max = 0;
+  for (const line of lines) {
+    let run = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === ch) {
+        run++;
+        if (run > max) max = run;
+      } else {
+        run = 0;
+      }
+    }
+  }
+  return max;
+}
+
 /**
- * Splits into chunks of up to `CHUNK_CHARS`, cutting at a paragraph, then a sentence, then a space,
- * with a little overlap. Every page becomes at least one chunk of its own (the citation points at the page).
+ * Chooses opening and closing fence lines that cannot be prematurely closed by any sliced line in
+ * `lines` while leaving at least 1 character of inner budget inside `budget`. Returns `null` if no
+ * safe fence wrapper fits within `budget`.
+ */
+function chooseSafeFence(
+  openLine: string,
+  closeLine: string,
+  lines: readonly string[],
+  budget: number,
+): { open: string; close: string } | null {
+  const parsed = FENCE_OPEN_RE.exec(openLine);
+  const origMarker = parsed?.[1] ?? "```";
+  const origCh = (origMarker[0] === "~" ? "~" : "`") as "`" | "~";
+  const origInfo = (parsed?.[2] ?? "").trim();
+
+  const btLen = Math.max(origCh === "`" ? origMarker.length : 3, maxCharRun(lines, "`") + 1);
+  const tildeLen = Math.max(origCh === "~" ? origMarker.length : 3, maxCharRun(lines, "~") + 1);
+
+  const preferredLen = origCh === "`" ? btLen : tildeLen;
+  const preferredMarker = origCh.repeat(preferredLen);
+  const preferredOpen =
+    preferredLen === origMarker.length
+      ? openLine
+      : origInfo
+        ? `${preferredMarker} ${origInfo}`
+        : preferredMarker;
+  const preferredClose = preferredLen === origMarker.length ? closeLine : preferredMarker;
+  if (preferredOpen.length + preferredClose.length + 2 < budget) {
+    return { open: preferredOpen, close: preferredClose };
+  }
+
+  // Fallback: normalize away fence metadata and pick whichever delimiter is shorter.
+  const altCh: "`" | "~" = btLen <= tildeLen ? "`" : "~";
+  const altMarker = altCh.repeat(Math.min(btLen, tildeLen));
+  if (altMarker.length * 2 + 2 < budget) {
+    return { open: altMarker, close: altMarker };
+  }
+  return null;
+}
+
+/**
+ * Splits an oversized fenced code block into balanced fenced chunks within `budget`, preferring
+ * function/class boundaries, then blank lines, then line boundaries.
+ */
+function splitCodeBlock(
+  openLine: string,
+  closeLine: string,
+  lines: readonly string[],
+  budget: number,
+): string[] | null {
+  const fence = chooseSafeFence(openLine, closeLine, lines, budget);
+  if (!fence) return null;
+  const { open, close } = fence;
+  const wrapperLen = open.length + close.length + 2;
+  const innerBudget = budget - wrapperLen;
+  const out: string[] = [];
+  let start = 0;
+
+  while (start < lines.length) {
+    // Expand until adding the next line would overflow innerBudget.
+    let len = 0;
+    let end = start;
+    while (end < lines.length) {
+      const lineLen = (lines[end] as string).length + (end > start ? 1 : 0);
+      if (end > start && len + lineLen > innerBudget) break;
+      len += lineLen;
+      end++;
+      if (len >= innerBudget) break;
+    }
+
+    // Single line longer than innerBudget: slice it cleanly with balanced safe fences.
+    if (end === start + 1 && (lines[start] as string).length > innerBudget) {
+      const longLine = lines[start] as string;
+      for (let k = 0; k < longLine.length; k += innerBudget) {
+        out.push(`${open}\n${longLine.slice(k, k + innerBudget)}\n${close}`);
+      }
+      start = end;
+      continue;
+    }
+
+    // If more code follows, look back for a function/class declaration or blank line in the trailing 70%.
+    if (end < lines.length && end - start > 1) {
+      let bestFunc = -1;
+      let bestBlank = -1;
+      let acc = 0;
+      const minChars = Math.floor(innerBudget * 0.3);
+      for (let k = start; k < end; k++) {
+        if (k > start && acc >= minChars) {
+          const cur = lines[k] as string;
+          if (CODE_BOUNDARY_RE.test(cur)) bestFunc = k;
+          else if (cur.trim() === "") bestBlank = k + 1;
+        }
+        acc += (lines[k] as string).length + (k > start ? 1 : 0);
+      }
+      if (bestFunc > start) end = bestFunc;
+      else if (bestBlank > start && bestBlank < end) end = bestBlank;
+    }
+
+    const body = lines
+      .slice(start, end)
+      .join("\n")
+      .replace(/^\n+|\n+$/g, "");
+    if (body) out.push(`${open}\n${body}\n${close}`);
+    start = end;
+  }
+
+  return out.length ? out : [`${open}\n${close}`];
+}
+
+/**
+ * Splits into chunks of up to `max` characters, preserving Markdown heading breadcrumbs on splits,
+ * keeping fenced code blocks intact whenever they fit under `max`, and breaking oversized code blocks
+ * on function/class or blank-line boundaries. Every page becomes at least one chunk of its own.
  */
 export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPart[] {
+  const cap = Math.max(32, max);
+  const minBody = Math.min(16, cap);
   const out: TextPart[] = [];
+
   for (const part of parts) {
     const text = part.text.replace(/\r\n?/g, "\n").trim();
-    let at = 0;
-    while (at < text.length && out.length < MAX_CHUNKS) {
-      let end = Math.min(text.length, at + max);
-      if (end < text.length) {
-        const window = text.slice(at, end);
-        const cut = Math.max(window.lastIndexOf("\n\n"), window.lastIndexOf(". "), window.lastIndexOf("\n"));
-        const space = window.lastIndexOf(" ");
-        const best = cut > max / 2 ? cut + 1 : space > max / 2 ? space : -1;
-        if (best > 0) end = at + best;
+    if (!text) continue;
+    const emit = (chunk: string) => {
+      const trimmed = chunk.trim();
+      if (!trimmed || out.length >= MAX_CHUNKS) return;
+      out.push(part.page === undefined ? { text: trimmed } : { text: trimmed, page: part.page });
+    };
+
+    const blocks = parseBlocks(text);
+    let current = "";
+    let currentIsHeadingOnly = false;
+    let pendingHeadings: string[] = [];
+    const flush = () => {
+      if (current.trim()) emit(current);
+      current = "";
+      currentIsHeadingOnly = false;
+      pendingHeadings = [];
+    };
+
+    const startChunk = (prefix: string, body: string) => {
+      current = prefix ? `${prefix}\n\n${body}` : body;
+      currentIsHeadingOnly = false;
+      pendingHeadings = [];
+    };
+
+    for (const block of blocks) {
+      if (out.length >= MAX_CHUNKS) break;
+
+      if (block.kind === "heading") {
+        // If current chunk cannot also hold this heading, start a fresh chunk at the heading.
+        if (current && current.length + 2 + block.text.length > cap) {
+          flush();
+        }
+        const headingTitle = block.headings.at(-1) ?? "";
+        if (current) {
+          current = `${current}\n\n${block.text}`;
+          if (currentIsHeadingOnly) pendingHeadings.push(headingTitle);
+          continue;
+        }
+        const { prefix: ancestorPrefix, budget: headingBudget } = fitPrefix(block.ancestors, cap, 1, minBody);
+        if (block.text.length <= headingBudget) {
+          current = ancestorPrefix ? `${ancestorPrefix}\n${block.text}` : block.text;
+          currentIsHeadingOnly = true;
+          pendingHeadings = [headingTitle];
+          continue;
+        }
+        for (const piece of splitProse(block.text, headingBudget)) {
+          if (out.length >= MAX_CHUNKS) break;
+          emit(ancestorPrefix ? `${ancestorPrefix}\n${piece}` : piece);
+        }
+        continue;
       }
-      const piece = text.slice(at, end).trim();
-      if (piece) out.push(part.page === undefined ? { text: piece } : { text: piece, page: part.page });
-      if (end >= text.length) break;
-      at = Math.max(at + 1, end - CHUNK_OVERLAP);
-      // Start again at the beginning of a word.
-      const sp = text.indexOf(" ", at);
-      if (sp > 0 && sp < end) at = sp + 1;
+
+      const { prefix, budget: bodyBudget } = fitPrefix(block.headings, cap, 2, minBody);
+
+      if (block.kind === "code") {
+        // Under the chunk cap: never split a code fence. Flush current chunk first if needed.
+        if (block.text.length <= bodyBudget) {
+          if (current && current.length + 2 + block.text.length > cap) flush();
+          if (!current) startChunk(prefix, block.text);
+          else {
+            current = `${current}\n\n${block.text}`;
+            currentIsHeadingOnly = false;
+            pendingHeadings = [];
+          }
+          continue;
+        }
+        // Fits intact within cap without breadcrumb: preserve the code fence whole before splitting.
+        if (block.text.length <= cap) {
+          flush();
+          emit(block.text);
+          continue;
+        }
+        // Oversized code block (> cap): split on function/blank-line boundaries with balanced fences.
+        const withPrefix = splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget);
+        if (withPrefix) {
+          // Only discard pending heading-only text when `prefix` preserves every pending heading untruncated.
+          const represented =
+            prefix && prefix === `# ${block.headings.join(" > ")}`
+              ? block.headings
+              : prefix && prefix === `# ${block.headings.at(-1) ?? ""}`
+                ? [block.headings.at(-1) ?? ""]
+                : [];
+          if (
+            currentIsHeadingOnly &&
+            pendingHeadings.length > 0 &&
+            pendingHeadings.every((h) => represented.includes(h))
+          ) {
+            current = "";
+            currentIsHeadingOnly = false;
+            pendingHeadings = [];
+          } else {
+            flush();
+          }
+          for (const sub of withPrefix) {
+            if (out.length >= MAX_CHUNKS) break;
+            emit(prefix ? `${prefix}\n\n${sub}` : sub);
+          }
+          continue;
+        }
+        flush();
+        const withoutPrefix = prefix
+          ? splitCodeBlock(block.openLine, block.closeLine, block.lines, cap)
+          : null;
+        if (withoutPrefix) {
+          for (const sub of withoutPrefix) {
+            if (out.length >= MAX_CHUNKS) break;
+            emit(sub);
+          }
+          continue;
+        }
+        for (const piece of splitProse(block.text, cap)) {
+          if (out.length >= MAX_CHUNKS) break;
+          emit(piece);
+        }
+        continue;
+      }
+
+      // Prose block.
+      if (block.text.length <= bodyBudget) {
+        if (!current) {
+          startChunk(prefix, block.text);
+          continue;
+        }
+        if (current.length + 2 + block.text.length <= cap) {
+          current = `${current}\n\n${block.text}`;
+          currentIsHeadingOnly = false;
+          pendingHeadings = [];
+          continue;
+        }
+        if (!currentIsHeadingOnly || cap - current.length - 2 < minBody) {
+          flush();
+          startChunk(prefix, block.text);
+          continue;
+        }
+      }
+
+      // Oversized prose block (or paragraph immediately following a pending heading that overflows cap):
+      // pack the first slice into the remaining space of `current` (avoiding heading-only chunks) and
+      // keep a short final slice in `current` so subsequent sections pack cleanly without hitting MAX_CHUNKS.
+      let at = 0;
+      if (current && cap - current.length - 2 >= minBody) {
+        const firstBudget = cap - current.length - 2;
+        const end = proseCutEnd(block.text, 0, firstBudget);
+        const piece = block.text.slice(0, end).trim();
+        if (piece) emit(`${current}\n\n${piece}`);
+        current = "";
+        currentIsHeadingOnly = false;
+        pendingHeadings = [];
+        if (end >= block.text.length) continue;
+        at = proseNextAt(block.text, 0, end, firstBudget);
+      } else {
+        flush();
+      }
+      while (at < block.text.length && out.length < MAX_CHUNKS) {
+        const end = proseCutEnd(block.text, at, bodyBudget);
+        const piece = block.text.slice(at, end).trim();
+        const isLast = end >= block.text.length;
+        if (piece) {
+          const formatted = prefix ? `${prefix}\n\n${piece}` : piece;
+          if (isLast && formatted.length < cap) {
+            current = formatted;
+            currentIsHeadingOnly = false;
+          } else {
+            emit(formatted);
+          }
+        }
+        if (isLast) break;
+        at = proseNextAt(block.text, at, end, bodyBudget);
+      }
     }
+    flush();
   }
   return out;
 }
