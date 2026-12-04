@@ -110,4 +110,20 @@ export const runners = {
     "/api/v1/workspaces/:workspaceId/network-requests/:networkRequestId",
     C.NetworkRequest,
   ),
+  getRunTerminal: e("GET", "/api/v1/workspaces/:workspaceId/runs/:runId/terminal", C.RunTerminalStatus),
+  takeoverRunTerminal: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/takeover",
+    C.RunTerminalStatus,
+  ).body<{ action: "acquire" | "release" }>(),
+  sendRunTerminalInput: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/input",
+    C.RunTerminalInputResult,
+  ).body<{ data: string }>(),
+  resizeRunTerminal: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/resize",
+    C.RunTerminalResizeResult,
+  ).body<{ cols: number; rows: number }>(),
 };

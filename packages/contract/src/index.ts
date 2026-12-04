@@ -425,6 +425,10 @@ export type {
   RunnerCli,
   RunnerPairing,
   RunnerSandbox,
+  RunTerminalInputResult,
+  RunTerminalReason,
+  RunTerminalResizeResult,
+  RunTerminalStatus,
   SandboxSettings,
 } from "./runners.ts";
 export {

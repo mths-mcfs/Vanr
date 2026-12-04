@@ -2,8 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { TerminalState } from "@vanr/engine/runner-protocol";
 import { Access } from "./access";
-import { execOp, listOp, type OpContext, readOp } from "./ops";
+import { execOp, type InteractiveTerminalHandle, listOp, type OpContext, ptyAvailable, readOp } from "./ops";
 import { serialize } from "./outbound";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import { maskBytes, type SecretStore } from "./secrets";
@@ -191,4 +192,106 @@ test("serialized JSON masks escaped secrets in every file encoding", async () =>
     const text = encoding === "utf16be" ? bytes.swap16().toString("utf16le") : bytes.toString(encoding);
     expect(JSON.parse(text)).toEqual({ key: "[secret:S]" });
   }
+});
+
+function noSecretCtx(
+  streamed: string[],
+  onTerminal?: (handle: InteractiveTerminalHandle | null, state: TerminalState) => void,
+): OpContext {
+  const tools = { claude: false, codex: false, commands: true, browser: false };
+  const store = {
+    materialize: async () => ({ env: {}, masks: [] as [string, string][], release: () => {} }),
+    masks: async () => [],
+    secretFiles: () => [],
+  } as unknown as SecretStore;
+  return {
+    access: new Access(() => ({
+      access: { folders: [], tools },
+      workDir: join(dir, "ws-pty"),
+      paused: false,
+    })),
+    secrets: store,
+    sandbox: sandboxOff(),
+    policy: defaultPolicyContext(join(dir, "home-pty")),
+    agent: { id: "agt_0000000012345678", handle: "lia" },
+    signal: new AbortController().signal,
+    onOutput: (_stream, chunk) => streamed.push(chunk),
+    onTerminal,
+  };
+}
+
+test("interactive POSIX PTY accepts live stdin and resize, then closes cleanly on exit", async () => {
+  if (!ptyAvailable()) return;
+  const streamed: string[] = [];
+  const states: TerminalState[] = [];
+  let handle: InteractiveTerminalHandle | null = null;
+  let readyResolve = () => {};
+  const ready = new Promise<void>((resolve) => {
+    readyResolve = resolve;
+  });
+  const c = noSecretCtx(streamed, (h, state) => {
+    states.push(state);
+    if (h && state.state === "ready" && state.interactive) {
+      handle = h;
+      readyResolve();
+    }
+  });
+  const run = execOp(c, {
+    command: 'read -r answer && stty size && echo "GOT:$answer"',
+    pty: { cols: 80, rows: 24 },
+    interactive: true,
+    timeoutSeconds: 10,
+  });
+  await ready;
+  expect(handle).not.toBeNull();
+  const activeHandle = handle as InteractiveTerminalHandle | null;
+  expect(activeHandle?.resize(132, 40)).toBe(true);
+  expect(activeHandle?.write("hello-pty\n")).toBe(true);
+  const res = await run;
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toContain("40 132");
+  expect(res.stdout).toContain("GOT:hello-pty");
+  expect(states).toEqual([
+    { state: "ready", interactive: true, reason: "pty" },
+    { state: "closed", interactive: false, reason: "exited" },
+  ]);
+  // Handle refuses input and resize after command exit.
+  expect(activeHandle?.write("late\n")).toBe(false);
+  expect(activeHandle?.resize(90, 30)).toBe(false);
+});
+
+test("non-interactive PTY keeps /dev/null stdin redirect and gets immediate EOF", async () => {
+  if (!ptyAvailable()) return;
+  const c = noSecretCtx([]);
+  const res = await execOp(c, {
+    command: 'read -r answer; echo "RC:$?"',
+    pty: { cols: 80, rows: 24 },
+    timeoutSeconds: 10,
+  });
+  expect(res.stdout).toContain("RC:1");
+});
+
+test("interactive request with materialized secrets refuses PTY and emits secrets fallback", async () => {
+  const streamed: string[] = [];
+  const states: TerminalState[] = [];
+  let gotHandle: InteractiveTerminalHandle | null = null;
+  const base = ctx(streamed);
+  const res = await execOp(
+    {
+      ...base,
+      onTerminal: (h, state) => {
+        if (h) gotHandle = h;
+        states.push(state);
+      },
+    },
+    {
+      command: `if [ -t 1 ]; then echo tty; else echo pipe; fi; printf '%s' '${SECRET}'`,
+      pty: { cols: 80, rows: 24 },
+      interactive: true,
+    },
+  );
+  expect(gotHandle).toBeNull();
+  expect(states).toEqual([{ state: "closed", interactive: false, reason: "secrets" }]);
+  expect(res.stdout).toBe("pipe\n[secret:S]");
+  expect(streamed.join("")).not.toContain(SECRET);
 });

@@ -2,18 +2,29 @@
 // the test plays the runner, reading the `request` frames and answering through the hub.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
-import { MAX_INFLIGHT } from "@vanr/engine/runner-protocol";
-import { RunnerCallError, RunnerHub, type RunnerSocket, type RunnerSocketData } from "./hub";
+import { INTERACTIVE_TERMINAL_FEATURE, MAX_INFLIGHT } from "@vanr/engine/runner-protocol";
+import {
+  RunnerCallError,
+  RunnerHub,
+  type RunnerSocket,
+  type RunnerSocketData,
+  TERMINAL_INPUT_BURST,
+  TERMINAL_LEASE_MS,
+} from "./hub";
 
 let hub = new RunnerHub();
 const sockets = new Map<string, RunnerSocket>();
 let server: ReturnType<typeof Bun.serve<RunnerSocketData>>;
+const runnerFeatures = new Map<string, string[]>();
 
 beforeAll(() => {
   server = Bun.serve<RunnerSocketData>({
     port: 0,
     fetch(req, srv) {
-      const runnerId = new URL(req.url).searchParams.get("r");
+      const url = new URL(req.url);
+      const runnerId = url.searchParams.get("r");
+      const feat = url.searchParams.get("f");
+      if (runnerId) runnerFeatures.set(runnerId, feat ? feat.split(",") : []);
       const data: RunnerSocketData = {
         kind: "runner",
         runnerId,
@@ -29,7 +40,7 @@ beforeAll(() => {
     websocket: {
       open(ws) {
         if (!ws.data.runnerId) return;
-        const previous = hub.register(ws.data.runnerId, ws);
+        const previous = hub.register(ws.data.runnerId, ws, runnerFeatures.get(ws.data.runnerId) ?? []);
         previous?.close(4000, "replaced");
         sockets.set(ws.data.runnerId, ws);
       },
@@ -56,8 +67,9 @@ interface Frame {
 }
 
 /** The runner's end: every frame the server sent, and a way to wait for the next ones. */
-async function runner(id: string) {
-  const ws = new WebSocket(`ws://localhost:${server.port}/?r=${id}`);
+async function runner(id: string, features: string[] = []) {
+  const query = features.length ? `&f=${encodeURIComponent(features.join(","))}` : "";
+  const ws = new WebSocket(`ws://localhost:${server.port}/?r=${id}${query}`);
   const frames: Frame[] = [];
   ws.addEventListener("message", (ev) => frames.push(JSON.parse(String(ev.data))));
   const closed = new Promise<number>((resolve) => ws.addEventListener("close", (ev) => resolve(ev.code)));
@@ -455,5 +467,136 @@ describe("runner hub", () => {
     hub.closeAll();
     expect([await a.closed, await b.closed]).toEqual([1001, 1001]);
     expect(hub.online()).toEqual([]);
+  });
+
+  test("interactive terminal binding enforces runner ack, single expiring lease, clamping, rate limit, and cleanup", async () => {
+    hub = new RunnerHub();
+    const r = await runner("term-1", [INTERACTIVE_TERMINAL_FEATURE]);
+    const other = await runner("term-foreign", [INTERACTIVE_TERMINAL_FEATURE]);
+    const abort = new AbortController();
+    const call = hub.call(
+      "term-1",
+      "exec",
+      { command: "read x", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        signal: abort.signal,
+        terminal: { workspaceId: "w1", runId: "run_1", attemptId: "ta_1", initiatedBy: "u1" },
+      },
+    );
+    const [req] = await r.until(1);
+    const requestId = req?.id ?? "";
+    const t0 = 1_700_000_000_000;
+
+    // Before runner confirmation, takeover is rejected.
+    expect(hub.getTerminalStatus("w1", "run_1", t0)).toMatchObject({
+      active: true,
+      interactive: false,
+      reason: "pending",
+    });
+    expect(hub.takeoverTerminal("w1", "run_1", "u1", "acquire", t0).ok).toBe(false);
+
+    // Foreign runner cannot spoof terminal ready state.
+    hub.onOutput(socketOf("term-foreign"), {
+      id: requestId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    expect(hub.getTerminalStatus("w1", "run_1", t0).interactive).toBe(false);
+
+    // Owning runner confirms interactive PTY ready.
+    hub.onOutput(socketOf("term-1"), {
+      id: requestId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    expect(hub.getTerminalStatus("w1", "run_1", t0)).toMatchObject({
+      active: true,
+      interactive: true,
+      reason: "pty",
+      controllerUserId: null,
+    });
+
+    // Input before acquiring lease fails.
+    expect(hub.sendTerminalInput("w1", "run_1", "u1", "a", t0)).toMatchObject({
+      ok: false,
+      status: 409,
+      code: "terminal.not_controller",
+    });
+
+    // u1 acquires single controller lease; u2 is blocked while u1 holds it.
+    const acquired = hub.takeoverTerminal("w1", "run_1", "u1", "acquire", t0);
+    expect(acquired.ok).toBe(true);
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", t0 + 1000)).toMatchObject({
+      ok: false,
+      code: "terminal.held",
+    });
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "release", t0 + 1000)).toMatchObject({
+      ok: false,
+      code: "terminal.held",
+    });
+
+    // Resize clamps out-of-range dimensions and forwards terminal.resize.
+    const resized = hub.resizeTerminal("w1", "run_1", "u1", 999, 1, t0 + 2000);
+    expect(resized).toMatchObject({ ok: true, cols: 300, rows: 5 });
+    const sentInput = hub.sendTerminalInput("w1", "run_1", "u1", "ok\n", t0 + 3000);
+    expect(sentInput.ok).toBe(true);
+    await r.until(3);
+    expect(r.frames[1] as unknown).toEqual({ type: "terminal.resize", requestId, cols: 300, rows: 5 });
+    expect(r.frames[2] as unknown).toEqual({ type: "terminal.input", requestId, data: "ok\n" });
+
+    // Lease expires after TERMINAL_LEASE_MS of inactivity, allowing u2 to take over.
+    const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
+    expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", expiredAt).ok).toBe(true);
+
+    // Rate limit trips after burst on the same timestamp.
+    let limited = false;
+    for (let i = 0; i < TERMINAL_INPUT_BURST + 5; i++) {
+      const res = hub.sendTerminalInput("w1", "run_1", "u2", "x", expiredAt);
+      if (!res.ok && res.status === 429) {
+        limited = true;
+        break;
+      }
+    }
+    expect(limited).toBe(true);
+
+    // Abort immediately clears terminal binding and controller lease.
+    abort.abort();
+    await expect(call).rejects.toThrow("Canceled");
+    expect(hub.getTerminalStatus("w1", "run_1", expiredAt)).toMatchObject({
+      active: false,
+      interactive: false,
+      controllerUserId: null,
+    });
+    r.ws.close();
+    other.ws.close();
+    await Promise.all([r.closed, other.closed]);
+  });
+
+  test("older runner without interactive feature stays non-interactive and rejects takeover", async () => {
+    hub = new RunnerHub();
+    const oldRunner = await runner("term-old");
+    const call = hub.call(
+      "term-old",
+      "exec",
+      { command: "echo hi", pty: { cols: 80, rows: 24 } },
+      { terminal: { workspaceId: "w1", runId: "run_old", attemptId: "ta_old", initiatedBy: "u1" } },
+    );
+    const [req] = await oldRunner.until(1);
+    expect(hub.getTerminalStatus("w1", "run_old")).toMatchObject({
+      active: true,
+      interactive: false,
+      reason: "older_runner",
+    });
+    expect(hub.takeoverTerminal("w1", "run_old", "u1", "acquire")).toMatchObject({
+      ok: false,
+      code: "terminal.not_interactive",
+    });
+    hub.onResult(socketOf("term-old"), { id: req?.id ?? "", ok: true, data: { exitCode: 0 } });
+    await call;
+    oldRunner.ws.close();
+    await oldRunner.closed;
   });
 });

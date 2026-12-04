@@ -3,12 +3,19 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserPolicy } from "@vanr/engine/browser-policy";
-import { type RunnerFrame, runnerFrame, type ServerFrame, serverFrame } from "@vanr/engine/runner-protocol";
+import {
+  INTERACTIVE_TERMINAL_FEATURE,
+  type RunnerFrame,
+  runnerFrame,
+  type ServerFrame,
+  serverFrame,
+} from "@vanr/engine/runner-protocol";
 import type { Access } from "./access";
 import { CdpBrowser } from "./cdp";
 import { CliWatch } from "./cli";
 import { RunnerClient } from "./client";
 import { writeConfig } from "./config";
+import { ptyAvailable } from "./ops";
 import { sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 import { fakeCliBin, testMcpCommand } from "./testing/fake-cli";
@@ -178,6 +185,42 @@ test("every frame the runner sends passes the engine schema, and the runner acce
     await next((f) => f.type === "pong");
 
     await ok("exec", { command: "echo hi" }, true);
+    if (ptyAvailable()) {
+      const latestHello = hellos.at(-1);
+      expect(
+        latestHello?.type === "hello" && latestHello.features.includes(INTERACTIVE_TERMINAL_FEATURE),
+      ).toBe(true);
+      const ready = next(
+        (f) => f.type === "output" && f.terminal?.state === "ready" && f.terminal.interactive,
+      );
+      const closedPty = next((f) => f.type === "output" && f.terminal?.state === "closed");
+      const interactiveReq = ask(
+        "exec",
+        {
+          command: 'read -r answer && stty size && echo "GOT:$answer"',
+          pty: { cols: 80, rows: 24 },
+          interactive: true,
+          timeoutSeconds: 10,
+        },
+        true,
+      );
+      const readyFrame = await ready;
+      if (readyFrame.type !== "output") throw new Error("expected output frame");
+      push({ type: "terminal.resize", requestId: readyFrame.id, cols: 110, rows: 35 });
+      push({ type: "terminal.input", requestId: readyFrame.id, data: "from-ws\n" });
+      await closedPty;
+      const interactiveRes = await interactiveReq;
+      expect(interactiveRes.type === "result" && interactiveRes.ok).toBe(true);
+      if (interactiveRes.type === "result" && interactiveRes.ok) {
+        const out = interactiveRes.data as { stdout: string; exitCode: number | null };
+        expect(out.exitCode).toBe(0);
+        expect(out.stdout).toContain("35 110");
+        expect(out.stdout).toContain("GOT:from-ws");
+      }
+      // Stale and unknown terminal frames are ignored cleanly without errors.
+      push({ type: "terminal.input", requestId: readyFrame.id, data: "stale\n" });
+      push({ type: "terminal.resize", requestId: "req_unknown_stale", cols: 80, rows: 24 });
+    }
     await ok("code.eval", { code: "6 * 7" });
     await ok("write", { path: "a.txt", content: "x" });
     await ok("read", { path: "a.txt" });

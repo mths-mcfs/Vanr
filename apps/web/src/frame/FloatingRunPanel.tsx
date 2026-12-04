@@ -245,7 +245,12 @@ function Details({
           ) : live === undefined ? (
             <SavedRunSteps workspaceId={workspaceId} runId={runId} />
           ) : live.steps.length > 0 ? (
-            <RunStepsView steps={live.steps} label={chat("run.steps", { agent: name })} />
+            <RunStepsView
+              steps={live.steps}
+              label={chat("run.steps", { agent: name })}
+              workspaceId={workspaceId}
+              runId={runId}
+            />
           ) : (
             <p className="chat-note">{chat("run.thinking", { agent: name })}</p>
           )}

@@ -21,6 +21,15 @@ export const BROWSER_GUARD_FEATURE = "browser.guard.1";
 export const JOB_DENY_FEATURE = "job.deny.1";
 /** Runner with the isolated JavaScript evaluator (`code.eval`). One without it gets no `code.eval`. */
 export const CODE_EVAL_FEATURE = "code.eval.1";
+/** Runner with interactive live PTY keyboard input and resize (`terminal.input`, `terminal.resize`). */
+export const INTERACTIVE_TERMINAL_FEATURE = "terminal.interactive.1";
+/** Maximum UTF-8 byte length of one interactive terminal input chunk. */
+export const TERMINAL_INPUT_MAX_BYTES = 4096;
+/** Safe dimension bounds for interactive terminal PTY resize. */
+export const TERMINAL_COLS_MIN = 20;
+export const TERMINAL_COLS_MAX = 300;
+export const TERMINAL_ROWS_MIN = 5;
+export const TERMINAL_ROWS_MAX = 120;
 export const HEARTBEAT_MS = 25_000;
 /** Cap on in-flight requests per runner; the rest waits for a slot on the server. */
 export const MAX_INFLIGHT = 8;
@@ -216,6 +225,14 @@ export type HelloFrame = z.infer<typeof helloFrame>;
 const errorBody = z.object({ code: z.enum(ERROR_CODES), message: z.string().max(2000) });
 export type RunnerError = z.infer<typeof errorBody>;
 
+/** Runner-confirmed PTY lifecycle acknowledgement carried on `output` frames for interactive `exec` calls. */
+export const terminalState = z.object({
+  state: z.enum(["ready", "closed"]),
+  interactive: z.boolean(),
+  reason: z.enum(["pty", "pipe", "secrets", "exited", "unsupported"]).optional(),
+});
+export type TerminalState = z.infer<typeof terminalState>;
+
 export const runnerFrame = z.discriminatedUnion("type", [
   helloFrame,
   z.object({ type: z.literal("pong"), at: z.number() }),
@@ -229,6 +246,7 @@ export const runnerFrame = z.discriminatedUnion("type", [
     id: z.string().max(64),
     stream: z.enum(["stdout", "stderr"]),
     chunk: z.string().max(1_100_000),
+    terminal: terminalState.optional(),
   }),
   z.object({
     type: z.literal("job.event"),
@@ -327,6 +345,25 @@ export const serverFrame = z.discriminatedUnion("type", [
     content: z.string().max(400_000),
     isError: z.boolean(),
   }),
+  /** UTF-8 keystrokes or control bytes for an active interactive PTY `exec` request. */
+  z.object({
+    type: z.literal("terminal.input"),
+    requestId: z.string().min(1).max(64),
+    data: z
+      .string()
+      .min(1)
+      .max(TERMINAL_INPUT_MAX_BYTES)
+      .refine((value) => new TextEncoder().encode(value).byteLength <= TERMINAL_INPUT_MAX_BYTES, {
+        message: `Input exceeds ${TERMINAL_INPUT_MAX_BYTES} bytes`,
+      }),
+  }),
+  /** Dimension update for an active interactive PTY `exec` request. */
+  z.object({
+    type: z.literal("terminal.resize"),
+    requestId: z.string().min(1).max(64),
+    cols: z.number().int().min(TERMINAL_COLS_MIN).max(TERMINAL_COLS_MAX),
+    rows: z.number().int().min(TERMINAL_ROWS_MIN).max(TERMINAL_ROWS_MAX),
+  }),
 ]);
 export type ServerFrame = z.infer<typeof serverFrame>;
 
@@ -345,6 +382,8 @@ export const opArgs = {
     pty: z
       .object({ cols: z.number().int().min(20).max(400), rows: z.number().int().min(5).max(200) })
       .optional(),
+    /** Opt-in interactive PTY: keeps stdin attached to the PTY when no secrets are materialized. */
+    interactive: z.boolean().optional(),
   }),
   /** JavaScript with no access to the environment, under the `commands` tool. */
   "code.eval": z.object({

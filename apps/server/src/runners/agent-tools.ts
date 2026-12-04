@@ -33,6 +33,7 @@ import {
   CODE_EVAL_FEATURE,
   type CodeEvalResult,
   type ExecResult,
+  INTERACTIVE_TERMINAL_FEATURE,
   type ListResult,
   type OpArgs,
   type ReadResult,
@@ -60,7 +61,7 @@ import {
 } from "../runtime/tools";
 import { approvalPolicyFor, deniedText, planFields } from "./approval";
 import { driverOf, openIntervention, policyFor, recordStep } from "./browser-guard";
-import { RunnerCallError } from "./hub";
+import { RunnerCallError, type TerminalBinding } from "./hub";
 import { blockedText, networkPolicyFor, publishNetwork, recordBlocked, toNetworkRequest } from "./network";
 import {
   INTERVENTION_TTL_MS,
@@ -228,7 +229,13 @@ async function onRunner<O extends RunnerOp, T>(
   ctx: ToolContext,
   op: O,
   args: OpArgs<O>,
-  opts: { timeoutMs?: number; stream?: boolean; runner: RunnerRow; authorized?: () => boolean },
+  opts: {
+    timeoutMs?: number;
+    stream?: boolean;
+    runner: RunnerRow;
+    authorized?: () => boolean;
+    terminal?: TerminalBinding;
+  },
 ): Promise<{ runner: RunnerRow; data: T }> {
   const { runner } = opts;
   try {
@@ -237,6 +244,7 @@ async function onRunner<O extends RunnerOp, T>(
       signal: ctx.signal,
       timeoutMs: opts.timeoutMs,
       authorized: opts.authorized,
+      terminal: opts.terminal,
       // Live terminal: each piece goes raw to the screen (the runner already batches every 100 ms).
       ...(opts.stream ? { onOutput: (_s, chunk) => ctx.toolTerminal(chunk) } : {}),
     });
@@ -413,11 +421,29 @@ const executeCode = defineStored(
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
       const network = await networkPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id);
+      const interactive = ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
       const { data } = await onRunner<"exec", ExecResult>(
         ctx,
         "exec",
-        { command: input.command, cwd: input.cwd, timeoutSeconds, network, pty: TERMINAL_SIZE },
-        { timeoutMs: (timeoutSeconds + 15) * 1000, stream: true, runner: current },
+        {
+          command: input.command,
+          cwd: input.cwd,
+          timeoutSeconds,
+          network,
+          pty: TERMINAL_SIZE,
+          ...(interactive ? { interactive: true } : {}),
+        },
+        {
+          timeoutMs: (timeoutSeconds + 15) * 1000,
+          stream: true,
+          runner: current,
+          terminal: {
+            workspaceId: ctx.workspaceId,
+            runId: ctx.runId,
+            attemptId: newId("ta"),
+            initiatedBy: ctx.personId ?? ctx.trigger?.authorId ?? null,
+          },
+        },
       );
       const blocked = data.blocked?.length ? await askForDomains(ctx, data.blocked, input.command) : "";
       return {

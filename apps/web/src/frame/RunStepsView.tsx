@@ -2,11 +2,13 @@
 // what it was asked and what came back, failures marked. Live, the steps come from the run's events; once
 // it ended, from the steps the run saved. Everything comes in as props: a conversation and the floating
 // run panel draw a run the same way.
-import { useApiQuery } from "@vanr/client/react";
+import "../styles/terminal.css";
+import { ApiError } from "@vanr/client";
+import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { RunPlanStep, RunStep } from "@vanr/contract";
-import { Icon, Skeleton, Spinner } from "@vanr/ui";
-import { ChevronRight, CircleAlert, LoaderCircle, Wrench } from "lucide-react";
-import { lazy, Suspense, useId, useState } from "react";
+import { Button, Icon, Skeleton, Spinner } from "@vanr/ui";
+import { ChevronRight, CircleAlert, Keyboard, LoaderCircle, Wrench } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
 import { BrowserHistory } from "../areas/agents/BrowserHistory.tsx";
 import type { LiveStep, StepTerminal } from "../areas/chat/live.ts";
 import { useMessages } from "../i18n/react.tsx";
@@ -14,14 +16,37 @@ import { useMessages } from "../i18n/react.tsx";
 const TerminalView = lazy(() => import("../areas/chat/TerminalView.tsx"));
 
 const PREVIEW = 4000;
+const TERMINAL_POLL_MS = 3000;
+const EMPTY_TERMINAL: StepTerminal = { text: "", end: 0, from: 0, cut: false };
 
 const preview = (text: string) => (text.length > PREVIEW ? `${text.slice(0, PREVIEW)}…` : text);
 
-function ToolStep({ step }: { step: Extract<LiveStep, { kind: "tool" }> }) {
+function ToolStep({
+  step,
+  workspaceId,
+  runId,
+}: {
+  step: Extract<LiveStep, { kind: "tool" }>;
+  workspaceId?: string;
+  runId?: string;
+}) {
   const t = useMessages("chat");
   const [open, setOpen] = useState(false);
   const panel = useId();
   const state = step.running ? t("step.running") : step.isError ? t("step.failed") : t("step.done");
+  const probeInteractive =
+    open &&
+    step.running &&
+    step.terminal === null &&
+    step.tool === "execute_code" &&
+    workspaceId !== undefined &&
+    runId !== undefined;
+  const probed = useApiQuery(
+    "getRunTerminal",
+    { workspaceId: workspaceId ?? "", runId: runId ?? "" },
+    { enabled: probeInteractive, retry: false, refetchInterval: TERMINAL_POLL_MS },
+  );
+  const activeTerminal = step.terminal ?? (probed.data?.interactive ? EMPTY_TERMINAL : null);
   return (
     <li className="chat-step chat-step--tool" data-error={step.isError || undefined}>
       <button
@@ -46,14 +71,21 @@ function ToolStep({ step }: { step: Extract<LiveStep, { kind: "tool" }> }) {
               <pre>{preview(step.input)}</pre>
             </section>
           )}
-          {step.terminal !== null && <CallTerminal terminal={step.terminal} />}
+          {activeTerminal !== null && (
+            <CallTerminal
+              terminal={activeTerminal}
+              running={step.running}
+              workspaceId={workspaceId}
+              runId={runId}
+            />
+          )}
           {step.output !== null ? (
             // With a terminal too: the result carries what the terminal doesn't (the exit code, an error).
             <section aria-label={step.isError ? t("step.error") : t("step.output")}>
               <pre>{preview(step.output)}</pre>
             </section>
           ) : (
-            step.terminal === null && (
+            activeTerminal === null && (
               <p className="chat-note">{step.running ? t("step.waiting") : t("step.noOutput")}</p>
             )
           )}
@@ -63,16 +95,212 @@ function ToolStep({ step }: { step: Extract<LiveStep, { kind: "tool" }> }) {
   );
 }
 
-/** The command's terminal, with a note when the start of the output isn't on screen. */
-function CallTerminal({ terminal }: { terminal: StepTerminal }) {
+/** The command's terminal, with optional interactive keyboard takeover while the step runs. */
+function CallTerminal({
+  terminal,
+  running = false,
+  workspaceId,
+  runId,
+}: {
+  terminal: StepTerminal;
+  running?: boolean;
+  workspaceId?: string;
+  runId?: string;
+}) {
   const t = useMessages("chat");
+  const shell = useMessages("shell");
+  const client = useVanrClient();
+  const canQuery = running && workspaceId !== undefined && runId !== undefined;
+  const status = useApiQuery(
+    "getRunTerminal",
+    { workspaceId: workspaceId ?? "", runId: runId ?? "" },
+    { enabled: canQuery, retry: false, refetchInterval: TERMINAL_POLL_MS },
+  );
+  const [takenOver, setTakenOver] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [endedNotice, setEndedNotice] = useState(false);
+  const [expiresAt, setExpiresAt] = useState<string | null>(null);
+  const takenOverRef = useRef(false);
+  const busyRef = useRef(false);
+  takenOverRef.current = takenOver;
+  busyRef.current = busy;
+
+  const fallbackToReadOnly = useCallback((showNotice: boolean) => {
+    if (takenOverRef.current && showNotice) setEndedNotice(true);
+    takenOverRef.current = false;
+    setTakenOver(false);
+    setExpiresAt(null);
+  }, []);
+
+  // Sync with polled server state: drop back to read-only if the PTY ended or lease expired.
+  useEffect(() => {
+    if (!canQuery) {
+      fallbackToReadOnly(false);
+      return;
+    }
+    const data = status.data;
+    if (!data) return;
+    if (!data.interactive) {
+      fallbackToReadOnly(true);
+      return;
+    }
+    if (data.heldByMe) {
+      setTakenOver(true);
+      setExpiresAt(data.expiresAt);
+      setEndedNotice(false);
+    } else if (!busyRef.current && takenOverRef.current) {
+      fallbackToReadOnly(true);
+    }
+  }, [canQuery, status.data, fallbackToReadOnly]);
+
+  // Re-check right when the controller lease is scheduled to expire.
+  useEffect(() => {
+    if (!takenOver || !expiresAt || !canQuery) return;
+    const ms = Math.max(0, Date.parse(expiresAt) - Date.now());
+    const timer = setTimeout(() => {
+      void status.refetch();
+    }, ms + 50);
+    return () => clearTimeout(timer);
+  }, [takenOver, expiresAt, canQuery, status]);
+
+  // Release control cleanly on unmount so another operator is not blocked until lease TTL.
+  useEffect(() => {
+    if (!workspaceId || !runId) return;
+    return () => {
+      if (!takenOverRef.current) return;
+      void client.api
+        .takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } })
+        .catch(() => {});
+    };
+  }, [client, workspaceId, runId]);
+
+  const acquire = useCallback(async () => {
+    if (!workspaceId || !runId || busyRef.current) return;
+    setBusy(true);
+    setEndedNotice(false);
+    try {
+      const next = await client.api.takeoverRunTerminal({
+        workspaceId,
+        runId,
+        body: { action: "acquire" },
+      });
+      setTakenOver(next.interactive && next.heldByMe);
+      setExpiresAt(next.expiresAt);
+      void status.refetch();
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+        fallbackToReadOnly(true);
+        void status.refetch();
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [client, workspaceId, runId, status, fallbackToReadOnly]);
+
+  const release = useCallback(async () => {
+    if (!workspaceId || !runId || busyRef.current) return;
+    setBusy(true);
+    try {
+      await client.api.takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } });
+    } catch {
+      // Best-effort release: always return the local view to read-only.
+    } finally {
+      takenOverRef.current = false;
+      setTakenOver(false);
+      setExpiresAt(null);
+      setBusy(false);
+      void status.refetch();
+    }
+  }, [client, workspaceId, runId, status]);
+
+  const sendInput = useCallback(
+    (data: string) => {
+      if (!workspaceId || !runId || !takenOverRef.current) return;
+      void client.api
+        .sendRunTerminalInput({ workspaceId, runId, body: { data } })
+        .then((res) => setExpiresAt(res.expiresAt))
+        .catch((err) => {
+          if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+            fallbackToReadOnly(true);
+            void status.refetch();
+          }
+        });
+    },
+    [client, workspaceId, runId, status, fallbackToReadOnly],
+  );
+
+  const sendResize = useCallback(
+    (cols: number, rows: number) => {
+      if (!workspaceId || !runId || !takenOverRef.current) return;
+      void client.api
+        .resizeRunTerminal({ workspaceId, runId, body: { cols, rows } })
+        .then((res) => setExpiresAt(res.expiresAt))
+        .catch((err) => {
+          if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+            fallbackToReadOnly(true);
+            void status.refetch();
+          }
+        });
+    },
+    [client, workspaceId, runId, status, fallbackToReadOnly],
+  );
+
+  const data = status.data;
+  const interactiveReady = canQuery && data?.interactive === true;
+  const heldByOther = interactiveReady && data.controllerUserId !== null && !data.heldByMe;
+  const showControls = interactiveReady && (takenOver || data.canTakeover || heldByOther);
+
   return (
     <div className="chat-terminal-box">
       {(terminal.from > 0 || terminal.cut) && (
         <p className="chat-note">{terminal.cut ? t("step.terminalCut") : t("step.terminalLate")}</p>
       )}
+      {showControls && (
+        <div className="terminal-takeover__bar">
+          {takenOver ? (
+            <>
+              <span className="terminal-takeover__status" role="status">
+                {shell("terminal.active")}
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Icon icon={Keyboard} size="sm" />}
+                disabled={busy}
+                onClick={() => void release()}
+              >
+                {shell("terminal.release")}
+              </Button>
+            </>
+          ) : heldByOther ? (
+            <p className="terminal-takeover__note">{shell("terminal.busy")}</p>
+          ) : (
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Icon icon={Keyboard} size="sm" />}
+              disabled={busy}
+              onClick={() => void acquire()}
+            >
+              {shell("terminal.takeover")}
+            </Button>
+          )}
+        </div>
+      )}
+      {endedNotice && !takenOver && (
+        <p className="terminal-takeover__note" role="status">
+          {shell("terminal.ended")}
+        </p>
+      )}
       <Suspense fallback={<Spinner label={t("step.terminalLoading")} />}>
-        <TerminalView terminal={terminal} label={t("step.terminal")} />
+        <TerminalView
+          terminal={terminal}
+          label={t("step.terminal")}
+          interactive={takenOver && interactiveReady}
+          onInput={sendInput}
+          onResize={sendResize}
+          onEscape={() => void release()}
+        />
       </Suspense>
     </div>
   );
@@ -101,7 +329,17 @@ export function RunPlan({ steps, label }: { steps: readonly RunPlanStep[]; label
 }
 
 /** The steps of a run, live or saved (`stepsOf`). */
-export function RunStepsView({ steps, label }: { steps: readonly LiveStep[]; label: string }) {
+export function RunStepsView({
+  steps,
+  label,
+  workspaceId,
+  runId,
+}: {
+  steps: readonly LiveStep[];
+  label: string;
+  workspaceId?: string;
+  runId?: string;
+}) {
   if (steps.length === 0) return null;
   return (
     <ol className="chat-steps" aria-label={label}>
@@ -111,7 +349,7 @@ export function RunStepsView({ steps, label }: { steps: readonly LiveStep[]; lab
             {step.text}
           </li>
         ) : (
-          <ToolStep key={step.key} step={step} />
+          <ToolStep key={step.key} step={step} workspaceId={workspaceId} runId={runId} />
         ),
       )}
     </ol>

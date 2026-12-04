@@ -90,6 +90,11 @@ const EXTRAS: Record<string, string> = {
     "how many private drafts an agent writes for others, for its owner and admins (P34, A27); after the table",
   stopPrivateDrafts:
     "stops an agent's private drafts for others without showing them (P34, A27); after the table",
+  getRunTerminal: "live interactive terminal status and controller lease for a run (#228); after the table",
+  takeoverRunTerminal:
+    "acquires or releases keyboard control of a live interactive terminal (#228); after the table",
+  sendRunTerminalInput: "sends keyboard input to an active interactive terminal (#228); after the table",
+  resizeRunTerminal: "resizes an active interactive terminal PTY (#228); after the table",
 };
 
 const rows: Row[] = table.methods;

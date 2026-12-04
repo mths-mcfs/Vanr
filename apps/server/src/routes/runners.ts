@@ -5,10 +5,13 @@ import type {
   AgentCommandPolicy,
   EnvironmentTarget,
   MoveAgentsResult,
+  RunTerminalInputResult,
+  RunTerminalResizeResult,
+  RunTerminalStatus,
   SandboxSettings,
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { RUNNER_PROTOCOL } from "@vanr/engine/runner-protocol";
+import { RUNNER_PROTOCOL, TERMINAL_INPUT_MAX_BYTES } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
@@ -16,11 +19,13 @@ import { z } from "zod";
 import { agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, requireUser } from "../context";
 import { conflict, forbidden, HttpError, notFound, param, readJson } from "../http";
+import { log } from "../logger";
+import { readableRun } from "../run-access";
 import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../runners/approval";
 import { endLiveView, endLiveViewsOf, updateRunnerAccess } from "../runners/browser-live";
 import { closeCloud, cloudUsageOf } from "../runners/cloud";
 import { mintSession, revokeRunner } from "../runners/credentials";
-import { RunnerCallError } from "../runners/hub";
+import { RunnerCallError, type TerminalSessionStatus } from "../runners/hub";
 import { installScript, runnerBundle } from "../runners/install";
 import { decideNetwork, toNetworkRequest } from "../runners/network";
 import {
@@ -56,6 +61,7 @@ const {
   sandboxPolicies,
   runnerJobs,
   networkRequests,
+  messages,
 } = schema;
 
 const offline = () => conflict("runner.offline", "The runner is offline");
@@ -784,5 +790,156 @@ export function registerRunners(app: Hono<AppEnv>) {
         });
     });
     return c.json(await sandboxOf(deps, me.workspaceId));
+  });
+
+  // ---- live interactive terminal keyboard takeover (run-scoped, D5-1) ----
+
+  /**
+   * Strict operator rule (D5-1): caller must see the run (`readableRun`) AND be either the run's initiator
+   * (`initiatedBy`) or a workspace admin/owner, and must still be permitted to use the owning runner.
+   * Channel viewers and cancel-only users (such as non-admin agent owners) never get keyboard control.
+   */
+  const resolveTerminalAccess = async (
+    deps: AppDeps,
+    me: ReturnType<typeof requireMember>,
+    runId: string,
+  ): Promise<{
+    runId: string;
+    session: TerminalSessionStatus;
+    canTakeover: boolean;
+    nowMs: number;
+  }> => {
+    const run = await readableRun(me.workspaceId, me.userId, runId, deps.db);
+    const nowMs = deps.now().getTime();
+    const session = deps.runners.getTerminalStatus(me.workspaceId, run.id, nowMs);
+    const live = deps.runtime.liveInfo(run.id);
+    let initiatedBy = live?.initiatedBy ?? session.initiatedBy;
+    if (initiatedBy === null && run.sourceMessageId) {
+      const [source] = await deps.db
+        .select({ authorKind: messages.authorKind, authorId: messages.authorId })
+        .from(messages)
+        .where(eq(messages.id, run.sourceMessageId));
+      if (source?.authorKind === "person") initiatedBy = source.authorId;
+    }
+    const isOperator =
+      me.role === "admin" || me.role === "owner" || (initiatedBy !== null && initiatedBy === me.userId);
+    let runnerAllowed = true;
+    if (isOperator && session.runnerId) {
+      const [runner] = await deps.db
+        .select({
+          pairedByUserId: runners.pairedByUserId,
+          removedAt: runners.removedAt,
+          revokedAt: runners.revokedAt,
+        })
+        .from(runners)
+        .where(and(eq(runners.id, session.runnerId), eq(runners.workspaceId, me.workspaceId)));
+      runnerAllowed = !!runner && !runner.removedAt && !runner.revokedAt && canUseRunner(me, runner);
+    }
+    return { runId: run.id, session, canTakeover: isOperator && runnerAllowed, nowMs };
+  };
+
+  const toTerminalStatus = (
+    session: TerminalSessionStatus,
+    userId: string,
+    canTakeover: boolean,
+  ): RunTerminalStatus => ({
+    active: session.active,
+    attemptId: session.attemptId,
+    canTakeover,
+    controllerUserId: session.controllerUserId,
+    expiresAt: session.expiresAt,
+    heldByMe: session.controllerUserId === userId,
+    interactive: session.interactive,
+    reason: session.reason,
+  });
+
+  app.get(`${WORKSPACE}/runs/:runId/terminal`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { session, canTakeover } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    return c.json(toTerminalStatus(session, me.userId, canTakeover));
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/takeover`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, canTakeover, nowMs } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    if (!canTakeover) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, nowMs);
+      throw forbidden();
+    }
+    const input = await readJson(c, z.object({ action: z.enum(["acquire", "release"]) }));
+    const res = deps.runners.takeoverTerminal(me.workspaceId, runId, me.userId, input.action, nowMs);
+    if (!res.ok) throw conflict(res.code, res.message);
+    log.info("runner.terminal_takeover", {
+      workspaceId: me.workspaceId,
+      runId,
+      operatorId: me.userId,
+      event: input.action,
+      attemptId: res.status.attemptId,
+    });
+    return c.json(toTerminalStatus(res.status, me.userId, true));
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/input`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, canTakeover, nowMs } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    if (!canTakeover) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, nowMs);
+      throw forbidden();
+    }
+    const input = await readJson(c, z.object({ data: z.string().min(1).max(TERMINAL_INPUT_MAX_BYTES) }));
+    const bytes = Buffer.byteLength(input.data, "utf8");
+    if (bytes > TERMINAL_INPUT_MAX_BYTES) {
+      throw new HttpError(
+        400,
+        "bad_request",
+        `Terminal input exceeds ${TERMINAL_INPUT_MAX_BYTES} UTF-8 bytes`,
+      );
+    }
+    const res = deps.runners.sendTerminalInput(me.workspaceId, runId, me.userId, input.data, nowMs);
+    if (!res.ok) throw new HttpError(res.status, res.code, res.message);
+    // Audit log carries metadata and byte count only — raw keystrokes are never logged.
+    log.info("runner.terminal_input", {
+      workspaceId: me.workspaceId,
+      runId,
+      operatorId: me.userId,
+      event: "input",
+      attemptId: res.attemptId,
+      bytes,
+    });
+    const body: RunTerminalInputResult = { ok: true, expiresAt: res.expiresAt };
+    return c.json(body);
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/resize`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, canTakeover, nowMs } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    if (!canTakeover) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, nowMs);
+      throw forbidden();
+    }
+    const input = await readJson(
+      c,
+      z.object({
+        cols: z.number().int().min(1).max(1000),
+        rows: z.number().int().min(1).max(1000),
+      }),
+    );
+    const res = deps.runners.resizeTerminal(me.workspaceId, runId, me.userId, input.cols, input.rows, nowMs);
+    if (!res.ok) throw conflict(res.code, res.message);
+    log.info("runner.terminal_resize", {
+      workspaceId: me.workspaceId,
+      runId,
+      operatorId: me.userId,
+      event: "resize",
+      attemptId: res.attemptId,
+      cols: res.cols,
+      rows: res.rows,
+    });
+    const body: RunTerminalResizeResult = { cols: res.cols, rows: res.rows, expiresAt: res.expiresAt };
+    return c.json(body);
   });
 }

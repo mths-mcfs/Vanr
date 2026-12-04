@@ -16,6 +16,7 @@ import {
   CODE_EVAL_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
+  INTERACTIVE_TERMINAL_FEATURE,
   JOB_DENY_FEATURE,
   MAX_INFLIGHT,
   opArgs,
@@ -45,7 +46,16 @@ import {
 import { Harnesses } from "./harness";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
-import { codeEvalOp, execOp, listOp, type OpContext, readOp, writeOp } from "./ops";
+import {
+  codeEvalOp,
+  execOp,
+  type InteractiveTerminalHandle,
+  listOp,
+  type OpContext,
+  ptyAvailable,
+  readOp,
+  writeOp,
+} from "./ops";
 import {
   assemble,
   Flows,
@@ -84,8 +94,13 @@ export interface RunnerClientOptions {
   version?: string;
 }
 
-/** What every runner of this version does beyond the protocol; the browser's feature depends on the environment. */
+/** What every runner of this version does beyond the protocol; browser and PTY features depend on the host. */
 const FEATURES = [JOB_DENY_FEATURE, CODE_EVAL_FEATURE];
+const featuresOf = (hasBrowser: boolean) => [
+  ...(hasBrowser ? [BROWSER_GUARD_FEATURE] : []),
+  ...FEATURES,
+  ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
+];
 
 /** A runner without an installed update asks again only after this. */
 const UPDATE_RETRY_MS = 30 * 60_000;
@@ -132,6 +147,7 @@ export class RunnerClient {
   private heartbeatMs = HEARTBEAT_MS;
   private mtime = 0;
   private readonly inflight = new Map<string, AbortController>();
+  private readonly terminals = new Map<string, InteractiveTerminalHandle>();
   private exit!: (r: ExitReason) => void;
   readonly exited: Promise<ExitReason>;
   readonly access: Access;
@@ -301,6 +317,7 @@ export class RunnerClient {
     if (this.readRetry) clearTimeout(this.readRetry);
     if (this.watchdog) clearTimeout(this.watchdog);
     for (const c of this.inflight.values()) c.abort();
+    this.terminals?.clear();
     this.jobs.stopAll();
     this.harnesses.close();
     this.bridge.close();
@@ -325,7 +342,7 @@ export class RunnerClient {
         const hello = assemble(frame, []);
         if (hello?.type !== "hello") return false;
         this.helloNeutral = true;
-        return this.write(serialize(neutralHello(hello, [BROWSER_GUARD_FEATURE, ...FEATURES]), []), frame);
+        return this.write(serialize(neutralHello(hello, featuresOf(true)), []), frame);
       }
       if (frame.type !== "pong") {
         this.hold(frame, masks);
@@ -457,7 +474,7 @@ export class RunnerClient {
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
         sandbox: this.sandbox.status(),
-        features: this.browser ? [BROWSER_GUARD_FEATURE, ...FEATURES] : FEATURES,
+        features: featuresOf(!!this.browser),
       });
     };
     // Until the welcome of THIS connection the server has not proven who it is: only the welcome, a ping and a
@@ -492,6 +509,7 @@ export class RunnerClient {
       this.ws = null;
       this.secrets.lock();
       for (const c of this.inflight.values()) c.abort();
+      this.terminals?.clear();
       this.failToolCalls();
       if (this.watchdog) clearTimeout(this.watchdog);
       if (this.stopped) return;
@@ -541,8 +559,19 @@ export class RunnerClient {
         this.rejected(frame.reason, frame.message);
         return;
       case "cancel":
+        this.terminals?.delete(frame.id);
         this.inflight.get(frame.id)?.abort();
         return;
+      case "terminal.input": {
+        if (!this.inflight.has(frame.requestId)) return;
+        this.terminals?.get(frame.requestId)?.write(frame.data);
+        return;
+      }
+      case "terminal.resize": {
+        if (!this.inflight.has(frame.requestId)) return;
+        this.terminals?.get(frame.requestId)?.resize(frame.cols, frame.rows);
+        return;
+      }
       case "job.ack":
         this.jobs.ack(frame.jobId);
         return;
@@ -630,6 +659,22 @@ export class RunnerClient {
             },
           }
         : {}),
+      ...(op === "exec"
+        ? {
+            onTerminal: (handle, state) => {
+              if (controller.signal.aborted) {
+                this.terminals?.delete(id);
+                return;
+              }
+              if (handle && state.state === "ready" && state.interactive) {
+                this.terminals?.set(id, handle);
+              } else {
+                this.terminals?.delete(id);
+              }
+              this.send({ type: "output", id, stream: "stdout", chunk: "", terminal: state }, masks);
+            },
+          }
+        : {}),
     };
     try {
       const data =
@@ -654,6 +699,7 @@ export class RunnerClient {
       else
         this.fail(id, { code: "internal", message: err instanceof Error ? err.message : String(err) }, masks);
     } finally {
+      this.terminals?.delete(id);
       this.inflight.delete(id);
     }
   }
