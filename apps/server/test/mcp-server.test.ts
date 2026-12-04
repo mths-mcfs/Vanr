@@ -963,4 +963,111 @@ describe("the product's MCP server", () => {
       (await rpc(anaFull.token, "resources/read", { uri: `vanr://calendar/${publicEvt.id}` })).status,
     ).toBe(401);
   });
+
+  test("query_base packs rows under MAX_TEXT as valid JSON and nextCursor recovers every row without gaps", async () => {
+    const t = await team();
+    const base = await ok(call(t.ana, "POST", `${t.w}/bases`, { title: "Wide Catalog" }), 201);
+    const table = base.tables[0];
+    const extraDefs = Array.from({ length: 6 }, (_, i) => ({
+      id: `col_${i}`,
+      name: `Notes ${i}`,
+      type: "text" as const,
+    }));
+    await ok(
+      call(t.ana, "PUT", `${t.w}/bases/${base.id}/tables/${table.id}/schema`, {
+        defs: [...table.defs, ...extraDefs],
+        parentVersion: table.schemaVersion,
+      }),
+    );
+    const expectedTitles: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const rowTitle = `Row ${String(i).padStart(2, "0")}`;
+      expectedTitles.push(rowTitle);
+      const props: Record<string, string> = { [table.titlePropId]: rowTitle };
+      for (let c = 0; c < 6; c++) props[`col_${c}`] = `r${i}-c${c}-${"x".repeat(460)}`;
+      await ok(call(t.ana, "POST", `${t.w}/bases/${base.id}/tables/${table.id}/rows`, { props }), 201);
+    }
+
+    const token = (await newToken(t.ana, t.w, "bases-wide", ["bases"])).token;
+    const seenIds: string[] = [];
+    const seenTitles: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const raw = await text(token, "query_base", {
+        baseId: base.id,
+        limit: 25,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(raw.length).toBeLessThanOrEqual(20_000);
+      const parsed = JSON.parse(raw) as {
+        total: number;
+        nextCursor: string | null;
+        truncated?: boolean;
+        rows: { id: string; values: Record<string, string> }[];
+      };
+      expect(parsed.total).toBe(10);
+      expect(parsed.rows.length).toBeGreaterThanOrEqual(1);
+      if (pages === 0) {
+        expect(parsed.truncated).toBe(true);
+        expect(parsed.rows.length).toBeLessThan(10);
+        expect(parsed.nextCursor).toBe(String(parsed.rows.length));
+      }
+      for (const r of parsed.rows) {
+        seenIds.push(r.id);
+        const titleKey = Object.keys(r.values).find((k) => !k.startsWith("Notes ")) ?? "";
+        seenTitles.push(r.values[titleKey] ?? "");
+      }
+      cursor = parsed.nextCursor;
+      pages++;
+    } while (cursor !== null && pages < 20);
+
+    expect(pages).toBeGreaterThan(1);
+    expect(new Set(seenIds).size).toBe(10);
+    expect(seenTitles).toEqual(expectedTitles);
+  });
+
+  test("calendar resources/list excludes ended recurring series outside the active window", async () => {
+    const t = await team();
+    const now = server.deps.now();
+    const day = 86_400_000;
+    // Series that started 120 days ago and ended after 5 daily occurrences (~115 days ago).
+    const endedStart = new Date(now.getTime() - 120 * day);
+    const endedEnd = new Date(endedStart.getTime() + 3_600_000);
+    const endedSeries = await ok(
+      call(t.ana, "POST", `${t.w}/calendar/events`, {
+        title: "Old Ended Standup",
+        start: endedStart.toISOString(),
+        end: endedEnd.toISOString(),
+        rule: { freq: "daily", interval: 1, count: 5, timezone: "UTC" },
+      }),
+      201,
+    );
+    // Series that started 60 days ago with no end: still active inside [now - 30d, now + 90d].
+    const activeSeriesStart = new Date(now.getTime() - 60 * day);
+    const activeSeriesEnd = new Date(activeSeriesStart.getTime() + 3_600_000);
+    const activeSeries = await ok(
+      call(t.ana, "POST", `${t.w}/calendar/events`, {
+        title: "Ongoing Weekly Sync",
+        start: activeSeriesStart.toISOString(),
+        end: activeSeriesEnd.toISOString(),
+        rule: { freq: "weekly", interval: 1, timezone: "UTC" },
+      }),
+      201,
+    );
+    const upcomingEvt = await ok(
+      call(t.ana, "POST", `${t.w}/calendar/events`, {
+        title: "Upcoming Review",
+        start: new Date(now.getTime() + day).toISOString(),
+        end: new Date(now.getTime() + day + 3_600_000).toISOString(),
+      }),
+      201,
+    );
+
+    const token = (await newToken(t.ana, t.w, "cal-res", ["calendar"])).token;
+    const uris = ((await rpc(token, "resources/list")).body.result.resources ?? []).map((r) => r.uri);
+    expect(uris).not.toContain(`vanr://calendar/${endedSeries.id}`);
+    expect(uris).toContain(`vanr://calendar/${activeSeries.id}`);
+    expect(uris).toContain(`vanr://calendar/${upcomingEvt.id}`);
+  });
 });

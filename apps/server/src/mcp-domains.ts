@@ -128,6 +128,33 @@ export async function listBasesRead(
   );
 }
 
+function shrinkRowToFit(
+  row: { id: string; values: Record<string, string> },
+  nextCursor: string | null,
+  serialize: (
+    rows: { id: string; values: Record<string, string> }[],
+    nextCursor: string | null,
+    truncated: boolean,
+  ) => string,
+): string {
+  for (const cap of [250, 120, 60, 24, 8]) {
+    const shrunkValues: Record<string, string> = {};
+    for (const [k, v] of Object.entries(row.values)) {
+      shrunkValues[k] = v.length > cap ? `${v.slice(0, cap - 1)}…` : v;
+    }
+    const out = serialize([{ id: row.id, values: shrunkValues }], nextCursor, true);
+    if (out.length <= MAX_TEXT) return out;
+  }
+  const shrunkValues: Record<string, string> = {};
+  for (const [k, v] of Object.entries(row.values)) {
+    const val = v.length > 24 ? `${v.slice(0, 23)}…` : v;
+    const candidate = { ...shrunkValues, [k]: val };
+    if (serialize([{ id: row.id, values: candidate }], nextCursor, true).length > MAX_TEXT) break;
+    shrunkValues[k] = val;
+  }
+  return serialize([{ id: row.id, values: shrunkValues }], nextCursor, true);
+}
+
 export async function queryBaseRead(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -157,21 +184,54 @@ export async function queryBaseRead(
     namesOf(deps.db, me.workspaceId),
     linkedTitles(deps.db, table, page.rows),
   ]);
-  return cut(
+  const offset = input.cursor ? Number.parseInt(input.cursor, 10) : 0;
+  const allItems = page.rows.map((r) => ({ id: r.id, values: rowValues(table, r, names, linked) }));
+  const basePayload = {
+    baseId: base.id,
+    title: base.title,
+    tableId: table.id,
+    columns: table.defs.map((d) => ({ id: d.id, name: d.name, type: d.type })),
+    total: page.total,
+  };
+  const serialize = (
+    rows: { id: string; values: Record<string, string> }[],
+    nextCursor: string | null,
+    truncated: boolean,
+  ) =>
     JSON.stringify(
       {
-        baseId: base.id,
-        title: base.title,
-        tableId: table.id,
-        columns: table.defs.map((d) => ({ id: d.id, name: d.name, type: d.type })),
-        total: page.total,
-        nextCursor: page.nextCursor,
-        rows: page.rows.map((r) => ({ id: r.id, values: rowValues(table, r, names, linked) })),
+        ...basePayload,
+        nextCursor,
+        ...(truncated ? { truncated: true } : {}),
+        rows,
       },
       null,
       1,
-    ),
-  );
+    );
+
+  const full = serialize(allItems, page.nextCursor, false);
+  if (full.length <= MAX_TEXT || allItems.length === 0) return full;
+
+  let lo = 1;
+  let hi = allItems.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = serialize(allItems.slice(0, mid), String(offset + mid), true);
+    if (candidate.length <= MAX_TEXT) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best >= 1) {
+    return serialize(allItems.slice(0, best), String(offset + best), true);
+  }
+  const hasMore = allItems.length > 1 || page.nextCursor !== null;
+  const firstRow = allItems[0];
+  if (!firstRow) return serialize([], null, false);
+  return shrinkRowToFit(firstRow, hasMore ? String(offset + 1) : null, serialize);
 }
 
 export async function listBaseResources(deps: AppDeps, me: WorkspaceMember, max: number) {
@@ -543,13 +603,17 @@ export async function listCalendarResources(deps: AppDeps, me: WorkspaceMember, 
   const to = new Date(now.getTime() + CALENDAR_RESOURCE_FUTURE_DAYS * 86_400_000);
   const rows = await eventsInRange(deps.db, me, from, to);
   return rows
-    .sort((a, b) => a.start.getTime() - b.start.getTime())
+    .flatMap((row) => {
+      const first = expand(row, from, to)[0];
+      return first ? [{ row, first }] : [];
+    })
+    .sort((a, b) => a.first.start.localeCompare(b.first.start))
     .slice(0, max)
-    .map((row) => ({
+    .map(({ row, first }) => ({
       uri: `vanr://calendar/${encodeURIComponent(row.id)}`,
       name: row.id,
       title: row.title,
-      description: `${row.start.toISOString()} – ${row.end.toISOString()}`,
+      description: `${first.start} – ${first.end}`,
       mimeType: "text/markdown",
     }));
 }
