@@ -393,4 +393,11 @@ export default {
   "mute.off": "Let {agent} carry on here",
   "mute.onDone": "{agent} answers here only when mentioned.",
   "mute.offDone": "{agent} carries on in this thread again.",
+  "code.copy": "Copy",
+  "code.copied": "Copied",
+  "code.copyFailed": "Couldn't copy",
+  "code.copyLabel": "Copy code",
+  "code.copiedLabel": "Code copied",
+  "code.plain": "Plain text",
+  "code.diff": "Diff",
 } as const satisfies Catalog;

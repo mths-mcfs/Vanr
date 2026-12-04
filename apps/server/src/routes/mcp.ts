@@ -48,6 +48,7 @@ export function registerMcp(app: Hono<AppEnv>) {
         error: { code: -32600, message: "Batches are not supported" },
       });
     const out = await handleMcp(deps, me, body);
+    c.header("cache-control", "private, no-store");
     return out ? c.json(out) : c.body(null, 202);
   });
 }
