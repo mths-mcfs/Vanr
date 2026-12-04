@@ -3,7 +3,7 @@
 // person sees are only those on channels they may read, and a save replaces only those. Never part of
 // the production build.
 import type * as T from "@vanr/contract";
-import { can } from "@vanr/contract";
+import { can, DEFAULT_MCP_SCOPES, MCP_SCOPES } from "@vanr/contract";
 import type { FakeAgentRow } from "./fake-agents.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
@@ -292,6 +292,20 @@ export class FakeAgentAccess {
       createMcpToken: within((scope, params) => {
         const name = text(params.name)?.trim() ?? "";
         if (!name) return fail(400, "invalid_request", "A name is required");
+        let scopes: T.McpScope[] = [...DEFAULT_MCP_SCOPES];
+        if (params.scopes !== undefined) {
+          if (
+            !Array.isArray(params.scopes) ||
+            params.scopes.length === 0 ||
+            !params.scopes.every(
+              (each) => typeof each === "string" && MCP_SCOPES.includes(each as T.McpScope),
+            )
+          ) {
+            return fail(400, "invalid_request", "Pick at least one valid scope");
+          }
+          const picked = new Set(params.scopes as T.McpScope[]);
+          scopes = MCP_SCOPES.filter((each) => picked.has(each));
+        }
         if (mine(scope).length >= 10) return fail(409, "mcp.too_many_tokens", "At most 10 tokens");
         const token = `vanrmcp_fake${this.mcpTokens.length + 1}abcd`;
         const at = this.host.now();
@@ -301,6 +315,7 @@ export class FakeAgentAccess {
           userId: scope.user.id,
           name,
           hint: token.slice(-4),
+          scopes,
           createdAt: at.toISOString(),
           expiresAt: new Date(at.getTime() + 90 * 86_400_000).toISOString(),
           lastUsedAt: null,

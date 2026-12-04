@@ -81,6 +81,7 @@ export const integrations = {
   listMcpTokens: e("GET", "/api/v1/workspaces/:workspaceId/mcp-tokens", s.array(C.McpToken)),
   createMcpToken: e("POST", "/api/v1/workspaces/:workspaceId/mcp-tokens", C.McpTokenCreated).body<{
     name: string;
+    scopes?: T.McpScope[];
   }>(),
   revokeMcpToken: e("DELETE", "/api/v1/workspaces/:workspaceId/mcp-tokens/:tokenId", NOTHING),
 

@@ -52,7 +52,7 @@ export const REMINDER_LIST_LIMIT = 500;
  * A memory item the person may see: in the agent's store (a workspace member), in the workspace's (a member) or
  * in their own store (only its owner; for anyone else, 404). `editable` says whether they may also change it.
  */
-async function memoryFor(deps: AppDeps, me: WorkspaceMember, id: string) {
+export async function memoryFor(deps: AppDeps, me: WorkspaceMember, id: string) {
   // A lesson confined to a channel the person doesn't read is a 404, as if it weren't there.
   const [row] = await deps.db
     .select()

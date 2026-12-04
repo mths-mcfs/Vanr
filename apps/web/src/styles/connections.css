@@ -435,6 +435,12 @@
 
   /* ---------- tokens for outside agents (MCP access) ---------- */
 
+  .mcp-access__form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
   .mcp-access__new {
     display: flex;
     flex-wrap: wrap;
@@ -444,6 +450,35 @@
 
   .mcp-access__new > .vr-field {
     flex: 1 1 16rem;
+  }
+
+  .mcp-access__scopes-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .mcp-access__scopes-legend {
+    padding: 0;
+    font-size: var(--vr-text-sm);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg);
+  }
+
+  .mcp-access__scopes-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2) var(--vr-space-4);
+  }
+
+  .mcp-access__scopes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1);
+    margin-top: var(--vr-space-1);
   }
 
   .mcp-access__command {

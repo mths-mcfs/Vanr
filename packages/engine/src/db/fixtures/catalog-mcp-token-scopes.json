@@ -1,0 +1,26 @@
+{
+  "extensions": [],
+  "tables": [],
+  "columns": [
+    {
+      "table": "mcp_tokens",
+      "name": "scopes",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[\"chat\", \"wiki\", \"issues\"]'::jsonb",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "mcp_tokens",
+      "name": "mcp_tokens_scopes_not_null",
+      "type": "n",
+      "definition": "NOT NULL scopes"
+    }
+  ],
+  "indexes": [],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}

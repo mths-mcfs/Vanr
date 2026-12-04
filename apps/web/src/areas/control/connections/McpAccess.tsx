@@ -1,18 +1,28 @@
 // The MCP access section of the settings: a person makes a personal token for an outside agent (a coding
-// assistant) to search and read what they read here, nothing more. The token shows once, inside the command to
-// paste; after that only its last four characters. Each token is the person's own: nobody else lists or revokes it.
+// assistant) to search and read the areas they grant, nothing more. The token shows once, inside the command
+// to paste; after that only its last four characters. Each token is the person's own: nobody else lists or revokes it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { McpTokenCreated } from "@vanr/contract";
-import { Button, Callout, EmptyState, Field, Input } from "@vanr/ui";
+import { DEFAULT_MCP_SCOPES, MCP_SCOPES, type McpScope, type McpTokenCreated } from "@vanr/contract";
+import { Button, Callout, Checkbox, Chip, EmptyState, Field, Input } from "@vanr/ui";
 import { useState } from "react";
 import { useRouteParams } from "../../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
-import { Block, PartError, PartLoading } from "./shared.tsx";
+import { Block, PartError, PartLoading, SECRET } from "./shared.tsx";
 
 const NAME_MAX = 80;
 /** The name the server gives itself in `serverInfo`. */
 const SERVER_NAME = "vanr";
+
+const SCOPE_KEY: Record<McpScope, `mcpToken.scope.${McpScope}`> = {
+  chat: "mcpToken.scope.chat",
+  wiki: "mcpToken.scope.wiki",
+  issues: "mcpToken.scope.issues",
+  bases: "mcpToken.scope.bases",
+  drive: "mcpToken.scope.drive",
+  memories: "mcpToken.scope.memories",
+  calendar: "mcpToken.scope.calendar",
+};
 
 export function McpAccessSection() {
   const t = useMessages("control");
@@ -20,10 +30,11 @@ export function McpAccessSection() {
   const outcome = useOutcome();
   const { workspaceId } = useRouteParams("settings");
   const [name, setName] = useState("");
+  const [selected, setSelected] = useState<McpScope[]>(() => [...DEFAULT_MCP_SCOPES]);
   const [created, setCreated] = useState<McpTokenCreated | null>(null);
   const tokens = useApiQuery("listMcpTokens", { workspaceId });
   const reread = () => [{ method: "listMcpTokens" as const, args: { workspaceId } }];
-  const create = useApiMutation("createMcpToken", { invalidates: reread });
+  const create = useApiMutation("createMcpToken", { ...SECRET, invalidates: reread });
   const revoke = useApiMutation("revokeMcpToken", { invalidates: reread });
   const date = (iso: string) =>
     new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(iso));
@@ -31,15 +42,25 @@ export function McpAccessSection() {
     ? `claude mcp add --transport http ${SERVER_NAME} ${window.location.origin}/api/mcp \\\n  --header "Authorization: Bearer ${created.token}"`
     : "";
 
+  const toggleScope = (scope: McpScope, checked: boolean) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(scope);
+      else next.delete(scope);
+      return MCP_SCOPES.filter((each) => next.has(each));
+    });
+  };
+
   const onCreate = () => {
     const trimmed = name.trim();
-    if (!trimmed || create.isPending) return;
+    if (!trimmed || selected.length === 0 || create.isPending) return;
     create.mutate(
-      { workspaceId, body: { name: trimmed } },
+      { workspaceId, body: { name: trimmed, scopes: selected } },
       {
         onSuccess: (token) => {
           setCreated(token);
           setName("");
+          setSelected([...DEFAULT_MCP_SCOPES]);
         },
         onError: (error) => outcome.failed(error),
       },
@@ -49,23 +70,45 @@ export function McpAccessSection() {
   return (
     <Block title={t("mcpToken.title")} lead={t("mcpToken.lead")}>
       <form
-        className="mcp-access__new"
+        className="mcp-access__form"
         onSubmit={(e) => {
           e.preventDefault();
           onCreate();
         }}
       >
-        <Field label={t("mcpToken.name")}>
-          <Input
-            value={name}
-            maxLength={NAME_MAX}
-            placeholder={t("mcpToken.namePlaceholder")}
-            onChange={(e) => setName(e.target.value)}
-          />
-        </Field>
-        <Button type="submit" variant="primary" loading={create.isPending} disabled={!name.trim()}>
-          {t("mcpToken.create")}
-        </Button>
+        <div className="mcp-access__new">
+          <Field label={t("mcpToken.name")}>
+            <Input
+              value={name}
+              maxLength={NAME_MAX}
+              placeholder={t("mcpToken.namePlaceholder")}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </Field>
+          <Button
+            type="submit"
+            variant="primary"
+            loading={create.isPending}
+            disabled={!name.trim() || selected.length === 0}
+          >
+            {t("mcpToken.create")}
+          </Button>
+        </div>
+        <fieldset className="mcp-access__scopes-field">
+          <legend className="mcp-access__scopes-legend">{t("mcpToken.scopes")}</legend>
+          <p className="control-note">{t("mcpToken.scopesHint")}</p>
+          <div className="mcp-access__scopes-grid">
+            {MCP_SCOPES.map((scope) => (
+              <Checkbox
+                key={scope}
+                label={t(SCOPE_KEY[scope])}
+                checked={selected.includes(scope)}
+                disabled={create.isPending}
+                onCheckedChange={(checked) => toggleScope(scope, checked === true)}
+              />
+            ))}
+          </div>
+        </fieldset>
       </form>
       {created && (
         <Callout tone="warning" title={t("mcpToken.copyNow")}>
@@ -90,6 +133,11 @@ export function McpAccessSection() {
               <span className="mcp-access__who">
                 <span>
                   <strong>{token.name}</strong> <code>…{token.hint}</code>
+                </span>
+                <span className="mcp-access__scopes">
+                  {token.scopes.map((scope) => (
+                    <Chip key={scope}>{t(SCOPE_KEY[scope])}</Chip>
+                  ))}
                 </span>
                 <span className="control-note">
                   {t("mcpToken.expires", { date: date(token.expiresAt) })} ·{" "}

@@ -292,6 +292,7 @@ export type {
   MailPolicy,
   MailProviders,
   MailUpdateInput,
+  McpScope,
   McpToken,
   McpTokenCreated,
   S3Config,
@@ -306,6 +307,7 @@ export type {
   StorageTestResult,
   ToolAccess,
 } from "./integrations.ts";
+export { DEFAULT_MCP_SCOPES, MCP_SCOPES } from "./integrations.ts";
 export type {
   CriterionCheck,
   CriterionEvidence,
