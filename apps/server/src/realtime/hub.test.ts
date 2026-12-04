@@ -340,5 +340,54 @@ describe("realtime hub", () => {
       const check = validateAgUiEvent(ev);
       expect(check.success).toBe(true);
     }
+
+    // Failed and expired delegations emit schema-valid SUBAGENT_ERROR (not SUBAGENT_FINISHED success)
+    const failedDel = toAgUiEvents(
+      {
+        type: "delegation.completed",
+        runId: "r1",
+        delegationId: "del_fail",
+        delegateAgentId: "a2",
+        status: "failed",
+      },
+      { channelId: "c1", seq: 20, timestamp: 1700000000000 },
+    );
+    const expiredDel = toAgUiEvents(
+      {
+        type: "delegation.completed",
+        runId: "r1",
+        delegationId: "del_exp",
+        delegateAgentId: "a2",
+        status: "expired",
+      },
+      { channelId: "c1", seq: 21, timestamp: 1700000000000 },
+    );
+    const answeredDel = toAgUiEvents(
+      {
+        type: "delegation.completed",
+        runId: "r1",
+        delegationId: "del_ok",
+        delegateAgentId: "a2",
+        status: "answered",
+      },
+      { channelId: "c1", seq: 22, timestamp: 1700000000000 },
+    );
+    expect(failedDel).toHaveLength(1);
+    expect(failedDel[0]?.type).toBe(EventType.SUBAGENT_ERROR);
+    expect("code" in (failedDel[0] ?? {}) ? (failedDel[0] as { code?: string }).code : undefined).toBe(
+      "failed",
+    );
+    expect(validateAgUiEvent(failedDel[0]).success).toBe(true);
+
+    expect(expiredDel).toHaveLength(1);
+    expect(expiredDel[0]?.type).toBe(EventType.SUBAGENT_ERROR);
+    expect("code" in (expiredDel[0] ?? {}) ? (expiredDel[0] as { code?: string }).code : undefined).toBe(
+      "expired",
+    );
+    expect(validateAgUiEvent(expiredDel[0]).success).toBe(true);
+
+    expect(answeredDel).toHaveLength(1);
+    expect(answeredDel[0]?.type).toBe(EventType.SUBAGENT_FINISHED);
+    expect(validateAgUiEvent(answeredDel[0]).success).toBe(true);
   });
 });

@@ -290,20 +290,21 @@ export function reconcile(
   active: readonly ActiveRun[],
   readAt: number,
   ended: ReadonlySet<string> = new Set(),
-  options?: { resync?: boolean },
+  _options?: { resync?: boolean },
 ): readonly LiveRun[] {
   // A run known to have ended stays ended, even when a list read before the end still names it.
   const listed = new Map(active.filter((run) => !ended.has(run.runId)).map((run) => [run.runId, run]));
-  const forceList = options?.resync === true;
   const kept = runs.flatMap((run): LiveRun[] => {
     const row = listed.get(run.runId);
     if (row !== undefined) {
-      // Nothing heard since the list was read (or buffer evicted): its steps and plan are the latest.
-      const listWins = row.activities !== undefined && (forceList || run.lastEventAt <= readAt);
+      // Even on resync, only let the HTTP snapshot overwrite local state when no newer live
+      // WebSocket events arrived while the HTTP read was in flight (`run.lastEventAt <= readAt`).
+      const fresher = run.lastEventAt > readAt;
+      const listWins = row.activities !== undefined && !fresher;
       return [
         {
           ...run,
-          status: row.status,
+          status: fresher ? run.status : row.status,
           initiatedBy: row.initiatedBy,
           threadId: row.threadId,
           steps: listWins || run.steps.length === 0 ? stepsOf(row.activities ?? []) : run.steps,
@@ -311,7 +312,7 @@ export function reconcile(
         },
       ];
     }
-    // Even on resync (`forceList`), preserve runs whose latest live event arrived AFTER the HTTP
+    // Even on resync, preserve runs whose latest live event arrived AFTER the HTTP
     // read started (`lastEventAt > readAt`) so a brand-new run started mid-resync is never dropped.
     return run.endedAt !== null || run.lastEventAt > readAt ? [run] : [];
   });

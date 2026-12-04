@@ -250,6 +250,19 @@ export function toAgUiEvents(event: RealtimeEvent, ctx?: AgUiAdaptContext): AGUI
     case "delegation.completed": {
       const subagentRunId = str(event.delegationId) ?? str(event.runId);
       if (!subagentRunId) return [];
+      const status = str(event.status);
+      if (status && status !== "answered" && status !== "ok" && status !== "success") {
+        return [
+          {
+            type: EventType.SUBAGENT_ERROR,
+            subagentRunId,
+            message: status === "expired" ? "Delegation expired" : "Delegation failed",
+            code: status,
+            timestamp,
+            rawEvent,
+          },
+        ];
+      }
       return [
         {
           type: EventType.SUBAGENT_FINISHED,

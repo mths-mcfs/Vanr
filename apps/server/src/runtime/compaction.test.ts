@@ -478,4 +478,50 @@ describe("deterministic context compaction", () => {
     );
     expect(results?.[1]?.type === "tool_result" && results[1].content).toBe(bodyB);
   });
+
+  test("Phase 2a never splits at a mid-turn inbox steer appended after user(tool_result)", async () => {
+    const entries: CompactionEntry[] = [entry(textMsg("user", "Investigate the failing service logs"))];
+    for (let i = 1; i <= 13; i++) {
+      entries.push(
+        entry({
+          role: "assistant",
+          content: [{ type: "tool_use", id: `tu_${i}`, name: "read_log", input: { step: i } }],
+        }),
+        entry({
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              toolUseId: `tu_${i}`,
+              content: `log output ${i} ${"x".repeat(180)}`,
+              isError: false,
+            },
+          ],
+        }),
+      );
+    }
+    // Mid-turn inbox steer appended directly after the 13th `user(tool_result)` (no non-tool assistant reply yet!)
+    entries.push(entry(textMsg("user", "Please keep it short")));
+
+    const res = await compactMessages({
+      entries,
+      budgetTokens: 900,
+      keepRecentToolTurns: 1,
+      tokenCounter: (s) => s.length,
+    });
+    expect(res.compacted).toBe(true);
+    expect(res.tokensAfter).toBeLessThanOrEqual(900);
+    assertValidToolPairing(res.messages);
+    // Original turn prompt, final unread tool result (tu_13), AND the steer MUST all survive!
+    const firstText = res.messages[0]?.content.find(
+      (c) => c.type === "text" && c.text.includes("Investigate"),
+    );
+    expect(firstText).toBeDefined();
+    const hasFinalToolResult = res.messages.some((m) =>
+      m.content.some((c) => c.type === "tool_result" && c.toolUseId === "tu_13"),
+    );
+    expect(hasFinalToolResult).toBe(true);
+    const lastText = res.messages.at(-1)?.content[0];
+    expect(lastText?.type === "text" && lastText.text).toBe("Please keep it short");
+  });
 });

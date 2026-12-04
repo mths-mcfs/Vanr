@@ -635,6 +635,19 @@ export class RealtimeClient {
           return;
         }
         if (frame.replay === true) {
+          // Flush any earlier buffered live frames (`bufferedSeq < frame.seq`) in ascending order
+          // BEFORE emitting this replayed frame and advancing `confirmed`, so requester-only events
+          // received pre-ack (e.g. seq 2 before channel replay seq 3) are never dropped.
+          const earlier = [...resume.buffered.entries()]
+            .filter(([seq]) => seq < frame.seq)
+            .sort((a, b) => a[0] - b[0]);
+          for (const [seq, item] of earlier) {
+            resume.buffered.delete(seq);
+            if (seq <= resume.confirmed) continue;
+            resume.confirmed = seq;
+            this.channelSeq.set(frame.channelId, resume.confirmed);
+            this.emitFrame(item.frame, item.raw);
+          }
           resume.confirmed = frame.seq;
           this.channelSeq.set(frame.channelId, resume.confirmed);
           // Drop any buffered early copy of this exact seq so finishResume won't re-emit it.

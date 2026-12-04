@@ -19,7 +19,13 @@ import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import { claim, settle } from "../src/claims";
 import { textProvider } from "../src/debate-benchmark";
-import { debateWorkflowId, openDebate, resumeDebates, scheduleAdvance } from "../src/debates";
+import {
+  debateDeadlines,
+  debateWorkflowId,
+  openDebate,
+  resumeDebates,
+  scheduleAdvance,
+} from "../src/debates";
 import { bindDurableDeps, DURABLE_SCHEMA, durableVersion, getDurableDeps } from "../src/durable";
 import { validateAgUiEvent } from "../src/realtime/ag-ui";
 import { DEFAULT_CHANNEL_BUFFER_SIZE } from "../src/realtime/hub";
@@ -1585,6 +1591,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           s1.deps.db.select = origSelect;
         }
         // `step()` reads debate + dropOutside once and returns `{ more: false }` -> stays parked, far below 500 spins!
+        expect(fallbackQueries).toBeGreaterThanOrEqual(1);
         expect(fallbackQueries).toBeLessThan(10);
         const [afterFallback] = await s1.deps.db
           .select()
@@ -1593,65 +1600,101 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(afterFallback?.status).toBe("open");
         expect(afterFallback?.phase).toBe("human_turn");
 
-        // 12. Crash recovery of transactional `debate.concluded` outbox (after `status: "done"` committed
-        //     and before `fireRoutineEvent` ran): server #2 drains the outbox once without re-synthesizing.
-        const outboxDeb = await openDebate(s1.deps, {
-          workspaceId,
-          title: "Outbox Crash Recovery Debate",
-          goal: "Verify debate.concluded outbox survives crash",
-          agentIds: [agt.id],
-          roundLimit: 0,
-          createdBy: { type: "person", id: ana.user.id },
-          requesterUserId: ana.user.id,
-          origin: { kind: "manual" },
-        });
-        await waitFor(async () => {
-          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, outboxDeb.id));
-          return d?.status === "done";
-        });
-        await s1.deps.runtime.settle();
+        // 12. Crash recovery of transactional `debate.concluded` outbox (S11 + S5):
+        //     Interrupt right AFTER `synthesize`'s real DB transaction commits `status: "done"` AND inserts
+        //     the real `debate:concluded:<id>` marker (never inserting the marker manually!), then verify
+        //     `debateDeadlines` / server #2 drains the real marker once without re-synthesizing.
+        const origToUserOutbox = s1.deps.hub.toUser;
+        let outboxCrashArmed = false;
+        let outboxDebIdForCrash = "";
+        s1.deps.hub.toUser = (...args) => {
+          if (
+            outboxCrashArmed &&
+            args[2]?.type === "debate.concluded" &&
+            args[2]?.debateId === outboxDebIdForCrash
+          ) {
+            outboxCrashArmed = false;
+            throw new Error("SIMULATED_CRASH_AFTER_DONE_COMMIT");
+          }
+          return origToUserOutbox.apply(s1.deps.hub, args);
+        };
+        let outboxDeb: Awaited<ReturnType<typeof openDebate>>;
+        try {
+          outboxDeb = await openDebate(s1.deps, {
+            workspaceId,
+            title: "Outbox Crash Recovery Debate",
+            goal: "Verify debate.concluded outbox survives crash",
+            agentIds: [agt.id],
+            roundLimit: 0,
+            createdBy: { type: "person", id: ana.user.id },
+            requesterUserId: ana.user.id,
+            origin: { kind: "manual" },
+            deferAdvance: true,
+          });
+          outboxDebIdForCrash = outboxDeb.id;
+          outboxCrashArmed = true;
+          scheduleAdvance(s1.deps, outboxDeb.id);
+          await waitFor(async () => {
+            const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, outboxDeb.id));
+            return d?.status === "done";
+          });
+          await s1.deps.runtime.settle();
+        } finally {
+          outboxCrashArmed = false;
+          s1.deps.hub.toUser = origToUserOutbox;
+        }
+        // Prove the real `synthesize` transaction committed `status: "done"` + the real pending outbox row
+        // BEFORE the crash, and NO routine execution was created yet!
         const outboxSynthPostsBefore = await s1.deps.db
           .select()
           .from(debatePosts)
           .where(and(eq(debatePosts.debateId, outboxDeb.id), eq(debatePosts.kind, "synthesis")));
         expect(outboxSynthPostsBefore).toHaveLength(1);
-        // Simulate crash between `status: "done"` commit and `fireRoutineEvent`: delete the triggered
-        // execution for `outboxDeb`, re-insert the pending transactional outbox row, and rewind the workflow.
-        await s1.deps.db
-          .delete(routineExecutions)
+        const [realOutboxBefore] = await s1.deps.db
+          .select()
+          .from(schema.effectKeys)
+          .where(eq(schema.effectKeys.key, `debate:concluded:${outboxDeb.id}`));
+        expect(realOutboxBefore?.status).toBe("pending");
+        const outboxExecsBefore = await s1.deps.db
+          .select()
+          .from(routineExecutions)
           .where(
             and(
               eq(routineExecutions.routineId, onConcludedRtn.id),
               eq(routineExecutions.dedupeKey, `event:debate.concluded:${outboxDeb.id}`),
             ),
           );
-        await s1.deps.db.insert(schema.effectKeys).values({
-          key: `debate:concluded:${outboxDeb.id}`,
-          workspaceId,
-          tool: "debate.concluded",
-          runId: null,
-          status: "pending",
-          output: {
-            content: JSON.stringify({ decision: "Ship", summary: "Outbox summary" }),
-            isError: false,
-          },
-          createdAt: new Date(),
-        });
-        const outboxDebWfId = debateWorkflowId(outboxDeb.id);
+        expect(outboxExecsBefore).toHaveLength(0);
 
-        // 13. Routine conversation recovery: preserve explicit user cancellation (`status: "canceled", errorCode: null`)
-        //     without restarting the agent, while still recovering shutdown interruptions (`errorCode: "interrupted"`).
-        const makeConvRoutine = (name: string) =>
-          insertRoutine(s1.deps, {
+        // 13. Routine conversation recovery edge cases (S2, S3, S4, S6):
+        //     - User cancellation (`status: "canceled", errorCode: null`) -> terminal `canceled` (no re-run)
+        //     - Terminal failure (`status: "failed", errorCode: "step_limit"`) -> terminal `step_limit` (no re-run)
+        //     - Interrupted failure (`status: "failed", errorCode: "interrupted"`) WITH a failure-notice message
+        //       (`"I couldn't finish this (step_limit)."`) -> MUST NOT treat notice as `ok`, MUST re-run!
+        //     - Shutdown interruption (`status: "canceled", errorCode: "interrupted"`) -> recovers & replies!
+        //     - Expired deadline (`deadlineAt < now`) on recovery -> fails `time_limit` without calling `runFor`!
+        let convChanSeq = 0;
+        const makeConvRoutine = async (name: string, retries = 0) => {
+          const chId = await seedChannel(s1, workspaceId, {
+            name: `conv-${++convChanSeq}`,
+            members: [ana],
+          });
+          await s1.deps.db.insert(channelMemberships).values({
+            channelId: chId,
+            memberType: "agent",
+            memberId: agt.id,
+            joinedAt: new Date(),
+          });
+          return insertRoutine(s1.deps, {
             workspaceId,
             active: true,
             createdBy: ana.user.id,
             author: { type: "person", id: ana.user.id },
             content: {
               name,
-              prompt: "Reply in general",
+              prompt: "Reply in channel",
               agentId: agt.id,
-              target: { kind: "channel", channelId: general },
+              target: { kind: "channel", channelId: chId },
               triggers: [{ kind: "webhook" }],
               policy: {
                 missed: "once",
@@ -1660,15 +1703,21 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
                 maxCostUsd: 2,
                 maxSteps: 12,
                 maxMinutes: 30,
-                retries: 0,
+                retries,
                 pauseAfterFailures: 3,
                 alert: "dm",
                 review: false,
               },
             },
           });
+        };
         const userCancelRtn = await makeConvRoutine("User Cancel Routine");
         const shutdownIntRtn = await makeConvRoutine("Shutdown Interrupt Routine");
+        const termFailRtn = await makeConvRoutine("Terminal Failure Routine");
+        const noticeCrashRtn = await makeConvRoutine("Interrupted Notice Routine");
+        const deadlineExpRtn = await makeConvRoutine("Expired Deadline Routine");
+        const oldVerRtn = await makeConvRoutine("Old Version Fork Routine");
+
         const regUserCancel = await registerFire(s1.deps, userCancelRtn.id, {
           trigger: "webhook",
           key: "user-cancel-1",
@@ -1677,34 +1726,64 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           trigger: "webhook",
           key: "shutdown-int-1",
         });
-        if (regUserCancel.duplicate || regShutdownInt.duplicate) throw new Error("unexpected duplicate");
-        const ucDone = await startRoutineRun(s1.deps, regUserCancel.run);
-        const siDone = await startRoutineRun(s1.deps, regShutdownInt.run);
-        expect(ucDone.status).toBe("ok");
-        expect(siDone.status).toBe("ok");
-        // Seed trigger messages + prior runs:
-        // - userCancelRtn: prior run `status: "canceled", errorCode: null` (explicit user stop) -> MUST NOT re-run!
-        // - shutdownIntRtn: prior run `status: "canceled", errorCode: "interrupted"` (shutdown) -> MUST recover & reply!
-        const [ucTrigger] = await s1.deps.db
-          .select()
-          .from(messages)
-          .where(eq(messages.clientId, `routine:${regUserCancel.run.id}`));
-        const [siTrigger] = await s1.deps.db
-          .select()
-          .from(messages)
-          .where(eq(messages.clientId, `routine:${regShutdownInt.run.id}`));
-        if (!ucTrigger || !siTrigger) throw new Error("expected routine trigger messages");
-        const [ucPriorRun] = await s1.deps.db
-          .select()
-          .from(schema.runs)
-          .where(eq(schema.runs.sourceMessageId, ucTrigger.id));
-        const [siPriorRun] = await s1.deps.db
-          .select()
-          .from(schema.runs)
-          .where(eq(schema.runs.sourceMessageId, siTrigger.id));
-        if (!ucPriorRun || !siPriorRun) throw new Error("expected prior runs");
+        const regTermFail = await registerFire(s1.deps, termFailRtn.id, {
+          trigger: "webhook",
+          key: "term-fail-1",
+        });
+        const regNoticeCrash = await registerFire(s1.deps, noticeCrashRtn.id, {
+          trigger: "webhook",
+          key: "notice-crash-1",
+        });
+        const regDeadlineExp = await registerFire(s1.deps, deadlineExpRtn.id, {
+          trigger: "webhook",
+          key: "deadline-exp-1",
+        });
+        const regOldVer = await registerFire(s1.deps, oldVerRtn.id, {
+          trigger: "webhook",
+          key: "old-ver-1",
+        });
+        if (
+          regUserCancel.duplicate ||
+          regShutdownInt.duplicate ||
+          regTermFail.duplicate ||
+          regNoticeCrash.duplicate ||
+          regDeadlineExp.duplicate ||
+          regOldVer.duplicate
+        ) {
+          throw new Error("unexpected duplicate");
+        }
+        expect((await startRoutineRun(s1.deps, regUserCancel.run)).status).toBe("ok");
+        expect((await startRoutineRun(s1.deps, regShutdownInt.run)).status).toBe("ok");
+        expect((await startRoutineRun(s1.deps, regTermFail.run)).status).toBe("ok");
+        expect((await startRoutineRun(s1.deps, regNoticeCrash.run)).status).toBe("ok");
+
+        const loadPrior = async (execId: string) => {
+          const [trig] = await s1.deps.db
+            .select()
+            .from(messages)
+            .where(eq(messages.clientId, `routine:${execId}`));
+          if (!trig) throw new Error(`missing trigger for ${execId}`);
+          const [runRow] = await s1.deps.db
+            .select()
+            .from(schema.runs)
+            .where(eq(schema.runs.sourceMessageId, trig.id));
+          if (!runRow) throw new Error(`missing prior run for ${execId}`);
+          return { trig, runRow };
+        };
+        const { trig: ucTrigger, runRow: ucPriorRun } = await loadPrior(regUserCancel.run.id);
+        const { trig: siTrigger, runRow: siPriorRun } = await loadPrior(regShutdownInt.run.id);
+        const { trig: tfTrigger, runRow: tfPriorRun } = await loadPrior(regTermFail.run.id);
+        const { trig: ncTrigger, runRow: ncPriorRun } = await loadPrior(regNoticeCrash.run.id);
+
         await s1.deps.db.delete(messages).where(eq(messages.runId, ucPriorRun.id));
         await s1.deps.db.delete(messages).where(eq(messages.runId, siPriorRun.id));
+        await s1.deps.db.delete(messages).where(eq(messages.runId, tfPriorRun.id));
+        // Keep a failure-notice message on `ncPriorRun` to prove S3 does NOT turn it into `ok`!
+        await s1.deps.db
+          .update(messages)
+          .set({ body: "I couldn't finish this (step_limit)." })
+          .where(eq(messages.runId, ncPriorRun.id));
+
         await s1.deps.db
           .update(schema.runs)
           .set({ status: "canceled", errorCode: null, error: null })
@@ -1713,9 +1792,20 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .update(schema.runs)
           .set({ status: "canceled", errorCode: "interrupted", error: null })
           .where(eq(schema.runs.id, siPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "failed", errorCode: "step_limit", error: "Step limit reached" })
+          .where(eq(schema.runs.id, tfPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "failed", errorCode: "interrupted", error: "Server restarted" })
+          .where(eq(schema.runs.id, ncPriorRun.id));
+
         for (const [execRow, rtnRow] of [
           [regUserCancel.run, userCancelRtn],
           [regShutdownInt.run, shutdownIntRtn],
+          [regTermFail.run, termFailRtn],
+          [regNoticeCrash.run, noticeCrashRtn],
         ] as const) {
           await s1.deps.db
             .update(routineExecutions)
@@ -1733,27 +1823,102 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             .set({ runningSince: startedAt, runningUntil: deadlineAt })
             .where(eq(routines.id, rtnRow.id));
         }
+
+        // S4: Set `regDeadlineExp` to `running` with an ALREADY-EXPIRED `deadlineAt` -> recovery MUST fail `time_limit` without calling `runFor`!
+        const pastDeadline = new Date(Date.now() - 5_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: new Date(Date.now() - 60_000), deadlineAt: pastDeadline })
+          .where(eq(routineExecutions.id, regDeadlineExp.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: new Date(Date.now() - 60_000), runningUntil: pastDeadline })
+          .where(eq(routines.id, deadlineExpRtn.id));
+        const dlRes = await startRoutineRun(s1.deps, regDeadlineExp.run);
+        expect(dlRes.status).toBe("failed");
+        expect(dlRes.reason).toBe("time_limit");
+        const [dlTrigger] = await s1.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regDeadlineExp.run.id}`));
+        const dlRuns = dlTrigger
+          ? await s1.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, dlTrigger.id))
+          : [];
+        expect(dlRuns).toHaveLength(0);
+
+        // S6: Seed `regOldVer` as an expired `running` execution whose DBOS workflow is `PENDING` on an OLDER
+        // `application_version` ("v0-old") -> `drainQueues` on server #2 MUST cancel & fork `:f1` instead of
+        // failing it `interrupted` as legacy!
+        const oldVerStart = new Date(Date.now() - 4 * 60 * 60_000);
+        const oldVerDeadline = new Date(Date.now() + 30 * 60_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt: oldVerStart, deadlineAt: oldVerDeadline })
+          .where(eq(routineExecutions.id, regOldVer.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: oldVerStart, runningUntil: oldVerDeadline })
+          .where(eq(routines.id, oldVerRtn.id));
+        await admin`
+          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+          values
+            (${routineWorkflowId(regOldVer.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${oldVerStart.getTime()}, ${oldVerStart.getTime()}, 'v0-old', 'vanr-durable')
+          on conflict (workflow_uuid) do nothing
+        `;
+
+        // D2: Start a live conversation routine that stays mid-flight while `dbosSrv.stop()` shuts down ->
+        // `runtime.stop()` MUST run BEFORE `DBOS.shutdown()` and `unbindDurable`, so shutdown completes
+        // cleanly without pool-ended errors, persists `runs.status = "canceled", errorCode = "interrupted"`,
+        // and schedules a retry that server #2 completes to `ok`!
+        const d2Rtn = await makeConvRoutine("D2 Shutdown Routine", 1);
+        const regD2 = await registerFire(s1.deps, d2Rtn.id, { trigger: "webhook", key: "d2-shutdown-1" });
+        if (regD2.duplicate) throw new Error("unexpected duplicate");
+        let d2InModel!: () => void;
+        const d2EnteredModel = new Promise<void>((r) => {
+          d2InModel = r;
+        });
+        const origProviderCall = s1.deps.runtime.runFor;
+        let d2Blocked = true;
+        s1.deps.runtime.runFor = async (req) => {
+          const startedRun = await origProviderCall.call(s1.deps.runtime, req);
+          if (d2Blocked && req.trigger.clientId === `routine:${regD2.run.id}` && startedRun.ok) {
+            d2Blocked = false;
+            d2InModel();
+          }
+          return startedRun;
+        };
+        let d2Promise: Promise<Awaited<ReturnType<typeof startRoutineRun>>> | null = null;
         const ucWfId = routineWorkflowId(regUserCancel.run.id);
         const siWfId = routineWorkflowId(regShutdownInt.run.id);
-
-        await dbosSrv.stop();
-        dbosSrv = null;
+        const tfWfId = routineWorkflowId(regTermFail.run.id);
+        const ncWfId = routineWorkflowId(regNoticeCrash.run.id);
+        let d2Result: Awaited<ReturnType<typeof startRoutineRun>> | null = null;
+        try {
+          d2Promise = startRoutineRun(s1.deps, regD2.run);
+          await d2EnteredModel;
+          // Stop server #1 while `d2` is live -> MUST complete cleanly with zero pool-ended errors!
+          await dbosSrv.stop();
+          dbosSrv = null;
+          d2Result = await d2Promise;
+        } finally {
+          s1.deps.runtime.runFor = origProviderCall;
+        }
+        expect(d2Result).not.toBeNull();
+        // Make any queued retry for `d2` due immediately so server #2 executes it on boot/tick
+        await admin`
+          update routine_executions set not_before = now() - interval '1 second'
+          where routine_id = ${d2Rtn.id} and status = 'queued'
+        `;
 
         // Rewind workflows to PENDING so server #2 recovers them all via DBOS:
         await admin`
-          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${verWfId}, ${ucWfId}, ${siWfId})
-        `;
-        await admin`
-          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs
-          where workflow_uuid = ${outboxDebWfId}
-            and function_id = (
-              select max(function_id) from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${outboxDebWfId}
-            )
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${verWfId}, ${ucWfId}, ${siWfId}, ${tfWfId}, ${ncWfId})
         `;
         await admin`
           update ${admin(DURABLE_SCHEMA)}.workflow_status
           set status = 'PENDING', output = null, error = null
-          where workflow_uuid in (${verWfId}, ${zeroWfId}, ${outboxDebWfId}, ${ucWfId}, ${siWfId})
+          where workflow_uuid in (${verWfId}, ${zeroWfId}, ${ucWfId}, ${siWfId}, ${tfWfId}, ${ncWfId})
         `;
         await admin`
           update ${admin(DURABLE_SCHEMA)}.operation_outputs
@@ -1781,6 +1946,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         const s2 = dbosSrv2;
 
+        // Trigger a periodic tick (`debateDeadlines` + `drainQueues`) on server #2 to also exercise S5 + S6!
+        await debateDeadlines(s2.deps);
+        await drainQueues(s2.deps);
+
         await waitFor(async () => {
           const [vExec] = await s2.deps.db
             .select()
@@ -1804,12 +1973,32 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             .select()
             .from(routineExecutions)
             .where(eq(routineExecutions.id, regShutdownInt.run.id));
+          const [tfAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regTermFail.run.id));
+          const [ncAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regNoticeCrash.run.id));
+          const [oldVerAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regOldVer.run.id));
+          const d2Rows = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.routineId, d2Rtn.id));
           return (
             vExec?.status === "ok" &&
             zDeb?.status === "done" &&
             outboxExec?.status === "ok" &&
             ucAfter?.status === "failed" &&
-            siAfter?.status === "ok"
+            siAfter?.status === "ok" &&
+            tfAfter?.status === "failed" &&
+            ncAfter?.status === "ok" &&
+            oldVerAfter?.status === "ok" &&
+            d2Rows.some((r) => r.status === "ok")
           );
         });
         await s2.deps.runtime.settle();
@@ -1826,23 +2015,41 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .where(eq(schema.effectKeys.key, `debate:concluded:${outboxDeb.id}`));
         expect(remainingOutbox).toBeUndefined();
 
-        // User-canceled routine preserved `canceled` with ZERO new agent runs; shutdown-interrupted routine recovered!
+        // User-canceled & terminal-failed routines preserved terminal status with ZERO new agent runs;
+        // shutdown-interrupted & interrupted-with-notice routines recovered with a fresh run!
         const [ucExecAfter] = await s2.deps.db
           .select()
           .from(routineExecutions)
           .where(eq(routineExecutions.id, regUserCancel.run.id));
         expect(ucExecAfter?.reason).toBe("canceled");
         expect(ucExecAfter?.summaryKey).toBe("routines.run.canceled");
-        const ucRunsAfter = await s2.deps.db
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ucTrigger.id)),
+        ).toHaveLength(1);
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, siTrigger.id)),
+        ).toHaveLength(2);
+        const [tfExecAfter] = await s2.deps.db
           .select()
-          .from(schema.runs)
-          .where(eq(schema.runs.sourceMessageId, ucTrigger.id));
-        expect(ucRunsAfter).toHaveLength(1);
-        const siRunsAfter = await s2.deps.db
-          .select()
-          .from(schema.runs)
-          .where(eq(schema.runs.sourceMessageId, siTrigger.id));
-        expect(siRunsAfter).toHaveLength(2);
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regTermFail.run.id));
+        expect(tfExecAfter?.reason).toBe("step_limit");
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, tfTrigger.id)),
+        ).toHaveLength(1);
+        expect(
+          await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ncTrigger.id)),
+        ).toHaveLength(2);
+
+        // S6: Old-version DBOS workflow was canceled and forked onto `:f1`!
+        const [oldWfAfter] = await admin<{ status: string }[]>`
+          select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regOldVer.run.id)}
+        `;
+        const [forkedWfAfter] = await admin<{ status: string }[]>`
+          select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regOldVer.run.id, 1)}
+        `;
+        expect(oldWfAfter?.status).toBe("CANCELLED");
+        expect(forkedWfAfter?.status).toBe("SUCCESS");
 
         // Claimed v1 routine wrote a FILE (v1 target), NOT a channel message (v2 target)!
         const [vExecAfter] = await s2.deps.db

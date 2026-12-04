@@ -63,7 +63,14 @@ import { type AgentRow, agentBudgetScope, seesSpend } from "./agents";
 import { canReadChannel, channelInWorkspace, isChannelMember, readableChannelsSql } from "./channels";
 import { type ClaimOutput, claim, forget, release, settle } from "./claims";
 import type { AppDeps, CompleteResult, WorkspaceMember } from "./context";
-import { canUseDurable, durableVersion, findLatestWorkflow, getDurableDeps } from "./durable";
+import {
+  canUseDurable,
+  durableVersion,
+  findLatestWorkflow,
+  getDurableDeps,
+  isDurableStopping,
+  trackDurableWorkflow,
+} from "./durable";
 import { notFound } from "./http";
 import { type IssueViewer, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
@@ -800,19 +807,23 @@ export const debateWorkflowId = (debateId: string, fork = 0) =>
  * reaches a human turn, stalls, or closes; a later wake starts the next deterministic fork (`:f<N>`).
  */
 async function debateWorkflowFn(debateId: string): Promise<string> {
-  for (let guard = 0; guard < 500; guard++) {
-    const res = await DBOS.runStep(() => step(getDurableDeps(), debateId, { deferRoutineStart: true }), {
-      name: "debate_step",
-    });
-    // Start any `debate.concluded` routine workflows from the workflow body (never inside a step).
-    for (const execId of res.triggeredRoutineExecutions) {
-      await DBOS.startWorkflow(registerRoutineWorkflow(), {
-        workflowID: routineWorkflowId(execId),
-      })(execId);
+  return trackDurableWorkflow(async () => {
+    for (let guard = 0; guard < 500; guard++) {
+      const res = await DBOS.runStep(() => step(getDurableDeps(), debateId, { deferRoutineStart: true }), {
+        name: "debate_step",
+      });
+      // Start any `debate.concluded` routine workflows from the workflow body (never inside a step).
+      if (!isDurableStopping()) {
+        for (const execId of res.triggeredRoutineExecutions) {
+          await DBOS.startWorkflow(registerRoutineWorkflow(), {
+            workflowID: routineWorkflowId(execId),
+          })(execId);
+        }
+      }
+      if (!res.more || isDurableStopping()) return "idle";
     }
-    if (!res.more) return "idle";
-  }
-  return "limit";
+    return "limit";
+  });
 }
 
 let registeredDebateWorkflow: ((debateId: string) => Promise<string>) | null = null;
@@ -955,7 +966,12 @@ async function advanceDurable(deps: AppDeps, debateId: string) {
       const activeVersion = durableVersion();
       if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
         if (latest.applicationVersion === activeVersion) {
-          await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
+          try {
+            await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
+          } catch (err) {
+            log.warn("debate.workflow_wait_failed", { debateId, workflowID: latest.workflowID, err });
+            break;
+          }
           if (await debateNeedsAction(deps, debateId)) state.again.add(debateId);
           continue;
         }
@@ -2106,7 +2122,7 @@ export async function resumeDebates(deps: AppDeps): Promise<number> {
   return resumed;
 }
 
-/** A deadline that passed ends the debate and goes to the synthesis (the runtime's tick). */
+/** A deadline that passed ends the debate and goes to the synthesis (the runtime's tick). Also retries any pending `debate.concluded` outbox markers. */
 export async function debateDeadlines(deps: AppDeps) {
   const due = await deps.db
     .select()
@@ -2121,6 +2137,26 @@ export async function debateDeadlines(deps: AppDeps) {
     .limit(50);
   for (const row of due) {
     await stopDebate(deps, row, "deadline");
+  }
+  // Retry any `debate.concluded` outbox markers left pending by a transient failure or crash.
+  const pendingOutboxes = await deps.db
+    .select({ key: schema.effectKeys.key })
+    .from(schema.effectKeys)
+    .where(and(eq(schema.effectKeys.tool, "debate.concluded"), eq(schema.effectKeys.status, "pending")))
+    .limit(20);
+  for (const { key } of pendingOutboxes) {
+    if (!key.startsWith(CONCLUDED_OUTBOX_PREFIX)) continue;
+    const debateId = key.slice(CONCLUDED_OUTBOX_PREFIX.length);
+    if (!debateId) continue;
+    const [row] = await deps.db
+      .select({ status: debates.status })
+      .from(debates)
+      .where(eq(debates.id, debateId));
+    if (row?.status === "done") {
+      scheduleAdvance(deps, debateId);
+    } else if (!row) {
+      await deps.db.delete(schema.effectKeys).where(eq(schema.effectKeys.key, key));
+    }
   }
 }
 

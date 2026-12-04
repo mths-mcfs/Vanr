@@ -348,13 +348,13 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       if (depsRef) await revalidateInterventions(depsRef, sessionId);
     },
   });
-  // The agent runtime reads the deps when it uses them (the deps also point to it). Its stop aborts the live
-  // runs and waits for them and for the background work, with the database and the runners still up.
+  // The agent runtime reads the deps when it uses them (the deps also point to it). Its stop is pushed
+  // onto `undo` AFTER DBOS launches (below) so LIFO shutdown aborts & drains live runs BEFORE DBOS shuts
+  // down and unbinds durable deps, with the database and DBOS pool still open.
   const runtime = new AgentRuntime(() => deps, {
     providerFor: (agent) => providerFor(agent),
     tickEveryMs: opts.tickEveryMs,
   });
-  undo.push(() => runtime.stop());
   const ledger = postgresLedger(db, PRICES);
   const deps: AppDeps = {
     config: effective,
@@ -469,7 +469,9 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   //    DBOS owns recovery of its workflows and legacy recovery skips DBOS-owned rows (one recovery owner).
   undo.push(() => deps.assignmentEngine.stop());
   await deps.assignmentEngine.start();
-  // 4. Resume legacy/background services and start the periodic tick sweep.
+  // 4. Register runtime.stop() AFTER DBOS start so LIFO shutdown drains live runs before DBOS.shutdown()
+  //    and unbindDurable run, then resume legacy/background services and start the periodic tick sweep.
+  undo.push(() => runtime.stop());
   await runtime.startBackground();
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);

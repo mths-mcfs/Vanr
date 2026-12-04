@@ -339,11 +339,16 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
   // Phase 2: Drop oldest turns BEFORE pruning newly arrived unconsumed `tool_result` blocks.
   const omitted: CompactionEntry[] = [];
   if (totalTokens > budget && working.length > 1) {
-    // 2a. Find valid suffix starts: a `user` message without `tool_result` blocks, never dropping the last unit.
+    // 2a. Find valid turn-boundary suffix starts: a `user` message without `tool_result` blocks
+    //     immediately following a completed non-tool `assistant` turn (never splitting at a mid-turn
+    //     inbox steer appended right after `user(tool_result)` or another `user` message).
     const validStarts: number[] = [];
     for (let i = 1; i < working.length; i++) {
       const m = working[i]?.message;
-      if (m && m.role === "user" && !hasToolResult(m)) validStarts.push(i);
+      const prev = working[i - 1]?.message;
+      if (m && m.role === "user" && !hasToolResult(m) && prev?.role === "assistant" && !hasToolUse(prev)) {
+        validStarts.push(i);
+      }
     }
 
     let chosenStart = 0;

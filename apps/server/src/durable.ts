@@ -65,7 +65,34 @@ export async function migrateDurable(url: string): Promise<void> {
 
 let owner: DurableConfig | null = null;
 let launched = false;
+let stopping = false;
+let trackedSinceLaunch = false;
 let depsGetter: (() => AppDeps) | null = null;
+const inFlightWorkflows = new Set<Promise<unknown>>();
+
+/**
+ * Tracks an in-process DBOS workflow execution so `launchDurable().stop()` drains it before
+ * `DBOS.shutdown()` closes the system database pool.
+ */
+export function trackDurableWorkflow<T>(fn: () => Promise<T>): Promise<T> {
+  trackedSinceLaunch = true;
+  const p = fn();
+  inFlightWorkflows.add(p);
+  void p.then(
+    () => {
+      inFlightWorkflows.delete(p);
+    },
+    () => {
+      inFlightWorkflows.delete(p);
+    },
+  );
+  return p;
+}
+
+/** True while `launchDurable().stop()` is draining in-flight workflows before `DBOS.shutdown()`. */
+export function isDurableStopping(): boolean {
+  return stopping;
+}
 
 /**
  * Binds the live server's `AppDeps` getter for DBOS workflows (debates, routines). Only the server
@@ -162,12 +189,26 @@ export async function findLatestWorkflow(baseId: string): Promise<WorkflowSummar
  * to exclude DBOS-owned executions BEFORE applying `LIMIT`, preventing starvation of legacy rows.
  */
 export async function listActiveWorkflowIds(prefix: string, version: string): Promise<Set<string>> {
+  const { active } = await partitionPendingWorkflows(prefix, version);
+  return active;
+}
+
+/**
+ * Partitions all `PENDING`/`ENQUEUED` DBOS workflows matching `prefix` into:
+ * - `active`: entity IDs owned by `version` (current DBOS recovery owner),
+ * - `staleVersion`: entity IDs whose `PENDING`/`ENQUEUED` workflow belongs to a different (older)
+ *   `applicationVersion` so callers can cancel & fork them on `version` instead of treating them as legacy.
+ */
+export async function partitionPendingWorkflows(
+  prefix: string,
+  version: string,
+): Promise<{ active: Set<string>; staleVersion: Set<string> }> {
   const active = new Set<string>();
-  if (!isDurableActive()) return active;
+  const staleVersion = new Set<string>();
+  if (!isDurableActive()) return { active, staleVersion };
   const rows = await DBOS.listWorkflows({
     workflow_id_prefix: prefix,
     status: ["PENDING", "ENQUEUED"],
-    applicationVersion: version,
     loadInput: false,
     loadOutput: false,
   });
@@ -176,9 +217,15 @@ export async function listActiveWorkflowIds(prefix: string, version: string): Pr
     const rest = row.workflowID.slice(prefix.length);
     const forkIdx = rest.indexOf(":f");
     const entityId = forkIdx >= 0 ? rest.slice(0, forkIdx) : rest;
-    if (entityId) active.add(entityId);
+    if (!entityId) continue;
+    if (row.applicationVersion === version) {
+      active.add(entityId);
+    } else {
+      staleVersion.add(entityId);
+    }
   }
-  return active;
+  for (const id of active) staleVersion.delete(id);
+  return { active, staleVersion };
 }
 
 /**
@@ -202,8 +249,12 @@ export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promi
     });
     await DBOS.launch();
     launched = true;
+    stopping = false;
+    trackedSinceLaunch = false;
   } catch (err) {
     launched = false;
+    stopping = false;
+    trackedSinceLaunch = false;
     owner = null;
     throw err;
   }
@@ -212,10 +263,24 @@ export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promi
     async stop() {
       if (stopped) return;
       stopped = true;
+      stopping = true;
+      // Drain in-process workflows whose runs were aborted by `runtime.stop()` BEFORE `DBOS.shutdown()`
+      // closes the system DB pool so steps finish recording cleanly without pool-ended errors.
+      while (inFlightWorkflows.size > 0) {
+        const snapshot = [...inFlightWorkflows];
+        const done = await Promise.race([
+          Promise.allSettled(snapshot).then(() => true),
+          Bun.sleep(5_000).then(() => false),
+        ]);
+        if (!done) break;
+      }
+      const drainMs = trackedSinceLaunch ? 5_000 : undefined;
       launched = false;
       try {
-        await DBOS.shutdown();
+        await DBOS.shutdown(drainMs ? { workflowCompletionTimeoutMS: drainMs } : undefined);
       } finally {
+        stopping = false;
+        trackedSinceLaunch = false;
         owner = null;
       }
     },

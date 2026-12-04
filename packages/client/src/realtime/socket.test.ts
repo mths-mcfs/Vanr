@@ -412,4 +412,58 @@ describe("RealtimeClient resumable stream cursors", () => {
     rt.subscribe("ch_unsub");
     expect(sockets.last.sent).toEqual([{ type: "subscribe", channelId: "ch_unsub" }]);
   });
+
+  test("requester-only pre-ack live frame seq 2 is flushed BEFORE channel replay seq 3 without dropping seq 2", () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const received: AnyRealtimeEvent[] = [];
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    rt.onAny((ev) => received.push(ev));
+    rt.start();
+    sockets.last.open();
+    rt.subscribe("ch_1");
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 1 });
+
+    // Disconnect at cursor 1 and reconnect
+    sockets.last.drop();
+    clock.advance(500);
+    sockets.last.open();
+    // Requester-only live frame seq 2 arrives pre-ack -> buffered
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_1",
+      seq: 2,
+      event: {
+        type: "run.text_delta",
+        runId: "r_draft",
+        agentId: "a1",
+        channelId: "ch_1",
+        text: "draft-2",
+        seq: 0,
+      },
+    });
+    expect(received).toHaveLength(0);
+    // Server finishes auth, skips already-sent seq 2 via noteSent, and replays channel seq 3 only
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 1 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_1",
+      seq: 3,
+      replay: true,
+      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-3", seq: 0 },
+    });
+    // Both seq 2 and seq 3 MUST be emitted in strict ascending order [2, 3] and cursor ends at 3!
+    expect(rt.channelCursor("ch_1")).toBe(3);
+    expect(received.map((e) => [e.seq, (e.payload as { text?: string }).text])).toEqual([
+      [2, "draft-2"],
+      [3, "pub-3"],
+    ]);
+  });
 });

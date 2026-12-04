@@ -40,7 +40,9 @@ import {
   durableVersion,
   findLatestWorkflow,
   getDurableDeps,
-  listActiveWorkflowIds,
+  isDurableStopping,
+  partitionPendingWorkflows,
+  trackDurableWorkflow,
 } from "./durable";
 import { HttpError, notFound } from "./http";
 import { addressOrDomain } from "./integrations/mail-rules";
@@ -884,35 +886,37 @@ export const routineWorkflowId = (executionId: string, fork = 0) =>
  * happen strictly in the workflow body outside any step.
  */
 async function routineWorkflowFn(executionId: string): Promise<string> {
-  const claimed = await DBOS.runStep(() => stepClaimRoutine(getDurableDeps(), executionId), {
-    name: "routine_claim",
+  return trackDurableWorkflow(async () => {
+    const claimed = await DBOS.runStep(() => stepClaimRoutine(getDurableDeps(), executionId), {
+      name: "routine_claim",
+    });
+    if (!claimed.run) return claimed.status;
+    const outcome = await DBOS.runStep(() => stepExecuteRoutine(getDurableDeps(), executionId), {
+      name: "routine_execute",
+    });
+    if (!outcome) return "already_finished";
+    const debateId =
+      outcome.status === "ok" && typeof outcome.summaryVars?.debateId === "string"
+        ? outcome.summaryVars.debateId
+        : null;
+    if (debateId && !isDurableStopping()) {
+      // Launch the debate workflow directly from the workflow body (never inside a step) and do NOT
+      // call `handle.getResult()` without awaiting it: an unawaited `getResult()` on a child handle
+      // races `recordOperationResult` against `routineWorkflowFn` completion.
+      await DBOS.startWorkflow(registerDebateWorkflow(), {
+        workflowID: debateWorkflowId(debateId),
+      })(debateId);
+    }
+    const completed = await DBOS.runStep(() => stepCompleteRoutine(getDurableDeps(), executionId, outcome), {
+      name: "routine_complete",
+    });
+    if (completed.nextExecutionId && completed.nextWorkflowId && !isDurableStopping()) {
+      await DBOS.startWorkflow(registerRoutineWorkflow(), {
+        workflowID: completed.nextWorkflowId,
+      })(completed.nextExecutionId);
+    }
+    return completed.status;
   });
-  if (!claimed.run) return claimed.status;
-  const outcome = await DBOS.runStep(() => stepExecuteRoutine(getDurableDeps(), executionId), {
-    name: "routine_execute",
-  });
-  if (!outcome) return "already_finished";
-  const debateId =
-    outcome.status === "ok" && typeof outcome.summaryVars?.debateId === "string"
-      ? outcome.summaryVars.debateId
-      : null;
-  if (debateId) {
-    // Launch the debate workflow directly from the workflow body (never inside a step) and do NOT
-    // call `handle.getResult()` without awaiting it: an unawaited `getResult()` on a child handle
-    // races `recordOperationResult` against `routineWorkflowFn` completion.
-    await DBOS.startWorkflow(registerDebateWorkflow(), {
-      workflowID: debateWorkflowId(debateId),
-    })(debateId);
-  }
-  const completed = await DBOS.runStep(() => stepCompleteRoutine(getDurableDeps(), executionId, outcome), {
-    name: "routine_complete",
-  });
-  if (completed.nextExecutionId && completed.nextWorkflowId) {
-    await DBOS.startWorkflow(registerRoutineWorkflow(), {
-      workflowID: completed.nextWorkflowId,
-    })(completed.nextExecutionId);
-  }
-  return completed.status;
 }
 
 let registeredRoutineWorkflow: ((executionId: string) => Promise<string>) | null = null;
@@ -1493,9 +1497,34 @@ async function drainRoutine(deps: AppDeps, routineId: string): Promise<void> {
 /** The runtime's tick: queues that came due (retries and overlap) and executions the server left in the middle. */
 export async function drainQueues(deps: AppDeps): Promise<number> {
   const activeVersion = canUseDurable(deps) ? durableVersion() : null;
-  // Fetch all active DBOS-owned routine executions once so both the `running` and `pending` sweepers
-  // exclude them BEFORE `limit(50)` (50 DBOS-owned rows cannot starve legacy rows).
-  const protectedIds = activeVersion ? [...(await listActiveWorkflowIds("rtn:", activeVersion))] : [];
+  // Partition all `PENDING`/`ENQUEUED` DBOS routine workflows once:
+  // - `active` (current version) + `staleVersion` (older version) are excluded BEFORE `limit(50)`
+  //   so legacy sweepers never starve and never misclassify older-version DBOS executions as legacy.
+  // - `staleVersion` executions are routed through `startRoutineRun`, which cancels the older-version
+  //   workflow and forks it onto `activeVersion`.
+  const partitioned = activeVersion
+    ? await partitionPendingWorkflows("rtn:", activeVersion)
+    : { active: new Set<string>(), staleVersion: new Set<string>() };
+  if (partitioned.staleVersion.size > 0) {
+    const staleIds = [...partitioned.staleVersion];
+    const staleRows = await deps.db
+      .select()
+      .from(routineExecutions)
+      .where(inArray(routineExecutions.id, staleIds));
+    const byId = new Map(staleRows.map((r) => [r.id, r]));
+    for (const id of staleIds) {
+      const row = byId.get(id);
+      if (row && (row.status === "pending" || row.status === "queued" || row.status === "running")) {
+        deps.runtime.track(startRoutineRun(deps, row), "routine.version_fork");
+      } else {
+        const latest = await findLatestWorkflow(routineWorkflowId(id));
+        if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
+          await DBOS.cancelWorkflow(latest.workflowID).catch(() => {});
+        }
+      }
+    }
+  }
+  const protectedIds = [...new Set([...partitioned.active, ...partitioned.staleVersion])];
   await recoverInterrupted(deps, protectedIds);
   // Recorded and never begun: the process fell between recording and running. The row holds the key (the
   // redelivery comes back `duplicate`), so it is the one that runs; `own` decides who takes it.
@@ -1607,13 +1636,19 @@ async function execute(
   const stamp = deps.now().toISOString().slice(0, 16).replace("T", " ");
   // A hard cap: the spend counts for the whole chain (the retries share the same cap).
   const root = run.retryOf ?? run.id;
+  const fullTimeoutMs =
+    run.deadlineAt && run.startedAt
+      ? run.deadlineAt.getTime() - run.startedAt.getTime()
+      : policy.maxMinutes * 60_000;
+  const remainingTimeoutMs = (): number => {
+    if (!run.deadlineAt) return fullTimeoutMs;
+    const remaining = run.deadlineAt.getTime() - deps.now().getTime();
+    return Math.min(fullTimeoutMs, remaining);
+  };
   const limits: RunLimits = {
     scopes: [{ kind: "routine_run", id: root, limitUsd: policy.maxCostUsd, period: "total" }],
     maxTurns: policy.maxSteps,
-    timeoutMs:
-      run.deadlineAt && run.startedAt
-        ? run.deadlineAt.getTime() - run.startedAt.getTime()
-        : policy.maxMinutes * 60_000,
+    timeoutMs: fullTimeoutMs,
     effectKey: `rrun:${root}`,
   };
   // A test run: a write becomes "would do"; review mode: every write asks a person.
@@ -1678,6 +1713,11 @@ async function execute(
         .catch(() => {});
     };
     try {
+      const fileTimeoutMs = remainingTimeoutMs();
+      if (fileTimeoutMs <= 0) {
+        await releaseFileClaim();
+        return fail("routines.run.time_limit", "The routine reached its time limit", "time_limit");
+      }
       const result = await deps.runtime.complete({
         agent,
         initiatedBy: row.createdBy,
@@ -1688,7 +1728,7 @@ async function execute(
         system: fileRoutineSystem(agent),
         prompt,
         scopes: limits.scopes,
-        timeoutMs: limits.timeoutMs,
+        timeoutMs: fileTimeoutMs,
       });
       if (!result.ok) {
         await releaseFileClaim();
@@ -1885,32 +1925,32 @@ async function execute(
   // A test's thread exists from its opener on: the run history links to it even when the agent stays silent.
   if (test) await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
   // Crash recovery check:
-  // - If the prior run was explicitly canceled (user stop or archived agent, NOT shutdown interruption),
-  //   preserve that terminal cancellation instead of restarting the agent.
-  // - If the prior run completed (or posted a non-canceled reply before a crash/shutdown interruption),
-  //   reuse its outcome without starting a duplicate agent run.
-  // - If the prior run was interrupted by crash/shutdown without replying, proceed to start a fresh run
-  //   with the same `limits.effectKey` so committed tool side effects remain idempotent.
+  // - If the prior run ended in a terminal failure or user/archived cancellation (`errorCode !== "interrupted"`),
+  //   preserve that terminal outcome (using the same mapping as the uninterrupted path) without calling `runFor` again.
+  // - If the prior run completed (`status === "done"`), reuse its reply (or silent outcome) without re-running.
+  // - Only if the prior run was interrupted by crash/shutdown (`errorCode === "interrupted"`) do we fall through
+  //   to start a fresh run (never treating a pre-crash failure notice posted under an interrupted run as `ok`).
   const [priorRun] = await db
     .select()
     .from(runs)
     .where(and(eq(runs.sourceMessageId, trigger.id), eq(runs.agentId, agent.id)))
     .orderBy(desc(runs.createdAt), desc(runs.id))
     .limit(1);
-  if (priorRun?.status === "canceled" && priorRun.errorCode !== "interrupted") {
+  if (
+    priorRun &&
+    (priorRun.status === "failed" || priorRun.status === "canceled") &&
+    priorRun.errorCode !== "interrupted"
+  ) {
+    const code = priorRun.errorCode ?? "";
+    const reason = LIMIT_REASONS[code] ?? (priorRun.status === "canceled" ? "canceled" : "model");
     return {
-      ...fail("routines.run.canceled", priorRun.error ?? "The agent failed", "canceled"),
+      ...fail(`routines.run.${reason}`, priorRun.error ?? "The agent failed", reason),
       ...session,
       runId: priorRun.id,
       ...(test ? { wouldDo } : {}),
     };
   }
-  if (
-    priorRun &&
-    (priorRun.status === "done" ||
-      ((priorRun.status === "failed" || priorRun.status === "canceled") &&
-        priorRun.errorCode === "interrupted"))
-  ) {
+  if (priorRun?.status === "done") {
     const [priorReply] = await db
       .select({ id: messages.id, body: messages.body, meta: messages.meta })
       .from(messages)
@@ -1919,31 +1959,37 @@ async function execute(
       .limit(1);
     const completedReply =
       priorReply && !(priorReply.meta as { canceled?: boolean } | null)?.canceled ? priorReply : null;
-    if (priorRun.status === "done" || completedReply) {
-      const withRun = { ...session, runId: priorRun.id };
-      const simulated = test ? { wouldDo } : {};
-      if (!completedReply) {
-        return {
-          status: "silent",
-          summary: null,
-          summaryKey: "routines.run.silent",
-          ...withRun,
-          ...simulated,
-        };
-      }
-      if (test && room.id !== channel.id) {
-        wouldDo.push({ tool: "reply", title: `Reply in #${channel.name}`, effect: "K1", decision: "allow" });
-      }
+    const withRun = { ...session, runId: priorRun.id };
+    const simulated = test ? { wouldDo } : {};
+    if (!completedReply) {
       return {
-        status: "ok",
-        summary: completedReply.body.slice(0, 200),
-        summaryKey: null,
+        status: "silent",
+        summary: null,
+        summaryKey: "routines.run.silent",
         ...withRun,
-        messageId: completedReply.id,
         ...simulated,
       };
     }
+    if (test && room.id !== channel.id) {
+      wouldDo.push({ tool: "reply", title: `Reply in #${channel.name}`, effect: "K1", decision: "allow" });
+    }
+    return {
+      status: "ok",
+      summary: completedReply.body.slice(0, 200),
+      summaryKey: null,
+      ...withRun,
+      messageId: completedReply.id,
+      ...simulated,
+    };
   }
+  const runTimeoutMs = remainingTimeoutMs();
+  if (runTimeoutMs <= 0) {
+    return {
+      ...fail("routines.run.time_limit", "The routine reached its time limit", "time_limit"),
+      ...session,
+    };
+  }
+  limits.timeoutMs = runTimeoutMs;
   const started = await deps.runtime.runFor({
     agent,
     channel: room,
@@ -1982,7 +2028,10 @@ async function execute(
     .limit(1);
   if (agentRun?.status === "failed" || agentRun?.status === "canceled") {
     const code = agentRun.errorCode ?? "";
-    const reason = LIMIT_REASONS[code] ?? (agentRun.status === "canceled" ? "canceled" : "model");
+    const reason =
+      code === "interrupted"
+        ? "interrupted"
+        : (LIMIT_REASONS[code] ?? (agentRun.status === "canceled" ? "canceled" : "model"));
     return {
       ...fail(`routines.run.${reason}`, agentRun.error ?? "The agent failed", reason),
       ...withRun,

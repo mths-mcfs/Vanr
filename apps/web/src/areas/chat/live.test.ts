@@ -577,4 +577,31 @@ describe("whoever opens the conversation mid-run", () => {
     expect(store.runs.map((r) => [r.runId, r.text, r.lastSeq])).toEqual([["run_same", "AB", 1]]);
     rt.stop();
   });
+
+  test("reconcile with resync: true preserves newer WS tool step that arrived while HTTP read was in flight", () => {
+    // Run starts before readAt=1000, gets resync reset, then receives a fresh WS tool step at t=1500
+    let runs = play([{ type: "run.text_delta", seq: 0, text: "old" }], [], 900);
+    runs = resetStreamForResync(runs);
+    runs = applyRunEvent(
+      runs,
+      { runId: "run_1", agentId: "agt_scout" },
+      { type: "run.tool_call", toolUseId: "tu_live", tool: "search", detail: "fresh query" },
+      1500,
+    );
+    runs = applyRunEvent(
+      runs,
+      { runId: "run_1", agentId: "agt_scout" },
+      { type: "run.text_delta", seq: 0, text: "live-after-resync" },
+      1501,
+    );
+    // Older HTTP snapshot read at t=1000 arrives late (only knows about older `activities`, not `tu_live`)
+    const merged = reconcile(runs, [row({ runId: "run_1", activities, plan })], 1000, new Set(), {
+      resync: true,
+    });
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.steps.map((s) => s.key)).toEqual(["tu_live"]);
+    expect(merged[0]?.text).toBe("live-after-resync");
+    expect(merged[0]?.lastSeq).toBe(0);
+    expect(merged[0]?.lastEventAt).toBe(1501);
+  });
 });
