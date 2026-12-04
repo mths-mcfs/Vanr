@@ -647,6 +647,47 @@ describe("connecting calendars", () => {
     expect(dialog.getByRole("textbox", { name: "iCal address" })).toBeDefined();
   });
 
+  test("CalDAV password clears immediately while in-flight and never lingers in the mutation cache", async () => {
+    const secret = "caldav-never-cache-me-9f8e7d";
+    const server = newServer();
+    server.work.googleConfigured = false;
+    const held = server.hold("addOutsideCalendar");
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+
+    await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Nextcloud");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "CalDAV address" }),
+      "https://cloud.example/remote.php/dav/",
+    );
+    await app.user.type(dialog.getByRole("textbox", { name: "Username" }), "ana");
+    const passField = dialog.getByLabelText("Password") as HTMLInputElement;
+    await app.user.type(passField, secret);
+
+    await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
+    // Password input is cleared immediately before the delayed network request settles,
+    // and the mutation cache does not retain the plaintext password even while pending.
+    expect(passField.value).toBe("");
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    held.release();
+    expect(await screen.findByText("“Nextcloud” added")).toBeDefined();
+    expect(server.calls.find((each) => each.method === "addOutsideCalendar")?.params.password).toBe(secret);
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    await app.user.click(dialog.getByRole("radio", { name: "iCal (.ics)" }));
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+
+    await app.user.click(dialog.getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Connect calendars" }) === null).toBe(true),
+    );
+    expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
+  });
+
   test("Google, connected, syncs and says it checks every 15 minutes without a public address", async () => {
     const server = newServer();
     server.work.googleBy.set("workspace_birchwood|usr_ana", {

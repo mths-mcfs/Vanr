@@ -376,6 +376,18 @@ END:VCALENDAR</cal:calendar-data>
           if (u.pathname === "/dav/pct/") return ms(homeRow("/dav/jo%c3%a3o/"));
           if (/^\/dav\/jo%c3%a3o\/$/i.test(u.pathname))
             return ms(`${colRow("/dav/jo%C3%A3o/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-tilde/") return ms(homeRow("/dav/%7Ealice/"));
+          if (/^\/dav\/(%7e|~)alice\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/~alice/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-alpha/") return ms(homeRow("/dav/%61lice/"));
+          if (/^\/dav\/(%61|a)lice\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/alice/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-slash-ok/") return ms(homeRow("/dav/team%2Fops/"));
+          if (/^\/dav\/team%2fops\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/team%2fops/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-slash-bad/") return ms(homeRow("/dav/team%2Fbad/"));
+          if (/^\/dav\/team%2fbad\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/team/bad/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
         }
         if (/^\/dav\/jo%c3%a3o\/cal\/$/i.test(u.pathname) && req.method === "REPORT") {
           return new Response(
@@ -1538,9 +1550,18 @@ END:VCALENDAR</c:calendar-data>
     });
     expect(trapRequests).toEqual([]);
 
-    // RFC 3986 §6.2.2.1: lowercase percent-escapes in calendar-home-set match uppercase self-row in Depth-1 PROPFIND.
-    expect(await fetchDav("/dav/pct/")).toEqual([
+    // RFC 3986 §6.2.2.1 & §6.2.2.2: percent-escape hex case and unreserved chars normalize to match self-rows,
+    // while reserved `%2F` is uppercased without being decoded to `/`.
+    const pctExpected = [
       { start: new Date("2026-11-05T12:00:00.000Z"), end: new Date("2026-11-05T13:00:00.000Z") },
-    ]);
+    ];
+    expect(await fetchDav("/dav/pct/")).toEqual(pctExpected);
+    expect(await fetchDav("/dav/pct-tilde/")).toEqual(pctExpected);
+    expect(await fetchDav("/dav/pct-alpha/")).toEqual(pctExpected);
+    expect(await fetchDav("/dav/pct-slash-ok/")).toEqual(pctExpected);
+    await expect(fetchDav("/dav/pct-slash-bad/")).rejects.toMatchObject({
+      status: 502,
+      code: "calendar.outside_incomplete",
+    });
   });
 });

@@ -293,6 +293,10 @@ describe("smart Markdown and code chunking", () => {
       return false;
     };
 
+    expect(chunkText([{ text: "😀" }], 1).map((c) => c.text)).toEqual(["😀"]);
+    expect(chunkText([{ text: "a😀b" }], 1).map((c) => c.text)).toEqual(["a", "😀", "b"]);
+    expect(chunkText([{ text: "abc" }], 1).map((c) => c.text)).toEqual(["a", "b", "c"]);
+
     const emojiHeading = `# ${"😀".repeat(20)}`;
     const emojiProse = `a${"🚀".repeat(30)}`;
     const emojiCode = `\`\`\`\n${"a"}${"🎉".repeat(30)}\n\`\`\``;
@@ -303,7 +307,9 @@ describe("smart Markdown and code chunking", () => {
         expect(chunks.length).toBeGreaterThan(0);
         for (const c of chunks) {
           expect(hasLoneSurrogate(c.text)).toBe(false);
-          if (cap >= 2) expect(c.text.length).toBeLessThanOrEqual(cap);
+          expect(c.text.length <= cap || (cap === 1 && c.text.length === 2 && [...c.text].length === 1)).toBe(
+            true,
+          );
         }
       }
     }

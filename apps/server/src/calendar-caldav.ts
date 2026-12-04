@@ -271,14 +271,21 @@ function isOrdinaryCollection(resourcetype: unknown): boolean {
   );
 }
 
+function normalizePercentEncoding(value: string): string {
+  return value.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => {
+    const ch = String.fromCharCode(Number.parseInt(hex, 16));
+    return /^[A-Za-z0-9\-._~]$/.test(ch) ? ch : `%${hex.toUpperCase()}`;
+  });
+}
+
 function collectionKey(url: URL): string {
   const normalized = new URL(url.toString());
   normalized.hash = "";
   if (normalized.pathname.length > 1 && normalized.pathname.endsWith("/")) {
     normalized.pathname = normalized.pathname.slice(0, -1);
   }
-  normalized.pathname = normalized.pathname.replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase());
-  normalized.search = normalized.search.replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase());
+  normalized.pathname = normalizePercentEncoding(normalized.pathname);
+  normalized.search = normalizePercentEncoding(normalized.search);
   return normalized.toString();
 }
 

@@ -575,9 +575,14 @@ function splitCodeBlock(
 }
 
 /**
- * Splits into chunks of up to `max` characters, preserving Markdown heading breadcrumbs on splits,
+ * Splits into chunks of up to `max` UTF-16 code units, preserving Markdown heading breadcrumbs on splits,
  * keeping fenced code blocks intact whenever they fit under `max`, and breaking oversized code blocks
  * on function/class or blank-line boundaries. Every page becomes at least one chunk of its own.
+ *
+ * UTF-16 surrogate pairs are never split across chunks: every chunk has length `<= max` (for `max >= 1`),
+ * except when `max === 1` and a single non-BMP character (2 UTF-16 code units) cannot fit in 1 code unit,
+ * in which case that single code point is emitted intact (length 2) rather than emitting a lone surrogate
+ * or dropping text.
  */
 export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPart[] {
   const cap = Math.max(1, Math.floor(Number.isFinite(max) ? max : CHUNK_CHARS));

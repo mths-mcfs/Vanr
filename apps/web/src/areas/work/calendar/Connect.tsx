@@ -1,11 +1,12 @@
 // Connecting calendars, for the person who opens it: the address that shows this calendar in another app
 // (shown once, when made), the other calendars whose busy times come in (never their titles), and Google
 // Calendar both ways. Google only shows when the server has it set up.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { OutsideCalendar } from "@vanr/contract";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import type { OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
 import { Button, Dialog, DialogContent, Field, Input, Radio, RadioGroup } from "@vanr/ui";
 import { RefreshCw, Trash2 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../issues/shared.tsx";
@@ -119,19 +120,35 @@ function Feed({ workspaceId }: { workspaceId: string }) {
 function Outside({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("work");
   const outcome = useOutcome();
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
   const list = useApiQuery("listOutsideCalendars", { workspaceId });
   const [kind, setKind] = useState<"ics" | "caldav">("ics");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const invalidates = () => [
-    { method: "listOutsideCalendars" as const, args: { workspaceId } },
-    { method: "getCalendar" as const, args: { workspaceId } },
-  ];
-  const add = useApiMutation("addOutsideCalendar", {
-    invalidates,
-    onSuccess: (added) => {
+  // Keep CalDAV password out of TanStack Query mutation variables so it is never retained in mutationCache.
+  const pendingPassword = useRef<string | undefined>(undefined);
+  const add = useMutation({
+    gcTime: 0,
+    mutationFn: (input: { workspaceId: string; body: Omit<OutsideCalendarInput, "password"> }) => {
+      const secret = pendingPassword.current;
+      pendingPassword.current = undefined;
+      return client.call("addOutsideCalendar", {
+        workspaceId: input.workspaceId,
+        body: secret !== undefined ? { ...input.body, password: secret } : input.body,
+      });
+    },
+    onSuccess: async (added) => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: prefixKey(client, { method: "listOutsideCalendars", args: { workspaceId } }),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: prefixKey(client, { method: "getCalendar", args: { workspaceId } }),
+        }),
+      ]);
       setName("");
       setUrl("");
       setUsername("");
@@ -139,7 +156,19 @@ function Outside({ workspaceId }: { workspaceId: string }) {
       outcome.done(t("outside.added", { name: added.name }));
     },
     onError: (error) => outcome.failed(error),
+    onSettled: () => {
+      pendingPassword.current = undefined;
+      add.reset();
+    },
   });
+  const resetMutation = useRef(add.reset);
+  resetMutation.current = add.reset;
+  useEffect(() => {
+    return () => {
+      pendingPassword.current = undefined;
+      resetMutation.current();
+    };
+  }, []);
   const missingUsername = kind === "caldav" && password !== "" && username.trim() === "";
   const changeKind = (value: string) => {
     const next = value === "caldav" ? "caldav" : "ics";
@@ -147,6 +176,8 @@ function Outside({ workspaceId }: { workspaceId: string }) {
     if (next === "ics") {
       setUsername("");
       setPassword("");
+      pendingPassword.current = undefined;
+      add.reset();
     }
   };
   const reset = () => {
@@ -155,11 +186,16 @@ function Outside({ workspaceId }: { workspaceId: string }) {
     setUrl("");
     setUsername("");
     setPassword("");
+    pendingPassword.current = undefined;
+    add.reset();
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (name.trim() === "" || url.trim() === "" || missingUsername) return;
+    if (add.isPending || name.trim() === "" || url.trim() === "" || missingUsername) return;
     const trimmedUser = username.trim();
+    const secret = kind === "caldav" && password !== "" ? password : undefined;
+    setPassword("");
+    pendingPassword.current = secret;
     const body =
       kind === "caldav"
         ? {
@@ -167,7 +203,6 @@ function Outside({ workspaceId }: { workspaceId: string }) {
             name: name.trim(),
             url: url.trim(),
             ...(trimmedUser !== "" ? { username: trimmedUser } : {}),
-            ...(password !== "" ? { password } : {}),
           }
         : { name: name.trim(), url: url.trim() };
     add.mutate({ workspaceId, body });
