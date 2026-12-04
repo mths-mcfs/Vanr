@@ -277,6 +277,7 @@ export async function viewerWikiEdges(
         with readable_pages as (
           select ${knowledgePages.id} as id,
             ${knowledgePages.slug} as slug,
+            coalesce(lower(${knowledgePages.folder}), '') as folder_l,
             lower(${knowledgePages.title}) as title_l,
             ${knowledgePages.aliases} as aliases
           from ${knowledgePages}
@@ -287,6 +288,13 @@ export async function viewerWikiEdges(
         select pl.source_id, pl.ordinal, pl.target_id, pl.target_text
         from ${pageLinks} pl
         join readable_pages src on src.id = pl.source_id
+        cross join lateral (
+          select case
+            when right(lower(pl.target_text), 3) = '.md'
+              then lower(btrim(left(pl.target_text, length(pl.target_text) - 3)))
+            else lower(btrim(pl.target_text))
+          end as norm_t
+        ) nt
         where pl.workspace_id = ${viewer.workspaceId}
           and pl.target_id is not null
           and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
@@ -295,11 +303,19 @@ export async function viewerWikiEdges(
             where cand.id <> pl.source_id
               and (
                 cand.slug = pl.target_slug
-                or cand.title_l = lower(trim(pl.target_text))
-                or exists (
-                  select 1 from jsonb_array_elements_text(cand.aliases) a
-                  where lower(a) = lower(trim(pl.target_text))
-                )
+                or (nt.norm_t <> '' and (
+                  cand.slug = nt.norm_t
+                  or cand.title_l = nt.norm_t
+                  or (cand.folder_l <> '' and (cand.folder_l || '/' || cand.title_l) = nt.norm_t)
+                  or exists (
+                    select 1 from jsonb_array_elements_text(cand.aliases) a
+                    where lower(a) = nt.norm_t
+                  )
+                  or (cand.folder_l <> '' and exists (
+                    select 1 from jsonb_array_elements_text(cand.aliases) a
+                    where (cand.folder_l || '/' || lower(a)) = nt.norm_t
+                  ))
+                ))
               )
           )
           ${cursorSql}

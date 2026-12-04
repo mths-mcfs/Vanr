@@ -176,6 +176,8 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         id?: string;
         slug: string;
         title: string;
+        folder?: string;
+        aliases?: string[];
         body: string;
         access?: { kind: "private"; principals: string[] } | null;
         deletedAt?: Date | null;
@@ -186,6 +188,8 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           workspaceId,
           slug: opts.slug,
           title: opts.title,
+          folder: opts.folder ?? "",
+          aliases: opts.aliases ?? [],
           body: opts.body,
           access: opts.access ?? null,
           deletedAt: opts.deletedAt ?? null,
@@ -205,8 +209,8 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         body: "See [[Guide Alpha]] for background.",
       });
 
-      const searchScores = async (who: Person) => {
-        const res = await who.browser.fetch(`${W(workspaceId)}/search?q=zephyr`);
+      const searchScores = async (who: Person, q = "zephyr") => {
+        const res = await who.browser.fetch(`${W(workspaceId)}/search?q=${q}`);
         expect(res.status).toBe(200);
         const data = (await body(res)) as { hits: { sourceId: string; score: number }[] };
         return new Map(data.hits.map((h) => [h.sourceId, h.score]));
@@ -321,6 +325,32 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowCId });
       expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowDId });
       expect(caioShadow.some((e) => e.to === deletedTargetId)).toBe(false);
+
+      // S11: shadow SQL pre-filter strips `.md` and matches folder-qualified titles/aliases.
+      const anaOnly = { kind: "private" as const, principals: [`user:${ana.user.id}`] };
+      const secDep = await savePage({ slug: "sec-dep", title: "Ops/Deploy", body: "x", access: anaOnly });
+      const secRel = await savePage({ slug: "sec-rel", title: "Ops/Release", body: "x", access: anaOnly });
+      const opsDep = await savePage({ slug: "ops-dep", folder: "Ops", title: "Deploy", body: "cobalts11" });
+      const opsRel = await savePage({
+        slug: "ops-rel",
+        folder: "Ops",
+        title: "Log",
+        aliases: ["Release"],
+        body: "cobalts11",
+      });
+      await savePage({ slug: "ops-base", title: "Base", body: "cobalts11" });
+      const opsSrc = await savePage({
+        slug: "ops-src",
+        title: "Idx",
+        body: "[[Ops/Deploy.md]] [[Ops/Release.md]]",
+      });
+      const caioOps = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id });
+      expect(caioOps).toContainEqual({ from: opsSrc, to: opsDep });
+      expect(caioOps).toContainEqual({ from: opsSrc, to: opsRel });
+      expect(caioOps.some((e) => e.to === secDep || e.to === secRel)).toBe(false);
+      const s11 = await searchScores(caio, "cobalts11");
+      expect(s11.get("ops-dep") as number).toBeGreaterThan(s11.get("ops-base") as number);
+      expect(s11.get("ops-rel") as number).toBeGreaterThan(s11.get("ops-base") as number);
 
       // S7: live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
       const longWikiBody = [
