@@ -394,4 +394,11 @@ export default {
   "mute.off": "Deixar {agent} seguir aqui",
   "mute.onDone": "{agent} só responde aqui quando mencionado.",
   "mute.offDone": "{agent} volta a seguir nesta thread.",
+  "code.copy": "Copiar",
+  "code.copied": "Copiado",
+  "code.copyFailed": "Não deu para copiar",
+  "code.copyLabel": "Copiar código",
+  "code.copiedLabel": "Código copiado",
+  "code.plain": "Texto simples",
+  "code.diff": "Diff",
 } satisfies TranslationOf<typeof en>;
