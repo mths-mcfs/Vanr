@@ -191,9 +191,11 @@ export interface ToolContext {
   knownSecrets?: () => readonly string[];
   /**
    * Optional redactor provided in `pureRead` mode so tools that truncate output internally
-   * (`short()` / cell clipping) redact known secrets BEFORE truncating.
+   * (`short()` / cell clipping / search snippets) redact known secrets BEFORE truncating.
    */
   redact?: (text: string) => string;
+  /** Optional override for `PURE_READ_RECOMPUTE_MAX_ROWS` in `query_base` (defaults to 2,000). */
+  pureReadRecomputeMaxRows?: number;
   /**
    * A piece of the running command's raw output (the live terminal), in order: it becomes `run.tool_terminal`,
    * and the transcript is kept on the result's step.
@@ -687,6 +689,8 @@ const search = define({
       filters,
       limit: input.limit,
       withText: true,
+      ...(ctx.pureRead ? { lexicalOnly: true } : {}),
+      ...(ctx.redact ? { redact: ctx.redact } : {}),
     });
     if (!hits.length) return "No results.";
     const lines = hits.map((h, i) => {
@@ -1547,6 +1551,9 @@ export async function runToolNoWait(
   } catch (caught) {
     ctx.risk.record(call);
     for (const r of plan.reads) ctx.risk.raise(r);
+    if (callCtx.signal.aborted && caught instanceof Error && caught.name === "AbortError") {
+      return { ok: false, code: "cancelled", message: "the run was stopped" };
+    }
     const err =
       caught instanceof HttpError && caught.code === "agent.archived"
         ? new ToolInputError("Not done: this agent was archived.")

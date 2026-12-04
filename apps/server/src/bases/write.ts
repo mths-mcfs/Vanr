@@ -505,13 +505,22 @@ type CalcRow = {
   editedBy: ActorRef;
 };
 
+const IN_MEMORY_ABORT_BATCH = 50;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
 /** A row's rollups and formulas, with the linked rows already loaded (`loadLinked`): the linked values first. */
 function computeRow(
   table: TableRow,
   row: CalcRow,
-  ctx: { now: number; names: Names; linked: Linked },
+  ctx: { now: number; names: Names; linked: Linked; plan?: ReturnType<typeof planFormulas> },
 ): Record<string, unknown> {
-  const plan = planFormulas(table.defs);
+  const plan = ctx.plan ?? planFormulas(table.defs);
   const links = linkedValues(table.defs, row.props, ctx.linked, ctx.names);
   if (!plan.order.length && !plan.errors.size) return links.computed;
   const formulas = evaluateRow(
@@ -533,18 +542,27 @@ function computeRow(
 }
 
 /** Computes rollups and formulas for `rows` in memory without writing to the database. */
-export async function computeRowsInMemory(
+export async function computeRowsInMemory<R extends CalcRow & { computed: Record<string, unknown> }>(
   db: Db,
   table: TableRow,
-  rows: readonly RowRow[],
-  ctx: { now: number; names: Names },
-): Promise<RowRow[]> {
+  rows: readonly R[],
+  ctx: { now: number; names: Names; signal?: AbortSignal },
+): Promise<R[]> {
   if (!rows.length) return [];
-  const linked = await loadLinked(db, table, rows);
-  return rows.map((row) => ({
-    ...row,
-    computed: computeRow(table, row, { now: ctx.now, names: ctx.names, linked }),
-  }));
+  throwIfAborted(ctx.signal);
+  const linked = await loadLinked(db, table, rows, ctx.signal);
+  throwIfAborted(ctx.signal);
+  const plan = planFormulas(table.defs);
+  const out: R[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (i % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    const row = rows[i] as R;
+    out.push({
+      ...row,
+      computed: computeRow(table, row, { now: ctx.now, names: ctx.names, linked, plan }),
+    });
+  }
+  return out;
 }
 
 /**

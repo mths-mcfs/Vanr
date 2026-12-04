@@ -293,7 +293,9 @@ function sortExprs(def: PropDef): SQL[] {
         ? [sql`array_position(array[${list(def.options.map((o) => o.id))}]::text[], ${cell} ->> 0)`]
         : [sql`${cell} ->> 0`];
     case "person":
-      return [sql`${cell} -> 0 ->> 'id'`];
+      return [
+        sql`(case when jsonb_typeof(${cell}) = 'array' then ${cell} -> 0 ->> 'id' else ${cell} ->> 'id' end)`,
+      ];
     case "date":
       // by the instant, not the text: two offsets don't sort by how they were written
       return [instantOf(sql`(${cell} ->> 'start')`), sql`${cell} ->> 'start'`];
@@ -342,7 +344,7 @@ function groupKey(def: PropDef): SQL {
     case "checkbox":
       return sql`(case when ${cell} = 'true'::jsonb then 'true' else 'false' end)`;
     case "person":
-      return sql`(${cell} -> 0 ->> 'type') || ':' || (${cell} -> 0 ->> 'id')`;
+      return sql`(case when jsonb_typeof(${cell}) = 'array' then (${cell} -> 0 ->> 'type') || ':' || (${cell} -> 0 ->> 'id') else (${cell} ->> 'type') || ':' || (${cell} ->> 'id') end)`;
     case "date":
       return dayOf(def);
     case "number":
@@ -471,7 +473,24 @@ export async function queryRows(db: Db, table: TableRow, q: RowQuery, ctx: Query
   };
 }
 
-function toRowView(row: RowRow): RowView {
+export type InMemoryRow = Omit<RowRow, "body">;
+
+export interface InMemoryRowPage<R extends InMemoryRow = InMemoryRow> {
+  rows: R[];
+  total: number;
+  nextCursor: string | null;
+}
+
+const IN_MEMORY_ABORT_BATCH = 50;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
+function toRowView(row: InMemoryRow): RowView {
   return {
     props: row.props,
     computed: row.computed,
@@ -485,7 +504,7 @@ function toRowView(row: RowRow): RowView {
 type SortKey = string | number | boolean | null;
 
 /** In-memory equivalent of `sortExprs`, matching SQL's type handling and `nulls last` ordering. */
-function sortKeyOf(def: PropDef, row: RowRow, view: RowView): SortKey[] {
+function sortKeyOf(def: PropDef, row: InMemoryRow, view: RowView): SortKey[] {
   const cell = cellOf(def, view);
   switch (def.type) {
     case "created_time":
@@ -567,12 +586,13 @@ function compareSortKeys(a: SortKey, b: SortKey, dir: "asc" | "desc"): number {
  * formulas are recomputed in memory without mutating persisted `db_tables`/`db_rows`).
  * Applies the exact same filter oracle (`rowMatches`), sort semantics, total count, and cursor pagination.
  */
-export function queryRowsInMemory(
+export function queryRowsInMemory<R extends InMemoryRow>(
   table: TableRow,
-  rows: readonly RowRow[],
+  rows: readonly R[],
   q: Omit<RowQuery, "groupBy">,
-  ctx: QueryCtx,
-): RowPage {
+  ctx: QueryCtx & { signal?: AbortSignal },
+): InMemoryRowPage<R> {
+  throwIfAborted(ctx.signal);
   const defs = table.defs;
   validateFilter(q.filter, defs);
   validateFilter(q.within, defs);
@@ -583,8 +603,10 @@ export function queryRowsInMemory(
   if (!Number.isSafeInteger(offset) || offset < 0) throw bad("base.bad_cursor", "Invalid cursor");
 
   const searchFolded = q.search?.trim() ? foldCase(q.search.trim()) : null;
-  const matched: { row: RowRow; view: RowView }[] = [];
-  for (const row of rows) {
+  const matched: { row: R; view: RowView }[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (i % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    const row = rows[i] as R;
     if (searchFolded !== null) {
       const title = row.props[table.titlePropId];
       if (typeof title !== "string" || !foldCase(title).includes(searchFolded)) continue;
@@ -599,11 +621,19 @@ export function queryRowsInMemory(
     def: defs.find((d) => d.id === s.prop) as PropDef,
     dir: s.dir,
   }));
-  const keyed = matched.map((item) => ({
-    row: item.row,
-    keys: sortDefs.map(({ def }) => sortKeyOf(def, item.row, item.view)),
-  }));
+  const keyed: { row: R; keys: SortKey[][] }[] = [];
+  for (let i = 0; i < matched.length; i++) {
+    if (i % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    const item = matched[i] as { row: R; view: RowView };
+    keyed.push({
+      row: item.row,
+      keys: sortDefs.map(({ def }) => sortKeyOf(def, item.row, item.view)),
+    });
+  }
+  throwIfAborted(ctx.signal);
+  let comparisons = 0;
   keyed.sort((a, b) => {
+    if (comparisons++ % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
     for (let i = 0; i < sortDefs.length; i++) {
       const dir = sortDefs[i]?.dir ?? "asc";
       const ka = a.keys[i] ?? [];

@@ -17,6 +17,12 @@ import {
   errorMessage,
   type LogLevel,
   MAX_CODE_CHARS,
+  MAX_ERROR_CHARS,
+  MAX_ERROR_NAME_CHARS,
+  MAX_WIRE_ERROR_CHARS,
+  MAX_WIRE_ERROR_NAME_CHARS,
+  maxWireLogLineChars,
+  OMITTED_LOG_SENTINEL,
   type ParentMessage,
   type SandboxLimits,
   type SandboxOutcome,
@@ -108,6 +114,8 @@ export interface QuickJsSandboxOptions {
   readonly childEntry?: string;
   /** Override QuickJS WASM artifact path (for missing-artifact tests). */
   readonly wasmPath?: string;
+  /** Override QuickJS WASM path resolver (called lazily inside `run()`, for tests). */
+  readonly resolveWasmPath?: () => string;
   /** Optional concurrency admission limiter. */
   readonly admission?: CodeRunAdmission;
   /** Called with the pid of each child process (tests use it to check the child is gone). */
@@ -120,6 +128,8 @@ export interface SandboxRunOptions {
   readonly memoryBytes?: number;
   readonly signal: AbortSignal;
   readonly tools?: readonly ToolSummary[];
+  /** Optional redactor run on console logs and errors on the parent BEFORE display truncation. */
+  readonly redact?: (text: string) => string;
   readonly onCall: (tool: string, args: unknown, signal: AbortSignal) => Promise<CallReply>;
   readonly onDescribe?: (tool: string) => CallReply;
   readonly onLog: (level: LogLevel, text: string) => void;
@@ -140,10 +150,10 @@ const DEFAULTS = {
 /** Most bytes the child may send in one run (calls, logs and the outcome), unless one frame needs more. */
 const MAX_CHILD_OUTPUT_BYTES = 16 * 1024 * 1024;
 /**
- * Upper bound on characters in a child `done` error frame (`name` <= 200, `message` <= 10,000, `stack` <= 10,000)
- * so small `maxArgsChars`/`maxResultChars`/`maxLogLineChars` still deliver script errors cleanly instead of `killed`.
+ * Upper bound on characters in a child `done` error frame (`name` <= 4,096, `message` <= 65,536, `stack` <= 65,536)
+ * so small `maxArgsChars`/`maxResultChars`/`maxLogLineChars` still deliver unclipped script errors for parent redaction.
  */
-const MAX_DONE_ERROR_CHARS = 20_200;
+const MAX_DONE_ERROR_CHARS = MAX_WIRE_ERROR_NAME_CHARS + 2 * MAX_WIRE_ERROR_CHARS;
 /** Largest `start` message: the longest accepted script, JSON-escaped, plus tool summaries and limits. */
 const MAX_START_BYTES = 6 * MAX_CODE_CHARS + 128 * 1024;
 
@@ -208,37 +218,48 @@ function positive(value: number | undefined, fallback: number): number {
  */
 export class QuickJsSandbox {
   readonly #options: QuickJsSandboxOptions;
-  readonly #entry: string;
-  readonly #wasmPath: string;
 
   constructor(options: QuickJsSandboxOptions = {}) {
     this.#options = options;
-    this.#entry = options.childEntry ?? childEntryPath();
-    this.#wasmPath = options.wasmPath ?? resolveQuickJsWasmPath();
   }
 
   async run(code: string, opts: SandboxRunOptions): Promise<SandboxOutcome> {
     const startedAt = performance.now();
     if (opts.signal.aborted) return killedOutcome("the run was stopped before the script started");
 
-    // Fail closed if the child entry or QuickJS-ng WASM artifact is missing.
-    if (!isRegularFile(this.#entry)) {
+    // Resolve entry and QuickJS-ng WASM artifact lazily inside `run()` so a missing artifact
+    // never breaks server startup or module import, and fails closed as `SandboxUnavailable`.
+    const entry = this.#options.childEntry ?? childEntryPath();
+    if (!isRegularFile(entry)) {
       return {
         ok: false,
         kind: "killed",
         error: {
           name: "SandboxUnavailable",
-          message: `QuickJS sandbox child entry not found at ${this.#entry}`,
+          message: `QuickJS sandbox child entry not found at ${entry}`,
         },
       };
     }
-    if (!isRegularFile(this.#wasmPath)) {
+    let wasmPath: string;
+    try {
+      wasmPath = this.#options.wasmPath ?? (this.#options.resolveWasmPath ?? resolveQuickJsWasmPath)();
+    } catch (err) {
       return {
         ok: false,
         kind: "killed",
         error: {
           name: "SandboxUnavailable",
-          message: `QuickJS WASM artifact not found at ${this.#wasmPath}`,
+          message: `QuickJS WASM artifact could not be resolved: ${errorMessage(err)}`,
+        },
+      };
+    }
+    if (!isRegularFile(wasmPath)) {
+      return {
+        ok: false,
+        kind: "killed",
+        error: {
+          name: "SandboxUnavailable",
+          message: `QuickJS WASM artifact not found at ${wasmPath}`,
         },
       };
     }
@@ -254,14 +275,21 @@ export class QuickJsSandbox {
     }
 
     try {
-      return await this.#runWithSlot(code, opts, startedAt);
+      return await this.#runWithSlot(code, opts, startedAt, entry, wasmPath);
     } finally {
       slot?.release();
     }
   }
 
-  async #runWithSlot(code: string, opts: SandboxRunOptions, startedAt: number): Promise<SandboxOutcome> {
+  async #runWithSlot(
+    code: string,
+    opts: SandboxRunOptions,
+    startedAt: number,
+    entry: string,
+    wasmPath: string,
+  ): Promise<SandboxOutcome> {
     const o = this.#options;
+    const redact = opts.redact ?? ((s: string) => s);
     const limits: SandboxLimits = {
       memoryBytes: positive(opts.memoryBytes, DEFAULT_SANDBOX_MEMORY_BYTES),
       stackBytes: positive(o.stackBytes, DEFAULTS.stackBytes),
@@ -275,20 +303,15 @@ export class QuickJsSandbox {
     const timeoutMs = positive(opts.timeoutMs, 1);
     const deadline = startedAt + timeoutMs;
     // Each string field is bounded in characters; JSON escaping turns one character into at most 6 bytes.
-    // Include `MAX_DONE_ERROR_CHARS` so tiny script limits still deliver `done` error frames instead of `killed`.
+    // Include wire log and error caps so tiny display limits still deliver full frames for parent-side redaction.
+    const wireLogLineChars = maxWireLogLineChars(limits.maxLogLineChars);
     const maxFrameBytes =
-      6 *
-        Math.max(
-          limits.maxArgsChars,
-          limits.maxResultChars,
-          limits.maxLogLineChars + 200,
-          MAX_DONE_ERROR_CHARS,
-        ) +
+      6 * Math.max(limits.maxArgsChars, limits.maxResultChars, wireLogLineChars, MAX_DONE_ERROR_CHARS) +
       64 * 1024;
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(process.execPath, bunChildArgv(this.#entry), {
+      child = spawn(process.execPath, bunChildArgv(entry), {
         env: childEnv(),
         cwd: here,
         stdio: ["pipe", "pipe", "pipe"],
@@ -335,6 +358,8 @@ export class QuickJsSandbox {
       onOverflow: (message) =>
         session?.finish({ ok: false, kind: "oom", error: { name: "ReplyBufferFull", message } }),
     });
+    let displayLogBytes = 0;
+    let displayLogCapped = false;
     const active = new ChildSession({
       limits,
       maxFrameBytes,
@@ -353,7 +378,28 @@ export class QuickJsSandbox {
           return opts.onCall(tool, args, callSignal);
         },
         onDescribe: opts.onDescribe,
-        onLog: (level, text) => opts.onLog(level, text),
+        onLog: (level, rawText) => {
+          if (displayLogCapped) return;
+          // Redact BEFORE applying display line/byte truncation so no secret straddling a boundary survives.
+          const redacted = redact(rawText);
+          const text =
+            redacted === OMITTED_LOG_SENTINEL
+              ? redacted
+              : redacted.length > limits.maxLogLineChars
+                ? `${redacted.slice(0, limits.maxLogLineChars)}... [truncated]`
+                : redacted;
+          const bytes = Buffer.byteLength(text, "utf8") + 1;
+          if (displayLogBytes + bytes > limits.maxLogBytes) {
+            displayLogCapped = true;
+            opts.onLog(
+              "warn",
+              `[console output truncated: the limit of ${limits.maxLogBytes} bytes was reached]`,
+            );
+            return;
+          }
+          displayLogBytes += bytes;
+          opts.onLog(level, text);
+        },
         send: (message) => void writer.writeJson(message),
         kill: () => {
           writer.close();
@@ -394,7 +440,7 @@ export class QuickJsSandbox {
         type: "start",
         code,
         timeoutMs: Math.max(1, Math.floor(deadline - performance.now())),
-        wasmPath: this.#wasmPath,
+        wasmPath,
         tools: opts.tools ?? [],
         limits,
       };
@@ -414,7 +460,17 @@ export class QuickJsSandbox {
         }
       }
       await Promise.allSettled([childReaped, active.settleInFlight()]);
-      return outcome;
+      if (outcome.ok) return outcome;
+      // Redact error fields on the parent BEFORE applying display truncation (`MAX_ERROR_NAME_CHARS` / `MAX_ERROR_CHARS`).
+      const name = redact(outcome.error.name).slice(0, MAX_ERROR_NAME_CHARS);
+      const message = redact(outcome.error.message).slice(0, MAX_ERROR_CHARS);
+      const stack =
+        outcome.error.stack === undefined ? undefined : redact(outcome.error.stack).slice(0, MAX_ERROR_CHARS);
+      return {
+        ok: false,
+        kind: outcome.kind,
+        error: stack === undefined ? { name, message } : { name, message, stack },
+      };
     } finally {
       clearTimeout(timer);
       opts.signal.removeEventListener("abort", onAbort);

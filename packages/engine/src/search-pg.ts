@@ -798,7 +798,7 @@ export class PgSearchIndex implements SearchIndex {
     }
 
     const queryText = [...q.terms, ...q.phrases].join(" ");
-    if (opts.mode !== "typing" && (await this.vectorOn()) && this.opts.embedder) {
+    if (opts.mode !== "typing" && !opts.lexicalOnly && (await this.vectorOn()) && this.opts.embedder) {
       if (queryText) {
         try {
           const { vectors, tokens } = await this.opts.embedder.embed([queryText], "query");
@@ -898,7 +898,7 @@ export class PgSearchIndex implements SearchIndex {
       }
       candidates = boostWithGraph(candidates, queryText, ranks, RRF_K);
 
-      if (this.opts.reranker && candidates.length > 1 && queryText) {
+      if (!opts.lexicalOnly && this.opts.reranker && candidates.length > 1 && queryText) {
         // TEI's default --max-client-batch-size is 32 inputs.
         const rerankCount = Math.min(candidates.length, Math.max(limit * 2, 24), 32);
         const head = candidates.slice(0, rerankCount);
@@ -928,21 +928,26 @@ export class PgSearchIndex implements SearchIndex {
       }
     }
 
+    const mask = opts.redact;
+    const snippetQuery = prefix ? { ...q, terms: [...q.terms, prefix] } : q;
     const hits: SearchHit[] = [];
     for (const { row: r, score: s } of candidates.slice(0, limit)) {
+      const rawText = String(r.text);
+      const safeText = mask ? mask(rawText) : rawText;
+      const safeTitle = mask ? mask(String(r.title)) : String(r.title);
       hits.push({
         source: { kind: r.source_kind as SourceKind, id: r.source_id },
         ordinal: r.ordinal,
-        title: r.title,
-        snippet: snippetFor(r.text, prefix ? { ...q, terms: [...q.terms, prefix] } : q),
+        title: safeTitle,
+        snippet: snippetFor(safeText, snippetQuery),
         url: r.url,
         score: s,
         channelId: r.channel_id ?? null,
         authorId: r.author_id ?? null,
         createdAt: new Date(r.created_at).toISOString(),
         page: r.page ?? null,
-        ...(r.untrusted ? { untrusted: r.untrusted } : {}),
-        ...(opts.withText ? { text: r.text } : {}),
+        ...(r.untrusted ? { untrusted: mask ? mask(String(r.untrusted)) : String(r.untrusted) } : {}),
+        ...(opts.withText ? { text: safeText } : {}),
       });
     }
     return hits;

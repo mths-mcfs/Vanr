@@ -4,7 +4,10 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { CallReply, LogLevel, SandboxOutcome, ToolSummary } from "./protocol";
+import { MAX_ERROR_CHARS, OMITTED_ERROR_SENTINEL, OMITTED_LOG_SENTINEL } from "./protocol";
 import { CodeRunAdmission, childEnv, QuickJsSandbox, type QuickJsSandboxOptions } from "./quickjs-sandbox";
+import { createRedactor } from "./redact";
+import { createCodeRunTool } from "./tool";
 
 interface Recorded {
   readonly outcome: SandboxOutcome;
@@ -437,6 +440,38 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
     });
   });
 
+  test("resolves WASM lazily inside run() so missing WASM never throws during construction or module init", async () => {
+    let resolveCalls = 0;
+    const throwingResolver = () => {
+      resolveCalls++;
+      const err = new Error("Cannot find module '@jitl/quickjs-ng-wasmfile-release-sync/wasm'");
+      (err as NodeJS.ErrnoException).code = "MODULE_NOT_FOUND";
+      throw err;
+    };
+
+    // Constructing both QuickJsSandbox and createCodeRunTool must NOT invoke WASM resolution or throw.
+    const sandbox = new QuickJsSandbox({ resolveWasmPath: throwingResolver });
+    const tool = createCodeRunTool({ sandbox: { resolveWasmPath: throwingResolver } });
+    expect(tool.name).toBe("code_run");
+    expect(resolveCalls).toBe(0);
+
+    // Calling run() resolves lazily and fails closed with SandboxUnavailable.
+    const outcome = await sandbox.run("return 1;", {
+      timeoutMs: 5_000,
+      signal: new AbortController().signal,
+      onCall: async () => ({ ok: true, value: null }),
+      onLog: () => {},
+    });
+    expect(resolveCalls).toBe(1);
+    expect(failOutcome(outcome)).toMatchObject({
+      kind: "killed",
+      error: {
+        name: "SandboxUnavailable",
+        message: expect.stringContaining("QuickJS WASM artifact could not be resolved"),
+      },
+    });
+  });
+
   test("enforces per-run and global admission concurrency caps and releases slots after reap", async () => {
     const admission = new CodeRunAdmission({ maxGlobal: 2, maxPerRun: 1 });
     let releaseFirst!: () => void;
@@ -518,13 +553,71 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
     expect(pids[0]).not.toBe(pids[1]);
   });
 
-  test("delivers long script error frames even when args/result/log limits are tiny", async () => {
-    const { outcome } = await runSandbox('throw new Error("E".repeat(8000));', {
+  test("delivers long script error frames (> 67,120 bytes serialized) even when args/result/log limits are tiny", async () => {
+    // Each \u0001 escapes to 6 ASCII bytes in JSON, so 12,000 chars serializes to > 72,000 bytes (> 67,120).
+    const { outcome } = await runSandbox('throw new Error("\\u0001".repeat(12_000));', {
       sandbox: { maxArgsChars: 64, maxResultChars: 64, maxLogLineChars: 64 },
     });
     const f = failOutcome(outcome);
     expect(f.kind).toBe("error");
     expect(f.error.name).toBe("Error");
-    expect(f.error.message).toContain("E".repeat(100));
+    expect(f.error.message).toBe("\u0001".repeat(MAX_ERROR_CHARS));
+  });
+
+  test("redacts console logs and errors on the parent BEFORE display truncation and replaces wire-cap overflows with sentinels", async () => {
+    const marker = ["SYNTH", "REDACT", "VALUE", "01"].join("-");
+    const redact = createRedactor([marker]);
+    const sandbox = new QuickJsSandbox({ maxLogLineChars: 120 });
+
+    const runWithRedact = async (code: string) => {
+      const logs: { level: LogLevel; text: string }[] = [];
+      const outcome = await sandbox.run(code, {
+        timeoutMs: 10_000,
+        signal: new AbortController().signal,
+        redact,
+        onCall: async () => ({ ok: true, value: null }),
+        onLog: (level, text) => logs.push({ level, text }),
+      });
+      return { outcome, logs };
+    };
+
+    // 1. Marker straddling maxLogLineChars (120) and hard wire cap (65,536) in console.log
+    // Marker length is 21, so starting at 108 straddles 120 (108..129); after replacing with "[redacted]" (10 chars),
+    // the full "[redacted]" fits before 120 and ZERO fragments of the marker survive.
+    const logRes = await runWithRedact(`
+      console.log("L".repeat(108) + ${JSON.stringify(marker)} + "TAIL");
+      console.log("W".repeat(65_528) + ${JSON.stringify(marker)} + "TAIL");
+      return "ok";
+    `);
+    expect(okValue(logRes.outcome)).toBe("ok");
+    expect(logRes.logs).toHaveLength(2);
+    expect(logRes.logs[0]?.text).toContain("[redacted]");
+    expect(logRes.logs[0]?.text).toContain("... [truncated]");
+    expect(logRes.logs[1]?.text).toBe(OMITTED_LOG_SENTINEL);
+    for (const part of ["SYNTH", "REDACT", "VALUE", "01"]) {
+      expect(logRes.logs.map((l) => l.text).join("\n")).not.toContain(part);
+    }
+
+    // 2. Marker straddling MAX_ERROR_CHARS (10,000) in thrown error
+    const errRes = await runWithRedact(
+      `throw new Error("E".repeat(${MAX_ERROR_CHARS - 12}) + ${JSON.stringify(marker)} + "TAIL");`,
+    );
+    const errFail = failOutcome(errRes.outcome);
+    expect(errFail.kind).toBe("error");
+    expect(errFail.error.message).toContain("[redacted]");
+    for (const part of ["SYNTH", "REDACT", "VALUE", "01"]) {
+      expect(errFail.error.message).not.toContain(part);
+    }
+
+    // 3. Marker straddling hard wire cap (65,536) in thrown error -> fixed sentinel, zero fragments
+    const wireErrRes = await runWithRedact(
+      `throw new Error("X".repeat(65_528) + ${JSON.stringify(marker)} + "TAIL");`,
+    );
+    const wireErrFail = failOutcome(wireErrRes.outcome);
+    expect(wireErrFail.kind).toBe("error");
+    expect(wireErrFail.error.message).toBe(OMITTED_ERROR_SENTINEL);
+    for (const part of ["SYNTH", "REDACT", "VALUE", "01"]) {
+      expect(wireErrFail.error.message).not.toContain(part);
+    }
   });
 });

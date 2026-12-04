@@ -277,6 +277,7 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
         timeoutMs,
         memoryBytes: options.memoryBytes ?? DEFAULT_SANDBOX_MEMORY_BYTES,
         signal: ctx.signal,
+        redact,
         tools: toolSummaries,
         onDescribe,
         onCall,

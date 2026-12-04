@@ -49,7 +49,19 @@ export interface Linked {
 
 const EMPTY: Linked = { tables: new Map(), rows: new Map() };
 
-function asLinkedRow(r: RowRow): LinkedRow {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
+type LinkedSourceRow = Pick<
+  RowRow,
+  "id" | "tableId" | "props" | "computed" | "createdAt" | "editedAt" | "createdBy" | "editedBy"
+>;
+
+function asLinkedRow(r: LinkedSourceRow): LinkedRow {
   return {
     id: r.id,
     tableId: r.tableId,
@@ -78,9 +90,15 @@ export async function linkedTables(
 }
 
 /** The rows linked to `rows` by the source's relations, to calculate the rollups and the formulas. */
-export async function loadLinked(db: Q, table: TableRow, rows: readonly { props: Props }[]): Promise<Linked> {
+export async function loadLinked(
+  db: Q,
+  table: TableRow,
+  rows: readonly { props: Props }[],
+  signal?: AbortSignal,
+): Promise<Linked> {
   const rels = table.defs.filter((d) => d.type === "relation" && d.relation);
   if (!rels.length) return EMPTY;
+  throwIfAborted(signal);
   const tables = await linkedTables(db, table.workspaceId, table.defs);
   const want = new Set<string>();
   for (const r of rows) for (const rel of rels) for (const id of idsOf(r.props[rel.id])) want.add(id);
@@ -88,8 +106,18 @@ export async function loadLinked(db: Q, table: TableRow, rows: readonly { props:
   const tableIds = [...tables.keys()];
   if (!tableIds.length) return { tables, rows: out };
   for (const part of chunks([...want], CHUNK)) {
+    throwIfAborted(signal);
     const found = await db
-      .select()
+      .select({
+        id: dbRows.id,
+        tableId: dbRows.tableId,
+        props: dbRows.props,
+        computed: dbRows.computed,
+        createdAt: dbRows.createdAt,
+        editedAt: dbRows.editedAt,
+        createdBy: dbRows.createdBy,
+        editedBy: dbRows.editedBy,
+      })
       .from(dbRows)
       .where(
         and(

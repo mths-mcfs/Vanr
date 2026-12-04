@@ -89,6 +89,10 @@ export interface SearchOptions {
   match?: "all" | "any";
   /** Returns the whole chunk text in `text` (ask mode sends it to the model). */
   withText?: boolean;
+  /** Skip external embedder/reranker calls and usage recording (pure local lexical + graph search). */
+  lexicalOnly?: boolean;
+  /** Redact raw chunk text before building snippets so no secret straddling a snippet window survives. */
+  redact?: (text: string) => string;
 }
 
 export interface SearchHit {
@@ -190,19 +194,22 @@ export function memorySearch(world: AccessWorld): SearchIndex & { size(): number
           if (!canRead(world, viewer, c.workspaceId, c.scope)) continue;
           if (!passesFilters(c, opts.filters)) continue;
           if (!matchesText(q, `${c.title} ${c.text}`, prefix, opts.match)) continue;
+          const mask = opts.redact;
+          const safeText = mask ? mask(c.text) : c.text;
+          const safeTitle = mask ? mask(c.title) : c.title;
           hits.push({
             source,
             ordinal: c.ordinal,
-            title: c.title,
-            snippet: snippetFor(c.text, q),
+            title: safeTitle,
+            snippet: snippetFor(safeText, q),
             url: c.url,
             score: 1,
             channelId: c.scope.kind === "channel" ? c.scope.channelId : null,
             authorId: c.authorId ?? null,
             createdAt: c.createdAt ?? c.updatedAt,
             page: c.page ?? null,
-            ...(c.untrusted ? { untrusted: c.untrusted } : {}),
-            ...(opts.withText ? { text: c.text } : {}),
+            ...(c.untrusted ? { untrusted: mask ? mask(c.untrusted) : c.untrusted } : {}),
+            ...(opts.withText ? { text: safeText } : {}),
           });
         }
       }

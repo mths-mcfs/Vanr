@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
+import { planFormulas } from "@vanr/engine/formula/index";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -11,11 +12,16 @@ import { body, SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/h
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
 import { wikiApi } from "../../../test/wiki-api";
+import { namesOf } from "../../bases/core";
+import { queryRowsInMemory } from "../../bases/query";
+import { computeRowsInMemory } from "../../bases/write";
 import { createIssue } from "../../issues";
 import { postMessage } from "../../messages";
+import { createSearchIndex } from "../../search-index";
 import type { RunningServer } from "../../server";
 import { AGENT_TOOLS } from "../content-tools";
 import { define, runTool, runToolNoWait, TOOL_OUTPUT_MAX, type ToolContext, type ToolDef } from "../tools";
+import { MAX_ERROR_CHARS, OMITTED_LOG_SENTINEL } from "./protocol";
 import { CODE_MODE_ALLOWLIST, CODE_RUN_TOOL } from "./tool";
 
 const {
@@ -27,6 +33,7 @@ const {
   gateDecisions,
   knowledgePages,
   runs,
+  usageLines,
   wikiPageViews,
 } = schema;
 
@@ -1005,6 +1012,454 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const cancelled = await runToolNoWait(ctx, [probeTool], CODE_MODE_ALLOWLIST, "search", { query: "hi" });
       expect(cancelled).toEqual({ ok: false, code: "cancelled", message: "the run was stopped" });
       expect(ran).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S1: code_run search stays strictly lexical with zero embedder network calls and zero usage writes",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "LexicalOnlySearch");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const wApi = wikiApi(ana.browser);
+
+      await wApi.createWikiPage(workspaceId, {
+        title: "Pure Lexical Architecture",
+        body: "Deterministic lexical ranking avoids external embedder calls.",
+      });
+      await server.deps.runtime.settle();
+
+      let embedFetches = 0;
+      const stubFetch = (async () => {
+        embedFetches++;
+        return new Response(
+          JSON.stringify({
+            data: [{ index: 0, embedding: Array.from({ length: 1024 }, () => 0.01) }],
+            usage: { total_tokens: 17 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      const voyageConfig = {
+        ...server.deps.config,
+        search: {
+          ...server.deps.config.search,
+          embedder: { kind: "voyage" as const, apiKey: ["test", "voyage", "placeholder"].join("-") },
+        },
+      };
+      const searchWithEmbedder = createSearchIndex(
+        {
+          db: server.deps.db,
+          config: voyageConfig,
+          ledger: server.deps.ledger,
+          now: server.deps.now,
+        },
+        stubFetch,
+      );
+      // Simulate pgvector enabled on the database so the vector/embedder branch would run unless skipped.
+      searchWithEmbedder.ensureVector = async () => true;
+
+      const beforeUsage = await server.deps.db
+        .select()
+        .from(usageLines)
+        .where(eq(usageLines.workspaceId, workspaceId));
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const depsWithEmbedder = { ...server.deps, search: searchWithEmbedder };
+      const out = await run.call(
+        CODE_RUN_TOOL,
+        {
+          code: `
+            const res = await call("search", { query: "Deterministic lexical ranking" });
+            return { ok: res.ok, text: res.text };
+          `,
+        },
+        { deps: depsWithEmbedder },
+      );
+
+      expect(out.isError).toBe(false);
+      const parsed = parseResultJson(out.content) as { ok: boolean; text: string };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.text).toContain("Pure Lexical Architecture");
+      expect(embedFetches).toBe(0);
+
+      const afterPureReadUsage = await server.deps.db
+        .select()
+        .from(usageLines)
+        .where(eq(usageLines.workspaceId, workspaceId));
+      expect(afterPureReadUsage.length).toBe(beforeUsage.length);
+
+      // Control check: non-pureRead search on the same index DOES invoke the embedder and record usage.
+      await searchWithEmbedder.search(
+        { workspaceId, userId: ana.user.id, agentId: lia.id },
+        "Deterministic lexical ranking",
+        { kinds: ["wiki"], limit: 5 },
+      );
+      expect(embedFetches).toBe(1);
+      const afterNormalUsage = await server.deps.db
+        .select()
+        .from(usageLines)
+        .where(eq(usageLines.workspaceId, workspaceId));
+      expect(afterNormalUsage.length).toBe(beforeUsage.length + 1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S2: redacts configured marker straddling search snippets, maxLogLineChars, MAX_ERROR_CHARS, and wire cap with zero fragments",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "PreClipRedact");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const wApi = wikiApi(ana.browser);
+
+      const markerParts = ["SYNTH", "REDACT", "VALUE", "01"];
+      const marker = markerParts.join("-");
+      // snippetFor uses a 200-char window starting ~66 chars before the match; place marker right across the end boundary.
+      await wApi.createWikiPage(workspaceId, {
+        title: "Boundary Audit Note",
+        body: `Lead padding. quasarbeacon ${"x".repeat(175)}${marker} trailing text beyond snippet.`,
+      });
+      await server.deps.runtime.settle();
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // (a) Search snippet window + (b) maxLogLineChars (4,000) + (d) hard wire cap (65,536) in console.log
+      const mainOut = await run.call(
+        CODE_RUN_TOOL,
+        {
+          code: `
+            const found = await call("search", { query: "quasarbeacon" });
+            console.log("L".repeat(3_988) + ${JSON.stringify(marker)} + "END");
+            console.log("W".repeat(65_528) + ${JSON.stringify(marker)} + "END");
+            return { ok: found.ok, snippet: found.text };
+          `,
+        },
+        { knownSecrets: () => [marker] },
+      );
+      expect(mainOut.isError).toBe(false);
+      expect(mainOut.content).toContain("[redacted]");
+      expect(mainOut.content).toContain(OMITTED_LOG_SENTINEL);
+      const mainCombined = [mainOut.content, JSON.stringify(mainOut.searchResults ?? [])].join("\n");
+      for (const frag of markerParts) {
+        expect(mainCombined).not.toContain(frag);
+      }
+
+      // (c) MAX_ERROR_CHARS (10,000) in a thrown error
+      const errOut = await run.call(
+        CODE_RUN_TOOL,
+        {
+          code: `throw new Error("E".repeat(${MAX_ERROR_CHARS - 12}) + ${JSON.stringify(marker)} + "END");`,
+        },
+        { knownSecrets: () => [marker] },
+      );
+      expect(errOut.isError).toBe(true);
+      expect(errOut.content).toContain("[redacted]");
+      for (const frag of markerParts) {
+        expect(errOut.content).not.toContain(frag);
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S3: pending rollup-only base recomputes in memory in code_run with zero DB writes",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "RollupOnlyStale");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const itemsBase = await bApi.create(workspaceId, { title: "LinkedItems" });
+      const itemsTable = itemsBase.tables[0];
+      if (!itemsTable) throw new Error("LinkedItems table missing");
+      const i1 = await bApi.createRow(workspaceId, itemsBase.id, itemsTable.id, {
+        props: { [itemsTable.titlePropId]: "Item One" },
+      });
+      const i2 = await bApi.createRow(workspaceId, itemsBase.id, itemsTable.id, {
+        props: { [itemsTable.titlePropId]: "Item Two" },
+      });
+
+      const parentBase = await bApi.create(workspaceId, { title: "RollupOnly" });
+      const initialParentTable = parentBase.tables[0];
+      if (!initialParentTable) throw new Error("RollupOnly table missing");
+      // Schema has ONLY title + relation + rollup (ZERO formula properties: `planFormulas(defs).order.length === 0`).
+      const parentTable = await bApi.saveSchema(workspaceId, parentBase.id, initialParentTable.id, {
+        parentVersion: initialParentTable.schemaVersion,
+        defs: [
+          ...initialParentTable.defs,
+          { id: "p_rel", name: "Items", type: "relation", relation: { tableId: itemsTable.id } },
+          {
+            id: "p_cnt",
+            name: "ItemCount",
+            type: "rollup",
+            rollup: { relationPropId: "p_rel", targetPropId: itemsTable.titlePropId, fn: "count" },
+          },
+        ],
+      });
+      expect(planFormulas(parentTable.defs).order).toHaveLength(0);
+      const parentRow = await bApi.createRow(workspaceId, parentBase.id, parentTable.id, {
+        props: { [parentTable.titlePropId]: "Parent Row", p_rel: [i1.id, i2.id] },
+      });
+
+      // Mark the rollup-only table pending and poison persisted rollup count to stale 9 (real linked count is 2).
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 10, calcDoneVersion: 9 })
+        .where(eq(dbTables.id, parentTable.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_cnt: 9 } })
+        .where(eq(dbRows.id, parentRow.id));
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const out = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const res = await call("query_base", { base: "RollupOnly" });
+          return { ok: res.ok, text: res.text };
+        `,
+      });
+      expect(out.isError).toBe(false);
+      const parsed = parseResultJson(out.content) as { ok: boolean; text: string };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.text).toContain('"ItemCount":"2"');
+      expect(parsed.text).not.toContain('"ItemCount":"9"');
+
+      // Zero DB writes: calcDoneVersion and stale persisted computed remain untouched.
+      const [afterTable] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, parentTable.id));
+      const [afterRow] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, parentRow.id));
+      expect(afterTable?.calcVersion).toBe(10);
+      expect(afterTable?.calcDoneVersion).toBe(9);
+      expect(afterRow?.computed).toEqual({ p_cnt: 9 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S4: stale Base pure-read recomputation honors AbortSignal and falls back to SQL with freshness: stale above row cap",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "BoundedBaseRecompute");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const { base, table } = await baseWithTypes(bApi, workspaceId, "CappedTable");
+      await bApi.saveSchema(workspaceId, base.id, table.id, {
+        parentVersion: table.schemaVersion,
+        defs: [
+          ...table.defs,
+          { id: "p_today", name: "Today", type: "formula", formula: { expression: "today()" } },
+        ],
+      });
+      const r1 = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "Row 1" },
+        body: "H".repeat(20_000),
+      });
+      const r2 = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "Row 2" },
+        body: "H".repeat(20_000),
+      });
+      const r3 = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "Row 3" },
+        body: "H".repeat(20_000),
+      });
+
+      // Poison table as stale volatile so pureRead wants to recompute.
+      await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
+      for (const row of [r1, r2, r3]) {
+        await server.deps.db
+          .update(dbRows)
+          .set({ computed: { p_today: { start: "2020-01-01" } } })
+          .where(eq(dbRows.id, row.id));
+      }
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // (b) Above row cap (cap=2, table has 3 rows): skips in-memory recomputation, falls back to SQL,
+      // reports explicit `freshness: "stale"`, and writes zero rows to DB.
+      const cappedOut = await run.call(
+        CODE_RUN_TOOL,
+        {
+          code: `
+            const res = await call("query_base", { base: "CappedTable", limit: 2 });
+            return { ok: res.ok, text: res.text };
+          `,
+        },
+        { pureReadRecomputeMaxRows: 2 },
+      );
+      expect(cappedOut.isError).toBe(false);
+      const capped = parseResultJson(cappedOut.content) as { ok: boolean; text: string };
+      expect(capped.ok).toBe(true);
+      expect(capped.text).toContain('freshness: "stale"');
+      expect(capped.text).toContain("2020-01-01");
+      const [afterCappedTable] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, table.id));
+      expect(afterCappedTable?.calcDay).toBe("2020-01-01");
+
+      // (a) AbortSignal interrupts computeRowsInMemory, queryRowsInMemory, and pureRead query_base cleanly.
+      const [freshTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
+      if (!freshTable) throw new Error("table missing");
+      const names = await namesOf(server.deps.db, workspaceId);
+      const nowMs = server.deps.now().getTime();
+      const baseRow = (await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r1.id)))[0];
+      if (!baseRow) throw new Error("row missing");
+      const manyRows = Array.from({ length: 120 }, (_, i) => ({
+        ...baseRow,
+        id: `dbr_abort_${i}`,
+        position: String(i).padStart(4, "0"),
+      }));
+
+      const abortedCompute = new AbortController();
+      abortedCompute.abort();
+      await expect(
+        computeRowsInMemory(server.deps.db, freshTable, manyRows, {
+          now: nowMs,
+          names,
+          signal: abortedCompute.signal,
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+
+      const abortedQuery = new AbortController();
+      abortedQuery.abort();
+      expect(() =>
+        queryRowsInMemory(
+          freshTable,
+          manyRows,
+          { limit: 10 },
+          { now: nowMs, me: { type: "agent", id: lia.id }, signal: abortedQuery.signal },
+        ),
+      ).toThrow(/stopped/);
+
+      // Mid-call abort before recomputation via runToolNoWait returns cancelled cleanly.
+      const midAbort = new AbortController();
+      const queryCtx = run.ctx({
+        signal: midAbort.signal,
+        recordDecision: async () => {
+          midAbort.abort();
+        },
+      });
+      const cancelled = await runToolNoWait(queryCtx, AGENT_TOOLS, CODE_MODE_ALLOWLIST, "query_base", {
+        base: "CappedTable",
+      });
+      expect(cancelled).toEqual({ ok: false, code: "cancelled", message: "the run was stopped" });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S5: scalar person formula sorting matches identically across fresh SQL and stale pureRead in-memory paths",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "ScalarPersonSort");
+      const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const base = await bApi.create(workspaceId, { title: "Owners" });
+      const initialTable = base.tables[0];
+      if (!initialTable) throw new Error("Owners table missing");
+      const table = await bApi.saveSchema(workspaceId, base.id, initialTable.id, {
+        parentVersion: initialTable.schemaVersion,
+        defs: [
+          ...initialTable.defs,
+          { id: "p_owner", name: "Owner", type: "person" },
+          {
+            id: "p_lead",
+            name: "Lead",
+            type: "formula",
+            formula: { expression: 'first(prop("Owner"))' },
+          },
+        ],
+      });
+
+      // Seed rows with different scalar actor IDs plus an empty row (tests NULLS LAST parity too).
+      const [firstActor, secondActor] =
+        ana.user.id < beto.user.id
+          ? [
+              { id: ana.user.id, label: "SmallerIdRow" },
+              { id: beto.user.id, label: "LargerIdRow" },
+            ]
+          : [
+              { id: beto.user.id, label: "SmallerIdRow" },
+              { id: ana.user.id, label: "LargerIdRow" },
+            ];
+
+      // Insert LargerIdRow BEFORE SmallerIdRow so default position order differs from Lead asc order!
+      const rLarger = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: {
+          [table.titlePropId]: secondActor.label,
+          p_owner: [{ type: "person", id: secondActor.id }],
+        },
+      });
+      const rSmaller = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: {
+          [table.titlePropId]: firstActor.label,
+          p_owner: [{ type: "person", id: firstActor.id }],
+        },
+      });
+      const rEmpty = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "EmptyLeadRow", p_owner: [] },
+      });
+
+      const extractNames = (text: string) =>
+        text
+          .split("\n")
+          .slice(1)
+          .map((line) => (JSON.parse(line) as { values: { Name: string } }).values.Name);
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // 1. Fresh SQL path (table is up-to-date)
+      const freshOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const asc = await call("query_base", { base: "Owners", sorts: [{ prop: "Lead", dir: "asc" }] });
+          const desc = await call("query_base", { base: "Owners", sorts: [{ prop: "Lead", dir: "desc" }] });
+          return { asc: asc.text, desc: desc.text };
+        `,
+      });
+      expect(freshOut.isError).toBe(false);
+      const fresh = parseResultJson(freshOut.content) as { asc: string; desc: string };
+      const freshAsc = extractNames(fresh.asc);
+      const freshDesc = extractNames(fresh.desc);
+      expect(freshAsc).toEqual(["SmallerIdRow", "LargerIdRow", "EmptyLeadRow"]);
+      expect(freshDesc).toEqual(["LargerIdRow", "SmallerIdRow", "EmptyLeadRow"]);
+
+      // 2. Stale pureRead in-memory path (pending calcVersion + poisoned persisted computed)
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 20, calcDoneVersion: 19 })
+        .where(eq(dbTables.id, table.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_lead: null } })
+        .where(eq(dbRows.id, rLarger.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_lead: null } })
+        .where(eq(dbRows.id, rSmaller.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_lead: null } })
+        .where(eq(dbRows.id, rEmpty.id));
+
+      const staleOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const asc = await call("query_base", { base: "Owners", sorts: [{ prop: "Lead", dir: "asc" }] });
+          const desc = await call("query_base", { base: "Owners", sorts: [{ prop: "Lead", dir: "desc" }] });
+          return { asc: asc.text, desc: desc.text };
+        `,
+      });
+      expect(staleOut.isError).toBe(false);
+      const stale = parseResultJson(staleOut.content) as { asc: string; desc: string };
+      expect(extractNames(stale.asc)).toEqual(freshAsc);
+      expect(extractNames(stale.desc)).toEqual(freshDesc);
     },
     SERVER_TEST_MS,
   );

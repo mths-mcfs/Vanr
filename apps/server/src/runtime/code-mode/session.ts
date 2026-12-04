@@ -13,6 +13,7 @@ import {
   childMessageSchema,
   errorMessage,
   type LogLevel,
+  maxWireLogBytes,
   OOM_EXIT_CODE,
   type ParentMessage,
   type SandboxLimits,
@@ -365,8 +366,9 @@ export class ChildSession {
 
   #log(level: LogLevel, text: string): void {
     const bytes = Buffer.byteLength(text, "utf8") + 1;
-    if (this.#logBytes + bytes > this.#limits.maxLogBytes + LOG_SLACK_BYTES) {
-      this.kill(`sandbox sent more than ${this.#limits.maxLogBytes} bytes of console output`);
+    const wireLimit = maxWireLogBytes(this.#limits.maxLogBytes);
+    if (this.#logBytes + bytes > wireLimit + LOG_SLACK_BYTES) {
+      this.kill(`sandbox sent more than ${wireLimit} bytes of console output`);
       return;
     }
     this.#logBytes += bytes;

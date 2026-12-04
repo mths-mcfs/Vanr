@@ -8,7 +8,7 @@ import { schema } from "@vanr/engine/db";
 import { planFormulas, resolveProp } from "@vanr/engine/formula/index";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { isStorable, type PropDef, parsePropText } from "@vanr/engine/props";
-import { and, desc, eq, ilike, inArray } from "drizzle-orm";
+import { and, count, desc, eq, ilike, inArray } from "drizzle-orm";
 import { z } from "zod";
 import {
   cellText,
@@ -20,7 +20,7 @@ import {
   rowCounts,
   type TableRow,
 } from "../bases/core";
-import { queryRows, queryRowsInMemory } from "../bases/query";
+import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
 import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
@@ -194,9 +194,19 @@ const readBaseSchema = define({
   },
 });
 
+/** Maximum row count for bounded in-memory pure-read Base recomputation before falling back to SQL. */
+export const PURE_READ_RECOMPUTE_MAX_ROWS = 2_000;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
 function rowLine(
   table: TableRow,
-  row: RowRow,
+  row: InMemoryRow,
   names: Awaited<ReturnType<typeof namesOf>>,
   linked: Record<string, BaseLinkedRow> = {},
   redact?: (text: string) => string,
@@ -242,12 +252,13 @@ const queryBase = define({
     const nowDate = ctx.deps.now();
     const todayDay = nowDate.toISOString().slice(0, 10);
     const formulaPlan = planFormulas(found.table.defs);
+    const hasRollup = found.table.defs.some((d) => d.type === "rollup");
     const volatileStale = formulaPlan.volatile && found.table.calcDay !== todayDay;
     const hasPendingCalc =
-      formulaPlan.order.length > 0 && found.table.calcDoneVersion < found.table.calcVersion;
-    const pureInMemory = !!ctx.pureRead && (volatileStale || hasPendingCalc);
+      (formulaPlan.order.length > 0 || hasRollup) && found.table.calcDoneVersion < found.table.calcVersion;
+    const needsInMemory = !!ctx.pureRead && (volatileStale || hasPendingCalc);
     // Pure read mode (code_run) skips persisting volatile formula refreshes to the DB and recomputes in memory
-    // BEFORE applying filter, sort, total count, and pagination.
+    // BEFORE applying filter, sort, total count, and pagination (up to `PURE_READ_RECOMPUTE_MAX_ROWS`).
     const table = ctx.pureRead ? found.table : await refreshVolatile(ctx.deps, found.table);
     let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
     let sorts: Sort[] | undefined = input.sorts?.map((s) => ({ prop: propOf(table, s.prop).id, dir: s.dir }));
@@ -261,19 +272,57 @@ const queryBase = define({
       sorts ??= view.config.sorts;
     }
     const names = await namesOf(ctx.deps.db, ctx.workspaceId);
+    const maxRecomputeRows = ctx.pureReadRecomputeMaxRows ?? PURE_READ_RECOMPUTE_MAX_ROWS;
+    let skippedStaleReason: string | null = null;
     const page = await domain(
-      pureInMemory
+      needsInMemory
         ? (async () => {
-            const allRows = await ctx.deps.db.select().from(dbRows).where(eq(dbRows.tableId, table.id));
+            throwIfAborted(ctx.signal);
+            const [counted] = await ctx.deps.db
+              .select({ n: count() })
+              .from(dbRows)
+              .where(eq(dbRows.tableId, table.id));
+            const totalTableRows = Number(counted?.n ?? 0);
+            throwIfAborted(ctx.signal);
+            if (totalTableRows > maxRecomputeRows) {
+              skippedStaleReason = `recomputation skipped (${totalTableRows} rows exceeds pure-read cap of ${maxRecomputeRows})`;
+              return queryRows(
+                ctx.deps.db,
+                table,
+                { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+                { now: nowDate.getTime(), me: self(ctx) },
+              );
+            }
+            // Select only columns needed for formulas/rollups/filter/sort/display — never pull heavy `body`.
+            const allRows = await ctx.deps.db
+              .select({
+                id: dbRows.id,
+                workspaceId: dbRows.workspaceId,
+                tableId: dbRows.tableId,
+                position: dbRows.position,
+                props: dbRows.props,
+                computed: dbRows.computed,
+                version: dbRows.version,
+                calcVersion: dbRows.calcVersion,
+                createdBy: dbRows.createdBy,
+                editedBy: dbRows.editedBy,
+                createdAt: dbRows.createdAt,
+                editedAt: dbRows.editedAt,
+              })
+              .from(dbRows)
+              .where(eq(dbRows.tableId, table.id));
+            throwIfAborted(ctx.signal);
             const freshRows = await computeRowsInMemory(ctx.deps.db, table, allRows, {
               now: nowDate.getTime(),
               names,
+              signal: ctx.signal,
             });
+            throwIfAborted(ctx.signal);
             return queryRowsInMemory(
               table,
               freshRows,
               { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-              { now: nowDate.getTime(), me: self(ctx) },
+              { now: nowDate.getTime(), me: self(ctx), signal: ctx.signal },
             );
           })()
         : queryRows(
@@ -284,8 +333,9 @@ const queryBase = define({
           ),
     );
     const linked = await linkedTitles(ctx.deps.db, table, page.rows);
-    const freshness =
-      ctx.pureRead && volatileStale
+    const freshness = skippedStaleReason
+      ? ` [freshness: "stale"; ${skippedStaleReason}]`
+      : ctx.pureRead && volatileStale
         ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${table.calcDay ?? "unknown"}]`
         : "";
     const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;

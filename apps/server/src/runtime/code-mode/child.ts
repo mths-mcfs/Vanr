@@ -29,12 +29,21 @@ import {
   type QuickJSWASMModule,
 } from "quickjs-emscripten-core";
 import { z } from "zod";
-import type { ChildMessage, SandboxLimits, StartMessage } from "./protocol";
+import {
+  type ChildMessage,
+  MAX_WIRE_ERROR_CHARS,
+  MAX_WIRE_ERROR_NAME_CHARS,
+  maxWireLogBytes,
+  maxWireLogLineChars,
+  OMITTED_ERROR_SENTINEL,
+  OMITTED_LOG_SENTINEL,
+  type SandboxLimits,
+  type StartMessage,
+} from "./protocol";
 
 /** File name the script is compiled under; stack frames of the script carry it. */
 const SCRIPT_FILE = "script.js";
 const SHIM_FILE = "shim.js";
-const MAX_ERROR_CHARS = 10_000;
 const WASM_PAGE_BYTES = 64 * 1024;
 
 /** Initial memory of the WASM build (its INITIAL_MEMORY, 16 MiB). */
@@ -143,7 +152,7 @@ function fatal(message: string): never {
 // `JSON.stringify` or `Promise.prototype.then` only breaks its own values.
 // ---------------------------------------------------------------------------
 
-const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultChars, maxLogLineChars, toolsJson) {
+const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultChars, maxWireLogChars, toolsJson) {
   'use strict';
   var G = globalThis;
   var stringify = JSON.stringify, parse = JSON.parse;
@@ -152,7 +161,7 @@ const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultCha
   var objectKeys = Object.keys, isArray = Array.isArray, numberIsFinite = Number.isFinite, objectIs = Object.is;
   var promiseThen = Promise.prototype.then, promiseResolve = Promise.resolve, promiseReject = Promise.reject, PromiseCtor = Promise;
   var ErrorCtor = Error, TypeErrorCtor = TypeError, StringCtor = String;
-  var symbolToString = Symbol.prototype.toString, stringSlice = String.prototype.slice, arrayJoin = Array.prototype.join;
+  var symbolToString = Symbol.prototype.toString, arrayJoin = Array.prototype.join;
   var dateToISOString = Date.prototype.toISOString, DateCtor = Date, RegExpCtor = RegExp, MapCtor = Map, SetCtor = Set;
   var regexpToString = RegExp.prototype.toString;
   var mapForEach = Map.prototype.forEach, setForEach = Set.prototype.forEach;
@@ -165,7 +174,6 @@ const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultCha
 
   function push(list, item) { list[list.length] = item; }
   function join(list, sep) { return apply(arrayJoin, list, [sep]); }
-  function cut(text, max) { return text.length > max ? apply(stringSlice, text, [0, max]) + '... [truncated]' : text; }
   function isError(v) { try { return v instanceof ErrorCtor; } catch (e) { return false; } }
   function safeString(v) { try { return StringCtor(v); } catch (e) { return '[unprintable value]'; } }
   function fnName(f) {
@@ -234,8 +242,10 @@ const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultCha
     return function () {
       var parts = [];
       for (var i = 0; i < arguments.length; i++) push(parts, inspect(arguments[i], 0, [], true));
+      var text = join(parts, ' ');
+      if (text.length > maxWireLogChars) text = '${OMITTED_LOG_SENTINEL}';
       // JSON text: the native side reads strings up to the first NUL character.
-      hostLog(level, stringify(cut(join(parts, ' '), maxLogLineChars)));
+      hostLog(level, stringify(text));
     };
   }
   define('console', { log: logger('log'), info: logger('info'), warn: logger('warn'), error: logger('error') });
@@ -395,24 +405,28 @@ interface ErrorInfo {
 
 const LooseErrorSchema = z.object({ name: z.string(), message: z.string(), stack: z.string().optional() });
 
-/** Keeps only the stack frames of the script itself. */
+/** Keeps only the stack frames of the script itself without slicing; oversize stacks become a fixed sentinel. */
 function trimStack(stack: string | undefined): string | undefined {
   if (stack === undefined) return undefined;
   const frames = stack.split("\n").filter((line) => line.includes(`${SCRIPT_FILE}:`));
-  return frames.length > 0 ? frames.join("\n").slice(0, MAX_ERROR_CHARS) : undefined;
+  if (frames.length === 0) return undefined;
+  const joined = frames.join("\n");
+  return joined.length > MAX_WIRE_ERROR_CHARS ? OMITTED_ERROR_SENTINEL : joined;
 }
 
 function toErrorInfo(raw: unknown): ErrorInfo {
   const parsed = LooseErrorSchema.safeParse(raw);
-  if (!parsed.success)
+  if (!parsed.success) {
+    const msg = typeof raw === "string" ? raw : "unknown error";
     return {
       name: "Error",
-      message: typeof raw === "string" ? raw.slice(0, MAX_ERROR_CHARS) : "unknown error",
+      message: msg.length > MAX_WIRE_ERROR_CHARS ? OMITTED_ERROR_SENTINEL : msg,
     };
+  }
   const stack = trimStack(parsed.data.stack);
   const base = {
-    name: parsed.data.name.slice(0, 200),
-    message: parsed.data.message.slice(0, MAX_ERROR_CHARS),
+    name: parsed.data.name.length > MAX_WIRE_ERROR_NAME_CHARS ? OMITTED_ERROR_SENTINEL : parsed.data.name,
+    message: parsed.data.message.length > MAX_WIRE_ERROR_CHARS ? OMITTED_ERROR_SENTINEL : parsed.data.message,
   };
   return stack === undefined ? base : { ...base, stack };
 }
@@ -528,7 +542,7 @@ class VmRun {
       this.#logNative(),
       this.#doneNative(),
       ctx.newNumber(this.#limits.maxResultChars),
-      ctx.newNumber(this.#limits.maxLogLineChars),
+      ctx.newNumber(maxWireLogLineChars(this.#limits.maxLogLineChars)),
       ctx.newString(this.#toolsJson),
     ];
     const runner = ctx.callFunction(shim.value, ctx.undefined, natives);
@@ -669,16 +683,17 @@ class VmRun {
         return;
       }
       if (typeof decoded !== "string") return;
+      const wireLineCap = maxWireLogLineChars(this.#limits.maxLogLineChars);
+      const wireBytesCap = maxWireLogBytes(this.#limits.maxLogBytes);
       let text = decoded;
-      if (text.length > this.#limits.maxLogLineChars)
-        text = `${text.slice(0, this.#limits.maxLogLineChars)}... [truncated]`;
+      if (text.length > wireLineCap) text = OMITTED_LOG_SENTINEL;
       const bytes = Buffer.byteLength(text, "utf8") + 1;
-      if (this.#logBytes + bytes > this.#limits.maxLogBytes) {
+      if (this.#logBytes + bytes > wireBytesCap) {
         this.#logCapped = true;
         writeMessage({
           type: "log",
           level: "warn",
-          text: `[console output truncated: the limit of ${this.#limits.maxLogBytes} bytes was reached]`,
+          text: OMITTED_LOG_SENTINEL,
         });
         return;
       }
@@ -792,7 +807,11 @@ class VmRun {
       kind: oom ? "oom" : "error",
       error: {
         name: oom ? "InternalError" : "SandboxError",
-        message: oom ? "out of memory" : message.slice(0, MAX_ERROR_CHARS),
+        message: oom
+          ? "out of memory"
+          : message.length > MAX_WIRE_ERROR_CHARS
+            ? OMITTED_ERROR_SENTINEL
+            : message,
       },
     });
   }
