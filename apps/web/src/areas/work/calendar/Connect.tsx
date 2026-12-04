@@ -130,15 +130,25 @@ function Outside({ workspaceId }: { workspaceId: string }) {
   const [password, setPassword] = useState("");
   // Keep CalDAV password out of TanStack Query mutation variables so it is never retained in mutationCache.
   const pendingPassword = useRef<string | undefined>(undefined);
+  const inFlightRef = useRef(0);
+  const requestIdRef = useRef(0);
   const add = useMutation({
     gcTime: 0,
-    mutationFn: (input: { workspaceId: string; body: Omit<OutsideCalendarInput, "password"> }) => {
+    mutationFn: async (input: {
+      requestId: number;
+      workspaceId: string;
+      body: Omit<OutsideCalendarInput, "password">;
+    }) => {
       const secret = pendingPassword.current;
       pendingPassword.current = undefined;
-      return client.call("addOutsideCalendar", {
-        workspaceId: input.workspaceId,
-        body: secret !== undefined ? { ...input.body, password: secret } : input.body,
-      });
+      try {
+        return await client.call("addOutsideCalendar", {
+          workspaceId: input.workspaceId,
+          body: secret !== undefined ? { ...input.body, password: secret } : input.body,
+        });
+      } finally {
+        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      }
     },
     onSuccess: async (added) => {
       await Promise.all([
@@ -156,9 +166,11 @@ function Outside({ workspaceId }: { workspaceId: string }) {
       outcome.done(t("outside.added", { name: added.name }));
     },
     onError: (error) => outcome.failed(error),
-    onSettled: () => {
+    onSettled: (_data, _error, input) => {
       pendingPassword.current = undefined;
-      add.reset();
+      if (input.requestId === requestIdRef.current && inFlightRef.current === 0) {
+        add.reset();
+      }
     },
   });
   const resetMutation = useRef(add.reset);
@@ -171,6 +183,7 @@ function Outside({ workspaceId }: { workspaceId: string }) {
   }, []);
   const missingUsername = kind === "caldav" && password !== "" && username.trim() === "";
   const changeKind = (value: string) => {
+    if (add.isPending || inFlightRef.current > 0) return;
     const next = value === "caldav" ? "caldav" : "ics";
     setKind(next);
     if (next === "ics") {
@@ -181,6 +194,7 @@ function Outside({ workspaceId }: { workspaceId: string }) {
     }
   };
   const reset = () => {
+    if (add.isPending || inFlightRef.current > 0) return;
     setKind("ics");
     setName("");
     setUrl("");
@@ -191,11 +205,20 @@ function Outside({ workspaceId }: { workspaceId: string }) {
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (add.isPending || name.trim() === "" || url.trim() === "" || missingUsername) return;
+    if (
+      add.isPending ||
+      inFlightRef.current > 0 ||
+      name.trim() === "" ||
+      url.trim() === "" ||
+      missingUsername
+    )
+      return;
     const trimmedUser = username.trim();
     const secret = kind === "caldav" && password !== "" ? password : undefined;
     setPassword("");
     pendingPassword.current = secret;
+    const requestId = ++requestIdRef.current;
+    inFlightRef.current += 1;
     const body =
       kind === "caldav"
         ? {
@@ -205,7 +228,7 @@ function Outside({ workspaceId }: { workspaceId: string }) {
             ...(trimmedUser !== "" ? { username: trimmedUser } : {}),
           }
         : { name: name.trim(), url: url.trim() };
-    add.mutate({ workspaceId, body });
+    add.mutate({ requestId, workspaceId, body });
   };
   return (
     <section className="work-connect__part" aria-labelledby="cal-outside">
@@ -231,6 +254,7 @@ function Outside({ workspaceId }: { workspaceId: string }) {
           className="work-connect__kind"
           aria-label={t("outside.kind")}
           value={kind}
+          disabled={add.isPending}
           onValueChange={changeKind}
         >
           <Radio value="ics" label={t("outside.kind.ics")} />
