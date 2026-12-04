@@ -78,6 +78,7 @@ function LiveRunApprovals({
   shownApprovalIds: ReadonlySet<string> | undefined;
 }) {
   const t = useMessages("chat");
+  const common = useMessages("common");
   const { workspaceId } = useConversation();
   const pending = useApiQuery("listApprovals", { workspaceId, query: { status: "pending" } });
   const [seenIds, setSeenIds] = useState<string[]>([]);
@@ -102,7 +103,19 @@ function LiveRunApprovals({
     return shownApprovalIds === undefined ? combined : combined.filter((id) => !shownApprovalIds.has(id));
   }, [seenIds, matchedIds, shownApprovalIds]);
 
-  if (ids.length === 0) return null;
+  if (ids.length === 0) {
+    if (!pending.isError) return null;
+    return (
+      <section className="chat-live__approvals" aria-label={t("run.approval")}>
+        <p className="chat-note chat-note--danger">
+          {t("card.approvalFailed")}{" "}
+          <button type="button" className="app-link-button" onClick={() => void pending.refetch()}>
+            {common("action.retry")}
+          </button>
+        </p>
+      </section>
+    );
+  }
   return (
     <section className="chat-live__approvals" aria-label={t("run.approval")}>
       {ids.map((approvalId) => (

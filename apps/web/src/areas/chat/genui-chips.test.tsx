@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
+import { parseWikiLinks, resolveTarget } from "@vanr/engine/wiki/links";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 import {
   type ContextChip,
@@ -64,6 +65,40 @@ describe("Composer structured context helpers", () => {
       "Already in #design\n\n[[Press checklist]]",
     );
     expect(serializeBodyWithChips("", chips)).toBe("#design [[Press checklist]]");
+  });
+
+  test("disambiguates shared-title wiki chips across folders using server-accepted [[slug|Title]] links", () => {
+    const pages = [
+      { slug: "ops-checklist", title: "Checklist", folder: "Ops" },
+      { slug: "eng-checklist", title: "Checklist", folder: "Eng" },
+      { slug: "press-checklist", title: "Press checklist", folder: "Print" },
+    ];
+    const sharedChips: ContextChip[] = [
+      { kind: "wiki", slug: "ops-checklist", title: "Checklist", folder: "Ops" },
+      { kind: "wiki", slug: "eng-checklist", title: "Checklist", folder: "Eng" },
+      { kind: "wiki", slug: "press-checklist", title: "Press checklist", folder: "Print" },
+    ];
+    const serialized = serializeBodyWithChips("Compare", sharedChips);
+    expect(serialized).toBe(
+      "Compare\n\n[[ops-checklist|Checklist]] [[eng-checklist|Checklist]] [[Press checklist]]",
+    );
+    const resolvedSlugs = parseWikiLinks(serialized).map((link) => resolveTarget(link.target, pages)?.slug);
+    expect(resolvedSlugs).toEqual(["ops-checklist", "eng-checklist", "press-checklist"]);
+
+    // A single disambiguated chip still emits [[slug|Title]] even if ambiguous [[Checklist]] is typed.
+    const singleDisambiguated: ContextChip[] = [
+      { kind: "wiki", slug: "eng-checklist", title: "Checklist", folder: "Eng", disambiguate: true },
+    ];
+    expect(serializeBodyWithChips("See [[Checklist]]", singleDisambiguated)).toBe(
+      "See [[Checklist]]\n\n[[eng-checklist|Checklist]]",
+    );
+    // An unambiguous [[Eng/Checklist]] or [[eng-checklist|Checklist]] in the body is not duplicated.
+    expect(serializeBodyWithChips("See [[Eng/Checklist]]", singleDisambiguated)).toBe(
+      "See [[Eng/Checklist]]",
+    );
+    expect(serializeBodyWithChips("See [[eng-checklist|Checklist]]", singleDisambiguated)).toBe(
+      "See [[eng-checklist|Checklist]]",
+    );
   });
 
   test("ranks prefix channel and wiki matches first", () => {
@@ -206,6 +241,103 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     expect(server.calls.find((call) => call.method === "createChannelMessage")?.params.body).toBe(
       "See ticket #9999",
     );
+  });
+
+  test("disambiguates duplicate-title wiki picks and reflects chip @mentions in answering preview and submit", async () => {
+    const server = newServer();
+    server.wiki.pages.push(
+      {
+        workspaceId: WS,
+        slug: "ops-checklist",
+        title: "Checklist",
+        folder: "Ops",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        versions: [
+          {
+            version: 1,
+            title: "Checklist",
+            body: "Ops steps",
+            author: { type: "person", id: "usr_ana" },
+            at: at(-20),
+            note: null,
+          },
+        ],
+        deletedAt: null,
+        deletedBy: null,
+      },
+      {
+        workspaceId: WS,
+        slug: "eng-checklist",
+        title: "Checklist",
+        folder: "Eng",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        versions: [
+          {
+            version: 1,
+            title: "Checklist",
+            body: "Eng steps",
+            author: { type: "person", id: "usr_ana" },
+            at: at(-19),
+            note: null,
+          },
+        ],
+        deletedAt: null,
+        deletedBy: null,
+      },
+      {
+        workspaceId: WS,
+        slug: "notes-for-scout",
+        title: "Notes for @scout",
+        folder: "Print",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        versions: [
+          {
+            version: 1,
+            title: "Notes for @scout",
+            body: "Handoff notes",
+            author: { type: "person", id: "usr_ana" },
+            at: at(-18),
+            note: null,
+          },
+        ],
+        deletedAt: null,
+        deletedBy: null,
+      },
+    );
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    const field = (await screen.findByRole("textbox", { name: "Write in #general" })) as HTMLTextAreaElement;
+
+    // Pick the Eng/Checklist duplicate-title page.
+    await app.user.type(field, "[[[[Checklist");
+    const wikiList = await screen.findByRole("listbox", { name: "Wiki pages to reference" });
+    await app.user.click(await within(wikiList).findByRole("option", { name: /Checklist.*Eng/ }));
+    const chipList = await screen.findByRole("list", { name: "Attached context" });
+    expect(within(chipList).getByText("Eng/Checklist")).toBeDefined();
+
+    // Pick a wiki page whose title mentions @scout: answering preview updates before sending.
+    await app.user.type(field, "[[[[Notes for");
+    const wikiList2 = await screen.findByRole("listbox", { name: "Wiki pages to reference" });
+    await app.user.click(await within(wikiList2).findByRole("option", { name: /Notes for @scout/ }));
+    expect(await screen.findByText("Scout will answer")).toBeDefined();
+
+    await app.user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(server.calls.some((call) => call.method === "createChannelMessage")).toBe(true),
+    );
+    const sent = server.calls.find((call) => call.method === "createChannelMessage");
+    expect(sent?.params.body).toBe("[[eng-checklist|Checklist]] [[Notes for @scout]]");
   });
 });
 
@@ -433,5 +565,158 @@ describe("Generative UI inline cards and realtime cache patching", () => {
 
     expect(await within(log).findByText("Zero refetch arrival")).toBeDefined();
     expect(server.calls.filter((call) => call.method === "listChannelMessages").length).toBe(callsBefore);
+  });
+
+  test("thread panel keeps inline approval card when an older message carrying that approvalId rolls out of rendered replies", async () => {
+    const server = newServer();
+    const root = message({
+      id: "msg_troot",
+      body: "Thread with many replies",
+      createdAt: at(-200),
+      replyCount: 100,
+    });
+    server.state.messages.push(root);
+    // Start with 100 replies (PAGE): reply #0 carries apr_post so it is initially loaded into useHistory.
+    server.state.messages.push(
+      message({
+        id: "msg_trep_000",
+        threadId: "msg_troot",
+        author: { type: "agent", id: "agt_scout" },
+        body: "Requested approval earlier",
+        meta: { approvalId: "apr_post" },
+        createdAt: at(-150),
+      }),
+    );
+    for (let i = 1; i <= 99; i += 1) {
+      server.state.messages.push(
+        message({
+          id: `msg_trep_${String(i).padStart(3, "0")}`,
+          threadId: "msg_troot",
+          body: `Reply ${i}`,
+          createdAt: new Date(TEST_NOW.getTime() - (120 - i) * 1000).toISOString(),
+        }),
+      );
+    }
+    const threadRun = server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_post",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      threadId: "msg_troot",
+      initiatedBy: "usr_ana",
+    });
+    threadRun.status = "paused_for_approval";
+
+    await open("/channel/ch_general?thread=msg_troot", "usr_ana", server);
+    const thread = await screen.findByRole("region", { name: "Thread" });
+    // Initially msg_trep_000 is rendered, so its message card owns apr_post and LiveRunApprovals deduplicates it.
+    expect(await within(thread).findByText("Requested approval earlier")).toBeDefined();
+    expect(await within(thread).findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
+    const liveRun = await within(thread).findByRole("region", { name: "Scout at work" });
+    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" })).toBeNull();
+
+    // A 101st live reply pushes msg_trep_000 out of rendered `replies` while keeping it in useHistory's `messages`.
+    const overflowReply = message({
+      id: "msg_trep_100",
+      threadId: "msg_troot",
+      body: "Reply 100 pushes oldest out",
+      createdAt: at(1),
+    });
+    server.state.messages.push(overflowReply);
+    await act(async () => {
+      server.emit(WS, { type: "message.posted", message: overflowReply }, "ch_general");
+    });
+    expect(await within(thread).findByText("Reply 100 pushes oldest out")).toBeDefined();
+    expect(within(thread).queryByText("Requested approval earlier")).toBeNull();
+    // LiveRunApprovals now surfaces apr_post since msg_trep_000 is no longer rendered.
+    expect(await within(liveRun).findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
+  });
+
+  test("shows a retry control when listApprovals fails on a paused live run and loads the card on retry", async () => {
+    const server = newServer();
+    server.force("listApprovals", { kind: "error", status: 500, code: "internal" }, Number.POSITIVE_INFINITY);
+    const run = server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_post",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      initiatedBy: "usr_ana",
+    });
+    run.status = "paused_for_approval";
+
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    const live = await screen.findByRole("region", { name: "Scout at work" });
+    const retry = await within(live).findByRole("button", { name: "Retry" });
+
+    server.unforce("listApprovals");
+    await app.user.click(retry);
+    expect(await within(live).findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
+  });
+
+  test("expands full received raw output beyond 4,000 characters in both RawToggle and RawToolCard", async () => {
+    const server = newServer();
+    server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_long_raw",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      initiatedBy: "usr_ana",
+    });
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    const run = await screen.findByRole("region", { name: "Scout at work" });
+    const base = { runId: "run_long_raw", agentId: "agt_scout", channelId: "ch_general", threadId: null };
+    const longStructured = `1 rows match.\n{"id":"r1","values":{"Note":"${"A".repeat(4200)}END_STRUCTURED"}}`;
+    const longPlainRaw = `${"B".repeat(4200)}END_PLAIN_RAW`;
+
+    await act(async () => {
+      server.emit(WS, {
+        type: "run.tool_call",
+        ...base,
+        toolUseId: "tu_ls",
+        tool: "query_base",
+        detail: "Big",
+      });
+      server.emit(WS, {
+        type: "run.tool_result",
+        ...base,
+        toolUseId: "tu_ls",
+        tool: "query_base",
+        text: longStructured,
+        isError: false,
+      });
+      server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_ls", tool: null });
+
+      server.emit(WS, {
+        type: "run.tool_call",
+        ...base,
+        toolUseId: "tu_lr",
+        tool: "query_base",
+        detail: "Err",
+      });
+      server.emit(WS, {
+        type: "run.tool_result",
+        ...base,
+        toolUseId: "tu_lr",
+        tool: "query_base",
+        text: longPlainRaw,
+        isError: true,
+      });
+      server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_lr", tool: null });
+    });
+
+    // Structured card: RawToggle opens 4,000-char preview first, then expands to full raw string.
+    const bigCard = await within(run).findByRole("article", { name: "Base query · Big" });
+    await app.user.click(within(bigCard).getByRole("button", { name: "Raw output" }));
+    expect(within(bigCard).queryByText(/END_STRUCTURED/)).toBeNull();
+    await app.user.click(within(bigCard).getByRole("button", { name: "Show full raw output" }));
+    expect(within(bigCard).getByText(/END_STRUCTURED/)).toBeDefined();
+    await app.user.click(within(bigCard).getByRole("button", { name: "Show less" }));
+    expect(within(bigCard).queryByText(/END_STRUCTURED/)).toBeNull();
+
+    // RawToolCard: shows 4,000-char preview initially, then expands to full raw string.
+    const rawCard = within(run).getByRole("article", { name: "Base query · Err" });
+    expect(within(rawCard).queryByText(/END_PLAIN_RAW/)).toBeNull();
+    await app.user.click(within(rawCard).getByRole("button", { name: "Show full raw output" }));
+    expect(within(rawCard).getByText(/END_PLAIN_RAW/)).toBeDefined();
   });
 });

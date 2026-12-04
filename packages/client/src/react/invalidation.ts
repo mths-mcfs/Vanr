@@ -310,12 +310,13 @@ export function keysForEvent(event: AnyRealtimeEvent, workspaceId: string): KeyP
 }
 
 const SUPPORTED_MESSAGE_QUERY_KEYS = new Set(["before", "limit", "threadId"]);
+const DEFAULT_MESSAGE_LIMIT = 100;
 
 interface ParsedMessageKey {
   workspaceId: string;
   channelId: string;
   before?: string;
-  limit?: number;
+  limit: number;
   threadId?: string;
   hasExtraFilters: boolean;
 }
@@ -339,7 +340,12 @@ function parseMessageQueryKey(
     rawQuery !== undefined &&
     (typeof rawQuery !== "object" || rawQuery === null || Array.isArray(rawQuery))
   ) {
-    return { workspaceId: expectedWorkspaceId, channelId: record.channelId, hasExtraFilters: true };
+    return {
+      workspaceId: expectedWorkspaceId,
+      channelId: record.channelId,
+      limit: DEFAULT_MESSAGE_LIMIT,
+      hasExtraFilters: true,
+    };
   }
   const q = (rawQuery ?? {}) as Record<string, unknown>;
   let hasExtraFilters = false;
@@ -350,14 +356,14 @@ function parseMessageQueryKey(
     }
   }
   const before = typeof q.before === "string" && q.before !== "" ? q.before : undefined;
-  const limit =
-    typeof q.limit === "number" && Number.isFinite(q.limit) && q.limit > 0 ? Math.floor(q.limit) : undefined;
+  const rawLimit = typeof q.limit === "number" && Number.isFinite(q.limit) ? Math.floor(q.limit) : 0;
+  const limit = rawLimit > 0 ? rawLimit : DEFAULT_MESSAGE_LIMIT;
   const threadId = typeof q.threadId === "string" && q.threadId !== "" ? q.threadId : undefined;
   return {
     workspaceId: expectedWorkspaceId,
     channelId: record.channelId,
     ...(before !== undefined ? { before } : {}),
-    ...(limit !== undefined ? { limit } : {}),
+    limit,
     ...(threadId !== undefined ? { threadId } : {}),
     hasExtraFilters,
   };
@@ -393,15 +399,8 @@ function patchPosted(
   message: Message,
   parsed: ParsedMessageKey,
 ): readonly Message[] {
-  // Never append into historical cursor pages (`before` set): preserve pagination boundaries.
-  if (parsed.before !== undefined) return current;
-  if (parsed.threadId === undefined) {
-    // Channel main feed excludes thread replies and routine test openers.
-    if (message.threadId !== null || message.meta?.routine?.test === true) return current;
-  } else if (message.threadId !== parsed.threadId && message.id !== parsed.threadId) {
-    return current;
-  }
-
+  // Always replace an existing message in place (e.g. retractions or quote updates republished via
+  // `message.posted`), preserving page order and historical cursor boundaries.
   const existingIndex = current.findIndex((m) => m.id === message.id);
   if (existingIndex >= 0) {
     const existing = current[existingIndex];
@@ -412,18 +411,27 @@ function patchPosted(
     return next;
   }
 
+  // Never append new messages into historical cursor pages (`before` set): preserve pagination boundaries.
+  if (parsed.before !== undefined) return current;
+  if (parsed.threadId === undefined) {
+    // Channel main feed excludes thread replies and routine test openers.
+    if (message.threadId !== null || message.meta?.routine?.test === true) return current;
+  } else if (message.threadId !== parsed.threadId && message.id !== parsed.threadId) {
+    return current;
+  }
+
   if (parsed.threadId !== undefined) {
     if (message.id === parsed.threadId) return [message, ...current];
     const hasRoot = current[0]?.id === parsed.threadId;
     const root = hasRoot ? current[0] : undefined;
     let replies = insertChronological(hasRoot ? current.slice(1) : current, message);
-    if (parsed.limit !== undefined && replies.length > parsed.limit) replies = replies.slice(-parsed.limit);
+    if (replies.length > parsed.limit) replies = replies.slice(-parsed.limit);
     const out = root ? [root, ...replies] : replies;
     return sameList(current, out) ? current : out;
   }
 
   let next = insertChronological(current, message);
-  if (parsed.limit !== undefined && next.length > parsed.limit) next = next.slice(-parsed.limit);
+  if (next.length > parsed.limit) next = next.slice(-parsed.limit);
   return sameList(current, next) ? current : next;
 }
 
@@ -514,8 +522,18 @@ export function patchMessageCacheForEvent(
       continue;
     }
     const inFlight = query.state.fetchStatus === "fetching";
-    if (query.state.status !== "success" || !Array.isArray(query.state.data)) {
+    if (query.state.status === "error") {
+      // Failed queries (even with stale data) recover via fallback invalidation instead of staying stuck.
       if (inFlight && parsed.before === undefined) inFlightKeys.push(query.queryKey);
+      else fallbackKeys.push(query.queryKey);
+      continue;
+    }
+    if (query.state.status !== "success") {
+      if (inFlight && parsed.before === undefined) inFlightKeys.push(query.queryKey);
+      continue;
+    }
+    if (!Array.isArray(query.state.data)) {
+      fallbackKeys.push(query.queryKey);
       continue;
     }
 
@@ -535,6 +553,55 @@ export function patchMessageCacheForEvent(
   }
 
   return { fallbackKeys, inFlightKeys };
+}
+
+type ThreadInfoChangedEvent = Extract<AnyRealtimeEvent, { type: "thread.info_changed" }>;
+
+function patchReplyCount(
+  current: readonly Message[],
+  threadId: string,
+  replyCount: number,
+): readonly Message[] {
+  const index = current.findIndex((m) => m.id === threadId);
+  if (index === -1) return current;
+  const existing = current[index];
+  if (existing === undefined || existing.replyCount === replyCount) return current;
+  const next = current.slice();
+  next[index] = { ...existing, replyCount };
+  return next;
+}
+
+function patchThreadReplyCountForEvent(
+  qc: QueryClient,
+  event: ThreadInfoChangedEvent,
+  workspaceId: string,
+  client: VanrClient,
+): { inFlightKeys: (readonly unknown[])[] } {
+  const { threadId, replyCount } = event.payload;
+  if (typeof replyCount !== "number" || !Number.isFinite(replyCount)) return { inFlightKeys: [] };
+  const scopeId = clientKey(client)[1];
+  const channelId =
+    event.payload.channelId ?? (event.scope.kind === "channel" ? event.scope.channelId : undefined);
+  const prefix = prefixKey(client, {
+    method: "listChannelMessages",
+    args: channelId ? { workspaceId, channelId } : { workspaceId },
+  });
+  const queries = qc.getQueryCache().findAll({ queryKey: prefix });
+  const inFlightKeys: (readonly unknown[])[] = [];
+
+  for (const query of queries) {
+    const parsed = parseMessageQueryKey(query.queryKey, scopeId, workspaceId, channelId);
+    if (parsed === null) continue;
+    if (query.state.status !== "success" || !Array.isArray(query.state.data)) continue;
+    const current = query.state.data as readonly Message[];
+    const next = patchReplyCount(current, threadId, replyCount);
+    if (next !== current) {
+      qc.setQueryData(query.queryKey, next);
+      if (query.state.fetchStatus === "fetching") inFlightKeys.push(query.queryKey);
+    }
+  }
+
+  return { inFlightKeys };
 }
 
 /** Refetches all channel-scoped and derived queries after a realtime channel resync signal. */
@@ -570,6 +637,19 @@ export async function invalidateForEvent(
     await Promise.all([
       ...derived.map((p) => qc.invalidateQueries({ queryKey: prefixKey(client, p) })),
       ...fallbackKeys.map((queryKey) => qc.invalidateQueries({ queryKey, exact: true })),
+      ...inFlightKeys.map(async (queryKey) => {
+        await qc.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+        await qc.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: true });
+      }),
+    ]);
+    return;
+  }
+  if (event.type === "thread.info_changed") {
+    const { inFlightKeys } = patchThreadReplyCountForEvent(qc, event, workspaceId, client);
+    await Promise.all([
+      ...keysForEvent(event, workspaceId).map((p) =>
+        qc.invalidateQueries({ queryKey: prefixKey(client, p) }),
+      ),
       ...inFlightKeys.map(async (queryKey) => {
         await qc.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
         await qc.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: true });

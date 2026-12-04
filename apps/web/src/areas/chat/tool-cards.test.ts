@@ -68,6 +68,23 @@ describe("parseQueryBaseOutput", () => {
     if (gfm.kind === "query_base") {
       expect(gfm.table.columns).toEqual(["Item", "State"]);
       expect(gfm.table.rows).toEqual([["Roller", "Ready"]]);
+      expect(gfm.truncated).toBe(false);
+    }
+
+    // Unheaded multi-line NDJSON without a cut marker must not trip a false truncated badge.
+    const ndjson = [
+      '{"id":"r1","values":{"Item":"Kiln A","Temp":1240}}',
+      '{"id":"r2","values":{"Item":"Kiln B","Temp":1180}}',
+    ].join("\n");
+    const ndjsonCard = parseQueryBaseOutput(ndjson, meta());
+    expect(ndjsonCard.kind).toBe("query_base");
+    if (ndjsonCard.kind === "query_base") {
+      expect(ndjsonCard.truncated).toBe(false);
+      expect(ndjsonCard.table.columns).toEqual(["Item", "Temp"]);
+      expect(ndjsonCard.table.rows).toEqual([
+        ["Kiln A", "1240"],
+        ["Kiln B", "1180"],
+      ]);
     }
   });
 
@@ -169,6 +186,24 @@ describe("parseSearchOutput", () => {
     expect(card.hits[1]).toMatchObject({ href: "https://docs.example/spec", internal: false });
     expect(card.hits[2]?.href).toBeNull();
     expect(card.hits[3]?.href).toBeNull();
+  });
+
+  test("does not make a clickable link from a search hit header truncated by […cut]", () => {
+    const raw = [
+      "[1] wiki · Press checklist · 2026-11-02 · /workspace/w/wiki/press-checklist",
+      "Clean the rollers and check ink levels.",
+      "[2] wiki · Kiln log · 2026-11-03 · /workspace/w/wiki/kil",
+      "[…cut]",
+    ].join("\n");
+    const card = parseSearchOutput(raw, meta());
+    expect(card.kind).toBe("search");
+    if (card.kind !== "search") return;
+    expect(card.truncated).toBe(true);
+    expect(card.hits).toHaveLength(2);
+    expect(card.hits[0]?.href).toBe("/workspace/w/wiki/press-checklist");
+    expect(card.hits[1]?.title).toBe("Kiln log");
+    expect(card.hits[1]?.href).toBeNull();
+    expect(card.hits[1]?.internal).toBe(false);
   });
 
   test("handles No results and falls back to raw on plain text or errors", () => {

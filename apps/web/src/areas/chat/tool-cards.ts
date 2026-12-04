@@ -186,7 +186,7 @@ export function parseQueryBaseOutput(
     };
   }
 
-  let truncated = markedCut;
+  let headerTruncated = markedCut;
   const lines = text.split("\n");
   const firstLine = (lines[0] ?? "").trim();
   const headMatch = QUERY_BASE_HEAD.exec(firstLine);
@@ -204,7 +204,7 @@ export function parseQueryBaseOutput(
         if (record !== null) records.push(record);
       } catch {
         // A truncated last line drops cleanly without invalidating earlier parsed rows.
-        truncated = true;
+        headerTruncated = true;
       }
     }
     const table = buildTableFromObjects(records) ?? {
@@ -223,7 +223,7 @@ export function parseQueryBaseOutput(
         totalRows,
         nextCursor,
         freshness,
-        truncated,
+        truncated: headerTruncated,
         raw,
       };
     }
@@ -231,6 +231,7 @@ export function parseQueryBaseOutput(
 
   // Whole-body JSON array or `{ rows: [...] }` object.
   const trimmed = text.trim();
+  let brokenJson = false;
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
@@ -260,17 +261,18 @@ export function parseQueryBaseOutput(
             totalRows: totalRows ?? records.length,
             nextCursor,
             freshness: null,
-            truncated,
+            truncated: markedCut,
             raw,
           };
         }
       }
     } catch {
-      truncated = true;
+      brokenJson = true;
     }
   }
 
   // NDJSON without the standard header line (e.g. direct row lines).
+  let ndjsonTruncated = markedCut;
   const ndjsonRecords: Record<string, unknown>[] = [];
   let badLines = 0;
   for (const rawLine of lines) {
@@ -285,7 +287,7 @@ export function parseQueryBaseOutput(
       if (rec !== null) ndjsonRecords.push(rec);
     } catch {
       badLines += 1;
-      truncated = true;
+      ndjsonTruncated = true;
     }
   }
   if (ndjsonRecords.length > 0 && badLines <= 1) {
@@ -300,7 +302,7 @@ export function parseQueryBaseOutput(
         totalRows: null,
         nextCursor: null,
         freshness: null,
-        truncated,
+        truncated: ndjsonTruncated,
         raw,
       };
     }
@@ -327,7 +329,7 @@ export function parseQueryBaseOutput(
       totalRows: gfmTable.rows.length,
       nextCursor: null,
       freshness: null,
-      truncated,
+      truncated: markedCut,
       raw,
     };
   }
@@ -338,7 +340,7 @@ export function parseQueryBaseOutput(
     tool: "query_base",
     detail: meta.detail,
     isError: meta.isError,
-    truncated,
+    truncated: markedCut || brokenJson,
     raw,
   };
 }
@@ -510,6 +512,13 @@ export function parseSearchOutput(
 
   const hits: SearchHitCardItem[] = [];
   const lines = text.split("\n");
+  let lastNonEmpty = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if ((lines[i] ?? "").trim() !== "") {
+      lastNonEmpty = i;
+      break;
+    }
+  }
   let current: {
     rank: number;
     sourceKind: string;
@@ -534,11 +543,14 @@ export function parseSearchOutput(
     current = null;
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
     const match = SEARCH_HIT_HEAD.exec(line);
     if (match !== null) {
       flush();
-      const link = sanitizeSearchUrl(match[5] ?? "");
+      // If truncation landed on the last header line itself, its URL may be cut mid-path.
+      const link =
+        truncated && i === lastNonEmpty ? { href: null, internal: false } : sanitizeSearchUrl(match[5] ?? "");
       current = {
         rank: Number.parseInt(match[1] ?? "0", 10),
         sourceKind: (match[2] ?? "").trim(),

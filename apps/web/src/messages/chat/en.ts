@@ -430,4 +430,6 @@ export default {
   "toolCard.moreHits": { one: "+{count} more result", other: "+{count} more results" },
   "toolCard.showRaw": "Raw output",
   "toolCard.hideRaw": "Hide raw output",
+  "toolCard.showFullRaw": "Show full raw output",
+  "toolCard.showLessRaw": "Show less",
 } as const satisfies Catalog;

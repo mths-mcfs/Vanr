@@ -532,4 +532,273 @@ describe("incremental message cache patching", () => {
 
     qc.clear();
   });
+
+  test("message.posted replaces existing retracted or updated messages in historical cursor pages without appending new ones", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const m1 = makeMessage({ id: "msg_1", body: "original", createdAt: "2026-11-03T09:00:00.000Z" });
+    const m2 = makeMessage({
+      id: "msg_2",
+      body: "quoting original",
+      createdAt: "2026-11-03T09:05:00.000Z",
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "original",
+          messageId: "msg_1",
+          threadId: null,
+        },
+      },
+    });
+    const cursorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { before: "msg_3", limit: 50 },
+    });
+    qc.setQueryData(cursorKey, [m1, m2]);
+
+    // Retracted message republished via message.posted updates in place in the cursor page.
+    const retractedM1 = makeMessage({
+      ...m1,
+      body: "",
+      meta: { retracted: { actorUserId: "usr_ada", at: "2026-11-03T10:00:00.000Z" } },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: retractedM1 },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    const afterRetract = qc.getQueryData(cursorKey) as Message[];
+    expect(afterRetract.map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
+    expect(afterRetract[0]?.body).toBe("");
+    expect(afterRetract[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+
+    // A brand-new message.posted still does not append into the historical cursor page.
+    const m4 = makeMessage({ id: "msg_4", body: "brand new", createdAt: "2026-11-03T10:10:00.000Z" });
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: m4 }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(cursorKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
+    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
+
+    qc.clear();
+  });
+
+  test("error-state message queries fall back to invalidation and recover on realtime events", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    let shouldFail = true;
+    let fetches = 0;
+    const errorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const staleErrorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 25 },
+    });
+    const healthyKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 10 },
+    });
+
+    const recovered = makeMessage({ id: "msg_recovered", body: "back online" });
+    // Mount active observer while server fails so the active query settles into status="error", fetchStatus="idle".
+    const observer = new QueryObserver<Message[]>(qc, {
+      queryKey: errorKey,
+      queryFn: async () => {
+        fetches += 1;
+        if (shouldFail) throw new Error("network down");
+        return [recovered];
+      },
+      retry: false,
+    });
+    const settledError = new Promise<void>((resolve) => {
+      const unsub = observer.subscribe((result) => {
+        if (result.status === "error" && result.fetchStatus === "idle") {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const off = observer.subscribe(() => {});
+    await settledError;
+
+    // Stale-data error query: had data previously, then a refetch failed.
+    qc.setQueryData(staleErrorKey, [makeMessage({ id: "msg_old", body: "stale" })]);
+    await qc
+      .fetchQuery({
+        queryKey: staleErrorKey,
+        queryFn: async () => {
+          throw new Error("temporary failure");
+        },
+      })
+      .catch(() => {});
+    qc.setQueryData(healthyKey, [makeMessage({ id: "msg_ok", body: "ok" })]);
+
+    expect(qc.getQueryState(errorKey)?.status).toBe("error");
+    expect(qc.getQueryState(staleErrorKey)?.status).toBe("error");
+    expect(qc.getQueryState(errorKey)?.fetchStatus).toBe("idle");
+
+    // Flip server back online and emit a realtime message event: error query recovers via invalidation.
+    shouldFail = false;
+    const fetchesBeforeEvent = fetches;
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: recovered },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+
+    expect(fetches).toBeGreaterThan(fetchesBeforeEvent);
+    expect(qc.getQueryState(errorKey)?.status).toBe("success");
+    expect((qc.getQueryData(errorKey) as Message[]).map((m) => m.id)).toEqual(["msg_recovered"]);
+    expect(qc.getQueryState(staleErrorKey)?.isInvalidated).toBe(true);
+    // Healthy page still patched directly without invalidation.
+    expect(qc.getQueryState(healthyKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(healthyKey) as Message[]).map((m) => m.id)).toEqual(["msg_ok", "msg_recovered"]);
+
+    off();
+    qc.clear();
+  });
+
+  test("caps live pages without an explicit query.limit at the server default of 100 messages", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const defaultLimitKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+    });
+    const initial = Array.from({ length: 100 }, (_, index) =>
+      makeMessage({
+        id: `msg_${String(index + 1).padStart(3, "0")}`,
+        body: `message ${index + 1}`,
+        createdAt: new Date(Date.parse("2026-11-03T08:00:00.000Z") + index * 1000).toISOString(),
+      }),
+    );
+    qc.setQueryData(defaultLimitKey, initial);
+
+    const msg101 = makeMessage({
+      id: "msg_101",
+      body: "message 101",
+      createdAt: "2026-11-03T12:00:00.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: msg101 }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+
+    const after = qc.getQueryData(defaultLimitKey) as Message[];
+    expect(after).toHaveLength(100);
+    expect(after[0]?.id).toBe("msg_002");
+    expect(after.at(-1)?.id).toBe("msg_101");
+
+    qc.clear();
+  });
+
+  test("thread.info_changed patches cached root replyCount idempotently without losing it on later posts", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const root = makeMessage({
+      id: "msg_root",
+      body: "thread root",
+      replyCount: 0,
+      createdAt: "2026-11-03T09:00:00.000Z",
+    });
+    const other = makeMessage({
+      id: "msg_other",
+      body: "other message",
+      createdAt: "2026-11-03T09:05:00.000Z",
+    });
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 100 },
+    });
+    const threadPageKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { threadId: "msg_root", limit: 100 },
+    });
+    const getThreadKey = queryKey(client, "getThread", { workspaceId: "w", threadId: "msg_root" });
+    const listThreadsKey = queryKey(client, "listThreads", { workspaceId: "w" });
+    const channelThreadsKey = queryKey(client, "listChannelThreads", {
+      workspaceId: "w",
+      channelId: "ch_1",
+    });
+
+    qc.setQueryData(liveKey, [root, other]);
+    qc.setQueryData(threadPageKey, [root]);
+    qc.setQueryData(getThreadKey, {});
+    qc.setQueryData(listThreadsKey, { threads: [], nextCursor: null });
+    qc.setQueryData(channelThreadsKey, { threads: [], nextCursor: null });
+
+    const infoEvent = {
+      type: "thread.info_changed" as const,
+      payload: { threadId: "msg_root", channelId: "ch_1", replyCount: 4 },
+      scope: { kind: "channel" as const, channelId: "ch_1" },
+    };
+
+    // Emit twice to verify absolute idempotent assignment (4, never incremented to 8).
+    await invalidateForEvent(qc, infoEvent, "w", client);
+    const refAfterFirst = qc.getQueryData(liveKey);
+    await invalidateForEvent(qc, infoEvent, "w", client);
+
+    expect(qc.getQueryData(liveKey)).toBe(refAfterFirst);
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.replyCount).toBe(4);
+    expect((qc.getQueryData(threadPageKey) as Message[])[0]?.replyCount).toBe(4);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(getThreadKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(listThreadsKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(channelThreadsKey)?.isInvalidated).toBe(true);
+
+    // Subsequent channel message.posted keeps root's patched replyCount intact.
+    const nextPost = makeMessage({
+      id: "msg_next",
+      body: "follow-up in channel",
+      createdAt: "2026-11-03T10:00:00.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: nextPost },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    const liveAfterPost = qc.getQueryData(liveKey) as Message[];
+    expect(liveAfterPost.map((m) => [m.id, m.replyCount])).toEqual([
+      ["msg_root", 4],
+      ["msg_other", 0],
+      ["msg_next", 0],
+    ]);
+
+    qc.clear();
+  });
 });

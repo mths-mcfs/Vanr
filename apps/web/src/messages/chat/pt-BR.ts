@@ -431,4 +431,6 @@ export default {
   "toolCard.moreHits": { one: "+{count} resultado", other: "+{count} resultados" },
   "toolCard.showRaw": "Saída bruta",
   "toolCard.hideRaw": "Esconder saída bruta",
+  "toolCard.showFullRaw": "Mostrar saída bruta completa",
+  "toolCard.showLessRaw": "Mostrar menos",
 } satisfies TranslationOf<typeof en>;

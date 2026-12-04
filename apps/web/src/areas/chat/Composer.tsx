@@ -176,18 +176,41 @@ export function wikiChoices(pages: readonly WikiPageSummary[], query: string): W
 /** A structured context reference attached as a removable pill chip inside the Composer. */
 export type ContextChip =
   | { kind: "channel"; id: string; name: string }
-  | { kind: "wiki"; slug: string; title: string; folder?: string };
+  | { kind: "wiki"; slug: string; title: string; folder?: string; disambiguate?: boolean };
 
 const chipKey = (chip: ContextChip) => (chip.kind === "channel" ? `ch:${chip.id}` : `wiki:${chip.slug}`);
 
-const chipReference = (chip: ContextChip) =>
-  chip.kind === "channel" ? `#${chip.name}` : `[[${chip.title}]]`;
+const chipReference = (chip: ContextChip, disambiguate = false) => {
+  if (chip.kind === "channel") return `#${chip.name}`;
+  // Shared-title pages use Vanr's `[[slug|Title]]` form (step 1 in `resolveTarget`, same as wiki index).
+  if (disambiguate || chip.disambiguate === true) return `[[${chip.slug}|${chip.title}]]`;
+  return `[[${chip.title}]]`;
+};
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-function bodyContainsChip(body: string, chip: ContextChip): boolean {
+const wikiTargetsIn = (body: string): Set<string> => {
+  const targets = new Set<string>();
+  for (const match of body.matchAll(/\[\[([^[\]\n]+)\]\]/g)) {
+    const inner = match[1] ?? "";
+    const bar = inner.indexOf("|");
+    const head = bar >= 0 ? inner.slice(0, bar).replace(/\\$/, "") : inner;
+    const hash = head.indexOf("#");
+    const target = (hash >= 0 ? head.slice(0, hash) : head).replace(/\.md$/i, "").trim().toLowerCase();
+    if (target !== "") targets.add(target);
+  }
+  return targets;
+};
+
+function bodyContainsChip(body: string, chip: ContextChip, disambiguate = false): boolean {
   if (chip.kind === "wiki") {
-    return body.toLowerCase().includes(`[[${chip.title.toLowerCase()}]]`);
+    const targets = wikiTargetsIn(body);
+    if (targets.has(chip.slug.toLowerCase())) return true;
+    const folderTarget =
+      chip.folder !== undefined && chip.folder !== "" ? `${chip.folder}/${chip.title}`.toLowerCase() : null;
+    if (folderTarget !== null && targets.has(folderTarget)) return true;
+    if (disambiguate || chip.disambiguate === true) return false;
+    return targets.has(chip.title.toLowerCase());
   }
   const pattern = new RegExp(`(^|[\\s([{>"'*_~])#${escapeRegExp(chip.name)}(?=$|[\\s)\\]}<.,;:!?'"])`, "i");
   return pattern.test(body);
@@ -197,12 +220,24 @@ function bodyContainsChip(body: string, chip: ContextChip): boolean {
 export function serializeBodyWithChips(text: string, chips: readonly ContextChip[]): string {
   const trimmed = text.trim();
   const seen = new Set<string>();
-  const refs: string[] = [];
+  const uniqueChips: ContextChip[] = [];
+  const wikiTitleCounts = new Map<string, number>();
   for (const chip of chips) {
     const key = chipKey(chip);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (!bodyContainsChip(trimmed, chip)) refs.push(chipReference(chip));
+    uniqueChips.push(chip);
+    if (chip.kind === "wiki") {
+      const lower = chip.title.toLowerCase();
+      wikiTitleCounts.set(lower, (wikiTitleCounts.get(lower) ?? 0) + 1);
+    }
+  }
+  const refs: string[] = [];
+  for (const chip of uniqueChips) {
+    const disambiguate =
+      chip.kind === "wiki" &&
+      (chip.disambiguate === true || (wikiTitleCounts.get(chip.title.toLowerCase()) ?? 0) > 1);
+    if (!bodyContainsChip(trimmed, chip, disambiguate)) refs.push(chipReference(chip, disambiguate));
   }
   if (refs.length === 0) return trimmed;
   if (trimmed === "") return refs.join(" ");
@@ -226,6 +261,7 @@ function parseDraftChips(raw: string): ContextChip[] {
           slug: rec.slug,
           title: rec.title,
           ...(typeof rec.folder === "string" && rec.folder !== "" ? { folder: rec.folder } : {}),
+          ...(rec.disambiguate === true ? { disambiguate: true } : {}),
         });
       }
     }
@@ -477,23 +513,31 @@ export function Composer({
     if (option.kind === "channel") {
       addChip({ kind: "channel", id: option.entry.id, name: option.entry.name });
     } else {
+      const titleLower = option.entry.title.toLowerCase();
+      const disambiguate = (wikiQuery.data ?? []).some(
+        (other) =>
+          other.slug !== option.entry.slug &&
+          (other.title.toLowerCase() === titleLower || other.slug.toLowerCase() === titleLower),
+      );
       addChip({
         kind: "wiki",
         slug: option.entry.slug,
         title: option.entry.title,
         ...(option.entry.folder !== "" ? { folder: option.entry.folder } : {}),
+        ...(disambiguate ? { disambiguate: true } : {}),
       });
     }
     applyEdit({ text: next, start: at, end: at });
     setActive(0);
   };
 
-  const answer = answering(text, people, audience);
+  const serializedBody = useMemo(() => serializeBodyWithChips(text, chips), [text, chips]);
+  const answer = answering(serializedBody, people, audience);
   // One of the agents that will answer is already at work here: the person picks when it reads this.
   const busyAgent = answer.ids.find((agentId) => liveAgents?.has(agentId) === true);
 
   const send = () => {
-    const body = serializeBodyWithChips(text, chips);
+    const body = serializedBody;
     if (files.busy) {
       files.setNotice("wait");
       return;
@@ -557,9 +601,21 @@ export function Composer({
     }
   };
 
+  const wikiCounts = useMemo(() => {
+    const titles = new Map<string, number>();
+    const folderTitles = new Map<string, number>();
+    for (const chip of chips) {
+      if (chip.kind !== "wiki") continue;
+      const lower = chip.title.toLowerCase();
+      titles.set(lower, (titles.get(lower) ?? 0) + 1);
+      const folderKey = `${(chip.folder ?? "").toLowerCase()}/${lower}`;
+      folderTitles.set(folderKey, (folderTitles.get(folderKey) ?? 0) + 1);
+    }
+    return { titles, folderTitles };
+  }, [chips]);
   const answerers = answer.ids;
   const names = (ids: readonly string[]) => ids.map((agentId) => directory.agentName(agentId)).join(", ");
-  const canSend = text.trim() !== "" || chips.length > 0 || files.ready.length > 0;
+  const canSend = serializedBody !== "" || files.ready.length > 0;
   const pickerLabel =
     activeTrigger?.kind === "channel"
       ? t("composer.channels")
@@ -710,13 +766,28 @@ export function Composer({
         {chips.length > 0 && (
           <ul className="chat-context-chips" aria-label={t("composer.contextList")}>
             {chips.map((chip) => {
-              const label = chip.kind === "channel" ? `#${chip.name}` : chip.title;
+              const disambiguate =
+                chip.kind === "wiki" &&
+                (chip.disambiguate === true || (wikiCounts.titles.get(chip.title.toLowerCase()) ?? 0) > 1);
+              const duplicateFolderTitle =
+                chip.kind === "wiki" &&
+                (wikiCounts.folderTitles.get(
+                  `${(chip.folder ?? "").toLowerCase()}/${chip.title.toLowerCase()}`,
+                ) ?? 0) > 1;
+              const label =
+                chip.kind === "channel"
+                  ? `#${chip.name}`
+                  : !disambiguate
+                    ? chip.title
+                    : chip.folder !== undefined && chip.folder !== "" && !duplicateFolderTitle
+                      ? `${chip.folder}/${chip.title}`
+                      : `${chip.title} (${chip.slug})`;
               return (
                 <li key={chipKey(chip)}>
                   <Chip
                     className="chat-context-chip"
                     data-kind={chip.kind}
-                    title={chipReference(chip)}
+                    title={chipReference(chip, disambiguate)}
                     icon={<Icon icon={chip.kind === "channel" ? MessagesSquare : BookOpen} size="sm" />}
                     removeLabel={t("composer.removeContext", { label })}
                     onRemove={() => removeChip(chip)}

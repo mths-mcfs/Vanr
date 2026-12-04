@@ -196,8 +196,9 @@ export function ThreadPanel({
     new Set(messages.map((message) => message.id)),
     now,
   );
+  const rendered = root === undefined ? replies : [root, ...replies];
   const shownApprovalIds = new Set(
-    messages.flatMap((message) => (message.meta.approvalId !== undefined ? [message.meta.approvalId] : [])),
+    rendered.flatMap((message) => (message.meta.approvalId !== undefined ? [message.meta.approvalId] : [])),
   );
   // Who answers a message that names no one: the agents in the thread, the root's own agent among them.
   const spoke = [

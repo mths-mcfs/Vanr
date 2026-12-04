@@ -21,8 +21,10 @@ const RAW_PREVIEW_LIMIT = 4000;
 function RawToggle({ raw }: { raw: string }) {
   const t = useMessages("chat");
   const [open, setOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const id = useId();
-  const display = raw.length > RAW_PREVIEW_LIMIT ? `${raw.slice(0, RAW_PREVIEW_LIMIT)}…` : raw;
+  const isLong = raw.length > RAW_PREVIEW_LIMIT;
+  const display = isLong && !expanded ? `${raw.slice(0, RAW_PREVIEW_LIMIT)}…` : raw;
   return (
     <div className="chat-tool-card__raw">
       <Button
@@ -36,9 +38,16 @@ function RawToggle({ raw }: { raw: string }) {
         {open ? t("toolCard.hideRaw") : t("toolCard.showRaw")}
       </Button>
       {open && (
-        <pre id={id} className="chat-tool-card__pre">
-          {display === "" ? t("step.noOutput") : display}
-        </pre>
+        <>
+          <pre id={id} className="chat-tool-card__pre">
+            {display === "" ? t("step.noOutput") : display}
+          </pre>
+          {isLong && (
+            <Button size="sm" variant="ghost" onClick={() => setExpanded((value) => !value)}>
+              {expanded ? t("toolCard.showLessRaw") : t("toolCard.showFullRaw")}
+            </Button>
+          )}
+        </>
       )}
     </div>
   );
@@ -231,6 +240,7 @@ function SearchResultsCard({ card }: { card: SearchCardData }) {
 
 function RawToolCard({ card }: { card: RawToolCardData }) {
   const t = useMessages("chat");
+  const [expanded, setExpanded] = useState(false);
   const toolLabel =
     card.tool === "query_base"
       ? t("toolCard.queryBase")
@@ -240,7 +250,8 @@ function RawToolCard({ card }: { card: RawToolCardData }) {
           ? t("toolCard.search")
           : card.tool;
   const title = card.detail ? `${toolLabel} · ${card.detail}` : toolLabel;
-  const preview = card.raw.length > RAW_PREVIEW_LIMIT ? `${card.raw.slice(0, RAW_PREVIEW_LIMIT)}…` : card.raw;
+  const isLong = card.raw.length > RAW_PREVIEW_LIMIT;
+  const display = isLong && !expanded ? `${card.raw.slice(0, RAW_PREVIEW_LIMIT)}…` : card.raw;
   return (
     <article
       className="chat-tool-card"
@@ -261,7 +272,14 @@ function RawToolCard({ card }: { card: RawToolCardData }) {
         />
         {card.truncated && <Chip>{t("toolCard.truncated")}</Chip>}
       </header>
-      <pre className="chat-tool-card__pre">{preview === "" ? t("step.noOutput") : preview}</pre>
+      <pre className="chat-tool-card__pre">{display === "" ? t("step.noOutput") : display}</pre>
+      {isLong && (
+        <div className="chat-tool-card__raw">
+          <Button size="sm" variant="ghost" onClick={() => setExpanded((value) => !value)}>
+            {expanded ? t("toolCard.showLessRaw") : t("toolCard.showFullRaw")}
+          </Button>
+        </div>
+      )}
     </article>
   );
 }
