@@ -115,6 +115,22 @@ describe("a message's text", () => {
     ]);
   });
 
+  test("terminates tables before ATX headings and thematic breaks, and never starts a table on them", () => {
+    expect(blocksOf("| Topic |\n| --- |\n| Setup |\n# Next steps\nKeep | this suffix")).toEqual([
+      { kind: "table", headers: ["Topic"], alignments: [null], rows: [["Setup"]] },
+      { kind: "paragraph", lines: ["# Next steps", "Keep | this suffix"] },
+    ]);
+    expect(blocksOf("| Topic |\n| --- |\n| Setup |\n---\nKeep | this suffix")).toEqual([
+      { kind: "table", headers: ["Topic"], alignments: [null], rows: [["Setup"]] },
+      { kind: "paragraph", lines: ["---", "Keep | this suffix"] },
+    ]);
+    expect(blocksOf("| Topic |\n| --- |\n| Setup |\n***\nKeep | this suffix")).toEqual([
+      { kind: "table", headers: ["Topic"], alignments: [null], rows: [["Setup"]] },
+      { kind: "paragraph", lines: ["***", "Keep | this suffix"] },
+    ]);
+    expect(blocksOf("# Heading\n| --- |")).toEqual([{ kind: "paragraph", lines: ["# Heading", "| --- |"] }]);
+  });
+
   test("enforces the table cell budget across all tables in one message", () => {
     const makeTable = (cols: number, rows: number) => {
       const header = `| ${Array.from({ length: cols }, (_, i) => `c${i}`).join(" | ")} |`;

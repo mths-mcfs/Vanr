@@ -22,6 +22,9 @@ const BULLET = /^\s*[-*+]\s+(.*)$/;
 const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
 const QUOTED = /^>\s?(.*)$/;
 const OPEN_FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*).*$/;
+const ATX_HEADING = /^\s{0,3}#{1,6}(?:[ \t]|$)/;
+const THEMATIC_BREAK = /^\s{0,3}(\*|-|_)(?:[ \t]*\1){2,}[ \t]*$/;
+const INDENTED_QUOTE = /^\s{0,3}>/;
 const TABLE_DELIM_CELL = /^:?-{1,}:?$/;
 const SINGLE_DELIM_CELL = /^(:?-{1,}:|:-{1,}:?)$/;
 /** Caps expanded GFM table cells (cols * rows) across a message before padding sparse rows. */
@@ -120,16 +123,21 @@ function parseTableAlignments(line: string, expectedCols: number): TableAlign[] 
   return alignments;
 }
 
+function breaksTable(line: string): boolean {
+  return (
+    OPEN_FENCE.test(line) ||
+    INDENTED_QUOTE.test(line) ||
+    BULLET.test(line) ||
+    NUMBERED.test(line) ||
+    ATX_HEADING.test(line) ||
+    THEMATIC_BREAK.test(line)
+  );
+}
+
 function isTableStart(lines: readonly string[], at: number): boolean {
   if (at + 1 >= lines.length) return false;
   const headerLine = lines[at] ?? "";
-  if (
-    OPEN_FENCE.test(headerLine) ||
-    QUOTED.test(headerLine) ||
-    BULLET.test(headerLine) ||
-    NUMBERED.test(headerLine)
-  )
-    return false;
+  if (breaksTable(headerLine)) return false;
   const headers = splitTableRow(headerLine, false);
   if (headers === null || headers.length === 0) return false;
   return parseTableAlignments(lines[at + 1] ?? "", headers.length) !== null;
@@ -180,14 +188,7 @@ export function blocksOf(text: string): Block[] {
       let exceeded = cols > remainingCells;
       while (j < lines.length) {
         const next = lines[j] ?? "";
-        if (
-          next.trim() === "" ||
-          OPEN_FENCE.test(next) ||
-          QUOTED.test(next) ||
-          BULLET.test(next) ||
-          NUMBERED.test(next)
-        )
-          break;
+        if (next.trim() === "" || breaksTable(next)) break;
         const cells = splitTableRow(next, false);
         if (cells === null) break;
         if (!exceeded) {
