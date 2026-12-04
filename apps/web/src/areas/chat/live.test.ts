@@ -532,4 +532,49 @@ describe("whoever opens the conversation mid-run", () => {
     expect(store.held).toBe(false);
     rt.stop();
   });
+
+  test("same-run deltas straddling reconnect (early seq 3 + replayed seq 2) assemble complete text AB", () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    const store = channelRuns(rt, "ch_ord", clock, async () => []);
+    rt.start();
+    sockets.last.open();
+    rt.subscribe("ch_ord");
+    sockets.last.push({ type: "subscribed", channelId: "ch_ord", epoch: "g1", seq: 1 });
+    sockets.last.drop();
+    clock.advance(500);
+    sockets.last.open();
+    // Early live seq 3 ("B", textSeq 1) arrives before subscribed ack; replayed seq 2 ("A", textSeq 0) follows
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_ord",
+      seq: 3,
+      event: {
+        type: "run.text_delta",
+        runId: "run_same",
+        agentId: "agt_scout",
+        channelId: "ch_ord",
+        text: "B",
+        seq: 1,
+      },
+    });
+    sockets.last.push({ type: "subscribed", channelId: "ch_ord", epoch: "g1", seq: 3, replayed: 1 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_ord",
+      seq: 2,
+      replay: true,
+      event: { type: "run.text_delta", runId: "run_same", agentId: "agt_scout", text: "A", seq: 0 },
+    });
+    expect(store.runs.map((r) => [r.runId, r.text, r.lastSeq])).toEqual([["run_same", "AB", 1]]);
+    rt.stop();
+  });
 });

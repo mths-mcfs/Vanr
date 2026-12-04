@@ -206,7 +206,7 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(rt.channelStreamEpoch("ch_1")).toBe("gen_new");
   });
 
-  test("early toUser event during resume does not drop lower replayed channel sequence", () => {
+  test("early live event during resume is buffered and emitted strictly AFTER lower replayed same-run deltas", () => {
     const clock = new ManualClock();
     const sockets = fakeSockets();
     const received: AnyRealtimeEvent[] = [];
@@ -231,7 +231,7 @@ describe("RealtimeClient resumable stream cursors", () => {
       { type: "subscribe", channelId: "ch_1", afterSeq: 1, epoch: "gen_1" },
     ]);
 
-    // While server awaits canReadChannel, private `toUser` seq 3 arrives BEFORE subscribed ack!
+    // While server awaits canReadChannel, same-run delta seq 3 (textSeq 1, "B") arrives BEFORE subscribed ack!
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -239,15 +239,16 @@ describe("RealtimeClient resumable stream cursors", () => {
       seq: 3,
       event: {
         type: "run.text_delta",
-        runId: "r_draft",
+        runId: "r_same",
         agentId: "a1",
         channelId: "ch_1",
-        text: "draft-3",
-        seq: 0,
+        text: "B",
+        seq: 1,
       },
     });
-    // Confirmed cursor MUST remain 1 until replay completes
+    // Buffered until replay completes: cursor stays 1 and nothing emitted out of order yet!
     expect(rt.channelCursor("ch_1")).toBe(1);
+    expect(received).toHaveLength(0);
 
     // Server finishes auth, acks seq 3 with replayed: 1 (seq 2 only; seq 3 already sent via noteSent)
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 1 });
@@ -256,8 +257,10 @@ describe("RealtimeClient resumable stream cursors", () => {
       channelId: "ch_1",
       seq: 2,
       replay: true,
-      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-2", seq: 0 },
+      event: { type: "run.text_delta", runId: "r_same", agentId: "a1", text: "A", seq: 0 },
     });
+    // Replaying seq 2 finishes replay and flushes buffered seq 3 in strict ascending order [2, 3]!
+    expect(rt.channelCursor("ch_1")).toBe(3);
     // Duplicate seq 3 is still suppressed
     sockets.last.push({
       type: "event",
@@ -266,11 +269,11 @@ describe("RealtimeClient resumable stream cursors", () => {
       seq: 3,
       event: {
         type: "run.text_delta",
-        runId: "r_draft",
+        runId: "r_same",
         agentId: "a1",
         channelId: "ch_1",
         text: "DUP",
-        seq: 0,
+        seq: 1,
       },
     });
     // Next live seq 4 delivers normally
@@ -278,18 +281,18 @@ describe("RealtimeClient resumable stream cursors", () => {
       type: "event",
       channelId: "ch_1",
       seq: 4,
-      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-4", seq: 1 },
+      event: { type: "run.text_delta", runId: "r_same", agentId: "a1", text: "C", seq: 2 },
     });
 
     expect(rt.channelCursor("ch_1")).toBe(4);
     expect(received.map((e) => [e.seq, (e.payload as { text?: string }).text])).toEqual([
-      [3, "draft-3"],
-      [2, "pub-2"],
-      [4, "pub-4"],
+      [2, "A"],
+      [3, "B"],
+      [4, "C"],
     ]);
   });
 
-  test("preserves delivered early seq across pre-ack drops on same epoch and completes replay cleanly", () => {
+  test("buffered early seq dropped before ack replays in strict order on next reconnect without duplicates", () => {
     const clock = new ManualClock();
     const sockets = fakeSockets();
     const received: AnyRealtimeEvent[] = [];
@@ -310,7 +313,7 @@ describe("RealtimeClient resumable stream cursors", () => {
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
-    // Early `toUser` seq 3 arrives BEFORE `subscribed` ack
+    // Early `toUser` seq 3 arrives BEFORE `subscribed` ack -> buffered (NOT emitted yet)
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -318,16 +321,17 @@ describe("RealtimeClient resumable stream cursors", () => {
       seq: 3,
       event: {
         type: "run.text_delta",
-        runId: "r_draft",
+        runId: "r_same",
         agentId: "a1",
         channelId: "ch_1",
-        text: "draft-3",
-        seq: 0,
+        text: "B",
+        seq: 1,
       },
     });
     expect(rt.channelCursor("ch_1")).toBe(1);
+    expect(received).toHaveLength(0);
 
-    // Socket drops AGAIN BEFORE `subscribed` ack!
+    // Socket drops AGAIN BEFORE `subscribed` ack -> unconfirmed buffer discarded, next reconnect replays [2, 3]
     sockets.last.drop();
     clock.advance(2000);
     sockets.last.open();
@@ -342,9 +346,8 @@ describe("RealtimeClient resumable stream cursors", () => {
       channelId: "ch_1",
       seq: 2,
       replay: true,
-      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-2", seq: 0 },
+      event: { type: "run.text_delta", runId: "r_same", agentId: "a1", text: "A", seq: 0 },
     });
-    // Replayed seq 3 matches preserved early seq 3 -> suppressed AND decrements remainingReplay to 0 -> finishes resume!
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -353,11 +356,11 @@ describe("RealtimeClient resumable stream cursors", () => {
       replay: true,
       event: {
         type: "run.text_delta",
-        runId: "r_draft",
+        runId: "r_same",
         agentId: "a1",
         channelId: "ch_1",
-        text: "DUP-3",
-        seq: 0,
+        text: "B",
+        seq: 1,
       },
     });
     expect(rt.channelCursor("ch_1")).toBe(3);
@@ -367,13 +370,13 @@ describe("RealtimeClient resumable stream cursors", () => {
       type: "event",
       channelId: "ch_1",
       seq: 4,
-      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-4", seq: 1 },
+      event: { type: "run.text_delta", runId: "r_same", agentId: "a1", text: "C", seq: 2 },
     });
     expect(rt.channelCursor("ch_1")).toBe(4);
     expect(received.map((e) => [e.seq, (e.payload as { text?: string }).text])).toEqual([
-      [3, "draft-3"],
-      [2, "pub-2"],
-      [4, "pub-4"],
+      [2, "A"],
+      [3, "B"],
+      [4, "C"],
     ]);
   });
 

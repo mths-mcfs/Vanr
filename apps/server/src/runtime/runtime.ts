@@ -3009,15 +3009,20 @@ export class AgentRuntime implements RuntimePort {
     },
   ) {
     const { db } = this.deps;
+    // Canceled by the server's shutdown (nobody asked to stop): the work was left halfway, as with the fall
+    // that `start()` handles. Persist `errorCode = "interrupted"` so routine recovery distinguishes a
+    // graceful shutdown interruption from an explicit user cancellation (`errorCode = null`).
+    const interrupted = end.status === "canceled" && this.stopped && !live.canceledBy;
+    const errorCode = end.errorCode ?? (interrupted ? "interrupted" : null);
     live.status = end.status;
-    live.errorCode = end.errorCode ?? null;
+    live.errorCode = errorCode;
     await db
       .update(runs)
       .set({
         status: end.status,
         finishedAt: this.deps.now(),
         error: end.error ?? null,
-        errorCode: end.errorCode ?? null,
+        errorCode,
       })
       .where(eq(runs.id, live.runId));
     if (end.status === "canceled") {
@@ -3032,9 +3037,6 @@ export class AgentRuntime implements RuntimePort {
     }
     await this.closeWaits(live.runId);
     await this.markHandled(live, live.handles, end.handled);
-    // Canceled by the server's shutdown (nobody asked to stop): the work was left halfway, as with the fall
-    // that `start()` handles.
-    const interrupted = end.status === "canceled" && this.stopped && !live.canceledBy;
     await syncSessions(this.deps, {
       workspaceId: live.workspaceId,
       runId: live.runId,

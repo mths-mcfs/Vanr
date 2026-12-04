@@ -187,13 +187,31 @@ export class RealtimeClient {
    */
   private readonly pendingResume = new Map<
     string,
-    { confirmed: number; early: Set<number>; acked: boolean; targetSeq: number; remainingReplay: number }
+    {
+      confirmed: number;
+      /**
+       * Early live frames received before replay finishes, held keyed by `seq` so listeners always
+       * receive replayed + live events in strict ascending `seq` order (and pre-ack drops never
+       * double-deliver unconfirmed events).
+       */
+      buffered: Map<
+        number,
+        {
+          frame: {
+            channelId?: string;
+            scope?: "user" | "workspace";
+            seq?: number;
+            replay?: boolean;
+            event: { type: string } & Record<string, unknown>;
+          };
+          raw: unknown;
+        }
+      >;
+      acked: boolean;
+      targetSeq: number;
+      remainingReplay: number;
+    }
   >();
-  /**
-   * Early live sequence numbers delivered while a channel resume was awaiting `subscribed` ack,
-   * scoped to `channelEpoch` so a drop before ack never re-delivers them on the next reconnect.
-   */
-  private readonly deliveredEarly = new Map<string, { epoch: string | undefined; seqs: Set<number> }>();
   private readonly pendingUnsubscribes = new Map<string, number>();
   private readonly liveViews = new Set<string>();
   private readonly listeners = new Map<string, Set<Listener>>();
@@ -246,7 +264,6 @@ export class RealtimeClient {
     this.channelSeq.delete(channelId);
     this.channelEpoch.delete(channelId);
     this.pendingResume.delete(channelId);
-    this.deliveredEarly.delete(channelId);
     if (this.socket?.readyState === SOCKET_OPEN) {
       this.pendingUnsubscribes.set(channelId, (this.pendingUnsubscribes.get(channelId) ?? 0) + 1);
     }
@@ -325,12 +342,9 @@ export class RealtimeClient {
     const afterSeq = this.channelSeq.get(channelId);
     const epoch = this.channelEpoch.get(channelId);
     if (afterSeq !== undefined) {
-      const prior = this.deliveredEarly.get(channelId);
-      const earlyEntry = prior && prior.epoch === epoch ? prior : { epoch, seqs: new Set<number>() };
-      this.deliveredEarly.set(channelId, earlyEntry);
       this.pendingResume.set(channelId, {
         confirmed: afterSeq,
-        early: earlyEntry.seqs,
+        buffered: new Map(),
         acked: false,
         targetSeq: afterSeq,
         remainingReplay: 0,
@@ -463,7 +477,6 @@ export class RealtimeClient {
         this.channelSeq.delete(frame.channelId);
         this.channelEpoch.delete(frame.channelId);
         this.pendingResume.delete(frame.channelId);
-        this.deliveredEarly.delete(frame.channelId);
         const pending = this.pendingUnsubscribes.get(frame.channelId) ?? 0;
         if (pending > 0) {
           if (pending === 1) this.pendingUnsubscribes.delete(frame.channelId);
@@ -478,7 +491,6 @@ export class RealtimeClient {
           this.channelSeq.delete(frame.channelId);
           this.channelEpoch.delete(frame.channelId);
           this.pendingResume.delete(frame.channelId);
-          this.deliveredEarly.delete(frame.channelId);
           if (this.channels.delete(frame.channelId)) this.options.onUnsubscribed?.(frame.channelId);
         }
         return;
@@ -490,7 +502,6 @@ export class RealtimeClient {
         if (frame.resync === true) {
           const reason: ChannelResyncReason = frame.reason ?? "evicted";
           this.pendingResume.delete(frame.channelId);
-          this.deliveredEarly.delete(frame.channelId);
           if (frame.seq !== undefined) this.channelSeq.set(frame.channelId, frame.seq);
           else this.channelSeq.delete(frame.channelId);
           this.options.onChannelResync?.(frame.channelId, reason);
@@ -500,10 +511,8 @@ export class RealtimeClient {
         const resume = this.pendingResume.get(frame.channelId);
         if (resume) {
           if (frame.epoch !== undefined && prevEpoch !== undefined && frame.epoch !== prevEpoch) {
-            resume.early.clear();
+            resume.buffered.clear();
           }
-          const earlyRecord = this.deliveredEarly.get(frame.channelId);
-          if (earlyRecord && frame.epoch !== undefined) earlyRecord.epoch = frame.epoch;
           resume.acked = true;
           resume.targetSeq = frame.seq ?? resume.confirmed;
           resume.remainingReplay = frame.replayed ?? 0;
@@ -544,16 +553,36 @@ export class RealtimeClient {
 
   private finishResume(
     channelId: string,
-    resume: { confirmed: number; early: Set<number>; targetSeq: number },
+    resume: {
+      confirmed: number;
+      buffered: Map<
+        number,
+        {
+          frame: {
+            channelId?: string;
+            scope?: "user" | "workspace";
+            seq?: number;
+            replay?: boolean;
+            event: { type: string } & Record<string, unknown>;
+          };
+          raw: unknown;
+        }
+      >;
+      targetSeq: number;
+    },
   ) {
-    let highest = Math.max(resume.confirmed, resume.targetSeq);
-    for (const seq of resume.early) if (seq > highest) highest = seq;
-    this.channelSeq.set(channelId, highest);
     this.pendingResume.delete(channelId);
-    this.deliveredEarly.delete(channelId);
+    const sorted = [...resume.buffered.entries()].sort((a, b) => a[0] - b[0]);
+    let highest = Math.max(resume.confirmed, resume.targetSeq);
+    for (const [seq] of sorted) if (seq > highest) highest = seq;
+    this.channelSeq.set(channelId, highest);
+    for (const [seq, item] of sorted) {
+      if (seq <= resume.confirmed) continue;
+      this.emitFrame(item.frame, item.raw);
+    }
   }
 
-  private deliver(
+  private emitFrame(
     frame: {
       channelId?: string;
       scope?: "user" | "workspace";
@@ -563,48 +592,6 @@ export class RealtimeClient {
     },
     raw: unknown,
   ) {
-    if (frame.channelId !== undefined && frame.seq !== undefined) {
-      const resume = this.pendingResume.get(frame.channelId);
-      if (resume) {
-        // Suppress exact duplicates against both confirmed cursor and early-arriving sequences,
-        // WITHOUT letting an early higher seq (e.g. `toUser` seq 3) drop a lower replayed seq (seq 2).
-        // When a replayed frame matches an already-delivered early seq, still count it toward
-        // `remainingReplay` so the resume completes cleanly.
-        if (frame.seq <= resume.confirmed || resume.early.has(frame.seq)) {
-          if (frame.replay === true) {
-            if (frame.seq > resume.confirmed) {
-              resume.confirmed = frame.seq;
-              this.channelSeq.set(frame.channelId, resume.confirmed);
-            }
-            if (resume.acked) {
-              resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
-              if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
-            }
-          }
-          return;
-        }
-        if (frame.replay === true) {
-          if (frame.seq > resume.confirmed) resume.confirmed = frame.seq;
-          this.channelSeq.set(frame.channelId, resume.confirmed);
-          if (resume.acked) {
-            resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
-            if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
-          }
-        } else if (resume.acked && frame.seq > resume.targetSeq) {
-          // Live event arrived after the acked replay target: finalize resume and advance cursor.
-          this.finishResume(frame.channelId, resume);
-          this.channelSeq.set(frame.channelId, frame.seq);
-        } else {
-          // Early live event (e.g. `toUser` arriving while server awaited `canReadChannel`):
-          // record exact seq without promoting `confirmed` so lower replayed events still deliver.
-          resume.early.add(frame.seq);
-        }
-      } else if (this.channels.has(frame.channelId)) {
-        const prev = this.channelSeq.get(frame.channelId);
-        if (prev !== undefined && frame.seq <= prev) return;
-        this.channelSeq.set(frame.channelId, frame.seq);
-      }
-    }
     const { type, ...rest } = frame.event;
     if (!isBrowserEvent(type)) return this.ignore(`unknown event ${type}`, raw);
     const payload = BROWSER_EVENTS[type].check(rest, "$.event");
@@ -625,6 +612,54 @@ export class RealtimeClient {
     } as AnyRealtimeEvent;
     for (const l of this.listeners.get(type) ?? []) l(event);
     for (const l of this.anyListeners) l(event);
+  }
+
+  private deliver(
+    frame: {
+      channelId?: string;
+      scope?: "user" | "workspace";
+      seq?: number;
+      replay?: boolean;
+      event: { type: string } & Record<string, unknown>;
+    },
+    raw: unknown,
+  ) {
+    if (frame.channelId !== undefined && frame.seq !== undefined) {
+      const resume = this.pendingResume.get(frame.channelId);
+      if (resume) {
+        if (frame.seq <= resume.confirmed) {
+          if (frame.replay === true && resume.acked) {
+            resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
+            if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
+          }
+          return;
+        }
+        if (frame.replay === true) {
+          resume.confirmed = frame.seq;
+          this.channelSeq.set(frame.channelId, resume.confirmed);
+          // Drop any buffered early copy of this exact seq so finishResume won't re-emit it.
+          resume.buffered.delete(frame.seq);
+          this.emitFrame(frame, raw);
+          if (resume.acked) {
+            resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
+            if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
+          }
+          return;
+        }
+        // Buffer early/concurrent live frames while replay is in progress instead of emitting them
+        // out of order: finishResume will flush them in strict ascending `seq` order once replay ends.
+        if (!resume.buffered.has(frame.seq)) {
+          resume.buffered.set(frame.seq, { frame, raw });
+        }
+        return;
+      }
+      if (this.channels.has(frame.channelId)) {
+        const prev = this.channelSeq.get(frame.channelId);
+        if (prev !== undefined && frame.seq <= prev) return;
+        this.channelSeq.set(frame.channelId, frame.seq);
+      }
+    }
+    this.emitFrame(frame, raw);
   }
 }
 

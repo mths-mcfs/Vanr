@@ -19,7 +19,7 @@ import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import { claim, settle } from "../src/claims";
 import { textProvider } from "../src/debate-benchmark";
-import { debateWorkflowId, openDebate, resumeDebates } from "../src/debates";
+import { debateWorkflowId, openDebate, resumeDebates, scheduleAdvance } from "../src/debates";
 import { bindDurableDeps, DURABLE_SCHEMA, durableVersion, getDurableDeps } from "../src/durable";
 import { validateAgUiEvent } from "../src/realtime/ag-ui";
 import { DEFAULT_CHANNEL_BUFFER_SIZE } from "../src/realtime/hub";
@@ -1383,19 +1383,24 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           key: "lost-claim-1",
         });
         if (regLostClaim.duplicate) throw new Error("unexpected duplicate");
+        let stolenCount = 0;
         const origCompleteLost = s1.deps.runtime.complete;
         s1.deps.runtime.complete = async (...args) => {
           const out = await origCompleteLost.apply(s1.deps.runtime, args);
           // Simulate another attempt stealing the `effect_keys` claim before `createFile.inTx` runs
-          await s1.deps.db
+          const stolen = await s1.deps.db
             .update(schema.effectKeys)
             .set({ runId: "stolen.token" })
-            .where(eq(schema.effectKeys.key, `routine-file:${regLostClaim.run.id}`));
+            .where(eq(schema.effectKeys.key, `routine-file:${regLostClaim.run.id}`))
+            .returning({ key: schema.effectKeys.key });
+          stolenCount = stolen.length;
           return out;
         };
         try {
           const lostOut = await startRoutineRun(s1.deps, regLostClaim.run);
+          expect(stolenCount).toBe(1);
           expect(lostOut.status).toBe("failed");
+          expect(lostOut.summary).toContain("lost or expired before commit");
           const lostDocs = await s1.deps.db
             .select()
             .from(files)
@@ -1451,15 +1456,16 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           }
           return origCompleteQ.apply(s1.deps.runtime, args);
         };
+        let p1: Promise<unknown> | null = null;
         try {
-          const p1 = startRoutineRun(s1.deps, regQ1.run);
+          p1 = startRoutineRun(s1.deps, regQ1.run);
           await q1Started;
           // Fire B while A is running -> B's base workflow `rtn:<B>` parks B as `queued` and finishes `SUCCESS`
           const parkedQ2 = await startRoutineRun(s1.deps, regQ2.run);
           expect(parkedQ2.status).toBe("queued");
           // Now release A -> `stepCompleteRoutine` computes fork `:f1` for B and launches it IMMEDIATELY!
           releaseQ1();
-          const doneQ1 = await p1;
+          const doneQ1 = (await p1) as Awaited<ReturnType<typeof startRoutineRun>>;
           expect(doneQ1.status).toBe("ok");
           await waitFor(async () => {
             const [bRow] = await s1.deps.db
@@ -1473,7 +1479,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           `;
           expect(q2ForkWf?.workflow_uuid).toBe(routineWorkflowId(regQ2.run.id, 1));
         } finally {
+          releaseQ1();
           s1.deps.runtime.complete = origCompleteQ;
+          await p1?.catch(() => {});
         }
 
         // 10. Workspace-visible manual debate concluding triggers a `debate.concluded` routine from
@@ -1532,18 +1540,220 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           `;
           return wf?.status === "SUCCESS";
         });
+        await s1.deps.runtime.settle();
+
+        // 11. `advanceDurable` local fallback (`!canUseDurable(deps)`) checks `.more` on `step()` and stops
+        //     after 1 step on a `human_turn` debate (never spinning 500 times).
+        const humanFallbackDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Fallback human turn",
+          goal: "Verify advanceDurable local fallback checks .more",
+          agentIds: [],
+          userIds: [ana.user.id],
+          speakers: [{ type: "person", id: ana.user.id }],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+          deferAdvance: true,
+        });
+        await s1.deps.db
+          .update(debates)
+          .set({ phase: "human_turn" })
+          .where(eq(debates.id, humanFallbackDeb.id));
+        let nowReads = 0;
+        let fallbackQueries = 0;
+        const origNow = s1.deps.now;
+        const origSelect = s1.deps.db.select.bind(s1.deps.db);
+        const fallbackDeps = { ...s1.deps };
+        Object.defineProperty(fallbackDeps, "now", {
+          enumerable: true,
+          get() {
+            // Return live `now` for `scheduleAdvance`'s `canUseDurable` check so we enter `advanceDurable`,
+            // then return a distinct function inside `advanceDurable` so `!canUseDurable(deps)` triggers!
+            return nowReads++ === 0 ? origNow : () => origNow();
+          },
+        });
+        s1.deps.db.select = ((...args: Parameters<typeof origSelect>) => {
+          fallbackQueries++;
+          return origSelect(...args);
+        }) as typeof s1.deps.db.select;
+        try {
+          scheduleAdvance(fallbackDeps, humanFallbackDeb.id);
+          await s1.deps.runtime.settle();
+        } finally {
+          s1.deps.db.select = origSelect;
+        }
+        // `step()` reads debate + dropOutside once and returns `{ more: false }` -> stays parked, far below 500 spins!
+        expect(fallbackQueries).toBeLessThan(10);
+        const [afterFallback] = await s1.deps.db
+          .select()
+          .from(debates)
+          .where(eq(debates.id, humanFallbackDeb.id));
+        expect(afterFallback?.status).toBe("open");
+        expect(afterFallback?.phase).toBe("human_turn");
+
+        // 12. Crash recovery of transactional `debate.concluded` outbox (after `status: "done"` committed
+        //     and before `fireRoutineEvent` ran): server #2 drains the outbox once without re-synthesizing.
+        const outboxDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Outbox Crash Recovery Debate",
+          goal: "Verify debate.concluded outbox survives crash",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, outboxDeb.id));
+          return d?.status === "done";
+        });
+        await s1.deps.runtime.settle();
+        const outboxSynthPostsBefore = await s1.deps.db
+          .select()
+          .from(debatePosts)
+          .where(and(eq(debatePosts.debateId, outboxDeb.id), eq(debatePosts.kind, "synthesis")));
+        expect(outboxSynthPostsBefore).toHaveLength(1);
+        // Simulate crash between `status: "done"` commit and `fireRoutineEvent`: delete the triggered
+        // execution for `outboxDeb`, re-insert the pending transactional outbox row, and rewind the workflow.
+        await s1.deps.db
+          .delete(routineExecutions)
+          .where(
+            and(
+              eq(routineExecutions.routineId, onConcludedRtn.id),
+              eq(routineExecutions.dedupeKey, `event:debate.concluded:${outboxDeb.id}`),
+            ),
+          );
+        await s1.deps.db.insert(schema.effectKeys).values({
+          key: `debate:concluded:${outboxDeb.id}`,
+          workspaceId,
+          tool: "debate.concluded",
+          runId: null,
+          status: "pending",
+          output: {
+            content: JSON.stringify({ decision: "Ship", summary: "Outbox summary" }),
+            isError: false,
+          },
+          createdAt: new Date(),
+        });
+        const outboxDebWfId = debateWorkflowId(outboxDeb.id);
+
+        // 13. Routine conversation recovery: preserve explicit user cancellation (`status: "canceled", errorCode: null`)
+        //     without restarting the agent, while still recovering shutdown interruptions (`errorCode: "interrupted"`).
+        const makeConvRoutine = (name: string) =>
+          insertRoutine(s1.deps, {
+            workspaceId,
+            active: true,
+            createdBy: ana.user.id,
+            author: { type: "person", id: ana.user.id },
+            content: {
+              name,
+              prompt: "Reply in general",
+              agentId: agt.id,
+              target: { kind: "channel", channelId: general },
+              triggers: [{ kind: "webhook" }],
+              policy: {
+                missed: "once",
+                missedWindowMin: 60,
+                overlap: "skip",
+                maxCostUsd: 2,
+                maxSteps: 12,
+                maxMinutes: 30,
+                retries: 0,
+                pauseAfterFailures: 3,
+                alert: "dm",
+                review: false,
+              },
+            },
+          });
+        const userCancelRtn = await makeConvRoutine("User Cancel Routine");
+        const shutdownIntRtn = await makeConvRoutine("Shutdown Interrupt Routine");
+        const regUserCancel = await registerFire(s1.deps, userCancelRtn.id, {
+          trigger: "webhook",
+          key: "user-cancel-1",
+        });
+        const regShutdownInt = await registerFire(s1.deps, shutdownIntRtn.id, {
+          trigger: "webhook",
+          key: "shutdown-int-1",
+        });
+        if (regUserCancel.duplicate || regShutdownInt.duplicate) throw new Error("unexpected duplicate");
+        const ucDone = await startRoutineRun(s1.deps, regUserCancel.run);
+        const siDone = await startRoutineRun(s1.deps, regShutdownInt.run);
+        expect(ucDone.status).toBe("ok");
+        expect(siDone.status).toBe("ok");
+        // Seed trigger messages + prior runs:
+        // - userCancelRtn: prior run `status: "canceled", errorCode: null` (explicit user stop) -> MUST NOT re-run!
+        // - shutdownIntRtn: prior run `status: "canceled", errorCode: "interrupted"` (shutdown) -> MUST recover & reply!
+        const [ucTrigger] = await s1.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regUserCancel.run.id}`));
+        const [siTrigger] = await s1.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regShutdownInt.run.id}`));
+        if (!ucTrigger || !siTrigger) throw new Error("expected routine trigger messages");
+        const [ucPriorRun] = await s1.deps.db
+          .select()
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, ucTrigger.id));
+        const [siPriorRun] = await s1.deps.db
+          .select()
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, siTrigger.id));
+        if (!ucPriorRun || !siPriorRun) throw new Error("expected prior runs");
+        await s1.deps.db.delete(messages).where(eq(messages.runId, ucPriorRun.id));
+        await s1.deps.db.delete(messages).where(eq(messages.runId, siPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "canceled", errorCode: null, error: null })
+          .where(eq(schema.runs.id, ucPriorRun.id));
+        await s1.deps.db
+          .update(schema.runs)
+          .set({ status: "canceled", errorCode: "interrupted", error: null })
+          .where(eq(schema.runs.id, siPriorRun.id));
+        for (const [execRow, rtnRow] of [
+          [regUserCancel.run, userCancelRtn],
+          [regShutdownInt.run, shutdownIntRtn],
+        ] as const) {
+          await s1.deps.db
+            .update(routineExecutions)
+            .set({
+              status: "running",
+              startedAt,
+              deadlineAt,
+              finishedAt: null,
+              summary: null,
+              summaryKey: null,
+            })
+            .where(eq(routineExecutions.id, execRow.id));
+          await s1.deps.db
+            .update(routines)
+            .set({ runningSince: startedAt, runningUntil: deadlineAt })
+            .where(eq(routines.id, rtnRow.id));
+        }
+        const ucWfId = routineWorkflowId(regUserCancel.run.id);
+        const siWfId = routineWorkflowId(regShutdownInt.run.id);
 
         await dbosSrv.stop();
         dbosSrv = null;
 
-        // Rewind `verWfId` to PENDING (crash between claim and execute) and `zeroWfId` to PENDING (only step 0 returning false!)
+        // Rewind workflows to PENDING so server #2 recovers them all via DBOS:
         await admin`
-          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${verWfId}
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${verWfId}, ${ucWfId}, ${siWfId})
+        `;
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs
+          where workflow_uuid = ${outboxDebWfId}
+            and function_id = (
+              select max(function_id) from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${outboxDebWfId}
+            )
         `;
         await admin`
           update ${admin(DURABLE_SCHEMA)}.workflow_status
           set status = 'PENDING', output = null, error = null
-          where workflow_uuid in (${verWfId}, ${zeroWfId})
+          where workflow_uuid in (${verWfId}, ${zeroWfId}, ${outboxDebWfId}, ${ucWfId}, ${siWfId})
         `;
         await admin`
           update ${admin(DURABLE_SCHEMA)}.operation_outputs
@@ -1577,9 +1787,62 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             .from(routineExecutions)
             .where(eq(routineExecutions.id, regVer.run.id));
           const [zDeb] = await s2.deps.db.select().from(debates).where(eq(debates.id, zeroPendingDeb.id));
-          return vExec?.status === "ok" && zDeb?.status === "done";
+          const [outboxExec] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(
+              and(
+                eq(routineExecutions.routineId, onConcludedRtn.id),
+                eq(routineExecutions.dedupeKey, `event:debate.concluded:${outboxDeb.id}`),
+              ),
+            );
+          const [ucAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regUserCancel.run.id));
+          const [siAfter] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regShutdownInt.run.id));
+          return (
+            vExec?.status === "ok" &&
+            zDeb?.status === "done" &&
+            outboxExec?.status === "ok" &&
+            ucAfter?.status === "failed" &&
+            siAfter?.status === "ok"
+          );
         });
         await s2.deps.runtime.settle();
+
+        // Outbox drained cleanly without re-synthesizing `outboxDeb`!
+        const outboxSynthPostsAfter = await s2.deps.db
+          .select()
+          .from(debatePosts)
+          .where(and(eq(debatePosts.debateId, outboxDeb.id), eq(debatePosts.kind, "synthesis")));
+        expect(outboxSynthPostsAfter).toHaveLength(1);
+        const [remainingOutbox] = await s2.deps.db
+          .select()
+          .from(schema.effectKeys)
+          .where(eq(schema.effectKeys.key, `debate:concluded:${outboxDeb.id}`));
+        expect(remainingOutbox).toBeUndefined();
+
+        // User-canceled routine preserved `canceled` with ZERO new agent runs; shutdown-interrupted routine recovered!
+        const [ucExecAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regUserCancel.run.id));
+        expect(ucExecAfter?.reason).toBe("canceled");
+        expect(ucExecAfter?.summaryKey).toBe("routines.run.canceled");
+        const ucRunsAfter = await s2.deps.db
+          .select()
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, ucTrigger.id));
+        expect(ucRunsAfter).toHaveLength(1);
+        const siRunsAfter = await s2.deps.db
+          .select()
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, siTrigger.id));
+        expect(siRunsAfter).toHaveLength(2);
 
         // Claimed v1 routine wrote a FILE (v1 target), NOT a channel message (v2 target)!
         const [vExecAfter] = await s2.deps.db

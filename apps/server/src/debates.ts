@@ -863,9 +863,70 @@ async function advanceLocal(deps: AppDeps, debateId: string) {
   }
 }
 
+const CONCLUDED_OUTBOX_PREFIX = "debate:concluded:";
+const concludedOutboxKey = (debateId: string) => `${CONCLUDED_OUTBOX_PREFIX}${debateId}`;
+
+async function hasPendingConcludedOutbox(db: Db, debateId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ key: schema.effectKeys.key })
+    .from(schema.effectKeys)
+    .where(
+      and(eq(schema.effectKeys.key, concludedOutboxKey(debateId)), eq(schema.effectKeys.status, "pending")),
+    );
+  return !!row;
+}
+
+const concludedOutboxSchema = z.object({
+  decision: z.string().nullable(),
+  summary: z.string(),
+});
+
+async function drainConcludedOutbox(
+  deps: AppDeps,
+  row: DebateRow,
+  opts?: { deferRoutineStart?: boolean },
+): Promise<string[]> {
+  const key = concludedOutboxKey(row.id);
+  const [outbox] = await deps.db
+    .select()
+    .from(schema.effectKeys)
+    .where(and(eq(schema.effectKeys.key, key), eq(schema.effectKeys.status, "pending")));
+  if (!outbox) return [];
+  const parsed = outbox.output?.content
+    ? concludedOutboxSchema.safeParse(JSON.parse(outbox.output.content))
+    : null;
+  const fallback = synthesisOf(row)?.structured;
+  const decision = parsed?.success ? parsed.data.decision : (fallback?.decision ?? null);
+  const summary = parsed?.success ? parsed.data.summary : (fallback?.summary ?? "");
+  let triggered: string[] = [];
+  // A debate a routine opened doesn't fire a routine again (keeps one from feeding the other forever).
+  if (originOf(row)?.kind !== "routine" && (await audience(deps.db, row)) === "workspace") {
+    const runs = await fireRoutineEvent(
+      deps,
+      {
+        workspaceId: row.workspaceId,
+        event: "debate.concluded",
+        eventId: row.id,
+        context: `Debate "${row.title}" concluded.\n\n${decision ?? ""}\n\n${summary}`.trim(),
+        facts: {
+          author: row.createdBy,
+          labels: [],
+          text: `${row.title}\n${decision ?? ""}\n${summary}`,
+        },
+      },
+      { deferStart: opts?.deferRoutineStart },
+    );
+    triggered = runs.map((r) => r.id);
+  }
+  await deps.db.delete(schema.effectKeys).where(eq(schema.effectKeys.key, key));
+  return triggered;
+}
+
 async function debateNeedsAction(deps: AppDeps, debateId: string): Promise<boolean> {
   const [row] = await deps.db.select().from(debates).where(eq(debates.id, debateId));
-  if (row?.status !== "open") return false;
+  if (!row) return false;
+  if (row.status === "done") return hasPendingConcludedOutbox(deps.db, debateId);
+  if (row.status !== "open") return false;
   // Re-evaluate pending people's access before deciding to stay parked in `human_turn`: if the last
   // pending person lost access to a private channel or workspace, drop them and advance the debate.
   if (row.phase !== "concluding" && (await dropOutside(deps, row))) return true;
@@ -886,7 +947,7 @@ async function advanceDurable(deps: AppDeps, debateId: string) {
     do {
       state.again.delete(debateId);
       if (!canUseDurable(deps)) {
-        for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId))) break;
+        for (let guard = 0; guard < 500; guard++) if (!(await step(deps, debateId)).more) break;
         continue;
       }
       const baseId = debateWorkflowId(debateId);
@@ -1226,7 +1287,14 @@ async function step(
 ): Promise<{ more: boolean; triggeredRoutineExecutions: string[] }> {
   const { db } = deps;
   const [row] = await db.select().from(debates).where(eq(debates.id, debateId));
-  if (row?.status !== "open") return { more: false, triggeredRoutineExecutions: [] };
+  if (!row) return { more: false, triggeredRoutineExecutions: [] };
+  // Recovery after a crash between committing `status: "done"` and draining `debate.concluded`:
+  // drain the transactional outbox without re-running synthesis.
+  if (row.status === "done") {
+    const triggeredRoutineExecutions = await drainConcludedOutbox(deps, row, opts);
+    return { more: false, triggeredRoutineExecutions };
+  }
+  if (row.status !== "open") return { more: false, triggeredRoutineExecutions: [] };
   // A round never waits on someone who can't read the debate anymore (a new round seats everyone again).
   if (row.phase !== "concluding" && (await dropOutside(deps, row))) {
     return { more: true, triggeredRoutineExecutions: [] };
@@ -1861,6 +1929,29 @@ async function synthesize(
         .returning();
       post = inserted ?? null;
     }
+    // Persist a transactional outbox marker in `effect_keys` inside the same DB transaction that
+    // commits `status: "done"`, so a crash before `fireRoutineEvent` runs still dispatches matching
+    // `debate.concluded` routines on recovery without re-running synthesis.
+    if (originOf(fresh)?.kind !== "routine" && !privateDebate) {
+      await tx
+        .insert(schema.effectKeys)
+        .values({
+          key: concludedOutboxKey(row.id),
+          workspaceId: row.workspaceId,
+          tool: "debate.concluded",
+          runId: null,
+          status: "pending",
+          output: {
+            content: JSON.stringify({
+              decision: structured.decision ?? null,
+              summary: structured.summary,
+            }),
+            isError: false,
+          },
+          createdAt: deps.now(),
+        })
+        .onConflictDoNothing();
+    }
     return {
       status: "done",
       phase: null,
@@ -1894,27 +1985,7 @@ async function synthesize(
       title: row.title,
     });
   }
-  // A debate a routine opened doesn't fire a routine again (keeps one from feeding the other forever).
-  if (originOf(done)?.kind !== "routine" && (await audience(db, done)) === "workspace") {
-    const runs = await fireRoutineEvent(
-      deps,
-      {
-        workspaceId: row.workspaceId,
-        event: "debate.concluded",
-        eventId: row.id,
-        context:
-          `Debate "${row.title}" concluded.\n\n${structured.decision ?? ""}\n\n${structured.summary}`.trim(),
-        facts: {
-          author: row.createdBy,
-          labels: [],
-          text: `${row.title}\n${structured.decision ?? ""}\n${structured.summary}`,
-        },
-      },
-      { deferStart: opts?.deferRoutineStart },
-    );
-    return runs.map((r) => r.id);
-  }
-  return [];
+  return drainConcludedOutbox(deps, done, opts);
 }
 
 /**
@@ -1957,12 +2028,23 @@ export async function stopDebate(
  */
 export async function resumeDebates(deps: AppDeps): Promise<number> {
   const open = await deps.db.select().from(debates).where(eq(debates.status, "open"));
+  const pendingOutboxes = await deps.db
+    .select({ key: schema.effectKeys.key })
+    .from(schema.effectKeys)
+    .where(and(eq(schema.effectKeys.tool, "debate.concluded"), eq(schema.effectKeys.status, "pending")));
+  const outboxDebateIds = pendingOutboxes
+    .map((o) =>
+      o.key.startsWith(CONCLUDED_OUTBOX_PREFIX) ? o.key.slice(CONCLUDED_OUTBOX_PREFIX.length) : "",
+    )
+    .filter((id) => id.length > 0);
   if (!canUseDurable(deps)) {
-    for (const { id } of open) scheduleAdvance(deps, id);
-    return open.length;
+    const ids = new Set([...open.map((r) => r.id), ...outboxDebateIds]);
+    for (const id of ids) scheduleAdvance(deps, id);
+    return ids.size;
   }
   const activeVersion = durableVersion();
   let resumed = 0;
+  const openIds = new Set(open.map((r) => r.id));
   for (const row of open) {
     const latest = await findLatestWorkflow(debateWorkflowId(row.id));
     if (!latest) {
@@ -1993,6 +2075,32 @@ export async function resumeDebates(deps: AppDeps): Promise<number> {
       if (!(await debateNeedsAction(deps, row.id))) continue;
     }
     scheduleAdvance(deps, row.id);
+    resumed++;
+  }
+  // Drain any `done` debates that crashed after committing `status: "done"` before `debate.concluded` fired.
+  for (const debateId of outboxDebateIds) {
+    if (openIds.has(debateId)) continue;
+    const latest = await findLatestWorkflow(debateWorkflowId(debateId));
+    if (
+      latest &&
+      (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+      latest.applicationVersion === activeVersion
+    ) {
+      // Active DBOS workflow will replay `debate_step` and drain the outbox on its own; schedule an
+      // advance check after it settles in case its cached step already exited.
+      scheduleAdvance(deps, debateId);
+      resumed++;
+      continue;
+    }
+    if (!latest) {
+      const state = loopState(deps);
+      if (!state.running.has(debateId)) {
+        deps.runtime.track(advanceLocal(deps, debateId), "debate.legacy_resume");
+      }
+      resumed++;
+      continue;
+    }
+    scheduleAdvance(deps, debateId);
     resumed++;
   }
   return resumed;

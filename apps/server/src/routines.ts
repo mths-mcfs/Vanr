@@ -1884,19 +1884,32 @@ async function execute(
   if (!trigger) return { ...fail("routines.run.error", "Message not saved", "error"), ...session };
   // A test's thread exists from its opener on: the run history links to it even when the agent stays silent.
   if (test) await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
-  // Crash recovery check: if an earlier attempt of this execution already ran the agent for this trigger
-  // message before a crash, reuse a completed run (or a non-canceled reply already posted) instead of
-  // starting a duplicate agent run; if the prior run was interrupted mid-flight without replying, proceed
-  // to start a fresh run with the same `limits.effectKey` so committed tool side effects remain idempotent.
+  // Crash recovery check:
+  // - If the prior run was explicitly canceled (user stop or archived agent, NOT shutdown interruption),
+  //   preserve that terminal cancellation instead of restarting the agent.
+  // - If the prior run completed (or posted a non-canceled reply before a crash/shutdown interruption),
+  //   reuse its outcome without starting a duplicate agent run.
+  // - If the prior run was interrupted by crash/shutdown without replying, proceed to start a fresh run
+  //   with the same `limits.effectKey` so committed tool side effects remain idempotent.
   const [priorRun] = await db
     .select()
     .from(runs)
     .where(and(eq(runs.sourceMessageId, trigger.id), eq(runs.agentId, agent.id)))
     .orderBy(desc(runs.createdAt), desc(runs.id))
     .limit(1);
+  if (priorRun?.status === "canceled" && priorRun.errorCode !== "interrupted") {
+    return {
+      ...fail("routines.run.canceled", priorRun.error ?? "The agent failed", "canceled"),
+      ...session,
+      runId: priorRun.id,
+      ...(test ? { wouldDo } : {}),
+    };
+  }
   if (
     priorRun &&
-    (priorRun.status === "done" || (priorRun.status === "failed" && priorRun.errorCode === "interrupted"))
+    (priorRun.status === "done" ||
+      ((priorRun.status === "failed" || priorRun.status === "canceled") &&
+        priorRun.errorCode === "interrupted"))
   ) {
     const [priorReply] = await db
       .select({ id: messages.id, body: messages.body, meta: messages.meta })
@@ -2275,6 +2288,10 @@ export async function fireRoutineEvent(
     if (!reg.duplicate) {
       triggered.push(reg.run);
       if (!opts?.deferStart) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.event");
+    } else if (opts?.deferStart && reg.run?.status === "pending") {
+      // Recovery re-entry after a crash between `registerFire` and clearing the outbox: return the
+      // still-pending execution so the workflow body starts its deterministic `rtn:<id>` workflow immediately.
+      triggered.push(reg.run);
     }
   }
   return triggered;
