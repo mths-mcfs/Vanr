@@ -43,6 +43,7 @@ export function readZip(
   bytes: Uint8Array,
   want: (name: string) => boolean,
   limits: ExtractLimits = DEFAULT_LIMITS,
+  deadlineMs?: number,
 ): Map<string, Uint8Array> {
   const out = new Map<string, Uint8Array>();
   let total = 0;
@@ -80,8 +81,13 @@ export function readZip(
   try {
     // DEFLATE can expand roughly 1032 bytes per input byte. Bound each synchronous inflate.
     const step = Math.max(1, Math.min(1024, Math.floor(Math.min(limits.entryBytes, limits.zipBytes) / 1032)));
-    for (let at = 0; at < bytes.length && !failure; at += step)
+    for (let at = 0; at < bytes.length && !failure; at += step) {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        failure = new Error("extraction timed out");
+        break;
+      }
       uz.push(bytes.subarray(at, at + step), at + step >= bytes.length);
+    }
   } catch (err) {
     if (!failure) throw new ExtractError(`invalid zip: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -123,20 +129,28 @@ export type OnChild = (pid: number | null) => void;
 async function readStdoutCapped(
   stream: ReadableStream<Uint8Array> | number | undefined,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (!stream || typeof stream === "number") return "";
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const onAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
     for (;;) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) throw new ExtractError("the document output exceeds the size limit");
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.cancel().catch(() => {});
   }
   return new TextDecoder().decode(concat(chunks, total));
@@ -147,10 +161,15 @@ async function zipDocument(
   type: string,
   limits: ExtractLimits,
   onChild?: OnChild,
+  signal?: AbortSignal,
+  deadlineMs?: number,
 ): Promise<Page[]> {
-  const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits);
+  if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+  const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits, deadlineMs);
   if (!parts.size) return [];
   const stdin = zipSync(Object.fromEntries(parts), { level: 0 });
+  if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs))
+    throw signal?.reason instanceof Error ? signal.reason : new Error("extraction timed out");
   const child = Bun.spawn(
     [process.execPath, `${import.meta.dir}/extract-native.ts`, type, JSON.stringify(limits)],
     {
@@ -162,21 +181,42 @@ async function zipDocument(
     },
   );
   const maxStdout = limits.stdoutBytes ?? MAX_STDOUT_BYTES;
-  let out: string;
-  let code: number;
-  try {
-    onChild?.(child.pid);
-    out = await readStdoutCapped(child.stdout, maxStdout);
-    code = await child.exited;
-  } catch (err) {
+  let reaped = false;
+  const killAndReap = async () => {
+    if (!reaped) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      await child.exited.catch(() => {});
+      reaped = true;
+    }
+  };
+  const onAbort = () => {
     try {
       child.kill("SIGKILL");
     } catch {
       // Already exited.
     }
-    await child.exited.catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let out: string;
+  let code: number;
+  try {
+    onChild?.(child.pid);
+    if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+    out = await readStdoutCapped(child.stdout, maxStdout, signal);
+    code = await child.exited;
+    reaped = true;
+    if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+  } catch (err) {
+    await killAndReap();
+    if (signal?.aborted)
+      throw signal.reason instanceof Error ? signal.reason : new Error("extraction timed out");
     throw err;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     onChild?.(null);
   }
   if (code !== 0) throw new ExtractError("the document takes too much memory or time to read");
@@ -188,6 +228,31 @@ async function zipDocument(
   }
   if ("error" in result) throw new ExtractError(result.error);
   return inSlideOrder(result.pages, parts);
+}
+
+/**
+ * Extracts a zip-based document (Office, OpenDocument, EPUB) directly under the caller's process supervision,
+ * so the native extractor subprocess is always owned, killed, and reaped (`child.exited`) before settling.
+ */
+export async function extractZipDocument(
+  bytes: Uint8Array,
+  type: string,
+  limits: ExtractLimits = DEFAULT_LIMITS,
+  timeoutMs = EXTRACT_TIMEOUT_MS,
+  onChild?: OnChild,
+): Promise<Page[]> {
+  if (timeoutMs <= 0) throw new Error("extraction timed out");
+  const controller = new AbortController();
+  const deadlineMs = Date.now() + timeoutMs;
+  const timer = setTimeout(() => {
+    controller.abort(new Error("extraction timed out"));
+  }, timeoutMs);
+  try {
+    const pages = await zipDocument(bytes, type, limits, onChild, controller.signal, deadlineMs);
+    return capped(pages, limits.textChars);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const attribute = (tag: string, name: string) =>

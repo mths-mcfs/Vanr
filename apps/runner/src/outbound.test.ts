@@ -921,4 +921,21 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
     id: "req_1",
     event: { kind: "text", text: "val=[secret TOKEN]! [secret TOKEN]" },
   });
+
+  // Final socket serialization still redacts a configured secret overlapping past a self-referential label.
+  const overlapping: [string, string][] = [
+    ["TOKEN", "[secret:TOKEN]"],
+    ["TOKEN]tail", "[secret:OTHER]"],
+  ];
+  const rawOverlap = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: "[secret:TOKEN]tail" },
+    overlapping,
+  );
+  expect(rawOverlap).not.toContain("TOKEN]tail");
+  expect(JSON.parse(rawOverlap as string)).toEqual({
+    type: "output",
+    id: "req_1",
+    stream: "stdout",
+    chunk: "[secret:[secret:OTHER]",
+  });
 });

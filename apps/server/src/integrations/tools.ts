@@ -315,8 +315,12 @@ export function connectionTools(
               err instanceof Error && secrets ? outsideText(err, [...secrets, ...secretsSentBy(client)]) : "";
             const why = `${conn.label} failed: ${said || "the server did not answer"}`;
             // A credential rejected in use: the connectors screen must say "Reconnect".
-            if (err instanceof McpAuthRequired) await markNeedsReconnect(deps, conn.id);
-            return why;
+            if (err instanceof McpAuthRequired) {
+              await markNeedsReconnect(deps, conn.id);
+              return why;
+            }
+            const notice = said ? injectionNotice("tool result", said) : "";
+            return notice ? `${notice}\n\n${why}` : why;
           };
           let client: McpClient | undefined;
           try {

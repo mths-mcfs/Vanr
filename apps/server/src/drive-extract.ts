@@ -16,7 +16,7 @@ import { randomId } from "@vanr/engine/ids";
 import { and, asc, eq, exists, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "./context";
-import { DEFAULT_LIMITS, EXTRACT_TIMEOUT_MS, type Page } from "./drive-extract-core";
+import { DEFAULT_LIMITS, EXTRACT_TIMEOUT_MS, extractZipDocument, type Page } from "./drive-extract-core";
 import { confirmBlobs, DestinationChanged, discardBlob, StorageUnavailable } from "./integrations/storage";
 import { log } from "./logger";
 import { reindex } from "./search-index";
@@ -77,14 +77,16 @@ export function extractable(type: string, drive: AppDeps["config"]["drive"]): bo
 type WorkerMessage = { child: number | null } | { ok: true; pages: Page[] } | { ok: false; error: string };
 
 /**
- * Extracts in a Worker; past the deadline the Worker is terminated (a PDF that hangs doesn't hold the server), and
- * so is the process it started, which wouldn't end with it.
+ * Extracts off the request path with a deadline. Zip documents run the native extractor subprocess directly
+ * under this supervisor (never inside a Worker that gets terminated), so the child handle is always killed
+ * and reaped before settling. Pure-JS extractors (PDF, HTML, text) run in a Worker with a hard timeout.
  */
 export function extractInWorker(
   bytes: Uint8Array,
   type: string,
   timeoutMs = EXTRACT_TIMEOUT_MS,
 ): Promise<Page[]> {
+  if (isZipDocument(type)) return extractZipDocument(bytes, type, DEFAULT_LIMITS, timeoutMs);
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url).href);
   return new Promise<Page[]>((resolve, reject) => {
     let child: number | null = null;

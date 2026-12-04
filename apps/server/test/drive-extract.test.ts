@@ -2,6 +2,7 @@
 // against a hostile file (zip bomb, a zip with thousands of entries, a document that repeats itself, the Worker's
 // deadline).
 import { describe, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -458,4 +459,33 @@ describe("native extractor stdout cap and child lifecycle", () => {
       spawn.mockRestore();
     }
   });
+
+  test("timeout kills and reaps the native child (neither live process nor zombie remains)", async () => {
+    const slow = makeEpub(["A".repeat(1_000_000)], Array(5000).fill(0));
+    const origSpawn = Bun.spawn;
+    const pids: number[] = [];
+    const spawn = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
+      const proc = origSpawn(...args);
+      pids.push(proc.pid);
+      return proc;
+    }) as typeof Bun.spawn);
+    try {
+      // Test both a running-child deadline and a tight spawn-window deadline.
+      for (const timeoutMs of [200, 5]) {
+        await expect(extractInWorker(slow, EPUB, timeoutMs)).rejects.toThrow("extraction timed out");
+      }
+      expect(pids.length).toBeGreaterThanOrEqual(1);
+      // Immediately after rejection, every spawned child is already dead AND reaped (no /proc/<pid> zombie).
+      for (const pid of pids) {
+        expect(existsSync(`/proc/${pid}`)).toBe(false);
+      }
+      const running = Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "extract-native"])
+        .stdout.toString()
+        .split("\n")
+        .filter(Boolean);
+      expect(running).toEqual([]);
+    } finally {
+      spawn.mockRestore();
+    }
+  }, 15_000);
 });

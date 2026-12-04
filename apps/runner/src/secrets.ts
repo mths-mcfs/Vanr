@@ -672,28 +672,66 @@ export function secretTextForms(value: string): string[] {
   return [...forms].filter((f) => f.length > 0);
 }
 
-function prepare(masks: readonly [string, string][]): [string, string][] {
+interface PreparedMasks {
+  forms: [string, string][];
+  /**
+   * Self-referential label forms `[labelForm, label]` where one of that label's own secret forms appears
+   * inside `labelForm`. Preserved on rescan ONLY when no configured secret overlaps across or past the
+   * label, and no different secret matches inside it.
+   */
+  labels: [string, string][];
+}
+
+function prepare(masks: readonly [string, string][]): PreparedMasks {
   const forms = masks.flatMap(([v, label]) => secretTextForms(v).map((f): [string, string] => [f, label]));
-  if (!forms.length) return forms;
-  // Preserve already-emitted mask labels when a secret value appears inside a label so a second pass
-  // (such as StreamMasker followed by outbound serialize) never expands `[secret TOKEN]` into
-  // `[secret [secret TOKEN]]`.
+  if (!forms.length) return { forms, labels: [] };
+  const labels: [string, string][] = [];
   const seen = new Set<string>();
   const existing = new Set(forms.map(([f]) => f));
-  for (const [, label] of masks) {
+  for (const [v, label] of masks) {
     if (!label || seen.has(label)) continue;
-    seen.add(label);
+    const ownForms = secretTextForms(v);
     const labelForms = secretTextForms(label);
-    if (forms.some(([f]) => f !== label && labelForms.some((lf) => lf !== f && lf.includes(f)))) {
-      for (const lf of labelForms) {
-        if (!existing.has(lf)) {
-          existing.add(lf);
-          forms.push([lf, lf]);
-        }
+    if (!ownForms.some((f) => labelForms.some((lf) => lf !== f && lf.includes(f)))) continue;
+    seen.add(label);
+    for (const lf of labelForms) {
+      if (!existing.has(lf)) labels.push([lf, label]);
+    }
+  }
+  return { forms, labels };
+}
+
+/**
+ * Checks whether a candidate emitted label `[i, end)` is free of any conflicting secret match:
+ * - `"blocked"` if any configured secret overlapping `[i, end)` extends past `end` or belongs to a
+ *   different label (so credential redaction is never bypassed);
+ * - `"hold"` if `!final` and such a conflicting secret could still complete with more input;
+ * - `"ok"` when only the label's own self-referential secret(s) sit strictly inside `[i, end)`.
+ */
+function checkLabelPreservation(
+  text: string,
+  i: number,
+  end: number,
+  label: string,
+  forms: readonly [string, string][],
+  final: boolean,
+): "ok" | "blocked" | "hold" {
+  let hold = false;
+  for (let j = i; j < end; j++) {
+    for (const [v, vLabel] of forms) {
+      if (text.startsWith(v, j)) {
+        if (j + v.length > end || vLabel !== label) return "blocked";
+      } else if (
+        !final &&
+        text.length - j < v.length &&
+        v.startsWith(text.slice(j)) &&
+        (j + v.length > end || vLabel !== label)
+      ) {
+        hold = true;
       }
     }
   }
-  return forms;
+  return hold ? "hold" : "ok";
 }
 
 /**
@@ -705,6 +743,7 @@ function scan(
   text: string,
   masks: readonly [string, string][],
   final: boolean,
+  labels: readonly [string, string][] = [],
 ): { out: string; rest: string } {
   let out = "";
   let plain = 0;
@@ -720,6 +759,28 @@ function scan(
     }
     // A longer secret could still match here: wait for the next piece before deciding.
     if (open) break;
+    if (labels.length) {
+      let labelMatch: [string, string] | null = null;
+      let labelOpen = false;
+      for (const l of labels) {
+        const [lf] = l;
+        if (text.startsWith(lf, i)) {
+          if (!labelMatch || lf.length > labelMatch[0].length) labelMatch = l;
+        } else if (!final && text.length - i < lf.length && lf.startsWith(text.slice(i))) labelOpen = true;
+      }
+      if (labelOpen) break;
+      if (labelMatch && (!match || labelMatch[0].length > match[0].length)) {
+        const end = i + labelMatch[0].length;
+        const verdict = checkLabelPreservation(text, i, end, labelMatch[1], masks, final);
+        if (verdict === "hold") break;
+        if (verdict === "ok") {
+          out += text.slice(plain, i) + labelMatch[0];
+          i = end;
+          plain = i;
+          continue;
+        }
+      }
+    }
     if (match) {
       out += text.slice(plain, i) + match[1];
       i += match[0].length;
@@ -732,7 +793,7 @@ function scan(
 /** Replaces each secret (in all its forms) with its label: leftmost match first, the longest one there, no overlap. */
 export function maskSecrets(text: string, masks: [string, string][]): string {
   const prepared = prepare(masks);
-  return prepared.length ? scan(text, prepared, true).out : text;
+  return prepared.forms.length ? scan(text, prepared.forms, true, prepared.labels).out : text;
 }
 
 /**
@@ -743,7 +804,7 @@ export function maskSecrets(text: string, masks: [string, string][]): string {
 export class StreamMasker {
   private held = "";
   private source: [string, string][] | null = null;
-  private prepared: [string, string][] = [];
+  private prepared: PreparedMasks = { forms: [], labels: [] };
 
   /**
    * `masks`: the list, or a function that gives the current one. With a function the list is read again at
@@ -752,7 +813,7 @@ export class StreamMasker {
    */
   constructor(private readonly masks: [string, string][] | (() => [string, string][])) {}
 
-  private current(): [string, string][] {
+  private current(): PreparedMasks {
     const list = typeof this.masks === "function" ? this.masks() : this.masks;
     const same =
       list === this.source ||
@@ -767,20 +828,20 @@ export class StreamMasker {
   }
 
   push(chunk: string): string {
-    const masks = this.current();
-    if (!masks.length) {
+    const { forms, labels } = this.current();
+    if (!forms.length) {
       const out = this.held + chunk;
       this.held = "";
       return out;
     }
-    const { out, rest } = scan(this.held + chunk, masks, false);
+    const { out, rest } = scan(this.held + chunk, forms, false, labels);
     this.held = rest;
     return out;
   }
 
   end(): string {
-    const masks = this.current();
-    const rest = masks.length ? scan(this.held, masks, true).out : this.held;
+    const { forms, labels } = this.current();
+    const rest = forms.length ? scan(this.held, forms, true, labels).out : this.held;
     this.held = "";
     return rest;
   }

@@ -183,21 +183,56 @@ test("property: what is held between two pieces never passes the longest secret 
   expect(cuts).toBeGreaterThan(5000);
 });
 
-describe("self-referential and cross-referential mask labels", () => {
-  test("maskSecrets and StreamMasker are idempotent when a secret value appears inside a mask label", () => {
+describe("self-referential and overlapping mask labels", () => {
+  test("maskSecrets and StreamMasker are idempotent when a secret value appears inside its own mask label", () => {
     const selfRef: [string, string][] = [["TOKEN", "[secret TOKEN]"]];
     const once = stream(["before TO", "KEN after"], selfRef);
     expect(once).toBe("before [secret TOKEN] after");
     expect(maskSecrets(once, selfRef)).toBe("before [secret TOKEN] after");
     expect(maskSecrets(`${once} TOKEN`, selfRef)).toBe("before [secret TOKEN] after [secret TOKEN]");
     expect(stream([...once], selfRef)).toBe("before [secret TOKEN] after");
+  });
 
-    const crossRef: [string, string][] = [
+  test("label preservation never exempts a secret overlapping past a label or matching inside label boundaries", () => {
+    const overlapping: [string, string][] = [
       ["TOKEN", "[secret:TOKEN]"],
-      ["secret", "[secret:OTHER]"],
+      ["TOKEN]tail", "[secret:OTHER]"],
     ];
-    const mixed = stream(["use TO", "KEN and sec", "ret now"], crossRef);
-    expect(mixed).toBe("use [secret:TOKEN] and [secret:OTHER] now");
-    expect(maskSecrets(mixed, crossRef)).toBe("use [secret:TOKEN] and [secret:OTHER] now");
+    // Genuine emitted label with no overlapping secret stays idempotent.
+    const emitted = stream(["TO", "KEN"], overlapping);
+    expect(emitted).toBe("[secret:TOKEN]");
+    expect(maskSecrets(emitted, overlapping)).toBe("[secret:TOKEN]");
+    for (let i = 0; i <= "[secret:TOKEN] ok".length; i++) {
+      expect(stream(["[secret:TOKEN] ok".slice(0, i), "[secret:TOKEN] ok".slice(i)], overlapping)).toBe(
+        "[secret:TOKEN] ok",
+      );
+    }
+
+    // Secret starting inside the label and extending past `]` is ALWAYS redacted (both batch and every stream cut).
+    const leakInput = "[secret:TOKEN]tail";
+    expect(maskSecrets(leakInput, overlapping)).toBe("[secret:[secret:OTHER]");
+    for (let i = 0; i <= leakInput.length; i++) {
+      expect(stream([leakInput.slice(0, i), leakInput.slice(i)], overlapping)).toBe("[secret:[secret:OTHER]");
+    }
+
+    // Secrets strictly inside or equal to another label's text are NEVER exempted.
+    expect(
+      maskSecrets("[secret:TOKEN]", [
+        ["TOKEN", "[secret:TOKEN]"],
+        ["ret:TOK", "[secret:OTHER]"],
+      ]),
+    ).toBe("[sec[secret:OTHER]EN]");
+    expect(
+      maskSecrets("[secret:TOKEN]", [
+        ["TOKEN", "[secret:TOKEN]"],
+        ["[secret:TOKEN", "[secret:OTHER]"],
+      ]),
+    ).toBe("[secret:OTHER]]");
+    expect(
+      maskSecrets("[secret:TOKEN]", [
+        ["TOKEN", "[secret:TOKEN]"],
+        ["[secret:TOKEN]", "[secret:OTHER]"],
+      ]),
+    ).toBe("[secret:OTHER]");
   });
 });
