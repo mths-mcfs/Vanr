@@ -57,7 +57,7 @@ import { payloadHash } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
 import type { BudgetScope } from "@vanr/engine/usage";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, eq, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AgentRow, agentBudgetScope, seesSpend } from "./agents";
 import { canReadChannel, channelInWorkspace, isChannelMember, readableChannelsSql } from "./channels";
@@ -832,11 +832,15 @@ export function registerDebateWorkflow() {
   return registeredDebateWorkflow;
 }
 
-const loops = new WeakMap<object, { running: Set<string>; again: Set<string> }>();
+const SWEEP_PAGE_SIZE = 50;
+const MAX_INSPECT_PER_TICK = 100;
+const MAX_RECOVER_PER_TICK = 20;
+
+const loops = new WeakMap<object, { running: Set<string>; again: Set<string>; sweepCursor: string | null }>();
 function loopState(deps: AppDeps) {
   let state = loops.get(deps.hub);
   if (!state) {
-    state = { running: new Set(), again: new Set() };
+    state = { running: new Set(), again: new Set(), sweepCursor: null };
     loops.set(deps.hub, state);
   }
   return state;
@@ -2167,27 +2171,70 @@ export async function debateDeadlines(deps: AppDeps) {
     }
   }
   // Recover open durable debates (even with no deadline) whose workflow errored or exited while still actionable.
+  // Uses keyset pagination with a per-instance rotating cursor so parked `human_turn` debates can never starve later rows.
   if (canUseDurable(deps) && !isDurableStopping()) {
     const activeVersion = durableVersion();
     const state = loopState(deps);
-    const open = await deps.db
-      .select({ id: debates.id })
-      .from(debates)
-      .where(eq(debates.status, "open"))
-      .orderBy(asc(sql`case when ${debates.phase} = 'human_turn' then 1 else 0 end`), asc(debates.updatedAt))
-      .limit(20);
-    for (const { id } of open) {
-      if (state.running.has(id)) continue;
-      const latest = await findLatestWorkflow(debateWorkflowId(id));
-      if (!latest) continue;
-      if (
-        (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
-        latest.applicationVersion === activeVersion
-      ) {
-        continue;
+    const startCursor = state.sweepCursor;
+    let cursor = startCursor;
+    let wrapped = false;
+    let inspected = 0;
+    let recovered = 0;
+    while (inspected < MAX_INSPECT_PER_TICK && recovered < MAX_RECOVER_PER_TICK && !isDurableStopping()) {
+      const pageLimit = Math.min(SWEEP_PAGE_SIZE, MAX_INSPECT_PER_TICK - inspected);
+      const cursorFilter = wrapped
+        ? cursor !== null && startCursor !== null
+          ? and(gt(debates.id, cursor), lte(debates.id, startCursor))
+          : startCursor !== null
+            ? lte(debates.id, startCursor)
+            : undefined
+        : cursor !== null
+          ? gt(debates.id, cursor)
+          : undefined;
+      const where = cursorFilter ? and(eq(debates.status, "open"), cursorFilter) : eq(debates.status, "open");
+      const page = await deps.db
+        .select({ id: debates.id })
+        .from(debates)
+        .where(where)
+        .orderBy(asc(debates.id))
+        .limit(pageLimit);
+      for (const { id } of page) {
+        if (isDurableStopping() || inspected >= MAX_INSPECT_PER_TICK || recovered >= MAX_RECOVER_PER_TICK) {
+          break;
+        }
+        inspected++;
+        cursor = id;
+        state.sweepCursor = id;
+        if (state.running.has(id)) continue;
+        const latest = await findLatestWorkflow(debateWorkflowId(id));
+        if (!latest) continue;
+        if (
+          (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+          latest.applicationVersion === activeVersion
+        ) {
+          continue;
+        }
+        if (!(await debateNeedsAction(deps, id))) continue;
+        scheduleAdvance(deps, id);
+        recovered++;
       }
-      if (!(await debateNeedsAction(deps, id))) continue;
-      scheduleAdvance(deps, id);
+      if (isDurableStopping() || inspected >= MAX_INSPECT_PER_TICK || recovered >= MAX_RECOVER_PER_TICK) {
+        break;
+      }
+      if (wrapped && cursor === startCursor) {
+        break;
+      }
+      if (page.length < pageLimit) {
+        if (!wrapped) {
+          state.sweepCursor = null;
+          cursor = null;
+          if (startCursor !== null) {
+            wrapped = true;
+            continue;
+          }
+        }
+        break;
+      }
     }
   }
 }
