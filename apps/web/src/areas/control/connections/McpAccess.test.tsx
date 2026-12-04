@@ -2,12 +2,19 @@
 // picks read-only scopes (chat, wiki and issues by default; bases, drive, memories and calendar opt-in), sees
 // the token once inside the command to paste, and revokes it. Each token is the person's own.
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../../test/app.tsx";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { type App, newServer, renderApp } from "../../../../test/app.tsx";
 
 const WS = "workspace_birchwood";
 const PATH = `/workspace/${WS}/settings/mcp`;
 const section = () => screen.findByRole("region", { name: "Tokens for outside agents" });
+const mutationCacheText = (app: App) =>
+  JSON.stringify(
+    app.runtime.queryClient
+      .getMutationCache()
+      .getAll()
+      .map((each) => each.state),
+  );
 
 describe("tokens for outside agents", () => {
   test("a member makes a token with default scopes, sees it once in the command, and revokes it", async () => {
@@ -39,6 +46,7 @@ describe("tokens for outside agents", () => {
 
     await app.user.click(within(part).getByRole("button", { name: "I copied it" }));
     expect(part.querySelector(".mcp-access__command") === null).toBe(true);
+    await waitFor(() => expect(mutationCacheText(app)).not.toContain("vanrmcp_"));
     const list = within(part).getByRole("list", { name: "Your tokens" });
     expect(list.textContent).toContain("Laptop");
     expect(list.textContent).toContain("Chat");
@@ -146,7 +154,7 @@ describe("tokens for outside agents", () => {
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
   });
 
-  test("withholds the copy command and offers direct revoke when the server grants different scopes than requested", async () => {
+  test("withholds the copy command, keeps the bearer out of the mutation cache, and offers dismiss or direct revoke on scope mismatch", async () => {
     const server = newServer();
     server.agentAccess.legacyMcpTokens = true;
     const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
@@ -166,9 +174,73 @@ describe("tokens for outside agents", () => {
     expect(part.querySelector(".mcp-access__command")).toBeNull();
     expect(part.textContent).not.toContain("claude mcp add");
     expect(part.textContent).not.toContain("vanrmcp_");
+    // The raw bearer never enters TanStack's MutationCache while the warning is visible.
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
 
-    await app.user.click(within(callout).getByRole("button", { name: "Revoke" }));
-    await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
+    await app.user.click(within(callout).getByRole("button", { name: "Dismiss" }));
     expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
+
+    // Creating another mismatched token still keeps the bearer out of the cache and supports direct revoke.
+    await app.user.type(within(part).getByLabelText("Name"), "Drive only");
+    await app.user.click(within(part).getByRole("checkbox", { name: "Chat" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Wiki" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Issues" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Drive" }));
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+
+    const secondTitle = await within(part).findByText("Token created with different access than requested");
+    const secondCallout = secondTitle.closest(".vr-callout") as HTMLElement;
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
+    await app.user.click(within(secondCallout).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(1));
+    expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
+    expect(mutationCacheText(app)).not.toContain("vanrmcp_");
+  });
+
+  test("two synchronous Revoke clicks send one delete and close the mismatch warning without an error", async () => {
+    const server = newServer();
+    server.agentAccess.legacyMcpTokens = true;
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+
+    await app.user.type(within(part).getByLabelText("Name"), "Bases only");
+    await app.user.click(within(part).getByRole("checkbox", { name: "Chat" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Wiki" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Issues" }));
+    await app.user.click(within(part).getByRole("checkbox", { name: "Bases" }));
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+
+    const title = await within(part).findByText("Token created with different access than requested");
+    const callout = title.closest(".vr-callout") as HTMLElement;
+    const calloutRevoke = within(callout).getByRole("button", { name: "Revoke" });
+
+    await act(async () => {
+      fireEvent.click(calloutRevoke);
+      fireEvent.click(calloutRevoke);
+    });
+
+    await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
+    expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(1);
+    expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Same synchronous latch protects the token list's Revoke button.
+    server.agentAccess.legacyMcpTokens = false;
+    await app.user.type(within(part).getByLabelText("Name"), "Laptop");
+    await app.user.click(within(part).getByRole("button", { name: "Create token" }));
+    await within(part).findByText("Copy this now: the token won't show again.");
+    await app.user.click(within(part).getByRole("button", { name: "I copied it" }));
+
+    const list = within(part).getByRole("list", { name: "Your tokens" });
+    const rowRevoke = within(list).getByRole("button", { name: "Revoke Laptop" });
+    await act(async () => {
+      fireEvent.click(rowRevoke);
+      fireEvent.click(rowRevoke);
+    });
+
+    await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
+    expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
