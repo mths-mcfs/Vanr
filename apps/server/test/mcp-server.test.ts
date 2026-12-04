@@ -1101,4 +1101,144 @@ describe("the product's MCP server", () => {
     expect(read205.status).toBe(200);
     expect(read205.body.result.contents?.[0]?.text).toContain("Body for page 205");
   });
+
+  test("200-column base with long names budgets columns under MAX_TEXT for 0 rows, 1+ rows, and vanr://bases resource", async () => {
+    const t = await team();
+    const base = await ok(call(t.ana, "POST", `${t.w}/bases`, { title: "Mega Schema" }), 201);
+    const table = base.tables[0];
+    const extraDefs = Array.from({ length: 199 }, (_, i) => ({
+      id: `wide_col_${String(i).padStart(3, "0")}`,
+      name: `Column_${String(i).padStart(3, "0")}_${"n".repeat(88)}`,
+      type: "text" as const,
+    }));
+    await ok(
+      call(t.ana, "PUT", `${t.w}/bases/${base.id}/tables/${table.id}/schema`, {
+        defs: [...table.defs, ...extraDefs],
+        parentVersion: table.schemaVersion,
+      }),
+    );
+
+    const token = (await newToken(t.ana, t.w, "mega-cols", ["bases"])).token;
+
+    // (a) 0 rows: stays valid JSON <= MAX_TEXT with columnsTruncated & totalColumns.
+    const emptyRaw = await text(token, "query_base", { baseId: base.id });
+    expect(emptyRaw.length).toBeLessThanOrEqual(20_000);
+    const emptyParsed = JSON.parse(emptyRaw) as {
+      columns: unknown[];
+      columnsTruncated?: boolean;
+      totalColumns?: number;
+      total: number;
+      nextCursor: string | null;
+      rows: unknown[];
+    };
+    expect(emptyParsed.columnsTruncated).toBe(true);
+    expect(emptyParsed.totalColumns).toBe(200);
+    expect(emptyParsed.columns.length).toBeLessThan(200);
+    expect(emptyParsed.total).toBe(0);
+    expect(emptyParsed.rows).toEqual([]);
+    expect(emptyParsed.nextCursor).toBeNull();
+
+    const emptyRes = await rpc(token, "resources/read", { uri: `vanr://bases/${base.id}` });
+    const emptyResText = emptyRes.body.result.contents?.[0]?.text ?? "";
+    expect(emptyResText.length).toBeLessThanOrEqual(20_000);
+    expect(emptyResText).toContain("Total columns: 200");
+    expect(emptyResText).toContain("## Rows");
+
+    // (b) 1+ rows: stays valid JSON <= MAX_TEXT, includes rows, and cursor pagination recovers every row.
+    const rowTitles = ["Alpha item", "Beta item", "Gamma item"];
+    for (const title of rowTitles) {
+      await ok(
+        call(t.ana, "POST", `${t.w}/bases/${base.id}/tables/${table.id}/rows`, {
+          props: {
+            [table.titlePropId]: title,
+            wide_col_000: `val-${title}-${"z".repeat(450)}`,
+          },
+        }),
+        201,
+      );
+    }
+
+    const recovered: string[] = [];
+    let cursor: string | null = null;
+    let guard = 0;
+    do {
+      const raw = await text(token, "query_base", {
+        baseId: base.id,
+        limit: 25,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(raw.length).toBeLessThanOrEqual(20_000);
+      const parsed = JSON.parse(raw) as {
+        columnsTruncated?: boolean;
+        totalColumns?: number;
+        total: number;
+        nextCursor: string | null;
+        rows: { id: string; values: Record<string, string> }[];
+      };
+      expect(parsed.columnsTruncated).toBe(true);
+      expect(parsed.totalColumns).toBe(200);
+      expect(parsed.total).toBe(3);
+      expect(parsed.rows.length).toBeGreaterThanOrEqual(1);
+      for (const r of parsed.rows) {
+        const titleKey = Object.keys(r.values).find((k) => !k.startsWith("Column_")) ?? "";
+        recovered.push(r.values[titleKey] ?? "");
+      }
+      cursor = parsed.nextCursor;
+      guard++;
+    } while (cursor !== null && guard < 10);
+
+    expect(recovered).toEqual(rowTitles);
+
+    const populatedRes = await rpc(token, "resources/read", { uri: `vanr://bases/${base.id}` });
+    const populatedResText = populatedRes.body.result.contents?.[0]?.text ?? "";
+    expect(populatedResText.length).toBeLessThanOrEqual(20_000);
+    expect(populatedResText).toContain("## Rows");
+    expect(populatedResText).toContain("Alpha item");
+  });
+
+  test("oversized Drive uploads return metadata-only even when extracted text is stored", async () => {
+    const t = await team();
+    const fileId = newId("file");
+    const now = server.deps.now();
+    await server.deps.db.insert(schema.files).values({
+      id: fileId,
+      workspaceId: t.workspaceId,
+      title: "Giant Extracted Archive",
+      kind: "file",
+      version: 1,
+      createdBy: { type: "person", id: t.ana.user.id },
+      updatedBy: { type: "person", id: t.ana.user.id },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await server.deps.db.insert(schema.fileVersions).values({
+      fileId,
+      version: 1,
+      author: { type: "person", id: t.ana.user.id },
+      blobKey: `files/${t.workspaceId}/${fileId}/1-oversized`,
+      fileName: "huge.txt",
+      contentType: "text/plain",
+      detectedType: "text/plain",
+      size: 3 * 1024 * 1024,
+      text: "EXTRACTED_OVERSIZED_SECRET_BODY",
+      pages: [{ page: 1, markdown: "EXTRACTED_OVERSIZED_PAGE_BODY" }],
+      extractStatus: "ready",
+      createdAt: now,
+    });
+
+    const token = (await newToken(t.ana, t.w, "drive-oversized", ["drive"])).token;
+    const toolOut = await text(token, "read_file", { fileId });
+    expect(toolOut).toContain("Giant Extracted Archive");
+    expect(toolOut).toContain("Oversized file");
+    expect(toolOut).not.toContain("EXTRACTED_OVERSIZED_SECRET_BODY");
+    expect(toolOut).not.toContain("EXTRACTED_OVERSIZED_PAGE_BODY");
+
+    const resOut =
+      (await rpc(token, "resources/read", { uri: `vanr://drive/${fileId}` })).body.result.contents?.[0]
+        ?.text ?? "";
+    expect(resOut).toContain("Giant Extracted Archive");
+    expect(resOut).toContain("Oversized file");
+    expect(resOut).not.toContain("EXTRACTED_OVERSIZED_SECRET_BODY");
+    expect(resOut).not.toContain("EXTRACTED_OVERSIZED_PAGE_BODY");
+  });
 });

@@ -35,14 +35,17 @@ export const MCP_CALENDAR_MAX_DAYS = 90;
 const MAX_CELL_TEXT = 500;
 const MAX_DRIVE_INLINE_BYTES = 2 * 1024 * 1024;
 const BASE_RESOURCE_ROWS = 50;
+const BASE_ROW_RESERVE = 4_000;
 const CALENDAR_RESOURCE_PAST_DAYS = 30;
 const CALENDAR_RESOURCE_FUTURE_DAYS = 90;
 const BUSY_CAP = 200;
+const CUT_SUFFIX = "\n…(cut)";
 
 export class McpToolError extends Error {}
 
 export const NOT_VISIBLE = "Not found or not visible to you.";
-export const cut = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT)}\n…(cut)` : s);
+export const cut = (s: string) =>
+  s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT - CUT_SUFFIX.length)}${CUT_SUFFIX}` : s;
 export const toolMissing = () => new McpToolError(NOT_VISIBLE);
 
 export async function orMissing<T>(read: Promise<T>, onMissing: () => Error = toolMissing): Promise<T> {
@@ -128,14 +131,33 @@ export async function listBasesRead(
   );
 }
 
+type ColumnMeta = { id: string; name: string; type: string };
+type QueryRowItem = { id: string; values: Record<string, string> };
+
+function budgetColumns<T>(
+  allColumns: readonly T[],
+  fits: (columns: T[], columnsTruncated: boolean) => boolean,
+): { columns: T[]; columnsTruncated: boolean } {
+  if (fits([...allColumns], false)) return { columns: [...allColumns], columnsTruncated: false };
+  let lo = 0;
+  let hi = allColumns.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (fits(allColumns.slice(0, mid), true)) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return { columns: allColumns.slice(0, best), columnsTruncated: true };
+}
+
 function shrinkRowToFit(
-  row: { id: string; values: Record<string, string> },
+  row: QueryRowItem,
   nextCursor: string | null,
-  serialize: (
-    rows: { id: string; values: Record<string, string> }[],
-    nextCursor: string | null,
-    truncated: boolean,
-  ) => string,
+  serialize: (rows: QueryRowItem[], nextCursor: string | null, truncated: boolean) => string,
 ): string {
   for (const cap of [250, 120, 60, 24, 8]) {
     const shrunkValues: Record<string, string> = {};
@@ -185,22 +207,26 @@ export async function queryBaseRead(
     linkedTitles(deps.db, table, page.rows),
   ]);
   const offset = input.cursor ? Number.parseInt(input.cursor, 10) : 0;
-  const allItems = page.rows.map((r) => ({ id: r.id, values: rowValues(table, r, names, linked) }));
-  const basePayload = {
-    baseId: base.id,
-    title: base.title,
-    tableId: table.id,
-    columns: table.defs.map((d) => ({ id: d.id, name: d.name, type: d.type })),
-    total: page.total,
-  };
-  const serialize = (
-    rows: { id: string; values: Record<string, string> }[],
+  const allColumns: ColumnMeta[] = table.defs.map((d) => ({ id: d.id, name: d.name, type: d.type }));
+  const allItems: QueryRowItem[] = page.rows.map((r) => ({
+    id: r.id,
+    values: rowValues(table, r, names, linked),
+  }));
+  const serializeWithColumns = (
+    columns: ColumnMeta[],
+    columnsTruncated: boolean,
+    rows: QueryRowItem[],
     nextCursor: string | null,
     truncated: boolean,
   ) =>
     JSON.stringify(
       {
-        ...basePayload,
+        baseId: base.id,
+        title: base.title,
+        tableId: table.id,
+        columns,
+        ...(columnsTruncated ? { columnsTruncated: true, totalColumns: allColumns.length } : {}),
+        total: page.total,
         nextCursor,
         ...(truncated ? { truncated: true } : {}),
         rows,
@@ -209,8 +235,29 @@ export async function queryBaseRead(
       1,
     );
 
-  const full = serialize(allItems, page.nextCursor, false);
-  if (full.length <= MAX_TEXT || allItems.length === 0) return full;
+  const full = serializeWithColumns(allColumns, false, allItems, page.nextCursor, false);
+  if (full.length <= MAX_TEXT) return full;
+
+  if (allItems.length === 0) {
+    const { columns, columnsTruncated } = budgetColumns(
+      allColumns,
+      (cols, truncated) =>
+        serializeWithColumns(cols, truncated, [], page.nextCursor, false).length <= MAX_TEXT,
+    );
+    return serializeWithColumns(columns, columnsTruncated, [], page.nextCursor, false);
+  }
+
+  const maxNextCursor = String(offset + allItems.length);
+  const { columns, columnsTruncated } = budgetColumns(
+    allColumns,
+    (cols, truncated) =>
+      serializeWithColumns(cols, truncated, [], maxNextCursor, true).length <= MAX_TEXT - BASE_ROW_RESERVE,
+  );
+  const serialize = (rows: QueryRowItem[], nextCursor: string | null, truncated: boolean) =>
+    serializeWithColumns(columns, columnsTruncated, rows, nextCursor, truncated);
+
+  const allWithBudgetedCols = serialize(allItems, page.nextCursor, false);
+  if (allWithBudgetedCols.length <= MAX_TEXT) return allWithBudgetedCols;
 
   let lo = 1;
   let hi = allItems.length - 1;
@@ -268,19 +315,48 @@ export async function readBaseMarkdown(
     namesOf(deps.db, me.workspaceId),
     linkedTitles(deps.db, table, page.rows),
   ]);
-  const cols = table.defs.map((d) => `- ${d.name} (${d.type})`).join("\n");
-  const rows = page.rows
-    .map((r) => `- ${r.id}: ${JSON.stringify(rowValues(table, r, names, linked))}`)
-    .join("\n");
-  const header = `# ${base.title}\n\nBase ID: ${base.id}\nTable ID: ${table.id}\nTotal rows: ${page.total}`;
+  const header = `# ${base.title}\n\nBase ID: ${base.id}\nTable ID: ${table.id}\nTotal rows: ${page.total}\nTotal columns: ${table.defs.length}`;
+  const allColLines = table.defs.map((d) => `- ${d.name} (${d.type})`);
+  const formatColsSection = (lines: string[], truncated: boolean) => {
+    if (!allColLines.length) return "";
+    const note = truncated ? `\n… (${lines.length} of ${allColLines.length} columns shown)` : "";
+    return `## Columns\n${lines.join("\n")}${note}`;
+  };
+  const reserveForRows = page.rows.length > 0 ? BASE_ROW_RESERVE : 64;
+  const { columns: colLines, columnsTruncated } = budgetColumns(allColLines, (lines, truncated) => {
+    const colsSection = formatColsSection(lines, truncated);
+    return [header, colsSection].filter(Boolean).join("\n\n").length <= MAX_TEXT - reserveForRows;
+  });
+  const colsSection = formatColsSection(colLines, columnsTruncated);
+  const prefix = [header, colsSection].filter(Boolean).join("\n\n");
+  if (!page.rows.length) {
+    return cut(`${prefix}\n\n## Rows\nNo rows.`);
+  }
+  const allRowLines = page.rows.map(
+    (r) => `- ${r.id}: ${JSON.stringify(rowValues(table, r, names, linked))}`,
+  );
+  const includedRows: string[] = [];
+  for (const line of allRowLines) {
+    const candidate = `${prefix}\n\n## Rows (showing ${includedRows.length + 1} of ${page.total})\n${[...includedRows, line].join("\n")}`;
+    if (candidate.length > MAX_TEXT) break;
+    includedRows.push(line);
+  }
+  if (!includedRows.length && page.rows[0]) {
+    const first = page.rows[0];
+    const rowHeader = `${prefix}\n\n## Rows (showing 1 of ${page.total})\n- ${first.id}: `;
+    const budget = Math.max(0, MAX_TEXT - rowHeader.length);
+    const values = rowValues(table, first, names, linked);
+    const kept: Record<string, string> = {};
+    for (const [k, v] of Object.entries(values)) {
+      const short = v.length > 60 ? `${v.slice(0, 59)}…` : v;
+      const next = { ...kept, [k]: short };
+      if (JSON.stringify(next).length > budget) break;
+      kept[k] = short;
+    }
+    return cut(`${rowHeader}${JSON.stringify(kept)}`);
+  }
   return cut(
-    [
-      header,
-      cols ? `## Columns\n${cols}` : "",
-      rows ? `## Rows (showing ${page.rows.length} of ${page.total})\n${rows}` : "## Rows\nNo rows.",
-    ]
-      .filter(Boolean)
-      .join("\n\n"),
+    `${prefix}\n\n## Rows (showing ${includedRows.length} of ${page.total})\n${includedRows.join("\n")}`,
   );
 }
 
@@ -396,17 +472,18 @@ export async function readFileMarkdown(
   const size = v.size ?? 0;
   metaLines.push(`Filename: ${v.fileName ?? "file"} | Type: ${type} | Size: ${size} bytes`);
 
+  if (size > MAX_DRIVE_INLINE_BYTES) {
+    return cut(
+      `${metaLines.join("\n")}\n\nOversized file (${size} bytes): file content is not returned over MCP.`,
+    );
+  }
+
   const storedText = textOf(v);
   if (storedText !== null) {
     return cut(`${metaLines.join("\n")}\n\n${storedText}`);
   }
 
   if (v.detectedType && isTextual(v.detectedType)) {
-    if (size > MAX_DRIVE_INLINE_BYTES) {
-      return cut(
-        `${metaLines.join("\n")}\n\nOversized text file (${size} bytes): text preview is not returned over MCP.`,
-      );
-    }
     const blob = await fileBytes(deps, v);
     if (blob) {
       const decoded = new TextDecoder("utf-8", { fatal: false }).decode(blob.bytes);

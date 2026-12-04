@@ -120,4 +120,29 @@ describe("tokens for outside agents", () => {
     expect(await within(part).findByText("You have no tokens yet.")).toBeDefined();
     expect(part.textContent).not.toContain("Ana's laptop");
   });
+
+  test("legacy tokens without scopes decode to default scopes and keep revoke controls intact", async () => {
+    const server = newServer();
+    server.agentAccess.mcpTokens.push({
+      id: "mcpt_legacy",
+      workspaceId: WS,
+      userId: "usr_iris",
+      name: "Legacy laptop",
+      hint: "9999",
+      scopes: undefined as unknown as ["chat"],
+      createdAt: "2026-11-01T09:00:00.000Z",
+      expiresAt: "2027-01-30T09:00:00.000Z",
+      lastUsedAt: null,
+    });
+    const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const part = await section();
+    const list = await within(part).findByRole("list", { name: "Your tokens" });
+    expect(list.textContent).toContain("Legacy laptop");
+    expect(list.textContent).toContain("Chat");
+    expect(list.textContent).toContain("Wiki");
+    expect(list.textContent).toContain("Issues");
+    const revoke = within(list).getByRole("button", { name: "Revoke Legacy laptop" });
+    await app.user.click(revoke);
+    await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
+  });
 });
