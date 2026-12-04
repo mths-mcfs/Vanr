@@ -39,19 +39,31 @@ export const DEFAULT_CODE_LABELS: CodeBlockLabels = {
 export type DiffLineKind = "add" | "del" | "hunk" | "meta" | "context";
 
 /** Classifies a single line of a unified diff fence for semantic token styling. */
-export function classifyDiffLine(line: string): DiffLineKind {
-  if (
-    line.startsWith("+++") ||
-    line.startsWith("---") ||
-    line.startsWith("diff --git ") ||
-    line.startsWith("index ")
-  ) {
+export function classifyDiffLine(line: string, inHunk = false): DiffLineKind {
+  if (line.startsWith("@@")) return "hunk";
+  if (line.startsWith("diff --git ")) return "meta";
+  if (!inHunk && (line.startsWith("+++") || line.startsWith("---") || line.startsWith("index "))) {
     return "meta";
   }
-  if (line.startsWith("@@")) return "hunk";
   if (line.startsWith("+")) return "add";
   if (line.startsWith("-")) return "del";
   return "context";
+}
+
+/** Classifies all lines of a unified diff, tracking hunk boundaries so `---`/`+++` inside hunks are del/add. */
+export function classifyDiffLines(code: string): { line: string; kind: DiffLineKind }[] {
+  let inHunk = false;
+  return code.split("\n").map((line) => {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      return { line, kind: "meta" };
+    }
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      return { line, kind: "hunk" };
+    }
+    return { line, kind: classifyDiffLine(line, inHunk) };
+  });
 }
 
 // Curated fine-grained dynamic imports: Vite splits each grammar into its own tiny lazy chunk
@@ -332,9 +344,9 @@ export function CodeBlock({
       {isDiff ? (
         <pre className="chat-code__pre chat-code__pre--diff">
           <code>
-            {code.split("\n").map((line, index) => (
+            {classifyDiffLines(code).map(({ line, kind }, index) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: diff lines of a message never reorder.
-              <span key={index} className="chat-diff__line" data-diff={classifyDiffLine(line)}>
+              <span key={index} className="chat-diff__line" data-diff={kind}>
                 {line}
               </span>
             ))}

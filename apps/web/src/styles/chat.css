@@ -621,17 +621,45 @@
     list-style: none;
   }
 
-  .chat-task {
-    display: flex;
-    align-items: baseline;
+  .chat-body .chat-tasks--ordered {
+    padding-inline-start: var(--vr-space-5);
+    list-style: decimal;
+  }
+
+  .chat-task__row {
+    display: inline-flex;
+    align-items: center;
     gap: var(--vr-space-2);
+    vertical-align: top;
   }
 
   .chat-task__box {
+    appearance: none;
+    display: inline-grid;
     flex: none;
+    place-content: center;
+    width: var(--vr-space-4);
+    height: var(--vr-space-4);
     margin: 0;
-    accent-color: var(--vr-accent);
+    border: var(--vr-ring) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-raised);
+    opacity: var(--vr-opacity-solid);
     cursor: default;
+  }
+
+  .chat-task__box:checked {
+    border-color: var(--vr-accent);
+    background-color: var(--vr-accent);
+  }
+
+  .chat-task__box:checked::after {
+    content: "";
+    width: var(--vr-space-1);
+    height: var(--vr-space-2);
+    border-right: var(--vr-ring) solid var(--vr-on-accent);
+    border-bottom: var(--vr-ring) solid var(--vr-on-accent);
+    transform: translateY(-1px) rotate(45deg);
   }
 
   .chat-task[data-checked] .chat-task__text {

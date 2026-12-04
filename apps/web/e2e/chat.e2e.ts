@@ -546,6 +546,36 @@ test.describe("chat", () => {
           const ratio = await log.locator(selector).evaluateAll(lowestContrast);
           expect(ratio, `${theme}/${accent || "default"} ${selector}`).toBeGreaterThanOrEqual(4.5);
         }
+        // S6: unchecked border + checked fill/checkmark UI contrast >= 3:1 across all themes and accents.
+        const boxUiContrast = await log.locator(".chat-task__box").evaluateAll((elements) => {
+          const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
+          const lum = (color: string) => {
+            const [r = 0, g = 0, b = 0] = channels(color).map((each) => {
+              const part = each / 255;
+              return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          const cr = (a: string, b: string) => {
+            const [la, lb] = [lum(a), lum(b)];
+            return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+          };
+          return Math.min(
+            ...elements.flatMap((el) => {
+              const cs = getComputedStyle(el);
+              let host: Element | null = el.parentElement;
+              while (host !== null && channels(getComputedStyle(host).backgroundColor)[3] === 0)
+                host = host.parentElement;
+              const rowBg = getComputedStyle(host ?? document.body).backgroundColor;
+              if ((el as HTMLInputElement).checked) {
+                const after = getComputedStyle(el, "::after");
+                return [cr(cs.backgroundColor, rowBg), cr(after.borderBottomColor, cs.backgroundColor)];
+              }
+              return [cr(cs.borderTopColor, rowBg), cr(cs.borderTopColor, cs.backgroundColor)];
+            }),
+          );
+        });
+        expect(boxUiContrast, `${theme}/${accent || "default"} .chat-task__box`).toBeGreaterThanOrEqual(3);
       }
     }
 
@@ -599,5 +629,21 @@ test.describe("chat", () => {
     await expect(unseen).toHaveCount(0);
     const atBottom = await scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
     expect(atBottom).toBeLessThan(48);
+
+    // S1: a 20px upward wheel within NEAR_END_PX (48px) stays detached when a new message arrives.
+    const boxRect = await scroller.boundingBox();
+    if (boxRect === null) throw new Error("missing scroller box");
+    await page.mouse.move(boxRect.x + boxRect.width / 2, boxRect.y + boxRect.height / 2);
+    await page.mouse.wheel(0, -20);
+    await expect
+      .poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeGreaterThan(0);
+    const topAfterSmallWheel = await scroller.evaluate((el) => el.scrollTop);
+    const followUp = await other.post(`${base}/channels/${general}/messages`, {
+      data: { body: "Arrived after 20px wheel-up", clientId: `wheel-${Date.now()}` },
+    });
+    expect(followUp.ok()).toBe(true);
+    await expect(unseen).toBeVisible({ timeout: 15_000 });
+    expect(Math.abs((await scroller.evaluate((el) => el.scrollTop)) - topAfterSmallWheel)).toBeLessThan(5);
   });
 });

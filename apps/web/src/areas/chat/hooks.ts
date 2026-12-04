@@ -136,9 +136,10 @@ export function useFollowEnd(loaded: boolean) {
         lastTop.current = scrollTop;
         return;
       }
-      // Only going up leaves the end: something new below, not followed yet, does not.
-      if (scrollHeight - scrollTop - clientHeight < NEAR_END_PX) atEnd.current = true;
-      else if (scrollTop < lastTop.current) atEnd.current = false;
+      // Upward movement detaches even inside NEAR_END_PX; only scrolling down near the end (or already at bottom) reattaches.
+      const below = scrollHeight - scrollTop - clientHeight;
+      if (scrollTop < lastTop.current) atEnd.current = false;
+      else if (below < NEAR_END_PX && (scrollTop > lastTop.current || below <= 1)) atEnd.current = true;
       lastTop.current = scrollTop;
     },
     [loaded],

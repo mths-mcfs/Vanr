@@ -8,7 +8,7 @@ import type { Message } from "@vanr/contract";
 import { accentPalettes, contrast, readStyles } from "../../../../../packages/ui/test/tokens.ts";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 import ptBrChat from "../../messages/chat/pt-BR.ts";
-import { CodeBlock, classifyDiffLine, normalizeLanguage } from "./CodeBlock.tsx";
+import { CodeBlock, classifyDiffLine, classifyDiffLines, normalizeLanguage } from "./CodeBlock.tsx";
 import { scrollToEnd, setScrollPrepending, useFollowEnd } from "./hooks.ts";
 
 afterEach(cleanup);
@@ -97,6 +97,27 @@ describe("CodeBlock", () => {
       { kind: "del", text: "-const b = 2;" },
       { kind: "add", text: "+const b = 3;" },
     ]);
+
+    const repeated = [
+      "--- a/example",
+      "+++ b/example",
+      "@@ -1 +1 @@",
+      "--- old comment",
+      "+++current",
+      "diff --git a/next b/next",
+      "--- a/next",
+      "+++ b/next",
+    ].join("\n");
+    expect(classifyDiffLines(repeated).map((entry) => entry.kind)).toEqual([
+      "meta",
+      "meta",
+      "hunk",
+      "del",
+      "add",
+      "meta",
+      "meta",
+      "meta",
+    ]);
   });
 
   test("copy button copies raw code, toggles localized copied feedback, and handles failure", async () => {
@@ -177,6 +198,19 @@ describe("CodeBlock", () => {
           const bg = tokens.get(bgName)?.[theme];
           if (fg === undefined || bg === undefined) throw new Error(`missing ${fgName}/${bgName}`);
           expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+        }
+        // S6: task checkbox UI contrast >= 3:1 across both canvas and data-mine hover surfaces.
+        for (const [a, b] of [
+          ["line-control", "bg-canvas"],
+          ["line-control", "bg-hover"],
+          ["accent", "bg-canvas"],
+          ["accent", "bg-hover"],
+          ["on-accent", "accent"],
+        ] as const) {
+          const ca = tokens.get(a)?.[theme];
+          const cb = tokens.get(b)?.[theme];
+          if (ca === undefined || cb === undefined) throw new Error(`missing ${a}/${b}`);
+          expect(contrast(ca, cb)).toBeGreaterThanOrEqual(3);
         }
       }
     }
@@ -276,18 +310,19 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     }
   });
 
-  test("wheel-up detaches immediately before a concurrent streaming resize lands", () => {
+  test("wheel-up within NEAR_END_PX stays detached when the scroll event fires", () => {
     const s = setupScroller();
     try {
       scrollToEnd(s.box);
       expect(s.hook.result.current.atEnd.current).toBe(true);
 
-      s.box.dispatchEvent(new WheelEvent("wheel", { deltaY: -60 }));
+      s.box.dispatchEvent(new WheelEvent("wheel", { deltaY: -20 }));
+      s.scrollTo(780);
       expect(s.hook.result.current.atEnd.current).toBe(false);
 
       s.setScrollHeight(1300);
       s.fireResize();
-      expect(s.getScrollTop()).toBe(800);
+      expect(s.getScrollTop()).toBe(780);
     } finally {
       s.cleanupObserver();
     }

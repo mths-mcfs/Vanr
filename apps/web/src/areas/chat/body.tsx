@@ -13,17 +13,18 @@ export type Block =
   | { kind: "paragraph"; lines: string[] }
   | { kind: "quote"; lines: string[] }
   | { kind: "list"; ordered: boolean; items: string[] }
-  | { kind: "taskList"; items: TaskItem[] }
+  | { kind: "taskList"; ordered?: boolean; items: TaskItem[] }
   | { kind: "table"; headers: string[]; alignments: TableAlign[]; rows: string[][] }
   | { kind: "code"; lang?: string; text: string };
 
-const TASK = /^\s*[-*]\s+\[([ xX])\]\s+(.*)$/;
-const BULLET = /^\s*[-*]\s+(.*)$/;
+const TASK_MARK = /^\[([ xX])\]\s+(.*)$/;
+const BULLET = /^\s*[-*+]\s+(.*)$/;
 const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
 const QUOTED = /^>\s?(.*)$/;
 const OPEN_FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*).*$/;
 const TABLE_DELIM_CELL = /^:?-{1,}:?$/;
-/** Caps expanded GFM table cells (cols * rows) before padding sparse rows, preventing pathological allocations. */
+const SINGLE_DELIM_CELL = /^(:?-{1,}:|:-{1,}:?)$/;
+/** Caps expanded GFM table cells (cols * rows) across a message before padding sparse rows. */
 export const MAX_TABLE_CELLS = 4000;
 
 function hasControlChar(text: string): boolean {
@@ -34,25 +35,25 @@ function hasControlChar(text: string): boolean {
   return false;
 }
 
-/** Whether `text` contains an exact run of `tickLen` backticks starting at or after `from`. */
-function hasClosingBackticks(text: string, from: number, tickLen: number): boolean {
+/** Index of an exact run of `tickLen` backticks starting at or after `from`, or -1 if none exists. */
+function findClosingBackticks(text: string, from: number, tickLen: number): number {
   let i = from;
   while (i < text.length) {
     if (text[i] === "`") {
       let run = 0;
       while (i + run < text.length && text[i + run] === "`") run += 1;
-      if (run === tickLen) return true;
+      if (run === tickLen) return i;
       i += run;
       continue;
     }
     i += 1;
   }
-  return false;
+  return -1;
 }
 
 /** Splits a single GFM pipe-table row into trimmed cells, respecting `\|` escapes and closed inline code spans. */
-function splitTableRow(line: string): string[] | null {
-  if (!line.includes("|")) return null;
+function splitTableRow(line: string, requirePipe = true): string[] | null {
+  if (requirePipe && !line.includes("|")) return null;
   const trimmed = line.trim();
   if (trimmed === "" || trimmed === "|") return null;
 
@@ -75,7 +76,7 @@ function splitTableRow(line: string): string[] | null {
       let tickLen = 0;
       while (i + tickLen < trimmed.length && trimmed[i + tickLen] === "`") tickLen += 1;
       if (codeTickLen === 0) {
-        if (hasClosingBackticks(trimmed, i + tickLen, tickLen)) codeTickLen = tickLen;
+        if (findClosingBackticks(trimmed, i + tickLen, tickLen) !== -1) codeTickLen = tickLen;
       } else if (tickLen === codeTickLen) {
         codeTickLen = 0;
       }
@@ -105,8 +106,10 @@ function splitTableRow(line: string): string[] | null {
 }
 
 function parseTableAlignments(line: string, expectedCols: number): TableAlign[] | null {
-  const cells = splitTableRow(line);
+  const hasPipe = line.includes("|");
+  const cells = hasPipe ? splitTableRow(line, true) : expectedCols === 1 ? [line.trim()] : null;
   if (cells === null || cells.length !== expectedCols) return null;
+  if (!hasPipe && !SINGLE_DELIM_CELL.test(cells[0] ?? "")) return null;
   const alignments: TableAlign[] = [];
   for (const cell of cells) {
     if (!TABLE_DELIM_CELL.test(cell)) return null;
@@ -119,7 +122,15 @@ function parseTableAlignments(line: string, expectedCols: number): TableAlign[] 
 
 function isTableStart(lines: readonly string[], at: number): boolean {
   if (at + 1 >= lines.length) return false;
-  const headers = splitTableRow(lines[at] ?? "");
+  const headerLine = lines[at] ?? "";
+  if (
+    OPEN_FENCE.test(headerLine) ||
+    QUOTED.test(headerLine) ||
+    BULLET.test(headerLine) ||
+    NUMBERED.test(headerLine)
+  )
+    return false;
+  const headers = splitTableRow(headerLine, false);
   if (headers === null || headers.length === 0) return false;
   return parseTableAlignments(lines[at + 1] ?? "", headers.length) !== null;
 }
@@ -138,6 +149,7 @@ function isClosingFence(line: string, marker: string): boolean {
 export function blocksOf(text: string): Block[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
+  let remainingCells = MAX_TABLE_CELLS;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i] ?? "";
@@ -160,27 +172,26 @@ export function blocksOf(text: string): Block[] {
     }
     if (isTableStart(lines, i)) {
       const start = i;
-      const headers = splitTableRow(lines[i] ?? "") ?? [];
+      const headers = splitTableRow(lines[i] ?? "", false) ?? [];
       const alignments = parseTableAlignments(lines[i + 1] ?? "", headers.length) ?? [];
       const cols = headers.length;
       let j = i + 2;
       const rawRows: string[][] = [];
-      let exceeded = cols > MAX_TABLE_CELLS;
+      let exceeded = cols > remainingCells;
       while (j < lines.length) {
         const next = lines[j] ?? "";
         if (
           next.trim() === "" ||
           OPEN_FENCE.test(next) ||
           QUOTED.test(next) ||
-          TASK.test(next) ||
           BULLET.test(next) ||
           NUMBERED.test(next)
         )
           break;
-        const cells = splitTableRow(next);
+        const cells = splitTableRow(next, false);
         if (cells === null) break;
         if (!exceeded) {
-          if ((rawRows.length + 2) * cols > MAX_TABLE_CELLS) {
+          if ((rawRows.length + 2) * cols > remainingCells) {
             exceeded = true;
             rawRows.length = 0;
           } else {
@@ -192,18 +203,17 @@ export function blocksOf(text: string): Block[] {
       if (exceeded) {
         blocks.push({ kind: "paragraph", lines: lines.slice(start, j) });
       } else {
+        remainingCells -= (rawRows.length + 1) * cols;
         const rows = rawRows.map((cells) => headers.map((_, col) => cells[col] ?? ""));
         blocks.push({ kind: "table", headers, alignments, rows });
       }
       i = j;
       continue;
     }
-    const take = (pattern: RegExp, stop?: (candidate: string) => boolean) => {
+    const take = (pattern: RegExp) => {
       const taken: string[] = [];
       while (i < lines.length) {
-        const candidate = lines[i] ?? "";
-        if (stop?.(candidate) === true) break;
-        const match = pattern.exec(candidate);
+        const match = pattern.exec(lines[i] ?? "");
         if (match === null) break;
         taken.push(match[1] ?? "");
         i += 1;
@@ -211,19 +221,34 @@ export function blocksOf(text: string): Block[] {
       return taken;
     };
     if (QUOTED.test(line)) blocks.push({ kind: "quote", lines: take(QUOTED) });
-    else if (TASK.test(line)) {
-      const items: TaskItem[] = [];
-      while (i < lines.length) {
-        const match = TASK.exec(lines[i] ?? "");
-        if (match === null) break;
-        items.push({ checked: (match[1] ?? " ").toLowerCase() === "x", text: match[2] ?? "" });
-        i += 1;
+    else if (BULLET.test(line) || NUMBERED.test(line)) {
+      const ordered = !BULLET.test(line);
+      const pattern = ordered ? NUMBERED : BULLET;
+      const firstBody = pattern.exec(line)?.[1] ?? "";
+      if (TASK_MARK.test(firstBody)) {
+        const items: TaskItem[] = [];
+        while (i < lines.length) {
+          const itemMatch = pattern.exec(lines[i] ?? "");
+          if (itemMatch === null) break;
+          const taskMatch = TASK_MARK.exec(itemMatch[1] ?? "");
+          if (taskMatch === null) break;
+          items.push({ checked: (taskMatch[1] ?? " ").toLowerCase() === "x", text: taskMatch[2] ?? "" });
+          i += 1;
+        }
+        blocks.push(ordered ? { kind: "taskList", ordered: true, items } : { kind: "taskList", items });
+      } else {
+        const items: string[] = [];
+        while (i < lines.length) {
+          const itemMatch = pattern.exec(lines[i] ?? "");
+          if (itemMatch === null) break;
+          const body = itemMatch[1] ?? "";
+          if (TASK_MARK.test(body)) break;
+          items.push(body);
+          i += 1;
+        }
+        blocks.push({ kind: "list", ordered, items });
       }
-      blocks.push({ kind: "taskList", items });
-    } else if (BULLET.test(line))
-      blocks.push({ kind: "list", ordered: false, items: take(BULLET, (candidate) => TASK.test(candidate)) });
-    else if (NUMBERED.test(line)) blocks.push({ kind: "list", ordered: true, items: take(NUMBERED) });
-    else {
+    } else {
       const taken: string[] = [];
       while (i < lines.length) {
         const next = lines[i] ?? "";
@@ -231,7 +256,6 @@ export function blocksOf(text: string): Block[] {
           next.trim() === "" ||
           OPEN_FENCE.test(next) ||
           QUOTED.test(next) ||
-          TASK.test(next) ||
           BULLET.test(next) ||
           NUMBERED.test(next) ||
           isTableStart(lines, i)
@@ -253,9 +277,8 @@ export type Inline =
   | { kind: "link"; href: string; children: Inline[] }
   | { kind: "mention"; handle: string };
 
-// The first of these to match at a position wins; the order puts code first so nothing inside it is read.
+// The first of these to match at a position wins; backtick code spans are parsed first in inlineOf.
 const INLINE: { pattern: RegExp; make: (match: RegExpExecArray) => Inline }[] = [
-  { pattern: /`([^`\n]+)`/y, make: (m) => ({ kind: "code", text: m[1] ?? "" }) },
   {
     pattern: /\[([^\]\n]+)\]\(([^)\s]+)\)/y,
     make: (m) => ({ kind: "link", href: m[2] ?? "", children: inlineOf(m[1] ?? "") }),
@@ -289,6 +312,24 @@ export function inlineOf(text: string): Inline[] {
     plain = "";
   };
   outer: while (at < text.length) {
+    if (text[at] === "`") {
+      let tickLen = 0;
+      while (at + tickLen < text.length && text[at + tickLen] === "`") tickLen += 1;
+      const closeAt = findClosingBackticks(text, at + tickLen, tickLen);
+      if (closeAt !== -1) {
+        flush();
+        let inner = text.slice(at + tickLen, closeAt);
+        if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim() !== "") {
+          inner = inner.slice(1, -1);
+        }
+        out.push({ kind: "code", text: inner });
+        at = closeAt + tickLen;
+        continue;
+      }
+      plain += text.slice(at, at + tickLen);
+      at += tickLen;
+      continue;
+    }
     for (const { pattern, make } of INLINE) {
       const char = text[at];
       const wordy = char === "@" || char === "*" || char === "_" || char === "~";
@@ -381,25 +422,29 @@ function blockElement(block: Block, mention: MentionLookup, codeLabels?: CodeBlo
       return <blockquote>{lines(block.lines, mention)}</blockquote>;
     case "code":
       return <CodeBlock code={block.text} lang={block.lang} labels={codeLabels} />;
-    case "taskList":
+    case "taskList": {
+      const List = block.ordered ? "ol" : "ul";
       return (
-        <ul className="chat-tasks">
+        <List className={block.ordered ? "chat-tasks chat-tasks--ordered" : "chat-tasks"}>
           {block.items.map((item, at) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: the task items of a message never move.
             <li key={at} className="chat-task" data-checked={item.checked || undefined}>
-              <input
-                type="checkbox"
-                className="chat-task__box"
-                checked={item.checked}
-                disabled
-                readOnly
-                aria-label={item.text}
-              />
-              <span className="chat-task__text">{renderInline(inlineOf(item.text), mention)}</span>
+              <span className="chat-task__row">
+                <input
+                  type="checkbox"
+                  className="chat-task__box"
+                  checked={item.checked}
+                  disabled
+                  readOnly
+                  aria-label={item.text}
+                />
+                <span className="chat-task__text">{renderInline(inlineOf(item.text), mention)}</span>
+              </span>
             </li>
           ))}
-        </ul>
+        </List>
       );
+    }
     case "table":
       return (
         <div className="chat-table-wrap">

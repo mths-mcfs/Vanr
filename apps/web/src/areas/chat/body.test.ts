@@ -93,6 +93,57 @@ describe("a message's text", () => {
     expect(blocks[0]?.kind).toBe("paragraph");
   });
 
+  test("supports 1-col tables, pipe-free sparse body rows, and multi-backtick inline code spans", () => {
+    expect(blocksOf("Header\n:---\nCell")).toEqual([
+      { kind: "table", headers: ["Header"], alignments: ["left"], rows: [["Cell"]] },
+    ]);
+    expect(blocksOf("| A | B |\n| --- | --- |\nonly first\n| ``a ` b`` | `` `x` `` |")).toEqual([
+      {
+        kind: "table",
+        headers: ["A", "B"],
+        alignments: [null, null],
+        rows: [
+          ["only first", ""],
+          ["``a ` b``", "`` `x` ``"],
+        ],
+      },
+    ]);
+    expect(inlineOf("``a ` b`` and `` `x` ``")).toEqual([
+      { kind: "code", text: "a ` b" },
+      { kind: "text", text: " and " },
+      { kind: "code", text: "`x`" },
+    ]);
+  });
+
+  test("enforces the table cell budget across all tables in one message", () => {
+    const makeTable = (cols: number, rows: number) => {
+      const header = `| ${Array.from({ length: cols }, (_, i) => `c${i}`).join(" | ")} |`;
+      const delim = `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`;
+      const body = Array.from({ length: rows }, (_, i) => `| r${i} |`);
+      return [header, delim, ...body].join("\n");
+    };
+    const blocks = blocksOf(`${makeTable(100, 29)}\n\n${makeTable(100, 29)}`);
+    expect(blocks.map((b) => b.kind)).toEqual(["table", "paragraph"]);
+  });
+
+  test("parses ordered task lists and + bullet task lists while preserving list semantics", () => {
+    const md = "1. [x] Ship\n2. [ ] Monitor\n\n+ [x] Done";
+    expect(blocksOf(md)).toEqual([
+      {
+        kind: "taskList",
+        ordered: true,
+        items: [
+          { checked: true, text: "Ship" },
+          { checked: false, text: "Monitor" },
+        ],
+      },
+      { kind: "taskList", items: [{ checked: true, text: "Done" }] },
+    ]);
+    const { container } = render(createElement(MessageBody, { text: md, mention }));
+    expect(container.querySelectorAll("ol.chat-tasks--ordered input[type='checkbox']")).toHaveLength(2);
+    expect(container.querySelectorAll("ul.chat-tasks input[type='checkbox']")).toHaveLength(1);
+  });
+
   test("does not turn lines with pipes into a table without a valid delimiter row", () => {
     expect(blocksOf("a | b\nnot a delimiter")).toEqual([
       { kind: "paragraph", lines: ["a | b", "not a delimiter"] },
