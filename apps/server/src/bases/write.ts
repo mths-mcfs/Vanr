@@ -32,7 +32,6 @@ import {
   applyProps,
   COMPUTED_TYPES,
   checkDefs,
-  normalizeProps,
   type PropDef,
   type PropError,
   type Props,
@@ -53,6 +52,7 @@ import {
   MAX_VIEWS,
   type Names,
   namesOf,
+  normalizeRowProps,
   publishBase,
   publishRows,
   type RowRow,
@@ -1222,23 +1222,7 @@ function optionNames(def: PropDef, v: unknown): string[] {
   return ids.map((id) => def.options?.find((o) => o.id === id)?.name ?? id);
 }
 
-/** Keep option IDs while adapting a single choice between scalar and list representations. */
-export function normalizeRowProps(defs: readonly PropDef[], props: Props): Props {
-  const shaped = { ...props };
-  for (const def of defs) {
-    const value = props[def.id];
-    if (def.type === "multi_select" && typeof value === "string" && def.options?.some((o) => o.id === value))
-      shaped[def.id] = [value];
-    else if (
-      (def.type === "select" || def.type === "status") &&
-      Array.isArray(value) &&
-      value.length === 1 &&
-      typeof value[0] === "string"
-    )
-      shaped[def.id] = value[0];
-  }
-  return normalizeProps(defs, shaped);
-}
+export { normalizeRowProps };
 
 // ---------- recalculation ----------
 

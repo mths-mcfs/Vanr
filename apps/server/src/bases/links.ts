@@ -21,7 +21,7 @@ import { planFormulas, propFType, resultTypeOf } from "@vanr/engine/formula";
 import { newId } from "@vanr/engine/ids";
 import type { PropDef, PropError, Props } from "@vanr/engine/props";
 import { and, asc, count, eq, inArray, notInArray, type SQL, sql } from "drizzle-orm";
-import { type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
+import { normalizeRowProps, type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
 
 const { dbTables, dbRows, dbCalcDirty } = schema;
 
@@ -74,22 +74,27 @@ function asLinkedRow(r: LinkedSourceRow): LinkedRow {
   };
 }
 
-/** The sources the relations of the schema link (only the workspace's own). */
+/** The sources the relations of the schema link (only the workspace's own), with their calcVersion. */
 export async function linkedTables(
   db: Q,
   workspaceId: string,
   defs: readonly PropDef[],
-): Promise<Map<string, LinkedTable>> {
+): Promise<Map<string, LinkedTable & { calcVersion?: number }>> {
   const ids = relationTableIds(defs);
   if (!ids.length) return new Map();
   const rows = await db
-    .select({ id: dbTables.id, defs: dbTables.defs, titlePropId: dbTables.titlePropId })
+    .select({
+      id: dbTables.id,
+      defs: dbTables.defs,
+      titlePropId: dbTables.titlePropId,
+      calcVersion: dbTables.calcVersion,
+    })
     .from(dbTables)
     .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids)));
   return new Map(rows.map((t) => [t.id, { ...t, plan: planFormulas(t.defs) }]));
 }
 
-/** The rows linked to `rows` by the source's relations, to calculate the rollups and the formulas. */
+/** The rows linked to `rows` by the source's relations, normalizing pending linked rows in memory. */
 export async function loadLinked(
   db: Q,
   table: TableRow,
@@ -113,6 +118,7 @@ export async function loadLinked(
         tableId: dbRows.tableId,
         props: dbRows.props,
         computed: dbRows.computed,
+        calcVersion: dbRows.calcVersion,
         createdAt: dbRows.createdAt,
         editedAt: dbRows.editedAt,
         createdBy: dbRows.createdBy,
@@ -126,7 +132,14 @@ export async function loadLinked(
           inArray(dbRows.id, part),
         ),
       );
-    for (const r of found) out.set(r.id, asLinkedRow(r));
+    for (const r of found) {
+      const lt = tables.get(r.tableId);
+      const props =
+        lt?.calcVersion !== undefined && r.calcVersion < lt.calcVersion
+          ? normalizeRowProps(lt.defs, r.props)
+          : r.props;
+      out.set(r.id, asLinkedRow(props === r.props ? r : { ...r, props }));
+    }
   }
   return { tables, rows: out };
 }
@@ -146,17 +159,20 @@ function isTargetFormulaVolatile(defs: readonly PropDef[], targetId: string): bo
 }
 
 /**
- * Detects whether any rollup on `table` targets a computed property (`formula` or `rollup`) on a
- * linked table whose persisted calculations are pending (`calcDoneVersion < calcVersion`, or stale
- * volatile `calcDay` when the targeted formula itself depends on the clock). Returns a concise
- * reason when stale, or `null` when fresh (including when rollups only target plain stored fields).
+ * Inspects rollup-linked tables in one query:
+ * - `staleReason`: non-null when a rollup targets a computed property (`formula` or `rollup`) on a linked
+ *   table with pending calculations (`calcDoneVersion < calcVersion`, or stale `calcDay` when that targeted
+ *   formula is volatile).
+ * - `needsRecompute`: true when a rollup targets a plain stored property on a linked table with pending
+ *   calculations (e.g. a pending schema migration such as `select` -> `multi_select`), so `pureRead`
+ *   recomputes in memory with normalized linked rows (within cap) or falls back to SQL stale (above cap).
  */
-export async function staleLinkedRollupReason(
+export async function linkedRollupStatus(
   db: Q,
   table: TableRow,
   todayDay: string,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<{ staleReason: string | null; needsRecompute: boolean }> {
   const rollupRels: { tableId: string; targetPropId: string }[] = [];
   for (const def of table.defs) {
     if (def.type !== "rollup" || !def.rollup) continue;
@@ -164,7 +180,7 @@ export async function staleLinkedRollupReason(
     if (rel?.type !== "relation" || !rel.relation) continue;
     rollupRels.push({ tableId: rel.relation.tableId, targetPropId: def.rollup.targetPropId });
   }
-  if (!rollupRels.length) return null;
+  if (!rollupRels.length) return { staleReason: null, needsRecompute: false };
   throwIfAborted(signal);
   const tableIds = [...new Set(rollupRels.map((r) => r.tableId))];
   const linked = await db
@@ -180,21 +196,30 @@ export async function staleLinkedRollupReason(
     .where(and(eq(dbTables.workspaceId, table.workspaceId), inArray(dbTables.id, tableIds)));
   const byId = new Map(linked.map((t) => [t.id, t]));
   const staleTables = new Set<string>();
+  let needsRecompute = false;
   for (const r of rollupRels) {
     const lt = byId.get(r.tableId);
     if (!lt) continue;
     const target = lt.defs.find((d) => d.id === r.targetPropId);
-    if (!target || (target.type !== "formula" && target.type !== "rollup")) continue;
+    if (!target) continue;
     const pending = lt.calcDoneVersion < lt.calcVersion;
-    const volatileStale =
-      !pending &&
-      target.type === "formula" &&
-      lt.calcDay !== todayDay &&
-      isTargetFormulaVolatile(lt.defs, target.id);
-    if (pending || volatileStale) staleTables.add(lt.name || lt.id);
+    if (target.type === "formula" || target.type === "rollup") {
+      const volatileStale =
+        !pending &&
+        target.type === "formula" &&
+        lt.calcDay !== todayDay &&
+        isTargetFormulaVolatile(lt.defs, target.id);
+      if (pending || volatileStale) staleTables.add(lt.name || lt.id);
+    } else if (pending) {
+      needsRecompute = true;
+    }
   }
-  if (!staleTables.size) return null;
-  return `linked table calculations pending (${[...staleTables].join(", ")})`;
+  return {
+    staleReason: staleTables.size
+      ? `linked table calculations pending (${[...staleTables].join(", ")})`
+      : null,
+    needsRecompute,
+  };
 }
 
 /**

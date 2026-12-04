@@ -4,7 +4,7 @@
 // the agent decides again, without overwriting.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, filterSchema, type Sort } from "@vanr/engine/bases/view";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { planFormulas, resolveProp } from "@vanr/engine/formula/index";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { isStorable, type PropDef, parsePropText } from "@vanr/engine/props";
@@ -16,19 +16,15 @@ import {
   databaseById,
   linkedTitles,
   namesOf,
+  normalizeRowProps,
   type RowRow,
   rowCounts,
   type TableRow,
+  type Tx,
 } from "../bases/core";
-import { hasPendingLinkedDirty, type Linked, loadLinked, staleLinkedRollupReason } from "../bases/links";
+import { hasPendingLinkedDirty, type Linked, linkedRollupStatus, loadLinked } from "../bases/links";
 import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
-import {
-  computeRowsInMemory,
-  normalizeRowProps,
-  refreshVolatile,
-  rewriteRows,
-  touchDatabase,
-} from "../bases/write";
+import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
@@ -52,8 +48,11 @@ async function domain<T>(work: Promise<T>): Promise<T> {
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 
 /** A database by its id or by its exact title (case does not matter). */
-async function findBase(ctx: ToolContext, ref: string): Promise<{ base: DatabaseRow; table: TableRow }> {
-  const { db } = ctx.deps;
+async function findBase(
+  ctx: ToolContext,
+  ref: string,
+  db: Db | Tx = ctx.deps.db,
+): Promise<{ base: DatabaseRow; table: TableRow }> {
   let base: DatabaseRow | undefined;
   if (ref.startsWith("dbs_")) base = await databaseById(db, ctx.workspaceId, ref).catch(() => undefined);
   if (!base) {
@@ -238,9 +237,13 @@ function rowLine(
   for (const def of table.defs) {
     // a relation: the title and the id of each linked row (the id is what the agent writes back)
     const ids = def.type === "relation" ? row.props[def.id] : undefined;
+    const targetTableId = def.type === "relation" ? def.relation?.tableId : undefined;
     const rawText = Array.isArray(ids)
       ? ids
-          .filter((id) => linked[String(id)])
+          .filter((id) => {
+            const entry = linked[String(id)];
+            return Boolean(entry && (!targetTableId || entry.tableId === targetTableId));
+          })
           .map((id) => `${linked[String(id)]?.title} [${id}]`)
           .join(", ")
       : cellText(def, row, names);
@@ -270,11 +273,11 @@ const queryBase = define({
     }),
   ),
   async run(ctx, input) {
-    const found = await findBase(ctx, input.base);
     const nowDate = ctx.deps.now();
     const todayDay = nowDate.toISOString().slice(0, 10);
 
     if (!ctx.pureRead) {
+      const found = await findBase(ctx, input.base);
       const table = await refreshVolatile(ctx.deps, found.table, nowDate);
       let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
       let sorts: Sort[] | undefined = input.sorts?.map((s) => ({
@@ -305,9 +308,9 @@ const queryBase = define({
     }
 
     // Pure-read mode (`code_run`):
-    // Read table metadata, linked-table freshness, and either bounded rows + linked rows OR the paged SQL
-    // result inside ONE short `REPEATABLE READ, READ ONLY` transaction so returned values and freshness
-    // markers come from the exact same MVCC snapshot. Close `tx` BEFORE CPU/macrotask recomputation.
+    // Resolve the base, source table, view, linked-table freshness, pending dirty propagation notices,
+    // and either bounded rows + linked rows OR the paged SQL result + linked titles inside ONE short
+    // `REPEATABLE READ, READ ONLY` transaction so zero DB reads happen before BEGIN or after COMMIT.
     const maxRecomputeRows = ctx.pureReadRecomputeMaxRows ?? PURE_READ_RECOMPUTE_MAX_ROWS;
     throwIfAborted(ctx.signal);
 
@@ -315,11 +318,8 @@ const queryBase = define({
       ctx.deps.db.transaction(
         async (tx) => {
           throwIfAborted(ctx.signal);
-          const [table] = await tx
-            .select()
-            .from(dbTables)
-            .where(and(eq(dbTables.id, found.table.id), eq(dbTables.workspaceId, ctx.workspaceId)));
-          if (!table) throw new ToolInputError(`Database ${input.base} has no rows to show`);
+          const found = await findBase(ctx, input.base, tx);
+          const table = found.table;
 
           let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
           let sorts: Sort[] | undefined = input.sorts?.map((s) => ({
@@ -342,10 +342,12 @@ const queryBase = define({
           // Any pending calc version covers formulas (valid or invalid), rollups, and schema type migrations.
           const hasPendingCalc = table.calcDoneVersion < table.calcVersion;
           const hasPendingDirty = await hasPendingLinkedDirty(tx, table, ctx.signal);
-          const needsInMemory = volatileStale || hasPendingCalc || hasPendingDirty;
+          const rollupStatus = await linkedRollupStatus(tx, table, todayDay, ctx.signal);
+          const linkedStaleReason = rollupStatus.staleReason;
+          const needsInMemory =
+            volatileStale || hasPendingCalc || hasPendingDirty || rollupStatus.needsRecompute;
 
           const names = await namesOf(tx, ctx.workspaceId);
-          const linkedStaleReason = await staleLinkedRollupReason(tx, table, todayDay, ctx.signal);
           throwIfAborted(ctx.signal);
 
           if (needsInMemory) {

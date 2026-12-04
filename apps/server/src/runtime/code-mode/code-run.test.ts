@@ -2234,4 +2234,305 @@ describe("code_run: server workspace integration (PGlite)", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "R4 #1: pureRead query_base resolves findBase inside the REPEATABLE READ snapshot with zero DB reads outside tx",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "SnapshotFindBase");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const alpha = await bApi.create(workspaceId, { title: "AlphaSrc" });
+      const alphaTable = alpha.tables[0];
+      if (!alphaTable) throw new Error("AlphaSrc missing");
+      await bApi.createRow(workspaceId, alpha.id, alphaTable.id, {
+        props: { [alphaTable.titlePropId]: "Alpha Old" },
+      });
+
+      const beta = await bApi.create(workspaceId, { title: "BetaSrc" });
+      const betaTable = beta.tables[0];
+      if (!betaTable) throw new Error("BetaSrc missing");
+      await bApi.createRow(workspaceId, beta.id, betaTable.id, {
+        props: { [betaTable.titlePropId]: "Beta Only" },
+      });
+
+      // Create a linked base initially showing Alpha, then add a second view showing Beta.
+      const linkedBase = await bApi.create(workspaceId, {
+        title: "LinkedPortal",
+        linkedTableId: alphaTable.id,
+      });
+      const alphaView = linkedBase.views[0];
+      if (!alphaView) throw new Error("LinkedPortal initial view missing");
+      await bApi.createView(workspaceId, linkedBase.id, {
+        tableId: betaTable.id,
+        name: "Beta View",
+        type: "table",
+      });
+
+      // Wrap db so:
+      // 1) Any direct `db.select` outside `db.transaction` during `query_base` is counted (must stay 0!),
+      // 2) Right before `BEGIN` opens the snapshot, delete the Alpha view and insert a new row into Alpha.
+      let outsideTxSelects = 0;
+      let mutatedBeforeBegin = false;
+      const realDb = server.deps.db;
+      const snapshotCheckedDb = new Proxy(realDb, {
+        get(target, prop, receiver) {
+          if (prop === "select") {
+            return (...args: unknown[]) => {
+              outsideTxSelects++;
+              return (target.select as (...a: unknown[]) => unknown)(...args);
+            };
+          }
+          if (prop === "transaction") {
+            return async (fn: (tx: unknown) => Promise<unknown>, config?: unknown) => {
+              if (!mutatedBeforeBegin) {
+                mutatedBeforeBegin = true;
+                await bApi.deleteView(workspaceId, linkedBase.id, alphaView.id);
+                await bApi.createRow(workspaceId, alpha.id, alphaTable.id, {
+                  props: { [alphaTable.titlePropId]: "Alpha Brand New" },
+                });
+              }
+              return await (
+                target.transaction as (f: (tx: unknown) => Promise<unknown>, c?: unknown) => Promise<unknown>
+              )(fn, config);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const ctx = run.ctx({ deps: { ...server.deps, db: snapshotCheckedDb } });
+      // Invoke `query_base` directly through `runToolNoWait` (with `pureRead: true`) so `outsideTxSelects`
+      // tracks only `query_base` itself (no outer `code_run` / `isArchived` DB calls).
+      const directCtx: ToolContext = {
+        ...ctx,
+        pureRead: true,
+        deps: {
+          ...server.deps,
+          db: new Proxy(snapshotCheckedDb, {
+            get(target, prop, receiver) {
+              // Allow `runToolNoWait`'s pre-tool `isArchived` agent check without tripping `outsideTxSelects`.
+              if (prop === "select") {
+                return (...args: unknown[]) => {
+                  const first = args[0] as Record<string, unknown> | undefined;
+                  if (first && "archivedAt" in first) {
+                    return (realDb.select as (...a: unknown[]) => unknown)(...args);
+                  }
+                  return (target.select as (...a: unknown[]) => unknown)(...args);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          }),
+        },
+      };
+      const outcome = await runToolNoWait(directCtx, AGENT_TOOLS, CODE_MODE_ALLOWLIST, "query_base", {
+        base: "LinkedPortal",
+      });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error("expected ok");
+      expect(mutatedBeforeBegin).toBe(true);
+      expect(outsideTxSelects).toBe(0);
+      expect(outcome.result.content).toContain("Beta Only");
+      expect(outcome.result.content).not.toContain("Alpha Brand New");
+      expect(outcome.result.content).not.toContain("Alpha Old");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 #2: pending select -> multi_select migration on a linked table normalizes linked rows before show_original rollup without crashing or writing",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "LinkedTagMigration");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const tasksBase = await bApi.create(workspaceId, { title: "MigratingTasks" });
+      const tasksInit = tasksBase.tables[0];
+      if (!tasksInit) throw new Error("MigratingTasks missing");
+      const tasksSelect = await bApi.saveSchema(workspaceId, tasksBase.id, tasksInit.id, {
+        parentVersion: tasksInit.schemaVersion,
+        defs: [
+          ...tasksInit.defs,
+          {
+            id: "p_tags",
+            name: "Tags",
+            type: "select",
+            options: [
+              { id: "opt_urgent", name: "Urgent" },
+              { id: "opt_later", name: "Later" },
+            ],
+          },
+        ],
+      });
+      const t1 = await bApi.createRow(workspaceId, tasksBase.id, tasksSelect.id, {
+        props: { [tasksSelect.titlePropId]: "Task 1", p_tags: "opt_urgent" },
+      });
+
+      const projectsBase = await bApi.create(workspaceId, { title: "RollupProjects" });
+      const projInit = projectsBase.tables[0];
+      if (!projInit) throw new Error("RollupProjects missing");
+      const projectsTable = await bApi.saveSchema(workspaceId, projectsBase.id, projInit.id, {
+        parentVersion: projInit.schemaVersion,
+        defs: [
+          ...projInit.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: tasksSelect.id } },
+          {
+            id: "p_all_tags",
+            name: "AllTags",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_tags", fn: "show_original" },
+          },
+        ],
+      });
+      await bApi.createRow(workspaceId, projectsBase.id, projectsTable.id, {
+        props: { [projectsTable.titlePropId]: "Proj 1", p_tasks: [t1.id] },
+      });
+
+      // Migrate `MigratingTasks.Tags` from `select` -> `multi_select` via real `saveSchema` with recalc paused.
+      const pausedDeps = { ...server.deps };
+      await stopRecalcs(pausedDeps);
+      const [beforeTasks] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, tasksSelect.id));
+      if (!beforeTasks) throw new Error("tasks table missing");
+      const migratedTasks = await saveSchema(pausedDeps, beforeTasks, {
+        parentVersion: beforeTasks.schemaVersion,
+        defs: beforeTasks.defs.map((d) => (d.id === "p_tags" ? { ...d, type: "multi_select" as const } : d)),
+      });
+      expect(migratedTasks.calcDoneVersion).toBeLessThan(migratedTasks.calcVersion);
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // 1. Primary table itself is fresh, linked table has pending select -> multi_select migration:
+      // within-cap `code_run` recomputes with normalized linked rows and does NOT throw `v.map is not a function`.
+      const outFreshPrimary = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "RollupProjects" })).text;',
+      });
+      expect(outFreshPrimary.isError).toBe(false);
+      const freshText = parseResultJson(outFreshPrimary.content) as string;
+      expect(freshText).toContain("Urgent");
+      expect(freshText).not.toContain('freshness: "stale"');
+
+      // 2. Primary table ALSO pending: still succeeds cleanly without crashing and returns normalized tag.
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 10, calcDoneVersion: 9 })
+        .where(eq(dbTables.id, projectsTable.id));
+      const outPendingPrimary = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "RollupProjects" })).text;',
+      });
+      expect(outPendingPrimary.isError).toBe(false);
+      const pendingText = parseResultJson(outPendingPrimary.content) as string;
+      expect(pendingText).toContain("Urgent");
+
+      // Zero DB writes to the linked table or its unmigrated row.
+      const [afterTasks] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, tasksSelect.id));
+      const [afterT1] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, t1.id));
+      expect(afterTasks?.calcDoneVersion).toBe(migratedTasks.calcDoneVersion);
+      expect(afterT1?.props.p_tags).toBe("opt_urgent");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 #3: retargeted relation renders blank in memory (matching SQL) even when another relation still targets the old table",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "RetargetedRelationTitles");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const alpha = await bApi.create(workspaceId, { title: "AlphaRel" });
+      const alphaTable = alpha.tables[0];
+      if (!alphaTable) throw new Error("AlphaRel missing");
+      const alphaRow = await bApi.createRow(workspaceId, alpha.id, alphaTable.id, {
+        props: { [alphaTable.titlePropId]: "Alpha Item" },
+      });
+
+      const beta = await bApi.create(workspaceId, { title: "BetaRel" });
+      const betaTable = beta.tables[0];
+      if (!betaTable) throw new Error("BetaRel missing");
+      await bApi.createRow(workspaceId, beta.id, betaTable.id, {
+        props: { [betaTable.titlePropId]: "Beta Item" },
+      });
+
+      const hub = await bApi.create(workspaceId, { title: "RelationHub" });
+      const hubInit = hub.tables[0];
+      if (!hubInit) throw new Error("RelationHub missing");
+      const hubTable = await bApi.saveSchema(workspaceId, hub.id, hubInit.id, {
+        parentVersion: hubInit.schemaVersion,
+        defs: [
+          ...hubInit.defs,
+          { id: "p_rel1", name: "Rel1", type: "relation", relation: { tableId: alphaTable.id } },
+          { id: "p_rel2", name: "Rel2", type: "relation", relation: { tableId: alphaTable.id } },
+        ],
+      });
+      await bApi.createRow(workspaceId, hub.id, hubTable.id, {
+        props: {
+          [hubTable.titlePropId]: "Hub Row 1",
+          p_rel1: [alphaRow.id],
+          p_rel2: [alphaRow.id],
+        },
+      });
+      await bApi.createRow(workspaceId, hub.id, hubTable.id, {
+        props: {
+          [hubTable.titlePropId]: "Hub Row 2",
+          p_rel1: [],
+          p_rel2: [],
+        },
+      });
+
+      // Retarget `Rel1` from Alpha to Beta via real `saveSchema` (recalc paused so `Hub` is pending),
+      // while `Rel2` continues to target Alpha.
+      const pausedDeps = { ...server.deps };
+      await stopRecalcs(pausedDeps);
+      const [beforeHub] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, hubTable.id));
+      if (!beforeHub) throw new Error("hub table missing");
+      await saveSchema(pausedDeps, beforeHub, {
+        parentVersion: beforeHub.schemaVersion,
+        defs: beforeHub.defs.map((d) =>
+          d.id === "p_rel1" ? { ...d, relation: { tableId: betaTable.id } } : d,
+        ),
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const parseFirstRowValues = (text: string) => {
+        const line = text
+          .split("\n")
+          .slice(1)
+          .find((l) => l.includes("Hub Row 1"));
+        if (!line) throw new Error(`Missing Hub Row 1 in:\n${text}`);
+        return (JSON.parse(line) as { values: Record<string, string> }).values;
+      };
+
+      // 1. Within-cap in-memory path: Rel1 must be blank/omitted (NOT "Alpha Item"), while Rel2 keeps Alpha Item.
+      const memOut = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "RelationHub" })).text;',
+      });
+      expect(memOut.isError).toBe(false);
+      const memValues = parseFirstRowValues(parseResultJson(memOut.content) as string);
+      expect(memValues.Rel1).toBeUndefined();
+      expect(memValues.Rel2).toBe(`Alpha Item [${alphaRow.id}]`);
+
+      // 2. Above-cap SQL fallback path (cap=1, 2 rows): matches in-memory path identically!
+      const sqlOut = await run.call(
+        CODE_RUN_TOOL,
+        { code: 'return (await call("query_base", { base: "RelationHub", limit: 2 })).text;' },
+        { pureReadRecomputeMaxRows: 1 },
+      );
+      expect(sqlOut.isError).toBe(false);
+      const sqlValues = parseFirstRowValues(parseResultJson(sqlOut.content) as string);
+      expect(sqlValues.Rel1).toBeUndefined();
+      expect(sqlValues.Rel2).toBe(`Alpha Item [${alphaRow.id}]`);
+    },
+    SERVER_TEST_MS,
+  );
 });

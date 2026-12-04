@@ -18,7 +18,7 @@ import {
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { planFormulas } from "@vanr/engine/formula";
-import { type PropActor, type PropDef, propText } from "@vanr/engine/props";
+import { normalizeProps, type PropActor, type PropDef, type Props, propText } from "@vanr/engine/props";
 import type { ChunkInput } from "@vanr/engine/search";
 import { textFacets } from "@vanr/engine/search-query";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -40,7 +40,7 @@ export const MAX_ROWS = 100_000;
 export const MAX_BODY = 500_000;
 export const MAX_VIEWS = 50;
 
-export async function databaseById(db: Db, workspaceId: string, id: string): Promise<DatabaseRow> {
+export async function databaseById(db: Db | Tx, workspaceId: string, id: string): Promise<DatabaseRow> {
   const [row] = await db
     .select()
     .from(dbDatabases)
@@ -391,6 +391,24 @@ export function rowChunks(
   ];
 }
 
+/** Keep option IDs while adapting a single choice between scalar and list representations. */
+export function normalizeRowProps(defs: readonly PropDef[], props: Props): Props {
+  const shaped = { ...props };
+  for (const def of defs) {
+    const value = props[def.id];
+    if (def.type === "multi_select" && typeof value === "string" && def.options?.some((o) => o.id === value))
+      shaped[def.id] = [value];
+    else if (
+      (def.type === "select" || def.type === "status") &&
+      Array.isArray(value) &&
+      value.length === 1 &&
+      typeof value[0] === "string"
+    )
+      shaped[def.id] = value[0];
+  }
+  return normalizeProps(defs, shaped);
+}
+
 /** The columns of the row a cell can read: its values, its formulas and who created and edited it, when. */
 export type CellRow = Pick<
   RowRow,
@@ -411,9 +429,13 @@ export function cellText(
   switch (def.type) {
     case "relation": {
       const ids = row.props[def.id];
+      const targetTableId = def.relation?.tableId;
       if (!linked || !Array.isArray(ids)) return "";
       return ids
-        .map((id) => linked[String(id)]?.title)
+        .map((id) => {
+          const entry = linked[String(id)];
+          return entry && (!targetTableId || entry.tableId === targetTableId) ? entry.title : undefined;
+        })
         .filter((t): t is string => Boolean(t))
         .join(", ");
     }
