@@ -535,4 +535,78 @@ describe("interactive live terminal HTTP endpoints", () => {
     newRunner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
     await call;
   }, 20_000);
+
+  test("refuses archived agent with 409 agent.archived on takeover acquire, input, and resize while allowing release", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+    const paired = await pairRunner(fx.owner, fx.workspaceId, "archived-agent-runner");
+    const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+
+    const call = server.deps.runners.call(
+      paired.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: newId("ta"),
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const req = await runner.next((f) => f.type === "request");
+    const reqId = req.type === "request" ? req.id : "";
+    runner.send({
+      type: "output",
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await Bun.sleep(20);
+
+    // Acquire lease while agent is active.
+    const acquired = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+      action: "acquire",
+    });
+    expect(acquired.status).toBe(200);
+    expect(acquired.body.heldByMe).toBe(true);
+
+    // Archive the agent mid-session.
+    await server.deps.db
+      .update(schema.agents)
+      .set({ archivedAt: new Date() })
+      .where(and(eq(schema.agents.id, fx.agentId), eq(schema.agents.workspaceId, fx.workspaceId)));
+
+    // Status marks canTakeover false; input, resize, and acquire all return 409 agent.archived.
+    const statusAfter = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    expect(statusAfter.status).toBe(200);
+    expect(statusAfter.body.canTakeover).toBe(false);
+
+    const inputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, { data: "hi\n" });
+    expect([inputRes.status, inputRes.body?.error?.code]).toEqual([409, "agent.archived"]);
+
+    // Lease was cleared when input hit archived agent; resize and re-acquire also refuse with agent.archived.
+    const resizeRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
+      cols: 100,
+      rows: 30,
+    });
+    expect([resizeRes.status, resizeRes.body?.error?.code]).toEqual([409, "agent.archived"]);
+
+    const acquireRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+      action: "acquire",
+    });
+    expect([acquireRes.status, acquireRes.body?.error?.code]).toEqual([409, "agent.archived"]);
+
+    // Releasing an existing lease stays open cleanly even after archival.
+    const releaseRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+      action: "release",
+    });
+    expect(releaseRes.status).toBe(200);
+    expect(releaseRes.body).toMatchObject({ heldByMe: false, canTakeover: false });
+
+    runner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
+    await call;
+  }, 20_000);
 });

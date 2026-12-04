@@ -58,7 +58,9 @@ export function measureTerminalSize(el: HTMLElement): { cols: number; rows: numb
   if (innerWidth <= 0 || innerHeight <= 0) return null;
   const measure = el.querySelector<HTMLElement>(".xterm-char-measure-element");
   const rect = measure?.getBoundingClientRect();
-  const cellWidth = rect && rect.width > 0 ? rect.width : FALLBACK_CELL_WIDTH;
+  // In xterm 6.x DOM rendering, `.xterm-char-measure-element` renders a run of 32 W characters.
+  const chars = measure?.textContent?.length || 1;
+  const cellWidth = rect && rect.width > 0 ? rect.width / chars : FALLBACK_CELL_WIDTH;
   const cellHeight = rect && rect.height > 0 ? rect.height : FALLBACK_CELL_HEIGHT;
   return {
     cols: clamp(innerWidth / cellWidth, TERMINAL_COLS_MIN, TERMINAL_COLS_MAX),

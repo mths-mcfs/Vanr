@@ -28,6 +28,27 @@ describe("TerminalView helpers", () => {
     Object.defineProperty(el, "clientWidth", { value: 10_000, configurable: true });
     Object.defineProperty(el, "clientHeight", { value: 10_000, configurable: true });
     expect(measureTerminalSize(el)).toEqual({ cols: 300, rows: 120 });
+
+    // xterm 6.x DOM fallback measures 32 characters in `.xterm-char-measure-element`.
+    const measure = document.createElement("span");
+    measure.className = "xterm-char-measure-element";
+    measure.textContent = "W".repeat(32);
+    measure.getBoundingClientRect = () =>
+      ({
+        width: 320,
+        height: 20,
+        top: 0,
+        left: 0,
+        right: 320,
+        bottom: 20,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    el.appendChild(measure);
+    Object.defineProperty(el, "clientWidth", { value: 800, configurable: true });
+    Object.defineProperty(el, "clientHeight", { value: 400, configurable: true });
+    expect(measureTerminalSize(el)).toEqual({ cols: 80, rows: 20 });
   });
 });
 
@@ -221,5 +242,83 @@ describe("RunStepsView interactive terminal takeover", () => {
     });
     expect(screen.queryByRole("button", { name: "Release keyboard" })).toBeNull();
     second.unmount();
+  });
+
+  test("second tab does not auto-enable stdin or release lease on unmount, and in-flight acquire cleans up on unmount", async () => {
+    const user = userEvent.setup();
+    // Server says heldByMe: true (acquired in another tab of the same user).
+    const otherTab = mountSteps({
+      active: true,
+      interactive: true,
+      attemptId: "ta_3",
+      reason: "pty",
+      canTakeover: true,
+      controllerUserId: "usr_ana",
+      heldByMe: true,
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    });
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await screen.findByRole("button", { name: "Take over keyboard" });
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    expect(termRegion.getAttribute("data-interactive")).toBeNull();
+    // Unmounting the second tab must NOT release the lease held by the first tab.
+    otherTab.unmount();
+    expect(otherTab.calls.filter((c) => c.method === "takeoverRunTerminal")).toEqual([]);
+
+    // Unmounting while acquire() is in-flight releases the lease once acquire resolves.
+    let resolveAcquire: (next: RunTerminalStatus) => void = () => {};
+    const racing = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_4",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onTakeover: (action) => {
+          if (action === "acquire") {
+            return new Promise<RunTerminalStatus>((resolve) => {
+              resolveAcquire = resolve;
+            });
+          }
+          return Promise.resolve({
+            active: true,
+            interactive: true,
+            attemptId: "ta_4",
+            reason: "pty",
+            canTakeover: true,
+            controllerUserId: null,
+            heldByMe: false,
+            expiresAt: null,
+          });
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    const btn = await screen.findByRole("button", { name: "Take over keyboard" });
+    await act(async () => {
+      fireEvent.click(btn);
+    });
+    racing.unmount();
+    resolveAcquire({
+      active: true,
+      interactive: true,
+      attemptId: "ta_4",
+      reason: "pty",
+      canTakeover: true,
+      controllerUserId: "usr_ana",
+      heldByMe: true,
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    });
+    await waitFor(() =>
+      expect(racing.calls.filter((c) => c.method === "takeoverRunTerminal").map((c) => c.body)).toEqual([
+        { action: "acquire" },
+        { action: "release" },
+      ]),
+    );
   });
 });

@@ -49,6 +49,11 @@ export interface TerminalBinding {
   initiatedBy: string | null;
 }
 
+export interface TerminalTargetExpectation {
+  attemptId?: string | null;
+  runnerId?: string | null;
+}
+
 export interface TerminalSessionStatus {
   active: boolean;
   interactive: boolean;
@@ -509,9 +514,23 @@ export class RunnerHub {
     };
   }
 
-  releaseTerminalIfHeldBy(workspaceId: string, runId: string, userId: string, now = Date.now()): boolean {
+  private matchesTarget(term: ActiveTerminal | null, expected?: TerminalTargetExpectation): boolean {
+    if (!term) return false;
+    if (!expected) return true;
+    if (expected.attemptId !== undefined && term.attemptId !== expected.attemptId) return false;
+    if (expected.runnerId !== undefined && term.runnerId !== expected.runnerId) return false;
+    return true;
+  }
+
+  releaseTerminalIfHeldBy(
+    workspaceId: string,
+    runId: string,
+    userId: string,
+    now = Date.now(),
+    expected?: TerminalTargetExpectation,
+  ): boolean {
     const term = this.terminalForRun(workspaceId, runId, now);
-    if (!term || term.controllerUserId !== userId) return false;
+    if (!term || !this.matchesTarget(term, expected) || term.controllerUserId !== userId) return false;
     term.controllerUserId = null;
     term.leaseExpiresAt = null;
     return true;
@@ -523,23 +542,26 @@ export class RunnerHub {
     userId: string,
     action: "acquire" | "release",
     now = Date.now(),
+    expected?: TerminalTargetExpectation,
   ): { ok: true; status: TerminalSessionStatus } | { ok: false; code: string; message: string } {
     const term = this.terminalForRun(workspaceId, runId, now);
     if (action === "release") {
-      if (term && term.controllerUserId !== null && term.controllerUserId !== userId) {
-        return {
-          ok: false,
-          code: "terminal.held",
-          message: "Another user currently controls this terminal",
-        };
-      }
-      if (term && term.controllerUserId === userId) {
-        term.controllerUserId = null;
-        term.leaseExpiresAt = null;
+      if (term && this.matchesTarget(term, expected)) {
+        if (term.controllerUserId !== null && term.controllerUserId !== userId) {
+          return {
+            ok: false,
+            code: "terminal.held",
+            message: "Another user currently controls this terminal",
+          };
+        }
+        if (term.controllerUserId === userId) {
+          term.controllerUserId = null;
+          term.leaseExpiresAt = null;
+        }
       }
       return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
     }
-    if (!term?.interactive) {
+    if (!term?.interactive || !this.matchesTarget(term, expected)) {
       return {
         ok: false,
         code: "terminal.not_interactive",
@@ -564,6 +586,7 @@ export class RunnerHub {
     userId: string,
     data: string,
     now = Date.now(),
+    expected?: TerminalTargetExpectation,
   ):
     | { ok: true; attemptId: string; expiresAt: string }
     | { ok: false; status: 400 | 409 | 429; code: string; message: string } {
@@ -576,7 +599,7 @@ export class RunnerHub {
       };
     }
     const term = this.terminalForRun(workspaceId, runId, now);
-    if (!term?.interactive) {
+    if (!term?.interactive || !this.matchesTarget(term, expected)) {
       return {
         ok: false,
         status: 409,
@@ -616,11 +639,12 @@ export class RunnerHub {
     cols: number,
     rows: number,
     now = Date.now(),
+    expected?: TerminalTargetExpectation,
   ):
     | { ok: true; cols: number; rows: number; attemptId: string; expiresAt: string }
     | { ok: false; code: string; message: string } {
     const term = this.terminalForRun(workspaceId, runId, now);
-    if (!term?.interactive) {
+    if (!term?.interactive || !this.matchesTarget(term, expected)) {
       return {
         ok: false,
         code: "terminal.not_interactive",

@@ -546,6 +546,20 @@ describe("runner hub", () => {
     expect(r.frames[1] as unknown).toEqual({ type: "terminal.resize", requestId, cols: 300, rows: 5 });
     expect(r.frames[2] as unknown).toEqual({ type: "terminal.input", requestId, data: "ok\n" });
 
+    // Mismatched attemptId or runnerId target expectation is rejected cleanly.
+    expect(
+      hub.sendTerminalInput("w1", "run_1", "u1", "x", t0 + 3500, {
+        attemptId: "ta_stale",
+        runnerId: "term-1",
+      }),
+    ).toMatchObject({ ok: false, status: 409, code: "terminal.not_interactive" });
+    expect(
+      hub.resizeTerminal("w1", "run_1", "u1", 80, 24, t0 + 3500, {
+        attemptId: "ta_1",
+        runnerId: "other-runner",
+      }),
+    ).toMatchObject({ ok: false, code: "terminal.not_interactive" });
+
     // Lease expires after TERMINAL_LEASE_MS of inactivity, allowing u2 to take over.
     const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();

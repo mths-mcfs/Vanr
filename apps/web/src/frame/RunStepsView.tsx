@@ -120,19 +120,25 @@ function CallTerminal({
   const [busy, setBusy] = useState(false);
   const [endedNotice, setEndedNotice] = useState(false);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
-  const takenOverRef = useRef(false);
+  /** Whether THIS tab explicitly acquired takeover (prevents a second tab from auto-enabling stdin or releasing). */
+  const ownedByTabRef = useRef(false);
+  const mountedRef = useRef(true);
   const busyRef = useRef(false);
-  takenOverRef.current = takenOver;
+  /** Serializes multi-chunk pastes so chunks > 4 KB reach the runner in strict FIFO order. */
+  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   busyRef.current = busy;
 
   const fallbackToReadOnly = useCallback((showNotice: boolean) => {
-    if (takenOverRef.current && showNotice) setEndedNotice(true);
-    takenOverRef.current = false;
-    setTakenOver(false);
-    setExpiresAt(null);
+    if (ownedByTabRef.current && showNotice && mountedRef.current) setEndedNotice(true);
+    ownedByTabRef.current = false;
+    if (mountedRef.current) {
+      setTakenOver(false);
+      setExpiresAt(null);
+    }
   }, []);
 
   // Sync with polled server state: drop back to read-only if the PTY ended or lease expired.
+  // Never auto-enable keyboard input in a tab that did not locally acquire takeover.
   useEffect(() => {
     if (!canQuery) {
       fallbackToReadOnly(false);
@@ -144,11 +150,11 @@ function CallTerminal({
       fallbackToReadOnly(true);
       return;
     }
+    if (!ownedByTabRef.current) return;
     if (data.heldByMe) {
-      setTakenOver(true);
       setExpiresAt(data.expiresAt);
       setEndedNotice(false);
-    } else if (!busyRef.current && takenOverRef.current) {
+    } else if (!busyRef.current) {
       fallbackToReadOnly(true);
     }
   }, [canQuery, status.data, fallbackToReadOnly]);
@@ -163,11 +169,13 @@ function CallTerminal({
     return () => clearTimeout(timer);
   }, [takenOver, expiresAt, canQuery, status]);
 
-  // Release control cleanly on unmount so another operator is not blocked until lease TTL.
+  // Release control cleanly on unmount only if this tab owns the lease.
   useEffect(() => {
-    if (!workspaceId || !runId) return;
+    mountedRef.current = true;
     return () => {
-      if (!takenOverRef.current) return;
+      mountedRef.current = false;
+      if (!workspaceId || !runId || !ownedByTabRef.current) return;
+      ownedByTabRef.current = false;
       void client.api
         .takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } })
         .catch(() => {});
@@ -184,16 +192,27 @@ function CallTerminal({
         runId,
         body: { action: "acquire" },
       });
-      setTakenOver(next.interactive && next.heldByMe);
-      setExpiresAt(next.expiresAt);
+      // If unmounted while acquire was in-flight, release the lease immediately instead of leaking it.
+      if (!mountedRef.current) {
+        if (next.heldByMe) {
+          void client.api
+            .takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } })
+            .catch(() => {});
+        }
+        return;
+      }
+      const active = next.interactive && next.heldByMe;
+      ownedByTabRef.current = active;
+      setTakenOver(active);
+      setExpiresAt(active ? next.expiresAt : null);
       void status.refetch();
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+      if (mountedRef.current && err instanceof ApiError && (err.status === 409 || err.status === 403)) {
         fallbackToReadOnly(true);
         void status.refetch();
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   }, [client, workspaceId, runId, status, fallbackToReadOnly]);
 
@@ -205,36 +224,43 @@ function CallTerminal({
     } catch {
       // Best-effort release: always return the local view to read-only.
     } finally {
-      takenOverRef.current = false;
-      setTakenOver(false);
-      setExpiresAt(null);
-      setBusy(false);
-      void status.refetch();
+      ownedByTabRef.current = false;
+      if (mountedRef.current) {
+        setTakenOver(false);
+        setExpiresAt(null);
+        setBusy(false);
+        void status.refetch();
+      }
     }
   }, [client, workspaceId, runId, status]);
 
   const sendInput = useCallback(
     (data: string) => {
-      if (!workspaceId || !runId || !takenOverRef.current) return;
-      void client.api
-        .sendRunTerminalInput({ workspaceId, runId, body: { data } })
-        .then((res) => setExpiresAt(res.expiresAt))
-        .catch((err) => {
+      if (!workspaceId || !runId || !ownedByTabRef.current) return;
+      inputQueueRef.current = inputQueueRef.current.then(async () => {
+        if (!ownedByTabRef.current || !mountedRef.current) return;
+        try {
+          const res = await client.api.sendRunTerminalInput({ workspaceId, runId, body: { data } });
+          if (mountedRef.current) setExpiresAt(res.expiresAt);
+        } catch (err) {
           if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
             fallbackToReadOnly(true);
             void status.refetch();
           }
-        });
+        }
+      });
     },
     [client, workspaceId, runId, status, fallbackToReadOnly],
   );
 
   const sendResize = useCallback(
     (cols: number, rows: number) => {
-      if (!workspaceId || !runId || !takenOverRef.current) return;
+      if (!workspaceId || !runId || !ownedByTabRef.current) return;
       void client.api
         .resizeRunTerminal({ workspaceId, runId, body: { cols, rows } })
-        .then((res) => setExpiresAt(res.expiresAt))
+        .then((res) => {
+          if (mountedRef.current) setExpiresAt(res.expiresAt);
+        })
         .catch((err) => {
           if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
             fallbackToReadOnly(true);

@@ -395,12 +395,13 @@ const executeCode = defineStored(
   lent({
     name: "execute_code",
     description:
-      "Run a shell command on your runner, in your own folder (or a folder the owner allowed). Use it to run scripts, tests, git, package managers. Secrets you have are available as environment variables or files.",
+      "Run a shell command on your runner, in your own folder (or a folder the owner allowed). Use it to run scripts, tests, git, package managers. Pass interactive: true only when the command needs live keyboard input from a person; by default stdin is closed. Secrets you have are available as environment variables or files.",
     effect: "K2",
     input: z.object({
       command: z.string().trim().min(1).max(20_000),
       cwd: z.string().max(1024).optional(),
       timeoutSeconds: z.number().int().min(1).max(3600).optional(),
+      interactive: z.boolean().optional(),
     }),
     async plan(ctx, input, checked) {
       const runner = await ready(ctx, checked);
@@ -421,7 +422,8 @@ const executeCode = defineStored(
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
       const network = await networkPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id);
-      const interactive = ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
+      const interactive =
+        input.interactive === true && ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
       const { data } = await onRunner<"exec", ExecResult>(
         ctx,
         "exec",
@@ -437,12 +439,16 @@ const executeCode = defineStored(
           timeoutMs: (timeoutSeconds + 15) * 1000,
           stream: true,
           runner: current,
-          terminal: {
-            workspaceId: ctx.workspaceId,
-            runId: ctx.runId,
-            attemptId: newId("ta"),
-            initiatedBy: ctx.personId ?? ctx.trigger?.authorId ?? null,
-          },
+          ...(input.interactive === true
+            ? {
+                terminal: {
+                  workspaceId: ctx.workspaceId,
+                  runId: ctx.runId,
+                  attemptId: newId("ta"),
+                  initiatedBy: ctx.personId ?? ctx.trigger?.authorId ?? null,
+                },
+              }
+            : {}),
         },
       );
       const blocked = data.blocked?.length ? await askForDomains(ctx, data.blocked, input.command) : "";
