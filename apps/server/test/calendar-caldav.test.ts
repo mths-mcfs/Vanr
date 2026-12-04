@@ -306,7 +306,7 @@ END:VCALENDAR</cal:calendar-data>
           const body =
             which === "one" && multiHomeOneOverride !== null
               ? multiHomeOneOverride
-              : `<d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+              : `<d:response><d:href>/dav/multi-home/${which}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${body}</d:multistatus>`,
             { status: 207, headers: { "content-type": "application/xml" } },
@@ -400,6 +400,14 @@ END:VCALENDAR</cal:calendar-data>
               { status: 207, headers: { "content-type": "application/xml" } },
             );
           }
+          const selfItem = `
+  <d:response>
+    <d:href>${u.pathname}</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`;
           const items = Array.from(
             { length: total },
             (_, i) => `
@@ -426,7 +434,7 @@ END:VCALENDAR</cal:calendar-data>
     </d:propstat>
   </d:response>`;
           return new Response(
-            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${items}${vtodoExtra}</d:multistatus>`,
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${selfItem}${items}${vtodoExtra}</d:multistatus>`,
             { status: 207, headers: { "content-type": "application/xml" } },
           );
         }
@@ -1302,6 +1310,59 @@ END:VCALENDAR</c:calendar-data>
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
 
+    // With `allowPrivateNetworks = true`, a hostname pinned to a private IP in `res.url` is accepted,
+    // while an IP-literal URL whose response URL switches to a different IP is still rejected.
+    const privatePinnedDeps = {
+      config: { integrations: { allowPrivateNetworks: true, allowPlaintext: true } },
+      fetchExternal: Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const target = new URL(input instanceof Request ? input.url : String(input));
+          const pinnedUrl = new URL(target.toString());
+          pinnedUrl.hostname = "10.0.0.42";
+          return rawFetch(pinnedUrl.toString(), init);
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch,
+    } as unknown as AppDeps;
+    expect(
+      await fetchCalDavBusy(
+        privatePinnedDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "http://cal.internal.test/dav/work/",
+          username: "alice",
+          password: "s3cr3t-pass!",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 15_000,
+          busyMax: 2000,
+        },
+      ),
+    ).toEqual([{ start: new Date("2026-11-03T14:00:00.000Z"), end: new Date("2026-11-03T15:00:00.000Z") }]);
+    await expect(
+      fetchCalDavBusy(
+        privatePinnedDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "http://10.0.0.10/dav/work/",
+          username: "alice",
+          password: "s3cr3t-pass!",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 15_000,
+          busyMax: 2000,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
+
     // S6: Delayed DNS resolution past the sync deadline aborts before dialing raw fetch.
     let dialed = 0;
     const slowDnsFetch = guardedFetch(
@@ -1404,6 +1465,8 @@ END:VCALENDAR</c:calendar-data>
     const selfColPs = `<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`;
     try {
       for (const badHome of [
+        "",
+        `<d:response><d:href>/dav/multi-home/one/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}</d:response><d:response/>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}</d:response><d:response xml:lang="en"/>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat xml:lang="en"/></d:response>`,

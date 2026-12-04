@@ -499,4 +499,35 @@ describe("the product's MCP server", () => {
       (await rpc(anaCreated.token, "resources/read", { uri: `vanr://wiki/${pubPage.slug}` })).status,
     ).toBe(401);
   });
+
+  test("wiki resources/list pushes its 200-item limit into SQL while preserving visibility and direct reads", async () => {
+    const t = await team();
+    const now = new Date();
+    const rows = Array.from({ length: 205 }, (_, i) => {
+      const idx = String(i + 1).padStart(3, "0");
+      return {
+        id: newId("page"),
+        workspaceId: t.workspaceId,
+        slug: `bulk-page-${idx}`,
+        title: `Bulk Page ${idx}`,
+        folder: "",
+        body: `Body for page ${idx}`,
+        createdBy: { type: "person" as const, id: t.ana.user.id },
+        updatedBy: { type: "person" as const, id: t.ana.user.id },
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+    await server.deps.db.insert(schema.knowledgePages).values(rows);
+    const { token } = await newToken(t.caio, t.w, "bulk-list");
+    const listed = (await rpc(token, "resources/list")).body.result.resources ?? [];
+    const wikiResources = listed.filter((r) => r.uri.startsWith("vanr://wiki/"));
+    expect(wikiResources).toHaveLength(200);
+    expect(wikiResources[0]?.uri).toBe("vanr://wiki/bulk-page-001");
+    expect(wikiResources[199]?.uri).toBe("vanr://wiki/bulk-page-200");
+    // Direct read remains unbounded past the 200-item listing cap.
+    const read205 = await rpc(token, "resources/read", { uri: "vanr://wiki/bulk-page-205" });
+    expect(read205.status).toBe(200);
+    expect(read205.body.result.contents?.[0]?.text).toContain("Body for page 205");
+  });
 });

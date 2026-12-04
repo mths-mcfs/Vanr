@@ -210,9 +210,11 @@ export default function CanvasView({
   const files = useApiQuery("listFiles", { workspaceId }, { enabled: parsed.ok });
 
   // Ignore cached data whenever a query errors so a viewer who lost access never sees stale titles.
+  // Also gate Drive title fallback when `listWikiAttachments` errors so an inaccessible exact
+  // attachment cannot fall back to an unrelated Drive file sharing the same title.
   const accessiblePages = pages.isError ? EMPTY_PAGES : (pages.data ?? EMPTY_PAGES);
   const liveAttachments = attachments.isError ? EMPTY_ATTACHMENTS : (attachments.data ?? EMPTY_ATTACHMENTS);
-  const listedFiles = files.isError ? EMPTY_FILES : (files.data ?? EMPTY_FILES);
+  const listedFiles = files.isError || attachments.isError ? EMPTY_FILES : (files.data ?? EMPTY_FILES);
 
   // When listFiles (capped at 500 items) omits an attachment referenced by this canvas, verify
   // viewer access per referenced fileId via authorized getFile (403/404 stays unavailable).

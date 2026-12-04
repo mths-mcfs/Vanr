@@ -465,13 +465,14 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     const unbindDurable = bindDurableDeps(() => deps);
     undo.push(unbindDurable);
   }
-  // 3. Launch DBOS (via assignmentEngine on Postgres) BEFORE debate/routine/background recovery starts so
+  // 3. Register assignmentEngine.stop() then runtime.stop() BEFORE assignmentEngine.start() so both
+  //    normal LIFO shutdown and boot-failure unwind drain live runs before DBOS.shutdown() and unbindDurable.
+  //    Launch DBOS (via assignmentEngine on Postgres) BEFORE debate/routine/background recovery starts so
   //    DBOS owns recovery of its workflows and legacy recovery skips DBOS-owned rows (one recovery owner).
   undo.push(() => deps.assignmentEngine.stop());
-  await deps.assignmentEngine.start();
-  // 4. Register runtime.stop() AFTER DBOS start so LIFO shutdown drains live runs before DBOS.shutdown()
-  //    and unbindDurable run, then resume legacy/background services and start the periodic tick sweep.
   undo.push(() => runtime.stop());
+  await deps.assignmentEngine.start();
+  // 4. Resume legacy/background services and start the periodic tick sweep.
   await runtime.startBackground();
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);

@@ -597,6 +597,56 @@ describe("connecting calendars", () => {
     expect(dialog.queryByRole("heading", { name: "Google Calendar" }) === null).toBe(true);
   });
 
+  test("outside calendars default to iCal and can add a CalDAV calendar with credentials", async () => {
+    const server = newServer();
+    server.work.googleConfigured = false;
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+
+    expect(dialog.getByRole("radio", { name: "iCal (.ics)" }).getAttribute("aria-checked")).toBe("true");
+    expect(dialog.queryByRole("textbox", { name: "Username" }) === null).toBe(true);
+    expect(dialog.queryByLabelText("Password") === null).toBe(true);
+
+    await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
+    expect(dialog.getByRole("textbox", { name: "CalDAV address" })).toBeDefined();
+    const userField = dialog.getByRole("textbox", { name: "Username" }) as HTMLInputElement;
+    const passField = dialog.getByLabelText("Password") as HTMLInputElement;
+    expect(passField.type).toBe("password");
+    expect(passField.getAttribute("autocomplete")).toBe("off");
+
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Fastmail");
+    await app.user.type(
+      dialog.getByRole("textbox", { name: "CalDAV address" }),
+      "https://caldav.fastmail.com/dav/calendars/user/ana/",
+    );
+    await app.user.type(passField, "app-secret-token");
+    expect(dialog.getByText("Enter a username to use with this password.")).toBeDefined();
+    expect(dialog.getByRole("button", { name: "Add calendar" }).hasAttribute("disabled")).toBe(true);
+
+    await app.user.type(userField, "ana@birchwood.example");
+    await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
+    expect(await screen.findByText("“Fastmail” added")).toBeDefined();
+
+    const call = server.calls.find((each) => each.method === "addOutsideCalendar");
+    expect(call?.params).toMatchObject({
+      workspaceId: "workspace_birchwood",
+      kind: "caldav",
+      name: "Fastmail",
+      url: "https://caldav.fastmail.com/dav/calendars/user/ana/",
+      username: "ana@birchwood.example",
+      password: "app-secret-token",
+    });
+    expect(userField.value).toBe("");
+    expect(passField.value).toBe("");
+    expect(dialog.getByText("caldav.fastmail.com · CalDAV")).toBeDefined();
+
+    await app.user.click(dialog.getByRole("radio", { name: "iCal (.ics)" }));
+    expect(dialog.queryByRole("textbox", { name: "Username" }) === null).toBe(true);
+    expect(dialog.getByRole("textbox", { name: "iCal address" })).toBeDefined();
+  });
+
   test("Google, connected, syncs and says it checks every 15 minutes without a public address", async () => {
     const server = newServer();
     server.work.googleBy.set("workspace_birchwood|usr_ana", {

@@ -8,8 +8,19 @@ import { useEffect, useRef, useState } from "react";
 
 const THEME_NAME = "vanr";
 const MAX_HIGHLIGHT_CHARS = 50_000;
+const MAX_DIFF_CHARS = 100_000;
+export const MAX_DIFF_LINES = 1_500;
 const MAX_CACHE_ENTRIES = 200;
 const COPIED_RESET_MS = 2000;
+
+function withinDiffBounds(code: string): boolean {
+  if (code.length > MAX_DIFF_CHARS) return false;
+  let lines = 1;
+  for (let i = 0; i < code.length; i++) {
+    if (code.charCodeAt(i) === 10 && ++lines > MAX_DIFF_LINES) return false;
+  }
+  return true;
+}
 
 // Shiki FontStyle bitmask (see @shikijs/types).
 const FONT_ITALIC = 1;
@@ -299,6 +310,7 @@ export function CodeBlock({
 }) {
   const canonical = normalizeLanguage(lang);
   const isDiff = canonical === "diff";
+  const renderDiff = isDiff && withinDiffBounds(code);
   const [tokens, setTokens] = useState<readonly (readonly ThemedToken[])[] | null>(() =>
     cachedTokensFor(code, canonical),
   );
@@ -345,12 +357,14 @@ export function CodeBlock({
   const copyText =
     copyState === "copied" ? labels.copied : copyState === "failed" ? labels.copyFailed : labels.copy;
   const copyAriaLabel = copyState === "copied" ? labels.copiedLabel : labels.copyLabel;
+  const copyStatus =
+    copyState === "copied" ? labels.copiedLabel : copyState === "failed" ? labels.copyFailed : "";
 
   return (
     <div
       className="chat-code"
       data-lang={canonical ?? (lang?.trim().toLowerCase() || "plain")}
-      data-highlighted={isDiff || tokens !== null ? "true" : "false"}
+      data-highlighted={renderDiff || tokens !== null ? "true" : "false"}
     >
       <div className="chat-code__bar">
         <span className="chat-code__lang">{displayLang}</span>
@@ -365,8 +379,11 @@ export function CodeBlock({
           <Icon icon={copyState === "copied" ? Check : Copy} size="sm" />
           <span>{copyText}</span>
         </button>
+        <span className="vr-visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+          {copyStatus}
+        </span>
       </div>
-      {isDiff ? (
+      {renderDiff ? (
         <pre className="chat-code__pre chat-code__pre--diff">
           <code>
             {classifyDiffLines(code).map(({ line, kind }, index) => (

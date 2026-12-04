@@ -915,9 +915,19 @@ export class FakeWork {
         }),
       ),
       addOutsideCalendar: within((scope, params) => {
+        const kind: "caldav" | "ics" = params.kind === "caldav" ? "caldav" : "ics";
+        const username = typeof params.username === "string" ? params.username : undefined;
+        const password = typeof params.password === "string" ? params.password : undefined;
+        if ((username !== undefined || password !== undefined) && kind !== "caldav") {
+          return fail(400, "invalid_input", "Credentials are only supported for CalDAV calendars");
+        }
+        if (password !== undefined && !username) {
+          return fail(400, "invalid_input", "Username is required when password is provided");
+        }
         let url: URL;
         try {
-          url = new URL((text(params.url) ?? "").replace(/^webcals?:/, "https:"));
+          const raw = text(params.url) ?? "";
+          url = new URL(kind === "ics" ? raw.replace(/^webcals?:/, "https:") : raw);
         } catch {
           return fail(400, "invalid_url", "That is not a valid address");
         }
@@ -930,6 +940,7 @@ export class FakeWork {
           userId: scope.user.id,
           name: text(params.name) ?? "",
           host: url.host,
+          kind,
           busyCount: 0,
           error: null,
           fetchedAt: this.host.now().toISOString(),

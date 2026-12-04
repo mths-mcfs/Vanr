@@ -28,7 +28,13 @@ async function seedShortcutsWorkspace(api: APIRequestContext, owner: SeededMembe
   expect(pageRes.ok()).toBe(true);
   const { slug: wikiSlug } = (await pageRes.json()) as { slug: string };
 
-  return { generalId, agentId, wikiSlug };
+  const baseRes = await api.post(`${base}/bases/import`, {
+    data: { title: "Metrics", csv: "Name,Value\nItem,1" },
+  });
+  expect(baseRes.ok()).toBe(true);
+  const { id: baseId } = (await baseRes.json()) as { id: string };
+
+  return { generalId, agentId, wikiSlug, baseId };
 }
 
 /** Verifies computed WCAG >= 4.5:1 text contrast on ShortcutsDialog across themes and all 4 accents. */
@@ -86,7 +92,8 @@ async function assertShortcutsDialogContrast(page: Page) {
           };
 
           const dialog = document.querySelector('[role="dialog"].shortcuts');
-          if (!dialog) return [{ selector: "dialog", ratio: 0 }];
+          if (!dialog)
+            return { text: [{ selector: "dialog", ratio: 0 }], ui: [{ selector: "dialog", ratio: 0 }] };
 
           const selectors = [
             ".vr-dialog__title",
@@ -96,7 +103,7 @@ async function assertShortcutsDialogContrast(page: Page) {
             ".shortcut__key",
             ".shortcut__then",
           ];
-          return selectors.map((selector) => {
+          const text = selectors.map((selector) => {
             const node = dialog.querySelector(selector);
             if (!node) return { selector, ratio: 0 };
             const fg = parseRgb(getComputedStyle(node).color);
@@ -106,12 +113,47 @@ async function assertShortcutsDialogContrast(page: Page) {
               ratio: fg ? contrastRatio([fg[0], fg[1], fg[2]], bg) : 0,
             };
           });
+
+          const ui: { selector: string; ratio: number }[] = [];
+          const keycap = dialog.querySelector(".shortcut__key");
+          if (keycap) {
+            const border = parseRgb(getComputedStyle(keycap).borderTopColor);
+            const keyBg = opaqueBgOf(keycap);
+            const parentBg = keycap.parentElement ? opaqueBgOf(keycap.parentElement) : keyBg;
+            ui.push({
+              selector: ".shortcut__key border vs parent",
+              ratio: border ? contrastRatio([border[0], border[1], border[2]], parentBg) : 0,
+            });
+            ui.push({
+              selector: ".shortcut__key border vs fill",
+              ratio: border ? contrastRatio([border[0], border[1], border[2]], keyBg) : 0,
+            });
+          } else {
+            ui.push({ selector: ".shortcut__key", ratio: 0 });
+          }
+
+          const closeBtn = dialog.querySelector(".vr-dialog__header button");
+          if (closeBtn) {
+            const fg = parseRgb(getComputedStyle(closeBtn).color);
+            const bg = opaqueBgOf(closeBtn);
+            ui.push({
+              selector: ".vr-dialog__header button icon",
+              ratio: fg ? contrastRatio([fg[0], fg[1], fg[2]], bg) : 0,
+            });
+          } else {
+            ui.push({ selector: ".vr-dialog__header button", ratio: 0 });
+          }
+
+          return { text, ui };
         },
         { themeName: theme, accentName: accent },
       );
 
-      for (const { selector, ratio } of results) {
-        expect(ratio, `${theme}/${accent} ${selector} WCAG contrast`).toBeGreaterThanOrEqual(4.5);
+      for (const { selector, ratio } of results.text) {
+        expect(ratio, `${theme}/${accent} ${selector} WCAG text contrast`).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const { selector, ratio } of results.ui) {
+        expect(ratio, `${theme}/${accent} ${selector} WCAG UI contrast`).toBeGreaterThanOrEqual(3);
       }
     }
   }
@@ -126,7 +168,7 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
 }) => {
   const owner = await seedUser({ workspace: "Shortcuts Studio" });
   const api = await apiAs(owner);
-  const { generalId, agentId, wikiSlug } = await seedShortcutsWorkspace(api, owner);
+  const { generalId, agentId, wikiSlug, baseId } = await seedShortcutsWorkspace(api, owner);
   const wsHome = `/workspace/${owner.workspace.id}`;
 
   await signIn(owner);
@@ -232,4 +274,20 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await expect(shortcutsDialog).toBeHidden();
   await expect(page.getByRole("region", { name: t("shell", "channels.title") })).toBeVisible();
   await expect(composer).toHaveValue(/gh\? \*\*/);
+
+  // 6. Typing g, h, ? and pressing Mod+B inside the real Base CodeMirror formula editor stays untouched.
+  await page.goto(`${wsHome}/bases/${baseId}`);
+  await page.getByRole("button", { name: t("files", "property.new") }).click();
+  const propertyDialog = page.getByRole("dialog", { name: t("files", "property.new") });
+  await propertyDialog
+    .getByRole("combobox", { name: t("files", "property.type") })
+    .selectOption({ label: t("files", "type.formula") });
+  const formula = propertyDialog.getByRole("textbox", { name: t("files", "formula.label") });
+  await expect(formula).toBeVisible();
+  await formula.click();
+  await page.keyboard.type('"gh?"');
+  await page.keyboard.press("ControlOrMeta+b");
+  await expect(page).toHaveURL(new RegExp(`${wsHome}/bases/${baseId}$`));
+  await expect(shortcutsDialog).toBeHidden();
+  await expect(formula).toHaveText('"gh?"');
 });

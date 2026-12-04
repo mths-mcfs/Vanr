@@ -994,15 +994,34 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
       let dbosSrv2: RunningServer | null = null;
       try {
         let modelCalls = 0;
+        let d2InModel: (() => void) | null = null;
+        const d2GatePrompt = "D2_HOLD_UNTIL_SHUTDOWN";
+        const baseProvider = makeDebateProvider((_agent, synth) => {
+          modelCalls++;
+          return synth
+            ? JSON.stringify({ summary: "Edge consensus", decision: "Ship" })
+            : debatePosition("Ship");
+        });
         dbosSrv = await startTestServer({
           env: { DATABASE_URL: url },
           engine: "dbos",
-          modelProvider: makeDebateProvider((_agent, synth) => {
-            modelCalls++;
-            return synth
-              ? JSON.stringify({ summary: "Edge consensus", decision: "Ship" })
-              : debatePosition("Ship");
-          }),
+          modelProvider: {
+            kind: "fake",
+            stream: (req) => {
+              if (lastText(req).includes(d2GatePrompt)) {
+                return (async function* () {
+                  d2InModel?.();
+                  await new Promise<void>((_resolve, reject) => {
+                    const onAbort = () =>
+                      reject(req.signal.reason ?? new DOMException("Aborted", "AbortError"));
+                    if (req.signal.aborted) onAbort();
+                    else req.signal.addEventListener("abort", onAbort, { once: true });
+                  });
+                })();
+              }
+              return baseProvider.stream(req);
+            },
+          },
         });
         const s1 = dbosSrv;
 
@@ -1679,7 +1698,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         //     - Shutdown interruption (`status: "canceled", errorCode: "interrupted"`) -> recovers & replies!
         //     - Expired deadline (`deadlineAt < now`) on recovery -> fails `time_limit` without calling `runFor`!
         let convChanSeq = 0;
-        const makeConvRoutine = async (name: string, retries = 0) => {
+        const makeConvRoutine = async (name: string, retries = 0, prompt = "Reply in channel") => {
           const chId = await seedChannel(s1, workspaceId, {
             name: `conv-${++convChanSeq}`,
             members: [ana],
@@ -1696,7 +1715,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             author: { type: "person", id: ana.user.id },
             content: {
               name,
-              prompt: "Reply in channel",
+              prompt,
               agentId: agt.id,
               target: { kind: "channel", channelId: chId },
               triggers: [{ kind: "webhook" }],
@@ -1850,11 +1869,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           : [];
         expect(dlRuns).toHaveLength(0);
 
-        // S6: Seed `regOldVer` as an expired `running` execution whose DBOS workflow is `PENDING` on an OLDER
-        // `application_version` ("v0-old") -> `drainQueues` on server #2 MUST cancel & fork `:f1` instead of
-        // failing it `interrupted` as legacy!
+        // S6: Seed `regOldVer` as an expired `running` execution (past `STALE_GRACE_MS`) whose DBOS workflow
+        // is `PENDING` on an OLDER `application_version` ("v0-old") -> `drainQueues` on server #2 MUST cancel
+        // & fork `:f1` (closing with `time_limit`) instead of failing it `interrupted` as legacy!
         const oldVerStart = new Date(Date.now() - 4 * 60 * 60_000);
-        const oldVerDeadline = new Date(Date.now() + 30 * 60_000);
+        const oldVerDeadline = new Date(Date.now() - STALE_GRACE_MS - 60_000);
         await s1.deps.db
           .update(routineExecutions)
           .set({ status: "running", startedAt: oldVerStart, deadlineAt: oldVerDeadline })
@@ -1871,45 +1890,40 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           on conflict (workflow_uuid) do nothing
         `;
 
-        // D2: Start a live conversation routine that stays mid-flight while `dbosSrv.stop()` shuts down ->
-        // `runtime.stop()` MUST run BEFORE `DBOS.shutdown()` and `unbindDurable`, so shutdown completes
-        // cleanly without pool-ended errors, persists `runs.status = "canceled", errorCode = "interrupted"`,
+        // D2: Start a live conversation routine gated inside the model provider stream until `dbosSrv.stop()`
+        // aborts it -> `runtime.stop()` MUST run BEFORE `DBOS.shutdown()` and `unbindDurable`, so shutdown
+        // completes cleanly without pool-ended errors, persists `runs.status = "canceled", errorCode = "interrupted"`,
         // and schedules a retry that server #2 completes to `ok`!
-        const d2Rtn = await makeConvRoutine("D2 Shutdown Routine", 1);
+        const d2Rtn = await makeConvRoutine("D2 Shutdown Routine", 1, d2GatePrompt);
         const regD2 = await registerFire(s1.deps, d2Rtn.id, { trigger: "webhook", key: "d2-shutdown-1" });
         if (regD2.duplicate) throw new Error("unexpected duplicate");
-        let d2InModel!: () => void;
         const d2EnteredModel = new Promise<void>((r) => {
           d2InModel = r;
         });
-        const origProviderCall = s1.deps.runtime.runFor;
-        let d2Blocked = true;
-        s1.deps.runtime.runFor = async (req) => {
-          const startedRun = await origProviderCall.call(s1.deps.runtime, req);
-          if (d2Blocked && req.trigger.clientId === `routine:${regD2.run.id}` && startedRun.ok) {
-            d2Blocked = false;
-            d2InModel();
-          }
-          return startedRun;
-        };
-        let d2Promise: Promise<Awaited<ReturnType<typeof startRoutineRun>>> | null = null;
         const ucWfId = routineWorkflowId(regUserCancel.run.id);
         const siWfId = routineWorkflowId(regShutdownInt.run.id);
         const tfWfId = routineWorkflowId(regTermFail.run.id);
         const ncWfId = routineWorkflowId(regNoticeCrash.run.id);
-        let d2Result: Awaited<ReturnType<typeof startRoutineRun>> | null = null;
-        try {
-          d2Promise = startRoutineRun(s1.deps, regD2.run);
-          await d2EnteredModel;
-          // Stop server #1 while `d2` is live -> MUST complete cleanly with zero pool-ended errors!
-          await dbosSrv.stop();
-          dbosSrv = null;
-          d2Result = await d2Promise;
-        } finally {
-          s1.deps.runtime.runFor = origProviderCall;
-        }
-        expect(d2Result).not.toBeNull();
-        // Make any queued retry for `d2` due immediately so server #2 executes it on boot/tick
+        const d2Promise = startRoutineRun(s1.deps, regD2.run);
+        await d2EnteredModel;
+        // Stop server #1 while `d2` is genuinely blocked in the model stream -> MUST complete cleanly!
+        await dbosSrv.stop();
+        dbosSrv = null;
+        const d2Result = await d2Promise;
+        expect(d2Result).toMatchObject({ status: "failed", reason: "interrupted" });
+        const d2RunsAfterStop = await admin<{ status: string; error_code: string | null }[]>`
+          select r.status, r.error_code
+          from runs r
+          join messages m on m.id = r.source_message_id
+          where m.client_id = ${`routine:${regD2.run.id}`}
+        `;
+        expect([...d2RunsAfterStop]).toEqual([{ status: "canceled", error_code: "interrupted" }]);
+        const d2QueuedAfterStop = await admin<{ id: string }[]>`
+          select id from routine_executions
+          where routine_id = ${d2Rtn.id} and status = 'queued'
+        `;
+        expect(d2QueuedAfterStop).toHaveLength(1);
+        // Make the queued retry for `d2` due immediately so server #2 executes it on boot/tick
         await admin`
           update routine_executions set not_before = now() - interval '1 second'
           where routine_id = ${d2Rtn.id} and status = 'queued'
@@ -2001,7 +2015,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             siAfter?.status === "ok" &&
             tfAfter?.status === "failed" &&
             ncAfter?.status === "ok" &&
-            oldVerAfter?.status === "ok" &&
+            oldVerAfter?.status === "failed" &&
+            oldVerAfter?.reason === "time_limit" &&
             d2Rows.some((r) => r.status === "ok")
           );
         });
@@ -2045,7 +2060,14 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ncTrigger.id)),
         ).toHaveLength(2);
 
-        // S6: Old-version DBOS workflow was canceled and forked onto `:f1`!
+        // S6: Expired old-version DBOS workflow was canceled and forked onto `:f1`, which closed it
+        // cleanly as `time_limit` rather than `recoverInterrupted` failing it as legacy `interrupted`!
+        const [oldVerExecAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regOldVer.run.id));
+        expect(oldVerExecAfter?.status).toBe("failed");
+        expect(oldVerExecAfter?.reason).toBe("time_limit");
         const [oldWfAfter] = await admin<{ status: string }[]>`
           select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${routineWorkflowId(regOldVer.run.id)}
         `;
@@ -2540,27 +2562,50 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           const lateFail = await DBOS.startWorkflow(registerDebateWorkflow(), {
             workflowID: debateWorkflowId(lateDeb.id),
           })(lateDeb.id);
-          await midFail.getResult().catch(() => {});
-          await lateFail.getResult().catch(() => {});
+          await expect(midFail.getResult()).rejects.toThrow(`simulated one-time DB error for ${midDeb.id}`);
+          await expect(lateFail.getResult()).rejects.toThrow(`simulated one-time DB error for ${lateDeb.id}`);
           oneShotFailDebateIds.clear();
 
-          // Tick 1: scans first 100 open debates -> recovers `midDeb` (past 26 older parked debates) while bounding work!
-          await debateDeadlines(s.deps);
-          await waitFor(async () => {
-            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, midDeb.id));
-            return row?.status === "done";
-          });
-          await s.deps.runtime.settle();
-          const [lateAfterTick1] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
-          expect(lateAfterTick1?.status).toBe("open");
+          // Tick 1: scans first MAX_INSPECT_PER_TICK (100) open debates -> recovers `midDeb` (past 26 older parked debates) while bounding work!
+          const origListWorkflows = DBOS.listWorkflows;
+          let activeTickIds: Set<string> | null = null;
+          const tick1Inspected = new Set<string>();
+          const tick2Inspected = new Set<string>();
+          DBOS.listWorkflows = (async (input) => {
+            const prefix = input.workflow_id_prefix;
+            if (activeTickIds && typeof prefix === "string" && prefix.startsWith("deb:")) {
+              activeTickIds.add(prefix);
+            }
+            return origListWorkflows.call(DBOS, input);
+          }) as typeof DBOS.listWorkflows;
+          try {
+            activeTickIds = tick1Inspected;
+            await debateDeadlines(s.deps);
+            activeTickIds = null;
+            expect(tick1Inspected.size).toBe(100);
+            expect(tick1Inspected.has(debateWorkflowId(midDeb.id))).toBe(true);
+            expect(tick1Inspected.has(debateWorkflowId(lateDeb.id))).toBe(false);
+            await waitFor(async () => {
+              const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, midDeb.id));
+              return row?.status === "done";
+            });
+            await s.deps.runtime.settle();
+            const [lateAfterTick1] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
+            expect(lateAfterTick1?.status).toBe("open");
 
-          // Tick 2: rotates past cursor 100 -> reaches, forks, and concludes `lateDeb`!
-          await debateDeadlines(s.deps);
-          await waitFor(async () => {
-            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
-            return row?.status === "done";
-          });
-          await s.deps.runtime.settle();
+            // Tick 2: rotates past cursor 100 -> reaches, forks, and concludes `lateDeb`!
+            activeTickIds = tick2Inspected;
+            await debateDeadlines(s.deps);
+            activeTickIds = null;
+            expect(tick2Inspected.has(debateWorkflowId(lateDeb.id))).toBe(true);
+            await waitFor(async () => {
+              const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
+              return row?.status === "done";
+            });
+            await s.deps.runtime.settle();
+          } finally {
+            DBOS.listWorkflows = origListWorkflows;
+          }
 
           const [midF1] = await admin<{ status: string }[]>`
             select status from ${admin(DURABLE_SCHEMA)}.workflow_status

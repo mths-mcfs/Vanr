@@ -177,8 +177,8 @@ export async function pageBySlug(
 }
 
 /** Pages outside the trash that the reader reads. */
-export async function allPages(db: Db, reader: Reader): Promise<WikiRow[]> {
-  return db
+export async function allPages(db: Db, reader: Reader, opts?: { limit?: number }): Promise<WikiRow[]> {
+  const query = db
     .select()
     .from(knowledgePages)
     .where(
@@ -189,6 +189,7 @@ export async function allPages(db: Db, reader: Reader): Promise<WikiRow[]> {
       ),
     )
     .orderBy(asc(knowledgePages.folder), asc(knowledgePages.title));
+  return opts?.limit !== undefined ? query.limit(opts.limit) : query;
 }
 
 export async function historyOf(db: Db, pageId: string): Promise<WikiVersion[]> {

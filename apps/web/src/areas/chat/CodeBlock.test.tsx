@@ -8,7 +8,13 @@ import type { Message } from "@vanr/contract";
 import { accentPalettes, contrast, readStyles } from "../../../../../packages/ui/test/tokens.ts";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 import ptBrChat from "../../messages/chat/pt-BR.ts";
-import { CodeBlock, classifyDiffLine, classifyDiffLines, normalizeLanguage } from "./CodeBlock.tsx";
+import {
+  CodeBlock,
+  classifyDiffLine,
+  classifyDiffLines,
+  MAX_DIFF_LINES,
+  normalizeLanguage,
+} from "./CodeBlock.tsx";
 import { scrollToEnd, setScrollPrepending, useFollowEnd } from "./hooks.ts";
 
 afterEach(cleanup);
@@ -154,6 +160,9 @@ describe("CodeBlock", () => {
         />,
       );
       const button = within(container).getByRole("button", { name: "Copiar código" });
+      const status = within(container).getByRole("status");
+      expect(status.getAttribute("aria-live")).toBe("polite");
+      expect(status.textContent).toBe("");
       expect(button.textContent).toContain("Copiar");
       fireEvent.click(button);
       await waitFor(() => {
@@ -162,9 +171,36 @@ describe("CodeBlock", () => {
       expect(copied).toBe("line 1\nline 2");
       expect(button.textContent).toContain("Copiado");
       expect(button.getAttribute("aria-label")).toBe("Código copiado");
+      expect(status.textContent).toBe("Código copiado");
+
+      // Clipboard rejection updates the live region with the failure message.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async () => {
+            throw new Error("denied");
+          },
+        },
+      });
+      fireEvent.click(button);
+      await waitFor(() => {
+        expect(button.getAttribute("data-failed")).toBe("true");
+      });
+      expect(status.textContent).toBe(ptBrChat["code.copyFailed"]);
     } finally {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: original });
     }
+  });
+
+  test("bounds semantic diff line DOM expansion independently of Shiki highlighting", () => {
+    const hugeDiff = Array.from({ length: MAX_DIFF_LINES + 1 }, (_, i) => `+line ${i}`).join("\n");
+    expect(hugeDiff.length).toBeLessThan(50_000);
+    const { container } = render(<CodeBlock code={hugeDiff} lang="diff" />);
+    const root = container.querySelector(".chat-code");
+    expect(root?.getAttribute("data-lang")).toBe("diff");
+    expect(root?.getAttribute("data-highlighted")).toBe("false");
+    expect(container.querySelectorAll(".chat-diff__line")).toHaveLength(0);
+    expect(root?.querySelector("code")?.textContent).toBe(hugeDiff);
   });
 
   test("all Shiki and diff tokens in chat.css avoid --vr-decision and pass WCAG >= 4.5:1 across all themes and accents", () => {

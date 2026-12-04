@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chunkText, parseQuery } from "./search-query";
+import { chunkText, parseQuery, snippetFor } from "./search-query";
 
 describe("kind operators", () => {
   test("English words pick the source kind with is: and type:", () => {
@@ -233,5 +233,83 @@ describe("smart Markdown and code chunking", () => {
     const single = chunkText([{ text: `# API\n\n\`\`\`ts\n${"x".repeat(3100)}\n\`\`\`` }]);
     expect(single.some((c) => c.text.trim() === "# API")).toBe(false);
     expect(single.every((c) => c.text.startsWith("# API\n\n"))).toBe(true);
+  });
+
+  test("honors tiny max caps without clamping up to 32", () => {
+    for (const cap of [1, 8, 16, 24]) {
+      const prose = chunkText([{ text: `# Heading\n\n${"alpha beta gamma delta ".repeat(6)}` }], cap);
+      expect(prose.length).toBeGreaterThan(1);
+      for (const c of prose) expect(c.text.length).toBeLessThanOrEqual(cap);
+
+      const code = chunkText([{ text: `\`\`\`ts\n${"const x = 1;\n".repeat(8)}\`\`\`` }], cap);
+      expect(code.length).toBeGreaterThan(1);
+      for (const c of code) expect(c.text.length).toBeLessThanOrEqual(cap);
+    }
+  });
+
+  test("handles pathological 700+ and 1500+ backtick fences and interior backtick runs within cap", () => {
+    // 700-backtick opening & closing fence around ordinary oversized code shrinks to safe short fences.
+    const bt700 = "`".repeat(700);
+    const md700 = `${bt700} ts\n${"const step = 1;\n".repeat(260)}${bt700}`;
+    const chunks700 = chunkText([{ text: md700 }], 3000);
+    expect(chunks700.length).toBeGreaterThanOrEqual(2);
+    expect(chunks700.length).toBeLessThan(10);
+    for (const c of chunks700) {
+      expect(c.text.length).toBeLessThanOrEqual(3000);
+      expect(c.text.startsWith("``` ts\n")).toBe(true);
+      expect(c.text.endsWith("\n```")).toBe(true);
+    }
+
+    // 1500-backtick interior run inside a backtick code block switches cleanly to tilde fences without exceeding cap.
+    const bt1500 = "`".repeat(1500);
+    const md1500 = `\`\`\`ts\nconst s = "${bt1500}";\n${"x".repeat(2000)}\n\`\`\``;
+    const chunks1500 = chunkText([{ text: md1500 }], 3000);
+    expect(chunks1500.length).toBeGreaterThanOrEqual(2);
+    for (const c of chunks1500) {
+      expect(c.text.length).toBeLessThanOrEqual(3000);
+      expect(c.text.startsWith("~~~ ts\n")).toBe(true);
+      expect(c.text.endsWith("\n~~~")).toBe(true);
+    }
+
+    // Both 1500+ backticks and 1500+ tildes in body fall back cleanly to prose slicing under cap.
+    const both1500 = `\`\`\`\nconst a = "${"`".repeat(1500)}";\nconst b = "${"~".repeat(1500)}";\n\`\`\``;
+    const chunksBoth = chunkText([{ text: both1500 }], 3000);
+    expect(chunksBoth.length).toBeGreaterThanOrEqual(2);
+    for (const c of chunksBoth) expect(c.text.length).toBeLessThanOrEqual(3000);
+  });
+
+  test("never splits UTF-16 surrogate pairs in headings, prose, code chunks, or snippets", () => {
+    const hasLoneSurrogate = (s: string) => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const emojiHeading = `# ${"😀".repeat(20)}`;
+    const emojiProse = `a${"🚀".repeat(30)}`;
+    const emojiCode = `\`\`\`\n${"a"}${"🎉".repeat(30)}\n\`\`\``;
+
+    for (const cap of [1, 7, 15, 31]) {
+      for (const input of [emojiHeading, emojiProse, `${emojiHeading}\n\n${emojiProse}`, emojiCode]) {
+        const chunks = chunkText([{ text: input }], cap);
+        expect(chunks.length).toBeGreaterThan(0);
+        for (const c of chunks) {
+          expect(hasLoneSurrogate(c.text)).toBe(false);
+          if (cap >= 2) expect(c.text.length).toBeLessThanOrEqual(cap);
+        }
+      }
+    }
+
+    const snipText = `a${"😀".repeat(40)} target ${"🚀".repeat(40)}`;
+    const snip = snippetFor(snipText, parseQuery("target"), 21);
+    expect(hasLoneSurrogate(snip)).toBe(false);
   });
 });

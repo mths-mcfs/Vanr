@@ -332,6 +332,32 @@ function parseBlocks(text: string): Block[] {
   return blocks;
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Adjusts an exclusive end index so `[start, end)` never splits a UTF-16 surrogate pair. */
+function safeSliceEnd(text: string, start: number, end: number): number {
+  if (end <= start || end >= text.length) return end;
+  if (isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) {
+    return end - 1 > start ? end - 1 : end + 1;
+  }
+  return end;
+}
+
+/** Adjusts a start index so a slice never begins on a trailing UTF-16 low surrogate. */
+function safeSliceStart(text: string, pos: number, minPos = 0): number {
+  if (pos <= minPos || pos >= text.length) return pos;
+  if (isLowSurrogate(text.charCodeAt(pos)) && isHighSurrogate(text.charCodeAt(pos - 1))) {
+    return pos - 1 >= minPos ? pos - 1 : pos + 1;
+  }
+  return pos;
+}
+
 function formatBreadcrumb(headings: readonly string[], maxPrefix: number): string {
   if (!headings.length || maxPrefix < 4) return "";
   const innerMax = maxPrefix - 2;
@@ -341,7 +367,17 @@ function formatBreadcrumb(headings: readonly string[], maxPrefix: number): strin
   const tail = headings.at(-1) ?? full;
   if (tail.length <= innerMax) return `# ${tail}`;
   if (innerMax < 2) return "";
-  return `# ${tail.slice(0, innerMax - 1)}…`;
+  let cut = innerMax - 1;
+  if (
+    cut > 0 &&
+    cut < tail.length &&
+    isHighSurrogate(tail.charCodeAt(cut - 1)) &&
+    isLowSurrogate(tail.charCodeAt(cut))
+  ) {
+    cut--;
+  }
+  if (cut <= 0) return "";
+  return `# ${tail.slice(0, cut)}…`;
 }
 
 /** Picks a breadcrumb prefix and remaining body budget such that `prefix + sep + body <= cap`. */
@@ -360,13 +396,13 @@ function fitPrefix(
 /** Finds the best cut point within `budget` characters of `text` starting at `at`. */
 function proseCutEnd(text: string, at: number, budget: number): number {
   const safeBudget = Math.max(1, budget);
-  let end = Math.min(text.length, at + safeBudget);
+  let end = safeSliceEnd(text, at, Math.min(text.length, at + safeBudget));
   if (end < text.length) {
     const win = text.slice(at, end);
     const cut = Math.max(win.lastIndexOf("\n\n"), win.lastIndexOf(". "), win.lastIndexOf("\n"));
     const space = win.lastIndexOf(" ");
     const best = cut > safeBudget / 2 ? cut + 1 : space > safeBudget / 2 ? space : -1;
-    if (best > 0) end = at + best;
+    if (best > 0) end = safeSliceEnd(text, at, at + best);
   }
   return end;
 }
@@ -374,10 +410,10 @@ function proseCutEnd(text: string, at: number, budget: number): number {
 /** Advances `at` after emitting `text.slice(at, end)` with bounded overlap aligned to a word start. */
 function proseNextAt(text: string, at: number, end: number, budget: number): number {
   const overlap = Math.min(CHUNK_OVERLAP, Math.floor(Math.max(1, budget) / 4));
-  let nextAt = Math.max(at + 1, end - overlap);
+  let nextAt = safeSliceStart(text, Math.max(at + 1, end - overlap), at + 1);
   const sp = text.indexOf(" ", nextAt);
-  if (sp > 0 && sp < end) nextAt = sp + 1;
-  return nextAt > at ? nextAt : end;
+  if (sp > 0 && sp < end) nextAt = safeSliceStart(text, sp + 1, at + 1);
+  return nextAt > at && nextAt < end ? nextAt : end;
 }
 
 /** Splits a single prose block that exceeds the available budget, cutting at paragraph/sentence/line/word. */
@@ -427,26 +463,38 @@ function chooseSafeFence(
   const origCh = (origMarker[0] === "~" ? "~" : "`") as "`" | "~";
   const origInfo = (parsed?.[2] ?? "").trim();
 
-  const btLen = Math.max(origCh === "`" ? origMarker.length : 3, maxCharRun(lines, "`") + 1);
-  const tildeLen = Math.max(origCh === "~" ? origMarker.length : 3, maxCharRun(lines, "~") + 1);
+  const minBtLen = Math.max(3, maxCharRun(lines, "`") + 1);
+  const minTildeLen = Math.max(3, maxCharRun(lines, "~") + 1);
+  const minOrigLen = origCh === "`" ? minBtLen : minTildeLen;
 
-  const preferredLen = origCh === "`" ? btLen : tildeLen;
-  const preferredMarker = origCh.repeat(preferredLen);
-  const preferredOpen =
-    preferredLen === origMarker.length
-      ? openLine
-      : origInfo
-        ? `${preferredMarker} ${origInfo}`
-        : preferredMarker;
-  const preferredClose = preferredLen === origMarker.length ? closeLine : preferredMarker;
-  if (preferredOpen.length + preferredClose.length + 2 < budget) {
-    return { open: preferredOpen, close: preferredClose };
+  // Leave at least 2 code units inside the fence so even a UTF-16 surrogate pair fits within `budget`.
+  const maxWrapperForKeep = Math.min(budget - 2, Math.floor(budget / 2));
+  const keepLen = Math.max(origMarker.length, minOrigLen);
+  if (keepLen <= 16) {
+    const keepMarker = origCh.repeat(keepLen);
+    const keepOpen =
+      keepLen === origMarker.length ? openLine : origInfo ? `${keepMarker} ${origInfo}` : keepMarker;
+    const trimmedClose = closeLine.trim();
+    const keepClose =
+      keepLen === origMarker.length && trimmedClose === keepMarker ? trimmedClose : keepMarker;
+    if (keepOpen.length + keepClose.length + 2 <= maxWrapperForKeep) {
+      return { open: keepOpen, close: keepClose };
+    }
   }
 
-  // Fallback: normalize away fence metadata and pick whichever delimiter is shorter.
-  const altCh: "`" | "~" = btLen <= tildeLen ? "`" : "~";
-  const altMarker = altCh.repeat(Math.min(btLen, tildeLen));
-  if (altMarker.length * 2 + 2 < budget) {
+  // Pathological fence markers (e.g. 700+/1500+ backticks in the fence or body): pick whichever
+  // delimiter needs the shorter safe run, preserving info metadata when valid and within budget.
+  const altCh: "`" | "~" = minBtLen <= minTildeLen ? "`" : "~";
+  const altLen = Math.min(minBtLen, minTildeLen);
+  const altMarker = altCh.repeat(altLen);
+  const canKeepInfo = origInfo !== "" && !(altCh === "`" && origInfo.includes("`"));
+  if (canKeepInfo) {
+    const altOpen = `${altMarker} ${origInfo}`;
+    if (altOpen.length + altMarker.length + 2 <= budget - 2) {
+      return { open: altOpen, close: altMarker };
+    }
+  }
+  if (altMarker.length * 2 + 2 <= budget - 2) {
     return { open: altMarker, close: altMarker };
   }
   return null;
@@ -461,16 +509,18 @@ function splitCodeBlock(
   closeLine: string,
   lines: readonly string[],
   budget: number,
+  maxChunks = MAX_CHUNKS,
 ): string[] | null {
   const fence = chooseSafeFence(openLine, closeLine, lines, budget);
   if (!fence) return null;
   const { open, close } = fence;
   const wrapperLen = open.length + close.length + 2;
   const innerBudget = budget - wrapperLen;
+  if (innerBudget < 2) return null;
   const out: string[] = [];
   let start = 0;
 
-  while (start < lines.length) {
+  while (start < lines.length && out.length < maxChunks) {
     // Expand until adding the next line would overflow innerBudget.
     let len = 0;
     let end = start;
@@ -482,11 +532,14 @@ function splitCodeBlock(
       if (len >= innerBudget) break;
     }
 
-    // Single line longer than innerBudget: slice it cleanly with balanced safe fences.
+    // Single line longer than innerBudget: slice it cleanly on UTF-16 boundaries with balanced safe fences.
     if (end === start + 1 && (lines[start] as string).length > innerBudget) {
       const longLine = lines[start] as string;
-      for (let k = 0; k < longLine.length; k += innerBudget) {
-        out.push(`${open}\n${longLine.slice(k, k + innerBudget)}\n${close}`);
+      let k = 0;
+      while (k < longLine.length && out.length < maxChunks) {
+        const nextK = safeSliceEnd(longLine, k, Math.min(longLine.length, k + innerBudget));
+        out.push(`${open}\n${longLine.slice(k, nextK)}\n${close}`);
+        k = nextK;
       }
       start = end;
       continue;
@@ -527,8 +580,8 @@ function splitCodeBlock(
  * on function/class or blank-line boundaries. Every page becomes at least one chunk of its own.
  */
 export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPart[] {
-  const cap = Math.max(32, max);
-  const minBody = Math.min(16, cap);
+  const cap = Math.max(1, Math.floor(Number.isFinite(max) ? max : CHUNK_CHARS));
+  const minBody = Math.max(1, Math.min(16, Math.floor(cap / 2)));
   const out: TextPart[] = [];
 
   for (const part of parts) {
@@ -606,7 +659,14 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
           continue;
         }
         // Oversized code block (> cap): split on function/blank-line boundaries with balanced fences.
-        const withPrefix = splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget);
+        const remaining = MAX_CHUNKS - out.length;
+        const withPrefix = splitCodeBlock(
+          block.openLine,
+          block.closeLine,
+          block.lines,
+          bodyBudget,
+          remaining,
+        );
         if (withPrefix) {
           // Only discard pending heading-only text when `prefix` preserves every pending heading untruncated.
           const represented =
@@ -634,7 +694,7 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         }
         flush();
         const withoutPrefix = prefix
-          ? splitCodeBlock(block.openLine, block.closeLine, block.lines, cap)
+          ? splitCodeBlock(block.openLine, block.closeLine, block.lines, cap, MAX_CHUNKS - out.length)
           : null;
         if (withoutPrefix) {
           for (const sub of withoutPrefix) {
@@ -724,9 +784,11 @@ export function snippetFor(text: string, q: TextQuery, size = 200): string {
   }
   if (at < 0) at = 0;
   // The position is in the folded text; `mapIndex` brings it back to the original (NFD changes the length).
-  const start = Math.max(0, mapIndex(flat, at) - Math.floor(size / 3));
-  const cut = flat.slice(start, start + size);
-  return `${start > 0 ? "…" : ""}${cut}${start + size < flat.length ? "…" : ""}`;
+  const rawStart = Math.max(0, mapIndex(flat, at) - Math.floor(size / 3));
+  const start = safeSliceStart(flat, rawStart, 0);
+  const end = safeSliceEnd(flat, start, Math.min(flat.length, start + size));
+  const cut = flat.slice(start, end);
+  return `${start > 0 ? "…" : ""}${cut}${end < flat.length ? "…" : ""}`;
 }
 
 /** Position in the original text that matches position `i` of the folded text. */
