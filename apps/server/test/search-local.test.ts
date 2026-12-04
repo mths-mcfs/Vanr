@@ -8,6 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { EMBED_DIMS, fakeEmbedder, localEmbedder, localReranker } from "@vanr/engine/embeddings";
 import { newId } from "@vanr/engine/ids";
+import { titleHeadingBoost } from "@vanr/engine/search-graph";
 import { eq, sql } from "drizzle-orm";
 import { loadConfig } from "../src/config";
 import { backfillSearch, reindex, searchTick, viewerWikiEdges } from "../src/search-index";
@@ -239,6 +240,58 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(caioEdges).toHaveLength(1);
       const anaBounded = await viewerWikiEdges(server.deps.db, { workspaceId, userId: ana.user.id }, 2);
       expect(anaBounded).toHaveLength(2);
+
+      // S4: unreadable target links ahead in source order MUST NOT consume scan budget and hide eligible edges.
+      const secretTargetId = await savePage({
+        slug: "aaa-secret-target",
+        title: "AAA Secret Target",
+        body: "Restricted destination.",
+        access: { kind: "private", principals: [`user:${ana.user.id}`] },
+      });
+      const zHubId = await savePage({ slug: "zzz-hub", title: "ZZZ Hub", body: "Readable hub." });
+      const zNoteId = await savePage({ slug: "zzz-note", title: "ZZZ Note", body: "Links to [[ZZZ Hub]]." });
+      const aSourceId = await savePage({ slug: "aaa-source", title: "AAA Source", body: "Readable source." });
+      // Insert 120 links from a readable source (sorted before zzz-note) to the unreadable target.
+      await server.deps.db.insert(schema.pageLinks).values(
+        Array.from({ length: 120 }, (_, ordinal) => ({
+          sourceId: aSourceId,
+          ordinal: ordinal + 10,
+          workspaceId,
+          targetId: secretTargetId,
+          targetText: "AAA Secret Target",
+          targetSlug: "aaa-secret-target",
+        })),
+      );
+      const caioFiltered = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id }, 10);
+      expect(caioFiltered).toContainEqual({ from: zNoteId, to: zHubId });
+      expect(caioFiltered.some((e) => e.to === secretTargetId)).toBe(false);
+
+      // S7: live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
+      const longWikiBody = [
+        "# Deploy Guide",
+        "",
+        "First section paragraph explaining rollout steps across clusters. ".repeat(30),
+        "",
+        "Second section paragraph detailing canary rollback verification. ".repeat(30),
+        "",
+        "```ts",
+        ...Array.from({ length: 120 }, (_, i) => `export function step${i}() { return ${i} * 2; }`),
+        "```",
+      ].join("\n");
+      const wikiCodeId = await savePage({ slug: "deploy-runbook", title: "Runbook", body: longWikiBody });
+      const wikiRows = await server.deps.db
+        .select({ ordinal: schema.searchChunks.ordinal, text: schema.searchChunks.text })
+        .from(schema.searchChunks)
+        .where(eq(schema.searchChunks.sourceId, wikiCodeId));
+      expect(wikiRows.length).toBeGreaterThanOrEqual(4);
+      const codeChunks = wikiRows.filter((r) => r.text.includes("```"));
+      expect(codeChunks.length).toBeGreaterThanOrEqual(2);
+      for (const c of codeChunks) {
+        expect((c.text.match(/^```/gm) ?? []).length).toBe(2);
+      }
+      const continuation = wikiRows.find((r) => r.ordinal > 0 && r.text.includes("canary rollback"));
+      expect(continuation).toBeDefined();
+      expect(titleHeadingBoost("deploy guide", "Runbook", continuation?.text ?? "")).toBeGreaterThan(0);
     } finally {
       await server.stop();
     }
@@ -441,7 +494,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
         expect(byId.get(id)).toEqual({
           source_id: id,
           embed_state: "done",
-          embedding_model: "local-nomic-384",
+          embedding_model: "local:local-nomic-384",
         });
       }
 
@@ -529,7 +582,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
           expect(r).toEqual({
             source_id: pubMsgId,
             embed_state: "done",
-            embedding_model: "voyage-4",
+            embedding_model: "voyage:voyage-4",
             has_vec: true,
           });
         } else {
@@ -540,6 +593,132 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       }
     } finally {
       await s3.stop();
+    }
+  }, 60_000);
+
+  test("S2 + S5 + S8 on real Postgres + pgvector: TEI max-32 batching, 503 query fallback, and atomic SQL cloud visibility guard", async () => {
+    const dbUrl = await testDatabaseUrl("local_s2_s5_s8");
+    const teiBatchSizes: number[] = [];
+    let failEmbed503 = false;
+    const teiFake = fakeEmbedder();
+    const strictTei = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (failEmbed503) return new Response("service unavailable", { status: 503 });
+        const path = new URL(req.url).pathname;
+        if (path === "/v1/embeddings") {
+          const payload = (await req.json()) as { input: string[] };
+          teiBatchSizes.push(payload.input.length);
+          if (payload.input.length > 32) return new Response("too many inputs", { status: 422 });
+          const { vectors, tokens } = await teiFake.embed(payload.input, "document");
+          return Response.json({
+            data: vectors.map((embedding, index) => ({ index, embedding })),
+            usage: { total_tokens: tokens },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    serversToClose.push(strictTei);
+
+    const s1 = await startTestServer({
+      env: {
+        DATABASE_URL: dbUrl,
+        SEARCH_EMBEDDER: "local",
+        LOCAL_EMBEDDING_URL: `http://127.0.0.1:${strictTei.port}`,
+        LOCAL_EMBEDDING_MODEL: "tei-strict-32",
+      },
+      fetchExternal: fetch,
+      fileServicesMs: 600_000,
+    });
+    try {
+      const ana = await signedIn(s1, "Ana", "ana@s258.test");
+      const { workspaceId, general } = await seedWorkspace(s1, ana, "TeiAndFallback");
+      // S5: insert 48 messages and run one searchTick (batch=64) -> localEmbedder splits into 32 + 16!
+      for (let i = 0; i < 48; i++) {
+        const id = newId("msg");
+        await s1.deps.db.insert(schema.messages).values({
+          id,
+          workspaceId,
+          channelId: general,
+          authorKind: "person",
+          authorId: ana.user.id,
+          body: `albatross signal batch item ${i}`,
+          meta: {},
+        });
+        await reindex(s1.deps, { kind: "message", id });
+      }
+      expect(await searchTick(s1.deps)).toBe(48);
+      expect(teiBatchSizes).toEqual([32, 16]);
+
+      // S8: when local embedder returns 503, /search still answers HTTP 200 with lexical hits.
+      failEmbed503 = true;
+      const res = await ana.browser.fetch(`${W(workspaceId)}/search?q=albatross`);
+      expect(res.status).toBe(200);
+      const data = (await body(res)) as { hits: { sourceId: string }[] };
+      expect(data.hits.length).toBeGreaterThan(0);
+    } finally {
+      await s1.stop();
+    }
+
+    // S2: atomic SQL publicChannelSql guard under Voyage when channel flips private mid-flight.
+    const voyageUrl = await testDatabaseUrl("local_s2_cloud");
+    let flipChannelId = "";
+    const voyageFake = fakeEmbedder({ model: "voyage-4" });
+    let midFlightDb: Awaited<ReturnType<typeof startTestServer>>["deps"]["db"] | null = null;
+    const midFlightVoyageFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === "https://api.voyageai.com/v1/embeddings") {
+        const payload = JSON.parse(String(init?.body)) as { input: string[] };
+        if (midFlightDb && flipChannelId) {
+          await midFlightDb
+            .update(schema.channels)
+            .set({ visibility: "private" })
+            .where(eq(schema.channels.id, flipChannelId));
+        }
+        const { vectors, tokens } = await voyageFake.embed(payload.input, "document");
+        return Response.json({
+          data: vectors.map((embedding, index) => ({ index, embedding })),
+          usage: { total_tokens: tokens },
+        });
+      }
+      return fetch(url, init);
+    }) as typeof fetch;
+
+    const s2 = await startTestServer({
+      env: { DATABASE_URL: voyageUrl, SEARCH_EMBEDDER: "voyage", VOYAGE_API_KEY: "v-key" },
+      fetchExternal: midFlightVoyageFetch,
+      fileServicesMs: 600_000,
+    });
+    try {
+      midFlightDb = s2.deps.db;
+      const ana = await signedIn(s2, "Ana", "ana@s2cloud.test");
+      const { workspaceId } = await seedWorkspace(s2, ana, "CloudRace");
+      const pubCh = await seedChannel(s2, workspaceId, {
+        name: "turning-priv",
+        visibility: "public",
+        members: [ana],
+      });
+      flipChannelId = pubCh;
+      const msgId = newId("msg");
+      await s2.deps.db.insert(schema.messages).values({
+        id: msgId,
+        workspaceId,
+        channelId: pubCh,
+        authorKind: "person",
+        authorId: ana.user.id,
+        body: "mid-flight visibility race payload",
+        meta: {},
+      });
+      await reindex(s2.deps, { kind: "message", id: msgId });
+      // Channel flips to private mid-flight inside Voyage fetch -> write-back refuses vector and clears to 'none'!
+      expect(await searchTick(s2.deps)).toBe(0);
+      const [row] = (await s2.deps.db.execute(
+        sql`select embed_state, embedding_model, (embedding is not null) as has_vec from search_chunks where source_id = ${msgId}`,
+      )) as unknown as { embed_state: string; embedding_model: string | null; has_vec: boolean }[];
+      expect(row).toEqual({ embed_state: "none", embedding_model: null, has_vec: false });
+    } finally {
+      await s2.stop();
     }
   }, 60_000);
 });

@@ -26,15 +26,14 @@ import {
   textFacets,
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
-import { and, asc, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
 import { contentOf } from "./drive";
 import { log } from "./logger";
 import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
-import { targetsFor } from "./wiki-links";
-import { wikiChunks } from "./wiki-search";
+import { type StoredLink, targetsFor } from "./wiki-links";
 
 const {
   channels,
@@ -105,6 +104,12 @@ export function dbAccess(db: Db): SearchAccess {
         .where(eq(channels.id, channelId));
       return c?.kind === "channel" && c.visibility === "public";
     },
+    publicChannelSql(channelIdColumn) {
+      return sql`exists (
+        select 1 from ${channels} ch
+        where ch.id = ${channelIdColumn} and ch.kind = 'channel' and ch.visibility = 'public'
+      )`;
+    },
   };
 }
 
@@ -136,13 +141,11 @@ export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker 
 }
 
 const MAX_GRAPH_EDGES = 10_000;
-const GRAPH_LINK_BATCH = 1_000;
 
 /**
- * Viewer-scoped wiki link edges as page IDs for PageRank, loaded in bounded SQL batches so large
- * workspaces never materialize unbounded `page_links`. Filters BOTH source (SQL `readablePagesSql`)
- * and target (`targetsFor` + live `readablePagesSql` check) endpoints BEFORE bounding to `maxEdges`,
- * so restricted pages never enter the graph or produce any rank delta.
+ * Viewer-scoped wiki link edges as page IDs for PageRank. Filters BOTH source and target pages
+ * directly in SQL via `readablePagesSql` BEFORE applying `LIMIT maxEdges`, so unreadable links
+ * never consume the scan budget or alter another viewer's graph.
  */
 export async function viewerWikiEdges(
   db: Db,
@@ -155,82 +158,88 @@ export async function viewerWikiEdges(
     ...(viewer.userId ? { userId: viewer.userId } : {}),
     ...(viewer.agentId ? { agentId: viewer.agentId } : {}),
   };
-  const batchSize = Math.min(GRAPH_LINK_BATCH, Math.max(maxEdges, 1));
-  const maxScanned = maxEdges * 4;
-  const seen = new Set<string>();
-  const liveTargets = new Map<string, boolean>();
-  const edges: GraphEdge[] = [];
-  let lastSource: string | null = null;
-  let lastOrdinal = -1;
-  let scanned = 0;
-
-  while (edges.length < maxEdges && scanned < maxScanned) {
-    const cursor: SQL | undefined =
-      lastSource === null
-        ? undefined
-        : or(
-            sql`${pageLinks.sourceId} > ${lastSource}`,
-            and(eq(pageLinks.sourceId, lastSource), sql`${pageLinks.ordinal} > ${lastOrdinal}`),
-          );
-    const batch = await db
-      .select({
-        sourceId: pageLinks.sourceId,
-        ordinal: pageLinks.ordinal,
-        targetId: pageLinks.targetId,
-        targetText: pageLinks.targetText,
-      })
-      .from(pageLinks)
-      .innerJoin(knowledgePages, eq(knowledgePages.id, pageLinks.sourceId))
-      .where(
-        and(
-          eq(pageLinks.workspaceId, viewer.workspaceId),
-          eq(knowledgePages.workspaceId, viewer.workspaceId),
-          isNull(knowledgePages.deletedAt),
-          readablePagesSql(wikiViewer),
-          sql`${pageLinks.targetId} is not null`,
-          cursor,
-        ),
+  const direct = rowsOf(
+    await db.execute(sql`
+      with readable_pages as (
+        select ${knowledgePages.id} as id
+        from ${knowledgePages}
+        where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
+          and ${knowledgePages.deletedAt} is null
+          and ${readablePagesSql(wikiViewer)}
       )
-      .orderBy(asc(pageLinks.sourceId), asc(pageLinks.ordinal))
-      .limit(batchSize);
-    if (!batch.length) break;
-    scanned += batch.length;
-    const tail = batch.at(-1);
-    if (tail) {
-      lastSource = tail.sourceId;
-      lastOrdinal = tail.ordinal;
-    }
+      select distinct pl.source_id, pl.target_id
+      from ${pageLinks} pl
+      join readable_pages src on src.id = pl.source_id
+      join readable_pages tgt on tgt.id = pl.target_id
+      where pl.workspace_id = ${viewer.workspaceId}
+        and pl.source_id <> pl.target_id
+      order by pl.source_id, pl.target_id
+      limit ${maxEdges}`),
+  );
+  const seen = new Set<string>();
+  const edges: GraphEdge[] = [];
+  for (const r of direct) {
+    const from = String(r.source_id);
+    const to = String(r.target_id);
+    const key = `${from}\n${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({ from, to });
+  }
+  const remaining = maxEdges - edges.length;
+  if (remaining <= 0) return edges;
 
-    const resolved = await targetsFor(db, wikiViewer, batch);
-    const unknown = [
-      ...new Set(resolved.filter((id): id is string => Boolean(id) && !liveTargets.has(id as string))),
-    ];
-    if (unknown.length) {
-      const okRows = await db
-        .select({ id: knowledgePages.id })
-        .from(knowledgePages)
-        .where(
-          and(
-            eq(knowledgePages.workspaceId, viewer.workspaceId),
-            inArray(knowledgePages.id, unknown),
-            isNull(knowledgePages.deletedAt),
-            readablePagesSql(wikiViewer),
-          ),
-        );
-      const okSet = new Set(okRows.map((r) => r.id));
-      for (const id of unknown) liveTargets.set(id, okSet.has(id));
-    }
-
-    for (let i = 0; i < batch.length && edges.length < maxEdges; i++) {
-      const from = batch[i]?.sourceId;
-      const to = resolved[i];
-      if (!from || !to || from === to || !liveTargets.get(to)) continue;
-      const key = `${from}\n${to}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({ from, to });
-    }
-    if (batch.length < batchSize) break;
+  // Shadow re-resolution: links whose stored targetId is unreadable to this viewer but whose target text
+  // matches a readable page's slug, title, or alias (filtered in SQL before LIMIT).
+  const shadowRows = rowsOf(
+    await db.execute(sql`
+      with readable_pages as (
+        select ${knowledgePages.id} as id,
+          ${knowledgePages.slug} as slug,
+          lower(${knowledgePages.title}) as title_l,
+          ${knowledgePages.aliases} as aliases
+        from ${knowledgePages}
+        where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
+          and ${knowledgePages.deletedAt} is null
+          and ${readablePagesSql(wikiViewer)}
+      )
+      select pl.source_id, pl.ordinal, pl.target_id, pl.target_text
+      from ${pageLinks} pl
+      join readable_pages src on src.id = pl.source_id
+      where pl.workspace_id = ${viewer.workspaceId}
+        and pl.target_id is not null
+        and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
+        and exists (
+          select 1 from readable_pages cand
+          where cand.id <> pl.source_id
+            and (
+              cand.slug = pl.target_slug
+              or cand.title_l = lower(trim(pl.target_text))
+              or exists (
+                select 1 from jsonb_array_elements_text(cand.aliases) a
+                where lower(a) = lower(trim(pl.target_text))
+              )
+            )
+        )
+      order by pl.source_id, pl.ordinal
+      limit ${remaining}`),
+  );
+  if (!shadowRows.length) return edges;
+  const links: StoredLink[] = shadowRows.map((r) => ({
+    sourceId: String(r.source_id),
+    ordinal: Number(r.ordinal),
+    targetId: r.target_id ? String(r.target_id) : null,
+    targetText: String(r.target_text),
+  }));
+  const resolved = await targetsFor(db, wikiViewer, links);
+  for (let i = 0; i < links.length && edges.length < maxEdges; i++) {
+    const from = links[i]?.sourceId;
+    const to = resolved[i];
+    if (!from || !to || from === to) continue;
+    const key = `${from}\n${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    edges.push({ from, to });
   }
   return edges;
 }
@@ -268,6 +277,7 @@ export function createSearchIndex(
     onRerankError: (err) => log.warn("search.rerank_failed", { err }),
     wikiGraph: (viewer) => viewerWikiEdges(deps.db, viewer),
     onGraphError: (err) => log.warn("search.graph_failed", { err }),
+    onEmbedError: (err) => log.warn("search.query_embed_failed", { err }),
     now: deps.now,
     onEmbed: async (e) => {
       await deps.ledger.record(
@@ -386,6 +396,9 @@ export async function resolveFilters(
 
 // ---- What becomes a chunk ----
 
+const WIKI_CHUNK_CHARS = 1500;
+const WIKI_MAX_CHUNKS = 400;
+
 function chunksOf(
   base: Omit<ChunkInput, "ordinal" | "text" | "page">,
   parts: readonly TextPart[],
@@ -487,8 +500,10 @@ async function build(tx: Tx, ref: { kind: IndexedKind; id: string }): Promise<Ch
         createdAt: page.createdAt.toISOString(),
         facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
       };
-      // Chunks per section, without splitting a code block (wiki-search.ts).
-      return wikiChunks(page).map((c) => ({ ...base, ordinal: c.ordinal, text: c.text }));
+      // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
+      const pieces = chunkText([{ text: page.body }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
+      if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
+      return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
     }
     case "file": {
       const [row] = await tx.select().from(files).where(eq(files.id, ref.id)).for("share");
@@ -657,8 +672,10 @@ export async function unindex(tx: Db, deps: Pick<AppDeps, "search">, ref: Source
  * missing base rows.
  */
 export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch = 500): Promise<number> {
+  // Reconcile stored vectors first so pre-upgrade untagged Voyage rows are tagged in-place before
+  // live files are replayed (zero vectors wiped and zero paid re-embeds on upgrade).
+  let n = await deps.search.reconcileEmbeddings(batch);
   let after = "";
-  let n = 0;
   for (;;) {
     const rows = await deps.db
       .select({ id: files.id })

@@ -8,6 +8,10 @@ import { fold } from "./text";
 export const EMBED_DIMS = 1024;
 const LOCAL_TIMEOUT_MS = 30_000;
 const MAX_LOCAL_REDIRECTS = 3;
+/** TEI default `--max-client-batch-size` is 32 inputs per request. */
+const LOCAL_EMBED_BATCH_MAX = 32;
+/** pgvector halfvec finite range ceiling (IEEE 754 float16 max is 65504). */
+const HALFVEC_MAX = 65_504;
 
 export interface EmbedResult {
   vectors: number[][];
@@ -16,8 +20,13 @@ export interface EmbedResult {
 }
 
 export interface Embedder {
-  /** Model name (recorded in the ledger and in `search_chunks.embedding_model`). */
+  /** Model name (sent over the wire and recorded in the usage ledger). */
   readonly model: string;
+  /**
+   * Optional provider-qualified provenance key stored in `search_chunks.embedding_model`.
+   * Defaults to `embedderStorageKey(embedder)` (`local:<model>` vs `voyage:<model>`).
+   */
+  readonly storageKey?: string;
   /**
    * True only for loopback-bound local embedders: private channels, DMs and restricted wiki pages may
    * be embedded locally. Cloud embedders leave this unset or false.
@@ -25,6 +34,15 @@ export interface Embedder {
   readonly isLocal?: boolean;
   /** `document` when indexing, `query` when searching (Voyage uses different prompts). */
   embed(texts: readonly string[], kind: "document" | "query"): Promise<EmbedResult>;
+}
+
+/**
+ * Provider-qualified storage identity for `search_chunks.embedding_model`, preventing a local model
+ * named `voyage-4` (`local:voyage-4`) from colliding with cloud Voyage (`voyage:voyage-4`).
+ */
+export function embedderStorageKey(embedder: Pick<Embedder, "model" | "isLocal" | "storageKey">): string {
+  if (embedder.storageKey) return embedder.storageKey;
+  return `${embedder.isLocal ? "local" : "voyage"}:${embedder.model}`;
 }
 
 export interface RerankResult {
@@ -71,24 +89,56 @@ export function assertLoopbackUrl(raw: string | URL, label = "local endpoint"): 
   return url;
 }
 
-function normalize(v: readonly number[]): number[] {
+/** Overflow-safe L2 normalization (`maxAbs` scaling). Rejects empty, non-finite, or all-zero vectors. */
+function normalizeNonZero(v: readonly number[], label: string): number[] {
+  if (v.length === 0) throw new Error(`${label}: empty embedding vector`);
+  let maxAbs = 0;
+  for (let i = 0; i < v.length; i++) {
+    const x = v[i] as number;
+    if (!Number.isFinite(x)) throw new Error(`${label}: non-finite embedding value`);
+    const a = Math.abs(x);
+    if (a > maxAbs) maxAbs = a;
+  }
+  if (maxAbs === 0) throw new Error(`${label}: zero embedding vector`);
   let sumSq = 0;
-  for (const x of v) sumSq += x * x;
-  const n = Math.sqrt(sumSq) || 1;
-  return v.map((x) => x / n);
+  for (let i = 0; i < v.length; i++) {
+    const scaled = (v[i] as number) / maxAbs;
+    sumSq += scaled * scaled;
+  }
+  const norm = Math.sqrt(sumSq);
+  const out = new Array<number>(v.length);
+  for (let i = 0; i < v.length; i++) out[i] = (v[i] as number) / maxAbs / norm;
+  return out;
+}
+
+function normalize(v: readonly number[]): number[] {
+  let maxAbs = 0;
+  for (let i = 0; i < v.length; i++) {
+    const a = Math.abs(v[i] as number);
+    if (a > maxAbs) maxAbs = a;
+  }
+  if (maxAbs === 0) return v.map(() => 0);
+  let sumSq = 0;
+  for (let i = 0; i < v.length; i++) {
+    const scaled = (v[i] as number) / maxAbs;
+    sumSq += scaled * scaled;
+  }
+  const norm = Math.sqrt(sumSq) || 1;
+  return v.map((x) => x / maxAbs / norm);
 }
 
 /**
- * Projects a finite vector of any positive dimension onto `EMBED_DIMS` (1024):
- * - 1024 dims: preserved as-is.
+ * Projects a finite nonzero vector of any positive dimension onto `EMBED_DIMS` (1024) with
+ * overflow-safe L2 normalization so every component lies strictly within `[-1, 1]` (safe for pgvector `halfvec`):
+ * - 1024 dims: L2-normalized.
  * - < 1024 dims: L2-normalized and zero-padded (exact cosine similarity preserved).
  * - > 1024 dims: Matryoshka prefix truncation to 1024 + L2-normalization.
  */
 export function projectEmbedding(v: readonly number[]): number[] {
   if (v.length === 0) throw new Error("local embedder: empty embedding vector");
-  if (v.length === EMBED_DIMS) return [...v];
-  if (v.length > EMBED_DIMS) return normalize(v.slice(0, EMBED_DIMS));
-  const unit = normalize(v);
+  if (v.length === EMBED_DIMS) return normalizeNonZero(v, "local embedder");
+  if (v.length > EMBED_DIMS) return normalizeNonZero(v.slice(0, EMBED_DIMS), "local embedder");
+  const unit = normalizeNonZero(v, "local embedder");
   const out = new Array<number>(EMBED_DIMS).fill(0);
   for (let i = 0; i < unit.length; i++) out[i] = unit[i] as number;
   return out;
@@ -148,7 +198,13 @@ function parseVoyage(json: unknown, texts: number): EmbedResult {
   const vectors: number[][] = new Array(texts);
   for (const d of body.data.data) {
     if (d.index >= texts || vectors[d.index]) throw new Error("voyage: vectors do not match the texts");
-    vectors[d.index] = d.embedding;
+    let maxAbs = 0;
+    for (let i = 0; i < d.embedding.length; i++) {
+      const a = Math.abs(d.embedding[i] as number);
+      if (a > maxAbs) maxAbs = a;
+    }
+    if (maxAbs === 0) throw new Error("voyage: zero embedding vector");
+    vectors[d.index] = maxAbs > HALFVEC_MAX ? normalizeNonZero(d.embedding, "voyage") : d.embedding;
   }
   if (body.data.data.length !== texts) throw new Error("voyage: vectors do not match the texts");
   return { vectors, tokens: body.data.usage?.total_tokens ?? 0 };
@@ -173,8 +229,9 @@ export function voyageEmbedder(opts: { apiKey: string; model?: string; fetch?: t
 }
 
 /**
- * Fetches a strict loopback endpoint with `redirect: "manual"`. Any redirect off loopback is refused
- * immediately without issuing a second request; only 307/308 redirects that remain on loopback are followed.
+ * Fetches a strict loopback endpoint with `redirect: "manual"` and `proxy: false` (bypassing
+ * `HTTP_PROXY` / `HTTPS_PROXY` so private text never routes off loopback). Any redirect off
+ * loopback is refused immediately; only 307/308 redirects that remain on loopback are followed.
  */
 async function loopbackFetch(
   doFetch: typeof fetch,
@@ -183,8 +240,9 @@ async function loopbackFetch(
   label: string,
 ): Promise<Response> {
   let current = assertLoopbackUrl(url, label);
+  const reqInit = { ...init, redirect: "manual", proxy: false } as RequestInit;
   for (let hop = 0; hop <= MAX_LOCAL_REDIRECTS; hop++) {
-    const res = await doFetch(current.toString(), { ...init, redirect: "manual" });
+    const res = await doFetch(current.toString(), reqInit);
     if (res.status < 300 || res.status >= 400) return res;
     await res.body?.cancel().catch(() => {});
     const location = res.headers.get("location");
@@ -282,19 +340,27 @@ export function localEmbedder(opts: {
       if (!texts.length) return { vectors: [], tokens: 0 };
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
-      const res = await loopbackFetch(
-        doFetch,
-        target,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ input: texts, model }),
-          signal: AbortSignal.timeout(timeoutMs),
-        },
-        "local embedder",
-      );
-      if (!res.ok) throw new Error(`local embedder ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      return parseLocalEmbed(await res.json(), texts.length);
+      const vectors: number[][] = [];
+      let tokens = 0;
+      for (let offset = 0; offset < texts.length; offset += LOCAL_EMBED_BATCH_MAX) {
+        const slice = texts.slice(offset, offset + LOCAL_EMBED_BATCH_MAX);
+        const res = await loopbackFetch(
+          doFetch,
+          target,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ input: slice, model }),
+            signal: AbortSignal.timeout(timeoutMs),
+          },
+          "local embedder",
+        );
+        if (!res.ok) throw new Error(`local embedder ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        const part = parseLocalEmbed(await res.json(), slice.length);
+        vectors.push(...part.vectors);
+        tokens += part.tokens;
+      }
+      return { vectors, tokens };
     },
   };
 }

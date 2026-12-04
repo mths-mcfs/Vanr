@@ -206,4 +206,19 @@ describe("smart Markdown and code chunking", () => {
     expect(withCode[0]?.text).toBe(code);
     for (const c of chunks) expect(c.text.length).toBeLessThanOrEqual(3000);
   });
+
+  test("S6: 650-section Markdown upload with 3000-char paragraphs avoids heading-only chunks and preserves tail marker", () => {
+    const para = "alpha beta gamma delta ".repeat(130).slice(0, 3000);
+    const sections = Array.from({ length: 650 }, (_, i) => `## Section ${i + 1}\n\n${para}`);
+    sections[sections.length - 1] += " TAIL_MARKER_650";
+    const md = sections.join("\n\n");
+    const chunks = chunkText([{ text: md }]);
+    expect(chunks.length).toBeLessThan(900);
+    for (const c of chunks) {
+      expect(c.text.length).toBeLessThanOrEqual(3000);
+      // Never emits a heading-only chunk like "## Section 1".
+      expect(/^#{1,6}\s+Section \d+$/.test(c.text.trim())).toBe(false);
+    }
+    expect(chunks.some((c) => c.text.includes("TAIL_MARKER_650"))).toBe(true);
+  });
 });

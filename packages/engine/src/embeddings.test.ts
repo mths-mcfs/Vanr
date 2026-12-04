@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import {
   assertLoopbackUrl,
   EMBED_DIMS,
+  embedderStorageKey,
   isLoopbackUrl,
   localEmbedder,
   localReranker,
@@ -123,7 +124,7 @@ describe("loopback URL guard", () => {
 });
 
 describe("localEmbedder and localReranker", () => {
-  test("projects dimensions < 1024 (cosine-preserving zero-pad) and > 1024 (Matryoshka prefix + L2)", () => {
+  test("projects dimensions < 1024 (cosine-preserving zero-pad) and > 1024 (Matryoshka prefix + L2)", async () => {
     const a = [3, 4, 0];
     const b = [4, 3, 0];
     const pa = projectEmbedding(a);
@@ -142,7 +143,118 @@ describe("localEmbedder and localReranker", () => {
     expect(pw[1]).toBeCloseTo(0.8, 10);
 
     const exact = vector(0.25);
-    expect(projectEmbedding(exact)).toEqual(exact);
+    const pe = projectEmbedding(exact);
+    expect(pe).toHaveLength(EMBED_DIMS);
+    expect(pe[0]).toBeCloseTo(1 / Math.sqrt(EMBED_DIMS), 10);
+
+    // S9: large values (> halfvec max 65504 and huge overflow-prone values) normalize safely into [-1, 1]; all-zero rejected.
+    const huge = [70_000, ...new Array<number>(EMBED_DIMS - 1).fill(0)];
+    const ph = projectEmbedding(huge);
+    expect(ph[0]).toBeCloseTo(1, 10);
+    expect(ph.every((x) => Number.isFinite(x) && Math.abs(x) <= 1)).toBe(true);
+
+    const overflow = [1e200, ...new Array<number>(EMBED_DIMS - 1).fill(0)];
+    expect(projectEmbedding(overflow)[0]).toBeCloseTo(1, 10);
+    expect(() => projectEmbedding(new Array<number>(EMBED_DIMS).fill(0))).toThrow("zero embedding");
+
+    // Voyage parser rejects all-zero and normalizes out-of-halfvec-range vectors.
+    await expect(
+      embedWith({
+        data: [
+          { index: 0, embedding: new Array<number>(EMBED_DIMS).fill(0) },
+          { index: 1, embedding: vector(0.1) },
+        ],
+      }),
+    ).rejects.toThrow("zero embedding");
+    const voyageHuge = await embedWith({
+      data: [
+        { index: 0, embedding: huge },
+        { index: 1, embedding: vector(0.2) },
+      ],
+    });
+    expect(voyageHuge.vectors[0]?.[0]).toBeCloseTo(1, 10);
+  });
+
+  test("S3: embedderStorageKey qualifies local vs cloud providers", () => {
+    expect(embedderStorageKey({ model: "voyage-4" })).toBe("voyage:voyage-4");
+    expect(embedderStorageKey({ model: "voyage-4", isLocal: true })).toBe("local:voyage-4");
+  });
+
+  test("S5: localEmbedder slices > 32 inputs into sequential batches of at most 32 (TEI limit)", async () => {
+    const batchSizes: number[] = [];
+    const emb = localEmbedder({
+      url: "http://127.0.0.1:11434",
+      model: "tei-bge",
+      fetch: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { input: string[] };
+        batchSizes.push(body.input.length);
+        if (body.input.length > 32) return new Response("batch too large", { status: 422 });
+        return Response.json({
+          data: body.input.map((t, index) => ({ index, embedding: [Number(t) + 1, 1, 0, 0] })),
+          usage: { total_tokens: body.input.length * 2 },
+        });
+      }) as typeof fetch,
+    });
+    const inputs = Array.from({ length: 48 }, (_, i) => String(i));
+    const res = await emb.embed(inputs, "document");
+    expect(batchSizes).toEqual([32, 16]);
+    expect(res.vectors).toHaveLength(48);
+    expect(res.tokens).toBe(96);
+  });
+
+  test("S1: loopbackFetch sets proxy: false so HTTP_PROXY never intercepts local embedder or reranker", async () => {
+    let proxyHits = 0;
+    let providerEmbedHits = 0;
+    let providerRerankHits = 0;
+    const proxyServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        proxyHits++;
+        return new Response("proxied", { status: 500 });
+      },
+    });
+    const providerServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/v1/embeddings") {
+          providerEmbedHits++;
+          return Response.json({ data: [{ index: 0, embedding: [1, 0, 0, 0] }], usage: { total_tokens: 3 } });
+        }
+        if (path === "/rerank") {
+          providerRerankHits++;
+          return Response.json([
+            { index: 1, score: 0.9 },
+            { index: 0, score: 0.1 },
+          ]);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const prevHttp = process.env.HTTP_PROXY;
+    const prevLower = process.env.http_proxy;
+    process.env.HTTP_PROXY = `http://127.0.0.1:${proxyServer.port}`;
+    process.env.http_proxy = `http://127.0.0.1:${proxyServer.port}`;
+    try {
+      const emb = localEmbedder({ url: `http://127.0.0.1:${providerServer.port}`, model: "local-m" });
+      const rr = localReranker({ url: `http://127.0.0.1:${providerServer.port}`, protocol: "tei" });
+      const er = await emb.embed(["private dm text"], "document");
+      const rrr = await rr.rerank("query", ["doc a", "doc b"]);
+      expect(er.vectors).toHaveLength(1);
+      expect(rrr.order).toEqual([1, 0]);
+      expect(providerEmbedHits).toBe(1);
+      expect(providerRerankHits).toBe(1);
+      expect(proxyHits).toBe(0);
+    } finally {
+      if (prevHttp === undefined) delete process.env.HTTP_PROXY;
+      else process.env.HTTP_PROXY = prevHttp;
+      if (prevLower === undefined) delete process.env.http_proxy;
+      else process.env.http_proxy = prevLower;
+      proxyServer.stop(true);
+      providerServer.stop(true);
+    }
   });
 
   test("localEmbedder sets isLocal, normalizes /v1/embeddings and validates OpenAI responses", async () => {

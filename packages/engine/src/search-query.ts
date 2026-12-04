@@ -357,28 +357,39 @@ function fitPrefix(
   return { prefix, budget: cap - cost };
 }
 
+/** Finds the best cut point within `budget` characters of `text` starting at `at`. */
+function proseCutEnd(text: string, at: number, budget: number): number {
+  const safeBudget = Math.max(1, budget);
+  let end = Math.min(text.length, at + safeBudget);
+  if (end < text.length) {
+    const win = text.slice(at, end);
+    const cut = Math.max(win.lastIndexOf("\n\n"), win.lastIndexOf(". "), win.lastIndexOf("\n"));
+    const space = win.lastIndexOf(" ");
+    const best = cut > safeBudget / 2 ? cut + 1 : space > safeBudget / 2 ? space : -1;
+    if (best > 0) end = at + best;
+  }
+  return end;
+}
+
+/** Advances `at` after emitting `text.slice(at, end)` with bounded overlap aligned to a word start. */
+function proseNextAt(text: string, at: number, end: number, budget: number): number {
+  const overlap = Math.min(CHUNK_OVERLAP, Math.floor(Math.max(1, budget) / 4));
+  let nextAt = Math.max(at + 1, end - overlap);
+  const sp = text.indexOf(" ", nextAt);
+  if (sp > 0 && sp < end) nextAt = sp + 1;
+  return nextAt > at ? nextAt : end;
+}
+
 /** Splits a single prose block that exceeds the available budget, cutting at paragraph/sentence/line/word. */
 function splitProse(text: string, budget: number): string[] {
-  const safeBudget = Math.max(1, budget);
-  const overlap = Math.min(CHUNK_OVERLAP, Math.floor(safeBudget / 4));
   const pieces: string[] = [];
   let at = 0;
   while (at < text.length) {
-    let end = Math.min(text.length, at + safeBudget);
-    if (end < text.length) {
-      const win = text.slice(at, end);
-      const cut = Math.max(win.lastIndexOf("\n\n"), win.lastIndexOf(". "), win.lastIndexOf("\n"));
-      const space = win.lastIndexOf(" ");
-      const best = cut > safeBudget / 2 ? cut + 1 : space > safeBudget / 2 ? space : -1;
-      if (best > 0) end = at + best;
-    }
+    const end = proseCutEnd(text, at, budget);
     const piece = text.slice(at, end).trim();
     if (piece) pieces.push(piece);
     if (end >= text.length) break;
-    let nextAt = Math.max(at + 1, end - overlap);
-    const sp = text.indexOf(" ", nextAt);
-    if (sp > 0 && sp < end) nextAt = sp + 1;
-    at = nextAt > at ? nextAt : end;
+    at = proseNextAt(text, at, end, budget);
   }
   return pieces;
 }
@@ -531,13 +542,16 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
 
     const blocks = parseBlocks(text);
     let current = "";
+    let currentIsHeadingOnly = false;
     const flush = () => {
       if (current.trim()) emit(current);
       current = "";
+      currentIsHeadingOnly = false;
     };
 
     const startChunk = (prefix: string, body: string) => {
       current = prefix ? `${prefix}\n\n${body}` : body;
+      currentIsHeadingOnly = false;
     };
 
     for (const block of blocks) {
@@ -555,6 +569,7 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         const { prefix: ancestorPrefix, budget: headingBudget } = fitPrefix(block.ancestors, cap, 1, minBody);
         if (block.text.length <= headingBudget) {
           current = ancestorPrefix ? `${ancestorPrefix}\n${block.text}` : block.text;
+          currentIsHeadingOnly = true;
           continue;
         }
         for (const piece of splitProse(block.text, headingBudget)) {
@@ -571,7 +586,10 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         if (block.text.length <= bodyBudget) {
           if (current && current.length + 2 + block.text.length > cap) flush();
           if (!current) startChunk(prefix, block.text);
-          else current = `${current}\n\n${block.text}`;
+          else {
+            current = `${current}\n\n${block.text}`;
+            currentIsHeadingOnly = false;
+          }
           continue;
         }
         // Fits intact within cap without breadcrumb: preserve the code fence whole before splitting.
@@ -580,16 +598,23 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
           emit(block.text);
           continue;
         }
-        // Oversized code block (> cap): flush current, then split on function/blank-line boundaries with balanced fences.
-        flush();
+        // Oversized code block (> cap): split on function/blank-line boundaries with balanced fences.
         const withPrefix = splitCodeBlock(block.openLine, block.closeLine, block.lines, bodyBudget);
         if (withPrefix) {
+          // If current only holds this section's heading(s) and prefix already carries them, avoid a heading-only chunk.
+          if (currentIsHeadingOnly && prefix) {
+            current = "";
+            currentIsHeadingOnly = false;
+          } else {
+            flush();
+          }
           for (const sub of withPrefix) {
             if (out.length >= MAX_CHUNKS) break;
             emit(prefix ? `${prefix}\n\n${sub}` : sub);
           }
           continue;
         }
+        flush();
         const withoutPrefix = prefix
           ? splitCodeBlock(block.openLine, block.closeLine, block.lines, cap)
           : null;
@@ -609,17 +634,53 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
 
       // Prose block.
       if (block.text.length <= bodyBudget) {
-        if (current && current.length + 2 + block.text.length > cap) flush();
-        if (!current) startChunk(prefix, block.text);
-        else current = `${current}\n\n${block.text}`;
-        continue;
+        if (!current) {
+          startChunk(prefix, block.text);
+          continue;
+        }
+        if (current.length + 2 + block.text.length <= cap) {
+          current = `${current}\n\n${block.text}`;
+          currentIsHeadingOnly = false;
+          continue;
+        }
+        if (!currentIsHeadingOnly || cap - current.length - 2 < minBody) {
+          flush();
+          startChunk(prefix, block.text);
+          continue;
+        }
       }
 
-      // Oversized prose block: flush current, then split with overlap and heading breadcrumbs.
-      flush();
-      for (const piece of splitProse(block.text, bodyBudget)) {
-        if (out.length >= MAX_CHUNKS) break;
-        emit(prefix ? `${prefix}\n\n${piece}` : piece);
+      // Oversized prose block (or paragraph immediately following a pending heading that overflows cap):
+      // pack the first slice into the remaining space of `current` (avoiding heading-only chunks) and
+      // keep a short final slice in `current` so subsequent sections pack cleanly without hitting MAX_CHUNKS.
+      let at = 0;
+      if (current && cap - current.length - 2 >= minBody) {
+        const firstBudget = cap - current.length - 2;
+        const end = proseCutEnd(block.text, 0, firstBudget);
+        const piece = block.text.slice(0, end).trim();
+        if (piece) emit(`${current}\n\n${piece}`);
+        current = "";
+        currentIsHeadingOnly = false;
+        if (end >= block.text.length) continue;
+        at = proseNextAt(block.text, 0, end, firstBudget);
+      } else {
+        flush();
+      }
+      while (at < block.text.length && out.length < MAX_CHUNKS) {
+        const end = proseCutEnd(block.text, at, bodyBudget);
+        const piece = block.text.slice(at, end).trim();
+        const isLast = end >= block.text.length;
+        if (piece) {
+          const formatted = prefix ? `${prefix}\n\n${piece}` : piece;
+          if (isLast && formatted.length < cap) {
+            current = formatted;
+            currentIsHeadingOnly = false;
+          } else {
+            emit(formatted);
+          }
+        }
+        if (isLast) break;
+        at = proseNextAt(block.text, at, end, bodyBudget);
       }
     }
     flush();
