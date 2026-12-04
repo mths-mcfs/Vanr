@@ -68,10 +68,14 @@ let launched = false;
 let depsGetter: (() => AppDeps) | null = null;
 
 /**
- * Binds the live server's `AppDeps` getter for DBOS workflows (debates, routines). Called in `server.ts`
- * before DBOS launches so recovered workflows immediately resolve `AppDeps`.
+ * Binds the live server's `AppDeps` getter for DBOS workflows (debates, routines). Only the server
+ * starting the DBOS engine calls this; a second server in the same process is rejected instead of
+ * overwriting or clearing an active DBOS owner's getter.
  */
 export function bindDurableDeps(getDeps: () => AppDeps): () => void {
+  if (depsGetter !== null) {
+    throw new Error("durable engine deps already bound in this process");
+  }
   depsGetter = getDeps;
   return () => {
     if (depsGetter === getDeps) depsGetter = null;
@@ -150,6 +154,31 @@ export async function findLatestWorkflow(baseId: string): Promise<WorkflowSummar
     }
   }
   return best;
+}
+
+/**
+ * Lists all base entity IDs with an active (`PENDING` or `ENQUEUED`) DBOS workflow on `version` whose
+ * workflow ID has the shape `<prefix><entityId>` or `<prefix><entityId>:f<N>`. Used by legacy sweepers
+ * to exclude DBOS-owned executions BEFORE applying `LIMIT`, preventing starvation of legacy rows.
+ */
+export async function listActiveWorkflowIds(prefix: string, version: string): Promise<Set<string>> {
+  const active = new Set<string>();
+  if (!isDurableActive()) return active;
+  const rows = await DBOS.listWorkflows({
+    workflow_id_prefix: prefix,
+    status: ["PENDING", "ENQUEUED"],
+    applicationVersion: version,
+    loadInput: false,
+    loadOutput: false,
+  });
+  for (const row of rows) {
+    if (!row.workflowID.startsWith(prefix)) continue;
+    const rest = row.workflowID.slice(prefix.length);
+    const forkIdx = rest.indexOf(":f");
+    const entityId = forkIdx >= 0 ? rest.slice(0, forkIdx) : rest;
+    if (entityId) active.add(entityId);
+  }
+  return active;
 }
 
 /**

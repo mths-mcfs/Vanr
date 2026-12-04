@@ -190,8 +190,8 @@ describe("realtime hub", () => {
     });
     await settle();
 
-    expect(bobRes).toEqual({ seq: 4, replayed: 2, resync: false });
-    expect(anaRes).toEqual({ seq: 4, replayed: 4, resync: false });
+    expect(bobRes).toEqual({ epoch: hub.streamEpoch, seq: 4, replayed: 2, resync: false });
+    expect(anaRes).toEqual({ epoch: hub.streamEpoch, seq: 4, replayed: 4, resync: false });
 
     const bobEvents = bob.frames.filter((f: unknown) => (f as { type?: string }).type === "event") as Array<{
       seq: number;
@@ -232,8 +232,8 @@ describe("realtime hub", () => {
     bob.ws.close();
   });
 
-  test("buffer eviction and cursor-ahead trigger explicit resync signals without gapped replay", async () => {
-    const smallHub = new Hub({ bufferSize: 3 });
+  test("buffer eviction, cursor-ahead, and epoch mismatch trigger explicit resync signals without gapped replay", async () => {
+    const smallHub = new Hub({ bufferSize: 3, streamEpoch: "gen_test_1" });
     const ana = await connect("w9", "ana");
     // Swap registration onto smallHub for this unit test
     hub.remove(ana.socket);
@@ -249,26 +249,47 @@ describe("realtime hub", () => {
       });
     }
     // Buffer holds seq 4, 5, 6. Asking afterSeq=1 is evicted!
-    const evicted = smallHub.subscribeWithReplay(ana.socket, "c9", 1);
-    expect(evicted).toEqual({ seq: 6, replayed: 0, resync: true, reason: "evicted" });
+    const evicted = smallHub.subscribeWithReplay(ana.socket, "c9", 1, "gen_test_1");
+    expect(evicted).toEqual({ epoch: "gen_test_1", seq: 6, replayed: 0, resync: true, reason: "evicted" });
 
-    // Asking afterSeq=3 is right before oldestSeq=4, so all missed events (4, 5, 6) are present!
-    const exact = smallHub.subscribeWithReplay(ana.socket, "c9", 3);
-    expect(exact).toEqual({ seq: 6, replayed: 3, resync: false });
+    // Asking afterSeq=3 with matching epoch is right before oldestSeq=4 -> all missed events (4, 5, 6) replay!
+    const exact = smallHub.subscribeWithReplay(ana.socket, "c9", 3, "gen_test_1");
+    expect(exact).toEqual({ epoch: "gen_test_1", seq: 6, replayed: 3, resync: false });
 
-    // Asking afterSeq=99 (ahead of server after restart) signals cursor_ahead resync
-    const ahead = smallHub.subscribeWithReplay(ana.socket, "c9", 99);
-    expect(ahead).toEqual({ seq: 6, replayed: 0, resync: true, reason: "cursor_ahead" });
+    // Asking afterSeq=99 (ahead of server) signals cursor_ahead resync
+    const ahead = smallHub.subscribeWithReplay(ana.socket, "c9", 99, "gen_test_1");
+    expect(ahead).toEqual({ epoch: "gen_test_1", seq: 6, replayed: 0, resync: true, reason: "cursor_ahead" });
+
+    // Asking afterSeq=4 with a STALE epoch (server restarted and emitted >= 4 events) MUST trigger epoch_mismatch!
+    const staleEpoch = smallHub.subscribeWithReplay(ana.socket, "c9", 4, "gen_previous_server");
+    expect(staleEpoch).toEqual({
+      epoch: "gen_test_1",
+      seq: 6,
+      replayed: 0,
+      resync: true,
+      reason: "epoch_mismatch",
+    });
+
+    // replayAgUi enforces the exact same epoch check
+    expect(smallHub.replayAgUi("c9", { workspaceId: "w9", userId: "ana" }, 4, "gen_previous_server")).toEqual(
+      {
+        epoch: "gen_test_1",
+        seq: 6,
+        resync: true,
+        events: [],
+      },
+    );
 
     smallHub.remove(ana.socket);
     ana.ws.close();
   });
 
-  test("toAgUiEvents adapts Vanr run lifecycle events into Zod-valid @ag-ui/core@1.0.5 events", () => {
+  test("toAgUiEvents adapts Vanr run lifecycle events into protocol-valid @ag-ui/core@1.0.5 events", () => {
     const events: RealtimeEvent[] = [
       { type: "run.status_changed", runId: "r1", agentId: "a1", channelId: "c1", status: "running" },
       { type: "run.thinking", runId: "r1", agentId: "a1", turn: 0 },
-      { type: "run.text_delta", runId: "r1", agentId: "a1", text: "Hello", seq: 0, turn: 0 },
+      { type: "run.text_delta", runId: "r1", agentId: "a1", text: "Hello ", seq: 0, turn: 0 },
+      { type: "run.text_delta", runId: "r1", agentId: "a1", text: "world", seq: 1, turn: 0 },
       {
         type: "run.tool_call",
         runId: "r1",
@@ -296,10 +317,13 @@ describe("realtime hub", () => {
     const adapted = events.flatMap((e, i) =>
       toAgUiEvents(e, { channelId: "c1", seq: i + 1, timestamp: 1700000000000 }),
     );
+    // Uses CUSTOM for instantaneous thinking (no unclosed STEP_STARTED) and TEXT_MESSAGE_CHUNK for deltas
+    // (valid AG-UI 1.0.5 lifecycle without requiring an open TEXT_MESSAGE_START).
     expect(adapted.map((a) => a.type)).toEqual([
       EventType.RUN_STARTED,
-      EventType.STEP_STARTED,
-      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.CUSTOM,
+      EventType.TEXT_MESSAGE_CHUNK,
+      EventType.TEXT_MESSAGE_CHUNK,
       EventType.TOOL_CALL_START,
       EventType.TOOL_CALL_ARGS,
       EventType.TOOL_CALL_RESULT,
@@ -309,6 +333,9 @@ describe("realtime hub", () => {
       EventType.RUN_FINISHED,
       EventType.RUN_FINISHED,
     ]);
+    const chunks = adapted.filter((a) => a.type === EventType.TEXT_MESSAGE_CHUNK);
+    expect(chunks.map((c) => ("messageId" in c ? c.messageId : ""))).toEqual(["r1:turn:0", "r1:turn:0"]);
+    expect(chunks.map((c) => ("delta" in c ? c.delta : "")).join("")).toBe("Hello world");
     for (const ev of adapted) {
       const check = validateAgUiEvent(ev);
       expect(check.success).toBe(true);

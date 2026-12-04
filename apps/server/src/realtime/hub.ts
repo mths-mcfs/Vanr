@@ -3,6 +3,7 @@
 // cursor is evicted or ahead of the server (e.g. after a restart), the server signals `resync: true`
 // so the browser refetches over HTTP cleanly.
 import type { AGUIEvent } from "@ag-ui/core";
+import { newId } from "@vanr/engine/ids";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
 import { toAgUiEvents } from "./ag-ui";
@@ -39,15 +40,18 @@ export interface BufferedChannelEvent {
 }
 
 export interface SubscribeResult {
+  epoch: string;
   seq: number;
   replayed: number;
   resync: boolean;
-  reason?: "evicted" | "cursor_ahead";
+  reason?: "evicted" | "cursor_ahead" | "epoch_mismatch";
 }
 
 export interface HubOptions {
   /** Maximum buffered events retained per channel for reconnect replay. */
   bufferSize?: number;
+  /** Optional explicit stream epoch/generation (defaults to a fresh random id per Hub instance). */
+  streamEpoch?: string;
 }
 
 export const DEFAULT_CHANNEL_BUFFER_SIZE = 500;
@@ -87,9 +91,12 @@ export class Hub implements Publisher {
   /** Exact channel seqs already sent to a socket before a replay completes (prevents duplicate delivery without skipping lower seqs). */
   private readonly sentSeqs = new WeakMap<BrowserSocket, Map<string, Set<number>>>();
   private readonly bufferSize: number;
+  /** Unique generation of this Hub's in-memory sequence space: changes on every server restart. */
+  readonly streamEpoch: string;
 
   constructor(opts: HubOptions = {}) {
     this.bufferSize = Math.max(0, opts.bufferSize ?? DEFAULT_CHANNEL_BUFFER_SIZE);
+    this.streamEpoch = opts.streamEpoch ?? newId("gen");
   }
 
   /** For tests: receives everything that was published. */
@@ -132,9 +139,16 @@ export class Hub implements Publisher {
   /**
    * Subscribes `ws` to `channelId` and, when `afterSeq` is supplied, synchronously replays missed
    * audience-authorized events BEFORE joining the live fan-out so replay-before-live ordering holds
-   * without duplicates. Callers MUST verify channel read access (`canReadChannel`) before calling this.
+   * without duplicates. If `afterEpoch` differs from `this.streamEpoch` (e.g. server restarted and
+   * sequences reset), immediately signals `resync: true, reason: "epoch_mismatch"` instead of
+   * silently skipping new events `1..afterSeq`. Callers MUST verify `canReadChannel` before calling.
    */
-  subscribeWithReplay(ws: BrowserSocket, channelId: string, afterSeq?: number): SubscribeResult {
+  subscribeWithReplay(
+    ws: BrowserSocket,
+    channelId: string,
+    afterSeq?: number,
+    afterEpoch?: string,
+  ): SubscribeResult {
     // Detach first if already subscribed so no live event interleaves with the synchronous replay pass.
     if (ws.data.channels.has(channelId)) {
       remove(this.byChannel, channelId, ws);
@@ -145,10 +159,13 @@ export class Hub implements Publisher {
     const oldestSeq = stream && stream.buffer.length > 0 ? (stream.buffer[0]?.seq ?? null) : null;
 
     let resync = false;
-    let reason: "evicted" | "cursor_ahead" | undefined;
+    let reason: "evicted" | "cursor_ahead" | "epoch_mismatch" | undefined;
     let toReplay: BufferedChannelEvent[] = [];
 
-    if (afterSeq !== undefined) {
+    if (afterEpoch !== undefined && afterEpoch !== this.streamEpoch) {
+      resync = true;
+      reason = "epoch_mismatch";
+    } else if (afterSeq !== undefined) {
       if (afterSeq > latestSeq) {
         resync = true;
         reason = "cursor_ahead";
@@ -169,6 +186,7 @@ export class Hub implements Publisher {
     const ack: Record<string, unknown> = {
       type: "subscribed",
       channelId,
+      epoch: this.streamEpoch,
       seq: latestSeq,
       ...(resync ? { resync: true, reason } : {}),
       ...(toReplay.length > 0 ? { replayed: toReplay.length } : {}),
@@ -200,6 +218,7 @@ export class Hub implements Publisher {
     this.sentSeqs.get(ws)?.delete(channelId);
     this.subscribe(ws, channelId);
     return {
+      epoch: this.streamEpoch,
       seq: latestSeq,
       replayed: toReplay.length,
       resync,
@@ -209,19 +228,27 @@ export class Hub implements Publisher {
 
   /**
    * Returns audience-filtered buffered events adapted into `@ag-ui/core@1.0.5` events for a channel
-   * after `afterSeq`. Useful for AG-UI consumers and tests verifying audience isolation.
+   * after `afterSeq`. If `afterEpoch` differs from `this.streamEpoch`, signals `resync: true`.
    */
   replayAgUi(
     channelId: string,
     viewer: { workspaceId: string; userId: string },
     afterSeq = 0,
-  ): { seq: number; resync: boolean; events: AGUIEvent[] } {
+    afterEpoch?: string,
+  ): { epoch: string; seq: number; resync: boolean; events: AGUIEvent[] } {
     const stream = this.streams.get(channelId);
     const latestSeq = stream ? stream.nextSeq - 1 : 0;
     const oldestSeq = stream && stream.buffer.length > 0 ? (stream.buffer[0]?.seq ?? null) : null;
-    if (afterSeq > latestSeq) return { seq: latestSeq, resync: true, events: [] };
-    if (afterSeq === latestSeq || !stream) return { seq: latestSeq, resync: false, events: [] };
-    if (oldestSeq === null || afterSeq < oldestSeq - 1) return { seq: latestSeq, resync: true, events: [] };
+    if (afterEpoch !== undefined && afterEpoch !== this.streamEpoch) {
+      return { epoch: this.streamEpoch, seq: latestSeq, resync: true, events: [] };
+    }
+    if (afterSeq > latestSeq) return { epoch: this.streamEpoch, seq: latestSeq, resync: true, events: [] };
+    if (afterSeq === latestSeq || !stream) {
+      return { epoch: this.streamEpoch, seq: latestSeq, resync: false, events: [] };
+    }
+    if (oldestSeq === null || afterSeq < oldestSeq - 1) {
+      return { epoch: this.streamEpoch, seq: latestSeq, resync: true, events: [] };
+    }
     const events: AGUIEvent[] = [];
     for (const entry of stream.buffer) {
       if (entry.seq <= afterSeq || !canDeliverBuffered(entry, viewer)) continue;
@@ -233,7 +260,7 @@ export class Hub implements Publisher {
         }),
       );
     }
-    return { seq: latestSeq, resync: false, events };
+    return { epoch: this.streamEpoch, seq: latestSeq, resync: false, events };
   }
 
   isOnline(workspaceId: string, userId: string): boolean {

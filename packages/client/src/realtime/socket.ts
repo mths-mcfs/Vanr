@@ -99,10 +99,11 @@ const ServerFrame = s.union(
   s.object({
     type: s.literal("subscribed"),
     channelId: s.string,
+    epoch: s.optional(s.string),
     seq: s.optional(s.number),
     replayed: s.optional(s.number),
     resync: s.optional(s.boolean),
-    reason: s.optional(s.literal("evicted", "cursor_ahead")),
+    reason: s.optional(s.literal("evicted", "cursor_ahead", "epoch_mismatch")),
   }),
   s.object({ type: s.literal("unsubscribed"), channelId: s.string }),
   s.object({ type: s.literal("error"), code: s.string, channelId: s.optional(s.string) }),
@@ -175,8 +176,19 @@ export class RealtimeClient {
   private cancelStable: (() => void) | null = null;
   private lastFrameAt = 0;
   private readonly channels = new Set<string>();
-  /** Last applied monotonic sequence number per channel, sent as `afterSeq` on reconnect. */
+  /** Last confirmed contiguous sequence number per channel, sent as `afterSeq` on reconnect. */
   private readonly channelSeq = new Map<string, number>();
+  /** Stream generation/epoch per channel from the server's `subscribed` ack, sent on reconnect. */
+  private readonly channelEpoch = new Map<string, string>();
+  /**
+   * Tracks in-flight channel resumes separately from `channelSeq`: if a live `toUser` event (e.g. seq 3)
+   * arrives while `canReadChannel` is awaiting on the server, it is recorded in `early` without promoting
+   * `confirmed` so a lower replayed sequence (e.g. seq 2) is delivered instead of dropped.
+   */
+  private readonly pendingResume = new Map<
+    string,
+    { confirmed: number; early: Set<number>; acked: boolean; targetSeq: number; remainingReplay: number }
+  >();
   private readonly pendingUnsubscribes = new Map<string, number>();
   private readonly liveViews = new Set<string>();
   private readonly listeners = new Map<string, Set<Listener>>();
@@ -227,15 +239,22 @@ export class RealtimeClient {
   unsubscribe(channelId: string): void {
     this.channels.delete(channelId);
     this.channelSeq.delete(channelId);
+    this.channelEpoch.delete(channelId);
+    this.pendingResume.delete(channelId);
     if (this.socket?.readyState === SOCKET_OPEN) {
       this.pendingUnsubscribes.set(channelId, (this.pendingUnsubscribes.get(channelId) ?? 0) + 1);
     }
     this.send({ type: "unsubscribe", channelId });
   }
 
-  /** Last applied channel cursor, or undefined before the channel has reported a sequence. */
+  /** Last confirmed contiguous channel cursor, or undefined before the channel has reported a sequence. */
   channelCursor(channelId: string): number | undefined {
     return this.channelSeq.get(channelId);
+  }
+
+  /** Last server stream epoch recorded for `channelId`, if any. */
+  channelStreamEpoch(channelId: string): string | undefined {
+    return this.channelEpoch.get(channelId);
   }
 
   /** Tells the channel the person is typing (the server throttles it). */
@@ -298,8 +317,20 @@ export class RealtimeClient {
 
   private sendSubscribe(channelId: string) {
     const afterSeq = this.channelSeq.get(channelId);
+    const epoch = this.channelEpoch.get(channelId);
+    if (afterSeq !== undefined) {
+      this.pendingResume.set(channelId, {
+        confirmed: afterSeq,
+        early: new Set(),
+        acked: false,
+        targetSeq: afterSeq,
+        remainingReplay: 0,
+      });
+    }
     this.send(
-      afterSeq !== undefined ? { type: "subscribe", channelId, afterSeq } : { type: "subscribe", channelId },
+      afterSeq !== undefined
+        ? { type: "subscribe", channelId, afterSeq, ...(epoch !== undefined ? { epoch } : {}) }
+        : { type: "subscribe", channelId },
     );
   }
 
@@ -325,6 +356,8 @@ export class RealtimeClient {
   private connect(status: "connecting" | "reconnecting") {
     this.clearTimers();
     this.pendingUnsubscribes.clear();
+    // Preserve confirmed contiguous cursors on drop; clear any unfinished resume tracking.
+    this.pendingResume.clear();
     this.setStatus(status);
     const socket = this.createSocket(this.url);
     this.socket = socket;
@@ -419,6 +452,8 @@ export class RealtimeClient {
       }
       case "unsubscribed": {
         this.channelSeq.delete(frame.channelId);
+        this.channelEpoch.delete(frame.channelId);
+        this.pendingResume.delete(frame.channelId);
         const pending = this.pendingUnsubscribes.get(frame.channelId) ?? 0;
         if (pending > 0) {
           if (pending === 1) this.pendingUnsubscribes.delete(frame.channelId);
@@ -431,22 +466,35 @@ export class RealtimeClient {
       case "error":
         if (frame.code === "forbidden" && frame.channelId) {
           this.channelSeq.delete(frame.channelId);
+          this.channelEpoch.delete(frame.channelId);
+          this.pendingResume.delete(frame.channelId);
           if (this.channels.delete(frame.channelId)) this.options.onUnsubscribed?.(frame.channelId);
         }
         return;
       case "pong":
         return;
       case "subscribed": {
+        if (frame.epoch !== undefined) this.channelEpoch.set(frame.channelId, frame.epoch);
         if (frame.resync === true) {
           const reason: ChannelResyncReason = frame.reason ?? "evicted";
+          this.pendingResume.delete(frame.channelId);
           if (frame.seq !== undefined) this.channelSeq.set(frame.channelId, frame.seq);
           else this.channelSeq.delete(frame.channelId);
           this.options.onChannelResync?.(frame.channelId, reason);
           for (const l of this.resyncListeners) l(frame.channelId, reason);
           return;
         }
-        // Only initialize cursor on fresh subscribe (when no replay frames follow); when replaying,
-        // each replayed frame advances `channelSeq` monotonically from the previous cursor.
+        const resume = this.pendingResume.get(frame.channelId);
+        if (resume) {
+          resume.acked = true;
+          resume.targetSeq = frame.seq ?? resume.confirmed;
+          resume.remainingReplay = frame.replayed ?? 0;
+          if (resume.remainingReplay <= 0) {
+            this.finishResume(frame.channelId, resume);
+          }
+          return;
+        }
+        // Fresh subscribe (no prior cursor): initialize cursor when no replay frames follow.
         if (
           frame.seq !== undefined &&
           !this.channelSeq.has(frame.channelId) &&
@@ -476,6 +524,16 @@ export class RealtimeClient {
     this.deliver({ event: { ...header.value, image: live.jpeg } }, data);
   }
 
+  private finishResume(
+    channelId: string,
+    resume: { confirmed: number; early: Set<number>; targetSeq: number },
+  ) {
+    let highest = Math.max(resume.confirmed, resume.targetSeq);
+    for (const seq of resume.early) if (seq > highest) highest = seq;
+    this.channelSeq.set(channelId, highest);
+    this.pendingResume.delete(channelId);
+  }
+
   private deliver(
     frame: {
       channelId?: string;
@@ -487,9 +545,32 @@ export class RealtimeClient {
     raw: unknown,
   ) {
     if (frame.channelId !== undefined && frame.seq !== undefined) {
-      const prev = this.channelSeq.get(frame.channelId);
-      if (prev !== undefined && frame.seq <= prev) return;
-      this.channelSeq.set(frame.channelId, frame.seq);
+      const resume = this.pendingResume.get(frame.channelId);
+      if (resume) {
+        // Suppress exact duplicates against both confirmed cursor and early-arriving sequences,
+        // WITHOUT letting an early higher seq (e.g. `toUser` seq 3) drop a lower replayed seq (seq 2).
+        if (frame.seq <= resume.confirmed || resume.early.has(frame.seq)) return;
+        if (frame.replay === true) {
+          if (frame.seq > resume.confirmed) resume.confirmed = frame.seq;
+          this.channelSeq.set(frame.channelId, resume.confirmed);
+          if (resume.acked) {
+            resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
+            if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
+          }
+        } else if (resume.acked && frame.seq > resume.targetSeq) {
+          // Live event arrived after the acked replay target: finalize resume and advance cursor.
+          this.finishResume(frame.channelId, resume);
+          this.channelSeq.set(frame.channelId, frame.seq);
+        } else {
+          // Early live event (e.g. `toUser` arriving while server awaited `canReadChannel`):
+          // record exact seq without promoting `confirmed` so lower replayed events still deliver.
+          resume.early.add(frame.seq);
+        }
+      } else {
+        const prev = this.channelSeq.get(frame.channelId);
+        if (prev !== undefined && frame.seq <= prev) return;
+        this.channelSeq.set(frame.channelId, frame.seq);
+      }
     }
     const { type, ...rest } = frame.event;
     if (!isBrowserEvent(type)) return this.ignore(`unknown event ${type}`, raw);

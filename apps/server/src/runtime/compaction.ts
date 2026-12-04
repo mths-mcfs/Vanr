@@ -2,10 +2,13 @@
 // Replaces the fixed 30-message window with a wider bounded fetch (up to 200 messages) budgeted with
 // `gpt-tokenizer` against the model's `contextWindow` from `@vanr/engine/models/catalog`:
 // 1. Zero extra LLM calls (no paid summarization, no platform-key risk).
-// 2. First prunes bulky stale `tool_result` bodies into concise structured placeholders while strictly
+// 2. Counts provider-resent `ModelMessage.raw` blocks (Anthropic thinking/server-tool arrays and
+//    pi-ai `turn.message` payloads) so hidden provider blocks never blow past the context window.
+// 3. First prunes bulky stale `tool_result` bodies into concise structured placeholders while strictly
 //    preserving `tool_use` / `tool_result` pairing and toolset metadata.
-// 3. If still over budget, drops oldest turns while preserving valid user/assistant/tool ordering and
-//    prepends a deterministic chronological header summarizing omitted messages and time range.
+// 4. Next drops oldest turns/pairs (accounting for the omission header cost) BEFORE touching freshly
+//    arrived unconsumed `tool_result` blocks, preserving `createdAt` metadata on surviving entries.
+// 5. Only prunes remaining recent bulky `tool_result` bodies as a last resort if still over budget.
 import { contextWindowOf } from "@vanr/engine/models/catalog";
 import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
@@ -37,7 +40,7 @@ export interface CompactInput {
   entries: readonly CompactionEntry[];
   /** Maximum tokens allowed for the returned message history. */
   budgetTokens: number;
-  /** Number of most recent tool-result user messages spared during pass 1 pruning. */
+  /** Number of most recent tool-result user messages spared until older turns are dropped. */
   keepRecentToolTurns?: number;
   /** Custom token counter (defaults to `gpt-tokenizer` via `estimateTokens`). */
   tokenCounter?: TokenCounter;
@@ -45,6 +48,8 @@ export interface CompactInput {
 
 export interface CompactResult {
   messages: ModelMessage[];
+  /** Surviving entries with their original `createdAt` metadata preserved for subsequent compactions. */
+  entries: CompactionEntry[];
   tokensBefore: number;
   tokensAfter: number;
   prunedToolResults: number;
@@ -68,12 +73,68 @@ export async function computeHistoryBudget(input: {
   return Math.max(MIN_HISTORY_BUDGET_TOKENS, usable - input.maxOutputTokens - overhead);
 }
 
-/** Deterministic token count of one `ModelMessage` (images counted flat instead of raw base64). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** Extracts provider-resent raw blocks for Anthropic (`raw` array) or pi-ai (`raw.message.content` array). */
+function rawProviderBlocks(message: ModelMessage): readonly unknown[] | null {
+  if (message.role !== "assistant" || message.raw === undefined || message.raw === null) return null;
+  // Anthropic provider (`anthropic.ts:37-38`): `raw` is `Anthropic.ContentBlockParam[]` resent verbatim.
+  if (Array.isArray(message.raw)) return message.raw;
+  // pi-ai provider (`pi-provider.ts:79-83`): `raw` is a `PiTurn` carrying `message: AssistantMessage`.
+  if (isRecord(message.raw) && isRecord(message.raw.message) && Array.isArray(message.raw.message.content)) {
+    return message.raw.message.content;
+  }
+  return null;
+}
+
+async function countRawBlockTokens(block: unknown, count: TokenCounter): Promise<number> {
+  if (!isRecord(block)) return count(String(block ?? ""));
+  const type = typeof block.type === "string" ? block.type : "";
+  if (type === "image") return IMAGE_TOKENS;
+  if (type === "text" && typeof block.text === "string") return count(block.text);
+  if (type === "thinking") {
+    const body =
+      typeof block.thinking === "string"
+        ? block.thinking
+        : typeof block.text === "string"
+          ? block.text
+          : JSON.stringify(block);
+    const sig = typeof block.signature === "string" ? await count(block.signature) : 0;
+    return 8 + (await count(body)) + sig;
+  }
+  if (type === "redacted_thinking" && typeof block.data === "string") {
+    return 8 + (await count(block.data));
+  }
+  if (type === "tool_use" || type === "server_tool_use" || type === "mcp_tool_use") {
+    const name = typeof block.name === "string" ? block.name : "";
+    return 12 + (await count(`${name}:${JSON.stringify(block.input ?? {})}`));
+  }
+  if (type === "toolCall") {
+    const name = typeof block.name === "string" ? block.name : "";
+    return 12 + (await count(`${name}:${JSON.stringify(block.arguments ?? {})}`));
+  }
+  return count(JSON.stringify(block));
+}
+
+/**
+ * Deterministic token count of one `ModelMessage`. When an assistant message carries provider-resent
+ * `raw` blocks (Anthropic `thinking`/server-tool arrays or pi-ai `turn.message` content), counts
+ * those exact blocks because the provider resends them instead of `message.content`.
+ */
 export async function countMessageTokens(
   message: ModelMessage,
   count: TokenCounter = estimateTokens,
 ): Promise<number> {
   let tokens = MESSAGE_OVERHEAD_TOKENS;
+  const rawBlocks = rawProviderBlocks(message);
+  if (rawBlocks !== null) {
+    for (const block of rawBlocks) {
+      tokens += await countRawBlockTokens(block, count);
+    }
+    return tokens;
+  }
   for (const block of message.content) {
     tokens += await countBlockTokens(block, count);
   }
@@ -153,11 +214,23 @@ function buildOmissionHeader(omitted: readonly CompactionEntry[], prunedToolResu
   return `[Context compacted: omitted ${omitted.length} earlier message(s)${range}${prunedPart}]`;
 }
 
+async function tokensWithOmissionHeader(
+  baseTokens: number,
+  omitted: readonly CompactionEntry[],
+  prunedToolResults: number,
+  count: TokenCounter,
+): Promise<number> {
+  if (omitted.length === 0) return baseTokens;
+  return baseTokens + (await count(buildOmissionHeader(omitted, prunedToolResults)));
+}
+
 /**
  * Deterministically compacts a conversation history to fit within `budgetTokens`:
  * 1. Prunes bulky stale `tool_result` bodies (preserving `tool_use`/`tool_result` pairing).
- * 2. Drops oldest turns (preserving valid user/assistant/tool alternation) and prepends a
- *    chronological omission header.
+ * 2. Drops oldest turns/pairs (preserving valid user/assistant/tool alternation and accounting for the
+ *    omission header cost) BEFORE pruning newly arrived unconsumed `tool_result` blocks.
+ * 3. Only prunes remaining recent bulky `tool_result` bodies as a last resort if still over budget.
+ * 4. Prepends a deterministic chronological omission header and preserves `createdAt` on all entries.
  */
 export async function compactMessages(input: CompactInput): Promise<CompactResult> {
   const count = input.tokenCounter ?? estimateTokens;
@@ -167,6 +240,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
   if (input.entries.length === 0) {
     return {
       messages: [],
+      entries: [],
       tokensBefore: 0,
       tokensAfter: 0,
       prunedToolResults: 0,
@@ -183,6 +257,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
   if (tokensBefore <= budget) {
     return {
       messages: working.map((e) => e.message),
+      entries: working,
       tokensBefore,
       tokensAfter: tokensBefore,
       prunedToolResults: 0,
@@ -202,18 +277,11 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   }
 
-  // Phase 1: Prune bulky `tool_result` bodies without breaking `tool_use`/`tool_result` pairing.
-  const toolResultIndices = working
-    .map((e, idx) => (e.message.role === "user" && hasToolResult(e.message) ? idx : -1))
-    .filter((idx) => idx >= 0);
-
-  const staleIndices =
-    keepRecentToolTurns > 0 ? toolResultIndices.slice(0, -keepRecentToolTurns) : toolResultIndices;
-  const recentIndices = keepRecentToolTurns > 0 ? toolResultIndices.slice(-keepRecentToolTurns) : [];
-
-  const pruneAt = async (indices: readonly number[]) => {
+  const pruneAt = async (indices: readonly number[], currentOmitted: readonly CompactionEntry[]) => {
     for (const idx of indices) {
-      if (totalTokens <= budget) break;
+      if ((await tokensWithOmissionHeader(totalTokens, currentOmitted, prunedToolResults, count)) <= budget) {
+        break;
+      }
       const entry = working[idx];
       if (!entry) continue;
       let changed = false;
@@ -248,12 +316,19 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   };
 
-  await pruneAt(staleIndices);
-  if (totalTokens > budget && recentIndices.length > 0) {
-    await pruneAt(recentIndices);
-  }
+  // Phase 1: Prune ONLY bulky stale `tool_result` bodies (sparing recent unconsumed tool outputs).
+  const initialToolResultIndices = working
+    .map((e, idx) => (e.message.role === "user" && hasToolResult(e.message) ? idx : -1))
+    .filter((idx) => idx >= 0);
 
-  // Phase 2: Drop oldest turns if still over budget.
+  const staleIndices =
+    keepRecentToolTurns > 0
+      ? initialToolResultIndices.slice(0, -keepRecentToolTurns)
+      : initialToolResultIndices;
+
+  await pruneAt(staleIndices, []);
+
+  // Phase 2: Drop oldest turns BEFORE pruning newly arrived unconsumed `tool_result` blocks.
   const omitted: CompactionEntry[] = [];
   if (totalTokens > budget && working.length > 1) {
     // 2a. Find valid suffix starts: a `user` message without `tool_result` blocks, never dropping the last unit.
@@ -264,15 +339,17 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
 
     let chosenStart = 0;
-    let remainingTokens = totalTokens;
     for (const startIdx of validStarts) {
       const droppedSlice = working.slice(0, startIdx);
       const droppedTokens = tokenCounts.slice(0, startIdx).reduce((a, b) => a + b, 0);
-      const header = buildOmissionHeader(droppedSlice, prunedToolResults);
-      const headerTokens = await count(header);
+      const projected = await tokensWithOmissionHeader(
+        totalTokens - droppedTokens,
+        droppedSlice,
+        prunedToolResults,
+        count,
+      );
       chosenStart = startIdx;
-      remainingTokens = totalTokens - droppedTokens + headerTokens;
-      if (remainingTokens <= budget) break;
+      if (projected <= budget) break;
     }
 
     if (chosenStart > 0) {
@@ -281,10 +358,13 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       totalTokens -= droppedTokens;
     }
 
-    // 2b. If still over budget within a single long tool-using turn (working[0] is the opening user message
-    // followed by assistant(tool_use) + user(tool_result) pairs), drop the oldest complete tool pair(s)
-    // right after working[0] while keeping working[0] and the final pair intact.
-    while (totalTokens > budget && working.length > 3) {
+    // 2b. If still over budget (including the updated omission header!) within a single long tool-using
+    // turn, drop the oldest complete `[assistant(tool_use), user(tool_result)]` pair(s) right after
+    // `working[0]` while keeping `working[0]` and the final pair intact.
+    while (
+      working.length > 3 &&
+      (await tokensWithOmissionHeader(totalTokens, omitted, prunedToolResults, count)) > budget
+    ) {
       const a = working[1]?.message;
       const b = working[2]?.message;
       if (a?.role === "assistant" && hasToolUse(a) && b?.role === "user" && hasToolResult(b)) {
@@ -297,7 +377,16 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   }
 
-  // Prepend deterministic chronological header when earlier messages were omitted.
+  // Phase 3 (last resort): If still over budget after dropping all older turns/pairs, prune any remaining
+  // bulky recent `tool_result` bodies so the turn still fits the model's context window.
+  if ((await tokensWithOmissionHeader(totalTokens, omitted, prunedToolResults, count)) > budget) {
+    const remainingToolResultIndices = working
+      .map((e, idx) => (e.message.role === "user" && hasToolResult(e.message) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    await pruneAt(remainingToolResultIndices, omitted);
+  }
+
+  // Prepend deterministic chronological header when earlier messages were omitted, preserving `first.createdAt`.
   if (omitted.length > 0 && working.length > 0) {
     const header = buildOmissionHeader(omitted, prunedToolResults);
     const first = working[0];
@@ -315,6 +404,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
 
   return {
     messages: working.map((e) => e.message),
+    entries: working,
     tokensBefore,
     tokensAfter: totalTokens,
     prunedToolResults,
@@ -332,7 +422,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
 export function assertValidToolPairing(messages: readonly ModelMessage[]): void {
   if (messages.length === 0) return;
   const first = messages[0];
-  if (first?.role !== "user") {
+  if (!first || first.role !== "user") {
     throw new Error("History must start with a user message");
   }
   if (hasToolResult(first)) {
@@ -350,7 +440,7 @@ export function assertValidToolPairing(messages: readonly ModelMessage[]): void 
     if (toolUses.length > 0) {
       if (msg.role !== "assistant") throw new Error(`tool_use at index ${i} must be in an assistant message`);
       const next = messages[i + 1];
-      if (next?.role !== "user") {
+      if (!next || next.role !== "user") {
         throw new Error(`tool_use at index ${i} is missing following user tool_result message`);
       }
       const resultIds = new Set(next.content.filter((c) => c.type === "tool_result").map((c) => c.toolUseId));
@@ -363,7 +453,7 @@ export function assertValidToolPairing(messages: readonly ModelMessage[]): void 
     if (toolResults.length > 0) {
       if (msg.role !== "user") throw new Error(`tool_result at index ${i} must be in a user message`);
       const prev = messages[i - 1];
-      if (prev?.role !== "assistant") {
+      if (!prev || prev.role !== "assistant") {
         throw new Error(`tool_result at index ${i} has no preceding assistant message`);
       }
       const useIds = new Set(prev.content.filter((c) => c.type === "tool_use").map((c) => c.id));

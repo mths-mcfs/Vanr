@@ -67,8 +67,13 @@ export function toAgUiEvents(event: RealtimeEvent, ctx?: AgUiAdaptContext): AGUI
       const turn = num(event.turn);
       return [
         {
-          type: EventType.STEP_STARTED,
-          stepName: turn !== undefined ? `turn:${turn}` : "thinking",
+          type: EventType.CUSTOM,
+          name: "vanr.run.thinking",
+          value: {
+            ...(runId ? { runId } : {}),
+            ...(str(event.agentId) ? { agentId: str(event.agentId) } : {}),
+            ...(turn !== undefined ? { turn } : {}),
+          },
           timestamp,
           rawEvent,
         },
@@ -81,8 +86,9 @@ export function toAgUiEvents(event: RealtimeEvent, ctx?: AgUiAdaptContext): AGUI
       if (delta.length === 0) return [];
       return [
         {
-          type: EventType.TEXT_MESSAGE_CONTENT,
+          type: EventType.TEXT_MESSAGE_CHUNK,
           messageId: messageIdOf(runId, event),
+          role: "assistant",
           delta,
           timestamp,
           rawEvent,

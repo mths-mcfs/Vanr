@@ -1,6 +1,6 @@
 // The live runs of a conversation from their events, and against the server's list of active runs.
 import { describe, expect, test } from "bun:test";
-import { RealtimeClient } from "@vanr/client";
+import { ApiError, RealtimeClient } from "@vanr/client";
 import { fakeSockets, ManualClock } from "@vanr/client/testing";
 import type { ActiveRun } from "@vanr/contract";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
@@ -15,7 +15,7 @@ import {
   resetStreamForResync,
   showing,
 } from "./live.ts";
-import { channelRuns } from "./runs-store.ts";
+import { channelRuns, RESYNC_RETRY_DELAYS_MS } from "./runs-store.ts";
 
 const base = { runId: "run_1", agentId: "agt_scout", threadId: null };
 const play = (events: Parameters<typeof applyRunEvent>[2][], start: readonly LiveRun[] = [], now = 1000) =>
@@ -403,6 +403,70 @@ describe("whoever opens the conversation mid-run", () => {
     expect(refetches).toBe(1);
     expect(store.runs.map((r) => r.runId)).toEqual(["run_alive"]);
     expect(store.runs[0]?.steps).toHaveLength(3);
+    rt.stop();
+  });
+
+  test("runs-store keeps active runs and retries on transient resync/reconnect errors; forgets only on 403/404", async () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    let attempt = 0;
+    let mode: "transient" | "ok" | "lost" = "transient";
+    const store = channelRuns(rt, "ch_retry", clock, async () => {
+      attempt++;
+      if (mode === "transient") throw new Error("temporary 503");
+      if (mode === "lost") throw new ApiError({ status: 403, code: "forbidden", message: "Forbidden" });
+      return [row({ runId: "run_kept", channelId: "ch_retry", activities, plan })];
+    });
+    rt.start();
+    sockets.last.open();
+    sockets.last.push({ type: "subscribed", channelId: "ch_retry", epoch: "g1", seq: 1 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_retry",
+      seq: 2,
+      event: { type: "run.text_delta", runId: "run_kept", agentId: "agt_scout", text: "working", seq: 0 },
+    });
+    expect(store.held).toBe(true);
+    expect(store.runs).toHaveLength(1);
+
+    // Resync fails transiently -> run MUST remain held and tracked (NOT forgotten!)
+    sockets.last.push({
+      type: "subscribed",
+      channelId: "ch_retry",
+      epoch: "g2",
+      seq: 10,
+      resync: true,
+      reason: "epoch_mismatch",
+    });
+    await Bun.sleep(10);
+    expect(attempt).toBe(1);
+    expect(store.held).toBe(true);
+    expect(store.runs.map((r) => r.runId)).toEqual(["run_kept"]);
+
+    // Transient error resolves before retry timer fires -> retry recovers authoritative steps
+    mode = "ok";
+    clock.advance(RESYNC_RETRY_DELAYS_MS[0]);
+    await Bun.sleep(10);
+    expect(attempt).toBe(2);
+    expect(store.runs[0]?.steps).toHaveLength(3);
+
+    // Real 403 access loss on reconnect DOES forget tracked runs immediately
+    mode = "lost";
+    const beforeDrop = sockets.last;
+    beforeDrop.drop();
+    clock.advance(5000);
+    expect(sockets.last).not.toBe(beforeDrop);
+    sockets.last.open();
+    await Bun.sleep(10);
+    expect(store.runs).toEqual([]);
+    expect(store.held).toBe(false);
     rt.stop();
   });
 });

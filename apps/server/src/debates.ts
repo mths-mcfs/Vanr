@@ -856,15 +856,11 @@ async function advanceLocal(deps: AppDeps, debateId: string) {
 }
 
 async function debateNeedsAction(deps: AppDeps, debateId: string): Promise<boolean> {
-  const [row] = await deps.db
-    .select({
-      status: debates.status,
-      phase: debates.phase,
-      pendingSpeakers: debates.pendingSpeakers,
-    })
-    .from(debates)
-    .where(eq(debates.id, debateId));
+  const [row] = await deps.db.select().from(debates).where(eq(debates.id, debateId));
   if (row?.status !== "open") return false;
+  // Re-evaluate pending people's access before deciding to stay parked in `human_turn`: if the last
+  // pending person lost access to a private channel or workspace, drop them and advance the debate.
+  if (row.phase !== "concluding" && (await dropOutside(deps, row))) return true;
   if (
     row.phase === "human_turn" &&
     row.pendingSpeakers.every((s) => s.type === "person") &&
@@ -1917,15 +1913,17 @@ export async function stopDebate(
 
 /**
  * Resuming at boot (called AFTER DBOS launches): guarantees strictly one recovery owner per open debate.
- * - DBOS-backed debates with a `PENDING`/`ENQUEUED` workflow on the active version are left to DBOS.
- * - DBOS-backed debates whose workflow failed/canceled or came from an older version fork cleanly in DBOS.
+ * - DBOS-backed debates with a `PENDING`/`ENQUEUED` workflow on the active version are left to DBOS, EXCEPT
+ *   when the round already has zero pending speakers (or dropping inaccessible people empties them), covering
+ *   a crash between `answerRound` and `scheduleAdvance` where DBOS replays a cached `more = false` exit:
+ *   `scheduleAdvance` awaits that `PENDING` workflow and only forks if the debate still needs action after it exits.
+ * - DBOS-backed debates whose workflow exited (`SUCCESS`) re-check pending people access via `debateNeedsAction`
+ *   (`dropOutside`) so revoking the last pending person's access advances the debate without repeated forks when
+ *   pending people still have access.
  * - Legacy pre-upgrade open debates (no DBOS workflow exists) recover via the legacy local loop (zero forced cutover).
  */
 export async function resumeDebates(deps: AppDeps): Promise<number> {
-  const open = await deps.db
-    .select({ id: debates.id, phase: debates.phase, pendingSpeakers: debates.pendingSpeakers })
-    .from(debates)
-    .where(eq(debates.status, "open"));
+  const open = await deps.db.select().from(debates).where(eq(debates.status, "open"));
   if (!canUseDurable(deps)) {
     for (const { id } of open) scheduleAdvance(deps, id);
     return open.length;
@@ -1947,18 +1945,19 @@ export async function resumeDebates(deps: AppDeps): Promise<number> {
       (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
       latest.applicationVersion === activeVersion
     ) {
-      // DBOS already owns recovery of this workflow; do not double-recover.
+      // If the round is open with nobody left to speak (or dropping inaccessible people empties it),
+      // schedule an advance (which awaits the PENDING workflow first and only forks if it exits idle
+      // without advancing the round). Otherwise DBOS already owns recovery.
+      const dropped = row.phase !== "concluding" && (await dropOutside(deps, row));
+      if (dropped || row.pendingSpeakers.length === 0) {
+        scheduleAdvance(deps, row.id);
+        resumed++;
+      }
       continue;
     }
     if (latest.status === "SUCCESS") {
-      // Workflow exited cleanly (e.g. human_turn); only wake a new fork if work is actually pending.
-      if (
-        row.phase === "human_turn" &&
-        row.pendingSpeakers.length > 0 &&
-        row.pendingSpeakers.every((s) => s.type === "person")
-      ) {
-        continue;
-      }
+      // Re-evaluate pending people's access (`dropOutside`) before staying parked.
+      if (!(await debateNeedsAction(deps, row.id))) continue;
     }
     scheduleAdvance(deps, row.id);
     resumed++;
@@ -2007,6 +2006,11 @@ interface NewDebate {
   requesterUserId: string | null;
   channelId?: string | null;
   origin: Record<string, unknown> | null;
+  /**
+   * When true, skips calling `scheduleAdvance` inside `openDebate` so callers running inside a DBOS
+   * step (e.g. `routine_execute`) can start the debate workflow from their workflow body instead.
+   */
+  deferAdvance?: boolean;
 }
 
 export const CALIBRATION_DEBATES = 200;
@@ -2169,7 +2173,7 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
     if (!input.id) throw new Error("debate insert failed");
     const existing = await debateById(deps.db, input.workspaceId, input.id);
     await reindex(deps, { kind: "debate", id: existing.id });
-    scheduleAdvance(deps, existing.id);
+    if (!input.deferAdvance) scheduleAdvance(deps, existing.id);
     return existing;
   }
   await reindex(deps, { kind: "debate", id: row.id });
@@ -2185,7 +2189,7 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
     });
   }
   await callPeople(deps, row);
-  scheduleAdvance(deps, row.id);
+  if (!input.deferAdvance) scheduleAdvance(deps, row.id);
   return row;
 }
 

@@ -2,7 +2,7 @@
 // conversation in the middle of a run and coming back shows the run where it is, text and steps
 // included: while a channel has a live run, its events are still followed, and once its runs end the
 // channel is let go. A reload starts over from the server's list.
-import type { RealtimeClient } from "@vanr/client";
+import { isApiError, type RealtimeClient } from "@vanr/client";
 import type { ActiveRun } from "@vanr/contract";
 import type { Clock } from "../../platform/clock.tsx";
 import { followChannel, onChannelLost } from "../../realtime/react.tsx";
@@ -32,6 +32,10 @@ const RUN_EVENTS = [
 ] as const;
 
 const ENDING: ReadonlySet<string> = new Set(["run.completed", "run.stopped", "run.idle"]);
+/** Channel access loss (403/404): only these errors justify forgetting tracked runs. */
+const isLost = (error: unknown) => isApiError(error) && (error.status === 404 || error.status === 403);
+/** Bounded exponential retry delays for transient reconnect/resync read errors. */
+export const RESYNC_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000] as const;
 
 /** The runs of one channel. */
 export class ChannelRuns {
@@ -101,7 +105,12 @@ export class ChannelRuns {
 /** Reads a channel's active runs from the server. */
 export type ReadRuns = (channelId: string) => Promise<readonly ActiveRun[]>;
 
-type Workspace = { channels: Map<string, ChannelRuns>; clock: Clock; read: ReadRuns };
+type Workspace = {
+  channels: Map<string, ChannelRuns>;
+  clock: Clock;
+  read: ReadRuns;
+  retries: Map<string, () => void>;
+};
 const workspaces = new WeakMap<RealtimeClient, Workspace>();
 
 /** The runs of a channel on this connection; the first call starts listening to the run events. */
@@ -113,19 +122,50 @@ export function channelRuns(
 ): ChannelRuns {
   let workspace = workspaces.get(realtime);
   if (workspace === undefined) {
-    const created: Workspace = { channels: new Map(), clock, read };
+    const created: Workspace = { channels: new Map(), clock, read, retries: new Map() };
     workspace = created;
     workspaces.set(realtime, created);
+    const cancelRetry = (id: string) => {
+      const cancel = created.retries.get(id);
+      if (!cancel) return;
+      created.retries.delete(id);
+      cancel();
+    };
+    const refresh = (id: string, each: ChannelRuns, opts: { resync: boolean; attempt: number }) => {
+      cancelRetry(id);
+      const at = created.clock.now();
+      created.read(id).then(
+        (active) => {
+          cancelRetry(id);
+          each.list(active, at, opts.resync ? { resync: true } : undefined);
+        },
+        (error: unknown) => {
+          // Only drop tracked runs when the server proves channel access was lost (403/404).
+          // For transient network/5xx errors, keep runs held and schedule a bounded retry so
+          // off-screen active runs recover without a page reload.
+          if (isLost(error)) {
+            cancelRetry(id);
+            each.forget();
+            return;
+          }
+          const delay = RESYNC_RETRY_DELAYS_MS[opts.attempt];
+          if (delay === undefined) return;
+          const cancel = created.clock.setTimer(() => {
+            created.retries.delete(id);
+            const current = created.channels.get(id);
+            if (!current || (!opts.resync && !current.held)) return;
+            refresh(id, current, { resync: opts.resync, attempt: opts.attempt + 1 });
+          }, delay);
+          created.retries.set(id, cancel);
+        },
+      );
+    };
     // After a reconnect, a channel followed only for its run reads its runs again: an end missed
     // while the connection was down lets the channel go.
     realtime.onReconnect(() => {
       for (const [id, each] of created.channels) {
         if (!each.held) continue;
-        const at = created.clock.now();
-        created.read(id).then(
-          (active) => each.list(active, at),
-          () => each.forget(),
-        );
+        refresh(id, each, { resync: false, attempt: 0 });
       }
     });
     // Buffer evicted or server restarted: reset partial stream state and refetch authoritative runs.
@@ -133,14 +173,13 @@ export function channelRuns(
       const each = created.channels.get(id);
       if (!each) return;
       each.prepareResync();
-      const at = created.clock.now();
-      created.read(id).then(
-        (active) => each.list(active, at, { resync: true }),
-        () => each.forget(),
-      );
+      refresh(id, each, { resync: true, attempt: 0 });
     });
     // A channel the person lost keeps nothing of its runs.
-    onChannelLost(realtime, (channelId) => created.channels.get(channelId)?.forget());
+    onChannelLost(realtime, (channelId) => {
+      cancelRetry(channelId);
+      created.channels.get(channelId)?.forget();
+    });
     for (const type of RUN_EVENTS) {
       realtime.on(type, (event) => {
         const payload: Record<string, unknown> = { ...event.payload };
@@ -181,5 +220,8 @@ export function channelRuns(
 
 /** Drops a channel's live runs, when the person lost the channel. */
 export function forgetChannelRuns(realtime: RealtimeClient, channelId: string): void {
-  workspaces.get(realtime)?.channels.get(channelId)?.forget();
+  const workspace = workspaces.get(realtime);
+  workspace?.retries.get(channelId)?.();
+  workspace?.retries.delete(channelId);
+  workspace?.channels.get(channelId)?.forget();
 }

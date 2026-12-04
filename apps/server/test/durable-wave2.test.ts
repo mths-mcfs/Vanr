@@ -19,15 +19,17 @@ import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import { claim, settle } from "../src/claims";
 import { textProvider } from "../src/debate-benchmark";
-import { debateWorkflowId, openDebate } from "../src/debates";
-import { DURABLE_SCHEMA } from "../src/durable";
+import { debateWorkflowId, openDebate, resumeDebates } from "../src/debates";
+import { bindDurableDeps, DURABLE_SCHEMA, durableVersion, getDurableDeps } from "../src/durable";
 import { validateAgUiEvent } from "../src/realtime/ag-ui";
 import { DEFAULT_CHANNEL_BUFFER_SIZE } from "../src/realtime/hub";
 import {
   drainQueues,
+  insertRoutine,
   registerFire,
   routineWorkflowId,
   STALE_GRACE_MS,
+  saveRoutine,
   startRoutineRun,
 } from "../src/routines";
 import type { RunningServer } from "../src/server";
@@ -221,7 +223,7 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       const anaAgUi = server.deps.hub.replayAgUi(ch, { workspaceId, userId: ana.user.id }, 0);
       expect(JSON.stringify(bobAgUi.events)).not.toContain("TOP_SECRET_ANA_DRAFT");
       expect(JSON.stringify(anaAgUi.events)).toContain("TOP_SECRET_ANA_DRAFT");
-      expect(anaAgUi.events.some((e) => e.type === EventType.TEXT_MESSAGE_CONTENT)).toBe(true);
+      expect(anaAgUi.events.some((e) => e.type === EventType.TEXT_MESSAGE_CHUNK)).toBe(true);
       for (const e of [...bobAgUi.events, ...anaAgUi.events]) {
         expect(validateAgUiEvent(e).success).toBe(true);
       }
@@ -279,7 +281,7 @@ describe("Wave 2E live WebSocket resumable stream", () => {
   );
 
   test(
-    "buffer eviction and cursor-ahead emit explicit resync signals that trigger runs-store HTTP refetch",
+    "buffer eviction, cursor-ahead, and epoch-mismatch emit resync signals and trigger HTTP active-runs refetch",
     async () => {
       const ch = await seedChannel(server, workspaceId, { name: "eviction", members: [ana] });
       // Overflow the default per-channel ring buffer
@@ -295,11 +297,12 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       }
 
       const sock = await TestSocket.open(ana.browser, workspaceId);
-      sock.send({ type: "subscribe", channelId: ch, afterSeq: 1 });
+      sock.send({ type: "subscribe", channelId: ch, afterSeq: 1, epoch: server.deps.hub.streamEpoch });
       const ack = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
       expect(ack).toEqual({
         type: "subscribed",
         channelId: ch,
+        epoch: server.deps.hub.streamEpoch,
         seq: total,
         resync: true,
         reason: "evicted",
@@ -308,29 +311,66 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       // Zero gapped replay frames emitted when evicted
       expect(sock.frames.filter((f) => f.type === "event")).toEqual([]);
 
-      // Cursor ahead (simulating server restart)
-      sock.send({ type: "subscribe", channelId: ch, afterSeq: total + 500 });
+      // Cursor ahead (simulating server restart without epoch)
+      sock.send({
+        type: "subscribe",
+        channelId: ch,
+        afterSeq: total + 500,
+        epoch: server.deps.hub.streamEpoch,
+      });
       const ahead = await sock.next(
         (f) => f.type === "subscribed" && f.channelId === ch && f.reason === "cursor_ahead",
       );
       expect(ahead).toEqual({
         type: "subscribed",
         channelId: ch,
+        epoch: server.deps.hub.streamEpoch,
         seq: total,
         resync: true,
         reason: "cursor_ahead",
       });
 
-      // Verify RealtimeClient receives the real server's eviction resync signal and resets its cursor
+      // Stale epoch even when afterSeq < total (restarted server emitted more events than client's old cursor)
+      sock.send({
+        type: "subscribe",
+        channelId: ch,
+        afterSeq: total - 2,
+        epoch: "gen_stale_previous_boot",
+      });
+      const mismatch = await sock.next(
+        (f) => f.type === "subscribed" && f.channelId === ch && f.reason === "epoch_mismatch",
+      );
+      expect(mismatch).toEqual({
+        type: "subscribed",
+        channelId: ch,
+        epoch: server.deps.hub.streamEpoch,
+        seq: total,
+        resync: true,
+        reason: "epoch_mismatch",
+      });
+
+      // Verify RealtimeClient receives the real server's eviction resync signal, resets cursor, and refetches HTTP active-runs
       const clock = new ManualClock();
       const resyncEvents: Array<[string, string]> = [];
+      const httpRefetches: Array<{ channelId: string; status: number; runs: unknown }> = [];
       const cookie = [...ana.browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
       const client = new RealtimeClient({
         baseUrl: server.url,
         workspaceId,
         clock,
         random: () => 1,
-        onChannelResync: (id, reason) => resyncEvents.push([id, reason]),
+        onChannelResync: (id, reason) => {
+          resyncEvents.push([id, reason]);
+          void ana.browser
+            .json(`/api/v1/workspaces/${workspaceId}/channels/${id}/active-runs`, "GET")
+            .then(async (res) =>
+              httpRefetches.push({
+                channelId: id,
+                status: res.status,
+                runs: ((await res.json()) as { runs: unknown }).runs,
+              }),
+            );
+        },
         createSocket: (url) => {
           const ws = new WebSocket(url, { headers: { cookie, origin: server.url } } as never);
           const adapter = {
@@ -354,8 +394,9 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       client.subscribe(ch);
       client.start();
       await waitFor(async () => client.status === "open" && client.channelCursor(ch) === total);
+      expect(client.channelStreamEpoch(ch)).toBe(server.deps.hub.streamEpoch);
 
-      // Disconnect client, overflow the ring buffer while disconnected, and reconnect -> real resync!
+      // Disconnect client, overflow the ring buffer while disconnected, and reconnect -> real resync + HTTP refetch!
       for (const s of server.deps.hub.sockets()) {
         if (s.data.userId === ana.user.id && s.data.channels.has(ch)) s.close(4000, "simulated drop");
       }
@@ -370,8 +411,9 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         });
       }
       clock.advance(1000);
-      await waitFor(async () => resyncEvents.length === 1);
+      await waitFor(async () => resyncEvents.length === 1 && httpRefetches.length === 1);
       expect(resyncEvents).toEqual([[ch, "evicted"]]);
+      expect(httpRefetches).toEqual([{ channelId: ch, status: 200, runs: [] }]);
       expect(client.channelCursor(ch)).toBe(total + DEFAULT_CHANNEL_BUFFER_SIZE + 5);
 
       client.stop();
@@ -928,6 +970,453 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
       } finally {
         await server1?.stop();
         await server2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "DBOS edge cases: local co-hosted server preserves DBOS owner deps, debate access-loss advances, routine debate child workflow, claimed routine version consistency, and transactional file receipt across post-commit failure",
+    async () => {
+      const url = await testDatabaseUrl("w2e_edge");
+      const admin = postgres(url, { max: 1, onnotice: () => {} });
+      let dbosSrv: RunningServer | null = null;
+      let localSrv: RunningServer | null = null;
+      let dbosSrv2: RunningServer | null = null;
+      try {
+        let modelCalls = 0;
+        dbosSrv = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) => {
+            modelCalls++;
+            return synth
+              ? JSON.stringify({ summary: "Edge consensus", decision: "Ship" })
+              : debatePosition("Ship");
+          }),
+        });
+        const s1 = dbosSrv;
+
+        // 1. Co-hosted local PGlite server MUST NOT overwrite or clear the active DBOS owner's depsGetter,
+        //    and bindDurableDeps rejects a second binding in the same process.
+        expect(() => bindDurableDeps(() => s1.deps)).toThrow(/already bound/);
+        localSrv = await startTestServer({ engine: "local" });
+        expect(getDurableDeps()).toBe(s1.deps);
+        await localSrv.stop();
+        localSrv = null;
+        expect(getDurableDeps()).toBe(s1.deps);
+
+        const ana = await signedIn(s1, "Ana", "ana@w2e-edge.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "W2E Edge");
+        const bob = await memberOf(s1, workspaceId, "Bob", "bob@w2e-edge.test");
+        const priv = await seedChannel(s1, workspaceId, {
+          name: "edge-priv",
+          visibility: "private",
+          members: [ana, bob],
+        });
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "EdgeBot",
+            handle: "edgebot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        // 2. Debate parked in `human_turn` (`SUCCESS` workflow) whose only pending person loses private channel access:
+        //    `resumeDebates` runs `dropOutside` and advances the debate to `done` instead of stalling forever.
+        const humanDeb = await openDebate(s1.deps, {
+          workspaceId,
+          channelId: priv,
+          title: "Access loss debate",
+          goal: "Advance when pending person loses access",
+          agentIds: [agt.id],
+          speakers: [
+            { type: "agent", id: agt.id },
+            { type: "person", id: bob.user.id },
+          ],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await s1.deps.runtime.settle();
+        const [parked] = await s1.deps.db.select().from(debates).where(eq(debates.id, humanDeb.id));
+        expect(parked?.phase).toBe("human_turn");
+        // Revoke Bob's access directly in DB without calling releaseSeats -> resumeDebates must catch it via dropOutside!
+        await s1.deps.db
+          .delete(channelMemberships)
+          .where(and(eq(channelMemberships.channelId, priv), eq(channelMemberships.memberId, bob.user.id)));
+        await resumeDebates(s1.deps);
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, humanDeb.id));
+          return d?.status === "done";
+        });
+        await s1.deps.runtime.settle();
+
+        // 3. Debate routine opens debate inside `routine_execute` and launches `deb:<id>` from `routineWorkflowFn`
+        //    workflow body (NOT inside the step!), advancing the debate to `done`.
+        const debRoutine = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Debate Routine",
+            prompt: "Run a structured debate",
+            agentId: agt.id,
+            target: { kind: "debate", agentIds: [agt.id], roundLimit: 1 },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 2,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regDebRtn = await registerFire(s1.deps, debRoutine.id, {
+          trigger: "webhook",
+          key: "deb-rtn-1",
+        });
+        if (regDebRtn.duplicate) throw new Error("unexpected duplicate");
+        const doneDebRtn = await startRoutineRun(s1.deps, regDebRtn.run);
+        expect(doneDebRtn.status).toBe("ok");
+        const openedDebId = String(doneDebRtn.summaryVars?.debateId ?? "");
+        expect(openedDebId).toStartWith("deb_");
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, openedDebId));
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${debateWorkflowId(openedDebId)}
+          `;
+          return d?.status === "done" && wf?.status === "SUCCESS";
+        });
+        await s1.deps.runtime.settle();
+        const [debChildWf] = await admin<{ workflow_uuid: string; status: string }[]>`
+          select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid = ${debateWorkflowId(openedDebId)}
+        `;
+        expect(debChildWf).toEqual({ workflow_uuid: debateWorkflowId(openedDebId), status: "SUCCESS" });
+
+        // 4. Routine claimed at v1 (`target: file`), then edited to v2 (`target: channel`) before `routine_execute`:
+        //    `loadRunningContext` reloads claimed v1 from `routine_versions` so it still writes a file (NOT a channel message)!
+        const versionedRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Versioned File Routine",
+            prompt: "Write v1 file",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 2,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regVer = await registerFire(s1.deps, versionedRtn.id, { trigger: "webhook", key: "ver-1" });
+        if (regVer.duplicate) throw new Error("unexpected duplicate");
+        const firstVer = await startRoutineRun(s1.deps, regVer.run);
+        expect(firstVer.status).toBe("ok");
+        // Now edit routine to v2 pointing to `general` channel
+        await saveRoutine(
+          s1.deps,
+          versionedRtn,
+          {
+            active: true,
+            restart: false,
+            content: {
+              name: "Versioned Channel Routine v2",
+              prompt: "Post in channel v2",
+              agentId: agt.id,
+              target: { kind: "channel", channelId: general },
+              triggers: [{ kind: "webhook" }],
+              policy: {
+                missed: "once",
+                missedWindowMin: 60,
+                overlap: "skip",
+                maxCostUsd: 2,
+                maxSteps: 12,
+                maxMinutes: 30,
+                retries: 2,
+                pauseAfterFailures: 3,
+                alert: "dm",
+                review: false,
+              },
+            },
+          },
+          { type: "person", id: ana.user.id },
+        );
+        // Simulate crash right after `routine_claim` committed version=1 (before `routine_execute` ran):
+        // delete the prior file & receipt, rewind routine_executions to `running` with `version: 1`, and rewind DBOS workflow to PENDING!
+        const verWfId = routineWorkflowId(regVer.run.id);
+        await s1.deps.db
+          .delete(schema.effectKeys)
+          .where(eq(schema.effectKeys.key, `routine-file:${regVer.run.id}`));
+        await s1.deps.db
+          .delete(files)
+          .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+        const startedAt = new Date(Date.now() - 2_000);
+        const deadlineAt = new Date(Date.now() + 30 * 60_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({
+            status: "running",
+            version: 1,
+            startedAt,
+            deadlineAt,
+            finishedAt: null,
+            summary: null,
+            summaryVars: null,
+          })
+          .where(eq(routineExecutions.id, regVer.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: startedAt, runningUntil: deadlineAt })
+          .where(eq(routines.id, versionedRtn.id));
+
+        // 5. Open round with 0 pending speakers while its DBOS workflow is still `PENDING` (crash between answerRound & scheduleAdvance)
+        const zeroPendingDeb = await openDebate(s1.deps, {
+          workspaceId,
+          title: "Zero pending recovery",
+          goal: "Recover round with zero pending speakers",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await s1.deps.runtime.settle();
+        const zeroWfId = debateWorkflowId(zeroPendingDeb.id);
+        // Rewind debate to open/human_turn with pendingSpeakers=[] and keep workflow PENDING with a cached step returning `false`
+        await s1.deps.db
+          .update(debates)
+          .set({ status: "open", phase: "human_turn", pendingSpeakers: [], synthesis: null, endReason: null })
+          .where(eq(debates.id, zeroPendingDeb.id));
+
+        // 6. Transactional file receipt: simulate post-commit `reindex` failure in `createFile` ->
+        //    the receipt committed inside `createFile.inTx` MUST remain `done` and retry reuses the file without calling the model again!
+        const fileFailRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Tx Receipt File",
+            prompt: "Write tx receipt doc",
+            agentId: agt.id,
+            target: { kind: "file" },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 2,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regTxFile = await registerFire(s1.deps, fileFailRtn.id, {
+          trigger: "webhook",
+          key: "tx-file-1",
+        });
+        if (regTxFile.duplicate) throw new Error("unexpected duplicate");
+        const origToWorkspace = s1.deps.hub.toWorkspace;
+        const origComplete = s1.deps.runtime.complete;
+        let publishThrows = 0;
+        let txModelCalls = 0;
+        s1.deps.hub.toWorkspace = (...args) => {
+          if (args[1]?.type === "file.created" && publishThrows++ === 0) {
+            throw new Error("SIMULATED_POST_COMMIT_PUBLISH_FAILURE");
+          }
+          return origToWorkspace.apply(s1.deps.hub, args);
+        };
+        s1.deps.runtime.complete = async (...args) => {
+          txModelCalls++;
+          return origComplete.apply(s1.deps.runtime, args);
+        };
+        try {
+          // First attempt commits the file + receipt in `createFile.inTx`, then throws during post-commit `publishFile`!
+          const failedFirst = await startRoutineRun(s1.deps, regTxFile.run);
+          expect(failedFirst.status).toBe("failed");
+          expect(txModelCalls).toBe(1);
+          const [receiptAfterPublishFail] = await s1.deps.db
+            .select()
+            .from(schema.effectKeys)
+            .where(eq(schema.effectKeys.key, `routine-file:${regTxFile.run.id}`));
+          expect(receiptAfterPublishFail?.status).toBe("done");
+          // Retry attempt (same `retryOf = regTxFile.run.id`) MUST reuse the committed file with ZERO extra LLM calls!
+          const [retryExec] = await s1.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.retryOf, regTxFile.run.id));
+          if (!retryExec) throw new Error("expected queued retry execution");
+          const retried = await startRoutineRun(s1.deps, retryExec);
+          expect(retried.status).toBe("ok");
+          expect(txModelCalls).toBe(1);
+          const txDocs = await s1.deps.db
+            .select()
+            .from(files)
+            .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
+          expect(txDocs.filter((f) => f.title.startsWith("Tx Receipt File"))).toHaveLength(1);
+        } finally {
+          s1.deps.hub.toWorkspace = origToWorkspace;
+          s1.deps.runtime.complete = origComplete;
+        }
+
+        // 7. `drainQueues` starvation check: 55 active DBOS-owned `running` executions with expired deadlines
+        //    MUST be excluded in SQL before `LIMIT 50` so a legacy (non-DBOS) expired `running` execution is still swept!
+        const expiredStart = new Date(Date.now() - 4 * 60 * 60_000);
+        const expiredDeadline = new Date(Date.now() - 2 * 60 * 60_000);
+        const dbosDummyIds: string[] = [];
+        const currentVer = durableVersion();
+        if (!currentVer) throw new Error("expected active DBOS version");
+        for (let i = 0; i < 55; i++) {
+          const execId = `rrun_dbos_busy_${i}`;
+          dbosDummyIds.push(execId);
+          await s1.deps.db.insert(routineExecutions).values({
+            id: execId,
+            routineId: fileFailRtn.id,
+            trigger: "webhook",
+            dedupeKey: `busy-key-${i}`,
+            status: "running",
+            attempt: 1,
+            at: expiredStart,
+            startedAt: expiredStart,
+            deadlineAt: expiredDeadline,
+          });
+          await admin`
+            insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+              (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+            values
+              (${routineWorkflowId(execId)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, ${currentVer}, 'vanr-durable')
+            on conflict (workflow_uuid) do nothing
+          `;
+        }
+        const legacyStarveId = "rrun_legacy_unstarved";
+        await s1.deps.db.insert(routineExecutions).values({
+          id: legacyStarveId,
+          routineId: fileFailRtn.id,
+          trigger: "webhook",
+          dedupeKey: "legacy-starve-key",
+          status: "running",
+          attempt: 1,
+          at: new Date(Date.now() - 3 * 60 * 60_000),
+          startedAt: new Date(Date.now() - 3 * 60 * 60_000),
+          deadlineAt: new Date(Date.now() - 90 * 60_000),
+        });
+        await drainQueues(s1.deps);
+        const [legacyAfterDrain] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, legacyStarveId));
+        expect(legacyAfterDrain?.status).toBe("failed");
+        expect(legacyAfterDrain?.summaryKey).toBe("routines.run.interrupted");
+        // Clean up the 55 synthetic DBOS rows before rebooting server #2 so DBOS doesn't try to recover fake IDs
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid like 'rtn:rrun_dbos_busy_%'
+        `;
+        await s1.deps.db.delete(routineExecutions).where(eq(routineExecutions.routineId, fileFailRtn.id));
+
+        await dbosSrv.stop();
+        dbosSrv = null;
+
+        // Rewind `verWfId` to PENDING (crash between claim and execute) and `zeroWfId` to PENDING (only step 0 returning false!)
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${verWfId}
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'PENDING', output = null, error = null
+          where workflow_uuid in (${verWfId}, ${zeroWfId})
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.operation_outputs
+          set output = (
+            select output from ${admin(DURABLE_SCHEMA)}.operation_outputs
+            where workflow_uuid = ${zeroWfId}
+            order by function_id desc
+            limit 1
+          )
+          where workflow_uuid = ${zeroWfId} and function_id = 0
+        `;
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${zeroWfId} and function_id > 0
+        `;
+
+        // Boot server #2 on the SAME Postgres DB to verify recovery of both `verWfId` (v1 file) and `zeroWfId` (0 pending speakers)
+        dbosSrv2 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) =>
+            synth
+              ? JSON.stringify({ summary: "Zero-pending synthesis", decision: "Ship" })
+              : debatePosition("Ship"),
+          ),
+        });
+        const s2 = dbosSrv2;
+
+        await waitFor(async () => {
+          const [vExec] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regVer.run.id));
+          const [zDeb] = await s2.deps.db.select().from(debates).where(eq(debates.id, zeroPendingDeb.id));
+          return vExec?.status === "ok" && zDeb?.status === "done";
+        });
+        await s2.deps.runtime.settle();
+
+        // Claimed v1 routine wrote a FILE (v1 target), NOT a channel message (v2 target)!
+        const [vExecAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regVer.run.id));
+        expect(vExecAfter?.summaryKey).toBe("routines.run.file");
+        expect(String(vExecAfter?.summaryVars?.fileId ?? "")).toStartWith("file_");
+        const chanTriggerMsgs = await s2.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.clientId, `routine:${regVer.run.id}`));
+        expect(chanTriggerMsgs).toHaveLength(0);
+        void modelCalls;
+      } finally {
+        await localSrv?.stop();
+        await dbosSrv?.stop();
+        await dbosSrv2?.stop();
         await admin.end({ timeout: 5 });
       }
     },

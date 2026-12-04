@@ -22,8 +22,9 @@ describe("RealtimeClient resumable stream cursors", () => {
     rt.subscribe("ch_1");
     expect(sockets.last.sent).toEqual([{ type: "subscribe", channelId: "ch_1" }]);
 
-    sockets.last.push({ type: "subscribed", channelId: "ch_1", seq: 0 });
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 0 });
     expect(rt.channelCursor("ch_1")).toBe(0);
+    expect(rt.channelStreamEpoch("ch_1")).toBe("gen_1");
 
     // Receive seq 1 (channel) and seq 2 (user-scoped private draft on same channel)
     sockets.last.push({
@@ -67,14 +68,16 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(received[0]?.scope).toEqual({ kind: "channel", channelId: "ch_1" });
     expect(received[1]?.scope).toEqual({ kind: "user" });
 
-    // Drop and reconnect -> client sends afterSeq: 2
+    // Drop and reconnect -> client sends afterSeq: 2 AND epoch: "gen_1"
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
-    expect(sockets.last.sent).toEqual([{ type: "subscribe", channelId: "ch_1", afterSeq: 2 }]);
+    expect(sockets.last.sent).toEqual([
+      { type: "subscribe", channelId: "ch_1", afterSeq: 2, epoch: "gen_1" },
+    ]);
 
     // Server sends subscribed ack with replayed: 2, then replayed frames 3 and 4, then live frame 5
-    sockets.last.push({ type: "subscribed", channelId: "ch_1", seq: 4, replayed: 2 });
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 4, replayed: 2 });
     sockets.last.push({
       type: "event",
       channelId: "ch_1",
@@ -159,8 +162,130 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(received).toHaveLength(1);
     expect(rt.channelCursor("ch_1")).toBe(2);
 
-    // Forbidden clears channel cursor
+    // Forbidden clears channel cursor and epoch
     sockets.last.push({ type: "error", code: "forbidden", channelId: "ch_1" });
     expect(rt.channelCursor("ch_1")).toBeUndefined();
+    expect(rt.channelStreamEpoch("ch_1")).toBeUndefined();
+  });
+
+  test("handles epoch_mismatch resync even when new server seq >= old cursor", () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const resyncs: Array<[string, string]> = [];
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+      onChannelResync: (channelId, reason) => resyncs.push([channelId, reason]),
+    });
+    rt.start();
+    sockets.last.open();
+    rt.subscribe("ch_1");
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_old", seq: 10 });
+
+    sockets.last.drop();
+    clock.advance(500);
+    sockets.last.open();
+    expect(sockets.last.sent).toEqual([
+      { type: "subscribe", channelId: "ch_1", afterSeq: 10, epoch: "gen_old" },
+    ]);
+
+    // Restarted server emitted 12 events on new epoch "gen_new"
+    sockets.last.push({
+      type: "subscribed",
+      channelId: "ch_1",
+      epoch: "gen_new",
+      seq: 12,
+      resync: true,
+      reason: "epoch_mismatch",
+    });
+    expect(resyncs).toEqual([["ch_1", "epoch_mismatch"]]);
+    expect(rt.channelCursor("ch_1")).toBe(12);
+    expect(rt.channelStreamEpoch("ch_1")).toBe("gen_new");
+  });
+
+  test("early toUser event during resume does not drop lower replayed channel sequence", () => {
+    const clock = new ManualClock();
+    const sockets = fakeSockets();
+    const received: AnyRealtimeEvent[] = [];
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      clock,
+      random: () => 1,
+      createSocket: sockets.create,
+    });
+    rt.onAny((ev) => received.push(ev));
+    rt.start();
+    sockets.last.open();
+    rt.subscribe("ch_1");
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 1 });
+
+    // Disconnect at cursor 1 and reconnect
+    sockets.last.drop();
+    clock.advance(500);
+    sockets.last.open();
+    expect(sockets.last.sent).toEqual([
+      { type: "subscribe", channelId: "ch_1", afterSeq: 1, epoch: "gen_1" },
+    ]);
+
+    // While server awaits canReadChannel, private `toUser` seq 3 arrives BEFORE subscribed ack!
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_1",
+      seq: 3,
+      event: {
+        type: "run.text_delta",
+        runId: "r_draft",
+        agentId: "a1",
+        channelId: "ch_1",
+        text: "draft-3",
+        seq: 0,
+      },
+    });
+    // Confirmed cursor MUST remain 1 until replay completes
+    expect(rt.channelCursor("ch_1")).toBe(1);
+
+    // Server finishes auth, acks seq 3 with replayed: 1 (seq 2 only; seq 3 already sent via noteSent)
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 1 });
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_1",
+      seq: 2,
+      replay: true,
+      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-2", seq: 0 },
+    });
+    // Duplicate seq 3 is still suppressed
+    sockets.last.push({
+      type: "event",
+      scope: "user",
+      channelId: "ch_1",
+      seq: 3,
+      event: {
+        type: "run.text_delta",
+        runId: "r_draft",
+        agentId: "a1",
+        channelId: "ch_1",
+        text: "DUP",
+        seq: 0,
+      },
+    });
+    // Next live seq 4 delivers normally
+    sockets.last.push({
+      type: "event",
+      channelId: "ch_1",
+      seq: 4,
+      event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-4", seq: 1 },
+    });
+
+    expect(rt.channelCursor("ch_1")).toBe(4);
+    expect(received.map((e) => [e.seq, (e.payload as { text?: string }).text])).toEqual([
+      [3, "draft-3"],
+      [2, "pub-2"],
+      [4, "pub-4"],
+    ]);
   });
 });

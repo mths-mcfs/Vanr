@@ -2331,7 +2331,7 @@ export class AgentRuntime implements RuntimePort {
         budgetTokens: historyBudget,
       });
       if (initialCompacted.compacted) {
-        historyEntries = initialCompacted.messages.map((message) => ({ message }));
+        historyEntries = initialCompacted.entries;
       }
       const toolCtx: ToolContext = {
         deps: this.deps,
@@ -2679,7 +2679,7 @@ export class AgentRuntime implements RuntimePort {
           budgetTokens: historyBudget,
         });
         if (compacted.compacted) {
-          historyEntries = compacted.messages.map((message) => ({ message }));
+          historyEntries = compacted.entries;
         }
         const history = compacted.messages;
         this.emit(live, { type: "run.thinking", turn });

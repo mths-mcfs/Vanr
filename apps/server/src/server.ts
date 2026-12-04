@@ -457,11 +457,14 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   // Boot order:
   // 1. Fail interrupted in-memory agent runs before DBOS or any recovery inspects `runs`.
   await runtime.cleanupInterruptedRuns();
-  // 2. Register durable workflows and bind live deps BEFORE DBOS launches so DBOS recovery immediately sees them.
-  registerDebateWorkflow();
-  registerRoutineWorkflow();
-  const unbindDurable = bindDurableDeps(() => deps);
-  undo.push(unbindDurable);
+  // 2. Only the server that owns DBOS registers durable workflows and binds live deps before DBOS launches
+  //    so a local server in the same process never overwrites or clears an active DBOS owner's deps.
+  if (deps.assignmentEngine.kind === "dbos") {
+    registerDebateWorkflow();
+    registerRoutineWorkflow();
+    const unbindDurable = bindDurableDeps(() => deps);
+    undo.push(unbindDurable);
+  }
   // 3. Launch DBOS (via assignmentEngine on Postgres) BEFORE debate/routine/background recovery starts so
   //    DBOS owns recovery of its workflows and legacy recovery skips DBOS-owned rows (one recovery owner).
   undo.push(() => deps.assignmentEngine.stop());

@@ -262,4 +262,4 @@ export const NOT_BROWSER_EVENTS = {
 export const isBrowserEvent = (name: string): name is BrowserEventName => Object.hasOwn(BROWSER_EVENTS, name);
 
 /** Why a channel's reconnect cursor could not be replayed continuously and requires an HTTP refetch. */
-export type ChannelResyncReason = "evicted" | "cursor_ahead";
+export type ChannelResyncReason = "evicted" | "cursor_ahead" | "epoch_mismatch";

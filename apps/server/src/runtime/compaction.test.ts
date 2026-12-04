@@ -6,6 +6,7 @@ import {
   type CompactionEntry,
   compactMessages,
   computeHistoryBudget,
+  countMessageTokens,
   HISTORY_FETCH_LIMIT,
 } from "./compaction";
 
@@ -267,5 +268,147 @@ describe("deterministic context compaction", () => {
         textMsg("user", "no tool result here"),
       ]),
     ).toThrow(/no matching tool_result/);
+  });
+
+  test("counts provider-resent ModelMessage.raw blocks (Anthropic thinking + pi-ai turn.message) and triggers compaction", async () => {
+    const bigThinking = "deep chain of thought reasoning over historical records. ".repeat(120);
+    const anthropicWithRaw: ModelMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: "Short visible answer." }],
+      raw: [
+        { type: "thinking", thinking: bigThinking, signature: "sig_123" },
+        { type: "text", text: "Short visible answer." },
+      ],
+    };
+    const piWithRaw: ModelMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: "Short pi answer." }],
+      raw: {
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: bigThinking },
+            { type: "text", text: "Short pi answer." },
+          ],
+        },
+        callIds: {},
+      },
+    };
+    const plainTokens = await countMessageTokens({ role: "assistant", content: anthropicWithRaw.content });
+    const anthropicTokens = await countMessageTokens(anthropicWithRaw);
+    const piTokens = await countMessageTokens(piWithRaw);
+    expect(anthropicTokens).toBeGreaterThan(plainTokens * 10);
+    expect(piTokens).toBeGreaterThan(plainTokens * 10);
+
+    const res = await compactMessages({
+      entries: [
+        entry(textMsg("user", "Earlier prompt"), "2026-12-01T10:00:00Z"),
+        entry(anthropicWithRaw, "2026-12-01T10:01:00Z"),
+        entry(textMsg("user", "Follow-up prompt"), "2026-12-01T10:02:00Z"),
+      ],
+      budgetTokens: 200,
+    });
+    expect(res.compacted).toBe(true);
+    expect(res.omittedMessages).toBe(2);
+    expect(res.tokensAfter).toBeLessThanOrEqual(200);
+    assertValidToolPairing(res.messages);
+  });
+
+  test("drops old conversation turns BEFORE pruning freshly arrived unconsumed tool_result blocks", async () => {
+    const freshOutput = `fresh file contents: ${"important detail beyond 120 chars ".repeat(25)}`;
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", `Old topic 1 ${"filler ".repeat(140)}`), "2026-12-01T08:00:00Z"),
+      entry(textMsg("assistant", `Old reply 1 ${"filler ".repeat(140)}`), "2026-12-01T08:01:00Z"),
+      entry(textMsg("user", "Read the latest spec"), "2026-12-03T12:00:00Z"),
+      entry(
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_fresh", name: "read_file", input: { id: "f1" } }],
+        },
+        "2026-12-03T12:00:05Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [{ type: "tool_result", toolUseId: "tu_fresh", content: freshOutput, isError: false }],
+        },
+        "2026-12-03T12:00:06Z",
+      ),
+    ];
+
+    const res = await compactMessages({
+      entries,
+      budgetTokens: 320,
+      keepRecentToolTurns: 1,
+    });
+
+    expect(res.compacted).toBe(true);
+    expect(res.omittedMessages).toBe(2);
+    expect(res.prunedToolResults).toBe(0);
+    assertValidToolPairing(res.messages);
+    const freshBlock = res.messages.at(-1)?.content[0];
+    expect(freshBlock?.type).toBe("tool_result");
+    if (freshBlock?.type === "tool_result") {
+      expect(freshBlock.content).toBe(freshOutput);
+    }
+  });
+
+  test("Phase 2b pair-drop loop accounts for omission header tokens so result fits within budget", async () => {
+    const pair = (id: string): CompactionEntry[] => [
+      entry({ role: "assistant", content: [{ type: "tool_use", id, name: "x", input: {} }] }),
+      entry({
+        role: "user",
+        content: [{ type: "tool_result", toolUseId: id, content: "r", isError: false }],
+      }),
+    ];
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", "q")),
+      ...pair("tu_1"),
+      ...pair("tu_2"),
+      ...pair("tu_3"),
+    ];
+    const res = await compactMessages({
+      entries,
+      budgetTokens: 110,
+      keepRecentToolTurns: 1,
+      tokenCounter: (s) => s.length,
+    });
+    expect(res.tokensAfter).toBeLessThanOrEqual(110);
+    expect(res.omittedMessages).toBe(4);
+    expect(res.messages).toHaveLength(3);
+    assertValidToolPairing(res.messages);
+    const lastBlock = res.messages.at(-1)?.content[0];
+    expect(lastBlock?.type === "tool_result" && lastBlock.toolUseId).toBe("tu_3");
+  });
+
+  test("preserves createdAt on compacted entries so subsequent compactions report accurate omitted time ranges", async () => {
+    const entries: CompactionEntry[] = [
+      entry(textMsg("user", `Turn 1 ${"alpha ".repeat(80)}`), "2026-12-01T08:00:00Z"),
+      entry(textMsg("assistant", `Reply 1 ${"beta ".repeat(80)}`), "2026-12-01T08:05:00Z"),
+      entry(textMsg("user", `Turn 2 ${"gamma ".repeat(80)}`), "2026-12-02T10:00:00Z"),
+      entry(textMsg("assistant", `Reply 2 ${"delta ".repeat(80)}`), "2026-12-02T10:05:00Z"),
+      entry(textMsg("user", "Turn 3 kept"), "2026-12-03T12:00:00Z"),
+    ];
+
+    const first = await compactMessages({ entries, budgetTokens: 320 });
+    expect(first.omittedMessages).toBe(2);
+    expect(first.entries[0]?.createdAt).toBe("2026-12-02T10:00:00Z");
+    expect(first.entries[1]?.createdAt).toBe("2026-12-02T10:05:00Z");
+    expect(first.entries[2]?.createdAt).toBe("2026-12-03T12:00:00Z");
+
+    const second = await compactMessages({
+      entries: [
+        ...first.entries,
+        entry(textMsg("assistant", "Reply 3"), "2026-12-03T12:01:00Z"),
+        entry(textMsg("user", "Turn 4"), "2026-12-03T12:02:00Z"),
+      ],
+      budgetTokens: 120,
+    });
+    expect(second.omittedMessages).toBeGreaterThanOrEqual(2);
+    const headerBlock = second.messages[0]?.content[0];
+    expect(headerBlock?.type).toBe("text");
+    if (headerBlock?.type === "text") {
+      expect(headerBlock.text).toContain("2026-12-02T10:00:00Z");
+    }
   });
 });
