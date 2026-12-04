@@ -654,9 +654,62 @@ describe("global navigation chords and shortcuts dialog", () => {
     sendKey(taken, "g");
     sendKey(taken, "h");
     sendKey(taken, "?", { shiftKey: true });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     expect(app.address()).toBe(`${HOME}/wiki`);
     expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
     taken.remove();
+  });
+
+  test("? defers to a later window keydown listener that calls preventDefault, and opens otherwise", async () => {
+    await open();
+    await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
+
+    let viewHandled = 0;
+    const onWindowKey = (event: KeyboardEvent) => {
+      if (event.key === "?" && !event.defaultPrevented) {
+        event.preventDefault();
+        viewHandled += 1;
+      }
+    };
+    window.addEventListener("keydown", onWindowKey);
+    try {
+      sendKey(document.body, "?", { shiftKey: true });
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+      expect(viewHandled).toBe(1);
+      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+    } finally {
+      window.removeEventListener("keydown", onWindowKey);
+    }
+
+    sendKey(document.body, "?", { shiftKey: true });
+    expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeDefined();
+  });
+
+  test("a prevented intervening key clears pending chord progress (g -> prevented x -> h does not navigate)", async () => {
+    const app = await open(`${HOME}/wiki`);
+    await screen.findByRole("heading", { level: 1, name: "Wiki" });
+
+    const taken = document.createElement("div");
+    taken.tabIndex = 0;
+    taken.addEventListener("keydown", (event) => {
+      if (event.key === "x") event.preventDefault();
+    });
+    document.body.append(taken);
+    taken.focus();
+    try {
+      sendKey(taken, "g");
+      const xEvent = sendKey(taken, "x");
+      expect(xEvent.defaultPrevented).toBe(true);
+      sendKey(taken, "h");
+      expect(app.address()).toBe(`${HOME}/wiki`);
+
+      // Normal g -> h still works right after.
+      sendKey(taken, "g");
+      sendKey(taken, "h");
+      await waitFor(() => expect(app.address()).toBe(HOME));
+    } finally {
+      taken.remove();
+    }
   });
 });
 

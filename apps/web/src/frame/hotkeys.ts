@@ -132,12 +132,19 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
   const activeKeydown = useRef<KeyboardEvent | null>(null);
+  const lastResetEvent = useRef<KeyboardEvent | null>(null);
+  const mounted = useRef(true);
+  const pendingShortcutsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useLayoutEffect(() => {
+    mounted.current = true;
     const onCapture = (event: KeyboardEvent) => {
       activeKeydown.current = event;
       if (!isModifierKey(normalizeKeyName(event.key)) && shouldBlockFrameShortcut(event, document)) {
-        getHotkeyManager().resetSequenceProgress();
+        if (lastResetEvent.current !== event) {
+          lastResetEvent.current = event;
+          getHotkeyManager().resetSequenceProgress();
+        }
       }
     };
     const onBubble = (event: KeyboardEvent) => {
@@ -147,10 +154,16 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
     document.addEventListener("keydown", onCapture, true);
     window.addEventListener("keydown", onBubble, false);
     return () => {
+      mounted.current = false;
+      if (pendingShortcutsTimer.current !== null) {
+        clearTimeout(pendingShortcutsTimer.current);
+        pendingShortcutsTimer.current = null;
+      }
       window.removeEventListener("keydown", onCapture, true);
       document.removeEventListener("keydown", onCapture, true);
       window.removeEventListener("keydown", onBubble, false);
       activeKeydown.current = null;
+      lastResetEvent.current = null;
     };
   }, []);
 
@@ -159,7 +172,17 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
       const event = activeKeydown.current;
       return event !== null && event.eventPhase !== 0 ? event : null;
     };
-    const guardedEnabled = () => !shouldBlockFrameShortcut(currentEvent(), document);
+    const guardedEnabled = () => {
+      const event = currentEvent();
+      if (event?.defaultPrevented && !isModifierKey(normalizeKeyName(event.key))) {
+        if (lastResetEvent.current !== event) {
+          lastResetEvent.current = event;
+          getHotkeyManager().resetSequenceProgress();
+        }
+        return false;
+      }
+      return !shouldBlockFrameShortcut(event, document);
+    };
     const paletteEnabled = () => {
       const event = currentEvent();
       return event === null || (!event.defaultPrevented && !event.isComposing && !event.repeat);
@@ -195,9 +218,23 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
         options: guardedOptions,
       },
       {
+        // Defer past the full DOM bubble chain (including window listeners like Issues board's `?`)
+        // using a macrotask; microtasks drain between document and window listeners in browsers.
         hotkey: "?",
-        callback: () => actionsRef.current.openShortcuts(),
-        options: guardedOptions,
+        callback: (event) => {
+          if (pendingShortcutsTimer.current !== null) clearTimeout(pendingShortcutsTimer.current);
+          pendingShortcutsTimer.current = setTimeout(() => {
+            pendingShortcutsTimer.current = null;
+            if (!mounted.current || event.defaultPrevented || shouldBlockFrameShortcut(event, document)) {
+              return;
+            }
+            actionsRef.current.openShortcuts();
+          }, 0);
+        },
+        options: {
+          ...guardedOptions,
+          preventDefault: false,
+        },
       },
       {
         hotkey: ["G", "H"],
