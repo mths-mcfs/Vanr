@@ -108,20 +108,24 @@ export interface CalendarFeed {
   url?: string;
 }
 
-/** An outside calendar (incoming ICS): only its host shows; the secret address never comes back. */
+/** An outside calendar (incoming ICS or CalDAV): only its host shows; the secret address and credentials never come back. */
 export interface OutsideCalendar {
   id: string;
   busyCount: number;
   error: string | null;
   fetchedAt: string | null;
   host: string;
+  kind?: "caldav" | "ics";
   name: string;
 }
 
 /** Body of `addOutsideCalendar`. */
 export interface OutsideCalendarInput {
+  kind?: "caldav" | "ics";
   name: string;
+  password?: string;
   url: string;
+  username?: string;
 }
 
 /** The person's Google Calendar, synced both ways. */
