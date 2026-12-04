@@ -352,6 +352,36 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(s11.get("ops-dep") as number).toBeGreaterThan(s11.get("ops-base") as number);
       expect(s11.get("ops-rel") as number).toBeGreaterThan(s11.get("ops-base") as number);
 
+      // S11 whitespace: non-ASCII/tab JS trim whitespace before `.md`/`.MD` on folder title and nested folder alias.
+      const secWsDep = await savePage({ slug: "sec-ws-dep", title: "Ops/Run", body: "x", access: anaOnly });
+      const secWsRel = await savePage({
+        slug: "sec-ws-rel",
+        title: "Ops/Sub/Ship",
+        body: "x",
+        access: anaOnly,
+      });
+      const wsDep = await savePage({ slug: "ops-ws-dep", folder: "Ops", title: "Run", body: "cobalts11ws" });
+      const wsRel = await savePage({
+        slug: "ops-ws-rel",
+        folder: "Ops/Sub",
+        title: "Notes",
+        aliases: ["Ship"],
+        body: "cobalts11ws",
+      });
+      await savePage({ slug: "ops-ws-base", title: "BaseWs", body: "cobalts11ws" });
+      const wsSrc = await savePage({
+        slug: "ops-ws-src",
+        title: "WsIdx",
+        body: "[[Ops/Run\t.md]] [[Ops/Sub/Ship\u00a0.MD]]",
+      });
+      const caioWs = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id });
+      expect(caioWs).toContainEqual({ from: wsSrc, to: wsDep });
+      expect(caioWs).toContainEqual({ from: wsSrc, to: wsRel });
+      expect(caioWs.some((e) => e.to === secWsDep || e.to === secWsRel)).toBe(false);
+      const s11Ws = await searchScores(caio, "cobalts11ws");
+      expect(s11Ws.get("ops-ws-dep") as number).toBeGreaterThan(s11Ws.get("ops-ws-base") as number);
+      expect(s11Ws.get("ops-ws-rel") as number).toBeGreaterThan(s11Ws.get("ops-ws-base") as number);
+
       // S7: live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
       const longWikiBody = [
         "# Deploy Guide",

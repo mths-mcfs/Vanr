@@ -142,6 +142,9 @@ export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker 
 
 const MAX_GRAPH_EDGES = 10_000;
 const MAX_SHADOW_SCAN = 50_000;
+/** Exact ECMAScript `String.prototype.trim()` whitespace + line-terminator set for locale-independent SQL `btrim`. */
+const JS_TRIM_CHARS =
+  " \t\n\r\f\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 
 /**
  * Resolves shadow links among live (`deletedAt IS NULL`) readable pages only: prefers the stored
@@ -290,9 +293,9 @@ export async function viewerWikiEdges(
         join readable_pages src on src.id = pl.source_id
         cross join lateral (
           select case
-            when right(lower(pl.target_text), 3) = '.md'
-              then lower(btrim(left(pl.target_text, length(pl.target_text) - 3)))
-            else lower(btrim(pl.target_text))
+            when lower(right(pl.target_text, 3)) = '.md'
+              then lower(btrim(left(pl.target_text, length(pl.target_text) - 3), ${JS_TRIM_CHARS}))
+            else lower(btrim(pl.target_text, ${JS_TRIM_CHARS}))
           end as norm_t
         ) nt
         where pl.workspace_id = ${viewer.workspaceId}
