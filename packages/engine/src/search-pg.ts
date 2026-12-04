@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { type SQL, sql } from "drizzle-orm";
 import type { Db } from "./db";
-import { EMBED_DIMS, type Embedder } from "./embeddings";
+import { EMBED_DIMS, type Embedder, type Reranker } from "./embeddings";
 import type {
   AccessWorld,
   ChunkInput,
@@ -17,6 +17,7 @@ import type {
   SourceRef,
   Viewer,
 } from "./search";
+import { boostWithGraph, type GraphEdge, pageRank } from "./search-graph";
 import { parseText, snippetFor, type TextQuery, words } from "./search-query";
 import { fold } from "./text";
 
@@ -53,10 +54,15 @@ export function worldAccess(world: AccessWorld): SearchAccess {
 interface PgSearchOptions {
   access: SearchAccess;
   embedder?: Embedder | null;
+  /** Optional local reranker applied after viewer permission filtering (skipped in `typing` mode). */
+  reranker?: Reranker | null;
+  /** Viewer-scoped wiki link edges (pre-filtered on both endpoints by the server layer). */
+  wikiGraph?: (viewer: Viewer) => Promise<readonly GraphEdge[]>;
   /** Called with the tokens of every embedder call (the server records them in the ledger). */
   onEmbed?: (e: {
     workspaceId: string;
     model: string;
+    isLocal: boolean;
     tokens: number;
     kind: "document" | "query";
   }) => Promise<void> | void;
@@ -102,6 +108,7 @@ const chunkFacts = (r: {
   createdAt: Date;
   updatedAt: Date;
   embed: boolean;
+  embedModel: string | null;
 }) =>
   JSON.stringify([
     r.workspaceId,
@@ -128,10 +135,11 @@ const chunkFacts = (r: {
     r.createdAt.getTime(),
     r.updatedAt.getTime(),
     r.embed,
+    r.embedModel,
   ]);
 
 /** The facts of a row of `search_chunks`, read back as `chunkFacts` writes them. */
-const rowFacts = (r: Row) =>
+const rowFacts = (r: Row, activeModel: string | null) =>
   chunkFacts({
     workspaceId: r.workspace_id,
     ordinal: Number(r.ordinal),
@@ -153,6 +161,14 @@ const rowFacts = (r: Row) =>
     createdAt: new Date(r.created_at),
     updatedAt: new Date(r.updated_at),
     embed: r.embed_state !== "none",
+    embedModel:
+      r.embed_state === "none"
+        ? null
+        : r.embed_state === "done"
+          ? activeModel
+            ? (r.embedding_model ?? null)
+            : null
+          : activeModel,
   });
 
 const hashText = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 32);
@@ -241,6 +257,7 @@ export class PgSearchIndex implements SearchIndex {
     await this.db.execute(
       sql.raw(`alter table search_chunks add column if not exists embedding halfvec(${EMBED_DIMS})`),
     );
+    await this.db.execute(sql.raw("alter table search_chunks add column if not exists embedding_model text"));
     await this.db.execute(
       sql.raw(
         "create index if not exists search_chunks_embedding_idx on search_chunks using hnsw (embedding halfvec_cosine_ops) where embedding is not null",
@@ -255,15 +272,22 @@ export class PgSearchIndex implements SearchIndex {
     return !!this.opts.embedder && (await this.ensureVector());
   }
 
-  private async eligible(c: ChunkInput): Promise<boolean> {
-    if (!this.opts.embedder) return false;
-    if (c.scope.kind === "workspace") return true;
-    if (c.scope.kind === "channel") return this.opts.access.isPublicChannel(c.scope.channelId);
+  private async canEmbed(scopeKind: string, channelId: string | null): Promise<boolean> {
+    const embedder = this.opts.embedder;
+    if (!embedder) return false;
+    if (embedder.isLocal) return true;
+    if (scopeKind === "workspace") return true;
+    if (scopeKind === "channel" && channelId) return this.opts.access.isPublicChannel(channelId);
     return false;
+  }
+
+  private async eligible(c: ChunkInput): Promise<boolean> {
+    return this.canEmbed(c.scope.kind, c.scope.kind === "channel" ? c.scope.channelId : null);
   }
 
   async upsert(source: SourceRef, chunks: readonly ChunkInput[]): Promise<void> {
     const vector = await this.vectorOn();
+    const activeModel = vector && this.opts.embedder ? this.opts.embedder.model : null;
     const prepared = await Promise.all(
       chunks.map(async (raw) => {
         const c = { ...raw, title: storable(raw.title), text: storable(raw.text) };
@@ -281,6 +305,7 @@ export class PgSearchIndex implements SearchIndex {
           createdAt: new Date(c.createdAt ?? c.updatedAt),
           updatedAt: new Date(c.updatedAt),
           embed,
+          embedModel: embed ? activeModel : null,
         });
         return { c, hash, embed, facts };
       }),
@@ -295,20 +320,22 @@ export class PgSearchIndex implements SearchIndex {
       const current = rowsOf(
         await tx.execute(sql`
           select workspace_id, ordinal, title, text_hash, url, scope_kind, channel_id, principals, author_id, page, has,
-            is_facets, mentions, untrusted, created_at, updated_at, embed_state
+            is_facets, mentions, untrusted, created_at, updated_at, embed_state${vector ? sql`, embedding_model` : sql``}
           from search_chunks where source_kind = ${source.kind} and source_id = ${source.id}
           order by ordinal`),
       );
       const wanted = prepared.map((p) => p.facts).sort();
-      const stored = current.map(rowFacts).sort();
+      const stored = current.map((r) => rowFacts(r, activeModel)).sort();
       if (wanted.length === stored.length && wanted.every((f, i) => f === stored[i])) return;
-      // The vector of an unchanged chunk (same hash) stays: editing a page does not send it all again.
+      // The vector of an unchanged chunk (same hash AND same embedding_model) stays: editing a page does not
+      // resend it, while switching providers or models never mixes vectors across models.
       const keep = new Map<string, string>();
-      if (vector) {
+      if (vector && activeModel) {
         const old = rowsOf(
           await tx.execute(sql`
             select text_hash, embedding::text as embedding from search_chunks
-            where source_kind = ${source.kind} and source_id = ${source.id} and embed_state = 'done'`),
+            where source_kind = ${source.kind} and source_id = ${source.id}
+              and embed_state = 'done' and embedding_model = ${activeModel}`),
         );
         for (const r of old) if (r.embedding) keep.set(r.text_hash, r.embedding);
       }
@@ -325,7 +352,7 @@ export class PgSearchIndex implements SearchIndex {
         await tx.execute(sql`
           insert into search_chunks (workspace_id, source_kind, source_id, ordinal, title, title_fold, text, tsv, url,
             scope_kind, channel_id, principals, author_id, page, has, is_facets, mentions, untrusted, created_at, updated_at,
-            embed_state, text_hash${vector ? sql`, embedding` : sql``})
+            embed_state, text_hash${vector ? sql`, embedding, embedding_model` : sql``})
           values (${c.workspaceId}, ${source.kind}, ${source.id}, ${c.ordinal}, ${c.title}, ${titleFold}, ${c.text},
             setweight(to_tsvector('simple', ${titleWords}), 'A') || to_tsvector('simple', ${textWords})
               || setweight(to_tsvector('portuguese', ${titleWords}), 'B') || setweight(to_tsvector('portuguese', ${textWords}), 'C'),
@@ -333,7 +360,7 @@ export class PgSearchIndex implements SearchIndex {
             ${textArray(c.scope.kind === "private" ? c.scope.principals : c.scope.kind === "channel" ? (c.scope.also ?? []) : [])}, ${c.authorId ?? null}, ${c.page ?? null},
             ${textArray(c.facets?.has ?? [])}, ${textArray(c.facets?.is ?? [])}, ${textArray(c.facets?.mentions ?? [])},
             ${c.untrusted ?? null}, ${created.toISOString()}, ${new Date(c.updatedAt).toISOString()}, ${state}, ${hash}
-            ${vector ? sql`, ${kept ?? null}::halfvec` : sql``})`);
+            ${vector ? sql`, ${kept ?? null}::halfvec, ${kept ? activeModel : null}` : sql``})`);
       }
     });
   }
@@ -360,6 +387,14 @@ export class PgSearchIndex implements SearchIndex {
    * that turns public joins the queue.
    */
   async channelVisibility(channelId: string, isPublic: boolean): Promise<void> {
+    if (this.opts.embedder?.isLocal) {
+      if (isPublic) {
+        await this.db.execute(sql`
+          update search_chunks set embed_state = 'pending'
+          where channel_id = ${channelId} and scope_kind = 'channel' and embed_state = 'none'`);
+      }
+      return;
+    }
     if (isPublic) {
       if (!this.opts.embedder) return;
       await this.db.execute(sql`
@@ -369,14 +404,107 @@ export class PgSearchIndex implements SearchIndex {
     }
     const vector = await this.ensureVector();
     await this.db.execute(sql`
-      update search_chunks set embed_state = 'none'${vector ? sql`, embedding = null` : sql``}
+      update search_chunks set embed_state = 'none'${vector ? sql`, embedding = null, embedding_model = null` : sql``}
       where channel_id = ${channelId} and scope_kind = 'channel'`);
   }
 
   /**
+   * Reconciles stored vectors against the active embedder's model and privacy boundary after a provider or
+   * model switch (Voyage <-> local, or local-A -> local-B):
+   * - Under cloud (`!isLocal`), private/DM chunks with stale vectors or queue entries are cleared to `none`.
+   * - Eligible chunks missing a vector for `embedder.model` are queued as `pending`.
+   */
+  async reconcileEmbeddings(batch = 500): Promise<number> {
+    const embedder = this.opts.embedder;
+    if (!embedder || !(await this.ensureVector())) return 0;
+    const isLocal = Boolean(embedder.isLocal);
+    let updated = 0;
+    let after = 0;
+    const condition = isLocal
+      ? sql`(
+          embed_state = 'none'
+          or (embed_state = 'done' and (embedding_model is null or embedding_model <> ${embedder.model} or embedding is null))
+          or (embedding is not null and (embedding_model is null or embedding_model <> ${embedder.model}))
+        )`
+      : sql`(
+          (embed_state = 'none' and scope_kind <> 'private')
+          or (embed_state = 'done' and (embedding_model is null or embedding_model <> ${embedder.model} or embedding is null))
+          or (embed_state = 'pending' and scope_kind <> 'workspace')
+          or (embedding is not null and (embedding_model is null or embedding_model <> ${embedder.model}))
+        )`;
+    for (;;) {
+      const rows = rowsOf(
+        await this.db.execute(sql`
+          select id, scope_kind, channel_id, embed_state, embedding_model, (embedding is not null) as has_vec
+          from search_chunks
+          where id > ${after} and ${condition}
+          order by id
+          limit ${batch}`),
+      );
+      if (!rows.length) break;
+      after = Number(rows.at(-1)?.id ?? after);
+      const toClear: number[] = [];
+      const toQueue: number[] = [];
+      const channelCache = new Map<string, boolean>();
+      for (const r of rows) {
+        const id = Number(r.id);
+        const scopeKind = String(r.scope_kind);
+        const channelId = r.channel_id ? String(r.channel_id) : null;
+        let allowed: boolean;
+        if (isLocal || scopeKind === "workspace") {
+          allowed = true;
+        } else if (scopeKind === "channel" && channelId) {
+          let pub = channelCache.get(channelId);
+          if (pub === undefined) {
+            pub = await this.opts.access.isPublicChannel(channelId);
+            channelCache.set(channelId, pub);
+          }
+          allowed = pub;
+        } else {
+          allowed = false;
+        }
+        const hasVec = Boolean(r.has_vec);
+        if (!allowed) {
+          if (r.embed_state !== "none" || hasVec || r.embedding_model !== null) toClear.push(id);
+        } else {
+          const matches = r.embed_state === "done" && r.embedding_model === embedder.model && hasVec;
+          if (!matches && r.embed_state !== "pending" && r.embed_state !== "working") toQueue.push(id);
+        }
+      }
+      if (toClear.length) {
+        const res = rowsOf(
+          await this.db.execute(sql`
+            update search_chunks
+            set embed_state = 'none', embed_claimed_at = null, embedding = null, embedding_model = null
+            where id in (${sql.join(
+              toClear.map((id) => sql`${id}`),
+              sql`, `,
+            )}) and embed_state <> 'working'
+            returning id`),
+        );
+        updated += res.length;
+      }
+      if (toQueue.length) {
+        const res = rowsOf(
+          await this.db.execute(sql`
+            update search_chunks
+            set embed_state = 'pending', embed_claimed_at = null, embedding = null, embedding_model = null
+            where id in (${sql.join(
+              toQueue.map((id) => sql`${id}`),
+              sql`, `,
+            )}) and embed_state <> 'working'
+            returning id`),
+        );
+        updated += res.length;
+      }
+    }
+    return updated;
+  }
+
+  /**
    * The vector queue (a tick): claims up to `batch` pending chunks with SKIP LOCKED (two instances never
-   * claim the same one), calls the embedder and writes only if the text is still the same. Returns how
-   * many it wrote.
+   * claim the same one), re-validates privacy at dequeue, calls the embedder and writes vector + model
+   * provenance only if the text is still the same. Returns how many it wrote.
    */
   async embedPending(batch = 64): Promise<number> {
     const embedder = this.opts.embedder;
@@ -398,21 +526,17 @@ export class PgSearchIndex implements SearchIndex {
     for (const r of picked) byWorkspace.set(r.workspace_id, [...(byWorkspace.get(r.workspace_id) ?? []), r]);
     let n = 0;
     for (const [workspaceId, claims] of byWorkspace) {
-      // Another workspace's provider call may have waited while these chunks were removed or hidden.
+      // Enforce cloud privacy at dequeue too: catches channels turned private after enqueue AND private/DM
+      // chunks queued under local mode before switching back to a cloud embedder.
       const allowed = await Promise.all(
-        claims.map((r) =>
-          r.scope_kind === "workspace"
-            ? true
-            : r.scope_kind === "channel"
-              ? this.opts.access.isPublicChannel(r.channel_id)
-              : false,
-        ),
+        claims.map((r) => this.canEmbed(String(r.scope_kind), r.channel_id ? String(r.channel_id) : null)),
       );
       const eligible = claims.filter((_, i) => allowed[i]);
       const discarded = claims.filter((_, i) => !allowed[i]);
       if (discarded.length)
         await this.db.execute(sql`
-        update search_chunks set embed_state = 'none', embed_claimed_at = null
+        update search_chunks
+        set embed_state = 'none', embed_claimed_at = null, embedding = null, embedding_model = null
         where id in (${sql.join(
           discarded.map((r) => sql`${r.id}`),
           sql`, `,
@@ -446,6 +570,7 @@ export class PgSearchIndex implements SearchIndex {
       await this.opts.onEmbed?.({
         workspaceId,
         model: embedder.model,
+        isLocal: Boolean(embedder.isLocal),
         tokens: result.tokens,
         kind: "document",
       });
@@ -454,7 +579,11 @@ export class PgSearchIndex implements SearchIndex {
         if (!v) continue;
         const done = rowsOf(
           await this.db.execute(sql`
-            update search_chunks set embedding = ${vectorLiteral(v)}::halfvec, embed_state = 'done', embed_claimed_at = null
+            update search_chunks
+            set embedding = ${vectorLiteral(v)}::halfvec,
+                embedding_model = ${embedder.model},
+                embed_state = 'done',
+                embed_claimed_at = null
             where id = ${r.id} and text_hash = ${r.text_hash} and embed_state = 'working'
             returning id`),
         );
@@ -551,18 +680,20 @@ export class PgSearchIndex implements SearchIndex {
       legs.push(byName);
     }
 
+    const queryText = [...q.terms, ...q.phrases].join(" ");
     if (opts.mode !== "typing" && (await this.vectorOn()) && this.opts.embedder) {
-      const text = [...q.terms, ...q.phrases].join(" ");
-      if (text) {
-        const { vectors, tokens } = await this.opts.embedder.embed([text], "query");
+      if (queryText) {
+        const { vectors, tokens } = await this.opts.embedder.embed([queryText], "query");
         await this.opts.onEmbed?.({
           workspaceId: viewer.workspaceId,
           model: this.opts.embedder.model,
+          isLocal: Boolean(this.opts.embedder.isLocal),
           tokens,
           kind: "query",
         });
         const v = vectors[0];
         if (v) {
+          const activeModel = this.opts.embedder.model;
           const byVector = await this.db.transaction(async (tx) => {
             // With a filter, HNSW alone returns few rows (ef_search 40 and 10% readable gives ~4): the
             // iterative scan keeps walking the graph until enough rows pass the WHERE.
@@ -571,7 +702,7 @@ export class PgSearchIndex implements SearchIndex {
             return rowsOf(
               await tx.execute(sql`
                 select c.id, c.source_kind, c.source_id, c.ordinal from search_chunks c
-                where ${where} and c.embedding is not null
+                where ${where} and c.embedding is not null and c.embedding_model = ${activeModel}
                 order by c.embedding <=> ${vectorLiteral(v)}::halfvec
                 limit ${Math.min(legLimit, 100)}`),
             );
@@ -591,7 +722,9 @@ export class PgSearchIndex implements SearchIndex {
         if (seen) seen.score += vote;
         else fused.set(chunkKey(row), { row, id: Number(row.id), score: vote });
       });
-    const top = [...fused.values()].sort((a, b) => b.score - a.score || a.id - b.id).slice(0, limit);
+    const poolLimit =
+      opts.mode === "typing" ? limit : Math.max(limit, Math.min(Math.max(limit * 3, 40), 150));
+    const top = [...fused.values()].sort((a, b) => b.score - a.score || a.id - b.id).slice(0, poolLimit);
     if (!top.length) return [];
     const currentPerm = await this.permission(viewer);
     if (!currentPerm) return [];
@@ -608,10 +741,65 @@ export class PgSearchIndex implements SearchIndex {
         )}) and ${sql.join([currentPerm, ...narrowing], sql` and `)}`),
     );
     const byKey = new Map(rows.map((r) => [chunkKey(r), r]));
-    const hits: SearchHit[] = [];
-    for (const { row, score: s } of top) {
+    let candidates: {
+      row: Row;
+      sourceKind: string;
+      sourceId: string;
+      title: string;
+      text: string;
+      score: number;
+      tieId: number;
+    }[] = [];
+    for (const { row, id, score: s } of top) {
       const r = byKey.get(chunkKey(row));
       if (!r) continue;
+      candidates.push({
+        row: r,
+        sourceKind: String(r.source_kind),
+        sourceId: String(r.source_id),
+        title: String(r.title),
+        text: String(r.text),
+        score: s,
+        tieId: id,
+      });
+    }
+    if (!candidates.length) return [];
+
+    if (opts.mode !== "typing") {
+      let ranks: Map<string, number> | undefined;
+      if (this.opts.wikiGraph && candidates.some((c) => c.sourceKind === "wiki")) {
+        const edges = await this.opts.wikiGraph(viewer);
+        if (edges.length) ranks = pageRank(edges);
+      }
+      candidates = boostWithGraph(candidates, queryText, ranks, RRF_K);
+
+      if (this.opts.reranker && candidates.length > 1 && queryText) {
+        const rerankCount = Math.min(candidates.length, Math.max(limit * 2, 24), 48);
+        const head = candidates.slice(0, rerankCount);
+        const tail = candidates.slice(rerankCount);
+        const reranked = await this.opts.reranker.rerank(
+          queryText,
+          head.map((c) => `${c.title}\n${c.text}`),
+        );
+        const used = new Set<number>();
+        const ordered: typeof candidates = [];
+        const baseFloor = (tail[0]?.score ?? 0) + 1;
+        for (let i = 0; i < reranked.order.length; i++) {
+          const idx = reranked.order[i] as number;
+          const item = head[idx];
+          if (!item || used.has(idx)) continue;
+          used.add(idx);
+          ordered.push({ ...item, score: baseFloor + (reranked.order.length - i) / (RRF_K + i + 1) });
+        }
+        for (let i = 0; i < head.length; i++) {
+          if (!used.has(i)) ordered.push(head[i] as (typeof candidates)[number]);
+        }
+        candidates = [...ordered, ...tail];
+      }
+    }
+
+    const hits: SearchHit[] = [];
+    for (const { row: r, score: s } of candidates.slice(0, limit)) {
       hits.push({
         source: { kind: r.source_kind as SourceKind, id: r.source_id },
         ordinal: r.ordinal,

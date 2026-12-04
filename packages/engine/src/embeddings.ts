@@ -1,27 +1,95 @@
-// Search vectors. Voyage (voyage-4, 1024 dimensions) only comes in with VOYAGE_API_KEY; in tests and
-// without a key, `fakeEmbedder` gives deterministic vectors from letter trigrams (similar word, similar
-// vector), enough to prove the vector leg and RRF without a network.
+// Search vectors and local reranking. Voyage (voyage-4, 1024 dimensions) runs with VOYAGE_API_KEY for
+// public/workspace chunks; localEmbedder() and localReranker() talk exclusively to loopback endpoints
+// (127.0.0.1, ::1, localhost) with manual redirect validation so private channels and DMs never leave the host.
+// Without an external service (tests, dev), fakeEmbedder gives deterministic vectors from letter trigrams.
 import { z } from "zod";
 import { fold } from "./text";
 
 export const EMBED_DIMS = 1024;
+const LOCAL_TIMEOUT_MS = 30_000;
+const MAX_LOCAL_REDIRECTS = 3;
 
-interface EmbedResult {
+export interface EmbedResult {
   vectors: number[][];
-  /** Billed tokens (recorded in the ledger as `search`). */
+  /** Billed tokens (recorded in the ledger as `embedding`). */
   tokens: number;
 }
 
 export interface Embedder {
-  /** Model name (the ledger records it). */
+  /** Model name (recorded in the ledger and in `search_chunks.embedding_model`). */
   readonly model: string;
+  /**
+   * True only for loopback-bound local embedders: private channels, DMs and restricted wiki pages may
+   * be embedded locally. Cloud embedders leave this unset or false.
+   */
+  readonly isLocal?: boolean;
   /** `document` when indexing, `query` when searching (Voyage uses different prompts). */
   embed(texts: readonly string[], kind: "document" | "query"): Promise<EmbedResult>;
 }
 
-function normalize(v: number[]): number[] {
-  const n = Math.hypot(...v) || 1;
+export interface RerankResult {
+  /** Candidate indices sorted by descending relevance. */
+  order: number[];
+  /** Score for each index in `order` (same length). */
+  scores: number[];
+}
+
+export interface Reranker {
+  readonly model: string;
+  readonly isLocal?: boolean;
+  rerank(query: string, documents: readonly string[]): Promise<RerankResult>;
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+/** True only for http(s) URLs targeting strict loopback (`127.0.0.1`, `::1`, `localhost`) without userinfo. */
+export function isLoopbackUrl(raw: string | URL): boolean {
+  let url: URL;
+  try {
+    url = raw instanceof URL ? raw : new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  return LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+}
+
+/** Validates that a URL is strict loopback (`127.0.0.1`, `::1`, `localhost`), throwing otherwise. */
+export function assertLoopbackUrl(raw: string | URL, label = "local endpoint"): URL {
+  let url: URL;
+  try {
+    url = raw instanceof URL ? new URL(raw.toString()) : new URL(raw);
+  } catch {
+    throw new Error(`${label}: invalid URL`);
+  }
+  if (!isLoopbackUrl(url)) {
+    throw new Error(`${label}: must target loopback (127.0.0.1, ::1, or localhost)`);
+  }
+  return url;
+}
+
+function normalize(v: readonly number[]): number[] {
+  let sumSq = 0;
+  for (const x of v) sumSq += x * x;
+  const n = Math.sqrt(sumSq) || 1;
   return v.map((x) => x / n);
+}
+
+/**
+ * Projects a finite vector of any positive dimension onto `EMBED_DIMS` (1024):
+ * - 1024 dims: preserved as-is.
+ * - < 1024 dims: L2-normalized and zero-padded (exact cosine similarity preserved).
+ * - > 1024 dims: Matryoshka prefix truncation to 1024 + L2-normalization.
+ */
+export function projectEmbedding(v: readonly number[]): number[] {
+  if (v.length === 0) throw new Error("local embedder: empty embedding vector");
+  if (v.length === EMBED_DIMS) return [...v];
+  if (v.length > EMBED_DIMS) return normalize(v.slice(0, EMBED_DIMS));
+  const unit = normalize(v);
+  const out = new Array<number>(EMBED_DIMS).fill(0);
+  for (let i = 0; i < unit.length; i++) out[i] = unit[i] as number;
+  return out;
 }
 
 /** 32-bit FNV-1a. */
@@ -35,9 +103,10 @@ function hash(s: string): number {
 }
 
 /** Deterministic and offline: sum of the word trigrams (with edges) over 1024 positions. */
-export function fakeEmbedder(): Embedder & { calls: number } {
+export function fakeEmbedder(opts?: { model?: string; isLocal?: boolean }): Embedder & { calls: number } {
   const self = {
-    model: "fake-embed",
+    model: opts?.model ?? "fake-embed",
+    ...(opts?.isLocal ? { isLocal: true as const } : {}),
     calls: 0,
     async embed(texts: readonly string[]): Promise<EmbedResult> {
       self.calls++;
@@ -97,6 +166,201 @@ export function voyageEmbedder(opts: { apiKey: string; model?: string; fetch?: t
       });
       if (!res.ok) throw new Error(`voyage ${res.status}: ${(await res.text()).slice(0, 200)}`);
       return parseVoyage(await res.json(), texts.length);
+    },
+  };
+}
+
+/**
+ * Fetches a strict loopback endpoint with `redirect: "manual"`. Any redirect off loopback is refused
+ * immediately without issuing a second request; only 307/308 redirects that remain on loopback are followed.
+ */
+async function loopbackFetch(
+  doFetch: typeof fetch,
+  url: URL,
+  init: Omit<RequestInit, "redirect">,
+  label: string,
+): Promise<Response> {
+  let current = assertLoopbackUrl(url, label);
+  for (let hop = 0; hop <= MAX_LOCAL_REDIRECTS; hop++) {
+    const res = await doFetch(current.toString(), { ...init, redirect: "manual" });
+    if (res.status < 300 || res.status >= 400) return res;
+    await res.body?.cancel().catch(() => {});
+    const location = res.headers.get("location");
+    if (!location) throw new Error(`${label}: redirect ${res.status} without location`);
+    let next: URL;
+    try {
+      next = new URL(location, current);
+    } catch {
+      throw new Error(`${label}: invalid redirect location`);
+    }
+    current = assertLoopbackUrl(next, `${label} redirect`);
+    if (res.status !== 307 && res.status !== 308) {
+      throw new Error(`${label}: redirect ${res.status} is not allowed`);
+    }
+  }
+  throw new Error(`${label}: too many redirects`);
+}
+
+function endpointUrl(raw: string, leaf: "embeddings" | "rerank", label: string): URL {
+  const url = assertLoopbackUrl(raw, label);
+  const path = url.pathname.replace(/\/+$/, "");
+  if (path.endsWith(`/${leaf}`)) {
+    url.pathname = path;
+    return url;
+  }
+  url.pathname = path.endsWith("/v1") ? `${path}/${leaf}` : `${path}/v1/${leaf}`;
+  return url;
+}
+
+const OpenAiEmbedResponse = z.object({
+  data: z.array(
+    z.object({
+      embedding: z.array(z.number().finite()).min(1),
+      index: count.optional(),
+    }),
+  ),
+  usage: z
+    .object({
+      total_tokens: count.optional(),
+      prompt_tokens: count.optional(),
+    })
+    .optional(),
+});
+
+function parseLocalEmbed(json: unknown, texts: number): EmbedResult {
+  const body = OpenAiEmbedResponse.safeParse(json);
+  if (!body.success) throw new Error("local embedder: unexpected response");
+  if (body.data.data.length !== texts) throw new Error("local embedder: vectors do not match the texts");
+  const vectors: number[][] = new Array(texts);
+  let dims: number | null = null;
+  for (let i = 0; i < body.data.data.length; i++) {
+    const item = body.data.data[i] as (typeof body.data.data)[number];
+    const idx = item.index ?? i;
+    if (idx >= texts || vectors[idx]) throw new Error("local embedder: vectors do not match the texts");
+    if (dims === null) dims = item.embedding.length;
+    else if (item.embedding.length !== dims)
+      throw new Error("local embedder: inconsistent vector dimensions");
+    vectors[idx] = projectEmbedding(item.embedding);
+  }
+  return {
+    vectors,
+    tokens: body.data.usage?.total_tokens ?? body.data.usage?.prompt_tokens ?? 0,
+  };
+}
+
+/**
+ * Local OpenAI-compatible `/v1/embeddings` provider (Ollama, llama.cpp, vLLM, TEI, LM Studio).
+ * Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) with manual redirect validation.
+ */
+export function localEmbedder(opts: {
+  url: string;
+  model: string;
+  apiKey?: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}): Embedder {
+  const model = opts.model.trim();
+  if (!model) throw new Error("local embedder: model is required");
+  const target = endpointUrl(opts.url, "embeddings", "local embedder");
+  const doFetch = opts.fetch ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? LOCAL_TIMEOUT_MS;
+  return {
+    model,
+    isLocal: true,
+    async embed(texts) {
+      if (!texts.length) return { vectors: [], tokens: 0 };
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
+      const res = await loopbackFetch(
+        doFetch,
+        target,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ input: texts, model }),
+          signal: AbortSignal.timeout(timeoutMs),
+        },
+        "local embedder",
+      );
+      if (!res.ok) throw new Error(`local embedder ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return parseLocalEmbed(await res.json(), texts.length);
+    },
+  };
+}
+
+const RerankItem = z
+  .object({
+    index: count,
+    relevance_score: z.number().finite().optional(),
+    score: z.number().finite().optional(),
+  })
+  .refine((r) => r.relevance_score !== undefined || r.score !== undefined, "missing score");
+
+const RerankResponse = z.union([z.object({ results: z.array(RerankItem) }), z.array(RerankItem)]);
+
+function parseRerank(json: unknown, docCount: number): RerankResult {
+  const parsed = RerankResponse.safeParse(json);
+  if (!parsed.success) throw new Error("local reranker: unexpected response");
+  const items = Array.isArray(parsed.data) ? parsed.data : parsed.data.results;
+  if (!items.length) throw new Error("local reranker: empty results");
+  const seen = new Set<number>();
+  const scored: { index: number; score: number }[] = [];
+  for (const item of items) {
+    if (item.index >= docCount || seen.has(item.index)) {
+      throw new Error("local reranker: invalid result index");
+    }
+    seen.add(item.index);
+    scored.push({ index: item.index, score: item.relevance_score ?? (item.score as number) });
+  }
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return {
+    order: scored.map((s) => s.index),
+    scores: scored.map((s) => s.score),
+  };
+}
+
+/**
+ * Optional local loopback reranker (`/v1/rerank` or `/rerank`, Cohere/Jina/vLLM/llama.cpp/TEI JSON shapes).
+ * Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) with manual redirect validation.
+ */
+export function localReranker(opts: {
+  url: string;
+  model?: string;
+  apiKey?: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}): Reranker {
+  const target = endpointUrl(opts.url, "rerank", "local reranker");
+  const model = opts.model?.trim() || "local-rerank";
+  const doFetch = opts.fetch ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? LOCAL_TIMEOUT_MS;
+  return {
+    model,
+    isLocal: true,
+    async rerank(query, documents) {
+      if (documents.length <= 1) {
+        return { order: documents.map((_, i) => i), scores: documents.map(() => 1) };
+      }
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
+      const res = await loopbackFetch(
+        doFetch,
+        target,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            query,
+            documents,
+            top_n: documents.length,
+            ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        },
+        "local reranker",
+      );
+      if (!res.ok) throw new Error(`local reranker ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return parseRerank(await res.json(), documents.length);
     },
   };
 }

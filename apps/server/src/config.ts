@@ -1,3 +1,4 @@
+import { assertLoopbackUrl } from "@vanr/engine/embeddings";
 import { publicKeyFor } from "@vanr/engine/runner-update";
 import { z } from "zod";
 
@@ -73,9 +74,17 @@ const EnvSchema = z.object({
   GITHUB_APP_CLIENT_SECRET: z.string().min(1).optional(),
   GITHUB_API_URL: z.string().url().default("https://api.github.com"),
   GITHUB_WEB_URL: z.string().url().default("https://github.com"),
-  /** Search embeddings: `voyage` (with VOYAGE_API_KEY), `fake` (tests and dev) or `off`. Default: voyage with a key, else off. */
-  SEARCH_EMBEDDER: z.enum(["voyage", "fake", "off"]).optional(),
+  /** Search embeddings: `voyage` (with VOYAGE_API_KEY), `local` (loopback LOCAL_EMBEDDING_URL + LOCAL_EMBEDDING_MODEL), `fake` (tests and dev) or `off`. Default: local with URL, else voyage with key, else off. */
+  SEARCH_EMBEDDER: z.enum(["voyage", "local", "fake", "off"]).optional(),
   VOYAGE_API_KEY: z.string().optional(),
+  /** Loopback-only OpenAI-compatible embeddings endpoint (127.0.0.1, ::1, localhost). */
+  LOCAL_EMBEDDING_URL: z.string().url().optional(),
+  /** Model name sent to LOCAL_EMBEDDING_URL and recorded in `search_chunks.embedding_model`. */
+  LOCAL_EMBEDDING_MODEL: z.string().trim().min(1).optional(),
+  /** Optional loopback-only reranker endpoint (127.0.0.1, ::1, localhost). */
+  LOCAL_RERANK_URL: z.string().url().optional(),
+  /** Optional model name sent to LOCAL_RERANK_URL. */
+  LOCAL_RERANK_MODEL: z.string().trim().min(1).optional(),
   /** The cloud machine's E2B key. The cloud computer stays locked off until #180, even with it (`cloudProviderFor`). */
   E2B_API_KEY: z.string().min(1).optional(),
   /** The machine's template: `desktop` has a screen, for screen control. */
@@ -153,7 +162,14 @@ export interface Config {
   version: string;
   /** Durable engine of the assignments (DBOS), only with Postgres. */
   durable: { version: string; poolSize: number };
-  search: { embedder: { kind: "voyage"; apiKey: string } | { kind: "fake" } | { kind: "off" } };
+  search: {
+    embedder:
+      | { kind: "voyage"; apiKey: string }
+      | { kind: "local"; url: string; model: string }
+      | { kind: "fake" }
+      | { kind: "off" };
+    reranker: { kind: "local"; url: string; model: string | null } | null;
+  };
   drive: { gotenbergUrl: string | null; whisperUrl: string | null };
   /** The cloud machine's provider; null = only paired runners. */
   cloud: { provider: "e2b"; apiKey: string; template: string } | null;
@@ -254,13 +270,24 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   if (production && inbox === "memory")
     throw new Error("AGENT_INBOX=memory is not accepted in production (use agentmail, or leave it off)");
   if (production && e.SEARCH_EMBEDDER === "fake")
-    throw new Error("SEARCH_EMBEDDER=fake is not accepted in production (use voyage or off)");
-  const embedderKind = e.SEARCH_EMBEDDER ?? (e.VOYAGE_API_KEY ? "voyage" : "off");
+    throw new Error("SEARCH_EMBEDDER=fake is not accepted in production (use voyage, local or off)");
+  const embedderKind =
+    e.SEARCH_EMBEDDER ?? (e.LOCAL_EMBEDDING_URL ? "local" : e.VOYAGE_API_KEY ? "voyage" : "off");
   let embedder: Config["search"]["embedder"];
   if (embedderKind === "voyage") {
     if (!e.VOYAGE_API_KEY) throw new Error("SEARCH_EMBEDDER=voyage requires VOYAGE_API_KEY");
     embedder = { kind: "voyage", apiKey: e.VOYAGE_API_KEY };
+  } else if (embedderKind === "local") {
+    if (!e.LOCAL_EMBEDDING_URL) throw new Error("SEARCH_EMBEDDER=local requires LOCAL_EMBEDDING_URL");
+    if (!e.LOCAL_EMBEDDING_MODEL) throw new Error("SEARCH_EMBEDDER=local requires LOCAL_EMBEDDING_MODEL");
+    assertLoopbackUrl(e.LOCAL_EMBEDDING_URL, "LOCAL_EMBEDDING_URL");
+    embedder = { kind: "local", url: e.LOCAL_EMBEDDING_URL, model: e.LOCAL_EMBEDDING_MODEL };
   } else embedder = { kind: embedderKind };
+  let reranker: Config["search"]["reranker"] = null;
+  if (e.LOCAL_RERANK_URL) {
+    assertLoopbackUrl(e.LOCAL_RERANK_URL, "LOCAL_RERANK_URL");
+    reranker = { kind: "local", url: e.LOCAL_RERANK_URL, model: e.LOCAL_RERANK_MODEL ?? null };
+  }
   const trustedOrigins = parseOrigins(e.TRUSTED_ORIGINS);
   if (production && !trustedOrigins.length)
     throw new Error("TRUSTED_ORIGINS is required in production (comma-separated origins)");
@@ -299,7 +326,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     edition: e.EDITION,
     version: VERSION,
     durable: { version: e.DURABLE_VERSION, poolSize: e.DURABLE_POOL },
-    search: { embedder },
+    search: { embedder, reranker },
     drive: {
       gotenbergUrl: e.GOTENBERG_URL?.replace(/\/$/, "") ?? null,
       whisperUrl: e.WHISPER_URL?.replace(/\/$/, "") ?? null,

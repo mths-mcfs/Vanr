@@ -6,8 +6,16 @@
 // leaves retracted text in the search: a backfill that read before waits for the lock and reads again.
 import type { ActorRef } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { type Embedder, fakeEmbedder, voyageEmbedder } from "@vanr/engine/embeddings";
-import type { ChunkInput, SearchFilters, SourceKind, SourceRef } from "@vanr/engine/search";
+import {
+  type Embedder,
+  fakeEmbedder,
+  localEmbedder,
+  localReranker,
+  type Reranker,
+  voyageEmbedder,
+} from "@vanr/engine/embeddings";
+import type { ChunkInput, SearchFilters, SourceKind, SourceRef, Viewer } from "@vanr/engine/search";
+import type { GraphEdge } from "@vanr/engine/search-graph";
 import { PgSearchIndex, type SearchAccess } from "@vanr/engine/search-pg";
 import {
   chunkText,
@@ -24,7 +32,8 @@ import type { Config } from "./config";
 import type { AppDeps } from "./context";
 import { contentOf } from "./drive";
 import { log } from "./logger";
-import { accessScope } from "./wiki-access";
+import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
+import { viewerEdges } from "./wiki-links";
 import { wikiChunks } from "./wiki-search";
 
 const {
@@ -104,12 +113,62 @@ export function rowsOf(result: unknown): Record<string, any>[] {
   return (result as { rows?: Record<string, unknown>[] }).rows ?? [];
 }
 
-/** The embedder from the configuration: Voyage with a key, the fake one only when asked for (tests, dev). */
+/** The embedder from the configuration: Voyage with a key, loopback local endpoint, or fake (tests, dev). */
 export function embedderFor(config: Config, fetchImpl?: typeof fetch): Embedder | null {
   const e = config.search.embedder;
   if (e.kind === "voyage") return voyageEmbedder({ apiKey: e.apiKey, fetch: fetchImpl });
+  if (e.kind === "local") return localEmbedder({ url: e.url, model: e.model, fetch: fetchImpl });
   if (e.kind === "fake") return fakeEmbedder();
   return null;
+}
+
+/** Optional local loopback reranker from the configuration. */
+export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker | null {
+  const r = config.search.reranker;
+  if (!r) return null;
+  return localReranker({ url: r.url, model: r.model ?? undefined, fetch: fetchImpl });
+}
+
+const MAX_GRAPH_EDGES = 10_000;
+
+/**
+ * Viewer-scoped wiki link edges as page IDs for PageRank. Filters BOTH source and target endpoints
+ * via `readablePagesSql` and `viewerEdges` BEFORE applying `maxEdges`, so restricted pages never
+ * enter the graph or produce any rank delta.
+ */
+export async function viewerWikiEdges(
+  db: Db,
+  viewer: Viewer,
+  maxEdges = MAX_GRAPH_EDGES,
+): Promise<GraphEdge[]> {
+  if (!viewer.userId && !viewer.agentId) return [];
+  const wikiViewer: WikiViewer = {
+    workspaceId: viewer.workspaceId,
+    ...(viewer.userId ? { userId: viewer.userId } : {}),
+    ...(viewer.agentId ? { agentId: viewer.agentId } : {}),
+  };
+  const pages = await db
+    .select({ id: knowledgePages.id, slug: knowledgePages.slug })
+    .from(knowledgePages)
+    .where(
+      and(
+        eq(knowledgePages.workspaceId, viewer.workspaceId),
+        isNull(knowledgePages.deletedAt),
+        readablePagesSql(wikiViewer),
+      ),
+    );
+  if (!pages.length) return [];
+  const idBySlug = new Map(pages.map((p) => [p.slug, p.id]));
+  const slugEdges = await viewerEdges(db, wikiViewer);
+  const edges: GraphEdge[] = [];
+  for (const e of slugEdges) {
+    const from = idBySlug.get(e.from);
+    const to = idBySlug.get(e.to);
+    if (!from || !to || from === to) continue;
+    edges.push({ from, to });
+    if (edges.length >= maxEdges) break;
+  }
+  return edges;
 }
 
 /** Transaction copies keep pgvector state and read permissions on that same connection. */
@@ -123,13 +182,17 @@ class ServerSearchIndex extends PgSearchIndex {
 
   override withDb(db: Db): PgSearchIndex {
     const state = super.withDb(db);
-    const index = new PgSearchIndex(db, { ...this.options, access: dbAccess(db) });
+    const index = new PgSearchIndex(db, {
+      ...this.options,
+      access: dbAccess(db),
+      wikiGraph: (viewer) => viewerWikiEdges(db, viewer),
+    });
     index.ensureVector = () => state.ensureVector();
     return index;
   }
 }
 
-/** The server's index. Embeddings go into the ledger as `embedding`, paid by the platform, outside the month's budget. */
+/** The server's index. Embeddings go into the ledger as `embedding` (0 USD when local). */
 export function createSearchIndex(
   deps: Pick<AppDeps, "db" | "config" | "ledger" | "now">,
   fetchImpl?: typeof fetch,
@@ -137,6 +200,8 @@ export function createSearchIndex(
   return new ServerSearchIndex(deps.db, {
     access: dbAccess(deps.db),
     embedder: embedderFor(deps.config, fetchImpl),
+    reranker: rerankerFor(deps.config, fetchImpl),
+    wikiGraph: (viewer) => viewerWikiEdges(deps.db, viewer),
     now: deps.now,
     onEmbed: async (e) => {
       await deps.ledger.record(
@@ -147,6 +212,7 @@ export function createSearchIndex(
           runId: null,
           source: "embedding",
           model: e.model,
+          ...(e.isLocal ? { keySource: "plan" as const } : {}),
           usage: { inputTokens: e.tokens, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
           at: deps.now(),
         },
@@ -575,6 +641,32 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     }
     n += ids.length;
   }
+  // Existing chat history missing from search_chunks (non-retracted messages).
+  let msgAfter = "";
+  for (;;) {
+    const rows = rowsOf(
+      await deps.db.execute(sql`
+        select m.id from ${messages} m
+        where m.id > ${msgAfter}
+          and (m.meta->'retracted' is null or m.meta->'retracted' = 'false'::jsonb or m.meta->'retracted' = 'null'::jsonb)
+          and not exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'message' and c.source_id = m.id
+          )
+        order by m.id
+        limit ${batch}`),
+    );
+    if (!rows.length) break;
+    for (const r of rows) {
+      const id = String(r.id);
+      await reindex(deps, { kind: "message", id });
+      msgAfter = id;
+      n++;
+    }
+  }
+  // Reconcile existing chunks (including chat history) whose vectors do not match the active embedder's model
+  // or privacy boundary (Voyage <-> local, or local model switch).
+  n += await deps.search.reconcileEmbeddings(batch);
   return n;
 }
 

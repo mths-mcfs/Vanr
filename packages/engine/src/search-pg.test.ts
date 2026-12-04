@@ -542,4 +542,154 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     expect((x ?? 0) + (y ?? 0)).toBe(40);
     expect(await a.embedPending()).toBe(0);
   });
+
+  test("model provenance & safe provider switching: Voyage -> local -> Voyage, mismatch exclusion, and cloud dequeue privacy guard", async () => {
+    const db = await realPostgres();
+    const access = worldAccess(world);
+    const cloudDeliveries: string[][] = [];
+    const cloudBase = fakeEmbedder({ model: "voyage-4" });
+    const cloudEmbedder = {
+      model: cloudBase.model,
+      async embed(texts: readonly string[], kind: "document" | "query") {
+        cloudDeliveries.push([...texts]);
+        return cloudBase.embed(texts, kind);
+      },
+    };
+    const localA = fakeEmbedder({ model: "local-bge-m3", isLocal: true });
+    const localB = fakeEmbedder({ model: "local-nomic", isLocal: true });
+
+    const voyageIndex = new PgSearchIndex(db, { access, embedder: cloudEmbedder });
+    expect(await voyageIndex.ensureVector()).toBe(true);
+    // ensureVector idempotently adds nullable embedding_model text alongside embedding halfvec(1024).
+    const cols = await db.execute(
+      sql`select column_name from information_schema.columns where table_name = 'search_chunks' and column_name in ('embedding', 'embedding_model') order by column_name`,
+    );
+    expect(
+      (Array.isArray(cols) ? cols : []).map((r) => String((r as { column_name: string }).column_name)),
+    ).toEqual(["embedding", "embedding_model"]);
+
+    const pubSrc: SourceRef = { kind: "message", id: "m-pub" };
+    const privSrc: SourceRef = { kind: "message", id: "m-priv" };
+    const dmSrc: SourceRef = { kind: "wiki", id: "w-priv" };
+    await voyageIndex.upsert(pubSrc, [
+      chunk({ title: "Public", text: "infraestrutura observabilidade aberta" }),
+    ]);
+    await voyageIndex.upsert(privSrc, [
+      chunk({
+        title: "Private",
+        text: "observabilidade confidencial diretoria",
+        scope: { kind: "channel", channelId: "priv" },
+      }),
+    ]);
+    await voyageIndex.upsert(dmSrc, [
+      chunk({
+        title: "Secret Page",
+        text: "observabilidade pessoal restrita",
+        scope: { kind: "private", principals: ["user:u1"] },
+      }),
+    ]);
+    // Voyage embeds ONLY the public chunk and stores embedding_model = 'voyage-4'.
+    expect(await voyageIndex.embedPending()).toBe(1);
+    expect(cloudDeliveries.flat()).toEqual(["Public\ninfraestrutura observabilidade aberta"]);
+
+    const rowStates = async () => {
+      const res = await db.execute(
+        sql`select source_id, embed_state, embedding_model, (embedding is not null) as has_vec from search_chunks order by source_id`,
+      );
+      return (Array.isArray(res) ? res : []) as {
+        source_id: string;
+        embed_state: string;
+        embedding_model: string | null;
+        has_vec: boolean;
+      }[];
+    };
+    expect(await rowStates()).toEqual([
+      { source_id: "m-priv", embed_state: "none", embedding_model: null, has_vec: false },
+      { source_id: "m-pub", embed_state: "done", embedding_model: "voyage-4", has_vec: true },
+      { source_id: "w-priv", embed_state: "none", embedding_model: null, has_vec: false },
+    ]);
+
+    // Switch to local-bge-m3: before reconciliation, voyage-4 vectors MUST NOT be scored by local-bge-m3.
+    const localIndex = new PgSearchIndex(db, { access, embedder: localA });
+    const u1: Viewer = { workspaceId: "o", userId: "u1" };
+    const u2: Viewer = { workspaceId: "o", userId: "u2" };
+    expect(await localIndex.search(u1, "observabilidad infraestrutur")).toEqual([]);
+
+    // Upsert replay under local-bge-m3 MUST NOT reuse the cached voyage-4 vector.
+    await localIndex.upsert(pubSrc, [
+      chunk({ title: "Public", text: "infraestrutura observabilidade aberta" }),
+    ]);
+    expect((await rowStates()).find((r) => r.source_id === "m-pub")).toEqual({
+      source_id: "m-pub",
+      embed_state: "pending",
+      embedding_model: null,
+      has_vec: false,
+    });
+
+    // Reconcile queues private/DM chunks too under local mode; embedPending embeds all 3.
+    expect(await localIndex.reconcileEmbeddings()).toBe(2);
+    expect(await localIndex.embedPending()).toBe(3);
+    expect(await rowStates()).toEqual([
+      { source_id: "m-priv", embed_state: "done", embedding_model: "local-bge-m3", has_vec: true },
+      { source_id: "m-pub", embed_state: "done", embedding_model: "local-bge-m3", has_vec: true },
+      { source_id: "w-priv", embed_state: "done", embedding_model: "local-bge-m3", has_vec: true },
+    ]);
+
+    // Local semantic search finds private chunks for u1 (non-lexical query: only the vector leg can hit),
+    // and NEVER leaks them to u2.
+    const u1Hits = await localIndex.search(u1, "observabilidad confidenc");
+    expect(u1Hits.map((h) => h.source.id)).toContain("m-priv");
+    expect((await localIndex.search(u2, "observabilidad confidenc")).map((h) => h.source.id)).not.toContain(
+      "m-priv",
+    );
+
+    // Switching to a second local model (local-nomic) excludes local-bge-m3 vectors immediately.
+    const localBIndex = new PgSearchIndex(db, { access, embedder: localB });
+    expect(await localBIndex.search(u1, "observabilidad confidenc")).toEqual([]);
+
+    // Queue a fresh private chunk + stale working claim under local mode, then switch back to cloud Voyage
+    // WITHOUT calling reconcile first: dequeue MUST reject private chunks to 'none' and NEVER send them to Voyage!
+    await localIndex.upsert({ kind: "message", id: "m-queued-local" }, [
+      chunk({
+        title: "DM",
+        text: "ULTRA SECRET DM QUEUED UNDER LOCAL",
+        scope: { kind: "channel", channelId: "priv" },
+      }),
+    ]);
+    await db.execute(
+      sql`update search_chunks set embed_state = 'working', embed_claimed_at = '2020-01-01T00:00:00Z' where source_id = 'w-priv'`,
+    );
+
+    const voyageBack = new PgSearchIndex(db, { access, embedder: cloudEmbedder });
+    // Before reconcile, local-bge-m3 vectors are excluded from Voyage vector scoring.
+    expect(await voyageBack.search(u1, "observabilidad infraestrutur")).toEqual([]);
+    // Dequeue discards BOTH the pending local private chunk AND the stale working private wiki chunk.
+    cloudDeliveries.length = 0;
+    expect(await voyageBack.embedPending()).toBe(0);
+    expect(cloudDeliveries).toEqual([]);
+    const afterDequeue = await rowStates();
+    expect(afterDequeue.find((r) => r.source_id === "m-queued-local")).toEqual({
+      source_id: "m-queued-local",
+      embed_state: "none",
+      embedding_model: null,
+      has_vec: false,
+    });
+    expect(afterDequeue.find((r) => r.source_id === "w-priv")).toEqual({
+      source_id: "w-priv",
+      embed_state: "none",
+      embedding_model: null,
+      has_vec: false,
+    });
+
+    // Reconcile under Voyage clears remaining local private vectors and re-queues ONLY public chunks.
+    await voyageBack.reconcileEmbeddings();
+    expect(await voyageBack.embedPending()).toBe(1);
+    expect(cloudDeliveries.flat()).toEqual(["Public\ninfraestrutura observabilidade aberta"]);
+    expect(await rowStates()).toEqual([
+      { source_id: "m-priv", embed_state: "none", embedding_model: null, has_vec: false },
+      { source_id: "m-pub", embed_state: "done", embedding_model: "voyage-4", has_vec: true },
+      { source_id: "m-queued-local", embed_state: "none", embedding_model: null, has_vec: false },
+      { source_id: "w-priv", embed_state: "none", embedding_model: null, has_vec: false },
+    ]);
+  });
 });
