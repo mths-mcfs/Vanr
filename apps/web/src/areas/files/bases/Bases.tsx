@@ -10,6 +10,7 @@ import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { TITLE_MAX, useActorName, useRelativeTime } from "../shared.tsx";
+import { fileToBase64 } from "./data.ts";
 
 type Making = "new" | "fromFile" | "linked" | null;
 
@@ -23,9 +24,14 @@ export function BasesScreen() {
   const bases = useApiQuery("listBases", { workspaceId });
   const [making, setMaking] = useState<Making>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const xlsxPicker = useRef<HTMLInputElement>(null);
   useDocumentTitle(t("bases.title"));
   const opened = (base: Base) => void go("base", { workspaceId, baseId: base.id });
   const importCsv = useApiMutation("importBase", {
+    invalidates: () => [{ method: "listBases", args: { workspaceId } }],
+    onSuccess: opened,
+  });
+  const importXlsx = useApiMutation("importBase", {
     invalidates: () => [{ method: "listBases", args: { workspaceId } }],
     onSuccess: opened,
   });
@@ -45,6 +51,14 @@ export function BasesScreen() {
       >
         {t("bases.importCsv")}
       </Button>
+      <Button
+        icon={<Icon icon={Upload} />}
+        variant="ghost"
+        loading={importXlsx.isPending}
+        onClick={() => xlsxPicker.current?.click()}
+      >
+        {t("bases.importXlsx")}
+      </Button>
       <Button variant="primary" icon={<Icon icon={Plus} />} onClick={() => setMaking("new")}>
         {t("bases.new")}
       </Button>
@@ -62,6 +76,26 @@ export function BasesScreen() {
           importCsv.mutate({
             workspaceId,
             body: { title: file.name.replace(/\.csv$/i, "").slice(0, TITLE_MAX), csv: await file.text() },
+          });
+        }}
+      />
+      <input
+        ref={xlsxPicker}
+        type="file"
+        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        hidden
+        aria-label={t("bases.importXlsx")}
+        data-testid="bases-import-xlsx"
+        onChange={async (event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file === undefined) return;
+          importXlsx.mutate({
+            workspaceId,
+            body: {
+              title: file.name.replace(/\.xlsx$/i, "").slice(0, TITLE_MAX),
+              xlsxBase64: await fileToBase64(file),
+            },
           });
         }}
       />
@@ -128,9 +162,9 @@ export function BasesScreen() {
         </div>
         {actions}
       </header>
-      {importCsv.isError && (
+      {(importCsv.isError || importXlsx.isError) && (
         <Callout tone="danger" role="alert" title={t("bases.importFailed")}>
-          {describe(importCsv.error)}
+          {describe(importXlsx.error ?? importCsv.error)}
         </Callout>
       )}
       {body}

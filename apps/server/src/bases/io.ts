@@ -1,20 +1,41 @@
-// Bases: CSV in and out, and turning a Drive table into a database.
+// Bases: CSV and XLSX in and out, and turning a Drive table into a database.
 import type { ActorRef } from "@vanr/contract";
-import { CsvError, inferColumns, matchHeader, parseCsv, toCsv, uniqueNames } from "@vanr/engine/bases/csv";
+import {
+  CSV_LIMITS,
+  CsvError,
+  inferColumns,
+  matchHeader,
+  parseCsv,
+  protectCell,
+  toCsv,
+  uniqueNames,
+} from "@vanr/engine/bases/csv";
 import { effectiveFilter, type ViewConfig } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
-import { applyProps, multiNames, type PropDef, type Props, parsePropText } from "@vanr/engine/props";
+import { SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
+import {
+  applyProps,
+  isStorable,
+  multiNames,
+  type PropDef,
+  type Props,
+  parsePropText,
+} from "@vanr/engine/props";
 import { and, eq, isNull } from "drizzle-orm";
+import ExcelJS from "exceljs";
+import { Unzip, UnzipInflate } from "fflate";
 import { channelInWorkspace } from "../channels";
 import type { AppDeps } from "../context";
 import { isUniqueViolation } from "../db-errors";
 import { canSeeFile, contentOf, versionOf } from "../drive";
 import { forbidden, HttpError, notFound } from "../http";
 import {
+  type CellRow,
   cellText,
   type DatabaseRow,
   databaseById,
   linkedTitles,
+  type Names,
   namesOf,
   type TableRow,
   type ViewRow,
@@ -24,6 +45,31 @@ import { createDatabase, importRows, newOptionId, newPropId, refreshVolatile, sc
 
 const { dbDatabases, files } = schema;
 
+export const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+export const XLSX_LIMITS = {
+  /** Compressed .xlsx byte limit (fits inside CSV_BODY_LIMIT when base64-encoded). */
+  maxBytes: 7_500_000,
+  maxZipEntries: 200,
+  maxUncompressedBytes: 40 * 1024 * 1024,
+  maxCompressionRatio: 100,
+  maxRows: 50_000,
+  maxCols: CSV_LIMITS.maxCols,
+  maxCell: CSV_LIMITS.maxCell,
+  maxTotalCells: 500_000,
+} as const;
+
+export type XlsxLimits = {
+  maxBytes: number;
+  maxZipEntries: number;
+  maxUncompressedBytes: number;
+  maxCompressionRatio: number;
+  maxRows: number;
+  maxCols: number;
+  maxCell: number;
+  maxTotalCells: number;
+};
+
 function csvError(err: unknown): never {
   if (err instanceof CsvError)
     throw new HttpError(400, `base.csv_${err.code}`, "Can't read this CSV", err.detail);
@@ -32,7 +78,7 @@ function csvError(err: unknown): never {
 
 const OPTION_TYPES = new Set(["select", "multi_select", "status"]);
 
-/** Options missing from the selects (a new name in the CSV becomes an option). */
+/** Options missing from the selects (a new name in the import becomes an option). */
 function addMissingOptions(defs: PropDef[], cols: (PropDef | null)[], rows: string[][]): PropDef[] {
   const extra = new Map<string, Set<string>>();
   cols.forEach((def, i) => {
@@ -89,14 +135,8 @@ function rowsToProps(defs: readonly PropDef[], cols: (PropDef | null)[], rows: s
   return { props: out, skipped };
 }
 
-/** Imports a CSV into a source: matches the header by name, creates the missing columns and appends the rows. */
-export async function importCsv(deps: AppDeps, table: TableRow, csv: string, actor: ActorRef) {
-  let parsed: string[][];
-  try {
-    parsed = parseCsv(csv);
-  } catch (err) {
-    csvError(err);
-  }
+/** Shared tabular import pipeline for CSV and XLSX rows. */
+async function importGrid(deps: AppDeps, table: TableRow, parsed: string[][], actor: ActorRef) {
   const [header = [], ...rows] = parsed;
   const matched = matchHeader(header, table.defs);
   const missing = header.map((h, i) => (matched[i] ? null : { i, name: h.trim() })).filter((x) => x !== null);
@@ -127,6 +167,17 @@ export async function importCsv(deps: AppDeps, table: TableRow, csv: string, act
     actor,
   });
   return { created: done.created, skipped, addedProps: added.map((d) => d.id), table: done.table };
+}
+
+/** Imports a CSV into a source: matches the header by name, creates the missing columns and appends the rows. */
+export async function importCsv(deps: AppDeps, table: TableRow, csv: string, actor: ActorRef) {
+  let parsed: string[][];
+  try {
+    parsed = parseCsv(csv);
+  } catch (err) {
+    csvError(err);
+  }
+  return importGrid(deps, table, parsed, actor);
 }
 
 /** A new database from a CSV: inferred types, the first column is the title. */
@@ -179,45 +230,365 @@ async function createWithRows(
   });
 }
 
-/** The source's CSV: in the order, the filter and the columns of the view, if there is one. */
-export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  table = await refreshVolatile(deps, table);
-  if (table.calcDoneVersion < table.calcVersion) await scheduleRecalc(deps, table.id);
+// ---------- Shared export preparation ----------
+
+async function prepareExport(deps: AppDeps, table: TableRow, view: ViewRow | null) {
+  const fresh = await refreshVolatile(deps, table);
+  if (fresh.calcDoneVersion < fresh.calcVersion) await scheduleRecalc(deps, fresh.id);
   const cfg: ViewConfig = view?.config ?? {};
   const hidden = new Set((cfg.columns ?? []).filter((c) => c.hidden).map((c) => c.prop));
   const ordered = (cfg.columns ?? []).map((c) => c.prop);
   const defs = [
-    ...ordered.map((id) => table.defs.find((d) => d.id === id)).filter((d): d is PropDef => Boolean(d)),
-    ...table.defs.filter((d) => !ordered.includes(d.id)),
-  ].filter((d) => !hidden.has(d.id) || d.id === table.titlePropId);
-  const title = defs.find((d) => d.id === table.titlePropId);
+    ...ordered.map((id) => fresh.defs.find((d) => d.id === id)).filter((d): d is PropDef => Boolean(d)),
+    ...fresh.defs.filter((d) => !ordered.includes(d.id)),
+  ].filter((d) => !hidden.has(d.id) || d.id === fresh.titlePropId);
+  const title = defs.find((d) => d.id === fresh.titlePropId);
   const cols = title ? [title, ...defs.filter((d) => d !== title)] : defs;
-  const names = await namesOf(deps.db, table.workspaceId);
-  const lines: string[][] = [cols.map((d) => d.name)];
-  const filter = effectiveFilter(cfg, table.defs);
-  let cursor: string | null = null;
-  do {
-    const page = await queryRows(
-      deps.db,
-      table,
-      { filter, sorts: cfg.sorts, limit: 500, cursor },
-      { now: deps.now().getTime(), me },
-    );
-    // a relation goes out as the titles of the linked rows (an id says nothing in a spreadsheet)
-    const linked = await linkedTitles(deps.db, table, page.rows);
-    for (const r of page.rows) lines.push(cols.map((d) => cellText(d, r, names, linked)));
-    cursor = page.nextCursor;
-  } while (cursor);
+  const names = await namesOf(deps.db, fresh.workspaceId);
+  const filter = effectiveFilter(cfg, fresh.defs);
   const [db] = await deps.db
     .select({ title: dbDatabases.title })
     .from(dbDatabases)
-    .where(eq(dbDatabases.id, table.databaseId));
-  const base =
+    .where(eq(dbDatabases.id, fresh.databaseId));
+  const baseName =
     (db?.title ?? "database")
       .replace(/[^\p{L}\p{N} _-]+/gu, "")
       .trim()
       .slice(0, 80) || "database";
-  return { fileName: `${base}.csv`, csv: toCsv(lines) };
+  return { table: fresh, cfg, cols, names, filter, baseName };
+}
+
+/** The source's CSV: in the order, the filter and the columns of the view, if there is one. */
+export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
+  const { table: fresh, cfg, cols, names, filter, baseName } = await prepareExport(deps, table, view);
+  const lines: string[][] = [cols.map((d) => d.name)];
+  let cursor: string | null = null;
+  do {
+    const page = await queryRows(
+      deps.db,
+      fresh,
+      { filter, sorts: cfg.sorts, limit: 500, cursor },
+      { now: deps.now().getTime(), me },
+    );
+    // a relation goes out as the titles of the linked rows (an id says nothing in a spreadsheet)
+    const linked = await linkedTitles(deps.db, fresh, page.rows);
+    for (const r of page.rows) lines.push(cols.map((d) => cellText(d, r, names, linked)));
+    cursor = page.nextCursor;
+  } while (cursor);
+  return { fileName: `${baseName}.csv`, csv: toCsv(lines) };
+}
+
+// ---------- XLSX export & guarded import ----------
+
+/** Exact inverse of `protectCell`: strips only the apostrophe added to neutralize formula prefixes. */
+function unprotectExcelText(text: string): string {
+  return text.startsWith("'") && protectCell(text.slice(1)) === text ? text.slice(1) : text;
+}
+
+function xlsxCellValue(
+  def: PropDef,
+  row: CellRow,
+  names: Names,
+  linked: Readonly<Record<string, { title: string; tableId: string; databaseId: string }>>,
+): { value: ExcelJS.CellValue; numFmt?: string } {
+  switch (def.type) {
+    case "number": {
+      const v = row.props[def.id];
+      if (typeof v === "number" && Number.isFinite(v)) return { value: v };
+      return { value: "" };
+    }
+    case "checkbox": {
+      const v = row.props[def.id];
+      if (typeof v === "boolean") return { value: v };
+      return { value: "" };
+    }
+    case "date": {
+      const v = row.props[def.id];
+      if (v && typeof v === "object" && !Array.isArray(v) && "start" in v && typeof v.start === "string") {
+        if (!v.end) {
+          const isDayOnly = /^\d{4}-\d{2}-\d{2}$/.test(v.start);
+          const parsed = new Date(isDayOnly ? `${v.start}T00:00:00.000Z` : v.start);
+          if (!Number.isNaN(parsed.getTime())) {
+            return { value: parsed, numFmt: isDayOnly ? "yyyy-mm-dd" : "yyyy-mm-dd hh:mm:ss" };
+          }
+        }
+      }
+      return { value: protectCell(cellText(def, row, names, linked)) };
+    }
+    case "created_time":
+      return { value: row.createdAt, numFmt: "yyyy-mm-dd hh:mm:ss" };
+    case "edited_time":
+      return { value: row.editedAt, numFmt: "yyyy-mm-dd hh:mm:ss" };
+    case "formula":
+    case "rollup": {
+      const v = row.computed[def.id];
+      if (typeof v === "number" && Number.isFinite(v)) return { value: v };
+      if (typeof v === "boolean") return { value: v };
+      return { value: protectCell(cellText(def, row, names, linked)) };
+    }
+    default:
+      return { value: protectCell(cellText(def, row, names, linked)) };
+  }
+}
+
+/** The source's XLSX workbook: typed numbers/booleans/dates/text with formula-injection protection. */
+export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
+  const { table: fresh, cfg, cols, names, filter, baseName } = await prepareExport(deps, table, view);
+  const wb = new ExcelJS.Workbook();
+  wb.creator = "Vanr";
+  const sheetName =
+    baseName
+      .replace(/[[\]:*?/\\]/g, " ")
+      .replace(/^'+|'+$/g, "")
+      .trim()
+      .slice(0, 31) || "Data";
+  const ws = wb.addWorksheet(sheetName);
+
+  const headerRow = ws.addRow(cols.map((d) => protectCell(d.name)));
+  headerRow.font = { bold: true };
+
+  let cursor: string | null = null;
+  do {
+    const page = await queryRows(
+      deps.db,
+      fresh,
+      { filter, sorts: cfg.sorts, limit: 500, cursor },
+      { now: deps.now().getTime(), me },
+    );
+    const linked = await linkedTitles(deps.db, fresh, page.rows);
+    for (const r of page.rows) {
+      const cells = cols.map((d) => xlsxCellValue(d, r, names, linked));
+      const added = ws.addRow(cells.map((c) => c.value));
+      cells.forEach((cell, idx) => {
+        if (cell.numFmt) added.getCell(idx + 1).numFmt = cell.numFmt;
+      });
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+
+  cols.forEach((d, idx) => {
+    ws.getColumn(idx + 1).width = Math.min(48, Math.max(12, d.name.length + 4));
+  });
+
+  const buf = await wb.xlsx.writeBuffer();
+  const bytes = new Uint8Array(buf instanceof ArrayBuffer ? buf : (buf as Uint8Array));
+  return { fileName: `${baseName}.xlsx`, mimeType: XLSX_MIME, bytes };
+}
+
+/**
+ * Streaming pre-flight check on an uploaded `.xlsx` archive before handing it to ExcelJS.
+ * Rejects non-ZIP files, path traversal entries, zip bombs (both header-declared and stream-inflated),
+ * XML DOCTYPE/ENTITY payloads, and ZIPs missing required OOXML spreadsheet parts.
+ */
+function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
+  if (bytes.byteLength === 0) {
+    throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
+  }
+  if (bytes.byteLength > limits.maxBytes) {
+    throw new HttpError(400, "base.xlsx_too_large", "This spreadsheet is too large", {
+      max: limits.maxBytes,
+    });
+  }
+  if (sniffType(bytes.subarray(0, SNIFF_BYTES), "upload.xlsx") !== XLSX_MIME) {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+
+  let entryCount = 0;
+  let declaredTotal = 0;
+  let inflatedTotal = 0;
+  let hasContentTypes = false;
+  let hasWorksheet = false;
+  let failure: HttpError | null = null;
+  const fail = (err: HttpError) => {
+    if (!failure) failure = err;
+  };
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+
+  try {
+    const unzip = new Unzip((entry) => {
+      if (failure) return;
+      entryCount += 1;
+      if (entryCount > limits.maxZipEntries) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has too many entries"));
+        return;
+      }
+      const name = entry.name;
+      if (name.includes("..") || name.startsWith("/") || name.includes("\0")) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path"));
+        return;
+      }
+      if (name === "[Content_Types].xml") hasContentTypes = true;
+      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) hasWorksheet = true;
+
+      if (typeof entry.originalSize === "number" && entry.originalSize > 0) {
+        declaredTotal += entry.originalSize;
+        if (
+          declaredTotal > limits.maxUncompressedBytes ||
+          (declaredTotal > 1_000_000 && declaredTotal / bytes.byteLength > limits.maxCompressionRatio)
+        ) {
+          fail(
+            new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive exceeds safe decompression limits"),
+          );
+          return;
+        }
+      }
+
+      const isXml = name.endsWith(".xml") || name.endsWith(".rels");
+      let xmlTail = "";
+      entry.ondata = (err, chunk) => {
+        if (failure) {
+          entry.terminate();
+          return;
+        }
+        if (err) {
+          fail(new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file"));
+          entry.terminate();
+          return;
+        }
+        inflatedTotal += chunk.byteLength;
+        if (
+          inflatedTotal > limits.maxUncompressedBytes ||
+          (inflatedTotal > 1_000_000 && inflatedTotal / bytes.byteLength > limits.maxCompressionRatio)
+        ) {
+          fail(
+            new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive exceeds safe decompression limits"),
+          );
+          entry.terminate();
+          return;
+        }
+        if (isXml) {
+          const slice = xmlTail + decoder.decode(chunk, { stream: true });
+          if (/<!(?:DOCTYPE|ENTITY)\b/i.test(slice)) {
+            fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML declarations are not allowed"));
+            entry.terminate();
+            return;
+          }
+          xmlTail = slice.slice(-24);
+        }
+      };
+      entry.start();
+    });
+    unzip.register(UnzipInflate);
+    unzip.push(bytes, true);
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+
+  if (failure) throw failure;
+  if (!hasContentTypes || !hasWorksheet) {
+    throw new HttpError(400, "base.xlsx_invalid", "File is not a valid XLSX spreadsheet");
+  }
+}
+
+function excelCellToText(value: ExcelJS.CellValue): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return unprotectExcelText(value);
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return "";
+    const iso = value.toISOString();
+    return iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso;
+  }
+  if (typeof value === "object") {
+    if ("richText" in value && Array.isArray(value.richText)) {
+      return unprotectExcelText(value.richText.map((part) => part.text ?? "").join(""));
+    }
+    if ("text" in value && typeof value.text === "string") {
+      return unprotectExcelText(value.text);
+    }
+    if ("hyperlink" in value && typeof value.hyperlink === "string") {
+      return unprotectExcelText(value.hyperlink);
+    }
+    if ("result" in value && value.result !== undefined) {
+      return excelCellToText(value.result as ExcelJS.CellValue);
+    }
+  }
+  return "";
+}
+
+/** Parses a validated `.xlsx` buffer into a string matrix `[header, ...rows]` with strict row/col/cell caps. */
+export async function parseXlsxBuffer(
+  bytes: Uint8Array,
+  limits: XlsxLimits = XLSX_LIMITS,
+): Promise<string[][]> {
+  inspectXlsxZip(bytes, limits);
+
+  const wb = new ExcelJS.Workbook();
+  try {
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    await wb.xlsx.load(ab);
+  } catch {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+
+  const ws = wb.worksheets[0];
+  if (!ws) throw new HttpError(400, "base.xlsx_empty", "This spreadsheet has no sheets");
+
+  const rows: string[][] = [];
+  let totalCells = 0;
+
+  ws.eachRow({ includeEmpty: false }, (row) => {
+    const colCount = row.cellCount;
+    if (colCount > limits.maxCols) {
+      throw new HttpError(400, "base.xlsx_too_many_columns", "Spreadsheet has too many columns", {
+        max: limits.maxCols,
+      });
+    }
+    const cells: string[] = [];
+    let hasContent = false;
+    for (let c = 1; c <= colCount; c++) {
+      const text = excelCellToText(row.getCell(c).value);
+      if (text.length > limits.maxCell) {
+        throw new HttpError(400, "base.xlsx_cell_too_long", "A cell is too long", {
+          max: limits.maxCell,
+        });
+      }
+      if (!isStorable(text)) {
+        throw new HttpError(400, "base.invalid_text", "Text with a NUL or a broken character");
+      }
+      if (text.trim() !== "") hasContent = true;
+      cells.push(text);
+    }
+    if (!hasContent) return;
+    rows.push(cells);
+    if (rows.length > limits.maxRows + 1) {
+      throw new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
+        max: limits.maxRows,
+      });
+    }
+    totalCells += cells.length;
+    if (totalCells > limits.maxTotalCells) {
+      throw new HttpError(400, "base.xlsx_too_many_cells", "Spreadsheet has too many cells", {
+        max: limits.maxTotalCells,
+      });
+    }
+  });
+
+  if (!rows.length) {
+    throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
+  }
+  return rows;
+}
+
+/** Imports an `.xlsx` workbook into an existing source: creates missing columns and select options, appends rows. */
+export async function importXlsx(deps: AppDeps, table: TableRow, bytes: Uint8Array, actor: ActorRef) {
+  const parsed = await parseXlsxBuffer(bytes);
+  return importGrid(deps, table, parsed, actor);
+}
+
+/** Creates a new database from an `.xlsx` workbook: inferred column types, first column is the row title. */
+export async function createFromXlsx(
+  deps: AppDeps,
+  workspaceId: string,
+  title: string,
+  bytes: Uint8Array,
+  actor: ActorRef,
+) {
+  const parsed = await parseXlsxBuffer(bytes);
+  const [header = [], ...rows] = parsed;
+  return createWithRows(deps, { workspaceId, title, header, rows, actor });
 }
 
 /**

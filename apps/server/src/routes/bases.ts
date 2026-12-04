@@ -37,7 +37,16 @@ import {
   toTable,
   toView,
 } from "../bases/core";
-import { createFromCsv, databaseFromFile, exportCsv, importCsv } from "../bases/io";
+import {
+  createFromCsv,
+  createFromXlsx,
+  databaseFromFile,
+  exportCsv,
+  exportXlsx,
+  importCsv,
+  importXlsx,
+  XLSX_LIMITS,
+} from "../bases/io";
 import { aggregateRows, MAX_SUMMARIES, queryRows, summarizeRows } from "../bases/query";
 import {
   bulkRows,
@@ -56,7 +65,7 @@ import {
   viewIn,
 } from "../bases/write";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
-import { HttpError, notFound, param, readJson } from "../http";
+import { HttpError, notFound, param, readJson, readQuery } from "../http";
 import { viewerOf } from "../wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -68,8 +77,30 @@ const icon = z.string().max(40).nullable();
 const id = z.string().min(1).max(100);
 /** A CSV in the JSON body: up to 10 MB of text (the reader rejects more than that). */
 const csv = z.string().min(1).max(10_000_000);
-/** The body that carries a CSV: its 10 MB of text and the JSON around it, past the default JSON limit. */
+/** Base64-encoded XLSX binary in the JSON body (fits within CSV_BODY_LIMIT). */
+const xlsxBase64 = z.string().min(1).max(10_000_000);
+/** The body that carries a CSV or base64 XLSX: up to 10 MB payload and JSON wrapper, past the default JSON limit. */
 export const CSV_BODY_LIMIT = 10 * 1024 * 1024 + 64 * 1024;
+
+function decodeXlsxBase64(encoded: string): Uint8Array {
+  const cleaned = encoded.replace(/\s+/g, "");
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+  const buf = Buffer.from(cleaned, "base64");
+  if (buf.byteLength === 0) throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
+  if (buf.byteLength > XLSX_LIMITS.maxBytes) {
+    throw new HttpError(400, "base.xlsx_too_large", "This spreadsheet is too large", {
+      max: XLSX_LIMITS.maxBytes,
+    });
+  }
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function attachmentHeader(fileName: string): string {
+  const ascii = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "database.xlsx";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+}
 
 // A NUL or half a surrogate pair doesn't go into Postgres (the insert and the LIKE would give a 500): the edge rejects it.
 async function readBody<S extends ZodType>(c: Context, schema: S, limit?: number): Promise<z.infer<S>> {
@@ -131,8 +162,21 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/import`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const input = await readBody(c, z.object({ title, csv }).strict(), CSV_BODY_LIMIT);
-    const row = await createFromCsv(deps, me.workspaceId, input.title, input.csv, me$(me));
+    const input = await readBody(
+      c,
+      z.union([z.object({ title, csv }).strict(), z.object({ title, xlsxBase64 }).strict()]),
+      CSV_BODY_LIMIT,
+    );
+    const row =
+      "csv" in input
+        ? await createFromCsv(deps, me.workspaceId, input.title, input.csv, me$(me))
+        : await createFromXlsx(
+            deps,
+            me.workspaceId,
+            input.title,
+            decodeXlsxBase64(input.xlsxBase64),
+            me$(me),
+          );
     return c.json(await toBase(deps.db, row, me), 201);
   });
 
@@ -447,8 +491,15 @@ export function registerBases(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await database(c, me);
     const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
-    const input = await readBody(c, z.object({ csv }).strict(), CSV_BODY_LIMIT);
-    const r = await importCsv(deps, table, input.csv, me$(me));
+    const input = await readBody(
+      c,
+      z.union([z.object({ csv }).strict(), z.object({ xlsxBase64 }).strict()]),
+      CSV_BODY_LIMIT,
+    );
+    const r =
+      "csv" in input
+        ? await importCsv(deps, table, input.csv, me$(me))
+        : await importXlsx(deps, table, decodeXlsxBase64(input.xlsxBase64), me$(me));
     return c.json({
       created: r.created,
       skipped: r.skipped,
@@ -462,10 +513,45 @@ export function registerBases(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await database(c, me);
     const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
-    const { viewId } = await readBody(c, z.object({ viewId: id.optional() }).strict());
+    const { viewId, format } = await readBody(
+      c,
+      z.object({ viewId: id.optional(), format: z.enum(["csv", "xlsx"]).optional() }).strict(),
+    );
     const view = viewId ? await viewIn(deps.db, row, viewId) : null;
     if (view && view.tableId !== table.id)
       throw new HttpError(400, "base.view_table", "This view shows another table");
+    if (format === "xlsx") {
+      const out = await exportXlsx(deps, table, view, me$(me));
+      return c.json({
+        fileName: out.fileName,
+        csv: "",
+        xlsxBase64: Buffer.from(out.bytes).toString("base64"),
+        mimeType: out.mimeType,
+      });
+    }
     return c.json(await exportCsv(deps, table, view, me$(me)));
+  });
+
+  app.get(`${B}/:baseId/tables/:tableId/export.xlsx`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await database(c, me);
+    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const { viewId } = readQuery(c, z.object({ viewId: id.optional() }));
+    const view = viewId ? await viewIn(deps.db, row, viewId) : null;
+    if (view && view.tableId !== table.id)
+      throw new HttpError(400, "base.view_table", "This view shows another table");
+    const out = await exportXlsx(deps, table, view, me$(me));
+    const bodyBytes = new Uint8Array(out.bytes.byteLength);
+    bodyBytes.set(out.bytes);
+    return new Response(bodyBytes, {
+      status: 200,
+      headers: {
+        "Content-Type": out.mimeType,
+        "Content-Disposition": attachmentHeader(out.fileName),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
   });
 }
