@@ -17,4 +17,20 @@ describe("code-mode redaction", () => {
     expect(redactedJson).toContain("[redacted]");
     expect(JSON.parse(redactedJson)).toEqual({ leaked: "prefix [redacted] suffix" });
   });
+
+  test("redacts individual non-empty lines of a multiline configured value", () => {
+    const lineOne = ["SYNTH", "MULTI", "LINE", "ONE"].join("-");
+    const lineTwo = `at helper (script.js:1:1) ${["SYNTH", "MULTI", "LINE", "TWO"].join("-")}`;
+    const multiline = `${lineOne}\n  ${lineTwo}  `;
+    const redact = createRedactor([multiline]);
+
+    const isolatedLineTwo = redact(`    ${lineTwo}`);
+    expect(isolatedLineTwo).toContain("[redacted]");
+    for (const frag of ["SYNTH", "MULTI", "LINE", "ONE", "TWO"]) {
+      expect(isolatedLineTwo).not.toContain(frag);
+    }
+
+    const isolatedLineOne = redact(`prefix ${lineOne} suffix`);
+    expect(isolatedLineOne).toBe("prefix [redacted] suffix");
+  });
 });

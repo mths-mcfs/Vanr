@@ -132,6 +132,55 @@ export async function loadLinked(
 }
 
 /**
+ * Detects whether any rollup on `table` targets a computed property (`formula` or `rollup`) on a
+ * linked table whose persisted calculations are pending (`calcDoneVersion < calcVersion`, or stale
+ * volatile `calcDay`). Returns a concise reason when stale, or `null` when fresh (including when
+ * rollups only target plain stored fields).
+ */
+export async function staleLinkedRollupReason(
+  db: Q,
+  table: TableRow,
+  todayDay: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const rollupRels: { tableId: string; targetPropId: string }[] = [];
+  for (const def of table.defs) {
+    if (def.type !== "rollup" || !def.rollup) continue;
+    const rel = table.defs.find((d) => d.id === def.rollup?.relationPropId);
+    if (rel?.type !== "relation" || !rel.relation) continue;
+    rollupRels.push({ tableId: rel.relation.tableId, targetPropId: def.rollup.targetPropId });
+  }
+  if (!rollupRels.length) return null;
+  throwIfAborted(signal);
+  const tableIds = [...new Set(rollupRels.map((r) => r.tableId))];
+  const linked = await db
+    .select({
+      id: dbTables.id,
+      name: dbTables.name,
+      defs: dbTables.defs,
+      calcVersion: dbTables.calcVersion,
+      calcDoneVersion: dbTables.calcDoneVersion,
+      calcDay: dbTables.calcDay,
+    })
+    .from(dbTables)
+    .where(and(eq(dbTables.workspaceId, table.workspaceId), inArray(dbTables.id, tableIds)));
+  const byId = new Map(linked.map((t) => [t.id, t]));
+  const staleTables = new Set<string>();
+  for (const r of rollupRels) {
+    const lt = byId.get(r.tableId);
+    if (!lt) continue;
+    const target = lt.defs.find((d) => d.id === r.targetPropId);
+    if (!target || (target.type !== "formula" && target.type !== "rollup")) continue;
+    const pending = lt.calcDoneVersion < lt.calcVersion;
+    const volatileStale =
+      !pending && target.type === "formula" && planFormulas(lt.defs).volatile && lt.calcDay !== todayDay;
+    if (pending || volatileStale) staleTables.add(lt.name || lt.id);
+  }
+  if (!staleTables.size) return null;
+  return `linked table calculations pending (${[...staleTables].join(", ")})`;
+}
+
+/**
  * The new ids of a relation (the ones the row didn't have yet) have to be rows of the linked source, in the
  * same workspace. The ones already there pass: the linked row may have been deleted since, and the
  * calculation ignores it.

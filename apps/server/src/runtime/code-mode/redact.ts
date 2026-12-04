@@ -36,8 +36,8 @@ const SECRET_PATTERNS: readonly { pattern: RegExp; replacement: string }[] = [
   },
 ];
 
-/** The forms a secret travels in (plain, JSON-escaped, base64, base64url, percent-encoded, form-encoded). */
-function secretForms(secret: string): string[] {
+/** The forms one value travels in (plain, JSON-escaped, base64, base64url, percent-encoded, form-encoded). */
+function singleSecretForms(secret: string): string[] {
   const encoded = encodeURIComponent(secret);
   return [
     secret,
@@ -49,6 +49,26 @@ function secretForms(secret: string): string[] {
     encoded.replace(/%20/g, "+"),
     new URLSearchParams([["k", secret]]).toString().slice("k=".length),
   ];
+}
+
+/**
+ * All forms a secret travels in, including per-line forms for multiline secrets so line-filtering
+ * steps (such as stack frame filtering) cannot isolate an unmasked line.
+ */
+function secretForms(secret: string): string[] {
+  const forms = singleSecretForms(secret);
+  if (/[\r\n]/.test(secret)) {
+    const seenLines = new Set<string>();
+    for (const rawLine of secret.split(/\r\n|\r|\n/)) {
+      for (const candidate of [rawLine, rawLine.trim()]) {
+        if (candidate.length >= MIN_SECRET_LEN && !seenLines.has(candidate)) {
+          seenLines.add(candidate);
+          forms.push(...singleSecretForms(candidate));
+        }
+      }
+    }
+  }
+  return forms;
 }
 
 function formPattern(form: string): RegExp {

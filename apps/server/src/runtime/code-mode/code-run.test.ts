@@ -1328,14 +1328,14 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const abortedQuery = new AbortController();
       abortedQuery.abort();
-      expect(() =>
+      await expect(
         queryRowsInMemory(
           freshTable,
           manyRows,
           { limit: 10 },
           { now: nowMs, me: { type: "agent", id: lia.id }, signal: abortedQuery.signal },
         ),
-      ).toThrow(/stopped/);
+      ).rejects.toMatchObject({ name: "AbortError" });
 
       // Mid-call abort before recomputation via runToolNoWait returns cancelled cleanly.
       const midAbort = new AbortController();
@@ -1460,6 +1460,366 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const stale = parseResultJson(staleOut.content) as { asc: string; desc: string };
       expect(extractNames(stale.asc)).toEqual(freshAsc);
       expect(extractNames(stale.desc)).toEqual(freshDesc);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 #2: enforces pureRead recomputation row cap directly on SELECT even if a concurrent insert happens after count()",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "ConcurrentCapRace");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const base = await bApi.create(workspaceId, { title: "RaceCapTable" });
+      const initialTable = base.tables[0];
+      if (!initialTable) throw new Error("RaceCapTable missing");
+      const table = await bApi.saveSchema(workspaceId, base.id, initialTable.id, {
+        parentVersion: initialTable.schemaVersion,
+        defs: [
+          ...initialTable.defs,
+          { id: "p_today", name: "Today", type: "formula", formula: { expression: "today()" } },
+        ],
+      });
+      const r1 = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "First Row" },
+      });
+
+      // Poison table as stale volatile so pureRead enters the recomputation path.
+      await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_today: { start: "2020-01-01" } } })
+        .where(eq(dbRows.id, r1.id));
+
+      // Proxy db.select so immediately after `count()` returns 1 (<= cap of 1), a concurrent row is inserted
+      // before the recomputation SELECT runs. The `.limit(cap + 1)` guard must catch it and fall back to SQL stale.
+      let injectedConcurrentRow = false;
+      const realDb = server.deps.db;
+      const racingDb = new Proxy(realDb, {
+        get(target, prop, receiver) {
+          if (prop !== "select") return Reflect.get(target, prop, receiver);
+          return (...args: unknown[]) => {
+            const builder = (target.select as (...a: unknown[]) => unknown)(...args);
+            const firstArg = args[0] as Record<string, unknown> | undefined;
+            if (!injectedConcurrentRow && firstArg && "n" in firstArg && Object.keys(firstArg).length === 1) {
+              return new Proxy(builder as object, {
+                get(bTarget, bProp, bRecv) {
+                  if (bProp !== "from") return Reflect.get(bTarget, bProp, bRecv);
+                  return (...fromArgs: unknown[]) => {
+                    const q = (bTarget as { from: (...a: unknown[]) => unknown }).from(...fromArgs);
+                    return new Proxy(q as object, {
+                      get(qTarget, qProp, qRecv) {
+                        if (qProp !== "where") return Reflect.get(qTarget, qProp, qRecv);
+                        return (...whereArgs: unknown[]) => {
+                          const exec = (qTarget as { where: (...a: unknown[]) => Promise<unknown> }).where(
+                            ...whereArgs,
+                          );
+                          return exec.then(async (rows) => {
+                            if (!injectedConcurrentRow && fromArgs[0] === dbRows) {
+                              injectedConcurrentRow = true;
+                              const at = server.deps.now();
+                              await realDb.insert(dbRows).values({
+                                id: newId("dbr"),
+                                workspaceId,
+                                tableId: table.id,
+                                position: "z999",
+                                props: { [table.titlePropId]: "Concurrent Row" },
+                                computed: { p_today: { start: "2020-01-01" } },
+                                version: 1,
+                                calcVersion: 1,
+                                createdBy: { type: "person", id: ana.user.id },
+                                editedBy: { type: "person", id: ana.user.id },
+                                createdAt: at,
+                                editedAt: at,
+                              });
+                            }
+                            return rows;
+                          });
+                        };
+                      },
+                    });
+                  };
+                },
+              });
+            }
+            return builder;
+          };
+        },
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+      const out = await run.call(
+        CODE_RUN_TOOL,
+        {
+          code: `
+            const res = await call("query_base", { base: "RaceCapTable", limit: 5 });
+            return { ok: res.ok, text: res.text };
+          `,
+        },
+        { deps: { ...server.deps, db: racingDb }, pureReadRecomputeMaxRows: 1 },
+      );
+
+      expect(injectedConcurrentRow).toBe(true);
+      expect(out.isError).toBe(false);
+      const parsed = parseResultJson(out.content) as { ok: boolean; text: string };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.text).toContain('freshness: "stale"');
+      expect(parsed.text).toContain("exceeded pure-read cap of 1 rows");
+      expect(parsed.text).toContain("2020-01-01");
+
+      // Zero DB writes to table calcDay.
+      const [afterTable] = await realDb.select().from(dbTables).where(eq(dbTables.id, table.id));
+      expect(afterTable?.calcDay).toBe("2020-01-01");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 #3: live timer-driven AbortSignal stops computeRowsInMemory and queryRowsInMemory before the final batch",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId } = await seedWorkspace(server, ana, "LiveTimerAbort");
+      const bApi = basesApi(ana.browser);
+
+      const base = await bApi.create(workspaceId, { title: "TimerAbortTable" });
+      const initialTable = base.tables[0];
+      if (!initialTable) throw new Error("TimerAbortTable missing");
+      const table = await bApi.saveSchema(workspaceId, base.id, initialTable.id, {
+        parentVersion: initialTable.schemaVersion,
+        defs: [
+          ...initialTable.defs,
+          { id: "p_cb", name: "Created by", type: "creator" },
+          {
+            id: "p_who",
+            name: "AuthorName",
+            type: "formula",
+            formula: { expression: 'name(prop("Created by"))' },
+          },
+        ],
+      });
+      const seedRow = await bApi.createRow(workspaceId, base.id, table.id, {
+        props: { [table.titlePropId]: "Seed" },
+      });
+      const [tableRow] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
+      const [baseRow] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, seedRow.id));
+      if (!tableRow || !baseRow) throw new Error("table/row missing");
+
+      const realNames = await namesOf(server.deps.db, workspaceId);
+      const nowMs = server.deps.now().getTime();
+      const rows = Array.from({ length: 120 }, (_, i) => ({
+        ...baseRow,
+        id: `dbr_timer_${i}`,
+        position: String(i).padStart(4, "0"),
+      }));
+
+      // 1. Live timer armed DURING batch 1 of computeRowsInMemory (NOT pre-aborted!) fires on the batch yield.
+      const computeAbort = new AbortController();
+      let evaluatedCount = 0;
+      const countingNames: typeof realNames = (actor) => {
+        evaluatedCount++;
+        if (evaluatedCount === 1) {
+          setTimeout(() => computeAbort.abort(), 0);
+        }
+        return realNames(actor);
+      };
+      await expect(
+        computeRowsInMemory(server.deps.db, tableRow, rows, {
+          now: nowMs,
+          names: countingNames,
+          signal: computeAbort.signal,
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(evaluatedCount).toBeGreaterThan(0);
+      expect(evaluatedCount).toBeLessThan(120);
+
+      // 2. Live timer armed right before queryRowsInMemory stops filtering before touching the final batch.
+      const queryAbort = new AbortController();
+      let touchedFinalBatch = false;
+      const probedRows = rows.map((r, i) =>
+        i === 110
+          ? new Proxy(r, {
+              get(target, prop, receiver) {
+                if (prop === "props") touchedFinalBatch = true;
+                return Reflect.get(target, prop, receiver);
+              },
+            })
+          : r,
+      );
+      setTimeout(() => queryAbort.abort(), 0);
+      await expect(
+        queryRowsInMemory(
+          tableRow,
+          probedRows,
+          { limit: 10 },
+          { now: nowMs, me: { type: "person", id: ana.user.id }, signal: queryAbort.signal },
+        ),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(touchedFinalBatch).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 #4: detects pending linked-table formula inputs feeding rollups as freshness: stale without false positives when fresh",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "LinkedRollupFreshness");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      // Linked table `Tasks` with plain `Hours` and formula `Weighted = Hours * 2`.
+      const tasksBase = await bApi.create(workspaceId, { title: "Tasks" });
+      const tasksInitial = tasksBase.tables[0];
+      if (!tasksInitial) throw new Error("Tasks table missing");
+      const tasksTable = await bApi.saveSchema(workspaceId, tasksBase.id, tasksInitial.id, {
+        parentVersion: tasksInitial.schemaVersion,
+        defs: [
+          ...tasksInitial.defs,
+          { id: "p_hours", name: "Hours", type: "number" },
+          {
+            id: "p_weighted",
+            name: "Weighted",
+            type: "formula",
+            formula: { expression: 'prop("Hours") * 2' },
+          },
+        ],
+      });
+      const t1 = await bApi.createRow(workspaceId, tasksBase.id, tasksTable.id, {
+        props: { [tasksTable.titlePropId]: "Task 1", p_hours: 1 },
+      });
+      const t2 = await bApi.createRow(workspaceId, tasksBase.id, tasksTable.id, {
+        props: { [tasksTable.titlePropId]: "Task 2", p_hours: 2 },
+      });
+
+      // Primary table `Projects` rolling up linked formula `Weighted` (real sum = 2 + 4 = 6).
+      const projectsBase = await bApi.create(workspaceId, { title: "Projects" });
+      const projectsInitial = projectsBase.tables[0];
+      if (!projectsInitial) throw new Error("Projects table missing");
+      const projectsTable = await bApi.saveSchema(workspaceId, projectsBase.id, projectsInitial.id, {
+        parentVersion: projectsInitial.schemaVersion,
+        defs: [
+          ...projectsInitial.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: tasksTable.id } },
+          {
+            id: "p_wsum",
+            name: "WeightedTotal",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_weighted", fn: "sum" },
+          },
+        ],
+      });
+      const proj = await bApi.createRow(workspaceId, projectsBase.id, projectsTable.id, {
+        props: { [projectsTable.titlePropId]: "Alpha", p_tasks: [t1.id, t2.id] },
+      });
+
+      // Control table `PlainRollup` rolling up ONLY plain stored `Hours` (never reads `Tasks.computed`).
+      const plainBase = await bApi.create(workspaceId, { title: "PlainRollup" });
+      const plainInitial = plainBase.tables[0];
+      if (!plainInitial) throw new Error("PlainRollup table missing");
+      const plainTable = await bApi.saveSchema(workspaceId, plainBase.id, plainInitial.id, {
+        parentVersion: plainInitial.schemaVersion,
+        defs: [
+          ...plainInitial.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: tasksTable.id } },
+          {
+            id: "p_hsum",
+            name: "HoursTotal",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_hours", fn: "sum" },
+          },
+        ],
+      });
+      await bApi.createRow(workspaceId, plainBase.id, plainTable.id, {
+        props: { [plainTable.titlePropId]: "Beta", p_tasks: [t1.id, t2.id] },
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // (b) Linked table is fresh (`calcDoneVersion === calcVersion`) -> exact value 6 and NO `freshness: "stale"`.
+      const freshOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const res = await call("query_base", { base: "Projects" });
+          return { ok: res.ok, text: res.text };
+        `,
+      });
+      expect(freshOut.isError).toBe(false);
+      const freshParsed = parseResultJson(freshOut.content) as { ok: boolean; text: string };
+      expect(freshParsed.ok).toBe(true);
+      expect(freshParsed.text).toContain('"WeightedTotal":"6"');
+      expect(freshParsed.text).not.toContain('freshness: "stale"');
+
+      // (a) Linked table `Tasks` has pending calculations (`calcDoneVersion < calcVersion`) with stale persisted
+      // `computed.p_weighted = 99` on t1 (cached sum = 99 + 4 = 103 vs current inputs 6).
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 10, calcDoneVersion: 9 })
+        .where(eq(dbTables.id, tasksTable.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_weighted: 99 } })
+        .where(eq(dbRows.id, t1.id));
+
+      // Case a1: Projects is served by SQL path (`calcDoneVersion === calcVersion`), still reports stale due to Tasks.
+      const sqlStaleOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const res = await call("query_base", { base: "Projects" });
+          return { ok: res.ok, text: res.text };
+        `,
+      });
+      expect(sqlStaleOut.isError).toBe(false);
+      const sqlStaleParsed = parseResultJson(sqlStaleOut.content) as { ok: boolean; text: string };
+      expect(sqlStaleParsed.ok).toBe(true);
+      expect(sqlStaleParsed.text).toContain('freshness: "stale"');
+      expect(sqlStaleParsed.text).toContain("linked table calculations pending");
+
+      // Case a2: Projects ALSO pending -> recomputes in memory using Tasks' stale cached computed (103) AND reports stale.
+      await server.deps.db
+        .update(dbTables)
+        .set({ calcVersion: 10, calcDoneVersion: 9 })
+        .where(eq(dbTables.id, projectsTable.id));
+      await server.deps.db
+        .update(dbRows)
+        .set({ computed: { p_wsum: 0 } })
+        .where(eq(dbRows.id, proj.id));
+
+      const memStaleOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const res = await call("query_base", { base: "Projects" });
+          return { ok: res.ok, text: res.text };
+        `,
+      });
+      expect(memStaleOut.isError).toBe(false);
+      const memStaleParsed = parseResultJson(memStaleOut.content) as { ok: boolean; text: string };
+      expect(memStaleParsed.ok).toBe(true);
+      expect(memStaleParsed.text).toContain('"WeightedTotal":"103"');
+      expect(memStaleParsed.text).toContain('freshness: "stale"');
+      expect(memStaleParsed.text).toContain("linked table calculations pending");
+
+      // No false positive on `PlainRollup` (its rollup only targets plain stored `Hours`, not `Weighted`).
+      const plainOut = await run.call(CODE_RUN_TOOL, {
+        code: `
+          const res = await call("query_base", { base: "PlainRollup" });
+          return { ok: res.ok, text: res.text };
+        `,
+      });
+      expect(plainOut.isError).toBe(false);
+      const plainParsed = parseResultJson(plainOut.content) as { ok: boolean; text: string };
+      expect(plainParsed.ok).toBe(true);
+      expect(plainParsed.text).toContain('"HoursTotal":"3"');
+      expect(plainParsed.text).not.toContain('freshness: "stale"');
+
+      // Zero DB writes to either Tasks or Projects.
+      const [afterTasks] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, tasksTable.id));
+      const [afterProjects] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, projectsTable.id));
+      const [afterProjRow] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, proj.id));
+      expect(afterTasks?.calcDoneVersion).toBe(9);
+      expect(afterProjects?.calcDoneVersion).toBe(9);
+      expect(afterProjRow?.computed).toEqual({ p_wsum: 0 });
     },
     SERVER_TEST_MS,
   );

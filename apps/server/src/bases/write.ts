@@ -514,6 +514,11 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw err;
 }
 
+/** Yields to the macrotask queue so deadline/abort timers can fire between recomputation batches. */
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 /** A row's rollups and formulas, with the linked rows already loaded (`loadLinked`): the linked values first. */
 function computeRow(
   table: TableRow,
@@ -555,7 +560,12 @@ export async function computeRowsInMemory<R extends CalcRow & { computed: Record
   const plan = planFormulas(table.defs);
   const out: R[] = [];
   for (let i = 0; i < rows.length; i++) {
-    if (i % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
+      await yieldMacrotask();
+      throwIfAborted(ctx.signal);
+    } else if (i === 0) {
+      throwIfAborted(ctx.signal);
+    }
     const row = rows[i] as R;
     out.push({
       ...row,

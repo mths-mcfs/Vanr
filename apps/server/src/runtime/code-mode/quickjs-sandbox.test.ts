@@ -620,4 +620,36 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
       expect(wireErrFail.error.message).not.toContain(part);
     }
   });
+
+  test("R2 #1: masks isolated line of a multiline configured value after trimStack filters non-script lines", async () => {
+    const lineOneParts = ["SYNTH", "STACK", "LINE", "ALPHA"];
+    const lineTwoParts = ["SYNTH", "STACK", "LINE", "BETA"];
+    const lineOne = lineOneParts.join("-");
+    const lineTwo = `at leaked (script.js:1:1) ${lineTwoParts.join("-")}`;
+    const multiline = `${lineOne}\n${lineTwo}`;
+    const redact = createRedactor([multiline]);
+    const sandbox = new QuickJsSandbox();
+
+    const outcome = await sandbox.run(
+      `
+        const err = new Error("boom");
+        err.stack = ${JSON.stringify(multiline)};
+        throw err;
+      `,
+      {
+        timeoutMs: 10_000,
+        signal: new AbortController().signal,
+        redact,
+        onCall: async () => ({ ok: true, value: null }),
+        onLog: () => {},
+      },
+    );
+    const failed = failOutcome(outcome);
+    expect(failed.kind).toBe("error");
+    expect(failed.error.stack).toContain("[redacted]");
+    const blob = [failed.error.name, failed.error.message, failed.error.stack ?? ""].join("\n");
+    for (const frag of [...lineOneParts, ...lineTwoParts]) {
+      expect(blob).not.toContain(frag);
+    }
+  });
 });

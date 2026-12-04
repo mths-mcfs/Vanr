@@ -490,6 +490,11 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw err;
 }
 
+/** Yields to the macrotask queue so deadline/abort timers can fire between filtering/sorting batches. */
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 function toRowView(row: InMemoryRow): RowView {
   return {
     props: row.props,
@@ -586,12 +591,12 @@ function compareSortKeys(a: SortKey, b: SortKey, dir: "asc" | "desc"): number {
  * formulas are recomputed in memory without mutating persisted `db_tables`/`db_rows`).
  * Applies the exact same filter oracle (`rowMatches`), sort semantics, total count, and cursor pagination.
  */
-export function queryRowsInMemory<R extends InMemoryRow>(
+export async function queryRowsInMemory<R extends InMemoryRow>(
   table: TableRow,
   rows: readonly R[],
   q: Omit<RowQuery, "groupBy">,
   ctx: QueryCtx & { signal?: AbortSignal },
-): InMemoryRowPage<R> {
+): Promise<InMemoryRowPage<R>> {
   throwIfAborted(ctx.signal);
   const defs = table.defs;
   validateFilter(q.filter, defs);
@@ -605,7 +610,12 @@ export function queryRowsInMemory<R extends InMemoryRow>(
   const searchFolded = q.search?.trim() ? foldCase(q.search.trim()) : null;
   const matched: { row: R; view: RowView }[] = [];
   for (let i = 0; i < rows.length; i++) {
-    if (i % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
+      await yieldMacrotask();
+      throwIfAborted(ctx.signal);
+    } else if (i === 0) {
+      throwIfAborted(ctx.signal);
+    }
     const row = rows[i] as R;
     if (searchFolded !== null) {
       const title = row.props[table.titlePropId];
@@ -623,7 +633,12 @@ export function queryRowsInMemory<R extends InMemoryRow>(
   }));
   const keyed: { row: R; keys: SortKey[][] }[] = [];
   for (let i = 0; i < matched.length; i++) {
-    if (i % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
+      await yieldMacrotask();
+      throwIfAborted(ctx.signal);
+    } else if (i === 0) {
+      throwIfAborted(ctx.signal);
+    }
     const item = matched[i] as { row: R; view: RowView };
     keyed.push({
       row: item.row,

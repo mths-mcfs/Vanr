@@ -20,6 +20,7 @@ import {
   rowCounts,
   type TableRow,
 } from "../bases/core";
+import { staleLinkedRollupReason } from "../bases/links";
 import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
 import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
@@ -294,6 +295,8 @@ const queryBase = define({
               );
             }
             // Select only columns needed for formulas/rollups/filter/sort/display — never pull heavy `body`.
+            // Enforce the cap directly on SELECT (`maxRecomputeRows + 1`) so concurrent inserts after `count()`
+            // cannot push in-memory recomputation past the cap.
             const allRows = await ctx.deps.db
               .select({
                 id: dbRows.id,
@@ -310,15 +313,25 @@ const queryBase = define({
                 editedAt: dbRows.editedAt,
               })
               .from(dbRows)
-              .where(eq(dbRows.tableId, table.id));
+              .where(eq(dbRows.tableId, table.id))
+              .limit(maxRecomputeRows + 1);
             throwIfAborted(ctx.signal);
+            if (allRows.length > maxRecomputeRows) {
+              skippedStaleReason = `recomputation skipped (exceeded pure-read cap of ${maxRecomputeRows} rows)`;
+              return queryRows(
+                ctx.deps.db,
+                table,
+                { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+                { now: nowDate.getTime(), me: self(ctx) },
+              );
+            }
             const freshRows = await computeRowsInMemory(ctx.deps.db, table, allRows, {
               now: nowDate.getTime(),
               names,
               signal: ctx.signal,
             });
             throwIfAborted(ctx.signal);
-            return queryRowsInMemory(
+            return await queryRowsInMemory(
               table,
               freshRows,
               { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
@@ -332,9 +345,13 @@ const queryBase = define({
             { now: nowDate.getTime(), me: self(ctx) },
           ),
     );
+    const linkedStaleReason = ctx.pureRead
+      ? await staleLinkedRollupReason(ctx.deps.db, table, todayDay, ctx.signal)
+      : null;
     const linked = await linkedTitles(ctx.deps.db, table, page.rows);
-    const freshness = skippedStaleReason
-      ? ` [freshness: "stale"; ${skippedStaleReason}]`
+    const staleReasons = [skippedStaleReason, linkedStaleReason].filter((r): r is string => Boolean(r));
+    const freshness = staleReasons.length
+      ? ` [freshness: "stale"; ${staleReasons.join("; ")}]`
       : ctx.pureRead && volatileStale
         ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${table.calcDay ?? "unknown"}]`
         : "";
