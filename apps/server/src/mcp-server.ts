@@ -585,8 +585,8 @@ function createVanrMcpServer(granted: readonly McpScope[]) {
         list: async () => {
           const { deps, me, scopes } = requireCtx();
           if (!scopes.includes("wiki")) return [];
-          const pages = await allPages(deps.db, viewerOf(me));
-          return pages.slice(0, MAX_LIST_RESOURCES).map((p) => {
+          const pages = await allPages(deps.db, viewerOf(me), { limit: MAX_LIST_RESOURCES });
+          return pages.map((p) => {
             const excerpt = excerptOf(p.body);
             return {
               uri: `vanr://wiki/${encodeURIComponent(p.slug)}`,

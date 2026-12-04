@@ -306,7 +306,7 @@ END:VCALENDAR</cal:calendar-data>
           const body =
             which === "one" && multiHomeOneOverride !== null
               ? multiHomeOneOverride
-              : `<d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+              : `<d:response><d:href>/dav/multi-home/${which}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dav/multi-home/${which}/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${body}</d:multistatus>`,
             { status: 207, headers: { "content-type": "application/xml" } },
@@ -373,6 +373,27 @@ END:VCALENDAR</cal:calendar-data>
                 ? homeRow("/dav/nested-trap/")
                 : `${colRow("/dav/nested-trap/")}${colRow(`${trapUrl}/evil-sub/`)}`,
             );
+          if (u.pathname === "/dav/pct/") return ms(homeRow("/dav/jo%c3%a3o/"));
+          if (/^\/dav\/jo%c3%a3o\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/jo%C3%A3o/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-tilde/") return ms(homeRow("/dav/%7Ealice/"));
+          if (/^\/dav\/(%7e|~)alice\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/~alice/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-alpha/") return ms(homeRow("/dav/%61lice/"));
+          if (/^\/dav\/(%61|a)lice\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/alice/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-slash-ok/") return ms(homeRow("/dav/team%2Fops/"));
+          if (/^\/dav\/team%2fops\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/team%2fops/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+          if (u.pathname === "/dav/pct-slash-bad/") return ms(homeRow("/dav/team%2Fbad/"));
+          if (/^\/dav\/team%2fbad\/$/i.test(u.pathname))
+            return ms(`${colRow("/dav/team/bad/")}${colRow("/dav/jo%C3%A3o/cal/", "<c:calendar/>")}`);
+        }
+        if (/^\/dav\/jo%c3%a3o\/cal\/$/i.test(u.pathname) && req.method === "REPORT") {
+          return new Response(
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/jo%C3%A3o/cal/e.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:pct-1\r\nDTSTART:20261105T120000Z\r\nDTEND:20261105T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+            { status: 207, headers: { "content-type": "application/xml" } },
+          );
         }
         if (u.pathname === "/dav/nested/team/cal/" && req.method === "REPORT") {
           return new Response(
@@ -400,6 +421,14 @@ END:VCALENDAR</cal:calendar-data>
               { status: 207, headers: { "content-type": "application/xml" } },
             );
           }
+          const selfItem = `
+  <d:response>
+    <d:href>${u.pathname}</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`;
           const items = Array.from(
             { length: total },
             (_, i) => `
@@ -426,7 +455,7 @@ END:VCALENDAR</cal:calendar-data>
     </d:propstat>
   </d:response>`;
           return new Response(
-            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${items}${vtodoExtra}</d:multistatus>`,
+            `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${selfItem}${items}${vtodoExtra}</d:multistatus>`,
             { status: 207, headers: { "content-type": "application/xml" } },
           );
         }
@@ -1302,6 +1331,59 @@ END:VCALENDAR</c:calendar-data>
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
 
+    // With `allowPrivateNetworks = true`, a hostname pinned to a private IP in `res.url` is accepted,
+    // while an IP-literal URL whose response URL switches to a different IP is still rejected.
+    const privatePinnedDeps = {
+      config: { integrations: { allowPrivateNetworks: true, allowPlaintext: true } },
+      fetchExternal: Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const target = new URL(input instanceof Request ? input.url : String(input));
+          const pinnedUrl = new URL(target.toString());
+          pinnedUrl.hostname = "10.0.0.42";
+          return rawFetch(pinnedUrl.toString(), init);
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch,
+    } as unknown as AppDeps;
+    expect(
+      await fetchCalDavBusy(
+        privatePinnedDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "http://cal.internal.test/dav/work/",
+          username: "alice",
+          password: "s3cr3t-pass!",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 15_000,
+          busyMax: 2000,
+        },
+      ),
+    ).toEqual([{ start: new Date("2026-11-03T14:00:00.000Z"), end: new Date("2026-11-03T15:00:00.000Z") }]);
+    await expect(
+      fetchCalDavBusy(
+        privatePinnedDeps,
+        {
+          v: 1,
+          kind: "caldav",
+          url: "http://10.0.0.10/dav/work/",
+          username: "alice",
+          password: "s3cr3t-pass!",
+        },
+        {
+          range: { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-11-10T00:00:00Z") },
+          timezone: "UTC",
+          maxBytes: 2_000_000,
+          timeoutMs: 15_000,
+          busyMax: 2000,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
+
     // S6: Delayed DNS resolution past the sync deadline aborts before dialing raw fetch.
     let dialed = 0;
     const slowDnsFetch = guardedFetch(
@@ -1404,6 +1486,8 @@ END:VCALENDAR</c:calendar-data>
     const selfColPs = `<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`;
     try {
       for (const badHome of [
+        "",
+        `<d:response><d:href>/dav/multi-home/one/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}</d:response><d:response/>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}</d:response><d:response xml:lang="en"/>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat xml:lang="en"/></d:response>`,
@@ -1465,5 +1549,19 @@ END:VCALENDAR</c:calendar-data>
       busyCount: 0,
     });
     expect(trapRequests).toEqual([]);
+
+    // RFC 3986 §6.2.2.1 & §6.2.2.2: percent-escape hex case and unreserved chars normalize to match self-rows,
+    // while reserved `%2F` is uppercased without being decoded to `/`.
+    const pctExpected = [
+      { start: new Date("2026-11-05T12:00:00.000Z"), end: new Date("2026-11-05T13:00:00.000Z") },
+    ];
+    expect(await fetchDav("/dav/pct/")).toEqual(pctExpected);
+    expect(await fetchDav("/dav/pct-tilde/")).toEqual(pctExpected);
+    expect(await fetchDav("/dav/pct-alpha/")).toEqual(pctExpected);
+    expect(await fetchDav("/dav/pct-slash-ok/")).toEqual(pctExpected);
+    await expect(fetchDav("/dav/pct-slash-bad/")).rejects.toMatchObject({
+      status: 502,
+      code: "calendar.outside_incomplete",
+    });
   });
 });

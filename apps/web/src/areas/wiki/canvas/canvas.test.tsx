@@ -601,4 +601,72 @@ describe("Drive attachment preview renders .canvas files with CanvasView", () =>
       expect(region.textContent).toContain("Unavailable file");
     });
   });
+
+  test("gates Drive title fallback when listWikiAttachments errors", async () => {
+    const server = newServer();
+    server.force("listWikiAttachments", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);
+    const canvasJson = JSON.stringify({
+      nodes: [{ id: "n_file", type: "file", file: "field-notes.txt", x: 40, y: 40, width: 220, height: 120 }],
+      edges: [],
+    });
+    server.files.files.push({
+      id: "fil_canvas_att_err",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "att-error.canvas",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: "wiki import",
+          content: {
+            kind: "file",
+            name: "att-error.canvas",
+            size: canvasJson.length,
+            contentType: "application/json",
+            detectedType: "text/plain",
+            text: canvasJson,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_canvas_att_err",
+      signedInAs: "usr_ana",
+      server,
+    });
+
+    const region = await screen.findByRole("region", { name: "Canvas preview: att-error.canvas" });
+    // Wait until listWikiAttachments has actually errored (after retries) AND listFiles has succeeded
+    // with `field-notes.txt`, so the assertion genuinely proves the Drive title fallback was gated.
+    await waitFor(() => {
+      const attQueries = app.runtime.queryClient
+        .getQueryCache()
+        .findAll({ predicate: (q) => q.queryKey.includes("listWikiAttachments") });
+      const fileQueries = app.runtime.queryClient
+        .getQueryCache()
+        .findAll({ predicate: (q) => q.queryKey.includes("listFiles") });
+      expect(attQueries.some((q) => q.state.status === "error")).toBe(true);
+      const filesData = fileQueries.find((q) => q.state.status === "success")?.state.data as
+        | DriveFile[]
+        | undefined;
+      expect(filesData?.some((f) => f.title === "field-notes.txt")).toBe(true);
+    });
+    await waitFor(() => {
+      expect(region.textContent).toContain("Unavailable file");
+      expect(region.textContent).not.toContain("field-notes.txt");
+    });
+  });
 });

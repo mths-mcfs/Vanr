@@ -1518,7 +1518,11 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
         deps.runtime.track(startRoutineRun(deps, row), "routine.version_fork");
       } else {
         const latest = await findLatestWorkflow(routineWorkflowId(id));
-        if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
+        if (
+          latest &&
+          latest.applicationVersion !== activeVersion &&
+          (latest.status === "PENDING" || latest.status === "ENQUEUED")
+        ) {
           await DBOS.cancelWorkflow(latest.workflowID).catch(() => {});
         }
       }

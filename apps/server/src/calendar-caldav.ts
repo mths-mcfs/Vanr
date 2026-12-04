@@ -271,12 +271,21 @@ function isOrdinaryCollection(resourcetype: unknown): boolean {
   );
 }
 
+function normalizePercentEncoding(value: string): string {
+  return value.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => {
+    const ch = String.fromCharCode(Number.parseInt(hex, 16));
+    return /^[A-Za-z0-9\-._~]$/.test(ch) ? ch : `%${hex.toUpperCase()}`;
+  });
+}
+
 function collectionKey(url: URL): string {
   const normalized = new URL(url.toString());
   normalized.hash = "";
   if (normalized.pathname.length > 1 && normalized.pathname.endsWith("/")) {
     normalized.pathname = normalized.pathname.slice(0, -1);
   }
+  normalized.pathname = normalizePercentEncoding(normalized.pathname);
+  normalized.search = normalizePercentEncoding(normalized.search);
   return normalized.toString();
 }
 
@@ -465,14 +474,16 @@ export async function fetchCalDavBusy(
             );
           }
         } else if (finalUrl.origin !== initialOrigin) {
-          // `guardedFetch` with `allowPrivateNetworks = false` pins hostnames to their resolved public IP
-          // (`pinned()` in integrations/net.ts), so `res.url` carries that IP with the exact same scheme,
-          // port, path, and query. Reject any other origin mismatch.
+          // A transport or egress guard (`guardedFetch` -> `pinned()` in integrations/net.ts) may rewrite
+          // a hostname request to its resolved IP while keeping the exact same scheme, port, path, and
+          // query. Allow only that pinned-IP rewrite (and only public IPs unless `allowPrivateNetworks` is
+          // enabled); reject any other origin mismatch or IP-to-different-IP switch.
+          const currentHost = current.hostname.replace(/^\[|\]$/g, "");
           const finalHost = finalUrl.hostname.replace(/^\[|\]$/g, "");
           const isPinnedIp =
-            !allowPrivateNetworks &&
+            isIP(currentHost) === 0 &&
             isIP(finalHost) !== 0 &&
-            !isPrivateAddress(finalHost) &&
+            (allowPrivateNetworks || !isPrivateAddress(finalHost)) &&
             finalUrl.protocol === current.protocol &&
             finalUrl.port === current.port &&
             finalUrl.pathname === current.pathname &&
@@ -580,7 +591,10 @@ export async function fetchCalDavBusy(
       const current = queue[head];
       if (!current) continue;
       const listRes = await davRequest(current.url, "PROPFIND", "1", CALENDARS_PROPFIND);
-      visitedCollections.add(collectionKey(listRes.url));
+      const currentKey = collectionKey(current.url);
+      const resolvedKey = collectionKey(listRes.url);
+      visitedCollections.add(resolvedKey);
+      let sawSelf = false;
       for (const r of parseMultiStatus(listRes.xml, opts.maxBytes)) {
         if (!r.ok) throw incomplete(`The calendar answered ${r.status ?? "error"}`);
         for (const ps of r.propstats) {
@@ -609,34 +623,30 @@ export async function fetchCalDavBusy(
             veventOk = false;
         }
         if (!sawResourceType) throw incomplete("Missing resourcetype in CalDAV home");
-        if (isCal) {
-          if (!veventOk) continue;
-          if (!r.href) throw incomplete("Missing href for discovered calendar");
-          const calUrl = resolveSameOriginUrl(
-            r.href,
-            listRes.url,
-            initialOrigin,
-            allowPrivateNetworks,
-            allowPlaintext,
-          );
-          const key = collectionKey(calUrl);
-          if (seenCalendars.has(key)) continue;
-          seenCalendars.add(key);
-          if (calendars.length >= MAX_DISCOVERED_CALENDARS)
-            throw new HttpError(422, "calendar.outside_too_complex", "Too many CalDAV calendars");
-          calendars.push(calUrl);
-          continue;
-        }
-        if (!isSubCol) continue;
-        if (!r.href) throw incomplete("Missing href for discovered collection");
-        const subUrl = resolveSameOriginUrl(
+        if (!r.href) throw incomplete("Missing href in CalDAV collection listing");
+        const rowUrl = resolveSameOriginUrl(
           r.href,
           listRes.url,
           initialOrigin,
           allowPrivateNetworks,
           allowPlaintext,
         );
-        enqueueCollection(subUrl, current.depth + 1);
+        const rowKey = collectionKey(rowUrl);
+        if (rowKey === currentKey || rowKey === resolvedKey) sawSelf = true;
+        if (isCal) {
+          if (!veventOk) continue;
+          if (seenCalendars.has(rowKey)) continue;
+          seenCalendars.add(rowKey);
+          if (calendars.length >= MAX_DISCOVERED_CALENDARS)
+            throw new HttpError(422, "calendar.outside_too_complex", "Too many CalDAV calendars");
+          calendars.push(rowUrl);
+          continue;
+        }
+        if (!isSubCol) continue;
+        enqueueCollection(rowUrl, current.depth + 1);
+      }
+      if (!sawSelf) {
+        throw incomplete("CalDAV collection listing did not account for the queried collection");
       }
     }
     return calendars;

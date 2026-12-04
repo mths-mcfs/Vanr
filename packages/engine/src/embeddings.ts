@@ -240,8 +240,10 @@ async function loopbackFetch(
   label: string,
 ): Promise<Response> {
   let current = assertLoopbackUrl(url, label);
-  const reqInit = { ...init, redirect: "manual", proxy: false } as RequestInit;
+  const initialOrigin = current.origin;
+  let headers = new Headers(init.headers);
   for (let hop = 0; hop <= MAX_LOCAL_REDIRECTS; hop++) {
+    const reqInit = { ...init, headers, redirect: "manual", proxy: false } as RequestInit;
     const res = await doFetch(current.toString(), reqInit);
     if (res.status < 300 || res.status >= 400) return res;
     await res.body?.cancel().catch(() => {});
@@ -253,10 +255,15 @@ async function loopbackFetch(
     } catch {
       throw new Error(`${label}: invalid redirect location`);
     }
-    current = assertLoopbackUrl(next, `${label} redirect`);
+    const nextLoopback = assertLoopbackUrl(next, `${label} redirect`);
     if (res.status !== 307 && res.status !== 308) {
       throw new Error(`${label}: redirect ${res.status} is not allowed`);
     }
+    if (nextLoopback.origin !== initialOrigin) {
+      headers = new Headers(headers);
+      headers.delete("authorization");
+    }
+    current = nextLoopback;
   }
   throw new Error(`${label}: too many redirects`);
 }
@@ -361,7 +368,10 @@ export function localEmbedder(opts: {
           },
           "local embedder",
         );
-        if (!res.ok) throw new Error(`local embedder ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          throw new Error(`local embedder: HTTP ${res.status}`);
+        }
         const part = parseLocalEmbed(await res.json(), slice.length, expectedDims);
         expectedDims = part.dims;
         vectors.push(...part.vectors);
@@ -451,7 +461,10 @@ export function localReranker(opts: {
         },
         "local reranker",
       );
-      if (!res.ok) throw new Error(`local reranker ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`local reranker: HTTP ${res.status}`);
+      }
       return parseRerank(await res.json(), documents.length);
     },
   };
