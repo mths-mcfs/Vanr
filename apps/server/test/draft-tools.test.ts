@@ -369,6 +369,7 @@ describe("runner tools in a private draft", () => {
       // A valid input for every allowed tool, so each one gets past its input check and runs its body.
       const inputs: Record<string, unknown> = {
         search: { query: "Carla", limit: 5 },
+        code_run: { code: "return 1;" },
         use_skill: { name: "exit-procedure", part: 1 },
         open_skill_file: { skill: "exit-procedure", path: "SKILL.md" },
         update_plan: { steps: [{ text: "Read the procedure", status: "done" }] },

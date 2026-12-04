@@ -4,11 +4,11 @@
 // the agent decides again, without overwriting.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, filterSchema, type Sort } from "@vanr/engine/bases/view";
-import { schema } from "@vanr/engine/db";
-import { resolveProp } from "@vanr/engine/formula/index";
+import { type Db, schema } from "@vanr/engine/db";
+import { planFormulas, resolveProp } from "@vanr/engine/formula/index";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { isStorable, type PropDef, parsePropText } from "@vanr/engine/props";
-import { and, desc, eq, ilike, inArray } from "drizzle-orm";
+import { and, count, desc, eq, ilike, inArray } from "drizzle-orm";
 import { z } from "zod";
 import {
   cellText,
@@ -16,12 +16,15 @@ import {
   databaseById,
   linkedTitles,
   namesOf,
+  normalizeRowProps,
   type RowRow,
   rowCounts,
   type TableRow,
+  type Tx,
 } from "../bases/core";
-import { queryRows } from "../bases/query";
-import { refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
+import { hasPendingLinkedDirty, type Linked, linkedRollupStatus, loadLinked } from "../bases/links";
+import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
+import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
@@ -45,8 +48,11 @@ async function domain<T>(work: Promise<T>): Promise<T> {
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 
 /** A database by its id or by its exact title (case does not matter). */
-async function findBase(ctx: ToolContext, ref: string): Promise<{ base: DatabaseRow; table: TableRow }> {
-  const { db } = ctx.deps;
+async function findBase(
+  ctx: ToolContext,
+  ref: string,
+  db: Db | Tx = ctx.deps.db,
+): Promise<{ base: DatabaseRow; table: TableRow }> {
   let base: DatabaseRow | undefined;
   if (ref.startsWith("dbs_")) base = await databaseById(db, ctx.workspaceId, ref).catch(() => undefined);
   if (!base) {
@@ -194,22 +200,54 @@ const readBaseSchema = define({
   },
 });
 
+/** Maximum row count for bounded in-memory pure-read Base recomputation before falling back to SQL. */
+export const PURE_READ_RECOMPUTE_MAX_ROWS = 2_000;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
+function titlesFromLinked(linked: Linked): Record<string, BaseLinkedRow> {
+  const out: Record<string, BaseLinkedRow> = {};
+  for (const [id, r] of linked.rows) {
+    const t = linked.tables.get(r.tableId);
+    if (!t) continue;
+    const raw = r.props[t.titlePropId];
+    out[id] = {
+      title: raw === null || raw === undefined ? "" : String(raw),
+      tableId: r.tableId,
+      databaseId: "",
+    };
+  }
+  return out;
+}
+
 function rowLine(
   table: TableRow,
-  row: RowRow,
+  row: InMemoryRow,
   names: Awaited<ReturnType<typeof namesOf>>,
   linked: Record<string, BaseLinkedRow> = {},
+  redact?: (text: string) => string,
 ) {
+  const mask = redact ?? ((s: string) => s);
   const values: Record<string, string> = {};
   for (const def of table.defs) {
     // a relation: the title and the id of each linked row (the id is what the agent writes back)
     const ids = def.type === "relation" ? row.props[def.id] : undefined;
-    const text = Array.isArray(ids)
+    const targetTableId = def.type === "relation" ? def.relation?.tableId : undefined;
+    const rawText = Array.isArray(ids)
       ? ids
-          .filter((id) => linked[String(id)])
+          .filter((id) => {
+            const entry = linked[String(id)];
+            return Boolean(entry && (!targetTableId || entry.tableId === targetTableId));
+          })
           .map((id) => `${linked[String(id)]?.title} [${id}]`)
           .join(", ")
       : cellText(def, row, names);
+    const text = rawText ? mask(rawText) : "";
     if (text) values[def.name] = text.length > 500 ? `${text.slice(0, 499)}…` : text;
   }
   return JSON.stringify({ id: row.id, parentVersion: row.version, values });
@@ -235,31 +273,237 @@ const queryBase = define({
     }),
   ),
   async run(ctx, input) {
-    const found = await findBase(ctx, input.base);
-    const table = await refreshVolatile(ctx.deps, found.table);
-    let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
-    let sorts: Sort[] | undefined = input.sorts?.map((s) => ({ prop: propOf(table, s.prop).id, dir: s.dir }));
-    if (input.view) {
-      const views = await ctx.deps.db.select().from(dbViews).where(eq(dbViews.databaseId, found.base.id));
-      const view = views.find(
-        (v) => v.id === input.view || v.name.toLowerCase() === input.view?.toLowerCase(),
+    const nowDate = ctx.deps.now();
+    const todayDay = nowDate.toISOString().slice(0, 10);
+
+    if (!ctx.pureRead) {
+      const found = await findBase(ctx, input.base);
+      const table = await refreshVolatile(ctx.deps, found.table, nowDate);
+      let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
+      let sorts: Sort[] | undefined = input.sorts?.map((s) => ({
+        prop: propOf(table, s.prop).id,
+        dir: s.dir,
+      }));
+      if (input.view) {
+        const views = await ctx.deps.db.select().from(dbViews).where(eq(dbViews.databaseId, found.base.id));
+        const view = views.find(
+          (v) => v.id === input.view || v.name.toLowerCase() === input.view?.toLowerCase(),
+        );
+        if (!view || view.tableId !== table.id) throw new ToolInputError(`View "${input.view}" not found`);
+        filter = effectiveFilter(view.config, table.defs, filter);
+        sorts ??= view.config.sorts;
+      }
+      const names = await namesOf(ctx.deps.db, ctx.workspaceId);
+      const page = await domain(
+        queryRows(
+          ctx.deps.db,
+          table,
+          { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+          { now: nowDate.getTime(), me: self(ctx) },
+        ),
       );
-      if (!view || view.tableId !== table.id) throw new ToolInputError(`View "${input.view}" not found`);
-      filter = effectiveFilter(view.config, table.defs, filter);
-      sorts ??= view.config.sorts;
+      const linked = await linkedTitles(ctx.deps.db, table, page.rows);
+      const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
+      return [head, ...page.rows.map((r) => rowLine(table, r, names, linked, ctx.redact))].join("\n");
     }
-    const page = await domain(
-      queryRows(
-        ctx.deps.db,
-        table,
-        { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-        { now: ctx.deps.now().getTime(), me: self(ctx) },
+
+    // Pure-read mode (`code_run`):
+    // Resolve the base, source table, view, linked-table freshness, pending dirty propagation notices,
+    // and either bounded rows + linked rows OR the paged SQL result + linked titles inside ONE short
+    // `REPEATABLE READ, READ ONLY` transaction so zero DB reads happen before BEGIN or after COMMIT.
+    const maxRecomputeRows = ctx.pureReadRecomputeMaxRows ?? PURE_READ_RECOMPUTE_MAX_ROWS;
+    throwIfAborted(ctx.signal);
+
+    const snap = await domain(
+      ctx.deps.db.transaction(
+        async (tx) => {
+          throwIfAborted(ctx.signal);
+          const found = await findBase(ctx, input.base, tx);
+          const table = found.table;
+
+          let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
+          let sorts: Sort[] | undefined = input.sorts?.map((s) => ({
+            prop: propOf(table, s.prop).id,
+            dir: s.dir,
+          }));
+          if (input.view) {
+            const views = await tx.select().from(dbViews).where(eq(dbViews.databaseId, found.base.id));
+            const view = views.find(
+              (v) => v.id === input.view || v.name.toLowerCase() === input.view?.toLowerCase(),
+            );
+            if (!view || view.tableId !== table.id)
+              throw new ToolInputError(`View "${input.view}" not found`);
+            filter = effectiveFilter(view.config, table.defs, filter);
+            sorts ??= view.config.sorts;
+          }
+
+          const formulaPlan = planFormulas(table.defs);
+          const volatileStale = formulaPlan.volatile && table.calcDay !== todayDay;
+          // Any pending calc version covers formulas (valid or invalid), rollups, and schema type migrations.
+          const hasPendingCalc = table.calcDoneVersion < table.calcVersion;
+          const hasPendingDirty = await hasPendingLinkedDirty(tx, table, ctx.signal);
+          const rollupStatus = await linkedRollupStatus(tx, table, todayDay, ctx.signal);
+          const linkedStaleReason = rollupStatus.staleReason;
+          const needsInMemory =
+            volatileStale || hasPendingCalc || hasPendingDirty || rollupStatus.needsRecompute;
+
+          const names = await namesOf(tx, ctx.workspaceId);
+          throwIfAborted(ctx.signal);
+
+          if (needsInMemory) {
+            const [counted] = await tx
+              .select({ n: count() })
+              .from(dbRows)
+              .where(eq(dbRows.tableId, table.id));
+            const totalTableRows = Number(counted?.n ?? 0);
+            throwIfAborted(ctx.signal);
+            if (totalTableRows > maxRecomputeRows) {
+              const page = await queryRows(
+                tx,
+                table,
+                { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+                { now: nowDate.getTime(), me: self(ctx) },
+              );
+              const linked = await linkedTitles(tx, table, page.rows);
+              return {
+                mode: "sql" as const,
+                table,
+                names,
+                volatileStale,
+                linkedStaleReason,
+                skippedStaleReason: `recomputation skipped (${totalTableRows} rows exceeds pure-read cap of ${maxRecomputeRows})`,
+                page,
+                linked,
+              };
+            }
+            // Select only columns needed for formulas/rollups/filter/sort/display — never pull heavy `body`.
+            // Enforce the cap directly on SELECT (`maxRecomputeRows + 1`).
+            const allRows = await tx
+              .select({
+                id: dbRows.id,
+                workspaceId: dbRows.workspaceId,
+                tableId: dbRows.tableId,
+                position: dbRows.position,
+                props: dbRows.props,
+                computed: dbRows.computed,
+                version: dbRows.version,
+                calcVersion: dbRows.calcVersion,
+                createdBy: dbRows.createdBy,
+                editedBy: dbRows.editedBy,
+                createdAt: dbRows.createdAt,
+                editedAt: dbRows.editedAt,
+              })
+              .from(dbRows)
+              .where(eq(dbRows.tableId, table.id))
+              .limit(maxRecomputeRows + 1);
+            throwIfAborted(ctx.signal);
+            if (allRows.length > maxRecomputeRows) {
+              const page = await queryRows(
+                tx,
+                table,
+                { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+                { now: nowDate.getTime(), me: self(ctx) },
+              );
+              const linked = await linkedTitles(tx, table, page.rows);
+              return {
+                mode: "sql" as const,
+                table,
+                names,
+                volatileStale,
+                linkedStaleReason,
+                skippedStaleReason: `recomputation skipped (exceeded pure-read cap of ${maxRecomputeRows} rows)`,
+                page,
+                linked,
+              };
+            }
+            const linkedRows = await loadLinked(tx, table, allRows, ctx.signal);
+            throwIfAborted(ctx.signal);
+            return {
+              mode: "memory" as const,
+              table,
+              filter,
+              sorts,
+              names,
+              volatileStale,
+              linkedStaleReason,
+              skippedStaleReason: null,
+              allRows,
+              linkedRows,
+            };
+          }
+
+          const page = await queryRows(
+            tx,
+            table,
+            { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
+            { now: nowDate.getTime(), me: self(ctx) },
+          );
+          const linked = await linkedTitles(tx, table, page.rows);
+          return {
+            mode: "sql" as const,
+            table,
+            names,
+            volatileStale,
+            linkedStaleReason,
+            skippedStaleReason: null,
+            page,
+            linked,
+          };
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
       ),
     );
-    const names = await namesOf(ctx.deps.db, ctx.workspaceId);
-    const linked = await linkedTitles(ctx.deps.db, table, page.rows);
-    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
-    return [head, ...page.rows.map((r) => rowLine(table, r, names, linked))].join("\n");
+
+    const page =
+      snap.mode === "memory"
+        ? await domain(
+            (async () => {
+              throwIfAborted(ctx.signal);
+              const freshRows = await computeRowsInMemory(ctx.deps.db, snap.table, snap.allRows, {
+                now: nowDate.getTime(),
+                names: snap.names,
+                signal: ctx.signal,
+                linked: snap.linkedRows,
+              });
+              throwIfAborted(ctx.signal);
+              return await queryRowsInMemory(
+                snap.table,
+                freshRows,
+                {
+                  filter: snap.filter,
+                  sorts: snap.sorts,
+                  search: input.search,
+                  limit: input.limit,
+                  cursor: input.cursor ?? null,
+                },
+                { now: nowDate.getTime(), me: self(ctx), signal: ctx.signal },
+              );
+            })(),
+          )
+        : snap.page;
+
+    const linked = snap.mode === "memory" ? titlesFromLinked(snap.linkedRows) : snap.linked;
+    const staleReasons = [snap.skippedStaleReason, snap.linkedStaleReason].filter((r): r is string =>
+      Boolean(r),
+    );
+    const freshness = staleReasons.length
+      ? ` [freshness: "stale"; ${staleReasons.join("; ")}]`
+      : snap.volatileStale
+        ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${snap.table.calcDay ?? "unknown"}]`
+        : "";
+    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;
+    // Normalize any pending SQL-fallback rows before rendering so `propText` never throws on pre-migration shapes.
+    const displayRows =
+      snap.mode === "sql" && snap.table.calcDoneVersion < snap.table.calcVersion
+        ? page.rows.map((r) =>
+            r.calcVersion < snap.table.calcVersion
+              ? { ...r, props: normalizeRowProps(snap.table.defs, r.props) }
+              : r,
+          )
+        : page.rows;
+    return [head, ...displayRows.map((r) => rowLine(snap.table, r, snap.names, linked, ctx.redact))].join(
+      "\n",
+    );
   },
 });
 

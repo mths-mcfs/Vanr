@@ -178,6 +178,25 @@ export interface ToolContext {
    */
   draftFor?: string | null;
   /**
+   * Set when invoked from `code_run`: workspace read tools must avoid hidden DB side effects
+   * (no wiki view recording, no persisted base formula refresh, no lazy board column creation)
+   * and reject binary/image payloads cleanly.
+   */
+  pureRead?: boolean;
+  /** The run's assembled toolset, populated by `runTool` so `code_run` intersects it with its allowlist. */
+  runTools?: readonly ToolDef<unknown>[];
+  /** Optional wall-clock deadline (`Date.now()` ms) of the enclosing run, used to clamp `code_run` timeouts. */
+  runDeadlineMs?: number;
+  /** Optional secret values known to this run for redaction before truncation, IPC, and persistence. */
+  knownSecrets?: () => readonly string[];
+  /**
+   * Optional redactor provided in `pureRead` mode so tools that truncate output internally
+   * (`short()` / cell clipping / search snippets) redact known secrets BEFORE truncating.
+   */
+  redact?: (text: string) => string;
+  /** Optional override for `PURE_READ_RECOMPUTE_MAX_ROWS` in `query_base` (defaults to 2,000). */
+  pureReadRecomputeMaxRows?: number;
+  /**
    * A piece of the running command's raw output (the live terminal), in order: it becomes `run.tool_terminal`,
    * and the transcript is kept on the result's step.
    */
@@ -362,6 +381,7 @@ export const DRAFT_REFUSAL =
 export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   // the agent's own
   "search",
+  "code_run",
   "use_skill",
   "open_skill_file",
   "update_plan",
@@ -669,6 +689,8 @@ const search = define({
       filters,
       limit: input.limit,
       withText: true,
+      ...(ctx.pureRead ? { lexicalOnly: true } : {}),
+      ...(ctx.redact ? { redact: ctx.redact } : {}),
     });
     if (!hits.length) return "No results.";
     const lines = hits.map((h, i) => {
@@ -1338,10 +1360,11 @@ export async function runTool(
       await ctx.settleApproval(approvalId, { ok: !once.result.isError, text: once.result.content });
     return once.result;
   }
+  const execCtx: ToolContext = ctx.runTools ? ctx : { ...ctx, runTools: tools };
   let res: RanTool;
   let reached = false;
   try {
-    const out = await tool.run(ctx, input, { payload: plan.payload, approved: approvalId !== null });
+    const out = await tool.run(execCtx, input, { payload: plan.payload, approved: approvalId !== null });
     res =
       typeof out === "string"
         ? { content: out, isError: false }
@@ -1383,6 +1406,198 @@ export async function runTool(
   res = { ...res, content: cut(res.content) };
   if (approvalId) await ctx.settleApproval(approvalId, { ok: !res.isError, text: res.content });
   return res;
+}
+
+export type NoWaitRefusalCode =
+  | "not_allowed"
+  | "draft_refused"
+  | "invalid_input"
+  | "effect_not_pure"
+  | "gate_ask"
+  | "gate_denied"
+  | "archived"
+  | "cancelled"
+  | "binary_unsupported";
+
+export type NoWaitOutcome =
+  | {
+      readonly ok: true;
+      readonly result: RanTool;
+      /** Whether `result.content` was truncated by `cut()`. */
+      readonly truncated: boolean;
+      /** Risk reasons raised by this call (`plan.raises`, `plan.reads`, and `out.reads`). */
+      readonly raised: readonly RiskReason[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: NoWaitRefusalCode;
+      readonly message: string;
+    };
+
+/**
+ * Pure no-wait tool execution path for `code_run` nested bindings.
+ * Enforces:
+ * 1. Tool is in BOTH the run's assembled toolset AND the explicit pure workspace-read `allowlist`.
+ * 2. Draft mode allowlist when `ctx.draftFor` is set.
+ * 3. Zod input validation.
+ * 4. Effective `planOf` is `effect === "K0"` with `destination.kind === "none"`.
+ * 5. Raw `gate(ctx.risk, call)` returns `"allow"` BEFORE any standing-rule or reviewer shortcuts
+ *    (refusing raw `"ask"` and `"deny"` fail-closed and recording the audit decision).
+ * 6. Executes with `pureRead: true`, updates `ctx.risk` synchronously on completion, rejects `ToolImage`
+ *    outputs cleanly, and applies `redact` BEFORE `cut()`.
+ */
+export async function runToolNoWait(
+  ctx: ToolContext,
+  tools: readonly ToolDef<unknown>[],
+  allowlist: ReadonlySet<string>,
+  name: string,
+  rawInput: unknown,
+  opts: { redact?: (text: string) => string } = {},
+): Promise<NoWaitOutcome> {
+  const redact = opts.redact ?? ((s: string) => s);
+  if (!allowlist.has(name)) {
+    return {
+      ok: false,
+      code: "not_allowed",
+      message: `Tool "${name}" is not available inside code_run. Invoke "${name}" directly as a normal tool call outside code_run.`,
+    };
+  }
+  const tool = tools.find((t) => t.name === name);
+  if (!tool) {
+    return {
+      ok: false,
+      code: "not_allowed",
+      message: `Tool "${name}" is not permitted in this run.`,
+    };
+  }
+  if (ctx.draftFor && !allowedInDraft(tool)) {
+    return { ok: false, code: "draft_refused", message: DRAFT_REFUSAL };
+  }
+  const parsed = tool.input.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "invalid_input",
+      message: redact(`Invalid input: ${z.prettifyError(parsed.error)}`),
+    };
+  }
+  const input: unknown = parsed.data;
+  const callCtx: ToolContext = { ...ctx, pureRead: true, redact, runTools: ctx.runTools ?? tools };
+  let plan: Planned;
+  try {
+    plan = await planOf(callCtx, tool, input);
+  } catch (err) {
+    if (err instanceof ToolInputError)
+      return { ok: false, code: "invalid_input", message: redact(err.message) };
+    throw err;
+  }
+  if (plan.effect !== "K0" || plan.destination.kind !== "none") {
+    return {
+      ok: false,
+      code: "effect_not_pure",
+      message: `Tool "${name}" resolved to effect ${plan.effect} (${plan.destination.kind}) and cannot run inside code_run. Invoke "${name}" directly outside code_run.`,
+    };
+  }
+  const call = gateCallOf(tool.name, plan, input);
+  const decision = gate(ctx.risk, call);
+  if (decision.kind === "deny") {
+    await ctx.recordDecision({ tool: tool.name, decision, approvalId: null, credential: plan.credential });
+    return {
+      ok: false,
+      code: "gate_denied",
+      message: redact(denied(decision.reason, ctx.risk.reasons, plan.destination)),
+    };
+  }
+  if (decision.kind === "ask") {
+    // Fail closed BEFORE standing-rule or reviewer shortcuts: code_run never waits or bypasses raw "ask".
+    await ctx.recordDecision({ tool: tool.name, decision, approvalId: null, credential: plan.credential });
+    return {
+      ok: false,
+      code: "gate_ask",
+      message: `Tool "${name}" requires approval (${decision.reason}) and cannot run inside code_run. Invoke "${name}" directly outside code_run.`,
+    };
+  }
+  await ctx.recordDecision({ tool: tool.name, decision, approvalId: null, credential: plan.credential });
+
+  if (await isArchived(callCtx)) {
+    return { ok: false, code: "archived", message: "Not done: this agent was archived." };
+  }
+  if (
+    callCtx.signal.aborted ||
+    (callCtx.runDeadlineMs !== undefined && Date.now() >= callCtx.runDeadlineMs)
+  ) {
+    return { ok: false, code: "cancelled", message: "the run was stopped" };
+  }
+
+  let res: RanTool;
+  const raised: RiskReason[] = [...plan.raises, ...plan.reads];
+  try {
+    const out = await tool.run(callCtx, input, { payload: plan.payload, approved: false });
+    res =
+      typeof out === "string"
+        ? { content: out, isError: false }
+        : {
+            content: out.content,
+            isError: !!out.isError,
+            ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
+            ...(out.images?.length ? { images: out.images } : {}),
+          };
+    if (typeof out !== "string" && out.reads?.length) {
+      for (const r of out.reads) {
+        ctx.risk.raise(r);
+        raised.push(r);
+      }
+    }
+  } catch (caught) {
+    ctx.risk.record(call);
+    for (const r of plan.reads) ctx.risk.raise(r);
+    if (callCtx.signal.aborted && caught instanceof Error && caught.name === "AbortError") {
+      return { ok: false, code: "cancelled", message: "the run was stopped" };
+    }
+    const err =
+      caught instanceof HttpError && caught.code === "agent.archived"
+        ? new ToolInputError("Not done: this agent was archived.")
+        : caught;
+    if (!(err instanceof ToolInputError)) throw err;
+    const redactedErr = redact(err.message);
+    if (redactedErr.startsWith("Cannot read binary file ")) {
+      return { ok: false, code: "binary_unsupported", message: redactedErr };
+    }
+    const truncated = redactedErr.length > TOOL_OUTPUT_MAX;
+    return {
+      ok: true,
+      result: { content: cut(redactedErr), isError: true },
+      truncated,
+      raised,
+    };
+  }
+  ctx.risk.record(call);
+  for (const r of plan.reads) ctx.risk.raise(r);
+  if (res.images?.length) {
+    return {
+      ok: false,
+      code: "binary_unsupported",
+      message: `Tool "${name}" returned binary/image output which is not supported inside code_run. Invoke "${name}" directly outside code_run.`,
+    };
+  }
+  // Redact BEFORE truncation and IPC serialization so secrets straddling the cut boundary never leak.
+  const redactedContent = redact(res.content);
+  const truncated = redactedContent.length > TOOL_OUTPUT_MAX;
+  const searchResults = res.searchResults?.map((block) => ({
+    ...block,
+    title: redact(block.title),
+    texts: block.texts.map((t) => redact(t)),
+  }));
+  return {
+    ok: true,
+    result: {
+      ...res,
+      content: cut(redactedContent),
+      ...(searchResults?.length ? { searchResults } : {}),
+    },
+    truncated,
+    raised,
+  };
 }
 
 async function isArchived(ctx: ToolContext): Promise<boolean> {

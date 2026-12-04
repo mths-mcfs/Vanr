@@ -102,6 +102,8 @@ export async function searchAs(
     match?: "all" | "any";
     withText?: boolean;
     perSource?: boolean;
+    lexicalOnly?: boolean;
+    redact?: (text: string) => string;
   },
 ): Promise<SearchHit[]> {
   const q = parseQuery(raw);
@@ -119,6 +121,8 @@ export async function searchAs(
     mode: opts.mode,
     match: opts.match,
     withText: opts.withText,
+    ...(opts.lexicalOnly ? { lexicalOnly: true } : {}),
+    ...(opts.redact ? { redact: opts.redact } : {}),
   });
   return perSource ? onePerSource(hits, opts.limit) : hits;
 }

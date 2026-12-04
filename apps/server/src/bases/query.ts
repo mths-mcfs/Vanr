@@ -6,6 +6,7 @@ import type { ActorRef, BaseAggregateResult } from "@vanr/contract";
 import { NOT_FINITE } from "@vanr/engine/bases/rollup";
 import { type ChartAgg, type SummaryFn, summaryFns } from "@vanr/engine/bases/summary";
 import {
+  cellOf,
   checkFilter,
   countConditions,
   type Filter,
@@ -15,15 +16,18 @@ import {
   filterKind,
   foldCase,
   MAX_FILTER_CONDITIONS,
+  type RowView,
   resolveDay,
+  rowMatches,
   type Sort,
 } from "@vanr/engine/bases/view";
 import { type Db, schema } from "@vanr/engine/db";
+import { parseIso } from "@vanr/engine/formula/values";
 import type { PropDef } from "@vanr/engine/props";
 import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { HttpError } from "../http";
-import type { RowRow, TableRow } from "./core";
+import type { RowRow, TableRow, Tx } from "./core";
 
 const { dbRows: R } = schema;
 
@@ -289,7 +293,9 @@ function sortExprs(def: PropDef): SQL[] {
         ? [sql`array_position(array[${list(def.options.map((o) => o.id))}]::text[], ${cell} ->> 0)`]
         : [sql`${cell} ->> 0`];
     case "person":
-      return [sql`${cell} -> 0 ->> 'id'`];
+      return [
+        sql`(case when jsonb_typeof(${cell}) = 'array' then ${cell} -> 0 ->> 'id' else ${cell} ->> 'id' end)`,
+      ];
     case "date":
       // by the instant, not the text: two offsets don't sort by how they were written
       return [instantOf(sql`(${cell} ->> 'start')`), sql`${cell} ->> 'start'`];
@@ -338,7 +344,7 @@ function groupKey(def: PropDef): SQL {
     case "checkbox":
       return sql`(case when ${cell} = 'true'::jsonb then 'true' else 'false' end)`;
     case "person":
-      return sql`(${cell} -> 0 ->> 'type') || ':' || (${cell} -> 0 ->> 'id')`;
+      return sql`(case when jsonb_typeof(${cell}) = 'array' then (${cell} -> 0 ->> 'type') || ':' || (${cell} -> 0 ->> 'id') else (${cell} ->> 'type') || ':' || (${cell} ->> 'id') end)`;
     case "date":
       return dayOf(def);
     case "number":
@@ -397,7 +403,7 @@ function rowsWhere(table: TableRow, q: Narrowing, ctx: QueryCtx): SQL {
   return and(...conds) as SQL;
 }
 
-export async function queryRows(db: Db, table: TableRow, q: RowQuery, ctx: QueryCtx): Promise<RowPage> {
+export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: QueryCtx): Promise<RowPage> {
   const defs = table.defs;
   validateSorts(q.sorts, defs);
   const where = rowsWhere(table, q, ctx);
@@ -467,8 +473,206 @@ export async function queryRows(db: Db, table: TableRow, q: RowQuery, ctx: Query
   };
 }
 
+export type InMemoryRow = Omit<RowRow, "body">;
+
+export interface InMemoryRowPage<R extends InMemoryRow = InMemoryRow> {
+  rows: R[];
+  total: number;
+  nextCursor: string | null;
+}
+
+const IN_MEMORY_ABORT_BATCH = 50;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
+/** Yields to the macrotask queue so deadline/abort timers can fire between filtering/sorting batches. */
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function toRowView(row: InMemoryRow): RowView {
+  return {
+    props: row.props,
+    computed: row.computed,
+    createdAt: row.createdAt.toISOString(),
+    editedAt: row.editedAt.toISOString(),
+    createdBy: row.createdBy,
+    editedBy: row.editedBy,
+  };
+}
+
+type SortKey = string | number | boolean | null;
+
+/** In-memory equivalent of `sortExprs`, matching SQL's type handling and `nulls last` ordering. */
+function sortKeyOf(def: PropDef, row: InMemoryRow, view: RowView): SortKey[] {
+  const cell = cellOf(def, view);
+  switch (def.type) {
+    case "created_time":
+      return [row.createdAt.getTime()];
+    case "edited_time":
+      return [row.editedAt.getTime()];
+    case "creator":
+    case "editor": {
+      const id = cell && typeof cell === "object" && "id" in cell ? (cell as { id?: unknown }).id : null;
+      return [typeof id === "string" ? id : null];
+    }
+    default:
+      break;
+  }
+  switch (filterKind(def)) {
+    case "number":
+      return [typeof cell === "number" && Number.isFinite(cell) ? cell : null];
+    case "option":
+    case "status": {
+      const text = typeof cell === "string" ? cell : null;
+      if (!def.options?.length) return [text];
+      if (text === null) return [null];
+      const idx = def.options.findIndex((o) => o.id === text);
+      return [idx >= 0 ? idx + 1 : null];
+    }
+    case "multi": {
+      const first = Array.isArray(cell) && typeof cell[0] === "string" ? cell[0] : null;
+      if (!def.options?.length) return [first];
+      if (first === null) return [null];
+      const idx = def.options.findIndex((o) => o.id === first);
+      return [idx >= 0 ? idx + 1 : null];
+    }
+    case "person": {
+      const first = Array.isArray(cell) ? cell[0] : cell;
+      const id = first && typeof first === "object" && "id" in first ? (first as { id?: unknown }).id : null;
+      return [typeof id === "string" ? id : null];
+    }
+    case "date": {
+      const start =
+        cell &&
+        typeof cell === "object" &&
+        "start" in cell &&
+        typeof (cell as { start?: unknown }).start === "string"
+          ? (cell as { start: string }).start
+          : null;
+      if (start === null) return [null, null];
+      const parsed = parseIso(start);
+      return [parsed ? parsed.ms : null, start];
+    }
+    case "checkbox":
+      return [cell === true];
+    case "file":
+      return [Array.isArray(cell) ? cell.length : null];
+    default: {
+      const text = typeof cell === "string" ? cell : null;
+      return text === null ? [null, null] : [text.toLowerCase(), text];
+    }
+  }
+}
+
+function compareSortKeys(a: SortKey, b: SortKey, dir: "asc" | "desc"): number {
+  // Nulls ALWAYS sort last in both asc and desc, matching SQL `NULLS LAST`.
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  let cmp = 0;
+  if (typeof a === "number" && typeof b === "number") cmp = a < b ? -1 : a > b ? 1 : 0;
+  else if (typeof a === "boolean" && typeof b === "boolean") cmp = a === b ? 0 : a ? 1 : -1;
+  else {
+    const sa = String(a);
+    const sb = String(b);
+    cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+  }
+  return dir === "desc" ? -cmp : cmp;
+}
+
+/**
+ * In-memory query over already-computed rows (used by `code_run` pure reads when volatile or stale
+ * formulas are recomputed in memory without mutating persisted `db_tables`/`db_rows`).
+ * Applies the exact same filter oracle (`rowMatches`), sort semantics, total count, and cursor pagination.
+ */
+export async function queryRowsInMemory<R extends InMemoryRow>(
+  table: TableRow,
+  rows: readonly R[],
+  q: Omit<RowQuery, "groupBy">,
+  ctx: QueryCtx & { signal?: AbortSignal },
+): Promise<InMemoryRowPage<R>> {
+  throwIfAborted(ctx.signal);
+  const defs = table.defs;
+  validateFilter(q.filter, defs);
+  validateFilter(q.within, defs);
+  validateSorts(q.sorts, defs);
+
+  const limit = Math.min(Math.max(q.limit ?? 200, 1), MAX_LIMIT);
+  const offset = q.cursor ? Number.parseInt(q.cursor, 10) : 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) throw bad("base.bad_cursor", "Invalid cursor");
+
+  const searchFolded = q.search?.trim() ? foldCase(q.search.trim()) : null;
+  const matched: { row: R; view: RowView }[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
+      await yieldMacrotask();
+      throwIfAborted(ctx.signal);
+    } else if (i === 0) {
+      throwIfAborted(ctx.signal);
+    }
+    const row = rows[i] as R;
+    if (searchFolded !== null) {
+      const title = row.props[table.titlePropId];
+      if (typeof title !== "string" || !foldCase(title).includes(searchFolded)) continue;
+    }
+    const view = toRowView(row);
+    if (q.filter && !rowMatches(q.filter, defs, view, ctx)) continue;
+    if (q.within && !rowMatches(q.within, defs, view, ctx)) continue;
+    matched.push({ row, view });
+  }
+
+  const sortDefs = (q.sorts ?? []).map((s) => ({
+    def: defs.find((d) => d.id === s.prop) as PropDef,
+    dir: s.dir,
+  }));
+  const keyed: { row: R; keys: SortKey[][] }[] = [];
+  for (let i = 0; i < matched.length; i++) {
+    if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
+      await yieldMacrotask();
+      throwIfAborted(ctx.signal);
+    } else if (i === 0) {
+      throwIfAborted(ctx.signal);
+    }
+    const item = matched[i] as { row: R; view: RowView };
+    keyed.push({
+      row: item.row,
+      keys: sortDefs.map(({ def }) => sortKeyOf(def, item.row, item.view)),
+    });
+  }
+  throwIfAborted(ctx.signal);
+  let comparisons = 0;
+  keyed.sort((a, b) => {
+    if (comparisons++ % IN_MEMORY_ABORT_BATCH === 0) throwIfAborted(ctx.signal);
+    for (let i = 0; i < sortDefs.length; i++) {
+      const dir = sortDefs[i]?.dir ?? "asc";
+      const ka = a.keys[i] ?? [];
+      const kb = b.keys[i] ?? [];
+      for (let j = 0; j < Math.max(ka.length, kb.length); j++) {
+        const cmp = compareSortKeys(ka[j] ?? null, kb[j] ?? null, dir);
+        if (cmp !== 0) return cmp;
+      }
+    }
+    if (a.row.position !== b.row.position) return a.row.position < b.row.position ? -1 : 1;
+    return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
+  });
+
+  const total = keyed.length;
+  const sliced = keyed.slice(offset, offset + limit).map((k) => k.row);
+  return {
+    rows: sliced,
+    total,
+    nextCursor: offset + limit < total ? String(offset + limit) : null,
+  };
+}
+
 /** Rows in the order of the ids asked for. */
-async function rowsById(db: Db, tableId: string, ids: string[]): Promise<RowRow[]> {
+async function rowsById(db: Db | Tx, tableId: string, ids: string[]): Promise<RowRow[]> {
   if (!ids.length) return [];
   const rows = await db
     .select()

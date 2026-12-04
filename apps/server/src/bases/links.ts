@@ -21,7 +21,7 @@ import { planFormulas, propFType, resultTypeOf } from "@vanr/engine/formula";
 import { newId } from "@vanr/engine/ids";
 import type { PropDef, PropError, Props } from "@vanr/engine/props";
 import { and, asc, count, eq, inArray, notInArray, type SQL, sql } from "drizzle-orm";
-import { type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
+import { normalizeRowProps, type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
 
 const { dbTables, dbRows, dbCalcDirty } = schema;
 
@@ -49,7 +49,19 @@ export interface Linked {
 
 const EMPTY: Linked = { tables: new Map(), rows: new Map() };
 
-function asLinkedRow(r: RowRow): LinkedRow {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
+type LinkedSourceRow = Pick<
+  RowRow,
+  "id" | "tableId" | "props" | "computed" | "createdAt" | "editedAt" | "createdBy" | "editedBy"
+>;
+
+function asLinkedRow(r: LinkedSourceRow): LinkedRow {
   return {
     id: r.id,
     tableId: r.tableId,
@@ -62,25 +74,36 @@ function asLinkedRow(r: RowRow): LinkedRow {
   };
 }
 
-/** The sources the relations of the schema link (only the workspace's own). */
+/** The sources the relations of the schema link (only the workspace's own), with their calcVersion. */
 export async function linkedTables(
   db: Q,
   workspaceId: string,
   defs: readonly PropDef[],
-): Promise<Map<string, LinkedTable>> {
+): Promise<Map<string, LinkedTable & { calcVersion?: number }>> {
   const ids = relationTableIds(defs);
   if (!ids.length) return new Map();
   const rows = await db
-    .select({ id: dbTables.id, defs: dbTables.defs, titlePropId: dbTables.titlePropId })
+    .select({
+      id: dbTables.id,
+      defs: dbTables.defs,
+      titlePropId: dbTables.titlePropId,
+      calcVersion: dbTables.calcVersion,
+    })
     .from(dbTables)
     .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids)));
   return new Map(rows.map((t) => [t.id, { ...t, plan: planFormulas(t.defs) }]));
 }
 
-/** The rows linked to `rows` by the source's relations, to calculate the rollups and the formulas. */
-export async function loadLinked(db: Q, table: TableRow, rows: readonly { props: Props }[]): Promise<Linked> {
+/** The rows linked to `rows` by the source's relations, normalizing pending linked rows in memory. */
+export async function loadLinked(
+  db: Q,
+  table: TableRow,
+  rows: readonly { props: Props }[],
+  signal?: AbortSignal,
+): Promise<Linked> {
   const rels = table.defs.filter((d) => d.type === "relation" && d.relation);
   if (!rels.length) return EMPTY;
+  throwIfAborted(signal);
   const tables = await linkedTables(db, table.workspaceId, table.defs);
   const want = new Set<string>();
   for (const r of rows) for (const rel of rels) for (const id of idsOf(r.props[rel.id])) want.add(id);
@@ -88,8 +111,19 @@ export async function loadLinked(db: Q, table: TableRow, rows: readonly { props:
   const tableIds = [...tables.keys()];
   if (!tableIds.length) return { tables, rows: out };
   for (const part of chunks([...want], CHUNK)) {
+    throwIfAborted(signal);
     const found = await db
-      .select()
+      .select({
+        id: dbRows.id,
+        tableId: dbRows.tableId,
+        props: dbRows.props,
+        computed: dbRows.computed,
+        calcVersion: dbRows.calcVersion,
+        createdAt: dbRows.createdAt,
+        editedAt: dbRows.editedAt,
+        createdBy: dbRows.createdBy,
+        editedBy: dbRows.editedBy,
+      })
       .from(dbRows)
       .where(
         and(
@@ -98,9 +132,118 @@ export async function loadLinked(db: Q, table: TableRow, rows: readonly { props:
           inArray(dbRows.id, part),
         ),
       );
-    for (const r of found) out.set(r.id, asLinkedRow(r));
+    for (const r of found) {
+      const lt = tables.get(r.tableId);
+      const props =
+        lt?.calcVersion !== undefined && r.calcVersion < lt.calcVersion
+          ? normalizeRowProps(lt.defs, r.props)
+          : r.props;
+      out.set(r.id, asLinkedRow(props === r.props ? r : { ...r, props }));
+    }
   }
   return { tables, rows: out };
+}
+
+function isTargetFormulaVolatile(defs: readonly PropDef[], targetId: string): boolean {
+  const plan = planFormulas(defs);
+  const byId = new Map(plan.order.map((f) => [f.propId, f]));
+  const seen = new Set<string>();
+  const walksVolatile = (id: string): boolean => {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    const f = byId.get(id);
+    if (!f) return false;
+    return f.volatile || f.deps.some(walksVolatile);
+  };
+  return walksVolatile(targetId);
+}
+
+/**
+ * Inspects rollup-linked tables in one query:
+ * - `staleReason`: non-null when a rollup targets a computed property (`formula` or `rollup`) on a linked
+ *   table with pending calculations (`calcDoneVersion < calcVersion`, or stale `calcDay` when that targeted
+ *   formula is volatile).
+ * - `needsRecompute`: true when a rollup targets a plain stored property on a linked table with pending
+ *   calculations (e.g. a pending schema migration such as `select` -> `multi_select`), so `pureRead`
+ *   recomputes in memory with normalized linked rows (within cap) or falls back to SQL stale (above cap).
+ */
+export async function linkedRollupStatus(
+  db: Q,
+  table: TableRow,
+  todayDay: string,
+  signal?: AbortSignal,
+): Promise<{ staleReason: string | null; needsRecompute: boolean }> {
+  const rollupRels: { tableId: string; targetPropId: string }[] = [];
+  for (const def of table.defs) {
+    if (def.type !== "rollup" || !def.rollup) continue;
+    const rel = table.defs.find((d) => d.id === def.rollup?.relationPropId);
+    if (rel?.type !== "relation" || !rel.relation) continue;
+    rollupRels.push({ tableId: rel.relation.tableId, targetPropId: def.rollup.targetPropId });
+  }
+  if (!rollupRels.length) return { staleReason: null, needsRecompute: false };
+  throwIfAborted(signal);
+  const tableIds = [...new Set(rollupRels.map((r) => r.tableId))];
+  const linked = await db
+    .select({
+      id: dbTables.id,
+      name: dbTables.name,
+      defs: dbTables.defs,
+      calcVersion: dbTables.calcVersion,
+      calcDoneVersion: dbTables.calcDoneVersion,
+      calcDay: dbTables.calcDay,
+    })
+    .from(dbTables)
+    .where(and(eq(dbTables.workspaceId, table.workspaceId), inArray(dbTables.id, tableIds)));
+  const byId = new Map(linked.map((t) => [t.id, t]));
+  const staleTables = new Set<string>();
+  let needsRecompute = false;
+  for (const r of rollupRels) {
+    const lt = byId.get(r.tableId);
+    if (!lt) continue;
+    const target = lt.defs.find((d) => d.id === r.targetPropId);
+    if (!target) continue;
+    const pending = lt.calcDoneVersion < lt.calcVersion;
+    if (target.type === "formula" || target.type === "rollup") {
+      const volatileStale =
+        !pending &&
+        target.type === "formula" &&
+        lt.calcDay !== todayDay &&
+        isTargetFormulaVolatile(lt.defs, target.id);
+      if (pending || volatileStale) staleTables.add(lt.name || lt.id);
+    } else if (pending) {
+      needsRecompute = true;
+    }
+  }
+  return {
+    staleReason: staleTables.size
+      ? `linked table calculations pending (${[...staleTables].join(", ")})`
+      : null,
+    needsRecompute,
+  };
+}
+
+/**
+ * True when any linked table feeding a rollup or formula on `table` has an unpropagated
+ * `db_calc_dirty` notice in this snapshot, meaning `table`'s cached rollup/formula values may
+ * lag behind committed edits on that linked table.
+ */
+export async function hasPendingLinkedDirty(db: Q, table: TableRow, signal?: AbortSignal): Promise<boolean> {
+  const linkedIds = [
+    ...new Set(
+      table.defs
+        .filter((d) => d.type === "relation" && d.relation && relationUsed(table.defs, d.id))
+        .map((d) => d.relation?.tableId)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  if (!linkedIds.length) return false;
+  throwIfAborted(signal);
+  const [dirty] = await db
+    .select({ id: dbCalcDirty.id })
+    .from(dbCalcDirty)
+    .where(and(eq(dbCalcDirty.workspaceId, table.workspaceId), inArray(dbCalcDirty.tableId, linkedIds)))
+    .limit(1);
+  return dirty !== undefined;
 }
 
 /**

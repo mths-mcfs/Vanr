@@ -32,7 +32,6 @@ import {
   applyProps,
   COMPUTED_TYPES,
   checkDefs,
-  normalizeProps,
   type PropDef,
   type PropError,
   type Props,
@@ -53,6 +52,7 @@ import {
   MAX_VIEWS,
   type Names,
   namesOf,
+  normalizeRowProps,
   publishBase,
   publishRows,
   type RowRow,
@@ -499,19 +499,34 @@ function withResultTypes(defs: PropDef[]): PropDef[] {
 type CalcRow = {
   id: string;
   props: Props;
+  calcVersion?: number;
   createdAt: Date;
   createdBy: ActorRef;
   editedAt: Date;
   editedBy: ActorRef;
 };
 
+const IN_MEMORY_ABORT_BATCH = 50;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error("the run was stopped");
+  err.name = "AbortError";
+  throw err;
+}
+
+/** Yields to the macrotask queue so deadline/abort timers can fire between recomputation batches. */
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 /** A row's rollups and formulas, with the linked rows already loaded (`loadLinked`): the linked values first. */
 function computeRow(
   table: TableRow,
   row: CalcRow,
-  ctx: { now: number; names: Names; linked: Linked },
+  ctx: { now: number; names: Names; linked: Linked; plan?: ReturnType<typeof planFormulas> },
 ): Record<string, unknown> {
-  const plan = planFormulas(table.defs);
+  const plan = ctx.plan ?? planFormulas(table.defs);
   const links = linkedValues(table.defs, row.props, ctx.linked, ctx.names);
   if (!plan.order.length && !plan.errors.size) return links.computed;
   const formulas = evaluateRow(
@@ -530,6 +545,40 @@ function computeRow(
     links.output,
   ).computed;
   return { ...links.computed, ...formulas };
+}
+
+/** Computes rollups and formulas for `rows` in memory without writing to the database. */
+export async function computeRowsInMemory<R extends CalcRow & { computed: Record<string, unknown> }>(
+  db: Db,
+  table: TableRow,
+  rows: readonly R[],
+  ctx: { now: number; names: Names; signal?: AbortSignal; linked?: Linked },
+): Promise<R[]> {
+  if (!rows.length) return [];
+  throwIfAborted(ctx.signal);
+  const linked = ctx.linked ?? (await loadLinked(db, table, rows, ctx.signal));
+  throwIfAborted(ctx.signal);
+  const plan = planFormulas(table.defs);
+  const out: R[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
+      await yieldMacrotask();
+      throwIfAborted(ctx.signal);
+    } else if (i === 0) {
+      throwIfAborted(ctx.signal);
+    }
+    const row = rows[i] as R;
+    const props =
+      row.calcVersion !== undefined && row.calcVersion < table.calcVersion
+        ? normalizeRowProps(table.defs, row.props)
+        : row.props;
+    const normalizedRow = props === row.props ? row : { ...row, props };
+    out.push({
+      ...normalizedRow,
+      computed: computeRow(table, normalizedRow, { now: ctx.now, names: ctx.names, linked, plan }),
+    });
+  }
+  return out;
 }
 
 /**
@@ -1173,23 +1222,7 @@ function optionNames(def: PropDef, v: unknown): string[] {
   return ids.map((id) => def.options?.find((o) => o.id === id)?.name ?? id);
 }
 
-/** Keep option IDs while adapting a single choice between scalar and list representations. */
-function normalizeRowProps(defs: readonly PropDef[], props: Props): Props {
-  const shaped = { ...props };
-  for (const def of defs) {
-    const value = props[def.id];
-    if (def.type === "multi_select" && typeof value === "string" && def.options?.some((o) => o.id === value))
-      shaped[def.id] = [value];
-    else if (
-      (def.type === "select" || def.type === "status") &&
-      Array.isArray(value) &&
-      value.length === 1 &&
-      typeof value[0] === "string"
-    )
-      shaped[def.id] = value[0];
-  }
-  return normalizeProps(defs, shaped);
-}
+export { normalizeRowProps };
 
 // ---------- recalculation ----------
 
@@ -1353,8 +1386,8 @@ async function recalcPolicy(deps: AppDeps, table: TableRow) {
 }
 
 /** A formula with now()/today() ages from one day to the next: the first query of the day recalculates. */
-export async function refreshVolatile(deps: AppDeps, table: TableRow): Promise<TableRow> {
-  const day = today(deps);
+export async function refreshVolatile(deps: AppDeps, table: TableRow, now?: Date): Promise<TableRow> {
+  const day = (now ?? deps.now()).toISOString().slice(0, 10);
   if (table.calcDay === day || !planFormulas(table.defs).volatile) return table;
   const [bumped] = await deps.db
     .update(dbTables)

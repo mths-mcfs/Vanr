@@ -10,14 +10,15 @@ import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { estimateTokens, wireTool } from "@vanr/engine/models/tool-tokens";
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { and, count, desc, eq, gte } from "drizzle-orm";
+import { CODE_RUN_TOOL } from "./code-mode/tool";
 
 const { gateDecisions } = schema;
 
 /** Below this the definitions go in whole (the search costs one more round trip). */
 export const DEFER_FROM_TOKENS = 3_000;
-export const PINNED_MAX = 5;
-/** Pinned without history: what almost every run uses (search, ask, remember, reply in another channel, skill). */
-export const DEFAULT_PINNED = ["search", "ask_user", "remember", "post_message", "use_skill"];
+export const PINNED_MAX = 6;
+/** Pinned without history: what almost every run uses (search, code_run, ask, remember, reply in another channel, skill). */
+export const DEFAULT_PINNED = ["search", CODE_RUN_TOOL, "ask_user", "remember", "post_message", "use_skill"];
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** The ones the agent used most in the last 30 days, topped up by the default list. */
@@ -54,7 +55,10 @@ export async function withLoading(
   const names = new Set(specs.map((s) => s.name));
   const fixed = new Set(pinned.filter((p) => names.has(p)).slice(0, PINNED_MAX));
   // The screen toolset goes whole: the API doesn't defer a toolset through the tool's `defer_loading`.
+  // `code_run` stays pinned when present so the model can discover and batch read tools without an extra search turn.
   return specs.map((s) =>
-    fixed.has(s.name) || s.builtin === COMPUTER_TOOLSET ? s : { ...s, deferLoading: true },
+    fixed.has(s.name) || s.name === CODE_RUN_TOOL || s.builtin === COMPUTER_TOOLSET
+      ? s
+      : { ...s, deferLoading: true },
   );
 }
