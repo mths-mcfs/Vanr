@@ -5,7 +5,7 @@
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, filterSchema, type Sort } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
-import { resolveProp } from "@vanr/engine/formula/index";
+import { planFormulas, resolveProp } from "@vanr/engine/formula/index";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { isStorable, type PropDef, parsePropText } from "@vanr/engine/props";
 import { and, desc, eq, ilike, inArray } from "drizzle-orm";
@@ -21,7 +21,7 @@ import {
   type TableRow,
 } from "../bases/core";
 import { queryRows } from "../bases/query";
-import { refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
+import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
@@ -236,7 +236,11 @@ const queryBase = define({
   ),
   async run(ctx, input) {
     const found = await findBase(ctx, input.base);
-    const table = await refreshVolatile(ctx.deps, found.table);
+    const nowDate = ctx.deps.now();
+    const todayDay = nowDate.toISOString().slice(0, 10);
+    const volatileStale = planFormulas(found.table.defs).volatile && found.table.calcDay !== todayDay;
+    // Pure read mode (code_run) skips persisting volatile formula refreshes to the DB and recomputes in memory instead.
+    const table = ctx.pureRead ? found.table : await refreshVolatile(ctx.deps, found.table);
     let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
     let sorts: Sort[] | undefined = input.sorts?.map((s) => ({ prop: propOf(table, s.prop).id, dir: s.dir }));
     if (input.view) {
@@ -253,13 +257,21 @@ const queryBase = define({
         ctx.deps.db,
         table,
         { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-        { now: ctx.deps.now().getTime(), me: self(ctx) },
+        { now: nowDate.getTime(), me: self(ctx) },
       ),
     );
     const names = await namesOf(ctx.deps.db, ctx.workspaceId);
-    const linked = await linkedTitles(ctx.deps.db, table, page.rows);
-    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
-    return [head, ...page.rows.map((r) => rowLine(table, r, names, linked))].join("\n");
+    const rows =
+      ctx.pureRead && volatileStale
+        ? await computeRowsInMemory(ctx.deps.db, table, page.rows, { now: nowDate.getTime(), names })
+        : page.rows;
+    const linked = await linkedTitles(ctx.deps.db, table, rows);
+    const freshness =
+      ctx.pureRead && volatileStale
+        ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${table.calcDay ?? "unknown"}]`
+        : "";
+    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;
+    return [head, ...rows.map((r) => rowLine(table, r, names, linked))].join("\n");
   },
 });
 

@@ -532,6 +532,21 @@ function computeRow(
   return { ...links.computed, ...formulas };
 }
 
+/** Computes rollups and formulas for `rows` in memory without writing to the database. */
+export async function computeRowsInMemory(
+  db: Db,
+  table: TableRow,
+  rows: readonly RowRow[],
+  ctx: { now: number; names: Names },
+): Promise<RowRow[]> {
+  if (!rows.length) return [];
+  const linked = await loadLinked(db, table, rows);
+  return rows.map((row) => ({
+    ...row,
+    computed: computeRow(table, row, { now: ctx.now, names: ctx.names, linked }),
+  }));
+}
+
 /**
  * What a dependent source can read of the row changed: a stored value, or a formula a rollup can read
  * (`rollupReadable`). A rollup and a formula over a relation can't be read across, so their change alone

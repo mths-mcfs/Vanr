@@ -2153,6 +2153,7 @@ export class AgentRuntime implements RuntimePort {
     }, HEARTBEAT_MS);
     // Time cap: once past, abort whatever is running (the model, a tool or an approval wait).
     const timeoutMs = live.limits?.timeoutMs;
+    const runDeadlineMs = timeoutMs ? Date.now() + timeoutMs : undefined;
     const deadline = timeoutMs
       ? setTimeout(() => live.controller.abort(new TimeLimit(timeoutMs)), timeoutMs)
       : null;
@@ -2355,6 +2356,7 @@ export class AgentRuntime implements RuntimePort {
         },
         signal: live.controller.signal,
         risk: live.risk,
+        ...(runDeadlineMs !== undefined ? { runDeadlineMs } : {}),
         ...(live.limits?.effectKey ? { effectKey: live.limits.effectKey } : {}),
         ...(live.limits?.mode ? { routineMode: live.limits.mode } : {}),
         delegate: async (target, question) => {

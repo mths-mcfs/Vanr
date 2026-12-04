@@ -78,11 +78,13 @@ import { audienceWithin, type WikiViewer } from "../wiki-access";
 import { annotationsOf, MAX_HUNKS, createProposal as proposeWikiChanges } from "../wiki-annotations";
 import { missingTargets } from "../wiki-links";
 import { BASE_TOOLS, defineStored } from "./base-tools";
+import { CODE_MODE_TOOLS } from "./code-mode/tool";
 import { MEMORY_TOOLS } from "./memory-tool";
 import { lineDiff, linksIn } from "./preview";
 import { BUILTIN_TOOLS, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
 const {
+  boardColumns,
   files,
   issues,
   issueTimeline,
@@ -190,7 +192,14 @@ const readFile = defineStored({
   async run(ctx, input) {
     const row = await visibleFile(ctx, input.fileId);
     const v = await domain(versionOf(ctx.deps.db, row, input.version));
-    const text = `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(textOf(v) ?? render(contentOf(v)), 15_000)}`;
+    const extracted = textOf(v);
+    const rawContent = contentOf(v);
+    if (ctx.pureRead && rawContent.kind === "file" && extracted === null) {
+      throw new ToolInputError(
+        `Cannot read binary file "${row.title}" (${rawContent.contentType}) in code_run; only text and extracted documents are supported.`,
+      );
+    }
+    const text = `"${row.title}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(extracted ?? render(rawContent), 15_000)}`;
     const notice = injectionNotice("file", text);
     return notice ? `${notice}\n\n${text}` : text;
   },
@@ -317,8 +326,8 @@ const readWikiPage = defineStored({
   input: z.object({ slug: z.string().min(1).max(120) }),
   async run(ctx, input) {
     const page = await domain(pageBySlug(ctx.deps.db, wikiViewer(ctx), input.slug));
-    // A private draft's read leaves no trace others see (the page's readers).
-    if (!ctx.draftFor) await recordRead(ctx.deps, page.id, self(ctx));
+    // A private draft's or pure script's read leaves no trace others see (the page's readers).
+    if (!ctx.draftFor && !ctx.pureRead) await recordRead(ctx.deps, page.id, self(ctx));
     const { comments, proposals } = await annotationsOf(ctx.deps.db, page);
     const open = comments.filter((c) => !c.parentId && c.status === "open");
     const pending = proposals.filter((p) => p.status === "pending").length;
@@ -566,7 +575,13 @@ const listIssues = defineStored({
   input: z.object({ q: z.string().max(200).optional(), number: z.number().int().min(1).optional() }),
   async run(ctx, input) {
     const { db } = ctx.deps;
-    const cols = new Map((await columnsOf(db, ctx.workspaceId)).map((c) => [c.id, c.stage]));
+    const columnRows = ctx.pureRead
+      ? await db
+          .select({ id: boardColumns.id, stage: boardColumns.stage })
+          .from(boardColumns)
+          .where(eq(boardColumns.workspaceId, ctx.workspaceId))
+      : await columnsOf(db, ctx.workspaceId);
+    const cols = new Map(columnRows.map((c) => [c.id, c.stage]));
     if (input.number) {
       const i = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
       const crit = i.criteria.map((c) => `- [${c.done ? "x" : " "}] ${c.text}`).join("\n");
@@ -1466,6 +1481,7 @@ export const CONTENT_TOOLS: readonly ToolDef<unknown>[] = [
 /** Everything the agent can call. */
 export const AGENT_TOOLS: readonly ToolDef<unknown>[] = [
   ...BUILTIN_TOOLS,
+  ...CODE_MODE_TOOLS,
   ...MEMORY_TOOLS,
   ...CONTENT_TOOLS,
   ...BASE_TOOLS,
