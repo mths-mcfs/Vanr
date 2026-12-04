@@ -266,7 +266,7 @@ const LOOKUP_CHUNK = 500;
  * the same workspace): a relation cell shows the name, not the id.
  */
 export async function linkedTitles(
-  db: Db,
+  db: Db | Tx,
   table: TableRow,
   rows: readonly Pick<RowRow, "props">[],
 ): Promise<Record<string, BaseLinkedRow>> {

@@ -198,6 +198,30 @@ export async function staleLinkedRollupReason(
 }
 
 /**
+ * True when any linked table feeding a rollup or formula on `table` has an unpropagated
+ * `db_calc_dirty` notice in this snapshot, meaning `table`'s cached rollup/formula values may
+ * lag behind committed edits on that linked table.
+ */
+export async function hasPendingLinkedDirty(db: Q, table: TableRow, signal?: AbortSignal): Promise<boolean> {
+  const linkedIds = [
+    ...new Set(
+      table.defs
+        .filter((d) => d.type === "relation" && d.relation && relationUsed(table.defs, d.id))
+        .map((d) => d.relation?.tableId)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  if (!linkedIds.length) return false;
+  throwIfAborted(signal);
+  const [dirty] = await db
+    .select({ id: dbCalcDirty.id })
+    .from(dbCalcDirty)
+    .where(and(eq(dbCalcDirty.workspaceId, table.workspaceId), inArray(dbCalcDirty.tableId, linkedIds)))
+    .limit(1);
+  return dirty !== undefined;
+}
+
+/**
  * The new ids of a relation (the ones the row didn't have yet) have to be rows of the linked source, in the
  * same workspace. The ones already there pass: the linked row may have been deleted since, and the
  * calculation ignores it.

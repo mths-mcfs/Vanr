@@ -499,6 +499,7 @@ function withResultTypes(defs: PropDef[]): PropDef[] {
 type CalcRow = {
   id: string;
   props: Props;
+  calcVersion?: number;
   createdAt: Date;
   createdBy: ActorRef;
   editedAt: Date;
@@ -567,9 +568,14 @@ export async function computeRowsInMemory<R extends CalcRow & { computed: Record
       throwIfAborted(ctx.signal);
     }
     const row = rows[i] as R;
+    const props =
+      row.calcVersion !== undefined && row.calcVersion < table.calcVersion
+        ? normalizeRowProps(table.defs, row.props)
+        : row.props;
+    const normalizedRow = props === row.props ? row : { ...row, props };
     out.push({
-      ...row,
-      computed: computeRow(table, row, { now: ctx.now, names: ctx.names, linked, plan }),
+      ...normalizedRow,
+      computed: computeRow(table, normalizedRow, { now: ctx.now, names: ctx.names, linked, plan }),
     });
   }
   return out;
@@ -1217,7 +1223,7 @@ function optionNames(def: PropDef, v: unknown): string[] {
 }
 
 /** Keep option IDs while adapting a single choice between scalar and list representations. */
-function normalizeRowProps(defs: readonly PropDef[], props: Props): Props {
+export function normalizeRowProps(defs: readonly PropDef[], props: Props): Props {
   const shaped = { ...props };
   for (const def of defs) {
     const value = props[def.id];
@@ -1396,8 +1402,8 @@ async function recalcPolicy(deps: AppDeps, table: TableRow) {
 }
 
 /** A formula with now()/today() ages from one day to the next: the first query of the day recalculates. */
-export async function refreshVolatile(deps: AppDeps, table: TableRow): Promise<TableRow> {
-  const day = today(deps);
+export async function refreshVolatile(deps: AppDeps, table: TableRow, now?: Date): Promise<TableRow> {
+  const day = (now ?? deps.now()).toISOString().slice(0, 10);
   if (table.calcDay === day || !planFormulas(table.defs).volatile) return table;
   const [bumped] = await deps.db
     .update(dbTables)

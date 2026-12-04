@@ -20,9 +20,15 @@ import {
   rowCounts,
   type TableRow,
 } from "../bases/core";
-import { loadLinked, staleLinkedRollupReason } from "../bases/links";
+import { hasPendingLinkedDirty, type Linked, loadLinked, staleLinkedRollupReason } from "../bases/links";
 import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
-import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
+import {
+  computeRowsInMemory,
+  normalizeRowProps,
+  refreshVolatile,
+  rewriteRows,
+  touchDatabase,
+} from "../bases/write";
 import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
@@ -205,6 +211,21 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw err;
 }
 
+function titlesFromLinked(linked: Linked): Record<string, BaseLinkedRow> {
+  const out: Record<string, BaseLinkedRow> = {};
+  for (const [id, r] of linked.rows) {
+    const t = linked.tables.get(r.tableId);
+    if (!t) continue;
+    const raw = r.props[t.titlePropId];
+    out[id] = {
+      title: raw === null || raw === undefined ? "" : String(raw),
+      tableId: r.tableId,
+      databaseId: "",
+    };
+  }
+  return out;
+}
+
 function rowLine(
   table: TableRow,
   row: InMemoryRow,
@@ -254,7 +275,7 @@ const queryBase = define({
     const todayDay = nowDate.toISOString().slice(0, 10);
 
     if (!ctx.pureRead) {
-      const table = await refreshVolatile(ctx.deps, found.table);
+      const table = await refreshVolatile(ctx.deps, found.table, nowDate);
       let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
       let sorts: Sort[] | undefined = input.sorts?.map((s) => ({
         prop: propOf(table, s.prop).id,
@@ -317,12 +338,11 @@ const queryBase = define({
           }
 
           const formulaPlan = planFormulas(table.defs);
-          const hasRollup = table.defs.some((d) => d.type === "rollup");
           const volatileStale = formulaPlan.volatile && table.calcDay !== todayDay;
-          const hasPendingCalc =
-            (formulaPlan.order.length > 0 || formulaPlan.errors.size > 0 || hasRollup) &&
-            table.calcDoneVersion < table.calcVersion;
-          const needsInMemory = volatileStale || hasPendingCalc;
+          // Any pending calc version covers formulas (valid or invalid), rollups, and schema type migrations.
+          const hasPendingCalc = table.calcDoneVersion < table.calcVersion;
+          const hasPendingDirty = await hasPendingLinkedDirty(tx, table, ctx.signal);
+          const needsInMemory = volatileStale || hasPendingCalc || hasPendingDirty;
 
           const names = await namesOf(tx, ctx.workspaceId);
           const linkedStaleReason = await staleLinkedRollupReason(tx, table, todayDay, ctx.signal);
@@ -342,6 +362,7 @@ const queryBase = define({
                 { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
                 { now: nowDate.getTime(), me: self(ctx) },
               );
+              const linked = await linkedTitles(tx, table, page.rows);
               return {
                 mode: "sql" as const,
                 table,
@@ -350,6 +371,7 @@ const queryBase = define({
                 linkedStaleReason,
                 skippedStaleReason: `recomputation skipped (${totalTableRows} rows exceeds pure-read cap of ${maxRecomputeRows})`,
                 page,
+                linked,
               };
             }
             // Select only columns needed for formulas/rollups/filter/sort/display — never pull heavy `body`.
@@ -380,6 +402,7 @@ const queryBase = define({
                 { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
                 { now: nowDate.getTime(), me: self(ctx) },
               );
+              const linked = await linkedTitles(tx, table, page.rows);
               return {
                 mode: "sql" as const,
                 table,
@@ -388,6 +411,7 @@ const queryBase = define({
                 linkedStaleReason,
                 skippedStaleReason: `recomputation skipped (exceeded pure-read cap of ${maxRecomputeRows} rows)`,
                 page,
+                linked,
               };
             }
             const linkedRows = await loadLinked(tx, table, allRows, ctx.signal);
@@ -412,6 +436,7 @@ const queryBase = define({
             { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
             { now: nowDate.getTime(), me: self(ctx) },
           );
+          const linked = await linkedTitles(tx, table, page.rows);
           return {
             mode: "sql" as const,
             table,
@@ -420,6 +445,7 @@ const queryBase = define({
             linkedStaleReason,
             skippedStaleReason: null,
             page,
+            linked,
           };
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -454,7 +480,7 @@ const queryBase = define({
           )
         : snap.page;
 
-    const linked = await linkedTitles(ctx.deps.db, snap.table, page.rows);
+    const linked = snap.mode === "memory" ? titlesFromLinked(snap.linkedRows) : snap.linked;
     const staleReasons = [snap.skippedStaleReason, snap.linkedStaleReason].filter((r): r is string =>
       Boolean(r),
     );
@@ -464,7 +490,18 @@ const queryBase = define({
         ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${snap.table.calcDay ?? "unknown"}]`
         : "";
     const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;
-    return [head, ...page.rows.map((r) => rowLine(snap.table, r, snap.names, linked, ctx.redact))].join("\n");
+    // Normalize any pending SQL-fallback rows before rendering so `propText` never throws on pre-migration shapes.
+    const displayRows =
+      snap.mode === "sql" && snap.table.calcDoneVersion < snap.table.calcVersion
+        ? page.rows.map((r) =>
+            r.calcVersion < snap.table.calcVersion
+              ? { ...r, props: normalizeRowProps(snap.table.defs, r.props) }
+              : r,
+          )
+        : page.rows;
+    return [head, ...displayRows.map((r) => rowLine(snap.table, r, snap.names, linked, ctx.redact))].join(
+      "\n",
+    );
   },
 });
 

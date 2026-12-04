@@ -26,6 +26,7 @@ import { CODE_MODE_ALLOWLIST, CODE_RUN_TOOL } from "./tool";
 
 const {
   boardColumns,
+  dbCalcDirty,
   dbRows,
   dbTables,
   files,
@@ -1947,10 +1948,19 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const hasStale = text.includes('freshness: "stale"');
       const isOld99 = text.includes('"Total":"99"');
       const isFresh6 = text.includes('"Total":"6"');
-      // Returned values and freshness MUST agree from one snapshot: never old 99 without `freshness: "stale"`.
+      // During the concurrent race, a REPEATABLE READ snapshot may fall between row-update commit and
+      // calcDoneVersion commit (`Total=6` with `stale`), which is safe; it must NEVER return old `99` without `stale`.
       expect(isOld99 || isFresh6).toBe(true);
       if (isOld99) expect(hasStale).toBe(true);
-      if (isFresh6) expect(hasStale).toBe(false);
+
+      // Once `runRecalc` has settled, the subsequent query must return `Total=6` WITHOUT `freshness: "stale"`.
+      const postOut = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "RaceProjects" })).text;',
+      });
+      expect(postOut.isError).toBe(false);
+      const postText = parseResultJson(postOut.content) as string;
+      expect(postText).toContain('"Total":"6"');
+      expect(postText).not.toContain('freshness: "stale"');
     },
     SERVER_TEST_MS,
   );
@@ -2025,6 +2035,202 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(afterTable?.calcDoneVersion).toBe(savedTable.calcDoneVersion);
       expect(afterR1?.computed).toEqual({ p_val: 10 });
       expect(afterR2?.computed).toEqual({ p_val: 10 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "pending select -> multi_select schema migration normalizes rows in memory without crashing propText or writing to DB",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "PendingSelectToMulti");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      // Table with ZERO formulas and ZERO rollups: only Title + `Tags` (select).
+      const base = await bApi.create(workspaceId, { title: "TagMigrationBase" });
+      const initialTable = base.tables[0];
+      if (!initialTable) throw new Error("TagMigrationBase missing");
+      const selectTable = await bApi.saveSchema(workspaceId, base.id, initialTable.id, {
+        parentVersion: initialTable.schemaVersion,
+        defs: [
+          ...initialTable.defs,
+          {
+            id: "p_tags",
+            name: "Tags",
+            type: "select",
+            options: [
+              { id: "opt_urgent", name: "Urgent" },
+              { id: "opt_later", name: "Later" },
+            ],
+          },
+        ],
+      });
+      const r1 = await bApi.createRow(workspaceId, base.id, selectTable.id, {
+        props: { [selectTable.titlePropId]: "Card 1", p_tags: "opt_urgent" },
+      });
+      const r2 = await bApi.createRow(workspaceId, base.id, selectTable.id, {
+        props: { [selectTable.titlePropId]: "Card 2", p_tags: "opt_later" },
+      });
+
+      // Convert `Tags` from `select` to `multi_select` via real `saveSchema` while recalc is paused.
+      // Persisted rows still hold scalar `"opt_urgent"` / `"opt_later"` until the worker migrates them.
+      const pausedDeps = { ...server.deps };
+      await stopRecalcs(pausedDeps);
+      const [beforeTable] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, selectTable.id));
+      if (!beforeTable) throw new Error("table missing");
+
+      const migratedTable = await saveSchema(pausedDeps, beforeTable, {
+        parentVersion: beforeTable.schemaVersion,
+        defs: beforeTable.defs.map((d) => (d.id === "p_tags" ? { ...d, type: "multi_select" as const } : d)),
+      });
+      expect(migratedTable.calcDoneVersion).toBeLessThan(migratedTable.calcVersion);
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // 1. Within row cap: normalizes scalar `"opt_urgent"` -> `["opt_urgent"]` in memory, renders `["Urgent"]`.
+      const withinOut = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "TagMigrationBase" })).text;',
+      });
+      expect(withinOut.isError).toBe(false);
+      const withinText = parseResultJson(withinOut.content) as string;
+      const withinTags = withinText
+        .split("\n")
+        .slice(1)
+        .map((line) => (JSON.parse(line) as { values: { Tags: string } }).values.Tags);
+      expect(withinTags).toEqual(['["Urgent"]', '["Later"]']);
+
+      // 2. Above row cap (cap=1, 2 rows): SQL fallback still normalizes page rows before rendering and marks stale.
+      const aboveOut = await run.call(
+        CODE_RUN_TOOL,
+        { code: 'return (await call("query_base", { base: "TagMigrationBase", limit: 2 })).text;' },
+        { pureReadRecomputeMaxRows: 1 },
+      );
+      expect(aboveOut.isError).toBe(false);
+      const aboveText = parseResultJson(aboveOut.content) as string;
+      expect(aboveText).toContain('freshness: "stale"');
+      const aboveTags = aboveText
+        .split("\n")
+        .slice(1)
+        .map((line) => (JSON.parse(line) as { values: { Tags: string } }).values.Tags);
+      expect(aboveTags).toEqual(['["Urgent"]', '["Later"]']);
+
+      // Zero DB writes: persisted rows still store the unmigrated scalar option IDs and calcDoneVersion is untouched.
+      const [afterTable] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.id, selectTable.id));
+      const [afterR1] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r1.id));
+      const [afterR2] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r2.id));
+      expect(afterTable?.calcDoneVersion).toBe(migratedTable.calcDoneVersion);
+      expect(afterR1?.props.p_tags).toBe("opt_urgent");
+      expect(afterR2?.props.p_tags).toBe("opt_later");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "unpropagated db_calc_dirty notice on a linked table triggers in-memory rollup recompute within cap and stale fallback above cap without unrelated false positives",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "CalcDirtyWindow");
+      const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
+      const bApi = basesApi(ana.browser);
+
+      const tasksBase = await bApi.create(workspaceId, { title: "DirtyTasks" });
+      const tasksInit = tasksBase.tables[0];
+      if (!tasksInit) throw new Error("DirtyTasks missing");
+      const tasksTable = await bApi.saveSchema(workspaceId, tasksBase.id, tasksInit.id, {
+        parentVersion: tasksInit.schemaVersion,
+        defs: [...tasksInit.defs, { id: "p_hours", name: "Hours", type: "number" }],
+      });
+      const t1 = await bApi.createRow(workspaceId, tasksBase.id, tasksTable.id, {
+        props: { [tasksTable.titlePropId]: "T1", p_hours: 3 },
+      });
+
+      const projectsBase = await bApi.create(workspaceId, { title: "DirtyProjects" });
+      const projInit = projectsBase.tables[0];
+      if (!projInit) throw new Error("DirtyProjects missing");
+      const projectsTable = await bApi.saveSchema(workspaceId, projectsBase.id, projInit.id, {
+        parentVersion: projInit.schemaVersion,
+        defs: [
+          ...projInit.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: tasksTable.id } },
+          {
+            id: "p_sum",
+            name: "HoursSum",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_hours", fn: "sum" },
+          },
+        ],
+      });
+      const p1 = await bApi.createRow(workspaceId, projectsBase.id, projectsTable.id, {
+        props: { [projectsTable.titlePropId]: "P1", p_tasks: [t1.id] },
+      });
+      await bApi.createRow(workspaceId, projectsBase.id, projectsTable.id, {
+        props: { [projectsTable.titlePropId]: "P2", p_tasks: [] },
+      });
+
+      // Simulate the window right after Tasks.Hours was updated from 3 -> 10 (with a `db_calc_dirty` row
+      // committed in the same tx), BEFORE `propagate` marks `DirtyProjects.calcDoneVersion < calcVersion`.
+      await server.deps.db
+        .update(dbRows)
+        .set({ props: { [tasksTable.titlePropId]: "T1", p_hours: 10 } })
+        .where(eq(dbRows.id, t1.id));
+      const dirtyId = newId("dcd");
+      await server.deps.db.insert(dbCalcDirty).values({
+        id: dirtyId,
+        workspaceId,
+        tableId: tasksTable.id,
+        rowIds: [t1.id],
+      });
+
+      const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+
+      // 1. Within cap: recomputes in memory and sees fresh HoursSum=10 (not stale 3), with zero DB writes.
+      const withinOut = await run.call(CODE_RUN_TOOL, {
+        code: 'return (await call("query_base", { base: "DirtyProjects" })).text;',
+      });
+      expect(withinOut.isError).toBe(false);
+      const withinText = parseResultJson(withinOut.content) as string;
+      expect(withinText).toContain('"HoursSum":"10"');
+      expect(withinText).not.toContain('freshness: "stale"');
+
+      // 2. Above cap (cap=1, 2 rows): falls back to SQL stale 3 WITH explicit `freshness: "stale"`.
+      const aboveOut = await run.call(
+        CODE_RUN_TOOL,
+        { code: 'return (await call("query_base", { base: "DirtyProjects", limit: 2 })).text;' },
+        { pureReadRecomputeMaxRows: 1 },
+      );
+      expect(aboveOut.isError).toBe(false);
+      const aboveText = parseResultJson(aboveOut.content) as string;
+      expect(aboveText).toContain('freshness: "stale"');
+      expect(aboveText).toContain('"HoursSum":"3"');
+
+      // 3. Unrelated `db_calc_dirty` notice must NOT trigger false-positive stale fallback on `DirtyProjects`.
+      await server.deps.db.delete(dbCalcDirty).where(eq(dbCalcDirty.id, dirtyId));
+      const unrelatedDirtyId = newId("dcd");
+      await server.deps.db.insert(dbCalcDirty).values({
+        id: unrelatedDirtyId,
+        workspaceId,
+        tableId: "dbt_unrelated_table",
+        rowIds: ["dbr_other"],
+      });
+      const cleanOut = await run.call(
+        CODE_RUN_TOOL,
+        { code: 'return (await call("query_base", { base: "DirtyProjects", limit: 2 })).text;' },
+        { pureReadRecomputeMaxRows: 1 },
+      );
+      await server.deps.db.delete(dbCalcDirty).where(eq(dbCalcDirty.id, unrelatedDirtyId));
+      expect(cleanOut.isError).toBe(false);
+      expect(parseResultJson(cleanOut.content) as string).not.toContain('freshness: "stale"');
+
+      // Persisted P1 computed stayed untouched (still 3).
+      const [afterP1] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, p1.id));
+      expect(afterP1?.computed).toEqual({ p_sum: 3 });
     },
     SERVER_TEST_MS,
   );
