@@ -23,6 +23,8 @@ const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
 const QUOTED = /^>\s?(.*)$/;
 const OPEN_FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*).*$/;
 const TABLE_DELIM_CELL = /^:?-{1,}:?$/;
+/** Caps expanded GFM table cells (cols * rows) before padding sparse rows, preventing pathological allocations. */
+export const MAX_TABLE_CELLS = 4000;
 
 function hasControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -32,7 +34,23 @@ function hasControlChar(text: string): boolean {
   return false;
 }
 
-/** Splits a single GFM pipe-table row into trimmed cells, respecting `\|` escapes and inline code spans. */
+/** Whether `text` contains an exact run of `tickLen` backticks starting at or after `from`. */
+function hasClosingBackticks(text: string, from: number, tickLen: number): boolean {
+  let i = from;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let run = 0;
+      while (i + run < text.length && text[i + run] === "`") run += 1;
+      if (run === tickLen) return true;
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/** Splits a single GFM pipe-table row into trimmed cells, respecting `\|` escapes and closed inline code spans. */
 function splitTableRow(line: string): string[] | null {
   if (!line.includes("|")) return null;
   const trimmed = line.trim();
@@ -40,39 +58,46 @@ function splitTableRow(line: string): string[] | null {
 
   const cells: string[] = [];
   let current = "";
-  let inCode = false;
-  let i = 0;
-  const hasLeadingPipe = trimmed.startsWith("|");
-  const start = hasLeadingPipe ? 1 : 0;
-  i = start;
+  let codeTickLen = 0;
+  let endedWithPipe = false;
+  let i = trimmed.startsWith("|") ? 1 : 0;
 
   while (i < trimmed.length) {
     const ch = trimmed[i] ?? "";
-    if (ch === "\\" && !inCode && trimmed[i + 1] === "|") {
+    // Per GFM spec, `\|` unescapes to a literal pipe both outside and inside inline code spans in table cells.
+    if (ch === "\\" && trimmed[i + 1] === "|") {
       current += "|";
+      endedWithPipe = false;
       i += 2;
       continue;
     }
     if (ch === "`") {
-      inCode = !inCode;
-      current += ch;
-      i += 1;
+      let tickLen = 0;
+      while (i + tickLen < trimmed.length && trimmed[i + tickLen] === "`") tickLen += 1;
+      if (codeTickLen === 0) {
+        if (hasClosingBackticks(trimmed, i + tickLen, tickLen)) codeTickLen = tickLen;
+      } else if (tickLen === codeTickLen) {
+        codeTickLen = 0;
+      }
+      current += trimmed.slice(i, i + tickLen);
+      endedWithPipe = false;
+      i += tickLen;
       continue;
     }
-    if (ch === "|" && !inCode) {
+    if (ch === "|" && codeTickLen === 0) {
       cells.push(current.trim());
       current = "";
+      endedWithPipe = true;
       i += 1;
       continue;
     }
     current += ch;
+    endedWithPipe = false;
     i += 1;
   }
 
   // Trailing unescaped pipe terminates the final cell rather than creating an extra empty one.
-  const endsWithUnescapedPipe =
-    trimmed.endsWith("|") && !(trimmed.length >= 2 && trimmed[trimmed.length - 2] === "\\");
-  if (!endsWithUnescapedPipe || current.trim() !== "") {
+  if (!endedWithPipe || current.trim() !== "") {
     cells.push(current.trim());
   }
 
@@ -134,12 +159,15 @@ export function blocksOf(text: string): Block[] {
       continue;
     }
     if (isTableStart(lines, i)) {
+      const start = i;
       const headers = splitTableRow(lines[i] ?? "") ?? [];
       const alignments = parseTableAlignments(lines[i + 1] ?? "", headers.length) ?? [];
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length) {
-        const next = lines[i] ?? "";
+      const cols = headers.length;
+      let j = i + 2;
+      const rawRows: string[][] = [];
+      let exceeded = cols > MAX_TABLE_CELLS;
+      while (j < lines.length) {
+        const next = lines[j] ?? "";
         if (
           next.trim() === "" ||
           OPEN_FENCE.test(next) ||
@@ -151,11 +179,23 @@ export function blocksOf(text: string): Block[] {
           break;
         const cells = splitTableRow(next);
         if (cells === null) break;
-        const normalized = headers.map((_, col) => cells[col] ?? "");
-        rows.push(normalized);
-        i += 1;
+        if (!exceeded) {
+          if ((rawRows.length + 2) * cols > MAX_TABLE_CELLS) {
+            exceeded = true;
+            rawRows.length = 0;
+          } else {
+            rawRows.push(cells);
+          }
+        }
+        j += 1;
       }
-      blocks.push({ kind: "table", headers, alignments, rows });
+      if (exceeded) {
+        blocks.push({ kind: "paragraph", lines: lines.slice(start, j) });
+      } else {
+        const rows = rawRows.map((cells) => headers.map((_, col) => cells[col] ?? ""));
+        blocks.push({ kind: "table", headers, alignments, rows });
+      }
+      i = j;
       continue;
     }
     const take = (pattern: RegExp, stop?: (candidate: string) => boolean) => {

@@ -363,4 +363,86 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     // The code block inside the unread message also renders with its copy button.
     expect(within(log).getByRole("button", { name: "Copy code" })).toBeDefined();
   });
+
+  test("non-virtualized MessageLog prepend adjusts from the live scrollTop when the user scrolled between renders", async () => {
+    const server = newServer();
+    const at = (minutes: number) => new Date(TEST_NOW.getTime() + minutes * 60_000).toISOString();
+    const makeMessage = (id: string, body: string, minutes: number): Message => ({
+      actions: [],
+      agentMentionIds: [],
+      author: { type: "person", id: "usr_jonas" },
+      channelId: "ch_general",
+      clientId: null,
+      createdAt: at(minutes),
+      editedAt: null,
+      id,
+      memories: [],
+      meta: {},
+      reactions: [],
+      receipts: { claimedBy: [], handled: [], viewedBy: [] },
+      replyCount: 0,
+      runId: null,
+      threadId: null,
+      usage: null,
+      body,
+    });
+    server.state.messages = [makeMessage("m_2", "Second", 2), makeMessage("m_3", "Third", 3)];
+    await renderApp({
+      path: "/workspace/workspace_birchwood/channel/ch_general",
+      server,
+      signedInAs: "usr_ana",
+    });
+    const log = await screen.findByRole("log", { name: "Messages" });
+    expect(within(log).getByText("Second")).toBeDefined();
+    const box = document.querySelector<HTMLDivElement>(".chat__scroll");
+    if (box === null) throw new Error("missing .chat__scroll");
+
+    // In happy-dom clientHeight is 0, so MessageLog uses the non-virtualized prepend compensation path.
+    let boxHeight = 1000;
+    let boxTop = 100;
+    Object.defineProperty(box, "scrollHeight", { get: () => boxHeight, configurable: true });
+    Object.defineProperty(box, "scrollTop", {
+      get: () => boxTop,
+      set: (v: number) => {
+        boxTop = v;
+      },
+      configurable: true,
+    });
+
+    // Trigger one render so lastMetrics records scrollHeight=1000 and scrollTop=100.
+    await act(async () => {
+      server.emit("workspace_birchwood", {
+        type: "message.updated",
+        message: makeMessage("m_2", "Second (synced)", 2),
+      });
+    });
+    expect(within(log).getByText("Second (synced)")).toBeDefined();
+
+    // User scrolls from 100 to 400 between renders (no React render occurs).
+    boxTop = 400;
+    fireEvent.scroll(box);
+
+    // An older message prepends at the head and grows scrollHeight by +300.
+    boxHeight = 1300;
+    await act(async () => {
+      server.emit("workspace_birchwood", {
+        type: "message.posted",
+        message: makeMessage("m_1", "First (older)", 1),
+      });
+    });
+    expect(within(log).getByText("First (older)")).toBeDefined();
+    // Preserves live reading position: 400 + 300 = 700 (not stale 100 + 300 = 400).
+    expect(boxTop).toBe(700);
+
+    // Without an intermediate scroll, another prepend (+200) shifts from 700 to 900.
+    boxHeight = 1500;
+    await act(async () => {
+      server.emit("workspace_birchwood", {
+        type: "message.posted",
+        message: makeMessage("m_0", "Earliest (older)", 0),
+      });
+    });
+    expect(within(log).getByText("Earliest (older)")).toBeDefined();
+    expect(boxTop).toBe(900);
+  });
 });

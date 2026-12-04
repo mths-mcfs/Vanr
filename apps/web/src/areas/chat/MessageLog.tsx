@@ -230,6 +230,8 @@ export function MessageLog({
     const element = scroller.current;
     if (element === null) return;
     const onScroll = () => {
+      if (lastMetrics.current !== null) lastMetrics.current.scrollTop = element.scrollTop;
+      if (prependAnchor.current !== null) prependAnchor.current.scrollTop = element.scrollTop;
       if (element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END_PX) setUnseen(0);
     };
     element.addEventListener("scroll", onScroll, { passive: true });

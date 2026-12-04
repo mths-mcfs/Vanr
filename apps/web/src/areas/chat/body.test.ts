@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { render, within } from "@testing-library/react";
 import { createElement } from "react";
-import { blocksOf, inlineOf, isSafeHref, type MentionLookup, MessageBody } from "./body.tsx";
+import { blocksOf, inlineOf, isSafeHref, MAX_TABLE_CELLS, type MentionLookup, MessageBody } from "./body.tsx";
 
 const mention: MentionLookup = (handle) =>
   handle === "scout" ? { name: "Scout", kind: "agent" } : undefined;
@@ -51,6 +51,46 @@ describe("a message's text", () => {
         ],
       },
     ]);
+  });
+
+  test("unescapes \\| inside inline code spans in table cells per GFM spec", () => {
+    const md = ["| Expr | Note |", "| --- | --- |", "| `a \\| b` | API \\| v2 |"].join("\n");
+    expect(blocksOf(md)).toEqual([
+      {
+        kind: "table",
+        headers: ["Expr", "Note"],
+        alignments: [null, null],
+        rows: [["`a | b`", "API | v2"]],
+      },
+    ]);
+    const { container } = render(createElement(MessageBody, { text: md, mention }));
+    expect(container.querySelector("td code")?.textContent).toBe("a | b");
+  });
+
+  test("treats unclosed backticks in table cells as literal text without swallowing following cells", () => {
+    const md = ["| A | B |", "| --- | --- |", "| `unfinished | keep |", "| ``a | b`` | closed |"].join("\n");
+    expect(blocksOf(md)).toEqual([
+      {
+        kind: "table",
+        headers: ["A", "B"],
+        alignments: [null, null],
+        rows: [
+          ["`unfinished", "keep"],
+          ["``a | b``", "closed"],
+        ],
+      },
+    ]);
+  });
+
+  test("falls back to paragraph when an expanded GFM table exceeds the cell budget", () => {
+    const cols = 100;
+    const header = `| ${Array.from({ length: cols }, (_, i) => `c${i}`).join(" | ")} |`;
+    const delim = `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`;
+    const bodyRows = Math.floor(MAX_TABLE_CELLS / cols) + 5;
+    const rows = Array.from({ length: bodyRows }, (_, i) => `| r${i} |`);
+    const blocks = blocksOf([header, delim, ...rows].join("\n"));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.kind).toBe("paragraph");
   });
 
   test("does not turn lines with pipes into a table without a valid delimiter row", () => {
