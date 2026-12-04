@@ -141,9 +141,7 @@ function parseDavStatus(node: unknown, required: boolean): { ok: boolean; status
   const raw = pureTextOf(node);
   if (raw === null) throw incompleteDav("Malformed status in CalDAV response");
   const trimmed = raw.trim();
-  const match =
-    /^HTTP\/\d(?:\.\d)?[ \t]+(\d{3})(?:[ \t]+[^\r\n]*)?$/i.exec(trimmed) ??
-    /^(\d{3})(?:[ \t]+[^\r\n]*)?$/.exec(trimmed);
+  const match = /^HTTP\/\d(?:\.\d)?[ \t]+(\d{3})(?:[ \t]+[^\r\n]*)?$/i.exec(trimmed);
   if (!match) throw incompleteDav("Invalid status in CalDAV response");
   const code = Number(match[1]);
   if (code < 100 || code > 599) throw incompleteDav("Invalid status code in CalDAV response");

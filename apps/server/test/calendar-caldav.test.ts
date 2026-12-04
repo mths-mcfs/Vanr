@@ -41,6 +41,18 @@ describe("CalDAV busy-time sync", () => {
   const caldavRequests: { method: string; path: string; auth: string | null }[] = [];
   let reportEventsXml = "";
   let multiHomeOneOverride: string | null = null;
+  const fetchDav = (path: string) =>
+    fetchCalDavBusy(
+      server.deps,
+      { v: 1, kind: "caldav", url: `${caldavUrl}${path}`, username: "alice", password: "s3cr3t-pass!" },
+      {
+        range: { from: new Date(BASE), to: new Date(BASE + 7 * 86_400_000) },
+        timezone: "UTC",
+        maxBytes: 2_000_000,
+        timeoutMs: 15_000,
+        busyMax: 2000,
+      },
+    );
 
   const makeWorkReportXml = (
     summary: string,
@@ -1013,6 +1025,7 @@ END:VCALENDAR</c:calendar-data>
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat><d:prop><d:getetag/></d:prop><d:status><x/></d:status></d:propstat></d:response></d:multistatus>`,
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 200 OK<x/></d:status></d:propstat></d:response></d:multistatus>`,
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href>${okCalPropstat}<d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>`,
+        `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href><d:propstat><d:prop><cal:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bare-status-1\r\nDTSTART:20261103T140000Z\r\nDTEND:20261103T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</cal:calendar-data></d:prop><d:status>200 OK</d:status></d:propstat></d:response></d:multistatus>`,
       ]) {
         reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
         expect(
@@ -1030,6 +1043,10 @@ END:VCALENDAR</c:calendar-data>
         ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
         expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
       }
+      await expect(fetchDav("/dav/calendars/alice/work/")).rejects.toMatchObject({
+        status: 502,
+        code: "calendar.outside_incomplete",
+      });
 
       // Restore complete read so readAt is vouched for again.
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
@@ -1392,6 +1409,7 @@ END:VCALENDAR</c:calendar-data>
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat xml:lang="en"/></d:response>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status><x/></d:status></d:propstat></d:response>`,
         `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat><d:prop xml:lang="en"/><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>`,
+        `<d:response><d:href>/dav/multi-home/one/</d:href>${selfColPs}<d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status>404 Not Found</d:status></d:propstat></d:response>`,
       ]) {
         multiHomeOneOverride = null;
         expect(
@@ -1410,6 +1428,10 @@ END:VCALENDAR</c:calendar-data>
           s2.u.user.id,
         ]);
       }
+      await expect(fetchDav("/dav/multi-home/")).rejects.toMatchObject({
+        status: 502,
+        code: "calendar.outside_incomplete",
+      });
     } finally {
       multiHomeOneOverride = null;
     }
