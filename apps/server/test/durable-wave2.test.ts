@@ -1683,7 +1683,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             channelId: chId,
             memberType: "agent",
             memberId: agt.id,
-            joinedAt: new Date(),
           });
           return insertRoutine(s1.deps, {
             workspaceId,

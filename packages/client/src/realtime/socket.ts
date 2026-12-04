@@ -625,9 +625,10 @@ export class RealtimeClient {
     raw: unknown,
   ) {
     if (frame.channelId !== undefined && frame.seq !== undefined) {
+      const frameSeq = frame.seq;
       const resume = this.pendingResume.get(frame.channelId);
       if (resume) {
-        if (frame.seq <= resume.confirmed) {
+        if (frameSeq <= resume.confirmed) {
           if (frame.replay === true && resume.acked) {
             resume.remainingReplay = Math.max(0, resume.remainingReplay - 1);
             if (resume.remainingReplay === 0) this.finishResume(frame.channelId, resume);
@@ -639,7 +640,7 @@ export class RealtimeClient {
           // BEFORE emitting this replayed frame and advancing `confirmed`, so requester-only events
           // received pre-ack (e.g. seq 2 before channel replay seq 3) are never dropped.
           const earlier = [...resume.buffered.entries()]
-            .filter(([seq]) => seq < frame.seq)
+            .filter(([seq]) => seq < frameSeq)
             .sort((a, b) => a[0] - b[0]);
           for (const [seq, item] of earlier) {
             resume.buffered.delete(seq);
