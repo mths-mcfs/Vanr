@@ -410,6 +410,41 @@ describe("the command palette", () => {
     await app.user.keyboard("{Enter}");
     await waitFor(() => expect(app.address()).toBe(`${HOME}/settings/members`));
   });
+
+  test("resolves open base and base view tab titles from getBase after reload and matches view names fuzzily", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases.find((base) => base.title === "Tasks");
+    const firstView = tasks?.views[0];
+    if (tasks === undefined || firstView === undefined) throw new Error("the fake server has no Tasks base");
+    tasks.views = [firstView, { ...firstView, id: "view_second", name: "Second look" }];
+
+    const store = memoryStore();
+    store.setItem(
+      STORAGE_KEYS.tabs,
+      JSON.stringify({
+        owner: "usr_ana",
+        workspaces: {
+          [WS]: [
+            {
+              routeId: "base",
+              params: { workspaceId: WS, baseId: tasks.id },
+              search: { view: "view_second" },
+            },
+            { routeId: "home", params: { workspaceId: WS }, search: {} },
+          ],
+        },
+      }),
+    );
+
+    const app = await open(HOME, { server, store });
+    const input = await palette();
+    await waitFor(() => expect(options()).toContain("Tasks · Second look"));
+    await app.user.keyboard("secnd");
+    expect(options()[0]).toBe("Tasks · Second look");
+    await app.user.keyboard("{Enter}");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/bases/${tasks.id}?view=view_second`));
+    expect(input.isConnected).toBe(false);
+  });
 });
 
 describe("Ctrl+B", () => {
@@ -685,7 +720,7 @@ describe("global navigation chords and shortcuts dialog", () => {
     expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeDefined();
   });
 
-  test("a prevented intervening key clears pending chord progress (g -> prevented x -> h does not navigate)", async () => {
+  test("a prevented or stopped intervening key clears pending chord progress (g -> x -> h does not navigate)", async () => {
     const app = await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
 
@@ -693,6 +728,10 @@ describe("global navigation chords and shortcuts dialog", () => {
     taken.tabIndex = 0;
     taken.addEventListener("keydown", (event) => {
       if (event.key === "x") event.preventDefault();
+      if (event.key === "z") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
     });
     document.body.append(taken);
     taken.focus();
@@ -703,12 +742,82 @@ describe("global navigation chords and shortcuts dialog", () => {
       sendKey(taken, "h");
       expect(app.address()).toBe(`${HOME}/wiki`);
 
+      // Also when the target stops propagation so the event never reaches document/window bubble.
+      sendKey(taken, "g");
+      const zEvent = sendKey(taken, "z");
+      expect(zEvent.defaultPrevented).toBe(true);
+      sendKey(taken, "h");
+      expect(app.address()).toBe(`${HOME}/wiki`);
+
       // Normal g -> h still works right after.
       sendKey(taken, "g");
       sendKey(taken, "h");
       await waitFor(() => expect(app.address()).toBe(HOME));
     } finally {
       taken.remove();
+    }
+  });
+
+  test("open modal/dialog overlays inside an open shadow root block g, Mod+B, and ?", async () => {
+    const app = await open(`${HOME}/wiki`);
+    await screen.findByRole("heading", { level: 1, name: "Wiki" });
+
+    const cases = [
+      {
+        name: "shadow <dialog open>",
+        make: () => {
+          const dialog = document.createElement("dialog");
+          dialog.setAttribute("open", "");
+          return dialog;
+        },
+      },
+      {
+        name: 'shadow [role="dialog"]',
+        make: () => {
+          const dialog = document.createElement("div");
+          dialog.setAttribute("role", "dialog");
+          return dialog;
+        },
+      },
+      {
+        name: 'shadow [aria-modal="true"]',
+        make: () => {
+          const dialog = document.createElement("div");
+          dialog.setAttribute("aria-modal", "true");
+          return dialog;
+        },
+      },
+    ];
+
+    for (const { name, make } of cases) {
+      const host = document.createElement("div");
+      const shadow = host.attachShadow({ mode: "open" });
+      const overlay = make();
+      const button = document.createElement("button");
+      overlay.append(button);
+      shadow.append(overlay);
+      document.body.append(host);
+      button.focus();
+
+      try {
+        const gEvent = sendKey(button, "g", { composed: true });
+        expect(gEvent.defaultPrevented, `${name}: g`).toBe(false);
+        const hEvent = sendKey(button, "h", { composed: true });
+        expect(hEvent.defaultPrevented, `${name}: h`).toBe(false);
+        expect(app.address(), `${name}: g h blocked`).toBe(`${HOME}/wiki`);
+
+        const bEvent = sendKey(button, "b", { ctrlKey: true, composed: true });
+        expect(bEvent.defaultPrevented, `${name}: Mod+B`).toBe(false);
+        expect(list() === null, `${name}: sidebar unchanged`).toBe(false);
+
+        const qEvent = sendKey(button, "?", { shiftKey: true, composed: true });
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+        expect(qEvent.defaultPrevented, `${name}: ?`).toBe(false);
+        expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }), `${name}: no dialog`).toBeNull();
+      } finally {
+        button.blur();
+        host.remove();
+      }
     }
   });
 });

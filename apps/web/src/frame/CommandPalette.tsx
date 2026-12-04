@@ -1,6 +1,7 @@
 // Mod+K: accent-folded fuzzy search across open tabs, channels, agents, workspace areas and frame
 // actions via MiniSearch, always falling back to full workspace search.
-import { useApiQuery } from "@vanr/client/react";
+import { useQueries } from "@tanstack/react-query";
+import { queryKey, shouldRetry, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { AgentSigil, Dialog, DialogContent, Icon } from "@vanr/ui";
 import { Hash, Keyboard, type LucideIcon, Moon, PanelLeft, Search, Settings, Sun } from "lucide-react";
 import MiniSearch from "minisearch";
@@ -164,12 +165,42 @@ function Commands({
   const otherTabs = useMemo(() => tabs.filter((tab) => tabId(tab) !== activeTab), [tabs, activeTab]);
   const hasPersonDmTab = otherTabs.some((tab) => tab.routeId === "dmPerson");
   const hasWikiPageTab = otherTabs.some((tab) => tab.routeId === "wikiPage");
+  const baseIds = useMemo(
+    () => [
+      ...new Set(
+        otherTabs.flatMap((tab) =>
+          (tab.routeId === "base" || tab.routeId === "baseRow") && tab.params.baseId
+            ? [tab.params.baseId]
+            : [],
+        ),
+      ),
+    ],
+    [otherTabs],
+  );
 
+  const client = useVanrClient();
   const channels = useApiQuery("listChannels", { workspaceId }).data;
   const dms = useApiQuery("getDms", { workspaceId }).data;
   const agents = useApiQuery("listAgents", { workspaceId }).data;
   const people = useApiQuery("getPeople", { workspaceId }, { enabled: hasPersonDmTab }).data;
   const wikiPages = useApiQuery("listWikiPages", { workspaceId }, { enabled: hasWikiPageTab }).data;
+  const baseQueries = useQueries({
+    queries: baseIds.map((baseId) => ({
+      queryKey: queryKey(client, "getBase", { workspaceId, baseId }),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        client.call("getBase", { workspaceId, baseId }, { signal }),
+      retry: shouldRetry,
+    })),
+  });
+  const basesById = useMemo(() => {
+    const map = new Map<string, NonNullable<(typeof baseQueries)[number]["data"]>>();
+    for (let i = 0; i < baseIds.length; i++) {
+      const id = baseIds[i];
+      const data = baseQueries[i]?.data;
+      if (id !== undefined && data !== undefined) map.set(id, data);
+    }
+    return map;
+  }, [baseIds, baseQueries]);
   const typed = query.trim();
 
   const allItems = useMemo((): readonly Item[] => {
@@ -206,6 +237,16 @@ function Commands({
             : (wikiPages.find((page) => page.slug === params.pageId)?.title ??
                 lookup("route.wikiPage") ??
                 "");
+        case "base":
+        case "baseRow": {
+          const baseData = params.baseId === undefined ? undefined : basesById.get(params.baseId);
+          if (baseData === undefined) return fallback;
+          const view =
+            baseData.views.length > 1
+              ? baseData.views.find((each) => each.id === tab.search.view)?.name
+              : undefined;
+          return view === undefined ? baseData.title : t("tabs.view", { base: baseData.title, view });
+        }
         case "settings":
           return lookup(`settings.${params.section}`) ?? fallback;
         default:
@@ -319,6 +360,7 @@ function Commands({
     agents,
     people,
     wikiPages,
+    basesById,
     dark,
     listCollapsed,
     t,

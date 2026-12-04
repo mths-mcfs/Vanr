@@ -86,6 +86,39 @@ export function isTextSurface(node: EventTarget | null): boolean {
   return false;
 }
 
+/** Whether a node or any of its ancestors (across shadow roots) is an open modal/dialog/menu overlay. */
+export function isOverlaySurface(node: EventTarget | null): boolean {
+  let current: EventTarget | null = node;
+  while (current !== null) {
+    if (current instanceof Element) {
+      if (current.closest(OPEN_OVERLAY_SELECTOR) !== null) return true;
+      try {
+        if (current.closest("dialog:modal") !== null) return true;
+      } catch {
+        // Environments without :modal pseudo-class support fall back to OPEN_OVERLAY_SELECTOR.
+      }
+      const root = current.getRootNode();
+      current = typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null;
+      continue;
+    }
+    if (typeof Node !== "undefined" && current instanceof Node) {
+      current = current.parentElement;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** Resolves the deepest focused element across nested open shadow roots. */
+function getDeepActiveElement(doc: Document): Element | null {
+  let active = doc.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
 /** Whether a modal dialog, drawer, alertdialog or menu is currently open in the document. */
 export function hasOpenOverlay(doc: Document): boolean {
   return doc.querySelector(OPEN_OVERLAY_SELECTOR) !== null;
@@ -94,20 +127,22 @@ export function hasOpenOverlay(doc: Document): boolean {
 /**
  * Pre-dispatch gate for guarded frame shortcuts (chords, `?`, sidebar toggle).
  * Returns true whenever the event or focus belongs to a text surface, rich editor, terminal, open
- * overlay, IME composition, key repeat or an already-handled (`defaultPrevented`) event.
+ * overlay (including inside shadow DOM), IME composition, key repeat or an already-handled
+ * (`defaultPrevented`) event.
  */
 export function shouldBlockFrameShortcut(event: KeyboardEvent | null, doc: Document = document): boolean {
   if (event !== null) {
     if (event.defaultPrevented || event.isComposing || event.repeat) return true;
-    if (isTextSurface(event.target)) return true;
+    if (isTextSurface(event.target) || isOverlaySurface(event.target)) return true;
     if (
       typeof event.composedPath === "function" &&
-      event.composedPath().some((node) => isTextSurface(node))
+      event.composedPath().some((node) => isTextSurface(node) || isOverlaySurface(node))
     ) {
       return true;
     }
   }
-  if (isTextSurface(doc.activeElement)) return true;
+  const active = getDeepActiveElement(doc);
+  if (isTextSurface(active) || isOverlaySurface(active)) return true;
   if (hasOpenOverlay(doc)) return true;
   return false;
 }
@@ -132,23 +167,34 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
   const activeKeydown = useRef<KeyboardEvent | null>(null);
+  const pendingBubbleKeydown = useRef<KeyboardEvent | null>(null);
   const lastResetEvent = useRef<KeyboardEvent | null>(null);
   const mounted = useRef(true);
   const pendingShortcutsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useLayoutEffect(() => {
     mounted.current = true;
+    const resetOnce = (event: KeyboardEvent) => {
+      if (lastResetEvent.current === event) return;
+      lastResetEvent.current = event;
+      getHotkeyManager().resetSequenceProgress();
+    };
     const onCapture = (event: KeyboardEvent) => {
       activeKeydown.current = event;
-      if (!isModifierKey(normalizeKeyName(event.key)) && shouldBlockFrameShortcut(event, document)) {
-        if (lastResetEvent.current !== event) {
-          lastResetEvent.current = event;
-          getHotkeyManager().resetSequenceProgress();
-        }
+      if (isModifierKey(normalizeKeyName(event.key))) return;
+      // If the prior non-modifier bubbling keydown never reached window bubble (stopPropagation),
+      // clear any pending chord prefix before the matcher sees this key.
+      const prev = pendingBubbleKeydown.current;
+      if (prev !== null && prev !== event) {
+        pendingBubbleKeydown.current = null;
+        resetOnce(prev);
       }
+      if (event.bubbles) pendingBubbleKeydown.current = event;
+      if (shouldBlockFrameShortcut(event, document)) resetOnce(event);
     };
     const onBubble = (event: KeyboardEvent) => {
       if (activeKeydown.current === event) activeKeydown.current = null;
+      if (pendingBubbleKeydown.current === event) pendingBubbleKeydown.current = null;
     };
     window.addEventListener("keydown", onCapture, true);
     document.addEventListener("keydown", onCapture, true);
@@ -163,6 +209,7 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
       document.removeEventListener("keydown", onCapture, true);
       window.removeEventListener("keydown", onBubble, false);
       activeKeydown.current = null;
+      pendingBubbleKeydown.current = null;
       lastResetEvent.current = null;
     };
   }, []);
