@@ -147,39 +147,4 @@ export function useOnNavigate(handler: () => void): void {
   }, [address]);
 }
 
-const isCommand = (event: KeyboardEvent, key: string) =>
-  event.key.toLowerCase() === key && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
-
-/** Ctrl+K or Command+K, wherever the focus is. */
-export function useCommandKey(run: () => void): void {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (!isCommand(event, "k")) return;
-      event.preventDefault();
-      run();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [run]);
-}
-
-const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
-
-function isEditable(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  return (target instanceof HTMLElement && target.isContentEditable) || target.closest(EDITABLE) !== null;
-}
-
-/** Ctrl+B or Command+B, except where it means bold: in anything being written, or taken by someone else. */
-export function useListKey(run: () => void): void {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || !isCommand(event, "b")) return;
-      if (isEditable(event.target) || isEditable(document.activeElement)) return;
-      event.preventDefault();
-      run();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [run]);
-}
+export { type FrameHotkeyActions, useFrameHotkeys } from "./hotkeys.ts";

@@ -5,6 +5,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { type App, newServer, renderApp, setViewportWidth } from "../../test/app.tsx";
 import { APPEARANCE, readAppearance } from "../app/theme.tsx";
 import { memoryStore, STORAGE_KEYS } from "../platform/storage.ts";
+import { foldText, rankPaletteItems } from "./CommandPalette.tsx";
 
 const WS = "workspace_birchwood";
 const HOME = `/workspace/${WS}`;
@@ -338,23 +339,103 @@ describe("the command palette", () => {
     await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
     await waitFor(() => expect(document.activeElement === toggle).toBe(true));
   });
+
+  test("accent folding matches Ações and Reunião, ranks exact/prefix ahead of fuzzy, and searches open tabs", async () => {
+    expect(foldText("Ações de Reunião")).toBe("acoes de reuniao");
+    const ranked = rankPaletteItems(
+      [
+        { id: "fuzzy", label: "Acos" },
+        { id: "prefix", label: "Ações urgentes" },
+        { id: "exact", label: "Ações" },
+        { id: "reuniao", label: "Reunião semanal" },
+      ],
+      "acoes",
+    );
+    expect(ranked.map((hit) => hit.item.id)).toEqual(["exact", "prefix", "fuzzy"]);
+    expect(
+      rankPaletteItems([{ id: "reuniao", label: "Reunião semanal" }], "reuniao").map((h) => h.item.id),
+    ).toEqual(["reuniao"]);
+    expect(
+      rankPaletteItems([{ id: "reuniao", label: "Reunião semanal" }], "reunao").map((h) => h.item.id),
+    ).toEqual(["reuniao"]);
+
+    const server = newServer();
+    server.state.channels.push(
+      {
+        id: "ch_acoes",
+        workspaceId: WS,
+        name: "Ações",
+        topic: "",
+        isGeneral: false,
+        visibility: "public",
+        budgetPerMonthUsd: null,
+        createdAt: new Date(0).toISOString(),
+        memberIds: ["usr_ana"],
+      },
+      {
+        id: "ch_reuniao",
+        workspaceId: WS,
+        name: "Reunião",
+        topic: "",
+        isGeneral: false,
+        visibility: "public",
+        budgetPerMonthUsd: null,
+        createdAt: new Date(0).toISOString(),
+        memberIds: ["usr_ana"],
+      },
+    );
+    const app = await open(`${HOME}/settings/members`, { server });
+    await waitFor(() => expect(names()).toEqual(["Members"]));
+    await visit(app, "");
+    await waitFor(() => expect(names()).toEqual(["Members", "Home"]));
+
+    await palette();
+    await waitFor(() => expect(options()).toContain("Ações"));
+    await app.user.keyboard("acoes");
+    expect(options()[0]).toBe("Ações");
+
+    const input = await field();
+    await app.user.clear(input);
+    await app.user.keyboard("reuniao");
+    expect(options()[0]).toBe("Reunião");
+
+    await app.user.clear(input);
+    await app.user.keyboard("reunao");
+    expect(options()[0]).toBe("Reunião");
+
+    // Open tabs from TabStore are searchable and jump directly to the open tab.
+    await app.user.clear(input);
+    await app.user.keyboard("membrs");
+    expect(options()[0]).toBe("Members");
+    await app.user.keyboard("{Enter}");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/settings/members`));
+  });
 });
 
 describe("Ctrl+B", () => {
-  const press = (target: Element) =>
-    fireEvent.keyDown(target, { key: "b", ctrlKey: true, bubbles: true, cancelable: true });
+  const press = (target: Element, key = "b") => {
+    const event = new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => {
+      target.dispatchEvent(event);
+    });
+    return event;
+  };
 
-  test("collapses and expands the list", async () => {
+  test("collapses and expands the list with Mod+B and Mod+\\", async () => {
     await open();
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
     expect(list() === null).toBe(false);
-    press(document.body);
+    press(document.body, "b");
     expect(list() === null).toBe(true);
-    press(document.body);
+    press(document.body, "b");
+    expect(list() === null).toBe(false);
+    press(document.body, "\\");
+    expect(list() === null).toBe(true);
+    press(document.body, "\\");
     expect(list() === null).toBe(false);
   });
 
-  test("is left to whoever writes: a field, a rich text, or a key someone already took", async () => {
+  test("is left to whoever writes: a field, a rich text, .milkdown, or a key someone already took", async () => {
     await open(`${HOME}/channel/ch_general`);
     const composer = await screen.findByRole("textbox", { name: /general/ });
     composer.focus();
@@ -365,14 +446,216 @@ describe("Ctrl+B", () => {
     editor.setAttribute("contenteditable", "true");
     const bold = document.createElement("b");
     editor.append(bold);
+
+    const milkdown = document.createElement("div");
+    milkdown.className = "milkdown";
+    const prose = document.createElement("div");
+    prose.setAttribute("tabindex", "0");
+    milkdown.append(prose);
+
     const taken = document.createElement("div");
     taken.addEventListener("keydown", (event) => event.preventDefault());
-    document.body.append(editor, taken);
+    document.body.append(editor, milkdown, taken);
     composer.blur();
-    press(bold);
+
+    expect(press(bold).defaultPrevented).toBe(false);
+    prose.focus();
+    expect(press(prose).defaultPrevented).toBe(false);
+    prose.blur();
     press(taken);
     expect(list() === null).toBe(false);
     editor.remove();
+    milkdown.remove();
+    taken.remove();
+  });
+});
+
+describe("global navigation chords and shortcuts dialog", () => {
+  const sendKey = (target: EventTarget, key: string, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+    act(() => {
+      target.dispatchEvent(event);
+    });
+    return event;
+  };
+
+  test("g h, g c, g w, g f, and g a jump to the workspace routes", async () => {
+    const app = await open(`${HOME}/wiki`);
+    await screen.findByRole("heading", { level: 1, name: "Wiki" });
+    await screen.findByRole("link", { name: /general/ });
+
+    sendKey(document.body, "g");
+    sendKey(document.body, "h");
+    await waitFor(() => expect(app.address()).toBe(HOME));
+
+    sendKey(document.body, "g");
+    sendKey(document.body, "c");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/channel/ch_general`));
+
+    sendKey(document.body, "g");
+    sendKey(document.body, "w");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/wiki`));
+
+    sendKey(document.body, "g");
+    sendKey(document.body, "f");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/files`));
+
+    sendKey(document.body, "g");
+    sendKey(document.body, "a");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/assignments`));
+  });
+
+  test("? opens the accessible shortcuts dialog with chord badges, Escape closes it and restores focus", async () => {
+    const app = await open();
+    const button = await screen.findByRole("button", { name: "Hide navigation" });
+    act(() => button.focus());
+
+    sendKey(button, "?", { shiftKey: true });
+    const dialog = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
+    expect(within(dialog).getByText("Go to")).toBeDefined();
+    expect(within(dialog).getByText("Chat")).toBeDefined();
+    expect(within(dialog).getAllByText("then").length).toBeGreaterThanOrEqual(5);
+    const kbds = Array.from(dialog.querySelectorAll("kbd")).map((el) => el.textContent);
+    expect(kbds).toContain("g");
+    expect(kbds).toContain("c");
+    expect(kbds).toContain("?");
+
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+    await waitFor(() => expect(document.activeElement === button).toBe(true));
+  });
+
+  test("pre-dispatch guard passes g, ?, and Mod+B untouched inside inputs, editors, xterm, modals, and defaultPrevented targets", async () => {
+    const app = await open(`${HOME}/wiki`);
+    await screen.findByRole("heading", { level: 1, name: "Wiki" });
+
+    const fixtures: { name: string; mount: () => { root: HTMLElement; target: HTMLElement } }[] = [
+      {
+        name: "<input>",
+        mount: () => {
+          const input = document.createElement("input");
+          return { root: input, target: input };
+        },
+      },
+      {
+        name: "<textarea>",
+        mount: () => {
+          const textarea = document.createElement("textarea");
+          return { root: textarea, target: textarea };
+        },
+      },
+      {
+        name: "<select>",
+        mount: () => {
+          const select = document.createElement("select");
+          return { root: select, target: select };
+        },
+      },
+      {
+        name: "[contenteditable]",
+        mount: () => {
+          const root = document.createElement("div");
+          root.setAttribute("contenteditable", "true");
+          const child = document.createElement("span");
+          root.append(child);
+          return { root, target: child };
+        },
+      },
+      {
+        name: ".cm-editor",
+        mount: () => {
+          const root = document.createElement("div");
+          root.className = "cm-editor";
+          const content = document.createElement("div");
+          content.className = "cm-content";
+          content.tabIndex = 0;
+          root.append(content);
+          return { root, target: content };
+        },
+      },
+      {
+        name: ".milkdown",
+        mount: () => {
+          const root = document.createElement("div");
+          root.className = "milkdown";
+          const prose = document.createElement("div");
+          prose.className = "ProseMirror";
+          prose.tabIndex = 0;
+          root.append(prose);
+          return { root, target: prose };
+        },
+      },
+      {
+        name: ".xterm",
+        mount: () => {
+          const root = document.createElement("div");
+          root.className = "xterm";
+          const screenEl = document.createElement("div");
+          screenEl.className = "xterm-screen";
+          screenEl.tabIndex = 0;
+          root.append(screenEl);
+          return { root, target: screenEl };
+        },
+      },
+      {
+        name: "open modal dialog",
+        mount: () => {
+          const dialog = document.createElement("div");
+          dialog.setAttribute("role", "dialog");
+          const inner = document.createElement("button");
+          dialog.append(inner);
+          return { root: dialog, target: inner };
+        },
+      },
+      {
+        name: "open menu",
+        mount: () => {
+          const menu = document.createElement("div");
+          menu.setAttribute("role", "menu");
+          const item = document.createElement("button");
+          menu.append(item);
+          return { root: menu, target: item };
+        },
+      },
+    ];
+
+    for (const { name, mount } of fixtures) {
+      const { root, target } = mount();
+      document.body.append(root);
+      target.focus();
+
+      // First chord key `g` MUST NOT be prevented (swallowed) before dispatch.
+      const gEvent = sendKey(target, "g");
+      expect(gEvent.defaultPrevented, `${name}: first chord key g`).toBe(false);
+      const hEvent = sendKey(target, "h");
+      expect(hEvent.defaultPrevented, `${name}: second chord key h`).toBe(false);
+      expect(app.address(), `${name}: g h must not navigate`).toBe(`${HOME}/wiki`);
+
+      // `?` MUST NOT open the shortcuts dialog or prevent default.
+      const qEvent = sendKey(target, "?", { shiftKey: true });
+      expect(qEvent.defaultPrevented, `${name}: ?`).toBe(false);
+      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }), `${name}: no dialog`).toBeNull();
+
+      // `Mod+B` MUST NOT be prevented or collapse the sidebar.
+      const bEvent = sendKey(target, "b", { ctrlKey: true });
+      expect(bEvent.defaultPrevented, `${name}: Mod+B`).toBe(false);
+      expect(list() === null, `${name}: sidebar unchanged`).toBe(false);
+
+      target.blur();
+      root.remove();
+    }
+
+    // defaultPrevented passthrough: a handler that already handled g or ? stops frame shortcuts.
+    const taken = document.createElement("div");
+    taken.tabIndex = 0;
+    taken.addEventListener("keydown", (event) => event.preventDefault());
+    document.body.append(taken);
+    taken.focus();
+    sendKey(taken, "g");
+    sendKey(taken, "h");
+    sendKey(taken, "?", { shiftKey: true });
+    expect(app.address()).toBe(`${HOME}/wiki`);
+    expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
     taken.remove();
   });
 });

@@ -48,6 +48,7 @@ export default {
   "palette.title": "Buscar ou ir para",
   "palette.placeholder": "Um canal, um agente, uma área ou uma ação",
   "palette.results": "Lugares e ações",
+  "palette.tabs": "Abas abertas",
   "palette.channels": "Canais",
   "palette.agents": "Agentes",
   "palette.areas": "Áreas",
@@ -57,6 +58,14 @@ export default {
   "palette.dark": "Usar o tema escuro",
   "palette.light": "Usar o tema claro",
   "palette.none": "Nenhum lugar ou ação tem esse nome.",
+
+  "shortcuts.title": "Atalhos de teclado",
+  "shortcuts.description": "Navegue pelo espaço de trabalho sem tirar as mãos do teclado.",
+  "shortcuts.group.general": "Geral",
+  "shortcuts.group.navigation": "Ir para",
+  "shortcuts.toggleSidebar": "Mostrar ou esconder navegação",
+  "shortcuts.then": "depois",
+  "shortcuts.or": "ou",
 
   "look.title": "Personalizar",
   "look.theme": "Tema",
