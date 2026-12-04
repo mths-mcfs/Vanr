@@ -627,6 +627,67 @@ describe("a connector call while the run goes on", () => {
         }
         badSession.stop(true);
       }
+
+      // Overlapping literal + percent-encoded credential forms collapse into [redacted] with zero leaked prefix.
+      const slashCred = "tok/tok";
+      const overlapped = `${slashCred}${encodeURIComponent(slashCred).slice(3)}`;
+      const lowerOverlap = `${slashCred}${encodeURIComponent(slashCred).toLowerCase().slice(3)}`;
+      const overlapServer = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          const msg = (await req.json()) as { id?: number; method?: string };
+          if (msg.method === "server/discover") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                resultType: "complete",
+                supportedVersions: ["2026-07-28"],
+                capabilities: { tools: {} },
+                ttlMs: 0,
+                cacheScope: "private",
+              },
+            });
+          }
+          if (msg.method === "tools/call") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                resultType: "complete",
+                content: [{ type: "text", text: `before ${overlapped} mid ${lowerOverlap} after` }],
+              },
+            });
+          }
+          return new Response(null, { status: 202 });
+        },
+      });
+      try {
+        await server.deps.db
+          .update(connections)
+          .set({
+            serverUrl: `http://localhost:${overlapServer.port}/mcp`,
+            secret: integrationSealer(server.deps).seal(
+              JSON.stringify({ kind: "api_key", apiKey: slashCred }),
+            ),
+            status: "active",
+          })
+          .where(eq(connections.id, connectionId));
+        const all = await toolsFor(server.deps, agent, { channel, threadId: null });
+        const out = await toolRun(server.deps, agent, channel).run(all, "mcp_stock__list_items", {});
+        expect(out.content).toBe("before [redacted] mid [redacted] after");
+        expect(out.content).not.toContain("tok/");
+        expect(out.content).not.toContain("%2F");
+        expect(out.content).not.toContain("%2f");
+      } finally {
+        if (row) {
+          await server.deps.db
+            .update(connections)
+            .set({ serverUrl: row.serverUrl, secret: row.secret, status: row.status })
+            .where(eq(connections.id, connectionId));
+        }
+        overlapServer.stop(true);
+      }
     },
     SERVER_TEST_MS,
   );

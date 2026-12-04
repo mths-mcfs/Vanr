@@ -16,7 +16,13 @@ import { randomId } from "@vanr/engine/ids";
 import { and, asc, eq, exists, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "./context";
-import { DEFAULT_LIMITS, EXTRACT_TIMEOUT_MS, extractZipDocument, type Page } from "./drive-extract-core";
+import {
+  DEFAULT_LIMITS,
+  EXTRACT_TIMEOUT_MS,
+  extractPreparedZipDocument,
+  type Page,
+  type SlideMeta,
+} from "./drive-extract-core";
 import { confirmBlobs, DestinationChanged, discardBlob, StorageUnavailable } from "./integrations/storage";
 import { log } from "./logger";
 import { reindex } from "./search-index";
@@ -76,17 +82,77 @@ export function extractable(type: string, drive: AppDeps["config"]["drive"]): bo
 
 type WorkerMessage = { child: number | null } | { ok: true; pages: Page[] } | { ok: false; error: string };
 
+type ZipPrepMessage =
+  | { ok: true; empty: true }
+  | { ok: true; empty: false; stdin: Uint8Array; slideMeta: SlideMeta }
+  | { ok: false; error: string };
+
 /**
- * Extracts off the request path with a deadline. Zip documents run the native extractor subprocess directly
- * under this supervisor (never inside a Worker that gets terminated), so the child handle is always killed
- * and reaped before settling. Pure-JS extractors (PDF, HTML, text) run in a Worker with a hard timeout.
+ * Phase A of zip extraction: runs synchronous `readZip` + `zipSync` inside a terminable Worker so slow or
+ * hostile archives never block the server's main event loop and can be preempted cleanly with zero native
+ * child processes spawned inside the Worker.
  */
-export function extractInWorker(
+function prepareZipInWorker(
+  bytes: Uint8Array,
+  timeoutMs: number,
+): Promise<{ stdin: Uint8Array; slideMeta: SlideMeta } | null> {
+  if (timeoutMs <= 0) return Promise.reject(new Error("extraction timed out"));
+  const worker = new Worker(new URL("./drive-extract-core.ts", import.meta.url).href);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.terminate();
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("extraction timed out"));
+    }, timeoutMs);
+    worker.onmessage = ({ data }: MessageEvent<ZipPrepMessage>) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!data.ok) reject(new Error(data.error));
+      else resolve(data.empty ? null : { stdin: data.stdin, slideMeta: data.slideMeta });
+    };
+    worker.onerror = (e) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(e.message || "extraction worker crashed"));
+    };
+    worker.onmessageerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("extraction worker message failed"));
+    };
+    worker.postMessage({ zipPrep: true, bytes, limits: DEFAULT_LIMITS }, [bytes.buffer as ArrayBuffer]);
+  });
+}
+
+/**
+ * Extracts off the request path with a deadline.
+ * - Zip documents use a split-phase pipeline: Phase A runs synchronous zip inflation and archive rebuild in
+ *   a terminable Worker (never blocking the main event loop, never spawning children); Phase B runs ONLY the
+ *   async native extractor subprocess directly under this supervisor so the child handle is always killed
+ *   and reaped before settling.
+ * - Pure-JS extractors (PDF, HTML, text) run in a Worker with a hard timeout.
+ */
+export async function extractInWorker(
   bytes: Uint8Array,
   type: string,
   timeoutMs = EXTRACT_TIMEOUT_MS,
 ): Promise<Page[]> {
-  if (isZipDocument(type)) return extractZipDocument(bytes, type, DEFAULT_LIMITS, timeoutMs);
+  if (isZipDocument(type)) {
+    const deadline = Date.now() + timeoutMs;
+    const prepared = await prepareZipInWorker(bytes, timeoutMs);
+    if (!prepared) return [];
+    const remainingMs = deadline - Date.now();
+    return extractPreparedZipDocument(prepared.stdin, type, DEFAULT_LIMITS, prepared.slideMeta, remainingMs);
+  }
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url).href);
   return new Promise<Page[]>((resolve, reject) => {
     let child: number | null = null;
@@ -401,7 +467,17 @@ export async function extractPending(
   const claimed = await claim(deps, opts.batch ?? 4);
   const timeoutMs = opts.timeoutMs ?? EXTRACT_TIMEOUT_MS;
   const whisperTimeoutMs = opts.whisperTimeoutMs ?? WHISPER_TIMEOUT_MS;
-  for (const v of claimed) await extractOne(deps, v, timeoutMs, whisperTimeoutMs);
+  for (const v of claimed) {
+    try {
+      await extractOne(deps, v, timeoutMs, whisperTimeoutMs);
+    } catch (err) {
+      log.warn("drive.extract_item_failed", {
+        fileId: v.fileId,
+        version: v.version,
+        err: err instanceof Error ? err.message.slice(0, 300) : String(err),
+      });
+    }
+  }
   // Search: only the current version of each live file counts.
   const ids = [...new Set(claimed.map((v) => v.fileId))];
   if (ids.length) {

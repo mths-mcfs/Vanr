@@ -9,7 +9,13 @@ import { join } from "node:path";
 import { strToU8, UnzipInflate, zipSync } from "fflate";
 import sharp from "sharp";
 import { extractInWorker } from "../src/drive-extract";
-import { DEFAULT_LIMITS, extractPages, readZip } from "../src/drive-extract-core";
+import {
+  DEFAULT_LIMITS,
+  extractPages,
+  extractPreparedZipDocument,
+  prepareZipArchive,
+  readZip,
+} from "../src/drive-extract-core";
 import { makeDocx, makeEpub, makeOdt, makePdf, makePptx, makeXlsx, makeZip } from "./files";
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -462,6 +468,8 @@ describe("native extractor stdout cap and child lifecycle", () => {
 
   test("timeout kills and reaps the native child (neither live process nor zombie remains)", async () => {
     const slow = makeEpub(["A".repeat(1_000_000)], Array(5000).fill(0));
+    const prepared = prepareZipArchive(slow, DEFAULT_LIMITS);
+    if (!prepared) throw new Error("expected prepared archive");
     const origSpawn = Bun.spawn;
     const pids: number[] = [];
     const spawn = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
@@ -470,11 +478,13 @@ describe("native extractor stdout cap and child lifecycle", () => {
       return proc;
     }) as typeof Bun.spawn);
     try {
-      // Test both a running-child deadline and a tight spawn-window deadline.
-      for (const timeoutMs of [200, 5]) {
-        await expect(extractInWorker(slow, EPUB, timeoutMs)).rejects.toThrow("extraction timed out");
-      }
-      expect(pids.length).toBeGreaterThanOrEqual(1);
+      // Running-child timeout through full split-phase extractInWorker (200 ms) plus tight spawn-window
+      // timeout (5 ms) directly on Phase B.
+      await expect(extractInWorker(slow.slice(), EPUB, 200)).rejects.toThrow("extraction timed out");
+      await expect(
+        extractPreparedZipDocument(prepared.stdin, EPUB, DEFAULT_LIMITS, prepared.slideMeta, 5),
+      ).rejects.toThrow("extraction timed out");
+      expect(pids.length).toBeGreaterThanOrEqual(2);
       // Immediately after rejection, every spawned child is already dead AND reaped (no /proc/<pid> zombie).
       for (const pid of pids) {
         expect(existsSync(`/proc/${pid}`)).toBe(false);
@@ -488,4 +498,35 @@ describe("native extractor stdout cap and child lifecycle", () => {
       spawn.mockRestore();
     }
   }, 15_000);
+
+  test("split-phase zip extraction runs archive prep in the Worker and spawns native extractor on the main supervisor", async () => {
+    const docx = makeDocx([{ text: "Split phase verification" }]);
+    const origSpawn = Bun.spawn;
+    let mainInflateCalls = 0;
+    let mainSpawnCalls = 0;
+    const origPush = UnzipInflate.prototype.push;
+    const inflateSpy = spyOn(UnzipInflate.prototype, "push").mockImplementation(function (
+      this: UnzipInflate,
+      chunk,
+      final,
+    ) {
+      mainInflateCalls++;
+      return origPush.call(this, chunk, final);
+    });
+    const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
+      mainSpawnCalls++;
+      return origSpawn(...args);
+    }) as typeof Bun.spawn);
+    try {
+      const pages = await extractInWorker(docx.slice(), DOCX);
+      expect(pages).toEqual([{ page: 1, markdown: "Split phase verification" }]);
+      // Phase A ran in the Worker, so the main thread performed zero zip inflation.
+      expect(mainInflateCalls).toBe(0);
+      // Phase B ran under the main supervisor, so main-thread Bun.spawn observed the native child.
+      expect(mainSpawnCalls).toBe(1);
+    } finally {
+      inflateSpy.mockRestore();
+      spawnSpy.mockRestore();
+    }
+  });
 });

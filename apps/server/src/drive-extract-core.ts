@@ -156,20 +156,48 @@ async function readStdoutCapped(
   return new TextDecoder().decode(concat(chunks, total));
 }
 
-async function zipDocument(
+export interface SlideMeta {
+  presentation?: string;
+  rels?: string;
+}
+
+function slideMetaOf(parts: Map<string, Uint8Array>): SlideMeta {
+  const presentation = parts.get("ppt/presentation.xml");
+  const rels = parts.get("ppt/_rels/presentation.xml.rels");
+  return {
+    ...(presentation ? { presentation: new TextDecoder().decode(presentation) } : {}),
+    ...(rels ? { rels: new TextDecoder().decode(rels) } : {}),
+  };
+}
+
+/**
+ * Phase A of zip-document extraction (runs inside a terminable Worker off the main thread): validates and
+ * inflates only text parts within `limits`, repacks them into a clean uncompressed ZIP for Xberg, and keeps
+ * only the tiny PPTX slide-order XML metadata needed after extraction. Spawns no child process.
+ */
+export function prepareZipArchive(
   bytes: Uint8Array,
+  limits: ExtractLimits = DEFAULT_LIMITS,
+  deadlineMs?: number,
+): { stdin: Uint8Array; slideMeta: SlideMeta } | null {
+  const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits, deadlineMs);
+  if (!parts.size) return null;
+  return {
+    stdin: zipSync(Object.fromEntries(parts), { level: 0 }),
+    slideMeta: slideMetaOf(parts),
+  };
+}
+
+async function runNativeExtract(
+  stdin: Uint8Array,
   type: string,
   limits: ExtractLimits,
+  slideMeta: SlideMeta,
   onChild?: OnChild,
   signal?: AbortSignal,
-  deadlineMs?: number,
 ): Promise<Page[]> {
-  if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
-  const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits, deadlineMs);
-  if (!parts.size) return [];
-  const stdin = zipSync(Object.fromEntries(parts), { level: 0 });
-  if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs))
-    throw signal?.reason instanceof Error ? signal.reason : new Error("extraction timed out");
+  if (signal?.aborted)
+    throw signal.reason instanceof Error ? signal.reason : new Error("extraction timed out");
   const child = Bun.spawn(
     [process.execPath, `${import.meta.dir}/extract-native.ts`, type, JSON.stringify(limits)],
     {
@@ -227,28 +255,45 @@ async function zipDocument(
     throw new ExtractError("the document extractor returned invalid output");
   }
   if ("error" in result) throw new ExtractError(result.error);
-  return inSlideOrder(result.pages, parts);
+  return inSlideOrder(result.pages, slideMeta);
+}
+
+async function zipDocument(
+  bytes: Uint8Array,
+  type: string,
+  limits: ExtractLimits,
+  onChild?: OnChild,
+  signal?: AbortSignal,
+  deadlineMs?: number,
+): Promise<Page[]> {
+  if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+  const prepared = prepareZipArchive(bytes, limits, deadlineMs);
+  if (!prepared) return [];
+  if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs))
+    throw signal?.reason instanceof Error ? signal.reason : new Error("extraction timed out");
+  return runNativeExtract(prepared.stdin, type, limits, prepared.slideMeta, onChild, signal);
 }
 
 /**
- * Extracts a zip-based document (Office, OpenDocument, EPUB) directly under the caller's process supervision,
- * so the native extractor subprocess is always owned, killed, and reaped (`child.exited`) before settling.
+ * Phase B of zip-document extraction (runs directly under the main supervisor): executes ONLY the async
+ * native Xberg subprocess on already-sanitized archive bytes with a hard timeout, guaranteeing the child
+ * handle is always killed and reaped (`child.exited`) before settling.
  */
-export async function extractZipDocument(
-  bytes: Uint8Array,
+export async function extractPreparedZipDocument(
+  stdin: Uint8Array,
   type: string,
   limits: ExtractLimits = DEFAULT_LIMITS,
+  slideMeta: SlideMeta = {},
   timeoutMs = EXTRACT_TIMEOUT_MS,
   onChild?: OnChild,
 ): Promise<Page[]> {
   if (timeoutMs <= 0) throw new Error("extraction timed out");
   const controller = new AbortController();
-  const deadlineMs = Date.now() + timeoutMs;
   const timer = setTimeout(() => {
     controller.abort(new Error("extraction timed out"));
   }, timeoutMs);
   try {
-    const pages = await zipDocument(bytes, type, limits, onChild, controller.signal, deadlineMs);
+    const pages = await runNativeExtract(stdin, type, limits, slideMeta, onChild, controller.signal);
     return capped(pages, limits.textChars);
   } finally {
     clearTimeout(timer);
@@ -259,16 +304,16 @@ const attribute = (tag: string, name: string) =>
   new RegExp(`\\s${name}\\s*=\\s*(["'])(.*?)\\1`, "s").exec(tag)?.[2] ?? "";
 
 /** Xberg numbers the slides by their files (slide1.xml, slide2.xml); the presentation may show them in another order. */
-function inSlideOrder(pages: Page[], parts: Map<string, Uint8Array>): Page[] {
-  const tags = (part: string, tag: string) =>
-    new TextDecoder().decode(parts.get(part)).match(new RegExp(`<(?:\\w+:)?${tag}\\s[^<>]*>`, "g")) ?? [];
+function inSlideOrder(pages: Page[], meta: SlideMeta): Page[] {
+  const tags = (xml: string | undefined, tag: string) =>
+    (xml ?? "").match(new RegExp(`<(?:\\w+:)?${tag}\\s[^<>]*>`, "g")) ?? [];
   const targets = new Map(
-    tags("ppt/_rels/presentation.xml.rels", "Relationship").map((t) => [
+    tags(meta.rels, "Relationship").map((t) => [
       attribute(t, "Id"),
       Number(/slide(\d+)\.xml$/.exec(attribute(t, "Target"))?.[1]),
     ]),
   );
-  const shown = tags("ppt/presentation.xml", "sldId").map(
+  const shown = tags(meta.presentation, "sldId").map(
     (t) => targets.get(attribute(t, "\\w+:id")) ?? Number.NaN,
   );
   if (shown.some(Number.isNaN)) return pages;
@@ -321,4 +366,29 @@ export async function extractPages(
     else if (text.trim()) pages = [{ page: 1, markdown: text }];
   }
   return capped(pages, limits.textChars);
+}
+
+/**
+ * Worker handler for Phase A zip preparation when `drive-extract-core.ts` is launched directly as a Worker.
+ * Ignores messages without `zipPrep`, so importing this module from `extract-worker.ts` has no effect.
+ */
+if (!Bun.isMainThread) {
+  const scope = globalThis as unknown as Pick<Worker, "addEventListener" | "postMessage">;
+  scope.addEventListener("message", (e: MessageEvent<unknown>) => {
+    const data = e.data;
+    if (!data || typeof data !== "object" || !("zipPrep" in data)) return;
+    const { bytes, limits } = data as { zipPrep: true; bytes: Uint8Array; limits: ExtractLimits };
+    try {
+      const prepared = prepareZipArchive(bytes, limits);
+      if (!prepared) {
+        scope.postMessage({ ok: true, empty: true });
+        return;
+      }
+      scope.postMessage({ ok: true, empty: false, stdin: prepared.stdin, slideMeta: prepared.slideMeta }, [
+        prepared.stdin.buffer as ArrayBuffer,
+      ]);
+    } catch (err) {
+      scope.postMessage({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 }
