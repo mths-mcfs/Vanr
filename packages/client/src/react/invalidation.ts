@@ -742,6 +742,51 @@ function shouldReconcileInFlight(event: PatchableMessageEvent, parsed: ParsedMes
   return true;
 }
 
+function setQueryDataPreservingInvalidation(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  data: readonly Message[],
+) {
+  qc.setQueryData(queryKey, data);
+  void qc.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+}
+
+function patchMaskingOnly(current: readonly Message[], event: PatchableMessageEvent): readonly Message[] {
+  if (event.type === "message.deleted") {
+    return patchDeleted(current, event.payload.messageId);
+  }
+  const incoming = event.payload.message;
+  const index = current.findIndex((m) => m.id === incoming.id);
+  if (index === -1) return current;
+  const existing = current[index];
+  if (existing === undefined) return current;
+  if (existing.deletedAt && !incoming.deletedAt) return current;
+
+  const isDeletion = incoming.deletedAt != null;
+  const enteringRetraction = existing.meta?.retracted === undefined && incoming.meta?.retracted !== undefined;
+  const scrubbingQuote = hasScrubbedQuoteChange(existing, incoming);
+  if (!isDeletion && !enteringRetraction && !scrubbingQuote) return current;
+
+  const next = current.slice();
+  if (isDeletion || enteringRetraction) {
+    next[index] = mergeExistingMessage(existing, incoming);
+    return next;
+  }
+  const order = classifyEditOrder(existing, incoming);
+  if (order === "apply") {
+    next[index] = mergeExistingMessage(existing, incoming);
+    return next;
+  }
+  if (existing.meta?.replyTo !== undefined) {
+    next[index] = {
+      ...existing,
+      meta: { ...existing.meta, replyTo: { ...existing.meta.replyTo, excerpt: "" } },
+    };
+    return next;
+  }
+  return current;
+}
+
 /**
  * Surgically updates existing cached `listChannelMessages` pages for `message.posted`, `message.updated`,
  * and `message.deleted`. Returns keys of filtered/non-standard queries and in-flight queries that still
@@ -780,8 +825,18 @@ export function patchMessageCacheForEvent(
       continue;
     }
     if (query.state.isInvalidated) {
-      // Preserve pending invalidation (e.g. reconnect/resync on an inactive page): never clear it via setQueryData.
-      if (inFlight && shouldReconcileInFlight(event, parsed)) {
+      // Preserve pending invalidation (e.g. reconnect/resync or back-to-back undo republishes),
+      // while still masking deletions, retractions, and scrubbed quotes immediately on cached rows.
+      let masked = false;
+      if (Array.isArray(query.state.data)) {
+        const current = query.state.data as readonly Message[];
+        const next = patchMaskingOnly(current, event);
+        if (next !== current) {
+          setQueryDataPreservingInvalidation(qc, query.queryKey, next);
+          masked = true;
+        }
+      }
+      if (inFlight && (masked || shouldReconcileInFlight(event, parsed))) {
         inFlightKeys.push(query.queryKey);
       } else {
         fallbackKeys.push(query.queryKey);
@@ -931,12 +986,34 @@ function patchThreadReplyCountForEvent(
   return { inFlightKeys };
 }
 
+async function cancelUnreplaceableInFlight(qc: QueryClient, queryKey: readonly unknown[], exact: boolean) {
+  // Cancel matching in-flight fetches that `refetchQueries(..., { cancelRefetch: true })` would not
+  // replace: initial no-data fetches (`status === "pending"` / `data === undefined`), which TanStack
+  // Query reuses, and inactive/disabled/static fetches that could resolve later and clear `isInvalidated`.
+  // Active queries with cached data rely on `cancelRefetch: true` (silent cancel) so freshly masked
+  // cache entries are never reverted back to `#revertState` while the replacement fetch runs.
+  const toCancel = qc
+    .getQueryCache()
+    .findAll({ queryKey, ...(exact ? { exact: true } : {}) })
+    .filter(
+      (q) =>
+        q.state.fetchStatus === "fetching" &&
+        (q.state.data === undefined || !q.isActive() || q.isDisabled() || q.isStatic()),
+    );
+  await Promise.all(
+    toCancel.map((q) => qc.cancelQueries({ queryKey: q.queryKey, exact: true }, { revert: true })),
+  );
+}
+
 async function reconcileInFlight(qc: QueryClient, queryKey: readonly unknown[]) {
-  // Cancel any pre-event fetch (including an initial `pending` fetch with no cached data, which
-  // TanStack Query's `refetchQueries(..., { cancelRefetch: true })` would otherwise reuse).
-  await qc.cancelQueries({ queryKey, exact: true }, { revert: true });
+  await cancelUnreplaceableInFlight(qc, queryKey, true);
   await qc.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
   await qc.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: true });
+}
+
+async function invalidatePrefixReconcilingInFlight(qc: QueryClient, queryKey: readonly unknown[]) {
+  await cancelUnreplaceableInFlight(qc, queryKey, false);
+  await qc.invalidateQueries({ queryKey });
 }
 
 /** Refetches all channel-scoped and derived queries after a realtime channel resync signal. */
@@ -957,26 +1034,7 @@ export async function invalidateForChannelResync(
     { method: "getDms", args: { workspaceId } },
     { method: "listThreads", args: { workspaceId } },
   ];
-  await Promise.all(
-    prefixes.map(async (p) => {
-      const queryKey = prefixKey(client, p);
-      // Cancel matching in-flight fetches that `invalidateQueries` would not replace: initial
-      // no-data fetches (`status === "pending"` / `data === undefined`), which `refetchQueries`
-      // reuses, and inactive/disabled/static fetches that could resolve later and clear `isInvalidated`.
-      const toCancel = qc
-        .getQueryCache()
-        .findAll({ queryKey })
-        .filter(
-          (q) =>
-            q.state.fetchStatus === "fetching" &&
-            (q.state.data === undefined || !q.isActive() || q.isDisabled() || q.isStatic()),
-        );
-      await Promise.all(
-        toCancel.map((q) => qc.cancelQueries({ queryKey: q.queryKey, exact: true }, { revert: true })),
-      );
-      await qc.invalidateQueries({ queryKey });
-    }),
-  );
+  await Promise.all(prefixes.map((p) => invalidatePrefixReconcilingInFlight(qc, prefixKey(client, p))));
 }
 
 export async function invalidateForEvent(
@@ -1006,6 +1064,11 @@ export async function invalidateForEvent(
     return;
   }
   await Promise.all(
-    keysForEvent(event, workspaceId).map((p) => qc.invalidateQueries({ queryKey: prefixKey(client, p) })),
+    keysForEvent(event, workspaceId).map((p) => {
+      const queryKey = prefixKey(client, p);
+      return p.method === "listChannelMessages"
+        ? invalidatePrefixReconcilingInFlight(qc, queryKey)
+        : qc.invalidateQueries({ queryKey });
+    }),
   );
 }

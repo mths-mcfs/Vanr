@@ -2051,4 +2051,210 @@ describe("incremental message cache patching", () => {
 
     qc.clear();
   });
+
+  test("masks back-to-back retracted post and scrubbed quote events before refetch resolves, then restores canonical state", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+
+    const redonePost = makeMessage({
+      id: "msg_b2b_post",
+      author: { type: "agent", id: "agt_1" },
+      body: "Canonical redone answer",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      editedAt: null,
+    });
+    const redoneQuote = makeMessage({
+      id: "msg_b2b_quote",
+      author: { type: "person", id: "usr_ada" },
+      body: "Quoting the answer",
+      createdAt: "2026-11-03T10:01:00.000Z",
+      editedAt: null,
+      meta: {
+        replyTo: {
+          author: { type: "agent", id: "agt_1" },
+          authorName: "Scout",
+          excerpt: "Canonical redone answer",
+          messageId: "msg_b2b_post",
+          threadId: null,
+        },
+      },
+    });
+    qc.setQueryData(liveKey, [redonePost, redoneQuote]);
+
+    let fetches = 0;
+    const resolvers: ((rows: Message[]) => void)[] = [];
+    const fetchStarted: (() => void)[] = [];
+    const nextFetch = () =>
+      new Promise<void>((resolve) => {
+        fetchStarted.push(resolve);
+      });
+
+    const observer = new QueryObserver<Message[]>(qc, {
+      queryKey: liveKey,
+      queryFn: () => {
+        fetches += 1;
+        fetchStarted.shift()?.();
+        return new Promise<Message[]>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const off = observer.subscribe(() => {});
+
+    const delayedUndoPost = makeMessage({
+      ...redonePost,
+      body: "",
+      meta: { retracted: { actorUserId: "usr_ada", at: "2026-11-03T10:02:00.000Z" } },
+    });
+    const delayedUndoQuote = makeMessage({
+      ...redoneQuote,
+      meta: {
+        replyTo: {
+          author: { type: "agent", id: "agt_1" },
+          authorName: "Scout",
+          excerpt: "",
+          messageId: "msg_b2b_post",
+          threadId: null,
+        },
+      },
+    });
+
+    // Dispatch BOTH undo events back-to-back BEFORE the first refetch resolves (matching server republish loop).
+    const firstStarted = nextFetch();
+    const firstPromise = invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: delayedUndoPost },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    await firstStarted;
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
+
+    const secondStarted = nextFetch();
+    const secondPromise = invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: delayedUndoQuote },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    await secondStarted;
+
+    // BOTH the post body AND the quote excerpt must be masked immediately while refetch is still pending!
+    const whileFetching = qc.getQueryData(liveKey) as Message[];
+    expect(whileFetching[0]?.body).toBe("");
+    expect(whileFetching[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(whileFetching[1]?.meta.replyTo?.excerpt).toBe("");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+    expect(fetches).toBe(2);
+
+    // Resolve the replacement fetch with canonical redone state (and release stale fetch #1 afterwards).
+    resolvers[1]?.([redonePost, redoneQuote]);
+    await secondPromise;
+    resolvers[0]?.([delayedUndoPost, delayedUndoQuote]);
+    await firstPromise;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const restored = qc.getQueryData(liveKey) as Message[];
+    expect(restored[0]?.body).toBe("Canonical redone answer");
+    expect(restored[0]?.meta.retracted).toBeUndefined();
+    expect(restored[1]?.meta.replyTo?.excerpt).toBe("Canonical redone answer");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    off();
+    qc.clear();
+  });
+
+  test("file.deleted cancels an in-flight initial pending listChannelMessages fetch so deleted: true wins over stale deleted: false", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const staleWithLiveFile = makeMessage({
+      id: "msg_file_init",
+      body: "See attachment",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      meta: {
+        files: [{ id: "file_1", title: "spec.pdf", version: 1, deleted: false }],
+      },
+    });
+    const freshWithDeletedFile = makeMessage({
+      ...staleWithLiveFile,
+      meta: {
+        files: [{ id: "file_1", title: "spec.pdf", version: 1, deleted: true }],
+      },
+    });
+
+    let fetches = 0;
+    let releaseFirst: ((rows: Message[]) => void) | undefined;
+    let off: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      const observer = new QueryObserver<Message[]>(qc, {
+        queryKey: liveKey,
+        queryFn: () => {
+          fetches += 1;
+          if (fetches === 1) {
+            resolve();
+            // Ignore AbortSignal to prove the stale response cannot clobber the replacement fetch.
+            return new Promise<Message[]>((done) => {
+              releaseFirst = done;
+            });
+          }
+          return Promise.resolve([freshWithDeletedFile]);
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      off = observer.subscribe(() => {});
+    });
+
+    await firstStarted;
+    expect(qc.getQueryState(liveKey)?.status).toBe("pending");
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
+    expect(qc.getQueryData(liveKey)).toBeUndefined();
+
+    // Deliver file.deleted while the initial empty-cache fetch is in flight.
+    await invalidateForEvent(
+      qc,
+      {
+        type: "file.deleted",
+        payload: { fileId: "file_1", channelId: "ch_1" },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+
+    // Release the stale pre-deletion response (deleted: false); it must not win.
+    releaseFirst?.([staleWithLiveFile]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetches).toBe(2);
+    expect(qc.getQueryState(liveKey)?.status).toBe("success");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.files?.[0]?.deleted).toBe(true);
+
+    off?.();
+    qc.clear();
+  });
 });
