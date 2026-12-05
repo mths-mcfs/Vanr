@@ -148,6 +148,7 @@ export default {
 
   "error.file.version_conflict": "Alguém salvou uma versão mais nova antes.",
   "error.file.too_large": "Este arquivo é grande demais.",
+  "error.drive.quota_exceeded": "Este espaço de trabalho atingiu o limite de armazenamento do Drive.",
   "error.upload.too_many": "Conclua ou cancele outros envios primeiro.",
   "error.upload.no_space": "O servidor está sem espaço para este arquivo agora.",
   "error.upload.checksum_mismatch": "O arquivo mudou enquanto era enviado. Tente de novo.",

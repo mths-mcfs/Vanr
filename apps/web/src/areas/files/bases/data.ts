@@ -219,11 +219,9 @@ export function downloadText(fileName: string, text: string, type = "text/csv;ch
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Saves binary bytes as a file on the person's machine (exported XLSX workbooks). */
-export function downloadBytes(fileName: string, bytes: Uint8Array, type: string) {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const url = URL.createObjectURL(new Blob([copy], { type }));
+/** Saves a Blob as a file on the person's machine (downloaded binary XLSX workbooks). */
+export function downloadBlob(fileName: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = fileName;
@@ -233,22 +231,9 @@ export function downloadBytes(fileName: string, bytes: Uint8Array, type: string)
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Decodes a base64 binary payload and triggers a browser file download. */
-export function downloadBase64(fileName: string, base64: string, type: string) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  downloadBytes(fileName, bytes, type);
-}
-
-/** Encodes a browser File into base64 in chunks so large buffers never overflow the call stack. */
-export async function fileToBase64(file: File): Promise<string> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const chunkSize = 8192;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
+/** Saves binary bytes as a file on the person's machine (client-generated BI XLSX workbooks). */
+export function downloadBytes(fileName: string, bytes: Uint8Array, type: string) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  downloadBlob(fileName, new Blob([copy], { type }));
 }

@@ -209,6 +209,25 @@ describe("drive-artifacts pure binary writers", () => {
     // Explicit formula cells stored as real formulas cleanly separate from plain strings
     expect(ws.getRow(2).getCell(4).value).toEqual({ formula: "B2*2" });
     expect(ws.getRow(3).getCell(4).value).toEqual({ formula: "SUM(B2:B3)" });
+
+    // Reserved Excel worksheet name "History" (case-insensitive) is normalized and deduplicated cleanly
+    const historyArtifact = await generateArtifact({
+      format: "xlsx",
+      title: "Audit Log",
+      sheets: [
+        { name: "History", columns: ["Event"], rows: [["Created"]] },
+        { name: "history", columns: ["Event"], rows: [["Updated"]] },
+      ],
+    });
+    const historyWb = new ExcelJS.Workbook();
+    await historyWb.xlsx.load(
+      historyArtifact.bytes.buffer.slice(
+        historyArtifact.bytes.byteOffset,
+        historyArtifact.bytes.byteOffset + historyArtifact.bytes.byteLength,
+      ) as ArrayBuffer,
+    );
+    expect(historyWb.worksheets.map((s) => s.name)).toEqual(["History (1)", "history (1) 2"]);
+    expect(historyWb.worksheets[0]?.getRow(2).getCell(1).value).toBe("Created");
   });
 
   test("enforces strict bounds on pages, bytes, filenames, and invalid specs", async () => {

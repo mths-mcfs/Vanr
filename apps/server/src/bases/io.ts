@@ -15,15 +15,17 @@ import { schema } from "@vanr/engine/db";
 import { SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
 import {
   applyProps,
+  isCalendarIso,
   isStorable,
   multiNames,
   type PropDef,
+  type PropOption,
   type Props,
   parsePropText,
 } from "@vanr/engine/props";
 import { and, eq, isNull } from "drizzle-orm";
 import ExcelJS from "exceljs";
-import { Unzip, UnzipInflate } from "fflate";
+import { Unzip, UnzipInflate, zipSync } from "fflate";
 import { channelInWorkspace } from "../channels";
 import type { AppDeps } from "../context";
 import { isUniqueViolation } from "../db-errors";
@@ -48,8 +50,8 @@ const { dbDatabases, files } = schema;
 export const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 export const XLSX_LIMITS = {
-  /** Compressed .xlsx byte limit (fits inside CSV_BODY_LIMIT when base64-encoded). */
-  maxBytes: 7_500_000,
+  /** Compressed .xlsx upload byte limit. */
+  maxBytes: 10 * 1024 * 1024,
   maxZipEntries: 200,
   maxUncompressedBytes: 40 * 1024 * 1024,
   maxCompressionRatio: 100,
@@ -333,17 +335,25 @@ function xlsxCellValue(
   }
 }
 
+/** Sanitizes a worksheet name for Excel / ExcelJS (<= 31 chars, no []:*?/\, no edge apostrophes, not reserved "History"). */
+export function safeExcelSheetName(raw: string, fallback = "Data"): string {
+  const cleaned = raw
+    .replace(/[[\]:*?/\\]/g, " ")
+    .trim()
+    .slice(0, 31)
+    .replace(/^'+|'+$/g, "")
+    .trim();
+  if (!cleaned) return fallback;
+  if (/^history$/i.test(cleaned)) return `${cleaned} (1)`;
+  return cleaned;
+}
+
 /** The source's XLSX workbook: typed numbers/booleans/dates/text with formula-injection protection. */
 export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
   const { table: fresh, cfg, cols, names, filter, baseName } = await prepareExport(deps, table, view);
   const wb = new ExcelJS.Workbook();
   wb.creator = "Vanr";
-  const sheetName =
-    baseName
-      .replace(/[[\]:*?/\\]/g, " ")
-      .replace(/^'+|'+$/g, "")
-      .trim()
-      .slice(0, 31) || "Data";
+  const sheetName = safeExcelSheetName(baseName, "Data");
   const ws = wb.addWorksheet(sheetName);
 
   const headerRow = ws.addRow(cols.map((d) => protectCell(d.name)));
@@ -412,7 +422,7 @@ const XML_MERGE_TOKEN_RE = /<!--|<!\[CDATA\[|<(?:[a-z_][a-z0-9_.-]*:)?mergeCell(
 const XML_ATTR_NAME_RE = /[a-z_:][a-z0-9_.:-]*/iy;
 const TRAILING_TAG_NAME_RE = /^<(?:[a-z_][a-z0-9_.-]*:)?[a-z0-9_.-]*$/i;
 
-type MergeScanState = {
+export type MergeScanState = {
   tail: string;
   mode: "normal" | "comment" | "cdata";
 };
@@ -423,7 +433,7 @@ type MergeScanState = {
  * so attributes like `data-ref="A1:A1"`, namespaced `x:ref`, quoted `>` characters, or embedded
  * `ref="..."` values inside other attributes can never mask the real `ref` attribute.
  */
-function scanMergeCellRefs(
+export function scanMergeCellRefs(
   text: string,
   prevState: MergeScanState,
   final: boolean,
@@ -438,7 +448,11 @@ function scanMergeCellRefs(
       const endIdx = combined.indexOf("-->", pos);
       if (endIdx === -1) {
         if (!final) {
-          return { refs, state: { tail: combined.slice(-2), mode: "comment" }, invalid: false };
+          return {
+            refs,
+            state: { tail: combined.slice(Math.max(pos, combined.length - 2)), mode: "comment" },
+            invalid: false,
+          };
         }
         return { refs, state: { tail: "", mode: "normal" }, invalid: true };
       }
@@ -451,7 +465,11 @@ function scanMergeCellRefs(
       const endIdx = combined.indexOf("]]>", pos);
       if (endIdx === -1) {
         if (!final) {
-          return { refs, state: { tail: combined.slice(-2), mode: "cdata" }, invalid: false };
+          return {
+            refs,
+            state: { tail: combined.slice(Math.max(pos, combined.length - 2)), mode: "cdata" },
+            invalid: false,
+          };
         }
         return { refs, state: { tail: "", mode: "normal" }, invalid: true };
       }
@@ -569,7 +587,11 @@ function scanMergeCellRefs(
 
   if (!final) {
     if (mode !== "normal") {
-      return { refs, state: { tail: combined.slice(-2), mode }, invalid: false };
+      return {
+        refs,
+        state: { tail: combined.slice(Math.max(pos, combined.length - 2)), mode },
+        invalid: false,
+      };
     }
     const lastLt = combined.lastIndexOf("<");
     if (lastLt >= pos) {
@@ -589,12 +611,77 @@ function scanMergeCellRefs(
   return { refs, state: { tail: "", mode: "normal" }, invalid: false };
 }
 
+/** Matches ExcelJS's worksheet entry pattern (`xl/worksheets/sheetN.xml`, even unanchored) and `xl/worksheets/*.xml`. */
+function isWorksheetXmlPath(name: string): boolean {
+  return /xl\/worksheets\/[^/]+\.xml/i.test(name);
+}
+
+/** Resolves an OOXML relationship Target relative to `xl/` without allowing traversal above archive root. */
+function resolveWorkbookRelTarget(target: string): string | null {
+  const trimmed = target.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return null;
+  const raw = trimmed.startsWith("/") ? trimmed.slice(1) : `xl/${trimmed}`;
+  const parts: string[] = [];
+  for (const seg of raw.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.length > 0 ? parts.join("/") : null;
+}
+
+/** Extracts normalized archive paths for worksheet relationships declared in `xl/_rels/workbook.xml.rels`. */
+function extractWorksheetRelTargets(relsXml: string): string[] {
+  const targets: string[] = [];
+  const cleaned = relsXml.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+  const tagRe = /<(?:[a-z_][a-z0-9_.-]*:)?Relationship\b([^>]*?)\/?>/gi;
+  let match: RegExpExecArray | null = tagRe.exec(cleaned);
+  while (match !== null) {
+    const attrs = match[1] ?? "";
+    const attrRe = /([a-z_:][a-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let relType = "";
+    let relTarget = "";
+    let attr: RegExpExecArray | null = attrRe.exec(attrs);
+    while (attr !== null) {
+      const local = (attr[1] ?? "").split(":").pop()?.toLowerCase();
+      const val = attr[2] ?? attr[3] ?? "";
+      if (local === "type") relType = val;
+      else if (local === "target") relTarget = val;
+      attr = attrRe.exec(attrs);
+    }
+    if (/\/relationships\/worksheet$/i.test(relType.trim()) && relTarget) {
+      const resolved = resolveWorkbookRelTarget(relTarget);
+      if (resolved) targets.push(resolved);
+    }
+    match = tagRe.exec(cleaned);
+  }
+  return targets;
+}
+
+function concatUint8Arrays(chunks: readonly Uint8Array[], totalLength: number): Uint8Array {
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0] as Uint8Array;
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 /**
  * Streaming pre-flight check on an uploaded `.xlsx` archive before handing it to ExcelJS.
- * Rejects non-ZIP files, path traversal entries, zip bombs (both header-declared and chunked stream-inflated),
- * XML DOCTYPE/ENTITY payloads, oversized `<mergeCell>` ranges, and ZIPs missing required OOXML spreadsheet parts.
+ * Rejects non-ZIP files, path traversal/duplicate entries, zip bombs (both header-declared and chunked
+ * stream-inflated), XML DOCTYPE/ENTITY payloads, oversized worksheet `<mergeCell>` ranges, and ZIPs missing
+ * required OOXML spreadsheet parts. Returns a canonical STORE ZIP rebuilt strictly from the validated inflated
+ * entries so ExcelJS / JSZip can never read unvalidated polyglot or EOCD-divergent entries.
  */
-function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
+function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8Array {
   if (bytes.byteLength === 0) {
     throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
   }
@@ -615,9 +702,34 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
   const maxMergeCells = limits.maxMergeCells ?? XLSX_LIMITS.maxMergeCells;
   let hasContentTypes = false;
   let hasWorksheet = false;
+  let openEntries = 0;
+  const seenNames = new Set<string>();
+  const validatedEntries: Record<string, Uint8Array> = Object.create(null);
+  const mergeScannedNames = new Set<string>();
   let failure: HttpError | null = null;
   const fail = (err: HttpError) => {
     if (!failure) failure = err;
+  };
+
+  const applyMergeRefs = (refs: readonly string[]): boolean => {
+    for (const ref of refs) {
+      totalMergeCellCount += 1;
+      if (totalMergeCellCount > maxMergeCells) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet contains too many merged cell ranges"));
+        return false;
+      }
+      const span = mergeRangeCellCount(ref, limits);
+      if (span === null) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell range exceeds safe bounds"));
+        return false;
+      }
+      totalMergedCells += span;
+      if (totalMergedCells > limits.maxTotalCells) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cells exceed maximum cell limit"));
+        return false;
+      }
+    }
+    return true;
   };
 
   try {
@@ -629,14 +741,27 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
         return;
       }
       const name = entry.name;
-      if (name.includes("..") || name.startsWith("/") || name.includes("\0")) {
+      if (
+        !name ||
+        name.includes("..") ||
+        name.startsWith("/") ||
+        name.includes("\\") ||
+        name.includes("\0")
+      ) {
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path"));
         return;
       }
       const lowerName = name.toLowerCase();
-      const isSheetXml = /^xl\/worksheets\/[^/]+\.xml$/i.test(name);
+      if (seenNames.has(lowerName)) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains duplicate entries"));
+        return;
+      }
+      seenNames.add(lowerName);
+
+      const isDir = name.endsWith("/");
+      const isWorksheetXml = !isDir && isWorksheetXmlPath(name);
       if (name === "[Content_Types].xml") hasContentTypes = true;
-      if (isSheetXml) hasWorksheet = true;
+      if (!isDir && /^xl\/worksheets\/[^/]+\.xml$/i.test(name)) hasWorksheet = true;
 
       if (typeof entry.originalSize === "number" && entry.originalSize > 0) {
         declaredTotal += entry.originalSize;
@@ -651,19 +776,27 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
         }
       }
 
-      const isXmlEntry = lowerName.endsWith(".xml");
-      const isXml = isXmlEntry || lowerName.endsWith(".rels");
+      const isXmlEntry = !isDir && lowerName.endsWith(".xml");
+      const isXml = isXmlEntry || isWorksheetXml || (!isDir && lowerName.endsWith(".rels"));
       const entryDecoder = isXml ? new TextDecoder("utf-8", { fatal: false }) : null;
+      const chunks: Uint8Array[] = [];
       let entryInflated = 0;
       let xmlTail = "";
       let mergeScanState: MergeScanState = { tail: "", mode: "normal" };
+      openEntries += 1;
       entry.ondata = (err, chunk, final) => {
+        if (final) openEntries -= 1;
         if (failure) {
           entry.terminate();
           return;
         }
         if (err) {
           fail(new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file"));
+          entry.terminate();
+          return;
+        }
+        if (isDir && chunk.byteLength > 0) {
+          fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid directory"));
           entry.terminate();
           return;
         }
@@ -680,6 +813,9 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
           entry.terminate();
           return;
         }
+        if (!isDir && chunk.byteLength > 0) {
+          chunks.push(chunk.slice());
+        }
         if (entryDecoder) {
           const text = entryDecoder.decode(chunk, { stream: !final });
           const slice = xmlTail + text;
@@ -690,7 +826,7 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
           }
           xmlTail = slice.slice(-24);
 
-          if (isXmlEntry) {
+          if (isWorksheetXml) {
             const scanned = scanMergeCellRefs(text, mergeScanState, final);
             if (scanned.invalid) {
               fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid"));
@@ -698,37 +834,15 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
               return;
             }
             mergeScanState = scanned.state;
-            for (const ref of scanned.refs) {
-              totalMergeCellCount += 1;
-              if (totalMergeCellCount > maxMergeCells) {
-                fail(
-                  new HttpError(400, "base.xlsx_unsafe", "Spreadsheet contains too many merged cell ranges"),
-                );
-                entry.terminate();
-                return;
-              }
-              const span = mergeRangeCellCount(ref, limits);
-              if (span === null) {
-                fail(
-                  new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell range exceeds safe bounds"),
-                );
-                entry.terminate();
-                return;
-              }
-              totalMergedCells += span;
-              if (totalMergedCells > limits.maxTotalCells) {
-                fail(
-                  new HttpError(
-                    400,
-                    "base.xlsx_unsafe",
-                    "Spreadsheet merged cells exceed maximum cell limit",
-                  ),
-                );
-                entry.terminate();
-                return;
-              }
+            if (!applyMergeRefs(scanned.refs)) {
+              entry.terminate();
+              return;
             }
           }
+        }
+        if (final && !isDir) {
+          validatedEntries[name] = concatUint8Arrays(chunks, entryInflated);
+          if (isWorksheetXml) mergeScannedNames.add(lowerName);
         }
       };
       entry.start();
@@ -744,48 +858,286 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
   }
 
   if (failure) throw failure;
+  if (openEntries !== 0) {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+
+  // Also enforce <mergeCell> bounds on any worksheet target declared in workbook.xml.rels that uses a
+  // non-standard path outside xl/worksheets/*.xml, without flagging unrelated customXml parts.
+  const entryByLower = new Map<string, string>(
+    Object.keys(validatedEntries).map((k) => [k.toLowerCase(), k]),
+  );
+  const relsKey = entryByLower.get("xl/_rels/workbook.xml.rels");
+  if (relsKey) {
+    const relsXml = new TextDecoder("utf-8", { fatal: false }).decode(validatedEntries[relsKey]);
+    for (const target of extractWorksheetRelTargets(relsXml)) {
+      const actualKey = entryByLower.get(target.toLowerCase());
+      if (!actualKey) continue;
+      hasWorksheet = true;
+      if (mergeScannedNames.has(actualKey.toLowerCase())) continue;
+      const sheetXml = new TextDecoder("utf-8", { fatal: false }).decode(validatedEntries[actualKey]);
+      if (/<!(?:DOCTYPE|ENTITY)\b/i.test(sheetXml)) {
+        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML declarations are not allowed");
+      }
+      const scanned = scanMergeCellRefs(sheetXml, { tail: "", mode: "normal" }, true);
+      if (scanned.invalid) {
+        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid");
+      }
+      if (!applyMergeRefs(scanned.refs) && failure) throw failure;
+      mergeScannedNames.add(actualKey.toLowerCase());
+    }
+  }
+
   if (!hasContentTypes || !hasWorksheet) {
     throw new HttpError(400, "base.xlsx_invalid", "File is not a valid XLSX spreadsheet");
   }
+
+  return zipSync(validatedEntries, { level: 0 });
 }
 
-function excelCellToText(value: ExcelJS.CellValue): string {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string") return unprotectExcelText(value);
-  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) return "";
-    const iso = value.toISOString();
-    return iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso;
-  }
-  if (typeof value === "object") {
-    if ("richText" in value && Array.isArray(value.richText)) {
-      return unprotectExcelText(value.richText.map((part) => part.text ?? "").join(""));
-    }
-    if ("text" in value && typeof value.text === "string") {
-      return unprotectExcelText(value.text);
-    }
-    if ("hyperlink" in value && typeof value.hyperlink === "string") {
-      return unprotectExcelText(value.hyperlink);
-    }
-    if ("result" in value && value.result !== undefined) {
-      return excelCellToText(value.result as ExcelJS.CellValue);
-    }
-  }
-  return "";
+type XlsxCellKind = "empty" | "string" | "number" | "boolean" | "date";
+
+export interface XlsxCell {
+  kind: XlsxCellKind;
+  text: string;
+  numberValue?: number;
+  booleanValue?: boolean;
+  hasTime?: boolean;
 }
 
-/** Parses a validated `.xlsx` buffer into a string matrix `[header, ...rows]` with strict row/col/cell caps. */
-export async function parseXlsxBuffer(
+export interface ParsedXlsxGrid {
+  header: string[];
+  rows: XlsxCell[][];
+}
+
+const EMPTY_XLSX_CELL: XlsxCell = { kind: "empty", text: "" };
+
+/** True when an Excel number format string includes time components (h, s, AM/PM, or elapsed [m]). */
+export function numFmtHasTime(numFmt: string | undefined): boolean {
+  if (!numFmt) return false;
+  const primary = numFmt.split(";")[0] ?? "";
+  const stripped = primary
+    .replace(/"[^"]*"/g, "")
+    .replace(/\\./g, "")
+    .replace(/\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, "");
+  return /(?:[hs]|am\/pm|a\/p|\[m+\])/i.test(stripped);
+}
+
+function dateToXlsxCell(value: Date, numFmt: string | undefined): XlsxCell {
+  if (Number.isNaN(value.getTime())) return EMPTY_XLSX_CELL;
+  const iso = value.toISOString();
+  const hasTime = numFmtHasTime(numFmt) || !iso.endsWith("T00:00:00.000Z");
+  return { kind: "date", text: hasTime ? iso : iso.slice(0, 10), hasTime };
+}
+
+function stringToXlsxCell(raw: string): XlsxCell {
+  const text = unprotectExcelText(raw);
+  return text.trim() === "" ? EMPTY_XLSX_CELL : { kind: "string", text };
+}
+
+function richTextToXlsxCell(parts: readonly { text?: string }[]): XlsxCell {
+  return stringToXlsxCell(parts.map((part) => part.text ?? "").join(""));
+}
+
+function excelCellToTyped(cell: ExcelJS.Cell, depth = 0): XlsxCell {
+  if (depth > 4) return EMPTY_XLSX_CELL;
+  const value = cell.value;
+  if (value === null || value === undefined) return EMPTY_XLSX_CELL;
+
+  switch (cell.type) {
+    case ExcelJS.ValueType.Merge:
+      if (cell.master && cell.master !== cell) return excelCellToTyped(cell.master, depth + 1);
+      break;
+    case ExcelJS.ValueType.Null:
+    case ExcelJS.ValueType.Error:
+      return EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.Number:
+      return typeof value === "number" && Number.isFinite(value)
+        ? { kind: "number", text: String(value), numberValue: value }
+        : EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.Boolean:
+      return typeof value === "boolean"
+        ? { kind: "boolean", text: value ? "true" : "false", booleanValue: value }
+        : EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.Date:
+      return value instanceof Date ? dateToXlsxCell(value, cell.numFmt) : EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.String:
+    case ExcelJS.ValueType.SharedString:
+      return typeof value === "string" ? stringToXlsxCell(value) : EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.RichText:
+      if (typeof value === "object" && "richText" in value && Array.isArray(value.richText)) {
+        return richTextToXlsxCell(value.richText);
+      }
+      return EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.Hyperlink:
+      if (typeof value === "object") {
+        if ("text" in value) {
+          const t = value.text as unknown;
+          if (typeof t === "string") return stringToXlsxCell(t);
+          if (t && typeof t === "object" && "richText" in t && Array.isArray(t.richText)) {
+            return richTextToXlsxCell(t.richText as { text?: string }[]);
+          }
+        }
+        if ("hyperlink" in value && typeof value.hyperlink === "string") {
+          return stringToXlsxCell(value.hyperlink);
+        }
+      }
+      return EMPTY_XLSX_CELL;
+    case ExcelJS.ValueType.Formula:
+      if (typeof value === "object" && "result" in value && value.result !== undefined) {
+        const res = value.result as unknown;
+        if (typeof res === "number" && Number.isFinite(res)) {
+          return { kind: "number", text: String(res), numberValue: res };
+        }
+        if (typeof res === "boolean") {
+          return { kind: "boolean", text: res ? "true" : "false", booleanValue: res };
+        }
+        if (res instanceof Date) return dateToXlsxCell(res, cell.numFmt);
+        if (typeof res === "string") return stringToXlsxCell(res);
+        if (res && typeof res === "object" && "richText" in res && Array.isArray(res.richText)) {
+          return richTextToXlsxCell(res.richText as { text?: string }[]);
+        }
+      }
+      return EMPTY_XLSX_CELL;
+  }
+
+  // Fallback for any synthetic cell value whose runtime JS type is known.
+  if (typeof value === "string") return stringToXlsxCell(value);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return { kind: "number", text: String(value), numberValue: value };
+  }
+  if (typeof value === "boolean") {
+    return { kind: "boolean", text: value ? "true" : "false", booleanValue: value };
+  }
+  if (value instanceof Date) return dateToXlsxCell(value, cell.numFmt);
+  return EMPTY_XLSX_CELL;
+}
+
+const XLSX_URL_RE = /^https?:\/\/\S+$/i;
+
+function isIsoDateRange(text: string): boolean {
+  const parts = text.trim().split(/\s*→\s*/);
+  return parts.length === 2 && isCalendarIso(parts[0] ?? "") && isCalendarIso(parts[1] ?? "");
+}
+
+interface InferredXlsxColumn {
+  name: string;
+  type: "text" | "number" | "checkbox" | "date" | "url" | "select";
+  options?: PropOption[];
+  withTime?: boolean;
+}
+
+/**
+ * Infers Base property types from native ExcelJS cell kinds (preserving string cells like `"00123"`
+ * as text instead of coercing them to numbers, and preserving time-formatted Date cells with `withTime`).
+ */
+function inferXlsxColumns(
+  header: readonly string[],
+  rows: readonly (readonly XlsxCell[])[],
+  newId: () => string,
+): InferredXlsxColumn[] {
+  return header.map((raw, col) => {
+    const name = raw.trim() || `Column ${col + 1}`;
+    if (col === 0) return { name, type: "text" };
+    const cells = rows.map((r) => r[col]).filter((c): c is XlsxCell => c !== undefined && c.kind !== "empty");
+    if (!cells.length) return { name, type: "text" };
+    if (cells.every((c) => c.kind === "number")) return { name, type: "number" };
+    if (cells.every((c) => c.kind === "boolean")) return { name, type: "checkbox" };
+    if (cells.every((c) => c.kind === "date" || (c.kind === "string" && isIsoDateRange(c.text)))) {
+      const hasTime = cells.some(
+        (c) => (c.kind === "date" && c.hasTime === true) || (c.kind === "string" && c.text.includes("T")),
+      );
+      return { name, type: "date", ...(hasTime ? { withTime: true } : {}) };
+    }
+    if (cells.every((c) => c.kind === "string" && XLSX_URL_RE.test(c.text.trim()))) {
+      return { name, type: "url" };
+    }
+    if (cells.every((c) => c.kind === "string")) {
+      const values = cells.map((c) => c.text.trim()).filter(Boolean);
+      const distinct = [...new Set(values)];
+      if (
+        distinct.length <= 25 &&
+        distinct.every((v) => v.length <= 100 && !v.includes(",")) &&
+        values.length >= distinct.length * 2
+      ) {
+        return { name, type: "select", options: distinct.map((v) => ({ id: newId(), name: v })) };
+      }
+    }
+    return { name, type: "text" };
+  });
+}
+
+/** Converts typed XLSX cells into validated Base `Props` using native cell kinds before text fallbacks. */
+function xlsxRowsToProps(
+  defs: readonly PropDef[],
+  cols: readonly (PropDef | null)[],
+  rows: readonly (readonly XlsxCell[])[],
+) {
+  let skipped = 0;
+  const out: Props[] = rows.map((r) => {
+    const props: Props = {};
+    cols.forEach((col, i) => {
+      if (!col) return;
+      const def = defs.find((d) => d.id === col.id) as PropDef;
+      const cell = r[i];
+      if (!cell || cell.kind === "empty") return;
+
+      let value: unknown;
+      switch (def.type) {
+        case "text":
+          value = cell.text;
+          break;
+        case "number":
+          value =
+            cell.kind === "number"
+              ? cell.numberValue
+              : cell.kind === "string"
+                ? parsePropText(def, cell.text)
+                : undefined;
+          break;
+        case "checkbox":
+          value =
+            cell.kind === "boolean"
+              ? cell.booleanValue
+              : cell.kind === "string"
+                ? parsePropText(def, cell.text)
+                : undefined;
+          break;
+        case "date":
+          value =
+            cell.kind === "date"
+              ? { start: cell.text }
+              : cell.kind === "string"
+                ? parsePropText(def, cell.text)
+                : undefined;
+          break;
+        default:
+          value = parsePropText(def, cell.text);
+          break;
+      }
+
+      const ok = value === undefined ? null : applyProps([def], {}, { [def.id]: value });
+      if (ok?.ok && ok.props[def.id] !== undefined) props[def.id] = ok.props[def.id] as Props[string];
+      else skipped++;
+    });
+    return props;
+  });
+  return { props: out, skipped };
+}
+
+/** Parses a validated `.xlsx` buffer into a header + typed cell grid with strict row/col/cell caps. */
+export async function parseXlsxGrid(
   bytes: Uint8Array,
   limits: XlsxLimits = XLSX_LIMITS,
-): Promise<string[][]> {
-  inspectXlsxZip(bytes, limits);
+): Promise<ParsedXlsxGrid> {
+  const sanitizedZip = inspectAndRebuildXlsxZip(bytes, limits);
 
   const wb = new ExcelJS.Workbook();
   try {
-    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const ab = sanitizedZip.buffer.slice(
+      sanitizedZip.byteOffset,
+      sanitizedZip.byteOffset + sanitizedZip.byteLength,
+    ) as ArrayBuffer;
     await wb.xlsx.load(ab);
   } catch {
     throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
@@ -794,7 +1146,7 @@ export async function parseXlsxBuffer(
   const ws = wb.worksheets[0];
   if (!ws) throw new HttpError(400, "base.xlsx_empty", "This spreadsheet has no sheets");
 
-  const rows: string[][] = [];
+  const typedRows: XlsxCell[][] = [];
   let totalCells = 0;
   let maxCol = 0;
 
@@ -805,25 +1157,25 @@ export async function parseXlsxBuffer(
         max: limits.maxCols,
       });
     }
-    const cells: string[] = [];
+    const cells: XlsxCell[] = [];
     let hasContent = false;
     for (let c = 1; c <= colCount; c++) {
-      const text = excelCellToText(row.getCell(c).value);
-      if (text.length > limits.maxCell) {
+      const cell = excelCellToTyped(row.getCell(c));
+      if (cell.text.length > limits.maxCell) {
         throw new HttpError(400, "base.xlsx_cell_too_long", "A cell is too long", {
           max: limits.maxCell,
         });
       }
-      if (!isStorable(text)) {
+      if (!isStorable(cell.text)) {
         throw new HttpError(400, "base.invalid_text", "Text with a NUL or a broken character");
       }
-      if (text.trim() !== "") hasContent = true;
-      cells.push(text);
+      if (cell.kind !== "empty") hasContent = true;
+      cells.push(cell);
     }
     if (!hasContent) return;
     if (colCount > maxCol) maxCol = colCount;
-    rows.push(cells);
-    if (rows.length > limits.maxRows + 1) {
+    typedRows.push(cells);
+    if (typedRows.length > limits.maxRows + 1) {
       throw new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
         max: limits.maxRows,
       });
@@ -836,26 +1188,66 @@ export async function parseXlsxBuffer(
     }
   });
 
-  if (!rows.length) {
+  if (!typedRows.length) {
     throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
   }
 
+  const [headerRow = [], ...dataRows] = typedRows;
+  const header = headerRow.map((cell) => cell.text);
   // If data rows extend past row 1's headers, pad the header row with deterministic unique column names
   // so trailing columns are never silently dropped on import.
-  const header = rows[0] as string[];
   if (header.length < maxCol) {
     const missingPlaceholders: string[] = [];
     for (let i = header.length; i < maxCol; i++) missingPlaceholders.push(`Column ${i + 1}`);
     const paddedNames = uniqueNames(missingPlaceholders, header);
     header.push(...paddedNames);
   }
-  return rows;
+  return { header, rows: dataRows };
+}
+
+/** Parses a validated `.xlsx` buffer into a string matrix `[header, ...rows]` with strict row/col/cell caps. */
+export async function parseXlsxBuffer(
+  bytes: Uint8Array,
+  limits: XlsxLimits = XLSX_LIMITS,
+): Promise<string[][]> {
+  const grid = await parseXlsxGrid(bytes, limits);
+  return [grid.header, ...grid.rows.map((r) => r.map((c) => c.text))];
 }
 
 /** Imports an `.xlsx` workbook into an existing source: creates missing columns and select options, appends rows. */
 export async function importXlsx(deps: AppDeps, table: TableRow, bytes: Uint8Array, actor: ActorRef) {
-  const parsed = await parseXlsxBuffer(bytes);
-  return importGrid(deps, table, parsed, actor);
+  const { header, rows } = await parseXlsxGrid(bytes);
+  const matched = matchHeader(header, table.defs);
+  const missing = header.map((h, i) => (matched[i] ? null : { i, name: h.trim() })).filter((x) => x !== null);
+  const inferred = inferXlsxColumns(header, rows, newOptionId);
+  const names = uniqueNames(
+    missing.map((m) => m.name || `Column ${m.i + 1}`),
+    table.defs.map((d) => d.name),
+  );
+  const added: PropDef[] = missing.map((m, k) => {
+    const col = inferred[m.i];
+    return {
+      id: newPropId(),
+      name: names[k] as string,
+      type: m.i === 0 ? "text" : (col?.type ?? "text"),
+      ...(col?.options && m.i !== 0 ? { options: col.options } : {}),
+      ...(col?.withTime && m.i !== 0 ? { withTime: true } : {}),
+    };
+  });
+  const cols = header.map((_, i) => matched[i] ?? added[missing.findIndex((m) => m.i === i)] ?? null);
+  const textRows = rows.map((r) => r.map((c) => c.text));
+  const defs = addMissingOptions([...table.defs, ...added], cols, textRows);
+  let skipped = 0;
+  const done = await importRows(deps, table, {
+    defs: JSON.stringify(defs) !== JSON.stringify(table.defs) ? defs : null,
+    rows: (fresh) => {
+      const out = xlsxRowsToProps(fresh.defs, cols, rows);
+      skipped = out.skipped;
+      return out.props;
+    },
+    actor,
+  });
+  return { created: done.created, skipped, addedProps: added.map((d) => d.id), table: done.table };
 }
 
 /** Creates a new database from an `.xlsx` workbook: inferred column types, first column is the row title. */
@@ -866,9 +1258,25 @@ export async function createFromXlsx(
   bytes: Uint8Array,
   actor: ActorRef,
 ) {
-  const parsed = await parseXlsxBuffer(bytes);
-  const [header = [], ...rows] = parsed;
-  return createWithRows(deps, { workspaceId, title, header, rows, actor });
+  const { header, rows } = await parseXlsxGrid(bytes);
+  const cols = inferXlsxColumns(header, rows, newOptionId);
+  const names = uniqueNames(cols.map((c) => c.name));
+  const defs: PropDef[] = cols.map((c, i) => ({
+    id: newPropId(),
+    name: names[i] as string,
+    type: c.type,
+    ...(c.options ? { options: c.options } : {}),
+    ...(c.withTime ? { withTime: true } : {}),
+  }));
+  if (!defs.length) defs.push({ id: newPropId(), name: "Name", type: "text" });
+  return createDatabase(deps, {
+    workspaceId,
+    title,
+    actor,
+    defs,
+    titlePropId: (defs[0] as PropDef).id,
+    rows: xlsxRowsToProps(defs, defs, rows).props,
+  });
 }
 
 /**

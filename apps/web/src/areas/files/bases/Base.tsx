@@ -38,7 +38,7 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
-import { downloadBase64, downloadText, fileToBase64, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
+import { downloadBlob, downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
 import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
@@ -306,23 +306,19 @@ function Loaded({
   const exportCsv = useApiMutation("exportBaseTable", {
     onSuccess: (file) => downloadText(file.fileName, file.csv),
   });
-  const exportXlsx = useApiMutation("exportBaseTable", {
-    onSuccess: (file) => {
-      if (file.xlsxBase64) {
-        downloadBase64(
-          file.fileName,
-          file.xlsxBase64,
-          file.mimeType ?? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        );
-      } else {
-        downloadText(file.fileName, file.csv);
+  const exportXlsx = useApiMutation("exportBaseTableXlsx", {
+    onSuccess: async (download) => {
+      try {
+        downloadBlob(download.fileName ?? `${base.title}.xlsx`, await download.blob());
+      } catch (error) {
+        toast.push({ tone: "danger", title: t("base.exportXlsx"), description: describe(error) });
       }
     },
   });
   const importCsv = useApiMutation("importBaseTable", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
   });
-  const importXlsx = useApiMutation("importBaseTable", {
+  const importXlsx = useApiMutation("importBaseTableXlsx", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
   });
 
@@ -456,7 +452,7 @@ function Loaded({
                 workspaceId,
                 baseId: base.id,
                 tableId: table.id,
-                body: checking === null ? { viewId: view.id, format: "xlsx" } : { format: "xlsx" },
+                query: checking === null ? { viewId: view.id } : {},
               })
             }
           >
@@ -505,7 +501,7 @@ function Loaded({
                 accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 hidden
                 aria-label={t("base.importXlsx")}
-                onChange={async (event) => {
+                onChange={(event) => {
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (file !== undefined) {
@@ -513,7 +509,7 @@ function Loaded({
                       workspaceId,
                       baseId: base.id,
                       tableId: table.id,
-                      body: { xlsxBase64: await fileToBase64(file) },
+                      body: file,
                     });
                   }
                 }}

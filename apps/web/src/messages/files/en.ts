@@ -145,6 +145,7 @@ export default {
 
   "error.file.version_conflict": "Someone saved a newer version first.",
   "error.file.too_large": "This file is too big.",
+  "error.drive.quota_exceeded": "This workspace has reached its Drive storage limit.",
   "error.upload.too_many": "Finish or cancel other uploads first.",
   "error.upload.no_space": "The server has no room for this file right now.",
   "error.upload.checksum_mismatch": "The file changed while it was being sent. Try again.",

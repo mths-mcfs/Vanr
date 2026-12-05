@@ -469,12 +469,41 @@ export function runBiQuery(query: BiQuery): BiResult {
     });
   }
 
-  const leftRows = extractRows(query.primary, leftKeyOf, query.names);
-  let combined: Record<string, BiValue>[];
+  const colTypes = new Map<string, BiColumn["type"]>(allCols.map((c) => [c.key, c.type]));
+  const activeFilters = (query.filters ?? []).filter((f) => f.column !== "" && f.value.trim() !== "");
+  const leftFilters = activeFilters.filter((f) => f.column.startsWith("left:"));
+  const rightFilters = activeFilters.filter((f) => f.column.startsWith("right:"));
+  const otherFilters = activeFilters.filter(
+    (f) => !f.column.startsWith("left:") && !f.column.startsWith("right:"),
+  );
+  const matchesAll = (row: Record<string, BiValue>, filters: readonly BiFilter[]) =>
+    filters.every((f) => matchesFilter(row[f.column], f, colTypes.get(f.column) ?? "text"));
+
+  const allLeftRows = extractRows(query.primary, leftKeyOf, query.names);
+  // Left-side predicates always apply identically before INNER or LEFT JOIN.
+  const leftRows = leftFilters.length
+    ? allLeftRows.filter((entry) => matchesAll(entry.display, leftFilters))
+    : allLeftRows;
+
+  let filtered: Record<string, BiValue>[];
   let joinTruncated = false;
 
   if (query.join && secondary) {
-    const rightRows = extractRows(secondary, rightKeyOf, query.names);
+    const allRightRows = extractRows(secondary, rightKeyOf, query.names);
+    // In an INNER JOIN, right-side predicates can be pushed down before building the hash index.
+    // In a LEFT JOIN, right-side predicates must run after matching so matched-but-excluded rows
+    // do not turn into synthetic unmatched NULL-padded rows.
+    const pushRight = query.join.type === "inner" && rightFilters.length > 0;
+    const rightRows = pushRight
+      ? allRightRows.filter((entry) => matchesAll(entry.display, rightFilters))
+      : allRightRows;
+    const postJoinFilters = pushRight ? otherFilters : [...rightFilters, ...otherFilters];
+    const matchesPair = (left: Record<string, BiValue>, right: Record<string, BiValue>) =>
+      postJoinFilters.every((f) => {
+        const cell = f.column.startsWith("right:") ? right[f.column] : left[f.column];
+        return matchesFilter(cell, f, colTypes.get(f.column) ?? "text");
+      });
+
     const rightIndex = new Map<string, Record<string, BiValue>[]>();
     const rightKey = query.join.rightKey.startsWith("right:")
       ? query.join.rightKey
@@ -498,45 +527,43 @@ export function runBiQuery(query: BiQuery): BiResult {
       }
     }
 
-    combined = [];
+    filtered = [];
     outer: for (const l of leftRows) {
       const keys = joinKeysForRow(l, leftKey, leftDef, query.primary, rightDef);
       let matchedAny = false;
-      const seenRight = new Set<Record<string, BiValue>>();
+      const seenRight = keys.length > 1 ? new Set<Record<string, BiValue>>() : null;
       for (const k of keys) {
         const matches = rightIndex.get(k);
         if (!matches?.length) continue;
         for (const r of matches) {
-          if (seenRight.has(r)) continue;
-          seenRight.add(r);
+          if (seenRight) {
+            if (seenRight.has(r)) continue;
+            seenRight.add(r);
+          }
           matchedAny = true;
-          if (combined.length >= BI_MAX_JOIN_OUTPUT) {
+          if (postJoinFilters.length > 0 && !matchesPair(l.display, r)) continue;
+          if (filtered.length >= BI_MAX_JOIN_OUTPUT) {
             joinTruncated = true;
             break outer;
           }
-          combined.push({ ...l.display, ...r });
+          filtered.push({ ...l.display, ...r });
         }
       }
       if (!matchedAny && query.join.type === "left") {
-        if (combined.length >= BI_MAX_JOIN_OUTPUT) {
+        if (postJoinFilters.length > 0 && !matchesPair(l.display, emptyRight)) continue;
+        if (filtered.length >= BI_MAX_JOIN_OUTPUT) {
           joinTruncated = true;
           break;
         }
-        combined.push({ ...l.display, ...emptyRight });
+        filtered.push({ ...l.display, ...emptyRight });
       }
     }
   } else {
-    combined = leftRows.map((entry) => entry.display);
+    const remaining = [...rightFilters, ...otherFilters];
+    filtered = remaining.length
+      ? leftRows.map((entry) => entry.display).filter((row) => matchesAll(row, remaining))
+      : leftRows.map((entry) => entry.display);
   }
-
-  // Filters
-  const colTypes = new Map<string, BiColumn["type"]>(allCols.map((c) => [c.key, c.type]));
-  const activeFilters = (query.filters ?? []).filter((f) => f.column !== "" && f.value.trim() !== "");
-  const filtered = activeFilters.length
-    ? combined.filter((row) =>
-        activeFilters.every((f) => matchesFilter(row[f.column], f, colTypes.get(f.column) ?? "text")),
-      )
-    : combined;
 
   // Group by + aggregations
   const aggs = query.aggregations ?? [];
@@ -774,12 +801,17 @@ function buildStoreZip(entries: readonly { name: string; content: string }[]): U
 
 /** Exports a BI query result to a standard OOXML `.xlsx` binary (formula-injection safe on string cells). */
 export function biResultToXlsx(result: BiResult, sheetName = "BI Query"): Uint8Array {
-  const safeSheet =
-    sheetName
-      .replace(/[[\]:*?/\\]/g, " ")
-      .replace(/^'+|'+$/g, "")
-      .trim()
-      .slice(0, 31) || "BI Query";
+  const cleanedSheet = sheetName
+    .replace(/[[\]:*?/\\]/g, " ")
+    .trim()
+    .slice(0, 31)
+    .replace(/^'+|'+$/g, "")
+    .trim();
+  const safeSheet = !cleanedSheet
+    ? "BI Query"
+    : /^history$/i.test(cleanedSheet)
+      ? `${cleanedSheet} (1)`
+      : cleanedSheet;
 
   const rowXmls: string[] = [];
   const headerCells = result.columns

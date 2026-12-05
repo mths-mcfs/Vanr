@@ -1075,18 +1075,23 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
 
 // ---------- XLSX writer (formula-injection safe on plain strings) ----------
 
-/** Sanitizes and deduplicates Excel worksheet names (max 31 chars, no []:*?/\). */
+/** Sanitizes and deduplicates Excel worksheet names (max 31 chars, no []:*?/\, no edge apostrophes, not reserved "History"). */
 function uniqueSheetName(raw: string, used: Set<string>, index: number): string {
   const cleaned = raw
     .replace(/[[\]:*?/\\]/g, " ")
-    .replace(/^'+|'+$/g, "")
     .trim()
-    .slice(0, 31);
-  const base = cleaned || `Sheet ${index + 1}`;
+    .slice(0, 31)
+    .replace(/^'+|'+$/g, "")
+    .trim();
+  const base = !cleaned ? `Sheet ${index + 1}` : /^history$/i.test(cleaned) ? `${cleaned} (1)` : cleaned;
   let candidate = base;
   for (let n = 2; used.has(candidate.toLowerCase()); n++) {
     const suffix = ` ${n}`;
-    candidate = `${base.slice(0, 31 - suffix.length)}${suffix}`;
+    const stem = base
+      .slice(0, 31 - suffix.length)
+      .replace(/^'+|'+$/g, "")
+      .trim();
+    candidate = `${stem || "Sheet"}${suffix}`;
   }
   used.add(candidate.toLowerCase());
   return candidate;

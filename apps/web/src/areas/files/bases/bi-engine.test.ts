@@ -367,4 +367,112 @@ describe("bi-engine", () => {
     expect(biExportFileName("orders-bi", partial, "csv")).toBe("orders-bi-partial-2000-of-3450.csv");
     expect(biExportFileName("orders-bi", partial, "xlsx")).toBe("orders-bi-partial-2000-of-3450.xlsx");
   });
+
+  test("evaluates filters before BI_MAX_JOIN_OUTPUT so filtered rows beyond 20,000 unfiltered pairs are never dropped", () => {
+    // 250 primary rows × 100 secondary rows all sharing join key "shared" (25,000 unfiltered pairs > 20,000 cap).
+    const primary: BiDataset = {
+      baseId: "base_p",
+      tableId: "tbl_p",
+      title: "Primary",
+      defs: [
+        { id: "p_id", name: "Row", type: "text" },
+        { id: "p_key", name: "Key", type: "text" },
+      ],
+      rows: Array.from({ length: 250 }, (_, i) =>
+        row(`p_${i + 1}`, "tbl_p", "base_p", { p_id: `ROW-${i + 1}`, p_key: "shared" }),
+      ),
+      linked: {},
+      total: 250,
+      loaded: 250,
+      truncated: false,
+    };
+    const secondary: BiDataset = {
+      baseId: "base_s",
+      tableId: "tbl_s",
+      title: "Secondary",
+      defs: [
+        { id: "s_id", name: "Item", type: "text" },
+        { id: "s_key", name: "Key", type: "text" },
+      ],
+      rows: Array.from({ length: 100 }, (_, i) =>
+        row(`s_${i + 1}`, "tbl_s", "base_s", { s_id: `SEC-${i + 1}`, s_key: "shared" }),
+      ),
+      linked: {},
+      total: 100,
+      loaded: 100,
+      truncated: false,
+    };
+
+    // Filtering for the 250th primary row returns all 100 matching joined rows (both INNER and LEFT join)
+    for (const joinType of ["inner", "left"] as const) {
+      const filteredLast = runBiQuery({
+        primary,
+        join: {
+          dataset: secondary,
+          type: joinType,
+          leftKey: leftKeyOf("p_key"),
+          rightKey: rightKeyOf("s_key"),
+        },
+        filters: [{ column: leftKeyOf("p_id"), op: "=", value: "ROW-250" }],
+      });
+      expect(filteredLast.rows).toHaveLength(100);
+      expect(filteredLast.joinTruncated).toBe(false);
+      expect(filteredLast.truncated).toBe(false);
+      expect(filteredLast.rows.every((r) => r[leftKeyOf("p_id")] === "ROW-250")).toBe(true);
+    }
+
+    // LEFT JOIN with a right-side filter matching only the 100th secondary row returns all 250 qualifying rows
+    const leftRightFiltered = runBiQuery({
+      primary,
+      join: {
+        dataset: secondary,
+        type: "left",
+        leftKey: leftKeyOf("p_key"),
+        rightKey: rightKeyOf("s_key"),
+      },
+      filters: [{ column: rightKeyOf("s_id"), op: "=", value: "SEC-100" }],
+    });
+    expect(leftRightFiltered.rows).toHaveLength(250);
+    expect(leftRightFiltered.joinTruncated).toBe(false);
+    expect(leftRightFiltered.truncated).toBe(false);
+
+    // Unfiltered 250 × 100 = 25,000 qualifying rows still stops at BI_MAX_JOIN_OUTPUT (20,000) with truncation flagged
+    const unfiltered = runBiQuery({
+      primary,
+      join: {
+        dataset: secondary,
+        type: "inner",
+        leftKey: leftKeyOf("p_key"),
+        rightKey: rightKeyOf("s_key"),
+      },
+    });
+    expect(unfiltered.rows).toHaveLength(20_000);
+    expect(unfiltered.joinTruncated).toBe(true);
+    expect(unfiltered.truncated).toBe(true);
+  });
+
+  test("preserves LEFT JOIN semantics for right-side != filters (matched excluded rows do not become NULL-padded)", () => {
+    // Orders: ORD-1/ORD-2 match Acme (South), ORD-3 matches Beta (North), ORD-4 (Gamma) has no customer match.
+    // Filtering Customers.Region != "South" must keep ORD-3 (North) and ORD-4 (unmatched null),
+    // and MUST drop ORD-1 and ORD-2 (they matched South, so they must NOT turn into synthetic NULL rows).
+    const res = runBiQuery({
+      primary: ordersDataset,
+      join: {
+        dataset: customersDataset,
+        type: "left",
+        leftKey: leftKeyOf("p_cust"),
+        rightKey: rightKeyOf("c_name"),
+      },
+      filters: [{ column: rightKeyOf("c_region"), op: "!=", value: "South" }],
+    });
+    expect(res.rows.map((r) => r[leftKeyOf("p_id")])).toEqual(["ORD-3", "ORD-4"]);
+    expect(res.rows.map((r) => r[rightKeyOf("c_region")])).toEqual(["North", null]);
+  });
+
+  test("biResultToXlsx normalizes reserved Excel worksheet name History", () => {
+    const res = runBiQuery({ primary: ordersDataset });
+    const xlsx = biResultToXlsx(res, "History");
+    const raw = new TextDecoder().decode(xlsx);
+    expect(raw).toContain('name="History (1)"');
+  });
 });

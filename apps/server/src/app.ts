@@ -48,6 +48,12 @@ const MULTIPART = [/\/files\/files$/, /\/files\/[^/]+\/files$/, /\/wiki\/import\
 const CREATES_USER = /^\/api\/auth\/(sign-up\/|sign-in\/social$|callback\/|oauth2\/callback\/)/;
 /** A part of a chunked upload: raw bytes. A form from another site doesn't send that type without a preflight. */
 const RAW_PART = /\/files\/uploads\/[^/]+$/;
+/** Binary XLSX uploads for Bases: raw bytes only (a cross-site HTML form cannot send these types without preflight). */
+const RAW_XLSX = /^\/api\/v1\/workspaces\/[^/]+\/bases(?:\/[^/]+\/tables\/[^/]+)?\/import\.xlsx$/;
+const isRawXlsxType = (type: string) =>
+  /^application\/(?:octet-stream|vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet)(?:\s*;|$)/i.test(
+    type,
+  );
 /**
  * The signed webhooks: they authenticate by their secret's signature, never by the session cookie, and read the body
  * as text, so any content-type is a sender's choice and not a CSRF risk.
@@ -109,7 +115,8 @@ export function createApp(
       const multipartOk =
         MULTIPART.some((re) => re.test(c.req.path)) && type.startsWith("multipart/form-data");
       const rawOk =
-        method === "PUT" && RAW_PART.test(c.req.path) && type.startsWith("application/octet-stream");
+        (method === "PUT" && RAW_PART.test(c.req.path) && type.startsWith("application/octet-stream")) ||
+        (method === "POST" && RAW_XLSX.test(c.req.path) && isRawXlsxType(type));
       if (
         !type.startsWith("application/json") &&
         !multipartOk &&

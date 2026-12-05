@@ -10,7 +10,6 @@ import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { TITLE_MAX, useActorName, useRelativeTime } from "../shared.tsx";
-import { fileToBase64 } from "./data.ts";
 
 type Making = "new" | "fromFile" | "linked" | null;
 
@@ -31,7 +30,7 @@ export function BasesScreen() {
     invalidates: () => [{ method: "listBases", args: { workspaceId } }],
     onSuccess: opened,
   });
-  const importXlsx = useApiMutation("importBase", {
+  const importXlsx = useApiMutation("importBaseXlsx", {
     invalidates: () => [{ method: "listBases", args: { workspaceId } }],
     onSuccess: opened,
   });
@@ -86,16 +85,19 @@ export function BasesScreen() {
         hidden
         aria-label={t("bases.importXlsx")}
         data-testid="bases-import-xlsx"
-        onChange={async (event) => {
+        onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
           if (file === undefined) return;
+          const baseTitle =
+            file.name
+              .replace(/\.xlsx$/i, "")
+              .trim()
+              .slice(0, TITLE_MAX) || file.name.slice(0, TITLE_MAX);
           importXlsx.mutate({
             workspaceId,
-            body: {
-              title: file.name.replace(/\.xlsx$/i, "").slice(0, TITLE_MAX),
-              xlsxBase64: await fileToBase64(file),
-            },
+            query: { title: baseTitle },
+            body: file,
           });
         }}
       />

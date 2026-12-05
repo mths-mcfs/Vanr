@@ -339,22 +339,28 @@ export class FakeBases {
     this.host.emit(base.workspaceId, { type, baseId: base.id });
   }
 
-  operations(): Record<string, (params: Record<string, unknown>, session: string | undefined) => FilesReply> {
+  operations(): Record<
+    string,
+    (params: Record<string, unknown>, session: string | undefined, raw?: unknown) => FilesReply
+  > {
     const within =
       (
         handler: (
           scope: { workspaceId: string; user: T.User },
           params: Record<string, unknown>,
+          raw?: unknown,
         ) => FilesReply,
       ) =>
-      (params: Record<string, unknown>, session: string | undefined) => {
+      (params: Record<string, unknown>, session: string | undefined, raw?: unknown) => {
         const scope = this.host.scope(params, session);
-        return "status" in scope ? scope : handler(scope, params);
+        return "status" in scope ? scope : handler(scope, params, raw);
       };
-    const inBase = (handler: (base: FakeBase, params: Record<string, unknown>, user: T.User) => FilesReply) =>
-      within((scope, params) => {
+    const inBase = (
+      handler: (base: FakeBase, params: Record<string, unknown>, user: T.User, raw?: unknown) => FilesReply,
+    ) =>
+      within((scope, params, raw) => {
         const base = this.find(scope.workspaceId, params.baseId);
-        return base === undefined ? notFound() : handler(base, params, scope.user);
+        return base === undefined ? notFound() : handler(base, params, scope.user, raw);
       });
     const me = (user: T.User): T.ActorRef => ({ type: "person", id: user.id });
     return {
@@ -518,6 +524,29 @@ export class FakeBases {
           ),
         }),
       ),
+      exportBaseTableXlsx: inBase(() => ({
+        status: 200,
+        body: null,
+        bytes: {
+          data: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        },
+      })),
+      importBaseXlsx: within((scope, params, raw) => {
+        const title = text(params.title)?.trim();
+        if (title === undefined || title === "") return fail(400, "invalid_request", "Invalid title");
+        const size = raw instanceof Blob ? raw.size : raw instanceof Uint8Array ? raw.byteLength : 0;
+        if (size === 0) return fail(400, "base.xlsx_empty", "This spreadsheet is empty");
+        const base = this.make(scope.workspaceId, title, me(scope.user));
+        this.host.emit(scope.workspaceId, { type: "base.created", baseId: base.id });
+        return reply(201, this.detail(base));
+      }),
+      importBaseTableXlsx: inBase((base, _params, _user, raw) => {
+        const size = raw instanceof Blob ? raw.size : raw instanceof Uint8Array ? raw.byteLength : 0;
+        if (size === 0) return fail(400, "base.xlsx_empty", "This spreadsheet is empty");
+        this.touched(base, "base.rows");
+        return reply(200, { created: 1, skipped: 0, addedProps: [], table: base.table });
+      }),
     };
   }
 }

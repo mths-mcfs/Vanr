@@ -11,7 +11,7 @@ import { BI_ROW_CAP } from "./bi-engine.ts";
 const W = "/workspace/workspace_birchwood";
 
 describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
-  test("Base toolbar exposes Export XLSX / Import XLSX and sends format: xlsx on click", async () => {
+  test("Base toolbar exposes Export XLSX / Import XLSX and uses binary HTTP endpoints (zero base64 JSON)", async () => {
     const server = newServer();
     const tasks = server.bases.bases[0];
     if (!tasks) throw new Error("no seeded tasks base");
@@ -24,12 +24,50 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     expect(screen.getByRole("button", { name: "Import CSV" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Import XLSX" })).toBeDefined();
 
-    await app.user.click(screen.getByRole("button", { name: "Export XLSX" }));
-    await waitFor(() => {
-      const exportCall = server.calls.find((c) => c.method === "exportBaseTable");
-      expect(exportCall).toBeDefined();
-      expect((exportCall?.params as Record<string, unknown> | undefined)?.format).toBe("xlsx");
+    const downloadedNames: string[] = [];
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      downloadedNames.push(this.download);
+    };
+    try {
+      await app.user.click(screen.getByRole("button", { name: "Export XLSX" }));
+      await waitFor(() => {
+        const exportCall = server.calls.find((c) => c.method === "exportBaseTableXlsx");
+        expect(exportCall).toBeDefined();
+      });
+      expect(server.calls.some((c) => c.method === "exportBaseTable")).toBe(false);
+    } finally {
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+
+    const xlsxInput = screen.getByLabelText("Import XLSX") as HTMLInputElement;
+    const sampleFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "tasks.xlsx", {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     });
+    await app.user.upload(xlsxInput, sampleFile);
+    await waitFor(() => {
+      const importCall = server.calls.find((c) => c.method === "importBaseTableXlsx");
+      expect(importCall).toBeDefined();
+    });
+    expect(server.calls.some((c) => c.method === "importBaseTable")).toBe(false);
+  });
+
+  test("Bases screen Import XLSX uploads raw binary File via importBaseXlsx (zero base64 JSON)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${W}/bases`, signedInAs: "usr_ana", server });
+    await screen.findByRole("button", { name: "Import XLSX" });
+
+    const input = screen.getByTestId("bases-import-xlsx") as HTMLInputElement;
+    const file = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "Revenue Q1.xlsx", {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    await app.user.upload(input, file);
+    await waitFor(() => {
+      const call = server.calls.find((c) => c.method === "importBaseXlsx");
+      expect(call).toBeDefined();
+      expect((call?.params as Record<string, unknown> | undefined)?.title).toBe("Revenue Q1");
+    });
+    expect(server.calls.some((c) => c.method === "importBase")).toBe(false);
   });
 
   test("opens lazy-loaded BiQueryPanel, paginates authorized cursors to BI_ROW_CAP, shows partial-result banner, and runs group/sum", async () => {

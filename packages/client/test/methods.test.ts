@@ -33,6 +33,11 @@ const EXTRAS: Record<string, string> = {
   decideWikiAnnotation:
     "accepts or rejects the changes of a wiki proposal (P4); the route came after the table",
   createBaseTableAggregate: "a base's totals for its chart (#204); the route came after the table",
+  importBaseXlsx: "creates a base from a raw binary XLSX upload (#228 PR-3E); the route came after the table",
+  importBaseTableXlsx:
+    "imports a raw binary XLSX upload into a base table (#228 PR-3E); the route came after the table",
+  exportBaseTableXlsx:
+    "downloads a base table as a binary XLSX workbook (#228 PR-3E); the route came after the table",
   voteDebate: "a person's vote in a debate, apart from the agents' (P28); the route came after the table",
   takeDebateRole:
     "a person takes or leaves a seat and role at a debate (P28); the route came after the table",

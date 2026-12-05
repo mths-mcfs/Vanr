@@ -21,8 +21,62 @@ export type FileVersionRow = typeof fileVersions.$inferSelect;
 export const TRASH_DAYS = 30;
 /** Sent in one form (the whole file goes through memory). Larger than this, a chunked upload. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+/** Default aggregate binary storage quota per workspace across active Drive files and versions (1 GiB). */
+export const WORKSPACE_DRIVE_QUOTA_BYTES = 1024 * 1024 * 1024;
 /** A plain text file up to this size keeps its text with it (search, preview and the agent's reading). */
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+
+export type DriveQuotaDeps = AppDeps & { workspaceDriveQuotaBytes?: number };
+
+/** Resolves the workspace Drive storage quota (per-deps override -> WORKSPACE_DRIVE_QUOTA_BYTES env -> 1 GiB). */
+export function workspaceDriveQuotaBytes(deps: DriveQuotaDeps): number {
+  if (
+    typeof deps.workspaceDriveQuotaBytes === "number" &&
+    Number.isFinite(deps.workspaceDriveQuotaBytes) &&
+    deps.workspaceDriveQuotaBytes >= 0
+  ) {
+    return Math.floor(deps.workspaceDriveQuotaBytes);
+  }
+  const raw = process.env.WORKSPACE_DRIVE_QUOTA_BYTES;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+  }
+  return WORKSPACE_DRIVE_QUOTA_BYTES;
+}
+
+/** Total binary bytes held by active (non-trashed) Drive file versions in a workspace. */
+export async function workspaceDriveUsageBytes(db: Db, workspaceId: string): Promise<number> {
+  const [row] = await db
+    .select({ total: sql<string>`coalesce(sum(${fileVersions.size}), 0)` })
+    .from(fileVersions)
+    .innerJoin(files, eq(files.id, fileVersions.fileId))
+    .where(and(eq(files.workspaceId, workspaceId), isNull(files.deletedAt)));
+  const total = Number(row?.total ?? 0);
+  return Number.isFinite(total) ? total : 0;
+}
+
+async function assertDriveQuota(
+  db: Db,
+  deps: DriveQuotaDeps,
+  workspaceId: string,
+  incomingBytes: number,
+  lock: boolean,
+): Promise<void> {
+  if (incomingBytes <= 0) return;
+  const quotaBytes = workspaceDriveQuotaBytes(deps);
+  if (lock) {
+    await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`drive-quota:${workspaceId}`}, 0))`);
+  }
+  const usedBytes = await workspaceDriveUsageBytes(db, workspaceId);
+  if (usedBytes + incomingBytes > quotaBytes) {
+    throw new HttpError(413, "drive.quota_exceeded", "Workspace Drive storage quota exceeded", {
+      usedBytes,
+      incomingBytes,
+      quotaBytes,
+    });
+  }
+}
 
 export const fileContentSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("document"), markdown: z.string().max(1_000_000) }),
@@ -312,8 +366,10 @@ export async function createFile(
   const kind = "file" in input ? "file" : input.content.kind;
   const key = "file" in input ? blobKey(input.workspaceId, id, 1) : null;
   const file = "file" in input ? await prepareFile(input.file) : null;
+  if (file) await assertDriveQuota(db, deps, input.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
     db.transaction(async (tx) => {
+      if (file) await assertDriveQuota(tx, deps, input.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
       const [row] = await tx
         .insert(files)
@@ -403,8 +459,10 @@ export async function addVersion(
   const at = deps.now();
   const key = "file" in input ? blobKey(row.workspaceId, row.id, next) : null;
   const file = "file" in input ? await prepareFile(input.file) : null;
+  if (file) await assertDriveQuota(db, deps, row.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
     db.transaction(async (tx) => {
+      if (file) await assertDriveQuota(tx, deps, row.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
       // Only goes up if nobody went up first (two saves at once don't become the same version).
       const [updated] = await tx
@@ -470,11 +528,29 @@ export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Prom
 }
 
 export async function restoreFile(deps: AppDeps, row: FileRow): Promise<FileRow> {
-  const [updated] = await deps.db
-    .update(files)
-    .set({ deletedAt: null, deletedBy: null, expungeAt: null, updatedAt: deps.now() })
-    .where(eq(files.id, row.id))
-    .returning();
+  const updated = await deps.db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`drive-quota:${row.workspaceId}`}, 0))`,
+    );
+    const [current] = await tx.select().from(files).where(eq(files.id, row.id));
+    if (!current) throw notFound("File not found");
+    if (current.deletedAt !== null) {
+      const [fileSum] = await tx
+        .select({ total: sql<string>`coalesce(sum(${fileVersions.size}), 0)` })
+        .from(fileVersions)
+        .where(eq(fileVersions.fileId, row.id));
+      const restoreBytes = Number(fileSum?.total ?? 0);
+      if (Number.isFinite(restoreBytes) && restoreBytes > 0) {
+        await assertDriveQuota(tx, deps, row.workspaceId, restoreBytes, false);
+      }
+    }
+    const [restored] = await tx
+      .update(files)
+      .set({ deletedAt: null, deletedBy: null, expungeAt: null, updatedAt: deps.now() })
+      .where(eq(files.id, row.id))
+      .returning();
+    return restored;
+  });
   if (!updated) throw notFound("File not found");
   await reindex(deps, { kind: "file", id: updated.id });
   publishFile(deps, "file.created", updated);
