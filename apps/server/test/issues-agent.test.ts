@@ -8,6 +8,7 @@ import type { Issue, IssueActivity, IssueColumn, IssueSession } from "@vanr/cont
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
+import { existingDm } from "../src/channels";
 import { replaceGrants } from "../src/integrations/access";
 import { startSession } from "../src/issue-sessions";
 import type { RunningServer } from "../src/server";
@@ -457,21 +458,13 @@ describe("issues with an agent", () => {
       await settle(server);
 
       // The agent creates the issue and takes it in the middle of a run: the session is that run's.
-      const dm = (
-        await server.deps.db
-          .select({ id: schema.channels.id })
-          .from(schema.channels)
-          .innerJoin(schema.channelMemberships, eq(schema.channelMemberships.channelId, schema.channels.id))
-          .where(
-            and(
-              eq(schema.channels.workspaceId, workspaceId),
-              eq(schema.channels.kind, "dm"),
-              eq(schema.channelMemberships.memberId, lia),
-            ),
-          )
-      )[0];
+      const dmId = await existingDm(server.deps.db, {
+        workspaceId,
+        userId: ana.user.id,
+        other: { type: "agent", id: lia },
+      });
       await ok(
-        call(ana, workspaceId, "POST", `/channels/${dm?.id}/messages`, {
+        call(ana, workspaceId, "POST", `/channels/${dmId}/messages`, {
           body: '[[tool:create_issue {"title":"Made by Lia","assignToMe":true}]]',
           clientId: "tool-create",
         }),
