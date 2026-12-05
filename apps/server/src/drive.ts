@@ -21,7 +21,7 @@ export type FileVersionRow = typeof fileVersions.$inferSelect;
 export const TRASH_DAYS = 30;
 /** Sent in one form (the whole file goes through memory). Larger than this, a chunked upload. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-/** Default aggregate binary storage quota per workspace across active Drive files and versions (1 GiB). */
+/** Default aggregate binary storage quota per workspace across retained Drive files (active + unpurged trash, 1 GiB). */
 export const WORKSPACE_DRIVE_QUOTA_BYTES = 1024 * 1024 * 1024;
 /** A plain text file up to this size keeps its text with it (search, preview and the agent's reading). */
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
@@ -45,13 +45,13 @@ export function workspaceDriveQuotaBytes(deps: DriveQuotaDeps): number {
   return WORKSPACE_DRIVE_QUOTA_BYTES;
 }
 
-/** Total binary bytes held by active (non-trashed) Drive file versions in a workspace. */
+/** Total binary bytes held by all retained Drive file versions (active and unpurged trash) in a workspace. */
 export async function workspaceDriveUsageBytes(db: Db, workspaceId: string): Promise<number> {
   const [row] = await db
     .select({ total: sql<string>`coalesce(sum(${fileVersions.size}), 0)` })
     .from(fileVersions)
     .innerJoin(files, eq(files.id, fileVersions.fileId))
-    .where(and(eq(files.workspaceId, workspaceId), isNull(files.deletedAt)));
+    .where(eq(files.workspaceId, workspaceId));
   const total = Number(row?.total ?? 0);
   return Number.isFinite(total) ? total : 0;
 }
@@ -542,7 +542,17 @@ export async function restoreFile(deps: AppDeps, row: FileRow): Promise<FileRow>
         .where(eq(fileVersions.fileId, row.id));
       const restoreBytes = Number(fileSum?.total ?? 0);
       if (Number.isFinite(restoreBytes) && restoreBytes > 0) {
-        await assertDriveQuota(tx, deps, row.workspaceId, restoreBytes, false);
+        // Retained trash blobs are already counted in `workspaceDriveUsageBytes`; verify the workspace
+        // stays within its current quota without double-counting the file being restored.
+        const quotaBytes = workspaceDriveQuotaBytes(deps);
+        const usedBytes = await workspaceDriveUsageBytes(tx, row.workspaceId);
+        if (usedBytes > quotaBytes) {
+          throw new HttpError(413, "drive.quota_exceeded", "Workspace Drive storage quota exceeded", {
+            usedBytes,
+            incomingBytes: restoreBytes,
+            quotaBytes,
+          });
+        }
       }
     }
     const [restored] = await tx

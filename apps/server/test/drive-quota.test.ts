@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
-import { createFile, type DriveQuotaDeps, workspaceDriveUsageBytes } from "../src/drive";
+import { createFile, type DriveQuotaDeps, purgeTrash, workspaceDriveUsageBytes } from "../src/drive";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedWorkspace } from "./seed";
@@ -130,11 +130,59 @@ describe("workspace-wide Drive storage quota", () => {
         );
         expect(wsBRes.status).toBe(200);
 
-        // 6. Trashing file1 frees active quota, uploading a 2,500-byte file succeeds, and restoring file1 (3,000 bytes) is rejected
+        // 6. Trashing file1 retains its blobs on storage until purged, so upload -> trash loops
+        // CANNOT bypass the workspace storage cap; only purging expired trash frees quota.
         const trashRes = await ana.browser.fetch(`/api/v1/workspaces/${wsA}/files/${file1.id}`, {
           method: "DELETE",
         });
         expect(trashRes.status).toBe(204);
+        // Retained trash bytes are still counted toward workspace storage quota
+        expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(3_000);
+
+        const blockedWhileTrashed = await uploadForm(
+          ana.browser,
+          `/api/v1/workspaces/${wsA}/files/files`,
+          new Uint8Array(2_500).fill(0x45),
+          "replacement.bin",
+          "Replacement",
+        );
+        expect(blockedWhileTrashed.status).toBe(413);
+        expect(((await body(blockedWhileTrashed)) as { error?: { code?: string } }).error?.code).toBe(
+          "drive.quota_exceeded",
+        );
+
+        // Restoring a trashed file that fits within the current quota succeeds without double-counting,
+        // while tightening quota below retained usage still blocks restore with 413.
+        deps.workspaceDriveQuotaBytes = 2_000;
+        const restoreOverCap = await ana.browser.json(
+          `/api/v1/workspaces/${wsA}/files/${file1.id}/restore`,
+          "POST",
+          {},
+        );
+        expect(restoreOverCap.status).toBe(413);
+        expect(((await body(restoreOverCap)) as { error?: { code?: string } }).error?.code).toBe(
+          "drive.quota_exceeded",
+        );
+
+        deps.workspaceDriveQuotaBytes = 4_000;
+        const restoreWithinCap = await ana.browser.json(
+          `/api/v1/workspaces/${wsA}/files/${file1.id}/restore`,
+          "POST",
+          {},
+        );
+        expect(restoreWithinCap.status).toBe(200);
+        expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(3_000);
+
+        // Trash again, expire its 30-day retention window, and purge -> NOW storage is actually freed!
+        expect(
+          (await ana.browser.fetch(`/api/v1/workspaces/${wsA}/files/${file1.id}`, { method: "DELETE" }))
+            .status,
+        ).toBe(204);
+        await server.deps.db
+          .update(schema.files)
+          .set({ expungeAt: new Date(Date.now() - 1_000) })
+          .where(eq(schema.files.id, file1.id));
+        expect(await purgeTrash(server.deps)).toBeGreaterThanOrEqual(1);
         expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(0);
 
         const replacementRes = await uploadForm(
@@ -145,16 +193,6 @@ describe("workspace-wide Drive storage quota", () => {
           "Replacement",
         );
         expect(replacementRes.status).toBe(200);
-        expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(2_500);
-
-        const restoreRes = await ana.browser.json(
-          `/api/v1/workspaces/${wsA}/files/${file1.id}/restore`,
-          "POST",
-          {},
-        );
-        expect(restoreRes.status).toBe(413);
-        const restoreBody = (await body(restoreRes)) as { error?: { code?: string } };
-        expect(restoreBody.error?.code).toBe("drive.quota_exceeded");
         expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(2_500);
 
         // 7. Concurrent createFile calls racing for the remaining 1,500 bytes serialize under pg_advisory_xact_lock
@@ -210,16 +248,16 @@ describe("workspace-wide Drive storage quota", () => {
         const createdAct = await run.action("file_created");
         const usageBeforeUndo = await workspaceDriveUsageBytes(server.deps.db, wsA);
         expect((await undo(ana, wsA, createdAct, "undo")).status).toBe(200);
-        const usageAfterUndo = await workspaceDriveUsageBytes(server.deps.db, wsA);
-        expect(usageAfterUndo).toBeLessThan(usageBeforeUndo);
+        // Trashed artifact blobs remain counted in retained storage until purged
+        expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(usageBeforeUndo);
 
-        // Tightening quota below the trashed file's size blocks redo cleanly with 413 drive.quota_exceeded
-        deps.workspaceDriveQuotaBytes = usageAfterUndo + 10;
+        // Tightening quota below retained usage blocks redo cleanly with 413 drive.quota_exceeded
+        deps.workspaceDriveQuotaBytes = usageBeforeUndo - 10;
         const blockedRedo = await undo(ana, wsA, createdAct, "redo");
         expect(blockedRedo).toEqual({ status: 413, code: "drive.quota_exceeded" });
 
-        // Raising quota lets redo succeed cleanly
-        deps.workspaceDriveQuotaBytes = 50_000;
+        // Raising quota lets redo succeed cleanly without double-counting retained bytes
+        deps.workspaceDriveQuotaBytes = usageBeforeUndo;
         expect((await undo(ana, wsA, createdAct, "redo")).status).toBe(200);
         expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(usageBeforeUndo);
       } finally {

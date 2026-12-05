@@ -171,6 +171,8 @@ function Loaded({
   } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const xlsxPicker = useRef<HTMLInputElement>(null);
+  const importSeq = useRef(0);
+  const appliedImportSeq = useRef(0);
   const writes = useRef(0);
   const viewWrites = useRef<Promise<unknown>>(Promise.resolve());
   // Each opening of the property dialog: a save that answers after it closed or another opened
@@ -321,25 +323,28 @@ function Loaded({
       }
     },
   });
+  const applyImportResult = (
+    seq: number,
+    targetBaseId: string,
+    targetTableId: string,
+    result: { created: number; skipped: number },
+  ) => {
+    // Ignore out-of-order completion from an earlier import submission so a delayed response
+    // never overwrites the status banner of a newer completed import.
+    if (seq < appliedImportSeq.current) return;
+    appliedImportSeq.current = seq;
+    setImported({
+      baseId: targetBaseId,
+      tableId: targetTableId,
+      created: result.created,
+      skipped: result.skipped,
+    });
+  };
   const importCsv = useApiMutation("importBaseTable", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
-    onSuccess: (result, vars) =>
-      setImported({
-        baseId: vars.baseId,
-        tableId: vars.tableId,
-        created: result.created,
-        skipped: result.skipped,
-      }),
   });
   const importXlsx = useApiMutation("importBaseTableXlsx", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
-    onSuccess: (result, vars) =>
-      setImported({
-        baseId: vars.baseId,
-        tableId: vars.tableId,
-        created: result.created,
-        skipped: result.skipped,
-      }),
   });
 
   const createView = (type: BaseViewType) => {
@@ -507,12 +512,20 @@ function Loaded({
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (file !== undefined) {
-                    importCsv.mutate({
-                      workspaceId,
-                      baseId: base.id,
-                      tableId: table.id,
-                      body: { csv: await file.text() },
-                    });
+                    const seq = ++importSeq.current;
+                    const targetBaseId = base.id;
+                    const targetTableId = table.id;
+                    importCsv.mutate(
+                      {
+                        workspaceId,
+                        baseId: targetBaseId,
+                        tableId: targetTableId,
+                        body: { csv: await file.text() },
+                      },
+                      {
+                        onSuccess: (result) => applyImportResult(seq, targetBaseId, targetTableId, result),
+                      },
+                    );
                   }
                 }}
               />
@@ -526,12 +539,20 @@ function Loaded({
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (file !== undefined) {
-                    importXlsx.mutate({
-                      workspaceId,
-                      baseId: base.id,
-                      tableId: table.id,
-                      body: file,
-                    });
+                    const seq = ++importSeq.current;
+                    const targetBaseId = base.id;
+                    const targetTableId = table.id;
+                    importXlsx.mutate(
+                      {
+                        workspaceId,
+                        baseId: targetBaseId,
+                        tableId: targetTableId,
+                        body: file,
+                      },
+                      {
+                        onSuccess: (result) => applyImportResult(seq, targetBaseId, targetTableId, result),
+                      },
+                    );
                   }
                 }}
               />

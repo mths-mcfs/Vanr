@@ -482,5 +482,16 @@ describe("bi-engine", () => {
 
     const quotedHistoryXml = new TextDecoder().decode(biResultToXlsx(res, "' 'History' '"));
     expect(quotedHistoryXml).toContain('name="History (1)"');
+
+    // Whole-code-point UTF-16 truncation within 31 code units never splits astral surrogate pairs
+    const astral30Raw = new TextDecoder().decode(biResultToXlsx(res, `${"a".repeat(30)}𠀀`));
+    const astral30SheetTag = /<sheet\s+name="([^"]*)"/.exec(astral30Raw)?.[1];
+    expect(astral30SheetTag).toBe("a".repeat(30));
+    expect(astral30SheetTag?.includes("\uFFFD")).toBe(false);
+
+    const astral29Raw = new TextDecoder().decode(biResultToXlsx(res, `${"a".repeat(29)}𠀀`));
+    const astral29SheetTag = /<sheet\s+name="([^"]*)"/.exec(astral29Raw)?.[1];
+    expect(astral29SheetTag).toBe(`${"a".repeat(29)}𠀀`);
+    expect(astral29SheetTag?.includes("\uFFFD")).toBe(false);
   });
 });

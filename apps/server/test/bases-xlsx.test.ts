@@ -537,10 +537,8 @@ describe("bases XLSX export and import", () => {
       expect(polyglotRes.status).toBe(400);
       expect(polyglotRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Major 1 regression (variant B): Central-Directory offset smuggling where JSZip reading the raw
-      // archive would load the smuggled "EvilRow" sheet embedded inside customXml/payload.bin, while
-      // fflate's streaming local-header pass only sees "SafeRow". Because inspectAndRebuildXlsxZip hands
-      // ExcelJS a canonical ZIP rebuilt strictly from fflate's validated entries, ExcelJS ONLY reads "SafeRow".
+      // Fix 2 regression: Central-Directory offset smuggling (inconsistent CD vs Local File Headers)
+      // MUST be rejected outright BEFORE rebuilding the canonical STORE ZIP.
       const benignEntries: Record<string, Uint8Array> = {
         "[Content_Types].xml": enc.encode(
           '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
@@ -562,7 +560,7 @@ describe("bases XLSX export and import", () => {
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>EvilRow</t></is></c></row></sheetData></worksheet>',
       );
       const cdSmuggled = makeCdSmugglingZip(benignEntries, smuggledSheet);
-      // Prove raw ExcelJS (without our canonical rebuild) WOULD have been tricked into reading "EvilRow"
+      // Prove raw ExcelJS (without our CD validation) WOULD have been tricked into reading "EvilRow"
       const rawWb = new ExcelJS.Workbook();
       await rawWb.xlsx.load(
         cdSmuggled.buffer.slice(
@@ -571,9 +569,97 @@ describe("bases XLSX export and import", () => {
         ) as ArrayBuffer,
       );
       expect(rawWb.worksheets[0]?.getRow(2).getCell(1).value).toBe("EvilRow");
-      // Our guarded parser rebuilds a canonical ZIP from fflate's validated entries, so ExcelJS ONLY reads "SafeRow"
-      const parsedSmuggled = await parseXlsxBuffer(cdSmuggled);
-      expect(parsedSmuggled).toEqual([["Name"], ["SafeRow"]]);
+      // Our guarded parser strictly rejects inconsistent Central Directory references before rebuilding
+      await expect(parseXlsxBuffer(cdSmuggled)).rejects.toMatchObject({
+        status: 400,
+        code: "base.xlsx_unsafe",
+      });
+      const smuggledRes = await postImport(cdSmuggled);
+      expect(smuggledRes.status).toBe(400);
+      expect(smuggledRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Fix 1 regression: non-canonical ZIP entry names (./, //, leading /, /./, \) are strictly rejected
+      // before duplicate detection, worksheet classification, XML scanning, or STORE ZIP rebuilding.
+      for (const badPath of [
+        "./xl/worksheets/sheet1.xml",
+        "xl//worksheets/sheet1.xml",
+        "/xl/worksheets/sheet1.xml",
+        "xl/./worksheets/sheet1.xml",
+        "xl\\worksheets\\sheet1.xml",
+      ]) {
+        const nonCanonicalZip = zipSync(
+          { ...benignEntries, [badPath]: benignEntries["xl/worksheets/sheet1.xml"] as Uint8Array },
+          { level: 0 },
+        );
+        const nonCanonicalRes = await postImport(nonCanonicalZip);
+        expect(nonCanonicalRes.status).toBe(400);
+        expect(nonCanonicalRes.body.error?.code).toBe("base.xlsx_unsafe");
+      }
+
+      // Fix 3 regression: worksheet structural limits (<row>, <c>, col bounds) are enforced across ALL
+      // worksheets during streaming preflight BEFORE ExcelJS materializes the workbook.
+      // Variant A: compact multi-sheet cell bomb (> 500,000 cells on Sheet 2, under 40 MB and < 100x ratio)
+      const fiftyCells = "<c/>".repeat(50);
+      const manyRowsXml = `<row>${fiftyCells}</row>`.repeat(10_001); // 500,050 cells, ~2.1 MB uncompressed
+      const incompressiblePad = new Uint8Array(35_000);
+      for (let i = 0; i < incompressiblePad.length; i++) {
+        incompressiblePad[i] = (i * 73 + ((i * i) % 251)) & 0xff;
+      }
+      const multiSheetCellBomb = zipSync(
+        {
+          ...benignEntries,
+          "xl/worksheets/sheet2.xml": enc.encode(
+            `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${manyRowsXml}</sheetData></worksheet>`,
+          ),
+          "docProps/pad.bin": incompressiblePad,
+        },
+        { level: 9 },
+      );
+      const cellBombRes = await postImport(multiSheetCellBomb);
+      expect(cellBombRes.status).toBe(400);
+      expect(cellBombRes.body.error?.code).toBe("base.xlsx_too_many_cells");
+
+      // Variant B: hidden Sheet 2 exceeds column cap (GS1 = col 201 > XLSX_LIMITS.maxCols 200) while Sheet 1 has only 1 col
+      const sheet2ColBomb = zipSync(
+        {
+          ...benignEntries,
+          "xl/worksheets/sheet2.xml": enc.encode(
+            '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="GS1"><v>1</v></c></row></sheetData></worksheet>',
+          ),
+        },
+        { level: 6 },
+      );
+      const colBombRes = await postImport(sheet2ColBomb);
+      expect(colBombRes.status).toBe(400);
+      expect(colBombRes.body.error?.code).toBe("base.xlsx_too_many_columns");
+
+      // Variant C: hidden Sheet 2 sparse row beyond maxRows + 1 (row 60,000) rejected before ExcelJS allocates it
+      const sheet2RowBomb = zipSync(
+        {
+          ...benignEntries,
+          "xl/worksheets/sheet2.xml": enc.encode(
+            '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="60000"><c r="A60000"><v>1</v></c></row></sheetData></worksheet>',
+          ),
+        },
+        { level: 6 },
+      );
+      const rowBombRes = await postImport(sheet2RowBomb);
+      expect(rowBombRes.status).toBe(400);
+      expect(rowBombRes.body.error?.code).toBe("base.xlsx_too_many_rows");
+
+      // Variant D: worksheet targeted via workbook.xml.rels outside xl/worksheets/ is also structurally capped
+      const relTargetColBomb = zipSync({
+        "[Content_Types].xml": benignEntries["[Content_Types].xml"] as Uint8Array,
+        "xl/_rels/workbook.xml.rels": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="custom/wideSheet.xml"/></Relationships>',
+        ),
+        "xl/custom/wideSheet.xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="XFD1"><v>1</v></c></row></sheetData></worksheet>',
+        ),
+      });
+      const relColRes = await postImport(relTargetColBomb);
+      expect(relColRes.status).toBe(400);
+      expect(relColRes.body.error?.code).toBe("base.xlsx_too_many_columns");
 
       // Oversized/spoofed <mergeCell> payloads rejected before ExcelJS xlsx.load runs
       for (const badMerge of [
@@ -927,6 +1013,52 @@ describe("bases XLSX export and import", () => {
         { isolationLevel: "repeatable read", accessMode: "read only" },
         { isolationLevel: "repeatable read", accessMode: "read only" },
       ]);
+
+      // Fix 4 regression: schema + view config are loaded INSIDE the REPEATABLE READ READ ONLY
+      // transaction snapshot, so passing a stale pre-deletion table/view snapshot never emits headers
+      // for a deleted column with blank values.
+      const schemaBase = await api.create(ws, { title: "Snapshot Schema Base" });
+      const schemaTblMeta = schemaBase.tables[0];
+      const schemaViewMeta = schemaBase.views[0];
+      if (!schemaTblMeta || !schemaViewMeta) throw new Error("missing schema base table/view");
+
+      const withCols = await api.saveSchema(ws, schemaBase.id, schemaTblMeta.id, {
+        parentVersion: schemaTblMeta.schemaVersion,
+        defs: [
+          ...schemaTblMeta.defs,
+          { id: "keep_col", name: "Keep", type: "text" },
+          { id: "obsolete_col", name: "Obsolete", type: "text" },
+        ],
+      });
+      await api.createRow(ws, schemaBase.id, withCols.id, {
+        props: { [withCols.titlePropId]: "Item 1", keep_col: "Stay", obsolete_col: "Gone" },
+      });
+
+      // Capture pre-deletion table & view rows (still containing "Obsolete")
+      const [staleTableRow] = await server.deps.db
+        .select()
+        .from(schema.dbTables)
+        .where(eq(schema.dbTables.id, withCols.id));
+      const [staleViewRow] = await server.deps.db
+        .select()
+        .from(schema.dbViews)
+        .where(eq(schema.dbViews.id, schemaViewMeta.id));
+      if (!staleTableRow || !staleViewRow) throw new Error("missing stale rows");
+
+      // Delete "Obsolete" column before the export's REPEATABLE READ transaction opens
+      await api.saveSchema(ws, schemaBase.id, withCols.id, {
+        parentVersion: withCols.schemaVersion,
+        defs: withCols.defs.filter((d) => d.id !== "obsolete_col"),
+      });
+
+      const freshCsv = await exportCsv(server.deps, staleTableRow, staleViewRow, actor);
+      expect(freshCsv.csv).toBe("Name,Keep\r\nItem 1,Stay");
+
+      const freshXlsx = await exportXlsx(server.deps, staleTableRow, staleViewRow, actor);
+      expect(await parseXlsxBuffer(freshXlsx.bytes)).toEqual([
+        ["Name", "Keep"],
+        ["Item 1", "Stay"],
+      ]);
     },
     SERVER_TEST_MS,
   );
@@ -949,12 +1081,27 @@ describe("bases XLSX export and import", () => {
       expect(numFmtHasTime('"hours; "yyyy-mm-dd')).toBe(false);
       expect(numFmtHasTime("yyyy-mm-dd\\\\;hh:mm:ss")).toBe(false);
 
-      // Quick Win 7: single-pass edge whitespace + apostrophe stripping preserves internal apostrophes
+      // Quick Win 7 + Round 2 Fix 7: single-pass edge whitespace + apostrophe stripping and
+      // whole-code-point UTF-16 truncation within 31 code units (never splitting surrogate pairs)
       expect(safeExcelSheetName("' 'Resumo' '")).toBe("Resumo");
       expect(safeExcelSheetName("O'Brien")).toBe("O'Brien");
       expect(safeExcelSheetName("' 'History' '")).toBe("History (1)");
       expect(safeExcelSheetName("'   '")).toBe("Data");
       expect(safeExcelSheetName(`${"a".repeat(29)} 'b`)).toBe("a".repeat(29));
+      const astralSheet30 = `${"a".repeat(30)}𠀀`;
+      const safeAstral30 = safeExcelSheetName(astralSheet30);
+      expect(safeAstral30).toBe("a".repeat(30));
+      expect(safeAstral30.length).toBeLessThanOrEqual(31);
+      expect(safeAstral30.includes("\uFFFD")).toBe(false);
+      // 29 ASCII + 2 UTF-16 code units = exact 31 code units fits intact
+      expect(safeExcelSheetName(`${"a".repeat(29)}𠀀`)).toBe(`${"a".repeat(29)}𠀀`);
+      // Round-trip 30 ASCII + astral sheet name through ExcelJS without producing \uFFFD
+      const astralWb = new ExcelJS.Workbook();
+      astralWb.addWorksheet(safeAstral30).addRow(["Name"]);
+      const astralRoundTrip = new ExcelJS.Workbook();
+      await astralRoundTrip.xlsx.load((await astralWb.xlsx.writeBuffer()) as ArrayBuffer);
+      expect(astralRoundTrip.worksheets[0]?.name).toBe("a".repeat(30));
+      expect(astralRoundTrip.worksheets[0]?.name.includes("\uFFFD")).toBe(false);
 
       const ana = await signedIn(server, "Ana", email("quickwins"));
       const { workspaceId: ws } = await seedWorkspace(server, ana, "Quick Wins Lab");

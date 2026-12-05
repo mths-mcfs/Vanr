@@ -1075,18 +1075,26 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
 
 // ---------- XLSX writer (formula-injection safe on plain strings) ----------
 
-/** Sanitizes and deduplicates Excel worksheet names (max 31 chars, no []:*?/\, no edge apostrophes, not reserved "History"). */
+/** Truncates `value` to at most `maxCodeUnits` UTF-16 code units without splitting surrogate pairs. */
+function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
+  if (value.length <= maxCodeUnits) return value;
+  let out = "";
+  for (const cp of value) {
+    if (out.length + cp.length > maxCodeUnits) break;
+    out += cp;
+  }
+  return out;
+}
+
+/** Sanitizes and deduplicates Excel worksheet names (max 31 UTF-16 code units, no surrogate split, no []:*?/\, no edge apostrophes, not reserved "History"). */
 function uniqueSheetName(raw: string, used: Set<string>, index: number): string {
-  const cleaned = raw
-    .replace(/[[\]:*?/\\]/g, " ")
-    .replace(/^[\s']+|[\s']+$/g, "")
-    .slice(0, 31)
-    .replace(/^[\s']+|[\s']+$/g, "");
+  const trimmed = raw.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
+  const cleaned = truncateUtf16Safe(trimmed, 31).replace(/^[\s']+|[\s']+$/g, "");
   const base = !cleaned ? `Sheet ${index + 1}` : /^history$/i.test(cleaned) ? `${cleaned} (1)` : cleaned;
   let candidate = base;
   for (let n = 2; used.has(candidate.toLowerCase()); n++) {
     const suffix = ` ${n}`;
-    const stem = base.slice(0, 31 - suffix.length).replace(/^[\s']+|[\s']+$/g, "");
+    const stem = truncateUtf16Safe(base, 31 - suffix.length).replace(/^[\s']+|[\s']+$/g, "");
     candidate = `${stem || "Sheet"}${suffix}`;
   }
   used.add(candidate.toLowerCase());

@@ -247,6 +247,37 @@ describe("drive-artifacts pure binary writers", () => {
       ) as ArrayBuffer,
     );
     expect(quoteWb.worksheets.map((s) => s.name)).toEqual(["Resumo", "O'Brien", "History (1)"]);
+
+    // Whole-code-point UTF-16 truncation within 31 code units (including deduplication suffixes)
+    // never splits an astral surrogate pair or produces U+FFFD when round-tripped through ExcelJS.
+    const astralArtifact = await generateArtifact({
+      format: "xlsx",
+      title: "Astral Sheets",
+      sheets: [
+        { name: `${"a".repeat(30)}𠀀`, columns: ["Item"], rows: [["OK"]] },
+        { name: `${"a".repeat(30)}𠀀`, columns: ["Item"], rows: [["OK"]] },
+        { name: `${"b".repeat(28)}𠀀`, columns: ["Item"], rows: [["OK"]] },
+        { name: `${"b".repeat(28)}𠀀`, columns: ["Item"], rows: [["OK"]] },
+      ],
+    });
+    const astralWb = new ExcelJS.Workbook();
+    await astralWb.xlsx.load(
+      astralArtifact.bytes.buffer.slice(
+        astralArtifact.bytes.byteOffset,
+        astralArtifact.bytes.byteOffset + astralArtifact.bytes.byteLength,
+      ) as ArrayBuffer,
+    );
+    const astralNames = astralWb.worksheets.map((s) => s.name);
+    expect(astralNames).toEqual([
+      "a".repeat(30),
+      `${"a".repeat(29)} 2`,
+      `${"b".repeat(28)}𠀀`,
+      `${"b".repeat(28)} 2`,
+    ]);
+    for (const n of astralNames) {
+      expect(n.length).toBeLessThanOrEqual(31);
+      expect(n.includes("\uFFFD")).toBe(false);
+    }
   });
 
   test("enforces strict bounds on pages, bytes, filenames, and invalid specs", async () => {

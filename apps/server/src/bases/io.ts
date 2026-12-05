@@ -40,12 +40,13 @@ import {
   type Names,
   namesOf,
   type TableRow,
+  type Tx,
   type ViewRow,
 } from "./core";
 import { queryRows } from "./query";
 import { createDatabase, importRows, newOptionId, newPropId, refreshVolatile, scheduleRecalc } from "./write";
 
-const { dbDatabases, files } = schema;
+const { dbDatabases, dbTables, dbViews, files } = schema;
 
 export const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -242,10 +243,55 @@ export function exportBaseName(title: string | null | undefined): string {
   return Array.from(cleaned).slice(0, 80).join("").trim() || "database";
 }
 
-async function prepareExport(deps: AppDeps, table: TableRow, view: ViewRow | null) {
+/** Truncates `value` to at most `maxCodeUnits` UTF-16 code units without splitting surrogate pairs. */
+function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
+  if (value.length <= maxCodeUnits) return value;
+  let out = "";
+  for (const cp of value) {
+    if (out.length + cp.length > maxCodeUnits) break;
+    out += cp;
+  }
+  return out;
+}
+
+/** Refreshes volatile formulas before opening the read-only export snapshot transaction. */
+async function primeExport(deps: AppDeps, table: TableRow) {
   const fresh = await refreshVolatile(deps, table);
   if (fresh.calcDoneVersion < fresh.calcVersion) await scheduleRecalc(deps, fresh.id);
-  const cfg: ViewConfig = view?.config ?? {};
+}
+
+/**
+ * Loads the table schema, view config, effective filter/columns, actor names, and database title
+ * INSIDE the same `REPEATABLE READ READ ONLY` transaction snapshot as the row pages so concurrent
+ * schema or view mutations can never emit headers/filters mismatched to the exported rows.
+ */
+async function readExportSnapshot(tx: Tx, table: TableRow, view: ViewRow | null) {
+  const [fresh] = await tx
+    .select()
+    .from(dbTables)
+    .where(and(eq(dbTables.id, table.id), eq(dbTables.workspaceId, table.workspaceId)));
+  if (!fresh) throw notFound("Table not found");
+
+  let freshView: ViewRow | null = null;
+  if (view) {
+    const [loadedView] = await tx
+      .select()
+      .from(dbViews)
+      .where(
+        and(
+          eq(dbViews.id, view.id),
+          eq(dbViews.databaseId, view.databaseId),
+          eq(dbViews.workspaceId, table.workspaceId),
+        ),
+      );
+    if (!loadedView) throw notFound("View not found");
+    if (loadedView.tableId !== fresh.id) {
+      throw new HttpError(400, "base.view_table", "This view shows another table");
+    }
+    freshView = loadedView;
+  }
+
+  const cfg: ViewConfig = freshView?.config ?? {};
   const hidden = new Set((cfg.columns ?? []).filter((c) => c.hidden).map((c) => c.prop));
   const ordered = (cfg.columns ?? []).map((c) => c.prop);
   const defs = [
@@ -255,22 +301,33 @@ async function prepareExport(deps: AppDeps, table: TableRow, view: ViewRow | nul
   const title = defs.find((d) => d.id === fresh.titlePropId);
   const cols = title ? [title, ...defs.filter((d) => d !== title)] : defs;
   const filter = effectiveFilter(cfg, fresh.defs);
-  return { table: fresh, cfg, cols, filter };
+
+  const names = await namesOf(tx, fresh.workspaceId);
+  const [db] = await tx
+    .select({ title: dbDatabases.title })
+    .from(dbDatabases)
+    .where(and(eq(dbDatabases.id, fresh.databaseId), eq(dbDatabases.workspaceId, fresh.workspaceId)));
+  const baseName = exportBaseName(db?.title);
+
+  return { table: fresh, cfg, cols, filter, names, baseName };
 }
 
 /** The source's CSV: in the order, the filter and the columns of the view, if there is one. */
 export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  const { table: fresh, cfg, cols, filter } = await prepareExport(deps, table, view);
+  await primeExport(deps, table);
   const now = deps.now().getTime();
-  // Read all pages, actor names, and linked titles under a single REPEATABLE READ READ ONLY snapshot so
-  // concurrent inserts/deletes between 500-row pages can never skip or duplicate rows.
+  // Read schema, view config, actor names, all row pages, and linked titles under a single
+  // REPEATABLE READ READ ONLY snapshot so concurrent edits can never skew headers or rows.
   const { baseName, lines } = await deps.db.transaction(
     async (tx) => {
-      const names = await namesOf(tx, fresh.workspaceId);
-      const [db] = await tx
-        .select({ title: dbDatabases.title })
-        .from(dbDatabases)
-        .where(eq(dbDatabases.id, fresh.databaseId));
+      const {
+        table: fresh,
+        cfg,
+        cols,
+        filter,
+        names,
+        baseName: stem,
+      } = await readExportSnapshot(tx, table, view);
       const out: string[][] = [cols.map((d) => d.name)];
       let cursor: string | null = null;
       do {
@@ -285,7 +342,7 @@ export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | 
         for (const r of page.rows) out.push(cols.map((d) => cellText(d, r, names, linked)));
         cursor = page.nextCursor;
       } while (cursor);
-      return { baseName: exportBaseName(db?.title), lines: out };
+      return { baseName: stem, lines: out };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
@@ -345,13 +402,10 @@ function xlsxCellValue(
   }
 }
 
-/** Sanitizes a worksheet name for Excel / ExcelJS (<= 31 chars, no []:*?/\, no edge apostrophes, not reserved "History"). */
+/** Sanitizes a worksheet name for Excel / ExcelJS (<= 31 UTF-16 code units, no surrogate split, no []:*?/\, no edge apostrophes, not reserved "History"). */
 export function safeExcelSheetName(raw: string, fallback = "Data"): string {
-  const cleaned = raw
-    .replace(/[[\]:*?/\\]/g, " ")
-    .replace(/^[\s']+|[\s']+$/g, "")
-    .slice(0, 31)
-    .replace(/^[\s']+|[\s']+$/g, "");
+  const trimmed = raw.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
+  const cleaned = truncateUtf16Safe(trimmed, 31).replace(/^[\s']+|[\s']+$/g, "");
   if (!cleaned) return fallback;
   if (/^history$/i.test(cleaned)) return `${cleaned} (1)`;
   return cleaned;
@@ -359,21 +413,23 @@ export function safeExcelSheetName(raw: string, fallback = "Data"): string {
 
 /** The source's XLSX workbook: typed numbers/booleans/dates/text with formula-injection protection. */
 export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  const { table: fresh, cfg, cols, filter } = await prepareExport(deps, table, view);
+  await primeExport(deps, table);
   const wb = new ExcelJS.Workbook();
   wb.creator = "Vanr";
   const now = deps.now().getTime();
 
-  // Read all pages, actor names, and linked titles under a single REPEATABLE READ READ ONLY snapshot so
-  // concurrent inserts/deletes between 500-row pages can never skip or duplicate rows.
+  // Read schema, view config, actor names, all row pages, and linked titles under a single
+  // REPEATABLE READ READ ONLY snapshot so concurrent edits can never skew headers or rows.
   const baseName = await deps.db.transaction(
     async (tx) => {
-      const names = await namesOf(tx, fresh.workspaceId);
-      const [db] = await tx
-        .select({ title: dbDatabases.title })
-        .from(dbDatabases)
-        .where(eq(dbDatabases.id, fresh.databaseId));
-      const stem = exportBaseName(db?.title);
+      const {
+        table: fresh,
+        cfg,
+        cols,
+        filter,
+        names,
+        baseName: stem,
+      } = await readExportSnapshot(tx, table, view);
       const sheetName = safeExcelSheetName(stem, "Data");
       const ws = wb.addWorksheet(sheetName);
 
@@ -444,28 +500,31 @@ function mergeRangeCellCount(ref: string, limits: XlsxLimits): number | null {
   return span > limits.maxTotalCells ? null : span;
 }
 
-const XML_MERGE_TOKEN_RE = /<!--|<!\[CDATA\[|<(?:[a-z_][a-z0-9_.-]*:)?mergeCell(?=[\s/>]|$)/gi;
+const XML_WORKSHEET_TOKEN_RE =
+  /<!--|<!\[CDATA\[|<(?:[a-z_][a-z0-9_.-]*:)?(mergeCell|row|col|c)(?=[\s/>]|$)/gi;
 const XML_ATTR_NAME_RE = /[a-z_:][a-z0-9_.:-]*/iy;
 const TRAILING_TAG_NAME_RE = /^<(?:[a-z_][a-z0-9_.-]*:)?[a-z0-9_.-]*$/i;
+const EXCEL_SPEC_MAX_COLS = 16_384;
 
 export type MergeScanState = {
   tail: string;
   mode: "normal" | "comment" | "cdata";
 };
 
+type WorksheetTokenKind = "mergeCell" | "row" | "col" | "c";
+
 /**
- * Tokenizes `<mergeCell ...>` start/empty-element tags across streaming XML chunks while skipping
- * XML comments (`<!-- ... -->`) and CDATA (`<![CDATA[ ... ]]>`). Uses quote-aware attribute parsing
- * so attributes like `data-ref="A1:A1"`, namespaced `x:ref`, quoted `>` characters, or embedded
- * `ref="..."` values inside other attributes can never mask the real `ref` attribute.
+ * Streaming, comment/CDATA-skipping, quote-aware tokenizer for worksheet structural elements
+ * (`<mergeCell>`, `<row>`, `<col>`, `<c>`) across streaming XML chunks. Invokes `onToken` in
+ * document order so structural budgets can abort mid-chunk before ExcelJS materializes anything.
  */
-export function scanMergeCellRefs(
+function scanWorksheetXml(
   text: string,
   prevState: MergeScanState,
   final: boolean,
-): { refs: string[]; state: MergeScanState; invalid: boolean } {
+  onToken: (kind: WorksheetTokenKind, attrValue: string | null) => boolean,
+): { state: MergeScanState; invalid: boolean; aborted: boolean } {
   const combined = prevState.tail + text;
-  const refs: string[] = [];
   let mode = prevState.mode;
   let pos = 0;
 
@@ -475,12 +534,12 @@ export function scanMergeCellRefs(
       if (endIdx === -1) {
         if (!final) {
           return {
-            refs,
             state: { tail: combined.slice(Math.max(pos, combined.length - 2)), mode: "comment" },
             invalid: false,
+            aborted: false,
           };
         }
-        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
       }
       pos = endIdx + 3;
       mode = "normal";
@@ -492,20 +551,20 @@ export function scanMergeCellRefs(
       if (endIdx === -1) {
         if (!final) {
           return {
-            refs,
             state: { tail: combined.slice(Math.max(pos, combined.length - 2)), mode: "cdata" },
             invalid: false,
+            aborted: false,
           };
         }
-        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
       }
       pos = endIdx + 3;
       mode = "normal";
       continue;
     }
 
-    XML_MERGE_TOKEN_RE.lastIndex = pos;
-    const openMatch = XML_MERGE_TOKEN_RE.exec(combined);
+    XML_WORKSHEET_TOKEN_RE.lastIndex = pos;
+    const openMatch = XML_WORKSHEET_TOKEN_RE.exec(combined);
     if (!openMatch) break;
 
     if (openMatch[0] === "<!--") {
@@ -523,9 +582,14 @@ export function scanMergeCellRefs(
       continue;
     }
 
+    const rawKind = (openMatch[1] ?? "").toLowerCase();
+    const kind: WorksheetTokenKind =
+      rawKind === "mergecell" ? "mergeCell" : rawKind === "row" ? "row" : rawKind === "col" ? "col" : "c";
+    const wantAttr = kind === "mergeCell" ? "ref" : kind === "col" ? "max" : "r";
+
     const tagStart = openMatch.index;
     let cursor = tagStart + openMatch[0].length;
-    const tagRefs: string[] = [];
+    const attrValues: string[] = [];
     let closed = false;
 
     while (cursor < combined.length) {
@@ -542,12 +606,12 @@ export function scanMergeCellRefs(
         if (cursor + 1 >= combined.length) {
           if (!final) {
             const tail = combined.slice(tagStart);
-            return { refs, state: { tail, mode: "normal" }, invalid: tail.length > 4096 };
+            return { state: { tail, mode: "normal" }, invalid: tail.length > 4096, aborted: false };
           }
-          return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+          return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
         }
         if (combined[cursor + 1] !== ">") {
-          return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+          return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
         }
         cursor += 2;
         closed = true;
@@ -556,7 +620,7 @@ export function scanMergeCellRefs(
 
       XML_ATTR_NAME_RE.lastIndex = cursor;
       const nameMatch = XML_ATTR_NAME_RE.exec(combined);
-      if (!nameMatch) return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      if (!nameMatch) return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
       const attrName = nameMatch[0];
       cursor += attrName.length;
 
@@ -564,14 +628,16 @@ export function scanMergeCellRefs(
 
       while (cursor < combined.length && /\s/.test(combined[cursor] ?? "")) cursor += 1;
       if (cursor >= combined.length) break;
-      if (combined[cursor] !== "=") return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      if (combined[cursor] !== "=") {
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
+      }
       cursor += 1;
 
       while (cursor < combined.length && /\s/.test(combined[cursor] ?? "")) cursor += 1;
       if (cursor >= combined.length) break;
       const quote = combined[cursor];
       if (quote !== '"' && quote !== "'") {
-        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
       }
       cursor += 1;
 
@@ -579,44 +645,53 @@ export function scanMergeCellRefs(
       if (closeQuote === -1) {
         if (!final) {
           const tail = combined.slice(tagStart);
-          return { refs, state: { tail, mode: "normal" }, invalid: tail.length > 4096 };
+          return { state: { tail, mode: "normal" }, invalid: tail.length > 4096, aborted: false };
         }
-        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
       }
 
       const attrValue = combined.slice(cursor, closeQuote);
       cursor = closeQuote + 1;
 
       if (cursor < combined.length && !/[\s/>]/.test(combined[cursor] ?? "")) {
-        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
       }
 
       const colon = attrName.lastIndexOf(":");
       const localName = (colon >= 0 ? attrName.slice(colon + 1) : attrName).toLowerCase();
-      if (localName === "ref") {
-        tagRefs.push(attrValue);
+      if (localName === wantAttr) {
+        attrValues.push(attrValue);
       }
     }
 
     if (!closed) {
       if (!final) {
         const tail = combined.slice(tagStart);
-        return { refs, state: { tail, mode: "normal" }, invalid: tail.length > 4096 };
+        return { state: { tail, mode: "normal" }, invalid: tail.length > 4096, aborted: false };
       }
-      return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
     }
 
-    if (tagRefs.length !== 1) return { refs, state: { tail: "", mode: "normal" }, invalid: true };
-    refs.push(tagRefs[0] as string);
+    if (kind === "mergeCell") {
+      if (attrValues.length !== 1) {
+        return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
+      }
+    } else if (attrValues.length > 1) {
+      return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
+    }
+
+    if (!onToken(kind, attrValues[0] ?? null)) {
+      return { state: { tail: "", mode: "normal" }, invalid: false, aborted: true };
+    }
     pos = cursor;
   }
 
   if (!final) {
     if (mode !== "normal") {
       return {
-        refs,
         state: { tail: combined.slice(Math.max(pos, combined.length - 2)), mode },
         invalid: false,
+        aborted: false,
       };
     }
     const lastLt = combined.lastIndexOf("<");
@@ -627,14 +702,267 @@ export function scanMergeCellRefs(
         "<![CDATA[".startsWith(trailing) ||
         (trailing.length <= 128 && TRAILING_TAG_NAME_RE.test(trailing))
       ) {
-        return { refs, state: { tail: trailing, mode: "normal" }, invalid: false };
+        return { state: { tail: trailing, mode: "normal" }, invalid: false, aborted: false };
       }
     }
   } else if (mode !== "normal") {
-    return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+    return { state: { tail: "", mode: "normal" }, invalid: true, aborted: false };
   }
 
-  return { refs, state: { tail: "", mode: "normal" }, invalid: false };
+  return { state: { tail: "", mode: "normal" }, invalid: false, aborted: false };
+}
+
+/**
+ * Tokenizes `<mergeCell ...>` start/empty-element tags across streaming XML chunks while skipping
+ * XML comments (`<!-- ... -->`) and CDATA (`<![CDATA[ ... ]]>`).
+ */
+export function scanMergeCellRefs(
+  text: string,
+  prevState: MergeScanState,
+  final: boolean,
+): { refs: string[]; state: MergeScanState; invalid: boolean } {
+  const refs: string[] = [];
+  const res = scanWorksheetXml(text, prevState, final, (kind, attr) => {
+    if (kind === "mergeCell" && attr !== null) refs.push(attr);
+    return true;
+  });
+  return { refs, state: res.state, invalid: res.invalid };
+}
+
+/** Validates a canonical POSIX ZIP entry path (no leading `/`, `./`, `//`, `..`, `\`, or ASCII control chars). */
+function validateCanonicalZipEntryName(
+  raw: string,
+): { name: string; lowerKey: string; isDir: boolean } | null {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: reject ASCII control bytes in ZIP paths.
+  if (!raw || raw.startsWith("/") || raw.includes("\\") || /[\x00-\x1f\x7f]/.test(raw)) {
+    return null;
+  }
+  const isDir = raw.endsWith("/");
+  const body = isDir ? raw.slice(0, -1) : raw;
+  if (!body) return null;
+  for (const seg of body.split("/")) {
+    if (!seg || seg === "." || seg === "..") return null;
+  }
+  return { name: raw, lowerKey: body.toLowerCase(), isDir };
+}
+
+interface ZipCdEntry {
+  name: string;
+  lowerKey: string;
+  isDir: boolean;
+  flags: number;
+  method: number;
+  crc: number;
+  csize: number;
+  usize: number;
+  lhOffset: number;
+}
+
+/**
+ * Validates the ZIP End of Central Directory, Central Directory headers, and 1:1 contiguity with
+ * Local File Headers from offset 0 through the start of the Central Directory. Rejects non-canonical
+ * entry names, duplicate canonical names, concatenated polyglots, Central-Directory offset smuggling,
+ * hidden/phantom entries, and local-vs-CD mismatches BEFORE inflation or STORE ZIP rebuilding.
+ */
+function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Map<string, ZipCdEntry> {
+  const len = bytes.byteLength;
+  if (len < 22) {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  const minEocd = Math.max(0, len - 65_557);
+  let eocdOffset = -1;
+  for (let i = len - 22; i >= minEocd; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      const commentLen = view.getUint16(i + 20, true);
+      if (i + 22 + commentLen === len) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+
+  const diskNum = view.getUint16(eocdOffset + 4, true);
+  const cdStartDisk = view.getUint16(eocdOffset + 6, true);
+  const diskEntries = view.getUint16(eocdOffset + 8, true);
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+
+  if (
+    diskNum !== 0 ||
+    cdStartDisk !== 0 ||
+    diskEntries !== totalEntries ||
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive uses an unsupported ZIP structure");
+  }
+  if (totalEntries === 0) {
+    throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
+  }
+  if (totalEntries > limits.maxZipEntries) {
+    throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has too many entries");
+  }
+  if (cdOffset + cdSize !== eocdOffset) {
+    throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+  }
+
+  const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+  const decodeName = (start: number, byteLen: number): string => {
+    try {
+      return strictUtf8.decode(bytes.subarray(start, start + byteLen));
+    } catch {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path");
+    }
+  };
+
+  const cdEntries: ZipCdEntry[] = [];
+  const seenLowerKeys = new Set<string>();
+  const cdByName = new Map<string, ZipCdEntry>();
+  let declaredTotal = 0;
+  let pos = cdOffset;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (pos + 46 > eocdOffset || view.getUint32(pos, true) !== 0x02014b50) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+    const flags = view.getUint16(pos + 8, true);
+    const method = view.getUint16(pos + 10, true);
+    const crc = view.getUint32(pos + 16, true);
+    const csize = view.getUint32(pos + 20, true);
+    const usize = view.getUint32(pos + 24, true);
+    const nlen = view.getUint16(pos + 28, true);
+    const xlen = view.getUint16(pos + 30, true);
+    const clen = view.getUint16(pos + 32, true);
+    const lhOffset = view.getUint32(pos + 42, true);
+
+    if ((flags & 0x01) !== 0 || (method !== 0 && method !== 8)) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive uses an unsupported entry format");
+    }
+    if (pos + 46 + nlen + xlen + clen > eocdOffset || lhOffset >= cdOffset) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+
+    const rawName = decodeName(pos + 46, nlen);
+    const canonical = validateCanonicalZipEntryName(rawName);
+    if (!canonical) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path");
+    }
+    if (seenLowerKeys.has(canonical.lowerKey)) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains duplicate entries");
+    }
+    seenLowerKeys.add(canonical.lowerKey);
+    if (canonical.isDir && (csize !== 0 || usize !== 0)) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid directory");
+    }
+
+    declaredTotal += usize;
+    if (
+      declaredTotal > limits.maxUncompressedBytes ||
+      (declaredTotal > 1_000_000 && declaredTotal / len > limits.maxCompressionRatio)
+    ) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive exceeds safe decompression limits");
+    }
+
+    const entry: ZipCdEntry = {
+      name: canonical.name,
+      lowerKey: canonical.lowerKey,
+      isDir: canonical.isDir,
+      flags,
+      method,
+      crc,
+      csize,
+      usize,
+      lhOffset,
+    };
+    cdEntries.push(entry);
+    cdByName.set(entry.name, entry);
+    pos += 46 + nlen + xlen + clen;
+  }
+
+  if (pos !== eocdOffset) {
+    throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+  }
+
+  // Verify 1:1 contiguity between Central Directory entries and Local File Headers from offset 0 to cdOffset.
+  const sorted = [...cdEntries].sort((a, b) => a.lhOffset - b.lhOffset);
+  if ((sorted[0]?.lhOffset ?? -1) !== 0) {
+    throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+  }
+
+  for (let i = 0; i < sorted.length; i++) {
+    const cd = sorted[i] as ZipCdEntry;
+    const lh = cd.lhOffset;
+    if (lh + 30 > cdOffset || view.getUint32(lh, true) !== 0x04034b50) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+    const lflags = view.getUint16(lh + 6, true);
+    const lmethod = view.getUint16(lh + 8, true);
+    const lcrc = view.getUint32(lh + 14, true);
+    const lcsize = view.getUint32(lh + 18, true);
+    const lusize = view.getUint32(lh + 22, true);
+    const lnlen = view.getUint16(lh + 26, true);
+    const lxlen = view.getUint16(lh + 28, true);
+
+    if ((lflags & 0x01) !== 0 || lmethod !== cd.method || lh + 30 + lnlen + lxlen > cdOffset) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+    const lname = decodeName(lh + 30, lnlen);
+    if (lname !== cd.name) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+
+    const dataEnd = lh + 30 + lnlen + lxlen + cd.csize;
+    if (dataEnd > cdOffset) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+
+    let nextOffset: number;
+    if ((lflags & 0x08) !== 0) {
+      if (
+        (lcsize !== 0 && lcsize !== cd.csize) ||
+        (lusize !== 0 && lusize !== cd.usize) ||
+        (lcrc !== 0 && lcrc !== cd.crc)
+      ) {
+        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+      }
+      if (
+        dataEnd + 16 <= cdOffset &&
+        view.getUint32(dataEnd, true) === 0x08074b50 &&
+        view.getUint32(dataEnd + 4, true) === cd.crc &&
+        view.getUint32(dataEnd + 8, true) === cd.csize &&
+        view.getUint32(dataEnd + 12, true) === cd.usize
+      ) {
+        nextOffset = dataEnd + 16;
+      } else if (
+        dataEnd + 12 <= cdOffset &&
+        view.getUint32(dataEnd, true) === cd.crc &&
+        view.getUint32(dataEnd + 4, true) === cd.csize &&
+        view.getUint32(dataEnd + 8, true) === cd.usize
+      ) {
+        nextOffset = dataEnd + 12;
+      } else {
+        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+      }
+    } else {
+      if (lcsize !== cd.csize || lusize !== cd.usize || lcrc !== cd.crc) {
+        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+      }
+      nextOffset = dataEnd;
+    }
+
+    const expectedNext = i + 1 < sorted.length ? (sorted[i + 1] as ZipCdEntry).lhOffset : cdOffset;
+    if (nextOffset !== expectedNext) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+    }
+  }
+
+  return cdByName;
 }
 
 /** Matches ExcelJS's worksheet entry pattern (`xl/worksheets/sheetN.xml`, even unanchored) and `xl/worksheets/*.xml`. */
@@ -702,10 +1030,10 @@ function concatUint8Arrays(chunks: readonly Uint8Array[], totalLength: number): 
 
 /**
  * Streaming pre-flight check on an uploaded `.xlsx` archive before handing it to ExcelJS.
- * Rejects non-ZIP files, path traversal/duplicate entries, zip bombs (both header-declared and chunked
- * stream-inflated), XML DOCTYPE/ENTITY payloads, oversized worksheet `<mergeCell>` ranges, and ZIPs missing
- * required OOXML spreadsheet parts. Returns a canonical STORE ZIP rebuilt strictly from the validated inflated
- * entries so ExcelJS / JSZip can never read unvalidated polyglot or EOCD-divergent entries.
+ * Enforces canonical ZIP paths, 1:1 Central-Directory vs Local-File-Header consistency, decompression
+ * limits, XML DOCTYPE/ENTITY bans, and workbook-wide worksheet structural limits (`<row>`, `<c>`,
+ * `<col>`, `<mergeCell>`) across ALL worksheets BEFORE `wb.xlsx.load` materializes any cells.
+ * Returns a canonical STORE ZIP rebuilt strictly from the validated inflated entries.
  */
 function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8Array {
   if (bytes.byteLength === 0) {
@@ -720,31 +1048,45 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
     throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
   }
 
+  const cdByName = validateZipCentralDirectory(bytes, limits);
+
   let entryCount = 0;
-  let declaredTotal = 0;
   let inflatedTotal = 0;
   let totalMergedCells = 0;
   let totalMergeCellCount = 0;
+  let totalWorkbookRows = 0;
+  let totalWorkbookCells = 0;
   const maxMergeCells = limits.maxMergeCells ?? XLSX_LIMITS.maxMergeCells;
   let hasContentTypes = false;
   let hasWorksheet = false;
   let openEntries = 0;
-  const seenNames = new Set<string>();
+  const seenStreamed = new Set<string>();
   const validatedEntries: Record<string, Uint8Array> = Object.create(null);
-  const mergeScannedNames = new Set<string>();
+  const worksheetScannedNames = new Set<string>();
   let failure: HttpError | null = null;
   const fail = (err: HttpError) => {
     if (!failure) failure = err;
   };
 
-  const applyMergeRefs = (refs: readonly string[]): boolean => {
-    for (const ref of refs) {
+  interface SheetCounters {
+    currentRow: number;
+    currentCol: number;
+    rowCount: number;
+    cellsInRow: number;
+  }
+
+  const makeSheetTokenHandler = (sheet: SheetCounters) => (kind: WorksheetTokenKind, attr: string | null) => {
+    if (kind === "mergeCell") {
+      if (attr === null) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid"));
+        return false;
+      }
       totalMergeCellCount += 1;
       if (totalMergeCellCount > maxMergeCells) {
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet contains too many merged cell ranges"));
         return false;
       }
-      const span = mergeRangeCellCount(ref, limits);
+      const span = mergeRangeCellCount(attr, limits);
       if (span === null) {
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell range exceeds safe bounds"));
         return false;
@@ -754,6 +1096,132 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cells exceed maximum cell limit"));
         return false;
       }
+      return true;
+    }
+
+    if (kind === "col") {
+      if (attr !== null) {
+        if (!/^\d+$/.test(attr.trim())) {
+          fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet column definition is invalid"));
+          return false;
+        }
+        const maxCol = Number(attr.trim());
+        if (!Number.isSafeInteger(maxCol) || maxCol < 1 || maxCol > EXCEL_SPEC_MAX_COLS) {
+          fail(
+            new HttpError(400, "base.xlsx_too_many_columns", "Spreadsheet has too many columns", {
+              max: limits.maxCols,
+            }),
+          );
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (kind === "row") {
+      sheet.rowCount += 1;
+      totalWorkbookRows += 1;
+      sheet.cellsInRow = 0;
+      sheet.currentCol = 0;
+      if (attr !== null) {
+        if (!/^\d+$/.test(attr.trim())) {
+          fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet row reference is invalid"));
+          return false;
+        }
+        const rowNum = Number(attr.trim());
+        if (!Number.isSafeInteger(rowNum) || rowNum < 1) {
+          fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet row reference is invalid"));
+          return false;
+        }
+        if (rowNum > limits.maxRows + 1) {
+          fail(
+            new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
+              max: limits.maxRows,
+            }),
+          );
+          return false;
+        }
+        sheet.currentRow = rowNum;
+      } else {
+        sheet.currentRow += 1;
+        if (sheet.currentRow > limits.maxRows + 1) {
+          fail(
+            new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
+              max: limits.maxRows,
+            }),
+          );
+          return false;
+        }
+      }
+      if (sheet.rowCount > limits.maxRows + 1 || totalWorkbookRows > limits.maxRows + 1) {
+        fail(
+          new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
+            max: limits.maxRows,
+          }),
+        );
+        return false;
+      }
+      return true;
+    }
+
+    // kind === "c"
+    sheet.cellsInRow += 1;
+    totalWorkbookCells += 1;
+    if (totalWorkbookCells > limits.maxTotalCells) {
+      fail(
+        new HttpError(400, "base.xlsx_too_many_cells", "Spreadsheet has too many cells", {
+          max: limits.maxTotalCells,
+        }),
+      );
+      return false;
+    }
+    if (attr !== null) {
+      const m = /^([A-Z]{1,3})(\d+)$/i.exec(attr.trim());
+      if (!m) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet cell reference is invalid"));
+        return false;
+      }
+      const colNum = colLettersToNumber((m[1] ?? "").toUpperCase());
+      const rowNum = Number(m[2]);
+      if (colNum < 1 || !Number.isSafeInteger(rowNum) || rowNum < 1) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet cell reference is invalid"));
+        return false;
+      }
+      if (colNum > limits.maxCols) {
+        fail(
+          new HttpError(400, "base.xlsx_too_many_columns", "Spreadsheet has too many columns", {
+            max: limits.maxCols,
+          }),
+        );
+        return false;
+      }
+      if (rowNum > limits.maxRows + 1) {
+        fail(
+          new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
+            max: limits.maxRows,
+          }),
+        );
+        return false;
+      }
+      sheet.currentCol = colNum;
+    } else {
+      sheet.currentCol += 1;
+      if (sheet.currentCol > limits.maxCols) {
+        fail(
+          new HttpError(400, "base.xlsx_too_many_columns", "Spreadsheet has too many columns", {
+            max: limits.maxCols,
+          }),
+        );
+        return false;
+      }
+    }
+    if (sheet.cellsInRow > limits.maxCols) {
+      fail(
+        new HttpError(400, "base.xlsx_too_many_columns", "Spreadsheet has too many columns", {
+          max: limits.maxCols,
+        }),
+      );
+      return false;
     }
     return true;
   };
@@ -766,41 +1234,18 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has too many entries"));
         return;
       }
-      const name = entry.name;
-      if (
-        !name ||
-        name.includes("..") ||
-        name.startsWith("/") ||
-        name.includes("\\") ||
-        name.includes("\0")
-      ) {
-        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path"));
+      const cdEntry = cdByName.get(entry.name);
+      if (!cdEntry || seenStreamed.has(entry.name)) {
+        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory"));
         return;
       }
-      const lowerName = name.toLowerCase();
-      if (seenNames.has(lowerName)) {
-        fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains duplicate entries"));
-        return;
-      }
-      seenNames.add(lowerName);
+      seenStreamed.add(entry.name);
 
-      const isDir = name.endsWith("/");
+      const { name, isDir } = cdEntry;
+      const lowerName = name.toLowerCase();
       const isWorksheetXml = !isDir && isWorksheetXmlPath(name);
       if (name === "[Content_Types].xml") hasContentTypes = true;
       if (!isDir && /^xl\/worksheets\/[^/]+\.xml$/i.test(name)) hasWorksheet = true;
-
-      if (typeof entry.originalSize === "number" && entry.originalSize > 0) {
-        declaredTotal += entry.originalSize;
-        if (
-          declaredTotal > limits.maxUncompressedBytes ||
-          (declaredTotal > 1_000_000 && declaredTotal / bytes.byteLength > limits.maxCompressionRatio)
-        ) {
-          fail(
-            new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive exceeds safe decompression limits"),
-          );
-          return;
-        }
-      }
 
       const isXmlEntry = !isDir && lowerName.endsWith(".xml");
       const isXml = isXmlEntry || isWorksheetXml || (!isDir && lowerName.endsWith(".rels"));
@@ -808,7 +1253,9 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
       const chunks: Uint8Array[] = [];
       let entryInflated = 0;
       let xmlTail = "";
-      let mergeScanState: MergeScanState = { tail: "", mode: "normal" };
+      let sheetScanState: MergeScanState = { tail: "", mode: "normal" };
+      const sheetCounters: SheetCounters = { currentRow: 0, currentCol: 0, rowCount: 0, cellsInRow: 0 };
+      const onSheetToken = makeSheetTokenHandler(sheetCounters);
       openEntries += 1;
       entry.ondata = (err, chunk, final) => {
         if (final) openEntries -= 1;
@@ -853,22 +1300,30 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
           xmlTail = slice.slice(-24);
 
           if (isWorksheetXml) {
-            const scanned = scanMergeCellRefs(text, mergeScanState, final);
+            const scanned = scanWorksheetXml(text, sheetScanState, final, onSheetToken);
             if (scanned.invalid) {
-              fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid"));
+              fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet worksheet markup is invalid"));
               entry.terminate();
               return;
             }
-            mergeScanState = scanned.state;
-            if (!applyMergeRefs(scanned.refs)) {
+            if (scanned.aborted) {
               entry.terminate();
               return;
             }
+            sheetScanState = scanned.state;
           }
         }
-        if (final && !isDir) {
-          validatedEntries[name] = concatUint8Arrays(chunks, entryInflated);
-          if (isWorksheetXml) mergeScannedNames.add(lowerName);
+        if (final) {
+          if (entryInflated !== cdEntry.usize) {
+            fail(
+              new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent entry size"),
+            );
+            return;
+          }
+          if (!isDir) {
+            validatedEntries[name] = concatUint8Arrays(chunks, entryInflated);
+            if (isWorksheetXml) worksheetScannedNames.add(lowerName);
+          }
         }
       };
       entry.start();
@@ -887,9 +1342,12 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
   if (openEntries !== 0) {
     throw new HttpError(400, "base.xlsx_invalid", "Can't read this XLSX file");
   }
+  if (seenStreamed.size !== cdByName.size) {
+    throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
+  }
 
-  // Also enforce <mergeCell> bounds on any worksheet target declared in workbook.xml.rels that uses a
-  // non-standard path outside xl/worksheets/*.xml, without flagging unrelated customXml parts.
+  // Also enforce structural + <mergeCell> bounds on any worksheet target declared in workbook.xml.rels
+  // that uses a non-standard path outside xl/worksheets/*.xml, without flagging unrelated customXml parts.
   const entryByLower = new Map<string, string>(
     Object.keys(validatedEntries).map((k) => [k.toLowerCase(), k]),
   );
@@ -900,17 +1358,23 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
       const actualKey = entryByLower.get(target.toLowerCase());
       if (!actualKey) continue;
       hasWorksheet = true;
-      if (mergeScannedNames.has(actualKey.toLowerCase())) continue;
+      if (worksheetScannedNames.has(actualKey.toLowerCase())) continue;
       const sheetXml = new TextDecoder("utf-8", { fatal: false }).decode(validatedEntries[actualKey]);
       if (/<!(?:DOCTYPE|ENTITY)\b/i.test(sheetXml)) {
         throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML declarations are not allowed");
       }
-      const scanned = scanMergeCellRefs(sheetXml, { tail: "", mode: "normal" }, true);
+      const sheetCounters: SheetCounters = { currentRow: 0, currentCol: 0, rowCount: 0, cellsInRow: 0 };
+      const scanned = scanWorksheetXml(
+        sheetXml,
+        { tail: "", mode: "normal" },
+        true,
+        makeSheetTokenHandler(sheetCounters),
+      );
       if (scanned.invalid) {
-        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid");
+        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet worksheet markup is invalid");
       }
-      if (!applyMergeRefs(scanned.refs) && failure) throw failure;
-      mergeScannedNames.add(actualKey.toLowerCase());
+      if (scanned.aborted && failure) throw failure;
+      worksheetScannedNames.add(actualKey.toLowerCase());
     }
   }
 

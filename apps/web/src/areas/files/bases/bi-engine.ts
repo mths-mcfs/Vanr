@@ -799,13 +799,21 @@ function buildStoreZip(entries: readonly { name: string; content: string }[]): U
   return out;
 }
 
+/** Truncates `value` to at most `maxCodeUnits` UTF-16 code units without splitting surrogate pairs. */
+function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
+  if (value.length <= maxCodeUnits) return value;
+  let out = "";
+  for (const cp of value) {
+    if (out.length + cp.length > maxCodeUnits) break;
+    out += cp;
+  }
+  return out;
+}
+
 /** Exports a BI query result to a standard OOXML `.xlsx` binary (formula-injection safe on string cells). */
 export function biResultToXlsx(result: BiResult, sheetName = "BI Query"): Uint8Array {
-  const cleanedSheet = sheetName
-    .replace(/[[\]:*?/\\]/g, " ")
-    .replace(/^[\s']+|[\s']+$/g, "")
-    .slice(0, 31)
-    .replace(/^[\s']+|[\s']+$/g, "");
+  const trimmedSheet = sheetName.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
+  const cleanedSheet = truncateUtf16Safe(trimmedSheet, 31).replace(/^[\s']+|[\s']+$/g, "");
   const safeSheet = !cleanedSheet
     ? "BI Query"
     : /^history$/i.test(cleanedSheet)

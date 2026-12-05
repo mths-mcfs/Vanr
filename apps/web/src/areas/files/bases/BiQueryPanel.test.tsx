@@ -79,6 +79,43 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     expect(tasks.rows.length).toBe(rowsBefore + 3);
   });
 
+  test("delayed earlier XLSX import response does not overwrite a newer completed CSV import banner", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    if (!tasks) throw new Error("no seeded tasks base");
+
+    const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
+    await screen.findByRole("table", { name: "Grid" });
+
+    const rowsBefore = tasks.rows.length;
+    const xlsxHold = server.hold("importBaseTableXlsx");
+
+    // 1. Start XLSX import (seq #1) — held in flight
+    const xlsxInput = screen.getByLabelText("Import XLSX") as HTMLInputElement;
+    const xlsxFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "slow.xlsx", {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    await app.user.upload(xlsxInput, xlsxFile);
+    await waitFor(() => expect(server.calls.some((c) => c.method === "importBaseTableXlsx")).toBe(true));
+
+    // 2. Start CSV import (seq #2) — completes first with 2 rows added
+    const csvInput = screen.getByLabelText("Import CSV") as HTMLInputElement;
+    const csvFile = new File(["Name\nFast A\nFast B"], "fast.csv", { type: "text/csv" });
+    await app.user.upload(csvInput, csvFile);
+    await screen.findByText("2 rows added, 0 skipped.");
+
+    // 3. Release delayed XLSX response (seq #1) and wait until its invalidation + onSuccess settle
+    const getBaseBeforeRelease = server.calls.filter((c) => c.method === "getBase").length;
+    xlsxHold.release();
+    await waitFor(() => {
+      expect(tasks.rows.length).toBe(rowsBefore + 3);
+      expect(server.calls.filter((c) => c.method === "getBase").length).toBeGreaterThan(getBaseBeforeRelease);
+      expect(screen.getByRole("button", { name: "Import XLSX" }).hasAttribute("disabled")).toBe(false);
+    });
+    expect(screen.getByText("2 rows added, 0 skipped.")).toBeDefined();
+    expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
+  });
+
   test("Bases screen Import XLSX uploads raw binary File via importBaseXlsx (zero base64 JSON)", async () => {
     const server = newServer();
     const app = await renderApp({ path: `${W}/bases`, signedInAs: "usr_ana", server });
