@@ -579,8 +579,10 @@ describe("incremental message cache patching", () => {
     expect(afterRetract.map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
     expect(afterRetract[0]?.body).toBe("");
     expect(afterRetract[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(true);
 
-    // A brand-new message.posted still does not append into the historical cursor page.
+    // Reset cursor page to clean state; a brand-new message.posted still does not append or invalidate it.
+    qc.setQueryData(cursorKey, afterRetract);
     const m4 = makeMessage({ id: "msg_4", body: "brand new", createdAt: "2026-11-03T10:10:00.000Z" });
     await invalidateForEvent(
       qc,
@@ -1057,7 +1059,7 @@ describe("incremental message cache patching", () => {
     const cursorRows = qc.getQueryData(cursorKey) as Message[];
     expect(cursorRows.map((m) => m.id)).toEqual(["msg_0"]);
     expect(cursorRows[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
-    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(true);
 
     qc.clear();
   });
@@ -1150,8 +1152,11 @@ describe("incremental message cache patching", () => {
     ]);
     expect(afterQuoteScrub?.memories).toEqual([{ id: "mem_1", agentId: "agt_1", text: "saved fact" }]);
     expect(afterQuoteScrub?.receipts).toEqual({ viewedBy: ["agt_1"], claimedBy: [], handled: [] });
-    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    // Quote scrub masks immediately AND schedules fallback reconciliation against the server.
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
+    // Reset clean state before testing retraction republish.
+    if (afterQuoteScrub !== undefined) qc.setQueryData(liveKey, [afterQuoteScrub]);
     // Retraction republish clears body & memories and applies reverted actions while still keeping runId/usage.
     const revertedAction = { ...action, revertedAt: "2026-11-03T10:05:00.000Z", reverterUserId: "usr_ada" };
     const retractedRepublish = makeMessage({
@@ -1734,6 +1739,10 @@ describe("incremental message cache patching", () => {
     );
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("");
     expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Reset to clean retracted state so step 2 tests delayed original echo directly.
+    qc.setQueryData(liveKey, [retracted]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
     // 2. Delayed original message.posted arriving after retraction must NOT restore body or clear meta.retracted;
@@ -1831,6 +1840,214 @@ describe("incremental message cache patching", () => {
     );
     expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.files?.[0]?.deleted).toBe(true);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    qc.clear();
+  });
+
+  test("masks delayed undo snapshots immediately while reconciling with the server so redone posts and quotes are restored", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+
+    const redonePost = makeMessage({
+      id: "msg_redone",
+      author: { type: "agent", id: "agt_1" },
+      body: "Restored agent answer",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      editedAt: null,
+    });
+    const redoneQuote = makeMessage({
+      id: "msg_quoting_redone",
+      author: { type: "person", id: "usr_ada" },
+      body: "Follow-up on answer",
+      createdAt: "2026-11-03T10:01:00.000Z",
+      editedAt: null,
+      meta: {
+        replyTo: {
+          author: { type: "agent", id: "agt_1" },
+          authorName: "Scout",
+          excerpt: "Restored agent answer",
+          messageId: "msg_redone",
+          threadId: null,
+        },
+      },
+    });
+    qc.setQueryData(liveKey, [redonePost, redoneQuote]);
+
+    let fetches = 0;
+    let releaseFetch: ((rows: Message[]) => void) | undefined;
+    let onFetchStart: (() => void) | undefined;
+    const observer = new QueryObserver<Message[]>(qc, {
+      queryKey: liveKey,
+      queryFn: () => {
+        fetches += 1;
+        onFetchStart?.();
+        onFetchStart = undefined;
+        return new Promise<Message[]>((resolve) => {
+          releaseFetch = resolve;
+        });
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const off = observer.subscribe(() => {});
+
+    // 1. Delayed undo snapshot of the retracted post arrives after redo:
+    //    masks immediately before refetch resolves, then server reconciliation restores the redone post.
+    const delayedUndoPost = makeMessage({
+      ...redonePost,
+      body: "",
+      meta: { retracted: { actorUserId: "usr_ada", at: "2026-11-03T10:02:00.000Z" } },
+    });
+    const firstFetchStarted = new Promise<void>((resolve) => {
+      onFetchStart = resolve;
+    });
+    const postPromise = invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: delayedUndoPost },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    await firstFetchStarted;
+
+    // Immediately masked while reconciliation fetch is in flight.
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("");
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(fetches).toBe(1);
+
+    // Server returns canonical redone state -> post is restored.
+    releaseFetch?.([redonePost, redoneQuote]);
+    await postPromise;
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("Restored agent answer");
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted).toBeUndefined();
+
+    // 2. Delayed undo snapshot of the quoting message (editedAt: null, excerpt: "") arrives after redo:
+    //    scrubs quote immediately before refetch resolves, then server reconciliation restores the quote excerpt.
+    const delayedUndoQuote = makeMessage({
+      ...redoneQuote,
+      meta: {
+        replyTo: {
+          author: { type: "agent", id: "agt_1" },
+          authorName: "Scout",
+          excerpt: "",
+          messageId: "msg_redone",
+          threadId: null,
+        },
+      },
+    });
+    const secondFetchStarted = new Promise<void>((resolve) => {
+      onFetchStart = resolve;
+    });
+    const quotePromise = invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: delayedUndoQuote },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    await secondFetchStarted;
+
+    expect((qc.getQueryData(liveKey) as Message[])[1]?.meta.replyTo?.excerpt).toBe("");
+    expect(fetches).toBe(2);
+
+    releaseFetch?.([redonePost, redoneQuote]);
+    await quotePromise;
+    expect((qc.getQueryData(liveKey) as Message[])[1]?.meta.replyTo?.excerpt).toBe("Restored agent answer");
+
+    off();
+    qc.clear();
+  });
+
+  test("falls back to server reconciliation when a stale message snapshot carries a newly deleted attachment and invalidates channel messages on file.deleted", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const otherChannelKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_2",
+      query: { limit: 50 },
+    });
+
+    const newerWithLiveFile = makeMessage({
+      id: "msg_attach",
+      body: "edited v2 body",
+      createdAt: "2026-11-03T09:00:00.000Z",
+      editedAt: "2026-11-03T09:05:00.000Z",
+      meta: {
+        files: [{ id: "file_1", title: "spec.pdf", version: 1, deleted: false }],
+      },
+    });
+    qc.setQueryData(liveKey, [newerWithLiveFile]);
+    qc.setQueryData(otherChannelKey, []);
+
+    // Older editedAt snapshot hydrated after the attachment was deleted arrives via message.updated:
+    // must NOT overwrite the newer body, and must trigger fallback reconciliation instead of dropping deleted: true.
+    const staleWithDeletedFile = makeMessage({
+      ...newerWithLiveFile,
+      body: "older v1 body",
+      editedAt: "2026-11-03T09:01:00.000Z",
+      meta: {
+        files: [{ id: "file_1", title: "spec.pdf", version: 1, deleted: true }],
+      },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: staleWithDeletedFile },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edited v2 body");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Same for stale message.posted snapshot carrying newly deleted attachment.
+    qc.setQueryData(liveKey, [newerWithLiveFile]);
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: staleWithDeletedFile },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edited v2 body");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Direct file.deleted event invalidates the file's channel messages without touching other channels.
+    qc.setQueryData(liveKey, [newerWithLiveFile]);
+    await invalidateForEvent(
+      qc,
+      {
+        type: "file.deleted",
+        payload: { fileId: "file_1", channelId: "ch_1" },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(otherChannelKey)?.isInvalidated).toBe(false);
 
     qc.clear();
   });

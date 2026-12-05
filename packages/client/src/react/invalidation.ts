@@ -275,6 +275,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listFiles"),
       ws(ctx)("getFileTrash"),
       ws(ctx)("getFile", { fileId: p.fileId }),
+      ws(ctx)("listChannelMessages", { channelId: p.channelId ?? channelOf(ctx) }),
     ],
   },
   "base.created": { keys: (_p, ctx) => [ws(ctx)("listBases")] },
@@ -408,6 +409,7 @@ function sameList(a: readonly Message[], b: readonly Message[]): boolean {
 type PatchResult =
   | { kind: "unchanged" }
   | { kind: "patched"; next: readonly Message[] }
+  | { kind: "patched-and-fallback"; next: readonly Message[] }
   | { kind: "fallback" };
 
 function hasExplicitSourceChannel(message: Message): boolean {
@@ -464,6 +466,19 @@ function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message
   if (hasRepublishSignals(message)) return true;
   const last = current.at(-1);
   if (last !== undefined && compareIsoTimestamps(message.createdAt, last.createdAt) < 0) return true;
+  return false;
+}
+
+function hasNewlyDeletedFileAttachment(existing: Message, incoming: Message): boolean {
+  const incomingFiles = incoming.meta?.files;
+  if (!incomingFiles || incomingFiles.length === 0) return false;
+  const existingById = new Map((existing.meta?.files ?? []).map((file) => [file.id, file]));
+  for (const file of incomingFiles) {
+    if (file.deleted === true) {
+      const prevFile = existingById.get(file.id);
+      if (prevFile === undefined || prevFile.deleted !== true) return true;
+    }
+  }
   return false;
 }
 
@@ -579,12 +594,19 @@ function patchPosted(
       if (existing.deletedAt && !message.deletedAt) return { kind: "unchanged" };
       const order = classifyEditOrder(existing, message);
       if (order === "stale") {
-        return hasScrubbedQuoteChange(existing, message) ? { kind: "fallback" } : { kind: "unchanged" };
+        return hasScrubbedQuoteChange(existing, message) || hasNewlyDeletedFileAttachment(existing, message)
+          ? { kind: "fallback" }
+          : { kind: "unchanged" };
       }
       if (order === "tie") return { kind: "fallback" };
       const next = current.slice();
       next[existingIndex] = mergeExistingMessage(existing, message);
-      return { kind: "patched", next };
+      // Mask retractions and scrubbed quotes immediately, and reconcile with the server so a delayed
+      // undo snapshot arriving after redo cannot permanently hide a redone post or its quote excerpt.
+      const needsReconcile =
+        (existing.meta?.retracted === undefined && message.meta?.retracted !== undefined) ||
+        hasScrubbedQuoteChange(existing, message);
+      return needsReconcile ? { kind: "patched-and-fallback", next } : { kind: "patched", next };
     }
   }
 
@@ -632,12 +654,17 @@ function patchUpdated(current: readonly Message[], message: Message): PatchResul
   if (existing.deletedAt && !message.deletedAt) return { kind: "unchanged" };
   const order = classifyEditOrder(existing, message);
   if (order === "stale") {
-    return hasScrubbedQuoteChange(existing, message) ? { kind: "fallback" } : { kind: "unchanged" };
+    return hasScrubbedQuoteChange(existing, message) || hasNewlyDeletedFileAttachment(existing, message)
+      ? { kind: "fallback" }
+      : { kind: "unchanged" };
   }
   if (order === "tie") return { kind: "fallback" };
   const next = current.slice();
   next[index] = mergeExistingMessage(existing, message);
-  return { kind: "patched", next };
+  const needsReconcile =
+    (existing.meta?.retracted === undefined && message.meta?.retracted !== undefined) ||
+    hasScrubbedQuoteChange(existing, message);
+  return needsReconcile ? { kind: "patched-and-fallback", next } : { kind: "patched", next };
 }
 
 function patchDeleted(current: readonly Message[], messageId: string): readonly Message[] {
@@ -788,6 +815,10 @@ export function patchMessageCacheForEvent(
       if (result.kind === "fallback") {
         if (inFlight) inFlightKeys.push(query.queryKey);
         else fallbackKeys.push(query.queryKey);
+      } else if (result.kind === "patched-and-fallback") {
+        qc.setQueryData(query.queryKey, result.next);
+        if (inFlight) inFlightKeys.push(query.queryKey);
+        else fallbackKeys.push(query.queryKey);
       } else if (result.kind === "patched") {
         qc.setQueryData(query.queryKey, result.next);
         // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
@@ -801,6 +832,10 @@ export function patchMessageCacheForEvent(
     if (event.type === "message.updated") {
       const result = patchUpdated(current, event.payload.message);
       if (result.kind === "fallback") {
+        if (inFlight) inFlightKeys.push(query.queryKey);
+        else fallbackKeys.push(query.queryKey);
+      } else if (result.kind === "patched-and-fallback") {
+        qc.setQueryData(query.queryKey, result.next);
         if (inFlight) inFlightKeys.push(query.queryKey);
         else fallbackKeys.push(query.queryKey);
       } else if (result.kind === "patched") {
