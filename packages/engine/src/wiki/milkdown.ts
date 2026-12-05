@@ -71,7 +71,10 @@ type MdNode = {
   type: string;
   value?: string;
   children?: MdNode[];
-  position?: { start: { offset?: number }; end: { offset?: number } };
+  position?: {
+    start: { line?: number; column?: number; offset?: number };
+    end: { line?: number; column?: number; offset?: number };
+  };
 };
 
 const atom = (raw: string): MdNode =>
@@ -162,7 +165,11 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
               })
               .join("\n");
             if (isBlockRaw(logical)) {
-              out.push({ type: "paragraph", children: [{ type: "wikiRaw", value: logical.trimEnd() }] });
+              out.push({
+                type: "paragraph",
+                children: [{ type: "wikiRaw", value: logical.trimEnd() }],
+                position: child.position,
+              });
               continue;
             }
           }
@@ -176,12 +183,20 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
             continue;
           }
           if (child.type === "definition") {
-            out.push({ type: "paragraph", children: [{ type: "wikiRaw", value: slice }] });
+            out.push({
+              type: "paragraph",
+              children: [{ type: "wikiRaw", value: slice }],
+              position: child.position,
+            });
             continue;
           }
           // A lone `<br>` in a block: Milkdown reads it as an empty paragraph and writes `<br />`.
           if (flow && child.type === "html" && /^<br\s*\/?>$/i.test((child.value ?? "").trim())) {
-            out.push({ type: "paragraph", children: [{ type: "wikiRaw", value: child.value ?? "" }] });
+            out.push({
+              type: "paragraph",
+              children: [{ type: "wikiRaw", value: child.value ?? "" }],
+              position: child.position,
+            });
             continue;
           }
         }

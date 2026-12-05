@@ -41,6 +41,7 @@ import type { Live } from "../page/collab.ts";
 import { diagrams } from "./mermaid.ts";
 import { type EditorHooks, type Trigger, triggerPlugin, wikiLinkInputRule, wikiLinkView } from "./plugins.ts";
 import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
+import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./provenance.ts";
 import { filterSlash, fold, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
 
@@ -71,6 +72,8 @@ type Props = {
   hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links">;
   /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
+  /** Optional discrete per-block Human vs Agent provenance overlay. */
+  provenance?: ProvenanceOverlay | null;
   /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
   renderChange: (key: string, edited: boolean) => ReactNode;
   /** The passage selected now, with a little of the text around it (null: nothing selected). */
@@ -239,6 +242,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
   }, []);
 
+  const showProvenance = useCallback(() => {
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setMeta(provenanceKey, latest.current.provenance ?? null));
+    });
+  }, []);
+
   const source = props.source;
   // The editor is made once per document; everything else reaches it through the refs, since making it
   // again would lose the cursor and the undo history.
@@ -289,6 +299,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(wikiLinkView(hooks))
       .use(pickPlugin(() => latest.current.onPick))
       .use(proposedChanges(frame, setEdited))
+      .use(provenanceBlocks())
       .use(tables)
       .use(
         diagrams(() => ({
@@ -307,6 +318,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       }
       editorRef.current = editor;
       showProposed();
+      showProvenance();
       if (live === null) {
         latest.current.onReady?.("static");
         return;
@@ -328,10 +340,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed]);
+  }, [source, frame, showProposed, showProvenance]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the overlay is read through `latest`; changes re-apply block gutter decorations.
+  useEffect(() => showProvenance(), [props.provenance, showProvenance]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the label is read through `latest`; a new one asks the view to apply it.
   useEffect(() => {
@@ -452,7 +467,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   }
 
   return (
-    <div className="wiki-editor">
+    <div className={props.provenance != null ? "wiki-editor wiki-editor--provenance" : "wiki-editor"}>
       <div ref={handle} className="wiki-editor__grip" aria-hidden="true">
         <Icon icon={GripVertical} />
       </div>

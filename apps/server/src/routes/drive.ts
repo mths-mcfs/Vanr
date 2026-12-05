@@ -317,7 +317,22 @@ export function registerDrive(app: Hono<AppEnv>) {
     const row = await liveFile(c, me);
     const form = await readForm(c);
     const file = await readFormFile(form);
-    const saved = await addVersion(deps, { row, author: me$(me), file, note: formText(form, "note", 500) });
+    const rawParent = formText(form, "parentVersion", 20) ?? formText(form, "expectedVersion", 20);
+    let parentVersion: number | undefined;
+    if (rawParent !== undefined) {
+      const parsed = Number(rawParent);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new HttpError(400, "invalid_request", "parentVersion must be a positive integer");
+      }
+      parentVersion = parsed;
+    }
+    const saved = await addVersion(deps, {
+      row,
+      author: me$(me),
+      file,
+      note: formText(form, "note", 500),
+      parentVersion,
+    });
     return c.json(toFileDetail(saved.row, saved.version, me));
   });
 

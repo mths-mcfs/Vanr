@@ -4,7 +4,7 @@
 // notes or a vault, exports the wiki and opens the trash. There is no wiki event: the tree is asked
 // again on open and about once a minute.
 import { useApiQuery } from "@vanr/client/react";
-import type { WikiPageSummary } from "@vanr/contract";
+import { can, type WikiPageSummary } from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -24,8 +24,10 @@ import {
   EyeOff,
   FilePlus,
   Folder,
+  GitBranch,
   Lock,
   MoreHorizontal,
+  PenTool,
   Pin,
   Trash2,
   Upload,
@@ -36,8 +38,18 @@ import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigati
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { ActorFace, FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX, useActorName } from "../shared.tsx";
+import {
+  ActorFace,
+  FOLDER_MAX,
+  REFRESH_MS,
+  SEARCH_MAX,
+  TITLE_MAX,
+  useActorName,
+  useRole,
+} from "../shared.tsx";
+import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
 import { CreatePageDialog } from "./CreatePage.tsx";
+import { GitSyncDialog } from "./GitSync.tsx";
 import { TrashDialog } from "./Trash.tsx";
 import { useWikiTransfer } from "./transfer.ts";
 
@@ -78,6 +90,8 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
   const address = useSearch(IndexAddress, EMPTY);
   const when = useRelativeTime();
   const name = useActorName(workspaceId);
+  const { role } = useRole(workspaceId);
+  const admin = can(role, "configure");
   const describe = useErrorMessage("wiki");
   const tree = useApiQuery(
     "listWikiPages",
@@ -88,6 +102,8 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
   const [query, setQuery] = useState("");
   const [tag, setTag] = useState<string | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [whiteboardOpen, setWhiteboardOpen] = useState(false);
+  const [gitSyncOpen, setGitSyncOpen] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const transfer = useWikiTransfer(workspaceId);
   useDocumentTitle(t("index.title"));
@@ -150,6 +166,14 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
             <Button variant="ghost" icon={<Icon icon={MoreHorizontal} />} aria-label={t("index.more")} />
           </MenuTrigger>
           <MenuContent align="end">
+            <MenuItem icon={<Icon icon={PenTool} />} onSelect={() => setWhiteboardOpen(true)}>
+              {t("whiteboard.open")}
+            </MenuItem>
+            {admin && (
+              <MenuItem icon={<Icon icon={GitBranch} />} onSelect={() => setGitSyncOpen(true)}>
+                {t("git.open")}
+              </MenuItem>
+            )}
             <MenuItem icon={<Icon icon={Download} />} onSelect={() => void transfer.exportWiki()}>
               {t("export.action")}
             </MenuItem>
@@ -333,6 +357,12 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
         />
       )}
       {trashOpen && <TrashDialog workspaceId={workspaceId} onClose={() => setTrashOpen(false)} />}
+      {whiteboardOpen && (
+        <WhiteboardDialog workspaceId={workspaceId} onClose={() => setWhiteboardOpen(false)} />
+      )}
+      {gitSyncOpen && admin && (
+        <GitSyncDialog workspaceId={workspaceId} onClose={() => setGitSyncOpen(false)} />
+      )}
     </div>
   );
 }

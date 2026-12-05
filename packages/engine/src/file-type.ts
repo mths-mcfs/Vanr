@@ -25,6 +25,7 @@ const TEXT_BY_EXT: Record<string, string> = {
   csv: "text/csv",
   tsv: "text/tab-separated-values",
   json: "application/json",
+  excalidraw: "application/json",
   yaml: "application/yaml",
   yml: "application/yaml",
   xml: "application/xml",

@@ -32,6 +32,16 @@ const EXTRAS: Record<string, string> = {
   deleteWikiAnnotation: "deletes a wiki comment and its replies (P4); the route came after the table",
   decideWikiAnnotation:
     "accepts or rejects the changes of a wiki proposal (P4); the route came after the table",
+  getWikiPageProvenance:
+    "per-block and per-line human vs agent authorship provenance for a wiki page (#228 PR-3C); the route came after the table",
+  getWikiGitConfig:
+    "workspace admin-only wiki Git sync configuration and status (#228 PR-3C); the route came after the table",
+  setWikiGitConfig:
+    "configures workspace wiki Git sync remote and encrypted token (#228 PR-3C); the route came after the table",
+  deleteWikiGitConfig:
+    "removes workspace wiki Git sync configuration and stored token (#228 PR-3C); the route came after the table",
+  syncWikiGit:
+    "triggers a manual ACL-bound SSRF-guarded wiki Git sync (#228 PR-3C); the route came after the table",
   createBaseTableAggregate: "a base's totals for its chart (#204); the route came after the table",
   importBaseXlsx: "creates a base from a raw binary XLSX upload (#228 PR-3E); the route came after the table",
   importBaseTableXlsx:

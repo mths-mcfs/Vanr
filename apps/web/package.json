@@ -21,6 +21,7 @@
     "@dagrejs/dagre": "3.1.4",
     "@dnd-kit/dom": "0.5.3",
     "@dnd-kit/react": "0.5.3",
+    "@excalidraw/excalidraw": "0.18.1",
     "@fullcalendar/core": "6.1.22",
     "@fullcalendar/daygrid": "6.1.22",
     "@fullcalendar/react": "6.1.22",
