@@ -272,7 +272,8 @@ export function parseQueryBaseOutput(
   }
 
   // NDJSON without the standard header line (e.g. direct row lines).
-  let ndjsonTruncated = markedCut;
+  // Keep `truncated: true` if an unclosed JSON array (`[`) fell through into line recovery.
+  let ndjsonTruncated = markedCut || (brokenJson && trimmed.startsWith("["));
   const ndjsonRecords: Record<string, unknown>[] = [];
   let badLines = 0;
   for (const rawLine of lines) {
@@ -280,6 +281,7 @@ export function parseQueryBaseOutput(
     if (line === "") continue;
     if (!line.startsWith("{")) {
       badLines += 1;
+      ndjsonTruncated = true;
       continue;
     }
     try {
@@ -462,6 +464,8 @@ export function parseCodeRunOutput(
 
 const SEARCH_HIT_HEAD = /^\[(\d+)\]\s+([^\n·]+?)\s+·\s+(.+?)\s+·\s+(\d{4}-\d{2}-\d{2})\s+·\s+(\S+)\s*$/;
 
+const INTERNAL_SEARCH_ORIGIN = "https://vanr.internal";
+
 function sanitizeSearchUrl(raw: string): { href: string | null; internal: boolean } {
   const trimmed = raw.trim();
   if (trimmed === "") return { href: null, internal: false };
@@ -469,8 +473,20 @@ function sanitizeSearchUrl(raw: string): { href: string | null; internal: boolea
     const code = trimmed.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) return { href: null, internal: false };
   }
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !/\s/.test(trimmed)) {
-    return { href: trimmed, internal: true };
+  if (
+    trimmed.startsWith("/") &&
+    !trimmed.startsWith("//") &&
+    !trimmed.includes("\\") &&
+    !/\s/.test(trimmed)
+  ) {
+    try {
+      if (new URL(trimmed, INTERNAL_SEARCH_ORIGIN).origin === INTERNAL_SEARCH_ORIGIN) {
+        return { href: trimmed, internal: true };
+      }
+    } catch {
+      return { href: null, internal: false };
+    }
+    return { href: null, internal: false };
   }
   if (isSafeHref(trimmed)) {
     return { href: trimmed, internal: false };

@@ -801,4 +801,248 @@ describe("incremental message cache patching", () => {
 
     qc.clear();
   });
+
+  test("reconciles message.posted arriving during the initial pending fetch so a stale empty snapshot cannot win", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const posted = makeMessage({
+      id: "msg_during_init",
+      body: "arrived during first fetch",
+      createdAt: "2026-11-03T10:00:00.000Z",
+    });
+
+    let fetches = 0;
+    let releaseFirst: ((rows: Message[]) => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      const observer = new QueryObserver<Message[]>(qc, {
+        queryKey: liveKey,
+        queryFn: () => {
+          fetches += 1;
+          if (fetches === 1) {
+            resolve();
+            // Intentionally ignore AbortSignal to verify stale resolution cannot clobber the restarted fetch.
+            return new Promise<Message[]>((done) => {
+              releaseFirst = done;
+            });
+          }
+          return Promise.resolve([posted]);
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      observer.subscribe(() => {});
+    });
+
+    await firstStarted;
+    expect(qc.getQueryState(liveKey)?.status).toBe("pending");
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
+
+    // Post arrives while the very first fetch has no cached data yet.
+    await invalidateForEvent(
+      qc,
+      { type: "message.posted", payload: { message: posted }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+
+    // Now release the stale pre-event empty response; it must not overwrite the restarted fetch.
+    releaseFirst?.([]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetches).toBe(2);
+    expect(qc.getQueryState(liveKey)?.status).toBe("success");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_during_init"]);
+
+    qc.clear();
+  });
+
+  test("preserves pending invalidation on inactive pages across message.posted and thread.info_changed so remount with staleTime Infinity still refetches", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    const root = makeMessage({
+      id: "msg_root",
+      body: "before disconnect",
+      replyCount: 0,
+      createdAt: "2026-11-03T09:00:00.000Z",
+    });
+    const missed = makeMessage({
+      id: "msg_missed",
+      body: "posted while disconnected",
+      createdAt: "2026-11-03T09:30:00.000Z",
+    });
+    const afterReconnect = makeMessage({
+      id: "msg_after",
+      body: "posted after resync signal",
+      createdAt: "2026-11-03T10:00:00.000Z",
+    });
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    qc.setQueryData(liveKey, [root]);
+
+    // Simulate reconnect/resync invalidating an inactive channel page.
+    await invalidateForChannelResync(qc, "w", "ch_1", client);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Partial realtime events while inactive must NOT clear isInvalidated.
+    await invalidateForEvent(
+      qc,
+      {
+        type: "thread.info_changed",
+        payload: { threadId: "msg_root", channelId: "ch_1", replyCount: 2 },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: afterReconnect },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Remounting with staleTime: Infinity must still trigger the resync refetch and recover missed history.
+    let fetches = 0;
+    const serverSnapshot = [{ ...root, replyCount: 2 }, missed, afterReconnect];
+    const observer = new QueryObserver<Message[]>(qc, {
+      queryKey: liveKey,
+      queryFn: async () => {
+        fetches += 1;
+        return serverSnapshot;
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const fetched = new Promise<void>((resolve) => {
+      const unsub = observer.subscribe((result) => {
+        if (fetches > 0 && result.fetchStatus === "idle") {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const off = observer.subscribe(() => {});
+    await fetched;
+
+    expect(fetches).toBe(1);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual([
+      "msg_root",
+      "msg_missed",
+      "msg_after",
+    ]);
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.replyCount).toBe(2);
+
+    off();
+    qc.clear();
+  });
+
+  test("does not insert republished moved thread roots into the channel feed or evict rows at limit, while keeping cursor in-place replacement", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const m0 = makeMessage({ id: "msg_0", body: "older page row", createdAt: "2026-11-03T08:00:00.000Z" });
+    const m1 = makeMessage({ id: "msg_1", body: "valid row 1", createdAt: "2026-11-03T09:00:00.000Z" });
+    const m2 = makeMessage({ id: "msg_2", body: "valid row 2", createdAt: "2026-11-03T10:00:00.000Z" });
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 2 },
+    });
+    const cursorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { before: "msg_1", limit: 2 },
+    });
+    const movedThreadKey = queryKey(client, "getThread", {
+      workspaceId: "w",
+      threadId: "msg_moved_cached",
+    });
+
+    qc.setQueryData(liveKey, [m1, m2]);
+    qc.setQueryData(cursorKey, [m0]);
+    qc.setQueryData(movedThreadKey, { id: "msg_moved_cached", channelId: "ch_1", moved: true });
+
+    // 1. Cached moved thread root republished via message.posted: ignored without evicting m1.
+    const cachedMovedRoot = makeMessage({
+      id: "msg_moved_cached",
+      body: "moved out earlier",
+      threadId: null,
+      createdAt: "2026-11-03T10:05:00.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: cachedMovedRoot },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // 2. Moved thread root with replies (not in getThread cache) republished via message.posted:
+    // never blindly inserted (m1 is NOT evicted); falls back to invalidation to verify with server.
+    const movedWithReplies = makeMessage({
+      id: "msg_moved_root",
+      body: "moved thread root",
+      threadId: null,
+      replyCount: 3,
+      createdAt: "2026-11-03T10:10:00.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: movedWithReplies },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // 3. In-place replacement for a message already present on a cursor page still works directly.
+    const retractedM0 = makeMessage({
+      ...m0,
+      body: "",
+      meta: { retracted: { actorUserId: "usr_ada", at: "2026-11-03T10:15:00.000Z" } },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: retractedM0 },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    const cursorRows = qc.getQueryData(cursorKey) as Message[];
+    expect(cursorRows.map((m) => m.id)).toEqual(["msg_0"]);
+    expect(cursorRows[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
+
+    qc.clear();
+  });
 });

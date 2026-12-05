@@ -86,6 +86,22 @@ describe("parseQueryBaseOutput", () => {
         ["Kiln B", "1180"],
       ]);
     }
+
+    // An unclosed JSON array that falls through to NDJSON line recovery must stay marked truncated.
+    const unclosedArray = [
+      "[",
+      '{"id":"r1","values":{"Item":"Kiln A","Temp":1240}}',
+      '{"id":"r2","values":{"Item":"Kiln B","Temp":1180}}',
+    ].join("\n");
+    const unclosedCard = parseQueryBaseOutput(unclosedArray, meta());
+    expect(unclosedCard.kind).toBe("query_base");
+    if (unclosedCard.kind === "query_base") {
+      expect(unclosedCard.truncated).toBe(true);
+      expect(unclosedCard.table.rows).toEqual([
+        ["Kiln A", "1240"],
+        ["Kiln B", "1180"],
+      ]);
+    }
   });
 
   test("falls back cleanly to raw card on error or unparseable plain text", () => {
@@ -204,6 +220,23 @@ describe("parseSearchOutput", () => {
     expect(card.hits[1]?.title).toBe("Kiln log");
     expect(card.hits[1]?.href).toBeNull();
     expect(card.hits[1]?.internal).toBe(false);
+  });
+
+  test("rejects backslash-containing paths from being classified as internal links", () => {
+    const raw = [
+      "[1] message · Slash backslash · 2026-11-03 · /\\evil.example/x",
+      "Browser normalization could turn this cross-origin.",
+      "[2] message · Double backslash · 2026-11-03 · \\\\evil.example\\x",
+      "Also rejected.",
+      "[3] wiki · Safe internal · 2026-11-03 · /workspace/w/wiki/press-checklist",
+      "Valid internal path.",
+    ].join("\n");
+    const card = parseSearchOutput(raw, meta());
+    expect(card.kind).toBe("search");
+    if (card.kind !== "search") return;
+    expect(card.hits[0]).toMatchObject({ href: null, internal: false });
+    expect(card.hits[1]).toMatchObject({ href: null, internal: false });
+    expect(card.hits[2]).toMatchObject({ href: "/workspace/w/wiki/press-checklist", internal: true });
   });
 
   test("handles No results and falls back to raw on plain text or errors", () => {

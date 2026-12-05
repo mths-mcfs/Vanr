@@ -186,7 +186,13 @@ function History({
   useMarkRead(workspaceId, channelId, member, lastServer?.id);
   const answers = new Set(messages.map((message) => message.id));
   const shownApprovalIds = new Set(
-    messages.flatMap((message) => (message.meta.approvalId !== undefined ? [message.meta.approvalId] : [])),
+    messages.flatMap((message) =>
+      message.deletedAt == null &&
+      message.meta.retracted === undefined &&
+      message.meta.approvalId !== undefined
+        ? [message.meta.approvalId]
+        : [],
+    ),
   );
   const { lost } = history;
   useEffect(() => {

@@ -196,9 +196,17 @@ export function ThreadPanel({
     new Set(messages.map((message) => message.id)),
     now,
   );
-  const rendered = root === undefined ? replies : [root, ...replies];
+  const showsLog = !history.latest.isPending && !history.latest.isError && root !== undefined;
   const shownApprovalIds = new Set(
-    rendered.flatMap((message) => (message.meta.approvalId !== undefined ? [message.meta.approvalId] : [])),
+    showsLog
+      ? [root, ...replies].flatMap((message) =>
+          message.deletedAt == null &&
+          message.meta.retracted === undefined &&
+          message.meta.approvalId !== undefined
+            ? [message.meta.approvalId]
+            : [],
+        )
+      : [],
   );
   // Who answers a message that names no one: the agents in the thread, the root's own agent among them.
   const spoke = [

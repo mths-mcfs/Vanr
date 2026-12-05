@@ -101,6 +101,53 @@ describe("Composer structured context helpers", () => {
     );
   });
 
+  test("serializes titles containing wiki link delimiters by slug so every valid title round-trips", () => {
+    const pages = [
+      { slug: "roadmap", title: "Roadmap", folder: "" },
+      { slug: "roadmap-1", title: "Roadmap #1", folder: "" },
+      { slug: "q1-q2", title: "Q1 | Q2", folder: "" },
+      { slug: "spec-v2", title: "Spec [v2]", folder: "" },
+    ];
+    const chips: ContextChip[] = [
+      { kind: "wiki", slug: "roadmap-1", title: "Roadmap #1" },
+      { kind: "wiki", slug: "q1-q2", title: "Q1 | Q2" },
+      { kind: "wiki", slug: "spec-v2", title: "Spec [v2]" },
+    ];
+    const serialized = serializeBodyWithChips("Review", chips);
+    expect(serialized).toBe("Review\n\n[[roadmap-1|Roadmap #1]] [[q1-q2]] [[spec-v2]]");
+
+    const parsed = parseWikiLinks(serialized);
+    expect(parsed.map((link) => resolveTarget(link.target, pages)?.slug)).toEqual([
+      "roadmap-1",
+      "q1-q2",
+      "spec-v2",
+    ]);
+    expect(parsed[0]?.anchor).toBeNull();
+    expect(parsed[0]?.linkText).toBe("Roadmap #1");
+
+    // Typing `[[Roadmap #1]]` targets `Roadmap` (not `roadmap-1`), so the chip must still serialize.
+    expect(
+      serializeBodyWithChips("Check [[Roadmap #1]]", [
+        { kind: "wiki", slug: "roadmap-1", title: "Roadmap #1" },
+      ]),
+    ).toBe("Check [[Roadmap #1]]\n\n[[roadmap-1|Roadmap #1]]");
+  });
+
+  test("does not let code spans or escaped wiki link literals suppress attached wiki chips", () => {
+    const chip: ContextChip[] = [{ kind: "wiki", slug: "press-checklist", title: "Press checklist" }];
+    expect(serializeBodyWithChips("Mention `[[Press checklist]]` in code", chip)).toBe(
+      "Mention `[[Press checklist]]` in code\n\n[[Press checklist]]",
+    );
+    expect(serializeBodyWithChips("Escaped \\[[Press checklist]] literal", chip)).toBe(
+      "Escaped \\[[Press checklist]] literal\n\n[[Press checklist]]",
+    );
+    expect(serializeBodyWithChips("Fenced:\n```\n[[press-checklist]]\n```", chip)).toBe(
+      "Fenced:\n```\n[[press-checklist]]\n```\n\n[[Press checklist]]",
+    );
+    // An actual active link still deduplicates cleanly.
+    expect(serializeBodyWithChips("See [[Press checklist]]", chip)).toBe("See [[Press checklist]]");
+  });
+
   test("ranks prefix channel and wiki matches first", () => {
     const channels = [
       {
@@ -718,5 +765,59 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     expect(within(rawCard).queryByText(/END_PLAIN_RAW/)).toBeNull();
     await app.user.click(within(rawCard).getByRole("button", { name: "Show full raw output" }));
     expect(within(rawCard).getByText(/END_PLAIN_RAW/)).toBeDefined();
+  });
+
+  test("thread panel keeps inline approval actions visible when a history refresh fails after an earlier load", async () => {
+    const server = newServer();
+    const root = message({
+      id: "msg_troot_err",
+      body: "Thread before refresh error",
+      createdAt: at(-20),
+      replyCount: 1,
+    });
+    const approvalReply = message({
+      id: "msg_trep_apr",
+      threadId: "msg_troot_err",
+      author: { type: "agent", id: "agt_scout" },
+      body: "Waiting on approval",
+      meta: { approvalId: "apr_post" },
+      createdAt: at(-10),
+    });
+    server.state.messages.push(root, approvalReply);
+    const threadRun = server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_post",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      threadId: "msg_troot_err",
+      initiatedBy: "usr_ana",
+    });
+    threadRun.status = "paused_for_approval";
+
+    const app = await open("/channel/ch_general?thread=msg_troot_err", "usr_ana", server);
+    const thread = await screen.findByRole("region", { name: "Thread" });
+    const liveRun = await within(thread).findByRole("region", { name: "Scout at work" });
+
+    // Initially the reply renders apr_post and LiveRunApprovals deduplicates it.
+    expect(await within(thread).findByText("Waiting on approval")).toBeDefined();
+    expect(await within(thread).findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
+    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" })).toBeNull();
+
+    // Now fail thread history refreshes: ThreadPanel switches to its error branch and hides the log,
+    // so LiveRunApprovals must surface the Approve card instead of leaving zero approval controls.
+    server.force(
+      "listChannelMessages",
+      { kind: "error", status: 500, code: "internal" },
+      Number.POSITIVE_INFINITY,
+      (params) => params.threadId === "msg_troot_err",
+    );
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries();
+    });
+
+    expect(await within(thread).findByRole("alert")).toBeDefined();
+    expect(within(thread).queryByText("Waiting on approval")).toBeNull();
+    const fallbackCard = await within(liveRun).findByRole("article", { name: "Post in #print-queue" });
+    expect(within(fallbackCard).getByRole("button", { name: "Let it send" })).toBeDefined();
   });
 });

@@ -10,6 +10,7 @@ import { useApiQuery } from "@vanr/client/react";
 import type { Channel, DirectoryMember, Message, WikiPageSummary } from "@vanr/contract";
 import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
 import { parseMentions } from "@vanr/engine/text";
+import { parseWikiLinks, stripMd } from "@vanr/engine/wiki/links";
 import { AgentSigil, Avatar, Chip, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
 import {
   ArrowUp,
@@ -180,36 +181,68 @@ export type ContextChip =
 
 const chipKey = (chip: ContextChip) => (chip.kind === "channel" ? `ch:${chip.id}` : `wiki:${chip.slug}`);
 
+const WIKI_TARGET_UNSAFE = /[[\]|#\\\r\n`]|%%/;
+const WIKI_LABEL_UNSAFE = /[[\]|\\\r\n`]|%%/;
+
+function titleRoundTripsAsTarget(title: string): boolean {
+  const trimmed = title.trim();
+  if (trimmed === "" || trimmed !== title || WIKI_TARGET_UNSAFE.test(title)) return false;
+  const parsed = parseWikiLinks(`[[${title}]]`);
+  if (parsed.length !== 1) return false;
+  const ref = parsed[0];
+  return (
+    ref !== undefined &&
+    !ref.embed &&
+    ref.raw === `[[${title}]]` &&
+    ref.target === title &&
+    ref.anchor === null &&
+    ref.linkText === null &&
+    stripMd(ref.target) === title
+  );
+}
+
 const chipReference = (chip: ContextChip, disambiguate = false) => {
   if (chip.kind === "channel") return `#${chip.name}`;
-  // Shared-title pages use Vanr's `[[slug|Title]]` form (step 1 in `resolveTarget`, same as wiki index).
-  if (disambiguate || chip.disambiguate === true) return `[[${chip.slug}|${chip.title}]]`;
-  return `[[${chip.title}]]`;
+  if (!disambiguate && chip.disambiguate !== true && titleRoundTripsAsTarget(chip.title)) {
+    return `[[${chip.title}]]`;
+  }
+  // Shared-title pages and titles containing link grammar delimiters target the unique slug (`resolveTarget` step 1).
+  const label = chip.title.trim();
+  if (label !== "" && !WIKI_LABEL_UNSAFE.test(label)) {
+    const candidate = `[[${chip.slug}|${label}]]`;
+    const parsed = parseWikiLinks(candidate);
+    if (
+      parsed.length === 1 &&
+      !parsed[0]?.embed &&
+      parsed[0]?.raw === candidate &&
+      parsed[0]?.target === chip.slug &&
+      parsed[0]?.anchor === null &&
+      parsed[0]?.linkText === label
+    ) {
+      return candidate;
+    }
+  }
+  return `[[${chip.slug}]]`;
 };
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const wikiTargetsIn = (body: string): Set<string> => {
-  const targets = new Set<string>();
-  for (const match of body.matchAll(/\[\[([^[\]\n]+)\]\]/g)) {
-    const inner = match[1] ?? "";
-    const bar = inner.indexOf("|");
-    const head = bar >= 0 ? inner.slice(0, bar).replace(/\\$/, "") : inner;
-    const hash = head.indexOf("#");
-    const target = (hash >= 0 ? head.slice(0, hash) : head).replace(/\.md$/i, "").trim().toLowerCase();
-    if (target !== "") targets.add(target);
-  }
-  return targets;
-};
-
 function bodyContainsChip(body: string, chip: ContextChip, disambiguate = false): boolean {
   if (chip.kind === "wiki") {
-    const targets = wikiTargetsIn(body);
+    // Use the shared Obsidian/Vanr wiki parser so code spans, comments, and escaped `\[[` never count as links.
+    const targets = new Set(
+      parseWikiLinks(body)
+        .filter((ref) => !ref.embed && ref.target !== "")
+        .map((ref) => stripMd(ref.target).toLowerCase()),
+    );
     if (targets.has(chip.slug.toLowerCase())) return true;
+    const titleSafe = titleRoundTripsAsTarget(chip.title);
     const folderTarget =
-      chip.folder !== undefined && chip.folder !== "" ? `${chip.folder}/${chip.title}`.toLowerCase() : null;
+      titleSafe && chip.folder !== undefined && chip.folder !== "" && !WIKI_TARGET_UNSAFE.test(chip.folder)
+        ? `${chip.folder}/${chip.title}`.toLowerCase()
+        : null;
     if (folderTarget !== null && targets.has(folderTarget)) return true;
-    if (disambiguate || chip.disambiguate === true) return false;
+    if (disambiguate || chip.disambiguate === true || !titleSafe) return false;
     return targets.has(chip.title.toLowerCase());
   }
   const pattern = new RegExp(`(^|[\\s([{>"'*_~])#${escapeRegExp(chip.name)}(?=$|[\\s)\\]}<.,;:!?'"])`, "i");
