@@ -179,7 +179,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   undo.push(() => opened.close());
   const mailer = createMailer(config.mail, opts.memoryMail);
   const hub = new Hub();
-  let handler: (req: Request) => Response | Promise<Response> = () =>
+  let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = () =>
     new Response("starting", { status: 503 });
 
   const runnersHub = new RunnerHub();
@@ -255,7 +255,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       if (srv.upgrade(req, { data: check.data })) return undefined;
       return upgradeRequired();
     }
-    return handler(req);
+    return handler(req, srv);
   }
 
   const server = Bun.serve<SocketData>({
@@ -508,7 +508,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);
   const app = createApp(deps, { firstUser, signupQueue: signupLimits });
-  handler = (req) => app.fetch(req);
+  handler = (req, srv) => app.fetch(req, { remoteAddress: srv.requestIP(req)?.address ?? null });
   depsRef = deps;
   log.info("server.started", { url: publicUrl, db: opened.kind });
 

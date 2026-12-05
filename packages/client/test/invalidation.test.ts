@@ -2257,4 +2257,27 @@ describe("incremental message cache patching", () => {
     off?.();
     qc.clear();
   });
+
+  test("desk.conversation_updated invalidates listDeskMessages for that conversation", async () => {
+    const ev = {
+      type: "desk.conversation_updated" as const,
+      payload: { conversationId: "ecv_1", bridgeId: "ebr_1" },
+      scope: { kind: "workspace" as const },
+    };
+    expect(keysForEvent(ev, "w")).toEqual([
+      { method: "listDeskConversations", args: { workspaceId: "w" } },
+      { method: "getDeskConversation", args: { workspaceId: "w", conversationId: "ecv_1" } },
+      { method: "listDeskMessages", args: { workspaceId: "w", conversationId: "ecv_1" } },
+    ]);
+    const qc = new QueryClient();
+    const client = createClient();
+    const k1 = queryKey(client, "listDeskMessages", { workspaceId: "w", conversationId: "ecv_1" });
+    const k2 = queryKey(client, "listDeskMessages", { workspaceId: "w", conversationId: "ecv_2" });
+    qc.setQueryData(k1, { messages: [], nextBefore: null });
+    qc.setQueryData(k2, { messages: [], nextBefore: null });
+    await invalidateForEvent(qc, ev, "w", client);
+    expect(qc.getQueryState(k1)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(k2)?.isInvalidated).toBe(false);
+    qc.clear();
+  });
 });

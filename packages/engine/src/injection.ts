@@ -344,7 +344,7 @@ export function injectionWarning(signals: readonly InjectionSignal[]): string {
 }
 
 /** What outside the browser is scanned before the model reads it. */
-export type InjectionSource = "email" | "file" | "tool description" | "tool result";
+export type InjectionSource = "email" | "external channel" | "file" | "tool description" | "tool result";
 
 /**
  * The policy for emails, Drive files and MCP tool descriptions/results is advisory: the text goes to the model whole,

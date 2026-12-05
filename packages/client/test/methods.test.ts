@@ -114,6 +114,26 @@ const EXTRAS: Record<string, string> = {
   resizeRunTerminal: "resizes an active interactive terminal PTY (#228); after the table",
   streamRunTerminal:
     "streams ephemeral post-input live terminal output to the active controller (#228); after the table",
+  listDeskBridges: "lists Atendimento external bridges for admins (#228 PR-3H-1); after the table",
+  createDeskBridge: "creates an Atendimento external bridge for admins (#228 PR-3H-1); after the table",
+  updateDeskBridge: "updates an Atendimento external bridge for admins (#228 PR-3H-1); after the table",
+  deleteDeskBridge: "deletes an Atendimento external bridge for admins (#228 PR-3H-1); after the table",
+  testDeskBridge: "tests connectivity for an Atendimento bridge (#228 PR-3H-1); after the table",
+  rotateDeskBridgeSecret:
+    "rotates webhook/verify secrets of an Atendimento bridge (#228 PR-3H-1); after the table",
+  pauseDeskBridge: "pauses an Atendimento bridge (#228 PR-3H-1); after the table",
+  resumeDeskBridge: "resumes an Atendimento bridge (#228 PR-3H-1); after the table",
+  listDeskConversations: "lists Atendimento external conversations (#228 PR-3H-1); after the table",
+  getDeskConversation: "reads one Atendimento external conversation (#228 PR-3H-1); after the table",
+  updateDeskConversation:
+    "updates status, assignment, or auto-reply override (#228 PR-3H-1); after the table",
+  listDeskMessages:
+    "lists messages and internal notes in an Atendimento conversation (#228 PR-3H-1); after the table",
+  createDeskMessage:
+    "sends an outbound reply or internal note in Atendimento (#228 PR-3H-1); after the table",
+  retryDeskMessage: "retries a failed outbound Atendimento message (#228 PR-3H-1); after the table",
+  createDeskDraft:
+    "generates an agent draft reply in Atendimento without sending (#228 PR-3H-1); after the table",
 };
 
 const rows: Row[] = table.methods;

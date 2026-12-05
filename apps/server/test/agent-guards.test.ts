@@ -163,6 +163,7 @@ const OTHER_FAMILIES: Record<string, string> = {
   databases: "outside databases the workspace connects",
   "debate-suggestions": "suggests a debate; a debate picks only active agents",
   debates: "debates; a debate picks only active agents",
+  desk: "Atendimento bridges, conversations, internal notes and drafts; binding, assigning, drafting and auto-replying refuse an archived agent",
   drafts: "the person's own private drafts; posting one goes through the channel post's checks",
   dms: "opens a DM, refused with an archived agent",
   files: "the Drive",

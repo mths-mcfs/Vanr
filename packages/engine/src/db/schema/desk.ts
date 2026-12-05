@@ -1,0 +1,225 @@
+import type * as T from "@vanr/contract";
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+import { agents } from "./agents";
+import { users } from "./auth";
+import { createdAt, ts, updatedAt } from "./columns";
+import { mailConnections } from "./integrations";
+import { workspaces } from "./workspaces";
+
+const wsCol = () =>
+  text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" });
+const PLAT = ["whatsapp", "instagram", "facebook", "email"] as const;
+const PROV = ["uazapi", "zapi", "whatsapp_cloud", "instagram_meta", "messenger_meta", "email_imap"] as const;
+const STAT = ["open", "pending", "resolved"] as const;
+const OVER = ["inherit", "on", "off"] as const;
+const DIR = ["inbound", "outbound", "internal_note"] as const;
+const SENDER = ["contact", "person", "agent", "system"] as const;
+const DELIV = [
+  "received",
+  "pending",
+  "sending",
+  "sent",
+  "failed",
+  "ambiguous",
+  "revoked",
+  "internal",
+] as const;
+
+export interface DeskDeliveryPayload {
+  expectedVersion: number;
+  target: string;
+  isGroup?: boolean;
+  isAutoReply?: boolean;
+  senderId?: string;
+}
+
+export const externalBridges = pgTable(
+  "external_bridges",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    platform: text("platform", { enum: PLAT }).$type<T.DeskPlatform>().notNull(),
+    provider: text("provider", { enum: PROV }).$type<T.DeskProvider>().notNull(),
+    label: text("label").notNull(),
+    mailConnectionId: text("mail_connection_id"),
+    baseUrl: text("base_url"),
+    accountRef: text("account_ref"),
+    sealedSecrets: text("sealed_secrets").notNull(),
+    webhookSecretHash: text("webhook_secret_hash").notNull(),
+    verifyTokenHash: text("verify_token_hash"),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    version: integer("version").notNull().default(1),
+    agentId: text("agent_id"),
+    autoReplyEnabled: boolean("auto_reply_enabled").notNull().default(false),
+    allowlistJson: jsonb("allowlist_json").$type<string[]>().notNull().default([]),
+    mailCursorJson: jsonb("mail_cursor_json").$type<Record<string, unknown> | null>(),
+    enabled: boolean("enabled").notNull().default(true),
+    createdBy: text("created_by"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("external_bridges_workspace_id_id_uq").on(t.workspaceId, t.id),
+    check(
+      "external_bridges_platform_chk",
+      sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email')`,
+    ),
+    check(
+      "external_bridges_provider_chk",
+      sql`${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud', 'instagram_meta', 'messenger_meta', 'email_imap')`,
+    ),
+    check(
+      "external_bridges_platform_provider_chk",
+      sql`(${t.platform} = 'whatsapp' and ${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud')) or (${t.platform} = 'instagram' and ${t.provider} = 'instagram_meta') or (${t.platform} = 'facebook' and ${t.provider} = 'messenger_meta') or (${t.platform} = 'email' and ${t.provider} = 'email_imap')`,
+    ),
+    foreignKey({
+      name: "external_bridges_mail_conn_tenant_fk",
+      columns: [t.workspaceId, t.mailConnectionId],
+      foreignColumns: [mailConnections.workspaceId, mailConnections.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "external_bridges_agent_tenant_fk",
+      columns: [t.workspaceId, t.agentId],
+      foreignColumns: [agents.workspaceId, agents.id],
+    }),
+    index("external_bridges_workspace_idx").on(t.workspaceId),
+  ],
+);
+
+export const externalConversations = pgTable(
+  "external_conversations",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    bridgeId: text("bridge_id").notNull(),
+    platform: text("platform", { enum: PLAT }).$type<T.DeskPlatform>().notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    externalKey: text("external_key").notNull(),
+    contactName: text("contact_name"),
+    contactHandle: text("contact_handle").notNull(),
+    contactAvatarUrl: text("contact_avatar_url"),
+    subject: text("subject"),
+    status: text("status", { enum: STAT }).$type<T.DeskConversationStatus>().notNull().default("open"),
+    assignedUserId: text("assigned_user_id").references(() => users.id, { onDelete: "set null" }),
+    assignedAgentId: text("assigned_agent_id"),
+    autoReplyOverride: text("auto_reply_override", { enum: OVER })
+      .$type<T.DeskAutoReplyOverride>()
+      .notNull()
+      .default("inherit"),
+    unreadCount: integer("unread_count").notNull().default(0),
+    lastMessageAt: ts("last_message_at"),
+    lastMessagePreview: text("last_message_preview"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("external_conversations_workspace_id_id_uq").on(t.workspaceId, t.id),
+    unique("external_conversations_tenant_bridge_epoch_uq").on(
+      t.workspaceId,
+      t.id,
+      t.bridgeId,
+      t.destinationEpoch,
+    ),
+    check(
+      "external_conversations_platform_chk",
+      sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email')`,
+    ),
+    check("external_conversations_status_chk", sql`${t.status} in ('open', 'pending', 'resolved')`),
+    check(
+      "external_conversations_auto_reply_override_chk",
+      sql`${t.autoReplyOverride} in ('inherit', 'on', 'off')`,
+    ),
+    foreignKey({
+      name: "external_conversations_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalBridges.workspaceId, externalBridges.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "external_conversations_agent_tenant_fk",
+      columns: [t.workspaceId, t.assignedAgentId],
+      foreignColumns: [agents.workspaceId, agents.id],
+    }),
+    uniqueIndex("external_conversations_bridge_epoch_key_uq").on(
+      t.bridgeId,
+      t.destinationEpoch,
+      t.externalKey,
+    ),
+    index("external_conversations_workspace_status_idx").on(t.workspaceId, t.status, t.lastMessageAt),
+  ],
+);
+
+export const externalMessages = pgTable(
+  "external_messages",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    conversationId: text("conversation_id").notNull(),
+    bridgeId: text("bridge_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    direction: text("direction", { enum: DIR }).$type<T.DeskMessageDirection>().notNull(),
+    senderType: text("sender_type", { enum: SENDER }).$type<T.DeskSenderType>().notNull(),
+    senderId: text("sender_id"),
+    senderName: text("sender_name"),
+    body: text("body").notNull(),
+    attachmentsJson: jsonb("attachments_json").$type<T.DeskAttachment[]>().notNull().default([]),
+    externalMessageId: text("external_message_id"),
+    untrustedMetaJson: jsonb("untrusted_meta_json").$type<T.DeskUntrustedMeta | null>(),
+    deliveryStatus: text("delivery_status", { enum: DELIV }).$type<T.DeskDeliveryStatus>().notNull(),
+    deliveryAttempts: integer("delivery_attempts").notNull().default(0),
+    deliveryError: text("delivery_error"),
+    deliveryPayloadJson: jsonb("delivery_payload_json").$type<DeskDeliveryPayload | null>(),
+    deliveryClaimedAt: ts("delivery_claimed_at"),
+    runId: text("run_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    check("external_messages_direction_chk", sql`${t.direction} in ('inbound', 'outbound', 'internal_note')`),
+    check(
+      "external_messages_sender_type_chk",
+      sql`${t.senderType} in ('contact', 'person', 'agent', 'system')`,
+    ),
+    check(
+      "external_messages_delivery_status_chk",
+      sql`${t.deliveryStatus} in ('received', 'pending', 'sending', 'sent', 'failed', 'ambiguous', 'revoked', 'internal')`,
+    ),
+    check(
+      "external_messages_internal_note_status_chk",
+      sql`${t.direction} <> 'internal_note' or ${t.deliveryStatus} = 'internal'`,
+    ),
+    foreignKey({
+      name: "external_messages_conversation_tenant_fk",
+      columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
+      foreignColumns: [
+        externalConversations.workspaceId,
+        externalConversations.id,
+        externalConversations.bridgeId,
+        externalConversations.destinationEpoch,
+      ],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "external_messages_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalBridges.workspaceId, externalBridges.id],
+    }).onDelete("cascade"),
+    uniqueIndex("external_messages_bridge_epoch_ext_id_uq")
+      .on(t.bridgeId, t.destinationEpoch, t.externalMessageId)
+      .where(sql`${t.externalMessageId} is not null`),
+    index("external_messages_conv_created_idx").on(t.conversationId, t.createdAt),
+    index("external_messages_delivery_pending_idx").on(t.deliveryStatus, t.deliveryClaimedAt),
+  ],
+);
