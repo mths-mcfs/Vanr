@@ -36,7 +36,32 @@ export interface CreateSkillBody {
 }
 
 const ImportedFiles = s.array(s.object({ path: s.string, text: s.string }));
-const Memories = s.field("memories", s.array(C.Memory));
+
+/** Rolling-upgrade wire decoder: legacy servers omit bitemporal fields (`validFrom`, `validUntil`, `supersededBy`, `confidence`). */
+const MemoryWire: s.Schema<T.Memory> = s.map(
+  C.Memory,
+  (memory): T.Memory => ({
+    ...memory,
+    validFrom: memory.validFrom ?? null,
+    validUntil: memory.validUntil ?? null,
+    supersededBy: memory.supersededBy ?? null,
+    confidence: memory.confidence ?? 1,
+  }),
+);
+
+/** Rolling-upgrade wire decoder: legacy servers omit `reason`, `conflictingMemoryId`, and `conflictingMemory`. */
+const MemoryReviewWire: s.Schema<T.MemoryReview> = s.map(
+  C.MemoryReview,
+  (review): T.MemoryReview => ({
+    ...review,
+    reason:
+      review.reason ?? (review.reasons.includes("contradiction") ? "contradiction" : "untrusted_source"),
+    conflictingMemoryId: review.conflictingMemoryId ?? null,
+    conflictingMemory: review.conflictingMemory ?? null,
+  }),
+);
+
+const Memories = s.field("memories", s.array(MemoryWire));
 
 export const agents = {
   listAgents: e("GET", "/api/v1/workspaces/:workspaceId/agents", s.field("agents", s.array(C.Agent))),
@@ -144,32 +169,49 @@ export const agents = {
 
   listAgentMemories: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId/memories", Memories).query<{
     about?: string;
+    asOf?: string;
+    recordedAt?: string;
+    activeOnly?: boolean;
   }>(),
-  getMemoryMine: e("GET", "/api/v1/workspaces/:workspaceId/memories/mine", Memories),
-  getMemoryWorkspace: e("GET", "/api/v1/workspaces/:workspaceId/memories/workspace", Memories),
-  createMemory: e("POST", "/api/v1/workspaces/:workspaceId/memories", C.Memory).body<{
+  getMemoryMine: e("GET", "/api/v1/workspaces/:workspaceId/memories/mine", Memories).query<{
+    asOf?: string;
+    recordedAt?: string;
+    activeOnly?: boolean;
+  }>(),
+  getMemoryWorkspace: e("GET", "/api/v1/workspaces/:workspaceId/memories/workspace", Memories).query<{
+    asOf?: string;
+    recordedAt?: string;
+    activeOnly?: boolean;
+  }>(),
+  createMemory: e("POST", "/api/v1/workspaces/:workspaceId/memories", MemoryWire).body<{
     scope: "person" | "workspace";
     path: string;
     text: string;
+    validFrom?: string | null;
+    validUntil?: string | null;
+    confidence?: number;
     reason?: string;
   }>(),
-  updateMemory: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", C.Memory).body<{
+  updateMemory: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", MemoryWire).body<{
     text?: string;
     path?: string;
+    validFrom?: string | null;
+    validUntil?: string | null;
+    confidence?: number;
     /** The version the edit is based on; a different current one fails with `memory.changed`. */
     expectedSha256?: string;
     reason?: string;
   }>(),
-  updateMemoryText: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", C.Memory).body<{
+  updateMemoryText: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", MemoryWire).body<{
     text: string;
   }>(),
-  setMemoryPinned: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", C.Memory).body<{
+  setMemoryPinned: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", MemoryWire).body<{
     pinned: boolean;
   }>(),
-  setMemoryArchived: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", C.Memory).body<{
+  setMemoryArchived: e("PATCH", "/api/v1/workspaces/:workspaceId/memories/:memoryId", MemoryWire).body<{
     archived: boolean;
   }>(),
-  revertMemory: e("POST", "/api/v1/workspaces/:workspaceId/memories/:memoryId/revert", C.Memory),
+  revertMemory: e("POST", "/api/v1/workspaces/:workspaceId/memories/:memoryId/revert", MemoryWire),
   listMemoryVersions: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/memories/:memoryId/versions",
@@ -178,22 +220,22 @@ export const agents = {
   restoreMemoryVersion: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/memories/:memoryId/versions/:versionId/restore",
-    C.Memory,
+    MemoryWire,
   ).body<{ reason?: string }>(),
   listMemoryReviews: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/memory-reviews",
-    s.field("reviews", s.array(C.MemoryReview)),
-  ).query<{ agentId?: string }>(),
+    s.field("reviews", s.array(MemoryReviewWire)),
+  ).query<{ agentId?: string; includeWorkspace?: boolean }>(),
   approveMemoryReview: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/memory-reviews/:memoryReviewId/approve",
-    C.MemoryReview,
-  ),
+    MemoryReviewWire,
+  ).body<{ resolution?: T.MemoryReviewResolution }>(),
   rejectMemoryReview: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/memory-reviews/:memoryReviewId/reject",
-    C.MemoryReview,
+    MemoryReviewWire,
   ).body<{ note?: string }>(),
 
   undoAction: e("POST", "/api/v1/workspaces/:workspaceId/actions/:actionId/undo", C.AgentAction),

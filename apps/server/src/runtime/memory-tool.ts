@@ -23,8 +23,10 @@ import {
   type Author,
   changeMemory,
   createMemory,
+  findConflictingMemory,
   itemAtPath,
   itemsUnder,
+  MemoryContradictionError,
   type MemoryRow,
   rememberedItem,
   type Store,
@@ -34,7 +36,7 @@ import { HttpError } from "../http";
 import { queueMemoryReview } from "../memory-reviews";
 import { channelNameOf } from "../messages";
 import { defineStored } from "./base-tools";
-import { createProposal, type ToolContext, ToolInputError } from "./tools";
+import { createProposal, recallCompactedHistory, type ToolContext, ToolInputError } from "./tools";
 
 const path = z.string().min(1).max(400);
 const input = z.discriminatedUnion("command", [
@@ -103,9 +105,11 @@ const pathOf = (row: { id: string; path: string | null }) => row.path ?? remembe
 type Entry = { id: string; path: string | null; bytes: number };
 
 async function findFile(ctx: ToolContext, store: Store, path: string): Promise<MemoryRow | undefined> {
+  const at = ctx.deps.now();
   const remembered = REMEMBERED.exec(path);
-  if (remembered?.[1] && store.scope === "agent") return rememberedItem(ctx.deps.db, store, remembered[1]);
-  return itemAtPath(ctx.deps.db, store, path);
+  if (remembered?.[1] && store.scope === "agent")
+    return rememberedItem(ctx.deps.db, store, remembered[1], at);
+  return itemAtPath(ctx.deps.db, store, path, at);
 }
 
 const size = (n: number) => (n < 1024 ? `${n}B` : `${(n / 1024).toFixed(1)}K`);
@@ -134,13 +138,14 @@ const bytesUnder = (rows: Entry[], dir: string) =>
 
 async function view(ctx: ToolContext, raw: string, range?: [number, number]): Promise<string> {
   const p = parse(raw);
+  const at = ctx.deps.now();
   const header = `Here're the files and directories up to 2 levels deep in ${raw}, excluding hidden items and node_modules:`;
   if (p.kind === "root") {
     const lines = [header];
     for (const scope of ["agent", "person", "workspace"] as const) {
       const store = storeFor(ctx, scope);
       if (!store) continue;
-      const rows = await storeEntries(ctx.deps.db, store);
+      const rows = await storeEntries(ctx.deps.db, store, at);
       lines.push(
         `${size(bytesUnder(rows, ""))}\t${virtualPath(scope, "")}/`,
         ...listing(scope, "", rows, 1).slice(0, 200),
@@ -162,7 +167,7 @@ async function view(ctx: ToolContext, raw: string, range?: [number, number]): Pr
       return `Here's the content of ${raw} with line numbers:\n${numberLines(file.text, range)}`;
     }
   }
-  const rows = await storeEntries(ctx.deps.db, store);
+  const rows = await storeEntries(ctx.deps.db, store, at);
   if (p.path !== "" && !rows.some((r) => isUnder(pathOf(r), p.path))) throw new ToolInputError(missing(raw));
   return [
     header,
@@ -198,33 +203,68 @@ async function write(
   if (store.scope === "workspace") throw new ToolInputError("Error: read only");
   if (utf8Bytes(args.text) > MEMORY_ITEM_MAX_BYTES)
     throw new ToolInputError(`Error: a memory file holds up to ${MEMORY_ITEM_MAX_BYTES} bytes`);
-  if (memoryWriteNeedsReview(ctx.risk)) {
+  const at = ctx.deps.now();
+  const targetChannelId = args.current?.channelId ?? null;
+  const conflictFound =
+    op === "create" || op === "update"
+      ? await findConflictingMemory(
+          ctx.deps.db,
+          {
+            workspaceId: ctx.workspaceId,
+            scope: store.scope,
+            agentId: store.scope === "agent" ? ctx.agent.id : null,
+            ownerUserId: store.scope === "person" ? store.userId : null,
+            channelId: targetChannelId,
+            text: args.text,
+            about: args.current?.about ?? null,
+            path: args.current ? args.current.path : args.path,
+            excludeId: args.current?.id ?? null,
+          },
+          at,
+        )
+      : null;
+  const queueWrite = async (conflict: { memory: MemoryRow; detail: string } | null): Promise<string> => {
     const sources = ctx.risk.reasons.filter((r) => r.flag === "A");
+    const reasons = [...sources, ...(conflict ? [{ flag: "contradiction", source: "contradiction" }] : [])];
     await queueMemoryReview(ctx.deps, {
       workspaceId: ctx.workspaceId,
       agentId: ctx.agent.id,
       runId: ctx.runId,
       scope: store.scope,
       ownerUserId: store.scope === "person" ? store.userId : null,
+      channelId: targetChannelId,
       op,
       memoryId: args.current?.id ?? null,
+      conflictingMemoryId: conflict?.memory.id ?? null,
       path: args.current ? args.current.path : args.path,
       newPath: args.newPath ?? null,
       text: args.text,
-      baseSha256: args.current ? contentSha256(args.current.text) : null,
-      reasons: sources,
+      baseSha256: args.current
+        ? contentSha256(args.current.text)
+        : conflict
+          ? contentSha256(conflict.memory.text)
+          : null,
+      conflictingBaseSha256: conflict ? contentSha256(conflict.memory.text) : null,
+      reason: conflict ? "contradiction" : "untrusted_source",
+      reasons,
       origin: await originOf(ctx),
       tool: "memory",
     });
+    if (conflict && sources.length === 0) {
+      return `Not saved yet: this contradicts an existing memory (${conflict.memory.id}: ${conflict.detail}), so this memory change waits for a person to review it. It is not active until resolved.`;
+    }
+    const extra = conflict ? ` and contradicts memory ${conflict.memory.id}` : "";
     return `Not saved yet: this run read content from outside (${sources
       .map((s) => s.source)
       .slice(0, 3)
       .join(
         "; ",
-      )}), so this memory change waits for a person to review it. It is not in your memory until approved; don't rely on it.`;
+      )})${extra}, so this memory change waits for a person to review it. It is not in your memory until approved; don't rely on it.`;
+  };
+  if (memoryWriteNeedsReview(ctx.risk) || conflictFound) {
+    return queueWrite(conflictFound);
   }
-  const at = ctx.deps.now();
-  const meta = { author: agentAuthor(ctx), reason: "memory tool" };
+  const meta = { author: agentAuthor(ctx), reason: "memory tool", now: ctx.deps.now };
   try {
     if (op === "create") {
       const row = await createMemory(
@@ -238,9 +278,10 @@ async function write(
           path: args.path,
           text: args.text,
           source: "memory_tool",
+          validFrom: at,
           origin: await originOf(ctx),
         },
-        meta,
+        { ...meta, checkContradiction: true },
       );
       // Undo by the receipt only in the agent's store: the receipt stays in the channel, and the name of a
       // person's file is not for everyone (they undo it by the versions, on their page).
@@ -263,9 +304,11 @@ async function write(
         // a rename in between (a remembered note has none: null) would make this change another file
         expectedPath: args.current.path,
         store,
+        checkContradiction: op === "update",
       });
     }
   } catch (err) {
+    if (err instanceof MemoryContradictionError) return queueWrite(err.conflict);
     if (err instanceof HttpError && err.code === "memory.exists")
       throw new ToolInputError(`Error: File ${args.newPath ?? args.path} already exists`);
     if (err instanceof HttpError) throw new ToolInputError(`Error: ${err.message}`);
@@ -345,7 +388,7 @@ async function runMemory(ctx: ToolContext, inp: Input): Promise<string> {
           `Error: delete remembered memories one at a time (${MEMORY_ROOT}/agent/remembered/<id>.md)`,
         );
       const file = await findFile(ctx, store, p.path);
-      const targets = file ? [file] : await itemsUnder(ctx.deps.db, store, p.path);
+      const targets = file ? [file] : await itemsUnder(ctx.deps.db, store, p.path, ctx.deps.now());
       if (targets.length === 0) throw new ToolInputError(`Error: The path ${inp.path} does not exist`);
       const out: string[] = [];
       for (const current of targets) {
@@ -432,6 +475,7 @@ export const proposeWorkspaceMemory = defineStored({
       ctx.deps.db,
       { scope: "workspace", workspaceId: ctx.workspaceId },
       p.path,
+      ctx.deps.now(),
     );
     return createProposal(ctx, {
       kind: "workspace_memory",
@@ -445,4 +489,4 @@ export const proposeWorkspaceMemory = defineStored({
   },
 });
 
-export const MEMORY_TOOLS = [memoryTool, proposeWorkspaceMemory] as const;
+export const MEMORY_TOOLS = [memoryTool, proposeWorkspaceMemory, recallCompactedHistory] as const;

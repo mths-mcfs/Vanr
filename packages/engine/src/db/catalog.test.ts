@@ -16,6 +16,7 @@ import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
+import memoryBitemporalAndArchives from "./fixtures/catalog-memory-bitemporal-and-archives.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
@@ -46,6 +47,7 @@ const additions: Partial<Catalog>[] = [
   secureRunnerP1,
   calendarAgents,
   mcpTokenScopes,
+  memoryBitemporalAndArchives,
 ];
 
 const sections = [
@@ -211,6 +213,115 @@ describe("the migrations", () => {
         )
       ).rows;
       expect(rows).toEqual([{ id: "mcpt_old", scopes: ["chat", "wiki", "issues"] }]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0016 preserves pre-existing memories and memory_reviews, enforces checked reasons, and allows legacy inserts", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = journal.entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        const text = await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text();
+        for (const statement of text.split("--> statement-breakpoint"))
+          if (statement.trim()) await pg.exec(statement);
+      };
+      const target = tags.find((t) => t.startsWith("0016_")) ?? "";
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w', 'W');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance)
+          values ('ag', 'w', 'Lia', 'lia', 'm', 'u1', '{}');
+        insert into memories (id, workspace_id, agent_id, scope, path, text)
+          values ('mem_old', 'w', 'ag', 'agent', 'notes/a.md', 'Legacy memory');
+        insert into memory_versions (id, workspace_id, memory_id, seq, op, text, path, archived, sha256, author_kind)
+          values ('mv_old', 'w', 'mem_old', 1, 'create', 'Legacy memory', 'notes/a.md', false, 'sha_old', 'person');
+        insert into memory_reviews (id, workspace_id, agent_id, scope, op, text, origin, tool)
+          values ('mrv_old', 'w', 'ag', 'agent', 'create', 'Legacy candidate', '{}', 'remember');
+      `);
+      await run(target);
+      const memRows = (
+        await pg.query<{
+          id: string;
+          valid_from: Date | null;
+          valid_until: Date | null;
+          superseded_by: string | null;
+          confidence: number;
+        }>("select id, valid_from, valid_until, superseded_by, confidence from memories where id = 'mem_old'")
+      ).rows;
+      expect(memRows).toEqual([
+        { id: "mem_old", valid_from: null, valid_until: null, superseded_by: null, confidence: 1 },
+      ]);
+      const verRows = (
+        await pg.query<{
+          id: string;
+          valid_from: Date | null;
+          valid_until: Date | null;
+        }>("select id, valid_from, valid_until from memory_versions where id = 'mv_old'")
+      ).rows;
+      expect(verRows).toEqual([{ id: "mv_old", valid_from: null, valid_until: null }]);
+      const revRows = (
+        await pg.query<{
+          id: string;
+          reason: string;
+          conflicting_memory_id: string | null;
+          conflicting_base_sha256: string | null;
+        }>(
+          "select id, reason, conflicting_memory_id, conflicting_base_sha256 from memory_reviews where id = 'mrv_old'",
+        )
+      ).rows;
+      expect(revRows).toEqual([
+        {
+          id: "mrv_old",
+          reason: "untrusted_source",
+          conflicting_memory_id: null,
+          conflicting_base_sha256: null,
+        },
+      ]);
+      // Old-binary insert omitting all 0016 columns succeeds cleanly during rolling upgrades.
+      await pg.exec(`
+        insert into memories (id, workspace_id, agent_id, scope, path, text)
+          values ('mem_rolling', 'w', 'ag', 'agent', 'notes/b.md', 'Old binary write');
+        insert into memory_versions (id, workspace_id, memory_id, seq, op, text, path, archived, sha256, author_kind)
+          values ('mv_rolling', 'w', 'mem_rolling', 1, 'create', 'Old binary write', 'notes/b.md', false, 'sha_roll', 'person');
+        insert into memory_reviews (id, workspace_id, agent_id, scope, op, text, origin, tool)
+          values ('mrv_rolling', 'w', 'ag', 'agent', 'create', 'Old binary review', '{}', 'remember');
+      `);
+      // Archived canceled-before-start empty window (valid_until = valid_from, archived = true) is allowed.
+      await pg.exec(`
+        insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+          values ('mem_canceled', 'w', 'ag', 'agent', 'Canceled future', true, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
+      `);
+      // Invalid reason fails the checked constraint.
+      let rejected = false;
+      try {
+        await pg.exec(`
+          insert into memory_reviews (id, workspace_id, agent_id, scope, op, text, origin, tool, reason)
+            values ('mrv_bad', 'w', 'ag', 'agent', 'create', 'Bad', '{}', 'remember', 'unknown_reason');
+        `);
+      } catch {
+        rejected = true;
+      }
+      expect(rejected).toBe(true);
+      // Inverted temporal window (valid_until < valid_from) and active empty window (archived = false, valid_until = valid_from) fail.
+      for (const badSql of [
+        `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+           values ('mem_bad_win', 'w', 'ag', 'agent', 'Bad window', false, '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z')`,
+        `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+           values ('mem_bad_arch_inv', 'w', 'ag', 'agent', 'Bad arch inv', true, '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z')`,
+        `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+           values ('mem_bad_empty', 'w', 'ag', 'agent', 'Bad active empty', false, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z')`,
+      ]) {
+        let windowRejected = false;
+        try {
+          await pg.exec(badSql);
+        } catch {
+          windowRejected = true;
+        }
+        expect(windowRejected).toBe(true);
+      }
     } finally {
       await pg.close();
     }

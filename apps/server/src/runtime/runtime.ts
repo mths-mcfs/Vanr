@@ -17,6 +17,7 @@ import { actionCredential, type CredentialRef } from "@vanr/engine/action-creden
 import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
+import { untrustedSources } from "@vanr/engine/memory";
 import { ADVISOR_MAX_TOKENS, advisorPairOk, utilityModel } from "@vanr/engine/models/catalog";
 import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
@@ -114,10 +115,14 @@ import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
 import {
+  type ArchivedToolScope,
+  archiveCompactedSpanWithRetry,
   type CompactionEntry,
+  type CompactResult,
   compactMessages,
   computeHistoryBudget,
   HISTORY_FETCH_LIMIT,
+  hasRequesterScopedBlocks,
 } from "./compaction";
 import { HarnessError, harnessNotice, remoteProvider, type ToolInvoker } from "./remote-harness";
 import {
@@ -388,6 +393,8 @@ interface Live {
   browser: boolean;
   /** Draft-first: the run talks to this person alone (their events; its answer becomes their draft). */
   draftFor: string | null;
+  /** Originating channel when delegated from another channel (null for direct channel runs). */
+  sourceChannelId?: string | null;
   /** The agent's assignment thread: the calls also reserve on its cap and go into the ledger as `assignment`. */
   assignment: { assignmentId: string; scope: BudgetScope | null } | null;
   /** The end's code (a failure), for the end-of-run notice. */
@@ -2326,6 +2333,66 @@ export class AgentRuntime implements RuntimePort {
         system,
         tools: specs,
       });
+      // Track tool access scopes and requester-scoped provenance observed across this run so subsequent
+      // private assistant text turns, tool calls, and pause frames inherit both live tool grants and
+      // requester-restricted archive audience even when compacted into a later span without the original tool_result.
+      const seenToolScopes = new Map<string, ArchivedToolScope>();
+      let seenRequesterScoped = false;
+      const addSeenToolScopes = (scopes: readonly ArchivedToolScope[]) => {
+        for (const s of scopes) {
+          seenToolScopes.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
+        }
+      };
+      const dedupeToolScopes = (scopes: readonly ArchivedToolScope[]): ArchivedToolScope[] => {
+        const seen = new Map<string, ArchivedToolScope>();
+        for (const s of scopes) seen.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
+        return [...seen.values()];
+      };
+      const mailAccountOf = (toolName: string, input: unknown): string | undefined => {
+        if (!toolName.startsWith("mail_") || typeof input !== "object" || input === null) return undefined;
+        const acc = (input as Record<string, unknown>).account;
+        return typeof acc === "string" && acc.trim() ? acc.trim() : undefined;
+      };
+      const archiveScope = (entries: readonly schema.ArchivedCompactionEntry[]) => {
+        const baseAudience = live.draftFor ?? (live.person.pinned ? live.person.id : null);
+        // If the compacted span contains requester-scoped blocks (search results, pruned requester-scoped
+        // previews, or recalled restricted archives), never persist it with a shared (null) audience:
+        // restrict recall to the triggering requester (or this run when no person triggered it).
+        const audienceUserId =
+          baseAudience ??
+          (hasRequesterScopedBlocks(entries)
+            ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
+            : null);
+        const runUntrustedSources = untrustedSources(live.risk);
+        const runUntrusted = live.risk.flags.has("A") || runUntrustedSources.length > 0;
+        return {
+          workspaceId: live.workspaceId,
+          channelId: live.channel.id,
+          threadId: live.threadId,
+          runId: live.runId,
+          audienceUserId,
+          sourceChannelId: live.sourceChannelId ?? null,
+          agentId: live.agent.id,
+          ...(runUntrusted ? { untrusted: true, untrustedSources: runUntrustedSources } : {}),
+        };
+      };
+      const persistCompactionArchive = (compacted: CompactResult) =>
+        archiveCompactedSpanWithRetry(
+          db,
+          archiveScope(compacted.archivedEntries),
+          compacted,
+          this.deps.now(),
+          {
+            signal: live.controller.signal,
+            onError: (err, attempt) =>
+              log.warn("runtime.compaction_archive_failed", {
+                runId: live.runId,
+                channelId: live.channel.id,
+                attempt,
+                err,
+              }),
+          },
+        );
       let historyEntries = await this.history(live);
       const initialCompacted = await compactMessages({
         entries: historyEntries,
@@ -2333,10 +2400,12 @@ export class AgentRuntime implements RuntimePort {
       });
       if (initialCompacted.compacted) {
         historyEntries = initialCompacted.entries;
+        await persistCompactionArchive(initialCompacted);
       }
       const toolCtx: ToolContext = {
         deps: this.deps,
         draftFor,
+        sourceChannelId: live.sourceChannelId ?? null,
         workspaceId: live.workspaceId,
         agent: live.agent,
         channel: live.channel,
@@ -2635,6 +2704,18 @@ export class AgentRuntime implements RuntimePort {
           turn,
         });
         if (call.name === "browser_close" && !out.isError) live.browser = false;
+        const callMailAccount = mailAccountOf(call.name, call.input);
+        addSeenToolScopes([
+          {
+            agentId: live.agent.id,
+            toolName: call.name,
+            ...(callMailAccount ? { mailAccount: callMailAccount } : {}),
+          },
+          ...(out.toolScopes ?? []),
+        ]);
+        if (out.requesterScoped || (out.searchResults?.length ?? 0) > 0) {
+          seenRequesterScoped = true;
+        }
         // tool: null closes the call (the line stops showing "running").
         this.emit(live, { type: "run.tool_call", toolUseId: call.id, tool: null, turn });
         return out;
@@ -2674,7 +2755,14 @@ export class AgentRuntime implements RuntimePort {
       for (let turn = 0; turn < maxTurns; turn++) {
         turnNow = turn;
         for (const m of live.inbox.splice(0)) {
-          historyEntries.push({ message: await this.asModelMessage(live, m), createdAt: m.createdAt });
+          const untrustedSource =
+            typeof m.meta.untrusted === "string" && m.meta.untrusted ? m.meta.untrusted : null;
+          historyEntries.push({
+            message: await this.asModelMessage(live, m),
+            createdAt: m.createdAt,
+            sourceMessageId: m.id,
+            ...(untrustedSource ? { untrusted: true, untrustedSources: [untrustedSource] } : {}),
+          });
         }
         const compacted = await compactMessages({
           entries: historyEntries,
@@ -2682,6 +2770,7 @@ export class AgentRuntime implements RuntimePort {
         });
         if (compacted.compacted) {
           historyEntries = compacted.entries;
+          await persistCompactionArchive(compacted);
         }
         const history = compacted.messages;
         this.emit(live, { type: "run.thinking", turn });
@@ -2788,11 +2877,24 @@ export class AgentRuntime implements RuntimePort {
 
         if (result.stop === "tool_use" && calls.length > 0) {
           if (text) this.emit(live, { type: "run.commentary", turn, text });
+          const callToolScopes: ArchivedToolScope[] = calls.flatMap((c) => {
+            if (c.type !== "tool_use") return [];
+            const toolName = c.toolset === COMPUTER_TOOL ? COMPUTER_TOOL : c.name;
+            const mailAccount = mailAccountOf(toolName, c.input);
+            return [{ agentId: live.agent.id, toolName, ...(mailAccount ? { mailAccount } : {}) }];
+          });
+          const assistantToolScopes = dedupeToolScopes([...seenToolScopes.values(), ...callToolScopes]);
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
+            agentId: live.agent.id,
+            ...(assistantToolScopes.length > 0 ? { toolScopes: assistantToolScopes } : {}),
+            ...(seenRequesterScoped ? { requesterScoped: true } : {}),
           });
           const outputs: ModelMessage["content"] = [];
+          const resultToolScopes: ArchivedToolScope[] = [];
+          const resultSourceMessageIds = new Set<string>();
+          const riskBeforeTools = live.risk.reasons.length;
           let first = true;
           let screenFailed = false;
           for (const call of calls) {
@@ -2818,7 +2920,26 @@ export class AgentRuntime implements RuntimePort {
             );
             if (screen && out.isError) screenFailed = true;
             first = false;
-            outputs.push({
+            const mailAccount = mailAccountOf(named.name, named.input);
+            const blockToolScopes = dedupeToolScopes([
+              { agentId: live.agent.id, toolName: named.name, ...(mailAccount ? { mailAccount } : {}) },
+              ...(out.toolScopes ?? []),
+            ]);
+            resultToolScopes.push(...blockToolScopes);
+            addSeenToolScopes(blockToolScopes);
+            if (out.requesterScoped || (out.searchResults?.length ?? 0) > 0) {
+              seenRequesterScoped = true;
+            }
+            const blockSourceIds = out.sourceMessageIds?.length ? [...new Set(out.sourceMessageIds)] : [];
+            for (const sid of blockSourceIds) resultSourceMessageIds.add(sid);
+            const toolResultBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
+              requesterScoped?: true;
+              agentId?: string;
+              toolName?: string;
+              mailAccount?: string;
+              toolScopes?: ArchivedToolScope[];
+              sourceMessageIds?: string[];
+            } = {
               type: "tool_result",
               toolUseId: call.id,
               content: out.content,
@@ -2827,21 +2948,49 @@ export class AgentRuntime implements RuntimePort {
               // The API refuses a toolset action's result that doesn't repeat the family.
               ...(call.toolset ? { toolset: call.toolset } : {}),
               ...(out.images?.length ? { images: out.images } : {}),
-            });
+              ...(out.requesterScoped ? { requesterScoped: true } : {}),
+              agentId: live.agent.id,
+              toolName: named.name,
+              ...(mailAccount ? { mailAccount } : {}),
+              toolScopes: blockToolScopes,
+              ...(blockSourceIds.length > 0 ? { sourceMessageIds: blockSourceIds } : {}),
+            };
+            outputs.push(toolResultBlock);
           }
+          const newToolUntrustedSources = [
+            ...new Set(
+              live.risk.reasons
+                .slice(riskBeforeTools)
+                .filter((r) => r.flag === "A")
+                .map((r) => r.source),
+            ),
+          ];
+          const dedupedResultScopes = dedupeToolScopes(resultToolScopes);
+          const uniqueResultSourceIds = [...resultSourceMessageIds];
           historyEntries.push({
             message: { role: "user", content: outputs },
             createdAt: this.deps.now(),
+            agentId: live.agent.id,
+            ...(dedupedResultScopes.length > 0 ? { toolScopes: dedupedResultScopes } : {}),
+            ...(seenRequesterScoped ? { requesterScoped: true } : {}),
+            ...(uniqueResultSourceIds.length > 0 ? { sourceMessageIds: uniqueResultSourceIds } : {}),
+            ...(newToolUntrustedSources.length > 0
+              ? { untrusted: true, untrustedSources: newToolUntrustedSources }
+              : {}),
           });
           continue;
         }
 
         // The API paused in the middle of its own tool search: hand the turn back as it came and go on.
         if (result.stop === "pause") {
+          const pauseScopes = [...seenToolScopes.values()];
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
             incompleteTurn: true,
+            agentId: live.agent.id,
+            ...(pauseScopes.length > 0 ? { toolScopes: pauseScopes } : {}),
+            ...(seenRequesterScoped ? { requesterScoped: true } : {}),
           });
           continue;
         }
@@ -2852,7 +3001,7 @@ export class AgentRuntime implements RuntimePort {
           // already answered; the run's end only decides where the new messages go.
           const fresh = new Set(live.inbox.map((m) => m.id));
           const answered = live.handles.filter((id) => !fresh.has(id));
-          if (text) await post(text);
+          const postedMsg = text ? await post(text) : null;
           // Only what this text answered leaves: a message steered in during the post stays to be answered.
           const done = new Set(answered);
           live.handles = live.handles.filter((id) => !done.has(id));
@@ -2864,9 +3013,17 @@ export class AgentRuntime implements RuntimePort {
             wholeRun: false,
             phase: "done",
           });
+          const privateScopes = [...seenToolScopes.values()];
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
+            ...(postedMsg
+              ? { sourceMessageId: postedMsg.id }
+              : {
+                  agentId: live.agent.id,
+                  ...(privateScopes.length > 0 ? { toolScopes: privateScopes } : {}),
+                  ...(seenRequesterScoped ? { requesterScoped: true } : {}),
+                }),
           });
           // An answer on the last allowed turn finishes the run; what came in during it is the next run's.
           if (turn + 1 >= maxTurns) {
@@ -3178,17 +3335,24 @@ export class AgentRuntime implements RuntimePort {
     for (const r of rows) {
       if (untaken.has(r.id)) continue;
       this.noteUntrusted(live, r);
+      const untrustedSource =
+        typeof r.meta.untrusted === "string" && r.meta.untrusted ? r.meta.untrusted : null;
+      const untrustedMeta = untrustedSource ? { untrusted: true, untrustedSources: [untrustedSource] } : {};
       if (ownSpeech(live, r)) {
         if (out.length === 0) continue; // the first turn has to be the asker's
         // A retracted post was taken back: the agent doesn't read it again either.
         out.push({
           message: { role: "assistant", content: [{ type: "text", text: shownBody(r) || "(no text)" }] },
           createdAt: r.createdAt,
+          sourceMessageId: r.id,
+          ...untrustedMeta,
         });
       } else
         out.push({
           message: { role: "user", content: [{ type: "text", text: speakerText(names, r, shownBody(r)) }] },
           createdAt: r.createdAt,
+          sourceMessageId: r.id,
+          ...untrustedMeta,
         });
     }
     return out;

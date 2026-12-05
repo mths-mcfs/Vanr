@@ -15,10 +15,12 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import {
   type Author,
+  activeAtSql,
   changeMemory,
   createMemory,
   type MemoryRow,
   type MemoryVersionRow,
+  memoriesAt,
   memoryVersionsOf,
   restoreMemory,
   storeWhere,
@@ -113,6 +115,21 @@ function storePath(raw: string): string {
 }
 
 const reason = z.string().trim().max(MEMORY_REASON_MAX).optional();
+const isoTime = z.string().datetime({ offset: true });
+const bitemporalQuery = z.object({
+  asOf: isoTime.optional(),
+  recordedAt: isoTime.optional(),
+  activeOnly: z.enum(["true", "false"]).optional(),
+});
+
+function parseTemporalWindow(validFrom?: string | null, validUntil?: string | null) {
+  const from = validFrom ? new Date(validFrom) : validFrom === null ? null : undefined;
+  const until = validUntil ? new Date(validUntil) : validUntil === null ? null : undefined;
+  if (from && until && until.getTime() <= from.getTime()) {
+    throw badRequest("validUntil must be after validFrom", { field: "validUntil" });
+  }
+  return { validFrom: from, validUntil: until };
+}
 
 function toVersion(v: MemoryVersionRow): MemoryVersion {
   return {
@@ -129,6 +146,8 @@ function toVersion(v: MemoryVersionRow): MemoryVersion {
     reason: v.reason,
     approvedByUserId: v.approvedByUserId,
     restoredFromSeq: v.restoredFromSeq,
+    validFrom: v.validFrom?.toISOString() ?? null,
+    validUntil: v.validUntil?.toISOString() ?? null,
     createdAt: v.createdAt.toISOString(),
   };
 }
@@ -151,21 +170,28 @@ export function registerMemories(app: Hono<AppEnv>) {
   // The agent's store (the person's and the workspace's have their own routes).
   app.get(`${WORKSPACE}/agents/:agentId/memories`, async (c) => {
     const me = requireMember(c);
-    const { db } = c.get("deps");
+    const deps = c.get("deps");
+    const { db } = deps;
     const agent = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
-    const about = readQuery(c, z.object({ about: z.string().max(200).optional() })).about || undefined;
-    const rows = await db
-      .select()
-      .from(memories)
-      .where(
-        and(
-          eq(memories.agentId, agent.id),
-          eq(memories.scope, "agent"),
-          visibleTo(me),
-          about ? eq(memories.about, about) : undefined,
-        ),
-      )
-      .orderBy(desc(memories.pinned), desc(memories.updatedAt));
+    const q = readQuery(c, bitemporalQuery.extend({ about: z.string().max(200).optional() }));
+    const about = q.about || undefined;
+    const base = and(
+      eq(memories.agentId, agent.id),
+      eq(memories.scope, "agent"),
+      visibleTo(me),
+      about ? eq(memories.about, about) : undefined,
+    );
+    const rows =
+      q.asOf || q.recordedAt
+        ? await memoriesAt(db, base as NonNullable<typeof base>, {
+            asOf: q.asOf ? new Date(q.asOf) : undefined,
+            recordedAt: q.recordedAt ? new Date(q.recordedAt) : undefined,
+          })
+        : await db
+            .select()
+            .from(memories)
+            .where(q.activeOnly === "true" ? and(base, activeAtSql(deps.now())) : base)
+            .orderBy(desc(memories.pinned), desc(memories.updatedAt));
     // The origins depend on who asks: no shared cache keeps one person's answer for another.
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
@@ -173,13 +199,23 @@ export function registerMemories(app: Hono<AppEnv>) {
   // The person's store: what the agents kept about them. Only they see it.
   app.get(`${WORKSPACE}/memories/mine`, async (c) => {
     const me = requireMember(c);
-    const { db } = c.get("deps");
-    const rows = await db
-      .select()
-      .from(memories)
-      .where(storeWhere({ scope: "person", workspaceId: me.workspaceId, userId: me.userId }))
-      .orderBy(desc(memories.updatedAt))
-      .limit(STORE_LIST_LIMIT);
+    const deps = c.get("deps");
+    const { db } = deps;
+    const q = readQuery(c, bitemporalQuery);
+    const base = storeWhere({ scope: "person", workspaceId: me.workspaceId, userId: me.userId });
+    const rows =
+      q.asOf || q.recordedAt
+        ? await memoriesAt(db, base, {
+            asOf: q.asOf ? new Date(q.asOf) : undefined,
+            recordedAt: q.recordedAt ? new Date(q.recordedAt) : undefined,
+            limit: STORE_LIST_LIMIT,
+          })
+        : await db
+            .select()
+            .from(memories)
+            .where(q.activeOnly === "true" ? and(base, activeAtSql(deps.now())) : base)
+            .orderBy(desc(memories.updatedAt))
+            .limit(STORE_LIST_LIMIT);
     // One person's store: no browser or proxy keeps a copy for whoever signs in next.
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
@@ -187,13 +223,23 @@ export function registerMemories(app: Hono<AppEnv>) {
   // The workspace's store: every member reads it (the agents too); only who manages agents writes.
   app.get(`${WORKSPACE}/memories/workspace`, async (c) => {
     const me = requireMember(c);
-    const { db } = c.get("deps");
-    const rows = await db
-      .select()
-      .from(memories)
-      .where(storeWhere({ scope: "workspace", workspaceId: me.workspaceId }))
-      .orderBy(memories.path)
-      .limit(STORE_LIST_LIMIT);
+    const deps = c.get("deps");
+    const { db } = deps;
+    const q = readQuery(c, bitemporalQuery);
+    const base = storeWhere({ scope: "workspace", workspaceId: me.workspaceId });
+    const rows =
+      q.asOf || q.recordedAt
+        ? await memoriesAt(db, base, {
+            asOf: q.asOf ? new Date(q.asOf) : undefined,
+            recordedAt: q.recordedAt ? new Date(q.recordedAt) : undefined,
+            limit: STORE_LIST_LIMIT,
+          })
+        : await db
+            .select()
+            .from(memories)
+            .where(q.activeOnly === "true" ? and(base, activeAtSql(deps.now())) : base)
+            .orderBy(memories.path)
+            .limit(STORE_LIST_LIMIT);
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
 
@@ -208,11 +254,15 @@ export function registerMemories(app: Hono<AppEnv>) {
           path: z.string().trim().min(1).max(MEMORY_PATH_MAX),
           // Characters never outnumber UTF-8 bytes: a longer text is too big before counting its bytes.
           text: z.string().min(1).max(MEMORY_ITEM_MAX_BYTES),
+          validFrom: isoTime.nullable().optional(),
+          validUntil: isoTime.nullable().optional(),
+          confidence: z.number().min(0).max(1).optional(),
           reason,
         })
         .strict(),
     );
     if (input.scope === "workspace" && !can(me.role, "manage_agents")) throw forbidden();
+    const temporal = parseTemporalWindow(input.validFrom, input.validUntil);
     const at = deps.now();
     const row = await createMemory(
       deps.db,
@@ -226,6 +276,9 @@ export function registerMemories(app: Hono<AppEnv>) {
         text: input.text,
         source: "person",
         verified: true,
+        ...(temporal.validFrom !== undefined ? { validFrom: temporal.validFrom } : {}),
+        ...(temporal.validUntil !== undefined ? { validUntil: temporal.validUntil } : {}),
+        ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
         origin: {
           by: { type: "person", id: me.userId },
           name: me.handle || null,
@@ -238,7 +291,7 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(await viewMemory(deps.db, me, row), 201);
   });
 
-  // One PATCH changes the text (with the hash precondition), the path, the pin or the archive.
+  // One PATCH changes the text (with the hash precondition), the path, the pin, validity or the archive.
   app.patch(`${WORKSPACE}/memories/:memoryId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -255,6 +308,9 @@ export function registerMemories(app: Hono<AppEnv>) {
           path: z.string().trim().min(1).max(MEMORY_PATH_MAX).optional(),
           pinned: z.boolean().optional(),
           archived: z.boolean().optional(),
+          validFrom: isoTime.nullable().optional(),
+          validUntil: isoTime.nullable().optional(),
+          confidence: z.number().min(0).max(1).optional(),
           expectedSha256: z
             .string()
             .regex(/^[0-9a-f]{64}$/)
@@ -267,6 +323,9 @@ export function registerMemories(app: Hono<AppEnv>) {
           "Nothing to change",
         ),
     );
+    // Validate explicit request bounds upfront; `changeMemory` re-validates against the locked row AFTER
+    // clearing expired `validUntil` on `archived: false` or applying `archiveValidityPatch` on `archived: true`.
+    const temporal = parseTemporalWindow(input.validFrom, input.validUntil);
     const textChanged = input.text !== undefined && input.text !== row.text;
     const op =
       input.archived === true
@@ -287,6 +346,9 @@ export function registerMemories(app: Hono<AppEnv>) {
         ...(input.path !== undefined ? { path: storePath(input.path) } : {}),
         ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
         ...(input.archived !== undefined ? { archived: input.archived } : {}),
+        ...(input.validFrom !== undefined ? { validFrom: temporal.validFrom } : {}),
+        ...(input.validUntil !== undefined ? { validUntil: temporal.validUntil } : {}),
+        ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
       },
       { op, author: person(me), reason: input.reason ?? "", expectedSha256: input.expectedSha256 },
     );
@@ -343,17 +405,33 @@ export function registerMemories(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/memory-reviews`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
-    const agentId = readQuery(c, z.object({ agentId: z.string().max(64).optional() })).agentId || undefined;
+    const q = readQuery(
+      c,
+      z.object({
+        agentId: z.string().max(64).optional(),
+        includeWorkspace: z.enum(["true", "false", "1", "0"]).optional(),
+      }),
+    );
+    const agentId = q.agentId || undefined;
+    const includeWorkspace = q.includeWorkspace === "true" || q.includeWorkspace === "1";
     // The origins depend on who asks: no shared cache keeps one person's answer for another.
-    return c.json({ reviews: await viewMemoryReviews(db, me, await reviewsFor(db, me, agentId)) }, 200, {
-      "cache-control": "no-store",
-    });
+    return c.json(
+      {
+        reviews: await viewMemoryReviews(db, me, await reviewsFor(db, me, agentId, { includeWorkspace })),
+      },
+      200,
+      { "cache-control": "no-store" },
+    );
   });
 
   app.post(`${WORKSPACE}/memory-reviews/:memoryReviewId/approve`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await approveReview(deps, me, param(c, "memoryReviewId"));
+    const input = await readJson(
+      c,
+      z.object({ resolution: z.enum(["supersede", "keep_both"]).optional() }).strict(),
+    );
+    const row = await approveReview(deps, me, param(c, "memoryReviewId"), input.resolution);
     return c.json(await viewMemoryReview(deps.db, me, row), 200, { "cache-control": "no-store" });
   });
 

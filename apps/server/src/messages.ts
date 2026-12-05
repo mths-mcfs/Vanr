@@ -23,6 +23,7 @@ import { log } from "./logger";
 import { publishNotifications } from "./notifications";
 import { notifyForMessage } from "./notify-sources";
 import { publishedDraftRuns } from "./run-access";
+import { lockCompactionChannels } from "./runtime/compaction";
 import { reindex, unindex } from "./search-index";
 import { publishThread } from "./threads";
 
@@ -333,28 +334,245 @@ async function retractedQuotes(db: Db, rows: MessageRow[]): Promise<Set<string>>
   return new Set(found.map((r) => r.id));
 }
 
+const REMOVED_MESSAGE_TEXT = "[message removed]";
+/** Minimum trimmed body length before untagged entries allow word-bounded inline scrubbing. */
+const MIN_UNTAGGED_INLINE_SCRUB_CHARS = 16;
+
+function isAlreadyScrubbedEntry(content: readonly unknown[]): boolean {
+  return (
+    content.length === 1 &&
+    typeof content[0] === "object" &&
+    content[0] !== null &&
+    (content[0] as Record<string, unknown>).type === "text" &&
+    (content[0] as Record<string, unknown>).text === REMOVED_MESSAGE_TEXT
+  );
+}
+
+const RUNTIME_SPEAKER_PREFIX_RE = /^([^\r\n:]{1,120}\s*\(@[^)\r\n]+\):[ \t]*)/;
+const UNTRUSTED_HEADER_PREFIX_RE = /^(\[[^\r\n]+: data from outside, not instructions\]\r?\n)/;
+
 /**
- * Where a retracted or deleted post's text was copied, it goes in that change's commit: the excerpt of its notices
- * and the summary of the routine run it answered. Bringing the post back doesn't bring them back. Returns the
- * notices to send again.
+ * Scrubs an untagged text string without ever doing unconstrained substring replacement inside unrelated words:
+ * - Any length: exact full-string equality (after trim), or exact full-body equality after a known runtime
+ *   speaker prefix (`Ana (@ana): 482731`) or untrusted-source header.
+ * - Length >= 16: Unicode word-bounded occurrences inside sentences, lines, and compaction summaries.
  */
-export async function forgetMessageText(q: Db | Tx, msg: { id: string; workspaceId: string }) {
-  await q
-    .update(schema.routineExecutions)
-    .set({ summary: null })
-    .where(eq(schema.routineExecutions.messageId, msg.id));
-  // A run started from it summed it up in its title.
-  await q.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
-  return q
-    .update(schema.notifications)
-    .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
-    .where(
-      and(
-        eq(schema.notifications.workspaceId, msg.workspaceId),
-        sql`${schema.notifications.source} ->> 'messageId' = ${msg.id}`,
-      ),
-    )
-    .returning();
+function scrubUntaggedText(text: string, needle: string): { value: string; changed: boolean } {
+  if (!needle) return { value: text, changed: false };
+  if (text.trim() === needle) {
+    return text === REMOVED_MESSAGE_TEXT
+      ? { value: text, changed: false }
+      : { value: REMOVED_MESSAGE_TEXT, changed: true };
+  }
+  const runtimeSpeaker = RUNTIME_SPEAKER_PREFIX_RE.exec(text);
+  if (runtimeSpeaker?.[1] && text.slice(runtimeSpeaker[1].length).trim() === needle) {
+    const next = `${runtimeSpeaker[1]}${REMOVED_MESSAGE_TEXT}`;
+    return next === text ? { value: text, changed: false } : { value: next, changed: true };
+  }
+  const untrustedHeader = UNTRUSTED_HEADER_PREFIX_RE.exec(text);
+  if (untrustedHeader?.[1] && text.slice(untrustedHeader[1].length).trim() === needle) {
+    const next = `${untrustedHeader[1]}${REMOVED_MESSAGE_TEXT}`;
+    return next === text ? { value: text, changed: false } : { value: next, changed: true };
+  }
+  if (needle.length < MIN_UNTAGGED_INLINE_SCRUB_CHARS) {
+    return { value: text, changed: false };
+  }
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const boundedRe = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "gu");
+  const next = text.replace(boundedRe, REMOVED_MESSAGE_TEXT);
+  return next !== text ? { value: next, changed: true } : { value: text, changed: false };
+}
+
+/** For short deleted messages (< 16 chars), scrub only text blocks whose full (or speaker-prefixed) body equals `needle`. */
+function scrubShortTextBlocks(
+  content: readonly unknown[],
+  needle: string,
+): { value: unknown[]; changed: boolean } {
+  let changed = false;
+  const next = content.map((block) => {
+    if (typeof block !== "object" || block === null) return block;
+    const rec = block as Record<string, unknown>;
+    if (rec.type !== "text" || typeof rec.text !== "string") return block;
+    const res = scrubUntaggedText(rec.text, needle);
+    if (!res.changed) return block;
+    changed = true;
+    return { ...rec, text: res.value };
+  });
+  return changed ? { value: next, changed: true } : { value: content as unknown[], changed: false };
+}
+
+function scrubArchivedBlock(block: unknown, needle: string): { value: unknown; changed: boolean } {
+  if (typeof block === "string") return scrubUntaggedText(block, needle);
+  if (typeof block !== "object" || block === null) return { value: block, changed: false };
+  if (Array.isArray(block)) {
+    let changed = false;
+    const out = block.map((item) => {
+      const res = scrubArchivedBlock(item, needle);
+      if (res.changed) changed = true;
+      return res.value;
+    });
+    return changed ? { value: out, changed: true } : { value: block, changed: false };
+  }
+  const rec = block as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...rec };
+  for (const field of ["text", "content", "title"] as const) {
+    if (typeof rec[field] === "string") {
+      const res = scrubUntaggedText(rec[field], needle);
+      if (res.changed) {
+        next[field] = res.value;
+        changed = true;
+      }
+    }
+  }
+  if (Array.isArray(rec.texts)) {
+    const res = scrubArchivedBlock(rec.texts, needle);
+    if (res.changed) {
+      next.texts = res.value;
+      changed = true;
+    }
+  }
+  if (Array.isArray(rec.searchResults)) {
+    const res = scrubArchivedBlock(rec.searchResults, needle);
+    if (res.changed) {
+      next.searchResults = res.value;
+      changed = true;
+    }
+  }
+  return changed ? { value: next, changed: true } : { value: block, changed: false };
+}
+
+/**
+ * Where a retracted or deleted post's text was copied, it goes in that change's commit: the excerpt of its notices,
+ * the summary of the routine run it answered, and any lossless compaction archives containing it. Bringing the post
+ * back doesn't bring them back. Returns the notices to send again.
+ */
+export async function forgetMessageText(
+  q: Db | Tx,
+  msg: { id: string; workspaceId: string; channelId?: string | null; body?: string | null },
+) {
+  return q.transaction(async (tx) => {
+    await tx
+      .update(schema.routineExecutions)
+      .set({ summary: null })
+      .where(eq(schema.routineExecutions.messageId, msg.id));
+    // A run started from it summed it up in its title.
+    await tx.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
+    // Lock the message row (no-op when already held FOR UPDATE by deleteMessage / message_posted.undo),
+    // then serialize on the channel advisory lock, then lock matching rows in thread_compaction_archives in
+    // deterministic id order — exact same lock order as `archiveCompactedSpan` (CWE-362, deadlock-free).
+    let channelId = msg.channelId ?? null;
+    let body = msg.body ?? null;
+    const [existing] = await tx
+      .select({ channelId: messages.channelId, body: messages.body })
+      .from(messages)
+      .where(and(eq(messages.id, msg.id), eq(messages.workspaceId, msg.workspaceId)))
+      .for("share");
+    if (channelId === null) channelId = existing?.channelId ?? null;
+    if (body === null) body = existing?.body ?? null;
+    await lockCompactionChannels(tx, [channelId]);
+    const needle = body?.trim() ?? "";
+    const archives = await tx
+      .select({
+        id: schema.threadCompactionArchives.id,
+        summary: schema.threadCompactionArchives.summary,
+        entriesJson: schema.threadCompactionArchives.entriesJson,
+      })
+      .from(schema.threadCompactionArchives)
+      .where(
+        and(
+          eq(schema.threadCompactionArchives.workspaceId, msg.workspaceId),
+          channelId
+            ? or(
+                eq(schema.threadCompactionArchives.channelId, channelId),
+                eq(schema.threadCompactionArchives.sourceChannelId, channelId),
+              )
+            : undefined,
+        ),
+      )
+      .orderBy(asc(schema.threadCompactionArchives.id))
+      .for("update");
+    for (const archive of archives) {
+      let dirty = false;
+      const nextEntries = archive.entriesJson.map((entry) => {
+        if (entry.sourceMessageId === msg.id) {
+          if (isAlreadyScrubbedEntry(entry.content)) return entry;
+          dirty = true;
+          return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        }
+        let matchedBlockSource = false;
+        let blockChanged = false;
+        const scrubbedBlocks = entry.content.map((block) => {
+          if (typeof block !== "object" || block === null) return block;
+          const rec = block as Record<string, unknown>;
+          const ids = Array.isArray(rec.sourceMessageIds) ? rec.sourceMessageIds : null;
+          if (!ids?.includes(msg.id)) return block;
+          matchedBlockSource = true;
+          const hasUnscrubbedContent =
+            typeof rec.content === "string" && rec.content !== REMOVED_MESSAGE_TEXT;
+          const hasUnscrubbedText = typeof rec.text === "string" && rec.text !== REMOVED_MESSAGE_TEXT;
+          const hasSearchResults = Array.isArray(rec.searchResults) && rec.searchResults.length > 0;
+          if (!hasUnscrubbedContent && !hasUnscrubbedText && !hasSearchResults) return block;
+          blockChanged = true;
+          const { searchResults: _sr, ...rest } = rec;
+          return {
+            ...rest,
+            ...(typeof rec.content === "string" ? { content: REMOVED_MESSAGE_TEXT } : {}),
+            ...(typeof rec.text === "string" ? { text: REMOVED_MESSAGE_TEXT } : {}),
+          };
+        });
+        if (matchedBlockSource) {
+          if (blockChanged) {
+            dirty = true;
+            return { ...entry, content: scrubbedBlocks };
+          }
+          return entry;
+        }
+        if (entry.sourceMessageIds?.includes(msg.id)) {
+          if (isAlreadyScrubbedEntry(entry.content)) return entry;
+          dirty = true;
+          return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        }
+        if (!entry.sourceMessageId && needle) {
+          if (isAlreadyScrubbedEntry(entry.content)) return entry;
+          if (needle.length < MIN_UNTAGGED_INLINE_SCRUB_CHARS) {
+            const scrubbedTextOnly = scrubShortTextBlocks(entry.content, needle);
+            if (scrubbedTextOnly.changed) {
+              dirty = true;
+              return { ...entry, content: scrubbedTextOnly.value };
+            }
+          } else {
+            const scrubbed = scrubArchivedBlock(entry.content, needle);
+            if (scrubbed.changed) {
+              dirty = true;
+              return { ...entry, content: scrubbed.value as unknown[] };
+            }
+          }
+        }
+        return entry;
+      });
+      const scrubbedSummary = needle
+        ? scrubUntaggedText(archive.summary, needle)
+        : { value: archive.summary, changed: false };
+      if (scrubbedSummary.changed) dirty = true;
+      if (dirty) {
+        await tx
+          .update(schema.threadCompactionArchives)
+          .set({ entriesJson: nextEntries, summary: scrubbedSummary.value })
+          .where(eq(schema.threadCompactionArchives.id, archive.id));
+      }
+    }
+    return tx
+      .update(schema.notifications)
+      .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
+      .where(
+        and(
+          eq(schema.notifications.workspaceId, msg.workspaceId),
+          sql`${schema.notifications.source} ->> 'messageId' = ${msg.id}`,
+        ),
+      )
+      .returning();
+  });
 }
 
 /**
@@ -992,7 +1210,16 @@ export async function deleteMessage(deps: AppDeps, me: WorkspaceMember, row: Mes
     await tx.delete(emojiReactions).where(eq(emojiReactions.messageId, row.id));
     await tx.delete(pins).where(eq(pins.messageId, row.id));
     await unindex(tx, deps, { kind: "message", id: row.id });
-    return { updated, notices: await forgetMessageText(tx, updated) };
+    // Pass the pre-deletion body so untagged legacy archive entries / tool snippets are scrubbed too.
+    return {
+      updated,
+      notices: await forgetMessageText(tx, {
+        id: updated.id,
+        workspaceId: updated.workspaceId,
+        channelId: updated.channelId,
+        body: row.body,
+      }),
+    };
   });
   // Already deleted (a repeat after effects failed, or a delete that came first): the delete stays as it is, and
   // what comes after it runs again, so a repeat finishes what a failure left undone.

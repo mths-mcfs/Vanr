@@ -658,7 +658,7 @@ describe("the product's own calls", () => {
       const { runtime } = server;
       const [row] = await db.select().from(agents).where(eq(agents.id, agent.id));
       if (!row) throw new Error("no agent");
-      for (const text of ["Opens at 8.", "opens at 8."])
+      for (const text of ["Opens at 8 on weekdays.", "Closes at 18 on weekdays."])
         await createMemory(
           db,
           new Date(),

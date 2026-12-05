@@ -853,6 +853,78 @@
     gap: var(--vr-space-1);
   }
 
+  .memory-reviews {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .memory-reviews__head {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+  }
+
+  .memory-reviews__title {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    font-weight: var(--vr-weight-strong);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .memory-review-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .memory-review__card {
+    border-inline-start: 3px solid var(--vr-decision);
+  }
+
+  .memory-review__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1) var(--vr-space-2);
+    margin-block-end: var(--vr-space-2);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .memory-review__compare {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--vr-space-2);
+  }
+
+  .memory-review__side {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    padding: var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+  }
+
+  .memory-review__label {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    font-weight: var(--vr-weight-medium);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .memory-review__text {
+    margin: 0;
+    color: var(--vr-fg);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .runner-command {
     margin: 0;
     padding: var(--vr-space-3);
@@ -902,7 +974,8 @@
     }
 
     .lab-row,
-    .lab-sides {
+    .lab-sides,
+    .memory-review__compare {
       grid-template-columns: minmax(0, 1fr);
     }
   }

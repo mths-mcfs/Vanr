@@ -106,3 +106,261 @@ export function numberLines(text: string, range?: readonly [number, number]): st
   for (let i = start; i <= end; i++) out.push(`${String(i).padStart(6, " ")}\t${lines[i - 1] ?? ""}`);
   return out.join("\n");
 }
+
+/** Normalized text for deterministic duplicate detection and contradiction comparison. */
+export function normalizeMemoryText(text: string): string {
+  return text
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/[\s.!?]+$/g, "")
+    .trim()
+    .toLocaleLowerCase();
+}
+
+/** Normalized subject (`about` or path stem) for matching memories on the same topic. */
+export function normalizeMemorySubject(subject: string | null | undefined): string | null {
+  if (!subject) return null;
+  const cleaned = subject
+    .normalize("NFKC")
+    .trim()
+    .replace(/^[@#]+/, "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase();
+  return cleaned || null;
+}
+
+const NEGATION_PATTERN =
+  /(?<![\p{L}\p{N}_])(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|avoid|disabled|disallowed|forbidden|off|false|não|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem)(?![\p{L}\p{N}_])/iu;
+
+const AFFIRMATION_OPPOSITE_PATTERN =
+  /(?<![\p{L}\p{N}_])(?:always|enabled|allowed|on|true|sempre|ativad[oa]|habilitad[oa]|permitid[oa])(?![\p{L}\p{N}_])/iu;
+
+const NEGATION_STRIP =
+  /(?<![\p{L}\p{N}_])(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|always|avoid|não|nao|nunca|jamais|sempre|evitar|evite)(?![\p{L}\p{N}_])/giu;
+
+const STOP_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "to",
+  "of",
+  "in",
+  "on",
+  "at",
+  "for",
+  "by",
+  "with",
+  "from",
+  "that",
+  "this",
+  "it",
+  "as",
+  "and",
+  "or",
+  "do",
+  "does",
+  "did",
+  "o",
+  "os",
+  "as",
+  "um",
+  "uma",
+  "de",
+  "do",
+  "da",
+  "dos",
+  "das",
+  "em",
+  "no",
+  "na",
+  "nos",
+  "nas",
+  "para",
+  "por",
+  "com",
+  "que",
+  "é",
+  "são",
+  "e",
+  "ou",
+]);
+
+/**
+ * Extracts `<key/predicate>` + `<value>` from single-valued declarative statements (e.g. "Office opens at 9",
+ * "Billing currency is USD", "Moeda de cobrança é real", "Language: English"). Uses Unicode letter/digit
+ * boundaries instead of ASCII `\b` so accented Portuguese separators like `é` and `às` match reliably.
+ * Multi-valued verbs (`uses`, `supports`, `runs on`) are excluded so compatible facts never trigger conflicts.
+ */
+const PREDICATE_VALUE_RE =
+  /^(.+?)\s*(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens\s+at|closes\s+at|prefers?|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|era|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|mora\s+em|trabalha\s+em|fica\s+em|custa|definid[oa]\s+como)(?![\p{L}\p{N}_]))\s+(.+)$/iu;
+
+const EXCLUSIVITY_OR_REPLACEMENT_RE =
+  /(?<![\p{L}\p{N}_])(?:only|just|solely|exclusively|instead\s+of|rather\s+than|no\s+longer|replaced|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|apenas|somente|exclusivamente|em\s+vez\s+de|ao\s+inv[eé]s\s+de|n[aã]o\s+mais|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu)(?![\p{L}\p{N}_])/iu;
+
+const REPLACEMENT_MARKER_RE =
+  /(?<![\p{L}\p{N}_])(?:instead\s+of|rather\s+than|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|replaced\s+.+?\s+with|no\s+longer\s+\p{L}+|now\s+(?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em\s+vez\s+de|ao\s+inv[eé]s\s+de|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu\s+.+?\s+por|n[aã]o\s+\p{L}+\s+mais|agora\s+(?:usa|é|e|abre|fecha|prefere|apenas|somente))(?![\p{L}\p{N}_])/iu;
+
+// Require a whitespace or punctuation boundary between an additive connector and the preserved value so
+// identifiers like `E123` vs `123` are never mistaken for Portuguese `e` ("and") + `123`.
+const ADDITIVE_RAW_TAIL_RE =
+  /^(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)(?:\s+|(?=[,&+])))(?=\S)/iu;
+const ADDITIVE_RAW_HEAD_RE =
+  /(?<=\S)(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)\s+)$/iu;
+
+function isAdditiveExtension(valueA: string, valueB: string): boolean {
+  if (EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueA) || EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueB)) {
+    return false;
+  }
+  const [shorter, longer] = valueA.length <= valueB.length ? [valueA, valueB] : [valueB, valueA];
+  if (!shorter || shorter === longer) return false;
+  if (longer.startsWith(shorter)) {
+    const rawTail = longer.slice(shorter.length);
+    if (ADDITIVE_RAW_TAIL_RE.test(rawTail)) return true;
+  }
+  if (longer.endsWith(shorter)) {
+    const rawHead = longer.slice(0, longer.length - shorter.length);
+    if (ADDITIVE_RAW_HEAD_RE.test(rawHead)) return true;
+  }
+  return false;
+}
+
+function contentTokens(text: string): string[] {
+  const stripped = normalizeMemoryText(text).replace(NEGATION_STRIP, " ");
+  return (stripped.match(/[\p{L}\p{N}_-]+/gu) ?? []).filter((w) => w.length > 1 && !STOP_WORDS.has(w));
+}
+
+function splitPredicateValue(text: string): { predicate: string; value: string } | null {
+  const norm = normalizeMemoryText(text);
+  const match = PREDICATE_VALUE_RE.exec(norm);
+  if (!match?.[1] || !match[2]) return null;
+  const verbSlice = norm.slice(match[1].length, norm.length - match[2].length).trim();
+  const predicate = `${match[1].trim()} ${verbSlice}`.replace(/\s+/g, " ").trim();
+  const value = match[2].trim();
+  if (!predicate || !value) return null;
+  return { predicate, value };
+}
+
+function hasNegation(text: string): boolean {
+  return NEGATION_PATTERN.test(text);
+}
+
+function sharedTokenRatio(a: readonly string[], b: readonly string[]): { shared: number; ratio: number } {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size === 0 || setB.size === 0) return { shared: 0, ratio: 0 };
+  let shared = 0;
+  for (const token of setA) if (setB.has(token)) shared++;
+  const union = setA.size + setB.size - shared;
+  return { shared, ratio: union === 0 ? 0 : shared / union };
+}
+
+export interface ContradictionCandidate {
+  text: string;
+  about?: string | null;
+  path?: string | null;
+  kind?: string;
+}
+
+export interface ContradictionMatch {
+  contradicts: boolean;
+  detail: string;
+}
+
+/**
+ * Deterministic contradiction check between two memories in the same store and channel visibility.
+ * Identical normalized text is a duplicate, not a contradiction. Flags opposing polarity or conflicting
+ * values on the same subject (`about`, `path`, or matching declarative predicate).
+ */
+export function detectMemoryContradiction(
+  existing: ContradictionCandidate,
+  candidate: ContradictionCandidate,
+): ContradictionMatch {
+  const normA = normalizeMemoryText(existing.text);
+  const normB = normalizeMemoryText(candidate.text);
+  if (!normA || !normB || normA === normB) return { contradicts: false, detail: "" };
+
+  const aboutA = normalizeMemorySubject(existing.about);
+  const aboutB = normalizeMemorySubject(candidate.about);
+  const pathA = normalizeMemorySubject(existing.path);
+  const pathB = normalizeMemorySubject(candidate.path);
+  const sameAbout = aboutA !== null && aboutB !== null && aboutA === aboutB;
+  const samePath = pathA !== null && pathB !== null && pathA === pathB;
+  const sameSubject = sameAbout || samePath;
+
+  const predA = splitPredicateValue(existing.text);
+  const predB = splitPredicateValue(candidate.text);
+
+  // 1. Same single-valued declarative predicate/key with an incompatible replacement value.
+  if (
+    predA &&
+    predB &&
+    predA.predicate === predB.predicate &&
+    predA.value !== predB.value &&
+    !isAdditiveExtension(predA.value, predB.value)
+  ) {
+    return {
+      contradicts: true,
+      detail: `conflicting value for "${predA.predicate}"`,
+    };
+  }
+
+  // 2. Polarity opposition (negation vs affirmation) on matching subject or strongly overlapping statement.
+  const negA = hasNegation(existing.text);
+  const negB = hasNegation(candidate.text);
+  const tokensA = contentTokens(existing.text);
+  const tokensB = contentTokens(candidate.text);
+  const { shared, ratio } = sharedTokenRatio(tokensA, tokensB);
+  const subjectTokens = new Set([
+    ...(sameAbout && aboutA ? contentTokens(aboutA) : []),
+    ...(samePath && pathA ? contentTokens(pathA) : []),
+  ]);
+  const setB = new Set(tokensB);
+  let nonSubjectShared = 0;
+  for (const token of new Set(tokensA)) {
+    if (setB.has(token) && !subjectTokens.has(token)) nonSubjectShared++;
+  }
+  const opposingPolarity =
+    negA !== negB ||
+    (AFFIRMATION_OPPOSITE_PATTERN.test(existing.text) && negB) ||
+    (AFFIRMATION_OPPOSITE_PATTERN.test(candidate.text) && negA);
+
+  if (opposingPolarity) {
+    const matchesSameSubject = sameSubject && nonSubjectShared >= 1 && ratio >= 0.35;
+    const matchesOverlap = shared >= 2 && ratio >= 0.5;
+    if (matchesSameSubject || matchesOverlap) {
+      return {
+        contradicts: true,
+        detail: sameAbout
+          ? `opposing polarity about "${aboutA}"`
+          : samePath
+            ? `opposing polarity for "${pathA}"`
+            : "opposing polarity on matching statement",
+      };
+    }
+  }
+
+  // 3. Explicit replacement / supersession markers (EN + PT-BR) referencing an overlapping fact.
+  if (REPLACEMENT_MARKER_RE.test(candidate.text) || REPLACEMENT_MARKER_RE.test(existing.text)) {
+    const matchesSameSubject = sameSubject && nonSubjectShared >= 1;
+    const matchesOverlap = shared >= 2 && ratio >= 0.25;
+    if (matchesSameSubject || matchesOverlap) {
+      return {
+        contradicts: true,
+        detail: sameAbout
+          ? `explicit replacement about "${aboutA}"`
+          : samePath
+            ? `explicit replacement for "${pathA}"`
+            : "explicit replacement on matching statement",
+      };
+    }
+  }
+
+  return { contradicts: false, detail: "" };
+}

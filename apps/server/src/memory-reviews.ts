@@ -1,15 +1,25 @@
 // The memory review queue: a run's write with flag A doesn't count until a person approves it. Approving applies
 // the operation through the single writer, with the base text as a precondition (if the item changed in the
 // meantime, the review fails with `changed_since` and nothing changes). Rejecting only closes it.
-import { can } from "@vanr/contract";
+import { can, type MemoryReviewResolution } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq } from "drizzle-orm";
-import { type Author, changeMemory, createMemory, type MemoryRow } from "./agent-memory";
+import { contentSha256 } from "@vanr/engine/memory";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import {
+  type Author,
+  changeMemory,
+  createMemory,
+  lockStore,
+  type MemoryRow,
+  type Store,
+  storeWhere,
+  supersedeMemory,
+} from "./agent-memory";
 import { agentInWorkspace, requireActiveAgent } from "./agents";
 import { canReadChannel } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { conflict, forbidden, HttpError, notFound } from "./http";
+import { badRequest, conflict, forbidden, HttpError, notFound } from "./http";
 
 const { memoryReviews, memories, runs } = schema;
 export type MemoryReviewRow = typeof memoryReviews.$inferSelect;
@@ -27,8 +37,9 @@ export async function queueMemoryReview(deps: AppDeps, values: NewMemoryReview):
   return row;
 }
 
-/** The channel of the run that queued the review (a delegation's run counts the channel it was asked from). */
+/** The channel of the review: explicit `channelId` first, else the channel of the run that queued it. */
 async function reviewChannel(db: Db, row: MemoryReviewRow): Promise<string | null> {
+  if (row.channelId) return row.channelId;
   const runId = row.runId ?? row.origin.runId ?? null;
   if (!runId) return null;
   const [run] = await db
@@ -39,13 +50,19 @@ async function reviewChannel(db: Db, row: MemoryReviewRow): Promise<string | nul
 }
 
 /**
- * Who decides: in the agent's store, who edits the agent (an admin or the owner) and reads the channel the run
- * wrote from (what a private channel's run wants to remember stays with that channel's readers, as its lessons
- * do); in the person's store, only the person (it is the memory about them, which only they see).
+ * Who decides (strict D5-2 audience scoping):
+ * - `person`: ONLY `ownerUserId` (hidden with 404 from everyone else, including admins).
+ * - `workspace`: ONLY workspace admins (`manage_agents`) who can read the source channel if any.
+ * - `agent`: agent editors (admins or the agent's owner) who can read the channel the run wrote from.
  */
 export async function canDecideReview(db: Db, me: WorkspaceMember, row: MemoryReviewRow): Promise<boolean> {
   if (row.workspaceId !== me.workspaceId) return false;
   if (row.scope === "person") return row.ownerUserId === me.userId;
+  if (row.scope === "workspace") {
+    if (!can(me.role, "manage_agents")) return false;
+    const channelId = await reviewChannel(db, row);
+    return !channelId || canReadChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId });
+  }
   if (!can(me.role, "manage_agents")) {
     const agent = await agentInWorkspace(db, me.workspaceId, row.agentId);
     if (agent.ownerUserId !== me.userId) return false;
@@ -54,8 +71,17 @@ export async function canDecideReview(db: Db, me: WorkspaceMember, row: MemoryRe
   return !channelId || canReadChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId });
 }
 
-/** The pending reviews this person decides (of one agent or of all). */
-export async function reviewsFor(db: Db, me: WorkspaceMember, agentId?: string): Promise<MemoryReviewRow[]> {
+/**
+ * The pending reviews this person decides (of one agent or of all).
+ * Workspace-scoped reviews are opt-in (`includeWorkspace: true`) so legacy clients decoding only
+ * `"agent" | "person"` never fail during rolling upgrades.
+ */
+export async function reviewsFor(
+  db: Db,
+  me: WorkspaceMember,
+  agentId?: string,
+  opts: { includeWorkspace?: boolean } = {},
+): Promise<MemoryReviewRow[]> {
   const rows = await db
     .select()
     .from(memoryReviews)
@@ -64,6 +90,7 @@ export async function reviewsFor(db: Db, me: WorkspaceMember, agentId?: string):
         eq(memoryReviews.workspaceId, me.workspaceId),
         eq(memoryReviews.status, "pending"),
         agentId ? eq(memoryReviews.agentId, agentId) : undefined,
+        opts.includeWorkspace ? undefined : ne(memoryReviews.scope, "workspace"),
       ),
     )
     .orderBy(desc(memoryReviews.createdAt))
@@ -108,67 +135,252 @@ async function close(
   return row;
 }
 
+function storeOfReview(row: MemoryReviewRow): Store {
+  if (row.scope === "person")
+    return { scope: "person", workspaceId: row.workspaceId, userId: row.ownerUserId ?? "" };
+  if (row.scope === "workspace") return { scope: "workspace", workspaceId: row.workspaceId };
+  return { scope: "agent", workspaceId: row.workspaceId, agentId: row.agentId };
+}
+
+function isFromUntrusted(row: MemoryReviewRow): boolean {
+  return (
+    row.reasons.some((r) => r.flag === "A") ||
+    (row.origin.untrusted !== undefined && row.origin.untrusted.length > 0)
+  );
+}
+
+/**
+ * Whether a memory row is still open (neither archived, superseded, already expired, nor canceled with an empty
+ * window). Includes future-scheduled rows (`validFrom > at`) so contradictions detected against scheduled facts
+ * can be cleanly resolved via `supersede` before they take effect.
+ */
+const isLiveAt = (
+  m: Pick<MemoryRow, "archived" | "supersededBy" | "validFrom" | "validUntil"> | undefined,
+  at: Date,
+): boolean =>
+  Boolean(
+    m &&
+      !m.archived &&
+      m.supersededBy === null &&
+      (m.validUntil === null || m.validUntil.getTime() > at.getTime()) &&
+      !(m.validFrom !== null && m.validUntil !== null && m.validUntil.getTime() <= m.validFrom.getTime()),
+  );
+
 /** Applies the write the run asked for, as a version by the agent approved by who decided. */
-async function apply(deps: AppDeps, row: MemoryReviewRow, me: WorkspaceMember): Promise<MemoryRow> {
+async function apply(
+  deps: AppDeps,
+  row: MemoryReviewRow,
+  me: WorkspaceMember,
+  resolution?: MemoryReviewResolution,
+): Promise<MemoryRow> {
   const at = deps.now();
   const author: Author = { type: "agent", id: row.agentId, runId: row.runId };
-  const meta = { author, approvedByUserId: me.userId, reason: "approved in review" };
-  const store =
-    row.scope === "person"
-      ? { scope: "person" as const, workspaceId: row.workspaceId, userId: row.ownerUserId ?? "" }
-      : { scope: "agent" as const, workspaceId: row.workspaceId, agentId: row.agentId };
+  const fromUntrusted = isFromUntrusted(row);
+  const meta = {
+    author,
+    approvedByUserId: me.userId,
+    reason: resolution ? `approved in review (${resolution})` : "approved in review",
+  };
+  const store = storeOfReview(row);
   const base = row.baseSha256 ?? undefined;
+  // Backward-compatible: legacy create reviews stored the conflicting item's hash in `baseSha256` when `replaces` was unset.
+  const conflictBase =
+    row.conflictingBaseSha256 ??
+    (row.op === "create" && !row.replaces ? (row.baseSha256 ?? undefined) : undefined);
   // The path the run read when it queued the change (null: the note had none): a move before approval, or a path
   // given to a note that had none, makes it change another file.
   const expectedPath = { expectedPath: row.path };
+
+  // Acquire the store advisory lock BEFORE any `.for("update")` row lock so lock order is always
+  // `agent -> store lock -> memory row lock` (matching `createMemory`, `changeMemory`, and `applyConsolidation`).
+  await lockStore(deps.db, store);
+
+  if (resolution === "keep_both" && row.path !== null && row.conflictingMemoryId) {
+    const [conflicting] = await deps.db
+      .select({
+        path: memories.path,
+        archived: memories.archived,
+        supersededBy: memories.supersededBy,
+        validFrom: memories.validFrom,
+        validUntil: memories.validUntil,
+      })
+      .from(memories)
+      .where(and(eq(memories.id, row.conflictingMemoryId), storeWhere(store)));
+    if (conflicting && isLiveAt(conflicting, at) && conflicting.path === row.path) {
+      throw conflict(
+        "memory_review.same_path",
+        "Cannot keep both memories at the same file path; choose supersede or reject instead",
+      );
+    }
+  }
+
+  if (resolution === "supersede") {
+    if (!row.conflictingMemoryId) {
+      throw badRequest("This review has no conflicting memory to supersede");
+    }
+    if (row.op === "create") {
+      const conflictingId = row.conflictingMemoryId;
+      const replacesId = row.replaces && row.replaces !== conflictingId ? row.replaces : null;
+      return deps.db.transaction(async (inner) => {
+        await lockStore(inner, store);
+        let replacedRow: MemoryRow | undefined;
+        if (replacesId) {
+          const [found] = await inner
+            .select()
+            .from(memories)
+            .where(and(eq(memories.id, replacesId), storeWhere(store)))
+            .for("update");
+          if (!found || !isLiveAt(found, at) || (base !== undefined && contentSha256(found.text) !== base)) {
+            throw conflict("memory.changed", "The replaced memory changed since this review was queued");
+          }
+          replacedRow = found;
+        }
+        const { created } = await supersedeMemory(
+          inner,
+          at,
+          conflictingId,
+          {
+            workspaceId: row.workspaceId,
+            agentId: row.scope === "workspace" ? null : row.agentId,
+            scope: row.scope,
+            ownerUserId: row.scope === "person" ? row.ownerUserId : null,
+            path: row.path,
+            text: row.text,
+            kind: row.kind,
+            about: row.about,
+            source: row.tool === "memory" ? "memory_tool" : "conversation",
+            origin: row.origin,
+            originMessageId: null,
+            untrustedSource: fromUntrusted,
+            verified: true,
+            channelId: row.channelId ?? replacedRow?.channelId ?? undefined,
+            validFrom: at,
+          },
+          { ...meta, expectedSha256: conflictBase, store },
+        );
+        if (replacedRow) {
+          await changeMemory(
+            inner,
+            at,
+            replacedRow.id,
+            { archived: true, supersededBy: created.id },
+            { ...meta, op: "archive", expectArchived: false, store },
+          );
+        }
+        return created;
+      });
+    }
+    if (row.op === "update" && row.memoryId) {
+      const targetId = row.memoryId;
+      const conflictingId = row.conflictingMemoryId;
+      // Lock both rows in deterministic id order and verify ALL preconditions before performing EITHER write.
+      return deps.db.transaction(async (inner) => {
+        await lockStore(inner, store);
+        const lockIds = [...new Set([targetId, conflictingId])].sort();
+        const lockedRows = await inner
+          .select()
+          .from(memories)
+          .where(and(inArray(memories.id, lockIds), storeWhere(store)))
+          .orderBy(memories.id)
+          .for("update");
+        const byId = new Map(lockedRows.map((m) => [m.id, m]));
+        const targetRow = byId.get(targetId);
+        const conflictRow = byId.get(conflictingId);
+        if (
+          !targetRow ||
+          !isLiveAt(targetRow, at) ||
+          targetRow.path !== row.path ||
+          (base !== undefined && contentSha256(targetRow.text) !== base)
+        ) {
+          throw conflict("memory.changed", "The target memory changed since this review was queued");
+        }
+        if (
+          !conflictRow ||
+          !isLiveAt(conflictRow, at) ||
+          (conflictBase !== undefined && contentSha256(conflictRow.text) !== conflictBase)
+        ) {
+          throw conflict("memory.changed", "The conflicting memory changed since this review was queued");
+        }
+        await changeMemory(
+          inner,
+          at,
+          conflictingId,
+          { archived: true, supersededBy: targetId },
+          { ...meta, op: "archive", expectArchived: false, expectedSha256: conflictBase, store },
+        );
+        return changeMemory(
+          inner,
+          at,
+          targetId,
+          { text: row.text, untrustedSource: fromUntrusted, verified: true },
+          { ...meta, op: "update", expectArchived: false, expectedSha256: base, ...expectedPath, store },
+        );
+      });
+    }
+  }
+
   switch (row.op) {
     case "create": {
-      // What replaces a lesson confined to its channel stays confined with it.
-      const [replaced] = row.replaces
-        ? await deps.db
-            .select({ channelId: memories.channelId })
-            .from(memories)
-            .where(eq(memories.id, row.replaces))
-        : [];
-      const created = await createMemory(
-        deps.db,
-        at,
-        {
-          workspaceId: row.workspaceId,
-          agentId: row.agentId,
-          scope: row.scope,
-          ownerUserId: row.scope === "person" ? row.ownerUserId : null,
-          path: row.path,
-          text: row.text,
-          kind: row.kind,
-          about: row.about,
-          source: row.tool === "memory" ? "memory_tool" : "conversation",
-          origin: row.origin,
-          originMessageId: null,
-          untrustedSource: true,
-          verified: true,
-          channelId: replaced?.channelId ?? null,
-          replaces: row.replaces,
-        },
-        meta,
-      );
-      if (row.replaces) {
-        await changeMemory(
-          deps.db,
+      return deps.db.transaction(async (inner) => {
+        await lockStore(inner, store);
+        // What replaces a lesson confined to its channel stays confined with it.
+        const [replaced] = row.replaces
+          ? await inner
+              .select()
+              .from(memories)
+              .where(and(eq(memories.id, row.replaces), storeWhere(store)))
+              .for("update")
+          : [];
+        if (row.replaces) {
+          if (
+            !replaced ||
+            !isLiveAt(replaced, at) ||
+            (base !== undefined && contentSha256(replaced.text) !== base)
+          ) {
+            throw conflict("memory.changed", "The replaced memory changed since this review was queued");
+          }
+        }
+        const created = await createMemory(
+          inner,
           at,
-          row.replaces,
-          { archived: true },
-          { ...meta, op: "archive", store },
-        ).catch(() => undefined);
-      }
-      return created;
+          {
+            workspaceId: row.workspaceId,
+            agentId: row.scope === "workspace" ? null : row.agentId,
+            scope: row.scope,
+            ownerUserId: row.scope === "person" ? row.ownerUserId : null,
+            path: row.path,
+            text: row.text,
+            kind: row.kind,
+            about: row.about,
+            source: row.tool === "memory" ? "memory_tool" : "conversation",
+            origin: row.origin,
+            originMessageId: null,
+            untrustedSource: fromUntrusted,
+            verified: true,
+            channelId: row.channelId ?? replaced?.channelId ?? null,
+            replaces: row.replaces,
+            validFrom: at,
+          },
+          meta,
+        );
+        if (replaced) {
+          await changeMemory(
+            inner,
+            at,
+            replaced.id,
+            { archived: true, supersededBy: created.id },
+            { ...meta, op: "archive", expectArchived: false, store },
+          );
+        }
+        return created;
+      });
     }
     case "update":
       return changeMemory(
         deps.db,
         at,
         row.memoryId ?? "",
-        { text: row.text, untrustedSource: true },
+        { text: row.text, untrustedSource: fromUntrusted },
         {
           ...meta,
           op: "update",
@@ -213,14 +425,16 @@ async function apply(deps: AppDeps, row: MemoryReviewRow, me: WorkspaceMember): 
 }
 
 /**
- * Approving locks the request (`FOR UPDATE`), applies it and closes it in the same transaction: two clicks, or
- * approving and rejecting at the same time, apply at most once, and a crash in the middle doesn't leave the
- * memory written with the request still pending.
+ * Approving locks the request (`FOR UPDATE`), applies it (including atomic supersession when resolving a
+ * contradiction) and closes it in the same transaction: two clicks, or approving and rejecting at the same
+ * time, apply at most once, and a crash in the middle doesn't leave the memory written with the request still
+ * pending.
  */
 export async function approveReview(
   deps: AppDeps,
   me: WorkspaceMember,
   id: string,
+  resolution?: MemoryReviewResolution,
 ): Promise<MemoryReviewRow> {
   await reviewFor(deps.db, me, id);
   const out = await deps.db.transaction(async (tx) => {
@@ -239,11 +453,14 @@ export async function approveReview(
         .for("share");
       if (agent) requireActiveAgent(agent);
     }
+    const effectiveResolution =
+      resolution ?? (row.reason === "contradiction" && row.conflictingMemoryId ? "supersede" : undefined);
     try {
       // Each write of the writer is a nested transaction (a savepoint): if it fails, only it rolls back.
-      const mem = await apply({ ...deps, db: tx }, row, me);
+      const mem = await apply({ ...deps, db: tx }, row, me, effectiveResolution);
       return close(tx, row.id, {
         status: "approved",
+        note: effectiveResolution ?? row.note,
         resultMemoryId: mem.id,
         deciderUserId: me.userId,
         decidedAt: deps.now(),

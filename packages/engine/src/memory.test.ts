@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { RiskTracker } from "./effects";
 import {
   contentSha256,
+  detectMemoryContradiction,
   isUnder,
   MemoryPathError,
   memoryWriteNeedsReview,
+  normalizeMemorySubject,
+  normalizeMemoryText,
   numberLines,
   parseMemoryPath,
   untrustedSources,
@@ -76,4 +79,139 @@ test("hash and numbered lines in the memory tool format", () => {
   expect(numberLines("a\nb\nc")).toBe("     1\ta\n     2\tb\n     3\tc");
   expect(numberLines("a\nb\nc", [2, -1])).toBe("     2\tb\n     3\tc");
   expect(numberLines("a\nb\nc", [1, 2])).toBe("     1\ta\n     2\tb");
+});
+
+describe("normalization and contradiction detection", () => {
+  test("normalizes text and subjects consistently, including residual spaces", () => {
+    expect(normalizeMemoryText("  The office opens at 9.  ")).toBe("the office opens at 9");
+    expect(normalizeMemoryText("THE   OFFICE OPENS AT 9!")).toBe("the office opens at 9");
+    expect(normalizeMemoryText("Fact .")).toBe("fact");
+    expect(normalizeMemoryText("Fact . !  ")).toBe("fact");
+    expect(normalizeMemorySubject("  @Acme  ")).toBe("acme");
+    expect(normalizeMemorySubject("@ Acme")).toBe("acme");
+    expect(normalizeMemorySubject("#  billing  ")).toBe("billing");
+    expect(normalizeMemorySubject("   ")).toBeNull();
+  });
+
+  test("flags incompatible single-valued replacements, opposing polarity, and explicit replacement markers", () => {
+    expect(
+      detectMemoryContradiction(
+        { about: "office", text: "Office opens at 9am." },
+        { about: "office", text: "Office opens at 10am." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "deploy", text: "Always deploy on Fridays." },
+        { about: "deploy", text: "Never deploy on Fridays." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "Billing currency is USD" },
+        { about: null, text: "Billing currency is EUR" },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "paper", text: "The shop orders paper on Mondays." },
+        { about: "paper", text: "The shop orders paper on Tuesdays." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "cliente", text: "O cliente prefere e-mail." },
+        { about: "cliente", text: "O cliente prefere telefone." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: "Acme switched to Adyen for billing." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "A equipe usa Jira." },
+        { about: "acme", text: "A equipe mudou para Linear em vez de Jira." },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "deploy", text: "Deploy window is Friday and Saturday." },
+        { about: "deploy", text: "Deploy window is only Friday." },
+      ).contradicts,
+    ).toBe(true);
+    // Portuguese accented separator `é` and `abre às` must match Unicode word boundaries.
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "Moeda de cobrança é real" },
+        { about: null, text: "Moeda de cobrança é dólar" },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "O escritório abre às 8h." },
+        { about: null, text: "O escritório abre às 9h." },
+      ).contradicts,
+    ).toBe(true);
+    // Prefix letters like `E` glued onto `123` must NOT be mistaken for Portuguese connector `e` ("and").
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "Account code is 123" },
+        { about: null, text: "Account code is E123" },
+      ).contradicts,
+    ).toBe(true);
+  });
+
+  test("does not flag exact duplicates, compatible multi-valued facts, or additive extensions", () => {
+    expect(
+      detectMemoryContradiction(
+        { about: "office", text: "Office opens at 9am." },
+        { about: "office", text: "  office opens at 9am  " },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: "Acme uses Slack for support." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme supports Linux." },
+        { about: "acme", text: "Acme supports Linux and Windows." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Supported platforms: Linux." },
+        { about: "acme", text: "Supported platforms: Linux and Windows." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Supported platforms: Windows and Linux." },
+        { about: "acme", text: "Supported platforms: Linux." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Slack for support." },
+        { about: "acme", text: "Acme switched to Adyen for billing." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme headquarters is in Austin." },
+        { about: "acme", text: "Acme uses Stripe for billing." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "ops", text: "Deploy pipeline uses Docker." },
+        { about: "billing", text: "Invoices are sent monthly." },
+      ).contradicts,
+    ).toBe(false);
+  });
 });

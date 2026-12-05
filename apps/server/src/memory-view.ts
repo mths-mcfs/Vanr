@@ -2,15 +2,15 @@
 // reads that channel: a person's answer and a channel's broadcast both go through here, for memories and for the
 // reviews of a memory write alike. The channel is found from the message the memory came from or, without one,
 // from the run that wrote it (a delegation's run counts the channel it was asked from).
-import type { Memory, MemoryReview } from "@vanr/contract";
+import type { ConflictingMemory, Memory, MemoryReview } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { contentSha256 } from "@vanr/engine/memory";
-import { and, inArray, sql } from "drizzle-orm";
-import type { MemoryRow } from "./agent-memory";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { type MemoryRow, visibleTo } from "./agent-memory";
 import { readableChannelsSql } from "./channels";
 import type { MemoryReviewRow } from "./memory-reviews";
 
-const { messages, runs, channels } = schema;
+const { memories, messages, runs, channels } = schema;
 
 /** Who reads the memory: a person (their readable channels) or everyone in one channel (a broadcast there). */
 export type OriginViewer = { workspaceId: string; userId: string } | { channelId: string };
@@ -88,12 +88,30 @@ function memoryOf(row: MemoryRow): Memory {
     origin: row.origin ?? null,
     replaces: row.replaces,
     editorUserId: row.editorUserId,
+    validFrom: row.validFrom?.toISOString() ?? null,
+    validUntil: row.validUntil?.toISOString() ?? null,
+    supersededBy: row.supersededBy ?? null,
+    confidence: row.confidence,
     updatedAt: row.updatedAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
   };
 }
 
-function reviewOf(row: MemoryReviewRow): MemoryReview {
+function conflictingOf(row: MemoryRow): ConflictingMemory {
+  return {
+    id: row.id,
+    about: row.about,
+    confidence: row.confidence,
+    kind: row.kind,
+    path: row.path,
+    text: row.text,
+    updatedAt: row.updatedAt.toISOString(),
+    validFrom: row.validFrom?.toISOString() ?? null,
+    validUntil: row.validUntil?.toISOString() ?? null,
+  };
+}
+
+function reviewOf(row: MemoryReviewRow, conflicting: ConflictingMemory | null): MemoryReview {
   return {
     id: row.id,
     agentId: row.agentId,
@@ -106,6 +124,9 @@ function reviewOf(row: MemoryReviewRow): MemoryReview {
     text: row.text,
     kind: row.kind,
     about: row.about,
+    reason: row.reason,
+    conflictingMemoryId: row.conflictingMemoryId ?? null,
+    conflictingMemory: conflicting,
     reasons: row.reasons.map((r) => r.source),
     origin: row.origin,
     tool: row.tool,
@@ -116,6 +137,43 @@ function reviewOf(row: MemoryReviewRow): MemoryReview {
     resultMemoryId: row.resultMemoryId,
     createdAt: row.createdAt.toISOString(),
   };
+}
+
+/** Loads viewer-visible conflicting memories referenced by contradiction reviews (strictly store & channel scoped). */
+async function conflictingMap(
+  db: Db,
+  viewer: OriginViewer,
+  rows: MemoryReviewRow[],
+): Promise<Map<string, MemoryRow>> {
+  const ids = [...new Set(rows.flatMap((r) => (r.conflictingMemoryId ? [r.conflictingMemoryId] : [])))];
+  if (ids.length === 0) return new Map();
+  const channelGuard =
+    "channelId" in viewer
+      ? or(isNull(memories.channelId), eq(memories.channelId, viewer.channelId))
+      : visibleTo(viewer);
+  const found = await db
+    .select()
+    .from(memories)
+    .where(and(inArray(memories.id, ids), channelGuard));
+  return new Map(found.map((m) => [m.id, m]));
+}
+
+function matchingConflict(
+  review: MemoryReviewRow,
+  viewer: OriginViewer,
+  byId: Map<string, MemoryRow>,
+): ConflictingMemory | null {
+  if (!review.conflictingMemoryId) return null;
+  const target = byId.get(review.conflictingMemoryId);
+  if (!target) return null;
+  if (target.workspaceId !== review.workspaceId || target.scope !== review.scope) return null;
+  if (review.scope === "person") {
+    if ("userId" in viewer && target.ownerUserId !== viewer.userId) return null;
+    if (target.ownerUserId !== review.ownerUserId) return null;
+  } else if (review.scope === "agent") {
+    if (target.agentId !== review.agentId) return null;
+  }
+  return conflictingOf(target);
 }
 
 export async function viewMemories(db: Db, viewer: OriginViewer, rows: MemoryRow[]): Promise<Memory[]> {
@@ -145,17 +203,20 @@ export async function viewMemoryReviews(
   viewer: OriginViewer,
   rows: MemoryReviewRow[],
 ): Promise<MemoryReview[]> {
-  const shown = await originShown(
-    db,
-    viewer,
-    rows.map((r) => ({
-      channel: r.origin.channel,
-      messageId: null,
-      runId: r.runId ?? r.origin.runId ?? null,
-    })),
-  );
+  const [shown, conflicts] = await Promise.all([
+    originShown(
+      db,
+      viewer,
+      rows.map((r) => ({
+        channel: r.origin.channel,
+        messageId: null,
+        runId: r.runId ?? r.origin.runId ?? null,
+      })),
+    ),
+    conflictingMap(db, viewer, rows),
+  ]);
   return rows.map((r, i) => {
-    const review = reviewOf(r);
+    const review = reviewOf(r, matchingConflict(r, viewer, conflicts));
     return shown[i] ? review : { ...review, origin: { ...review.origin, channel: null } };
   });
 }

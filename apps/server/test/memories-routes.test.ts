@@ -8,8 +8,9 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_STORE_MAX_ITEMS } from "@vanr/engine/memory";
 import { and, eq, sql } from "drizzle-orm";
-import { createMemory, memoryPrompt, storeEntries } from "../src/agent-memory";
+import { changeMemory, createMemory, memoriesAt, memoryPrompt, storeEntries } from "../src/agent-memory";
 import { channelInWorkspace } from "../src/channels";
+import { HttpError } from "../src/http";
 import { queueMemoryReview } from "../src/memory-reviews";
 import { postMessage } from "../src/messages";
 import {
@@ -877,6 +878,548 @@ describe("list limits", () => {
       const listed = await ok<{ reminders: Reminder[] }>(call(t.caio, t.workspaceId, "GET", "/reminders"));
       expect(listed.reminders).toHaveLength(REMINDER_LIST_LIMIT);
       expect(listed.reminders[0]?.text).toBe("r0");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
+  test(
+    "memoriesAt reconstructs historical archived state and applies ordering + limit after recordedAt reconstruction",
+    async () => {
+      const t = await team();
+      const t1 = new Date("2026-08-01T10:00:00Z");
+      const t2 = new Date("2026-08-01T11:00:00Z");
+      const t3 = new Date("2026-08-01T12:00:00Z");
+      const t4 = new Date("2026-08-01T13:00:00Z");
+      const t5 = new Date("2026-08-01T14:00:00Z");
+      const origin = (at: Date) => ({ by: null, name: null, channel: null, at: at.toISOString() });
+
+      // memA created at t1, updated later at t5 (so its CURRENT updatedAt is strictly newest: t5 > t4).
+      const memA = await createMemory(
+        server.deps.db,
+        t1,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Fact A v1",
+          validFrom: t1,
+          origin: origin(t1),
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      // memB created at t2, then manually archived at t4 (closing validUntil at t4 under lock).
+      const memB = await createMemory(
+        server.deps.db,
+        t2,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Fact B active at t2",
+          validFrom: t2,
+          origin: origin(t2),
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        t4,
+        memB.id,
+        { archived: true },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        t5,
+        memA.id,
+        { text: "Fact A v2" },
+        { op: "update", author: { type: "person", id: t.ana.user.id } },
+      );
+
+      const base = and(eq(schema.memories.agentId, t.lia), eq(schema.memories.scope, "agent"));
+      if (!base) throw new Error("missing base");
+      // At asOf=t3 & recordedAt=t3: memB was NOT archived yet, and its historical updatedAt (t2) > memA's (t1)!
+      const histAll = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3 });
+      expect(histAll.map((m) => [m.id, m.text, m.archived])).toEqual([
+        [memB.id, "Fact B active at t2", false],
+        [memA.id, "Fact A v1", false],
+      ]);
+      // Limit=1 applies AFTER historical ordering, returning memB (not memA whose current updatedAt is strictly newer t5).
+      const histLimited = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3, limit: 1 });
+      expect(histLimited.map((m) => m.id)).toEqual([memB.id]);
+      // At asOf=t5 (after memB was archived at t4): memB's closed validUntil excludes it.
+      const afterArchive = await memoriesAt(server.deps.db, base, { asOf: t5 });
+      expect(afterArchive.map((m) => m.id)).toEqual([memA.id]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "restoring a deleted memory clears past validUntil; restoring a superseded memory is refused; locked PATCH rejects inverted windows",
+    async () => {
+      const t = await team();
+      const createdAt = new Date("2026-11-10T10:00:00Z");
+      const deletedAt = new Date("2026-11-11T10:00:00Z");
+      const restoredAt = new Date("2026-11-14T12:00:00Z");
+      clock = restoredAt;
+      const origin = { by: null, name: null, channel: null, at: createdAt.toISOString() };
+
+      const note = await createMemory(
+        server.deps.db,
+        createdAt,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          path: "notes/restorable.md",
+          text: "Original active note",
+          validFrom: createdAt,
+          origin,
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      // Simulate `memory delete`, which sets both archived=true and validUntil=deletedAt.
+      await changeMemory(
+        server.deps.db,
+        deletedAt,
+        note.id,
+        { archived: true, validUntil: deletedAt },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+
+      // 1. Version restore clears validUntil so the note becomes active again.
+      const versions = await ok<{ versions: { id: string; seq: number }[] }>(
+        call(t.ana, t.workspaceId, "GET", `/memories/${note.id}/versions`),
+      );
+      const v1 = versions.versions.find((v) => v.seq === 1);
+      if (!v1) throw new Error("expected v1");
+      const afterRestore = await ok<Memory>(
+        call(t.ana, t.workspaceId, "POST", `/memories/${note.id}/versions/${v1.id}/restore`, {
+          reason: "bring back",
+        }),
+      );
+      expect(afterRestore.archived).toBe(false);
+      expect(afterRestore.validUntil).toBeNull();
+      const activeList = await ok<{ memories: Memory[] }>(
+        call(t.ana, t.workspaceId, "GET", `/agents/${t.lia}/memories?activeOnly=true`),
+      );
+      expect(activeList.memories.some((m) => m.id === note.id)).toBe(true);
+
+      // 2. PATCH { archived: false, validFrom: future } on a deleted note clears past validUntil BEFORE window check!
+      await changeMemory(
+        server.deps.db,
+        deletedAt,
+        note.id,
+        { archived: true },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+      const futureStart = "2026-12-20T00:00:00.000Z";
+      const afterPatchFuture = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          archived: false,
+          validFrom: futureStart,
+        }),
+      );
+      expect(afterPatchFuture.archived).toBe(false);
+      expect(afterPatchFuture.validFrom).toBe(futureStart);
+      expect(afterPatchFuture.validUntil).toBeNull();
+      // Restore back to original validFrom for the inverted-window check.
+      await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          validFrom: createdAt.toISOString(),
+        }),
+      );
+
+      // 3. Inverted window rejected inside changeMemory with exact 400 + params.field === "validUntil".
+      let windowErr: unknown = null;
+      try {
+        await changeMemory(
+          server.deps.db,
+          restoredAt,
+          note.id,
+          { validUntil: new Date("2026-11-09T00:00:00Z") },
+          { op: "update", author: { type: "person", id: t.ana.user.id } },
+        );
+      } catch (err) {
+        windowErr = err;
+      }
+      expect(windowErr).toBeInstanceOf(HttpError);
+      if (windowErr instanceof HttpError) {
+        expect(windowErr.status).toBe(400);
+        expect(windowErr.params).toEqual({ field: "validUntil" });
+      }
+
+      // 4. Superseded note cannot be restored via PATCH { archived: false } or version restore.
+      const replacement = await createMemory(
+        server.deps.db,
+        restoredAt,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Replacement note",
+          validFrom: restoredAt,
+          origin,
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        restoredAt,
+        note.id,
+        { archived: true, validUntil: restoredAt, supersededBy: replacement.id },
+        { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+      const supersededPatch = await call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+        archived: false,
+      });
+      expect(supersededPatch.status).toBe(409);
+      const supersededRestore = await call(
+        t.ana,
+        t.workspaceId,
+        "POST",
+        `/memories/${note.id}/versions/${v1.id}/restore`,
+        {},
+      );
+      expect(supersededRestore.status).toBe(409);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "GET /memory-reviews omits workspace scope by default for rolling-upgrade safety and includes it with includeWorkspace=1",
+    async () => {
+      const t = await team();
+      const wsReview = await queueMemoryReview(server.deps, {
+        workspaceId: t.workspaceId,
+        agentId: t.lia,
+        scope: "workspace",
+        ownerUserId: null,
+        op: "create",
+        memoryId: null,
+        path: "policies/rolling.md",
+        newPath: null,
+        text: "Workspace policy update",
+        kind: "decision",
+        about: null,
+        replaces: null,
+        baseSha256: null,
+        reason: "contradiction",
+        reasons: [{ flag: "contradiction", source: "contradiction" }],
+        origin: { at: clock.toISOString(), by: null, channel: null, name: null },
+        tool: "memory",
+      });
+
+      const defaultResp = await ok<{ reviews: MemoryReview[] }>(
+        call(t.ana, t.workspaceId, "GET", "/memory-reviews"),
+      );
+      expect(defaultResp.reviews.some((r) => r.id === wsReview.id)).toBe(false);
+      expect(defaultResp.reviews.every((r) => r.scope !== "workspace")).toBe(true);
+
+      const optedIn = await ok<{ reviews: MemoryReview[] }>(
+        call(t.ana, t.workspaceId, "GET", "/memory-reviews?includeWorkspace=1"),
+      );
+      expect(optedIn.reviews.some((r) => r.id === wsReview.id && r.scope === "workspace")).toBe(true);
+
+      // Non-admin member still cannot see workspace reviews even with includeWorkspace=1.
+      const memberOptedIn = await ok<{ reviews: MemoryReview[] }>(
+        call(t.beto, t.workspaceId, "GET", "/memory-reviews?includeWorkspace=1"),
+      );
+      expect(memberOptedIn.reviews.some((r) => r.id === wsReview.id)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "PATCH reactivating an expired note (archived=false, validUntil<=now -> null or future) enforces the 10,000-item store quota",
+    async () => {
+      const t = await team();
+      const now = new Date("2026-11-15T12:00:00.000Z");
+      const earlier = new Date("2026-10-15T00:00:00.000Z");
+      const past = new Date("2026-11-01T00:00:00.000Z");
+      const futureIso = "2027-01-01T00:00:00.000Z";
+      clock = now;
+      const origin = { by: null, name: null, channel: null, at: earlier.toISOString() };
+
+      // Insert an expired non-archived note plus MEMORY_STORE_MAX_ITEMS active items in the agent's store.
+      const expired = await createMemory(
+        server.deps.db,
+        earlier,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Expired temporary note",
+          validFrom: earlier,
+          validUntil: past,
+          origin,
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      let firstActiveId = "";
+      for (let i = 0; i < MEMORY_STORE_MAX_ITEMS; i += 1000) {
+        const batch = Array.from({ length: Math.min(1000, MEMORY_STORE_MAX_ITEMS - i) }, (_, k) => ({
+          id: `mem_q${n}_${i + k}`,
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent" as const,
+          text: "active",
+          origin,
+          createdAt: now,
+          updatedAt: now,
+        }));
+        if (i === 0 && batch[0]) firstActiveId = batch[0].id;
+        await server.deps.db.insert(schema.memories).values(batch);
+      }
+
+      // Clearing validUntil or pushing it into the future reactivates the expired note -> 409 memory.store_full!
+      const clearRes = await call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, {
+        validUntil: null,
+      });
+      expect([clearRes.status, clearRes.json.error.code]).toEqual([409, "memory.store_full"]);
+
+      const extendRes = await call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, {
+        validUntil: futureIso,
+      });
+      expect([extendRes.status, extendRes.json.error.code]).toEqual([409, "memory.store_full"]);
+
+      // Freeing 1 slot allows reactivation to succeed.
+      await ok(call(t.ana, t.workspaceId, "PATCH", `/memories/${firstActiveId}`, { archived: true }));
+      const reactivated = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, { validUntil: null }),
+      );
+      expect(reactivated.archived).toBe(false);
+      expect(reactivated.validUntil).toBeNull();
+    },
+    SERVER_TEST_MS * 2,
+  );
+
+  test(
+    "bitemporal recordedAt queries reconstruct versioned validFrom/validUntil before applying asOf (Jan 3 vs Jan 4)",
+    async () => {
+      const t = await team();
+      const jan1 = new Date("2026-01-01T00:00:00.000Z");
+      const jan1Noon = new Date("2026-01-01T12:00:00.000Z");
+      const jan2 = new Date("2026-01-02T00:00:00.000Z");
+      const jan3 = new Date("2026-01-03T00:00:00.000Z");
+      const jan4 = new Date("2026-01-04T00:00:00.000Z");
+      const jan5 = new Date("2026-01-05T00:00:00.000Z");
+      const jan6 = new Date("2026-01-06T00:00:00.000Z");
+
+      const note = await createMemory(
+        server.deps.db,
+        jan1,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "On-call rotation starts Monday.",
+          validFrom: jan1,
+          validUntil: null,
+          origin: { by: null, name: null, channel: null, at: jan1.toISOString() },
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+
+      // Before retroactive edit: on Jan 3, asking (asOf=Jan 3, recordedAt=Jan 3) returns the note.
+      const beforeEdit = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan3.toISOString())}&recordedAt=${encodeURIComponent(jan3.toISOString())}`,
+        ),
+      );
+      expect(beforeEdit.memories.map((m) => [m.id, m.validUntil])).toEqual([[note.id, null]]);
+
+      // On Jan 4, a validity-only PATCH sets validUntil = Jan 2 (no text/path/archived change).
+      clock = jan4;
+      const patched = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          validUntil: jan2.toISOString(),
+          reason: "retroactive expiry",
+        }),
+      );
+      expect(patched.validUntil).toBe(jan2.toISOString());
+
+      // Validity-only edit recorded an immutable version carrying the updated validUntil.
+      const versions = await ok<{
+        versions: Array<{ seq: number; validFrom?: string | null; validUntil?: string | null }>;
+      }>(call(t.ana, t.workspaceId, "GET", `/memories/${note.id}/versions`));
+      expect(versions.versions.map((v) => [v.seq, v.validFrom, v.validUntil])).toEqual([
+        [1, jan1.toISOString(), null],
+        [2, jan1.toISOString(), jan2.toISOString()],
+      ]);
+
+      // Re-running (asOf=Jan 3, recordedAt=Jan 3) MUST STILL return the note as it was known on Jan 3!
+      const replayJan3 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan3.toISOString())}&recordedAt=${encodeURIComponent(jan3.toISOString())}`,
+        ),
+      );
+      expect(replayJan3.memories.map((m) => [m.id, m.validFrom, m.validUntil])).toEqual([
+        [note.id, jan1.toISOString(), null],
+      ]);
+
+      // Asking (asOf=Jan 3, recordedAt=Jan 4) reflects the retroactive expiry -> omitted!
+      const jan3AsOfJan4 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan3.toISOString())}&recordedAt=${encodeURIComponent(jan4.toISOString())}`,
+        ),
+      );
+      expect(jan3AsOfJan4.memories.some((m) => m.id === note.id)).toBe(false);
+
+      // Asking (asOf=Jan 1 12:00, recordedAt=Jan 4) still includes it with validUntil = Jan 2.
+      const jan1AsOfJan4 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan1Noon.toISOString())}&recordedAt=${encodeURIComponent(jan4.toISOString())}`,
+        ),
+      );
+      expect(jan1AsOfJan4.memories.map((m) => [m.id, m.validUntil])).toEqual([[note.id, jan2.toISOString()]]);
+
+      // On Jan 6, a validity-only edit moves validFrom forward to Jan 5 (clearing validUntil):
+      // (asOf=Jan 1 12:00, recordedAt=Jan 4) STILL returns it, while recordedAt=Jan 6 omits it.
+      clock = jan6;
+      await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          validFrom: jan5.toISOString(),
+          validUntil: null,
+        }),
+      );
+      const jan1ReplayJan4 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan1Noon.toISOString())}&recordedAt=${encodeURIComponent(jan4.toISOString())}`,
+        ),
+      );
+      expect(jan1ReplayJan4.memories.map((m) => [m.id, m.validFrom, m.validUntil])).toEqual([
+        [note.id, jan1.toISOString(), jan2.toISOString()],
+      ]);
+      const jan1AtJan6 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan1Noon.toISOString())}&recordedAt=${encodeURIComponent(jan6.toISOString())}`,
+        ),
+      );
+      expect(jan1AtJan6.memories.some((m) => m.id === note.id)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Round 2 Finding 4: legacy writer versions (valid_from=NULL, valid_until=NULL) preserve prior validity bounds while explicit bitemporal clears make them unbounded",
+    async () => {
+      const t = await team();
+      const jan1 = new Date("2026-01-01T00:00:00.000Z");
+      const jan2 = new Date("2026-01-02T00:00:00.000Z");
+      const jan3 = new Date("2026-01-03T00:00:00.000Z");
+      const jan4 = new Date("2026-01-04T00:00:00.000Z");
+      const jan5 = new Date("2026-01-05T00:00:00.000Z");
+
+      // 1. Bitemporal-aware create with validUntil = Jan 2 (version 1 gets non-null validFrom = Jan 1, validUntil = Jan 2).
+      const bounded = await createMemory(
+        server.deps.db,
+        jan1,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Holiday shipping cutoff is Jan 2.",
+          validFrom: null, // omitted explicit validFrom still records createdAt on version 1!
+          validUntil: jan2,
+          origin: { by: null, name: null, channel: null, at: jan1.toISOString() },
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+
+      // 2. Simulate a legacy rolling-upgrade writer updating text on Jan 3: it omits valid_from & valid_until
+      //    when inserting seq=2 into memory_versions (leaving both NULL) while memories.valid_until stays Jan 2.
+      const legacyText = "Holiday shipping cutoff is Jan 2 (edited by legacy binary).";
+      await server.deps.db
+        .update(schema.memories)
+        .set({ text: legacyText, updatedAt: jan3 })
+        .where(eq(schema.memories.id, bounded.id));
+      await server.deps.db.insert(schema.memoryVersions).values({
+        id: newId("mv"),
+        workspaceId: t.workspaceId,
+        memoryId: bounded.id,
+        seq: 2,
+        op: "update",
+        text: legacyText,
+        path: null,
+        archived: false,
+        sha256: contentSha256(legacyText),
+        authorKind: "person",
+        authorId: t.ana.user.id,
+        reason: "legacy text edit",
+        validFrom: null,
+        validUntil: null,
+        createdAt: jan3,
+      });
+
+      const base = and(eq(schema.memories.id, bounded.id), eq(schema.memories.scope, "agent"));
+      if (!base) throw new Error("missing base");
+
+      // At asOf = Jan 3 (> Jan 2) and recordedAt = Jan 3 (after legacy edit): expiry Jan 2 MUST still hold -> excluded!
+      expect(await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan3 })).toEqual([]);
+
+      // At asOf = Jan 1 12:00 (< Jan 2) and recordedAt = Jan 3: returns the updated legacy text WITH validUntil = Jan 2!
+      const jan1Noon = new Date("2026-01-01T12:00:00.000Z");
+      const beforeExpiry = await memoriesAt(server.deps.db, base, { asOf: jan1Noon, recordedAt: jan3 });
+      expect(beforeExpiry.map((m) => [m.id, m.text, m.validUntil?.toISOString()])).toEqual([
+        [bounded.id, legacyText, jan2.toISOString()],
+      ]);
+
+      // 3. Explicit bitemporal-aware clear on Jan 4 (PATCH { validUntil: null }) writes seq=3 with
+      //    validFrom != null and validUntil = null -> NOW unbounded at asOf = Jan 3, recordedAt = Jan 4!
+      clock = jan4;
+      await ok<Memory>(call(t.ana, t.workspaceId, "PATCH", `/memories/${bounded.id}`, { validUntil: null }));
+      const afterExplicitClear = await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan4 });
+      expect(afterExplicitClear.map((m) => [m.id, m.validUntil])).toEqual([[bounded.id, null]]);
+      // Historical replay at recordedAt = Jan 3 STILL excludes it at asOf = Jan 3!
+      expect(await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan3 })).toEqual([]);
+      // And after a further legacy edit at Jan 5, it stays unbounded (inherits seq=3's explicit clear)!
+      const legacyText2 = "Holiday shipping cutoff cleared (legacy edit 2).";
+      await server.deps.db
+        .update(schema.memories)
+        .set({ text: legacyText2, updatedAt: jan5 })
+        .where(eq(schema.memories.id, bounded.id));
+      await server.deps.db.insert(schema.memoryVersions).values({
+        id: newId("mv"),
+        workspaceId: t.workspaceId,
+        memoryId: bounded.id,
+        seq: 4,
+        op: "update",
+        text: legacyText2,
+        path: null,
+        archived: false,
+        sha256: contentSha256(legacyText2),
+        authorKind: "person",
+        authorId: t.ana.user.id,
+        reason: "legacy edit after clear",
+        validFrom: null,
+        validUntil: null,
+        createdAt: jan5,
+      });
+      const afterSecondLegacy = await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan5 });
+      expect(afterSecondLegacy.map((m) => [m.id, m.text, m.validUntil])).toEqual([
+        [bounded.id, legacyText2, null],
+      ]);
     },
     SERVER_TEST_MS,
   );
