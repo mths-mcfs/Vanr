@@ -284,6 +284,7 @@ export type {
   DatabaseUpdateInput,
   ExternalChannelBridge,
   ExternalChannelBridgeCreated,
+  ExternalChannelBridgeUpdated,
   ExternalChannelProvider,
   ExternalChannelSecretRotated,
   ExternalChannelTestResult,

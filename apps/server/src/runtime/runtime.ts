@@ -412,6 +412,8 @@ interface Live {
   fence?: RunFence;
   /** Optional predicate restricting which thread messages enter this run's prompt history. */
   historyFilter?: (row: MessageRow) => boolean;
+  /** External-bridge isolation: withholds compaction archive recall and scopes archives strictly to this run. */
+  externalIsolated?: boolean;
 }
 
 /**
@@ -1252,6 +1254,7 @@ export class AgentRuntime implements RuntimePort {
     admit?: () => Promise<boolean>;
     admissionScope?: string;
     historyFilter?: (row: MessageRow) => boolean;
+    externalIsolated?: boolean;
   }): Promise<
     | { ok: true; runId: string; done: Promise<void> }
     | { ok: false; code: "budget" | "personal_plan" | "busy" | "fenced" | "archived" }
@@ -1279,6 +1282,7 @@ export class AgentRuntime implements RuntimePort {
     if (planOwner !== null && planOwner !== personOf(trigger)) return { ok: false, code: "personal_plan" };
     if (stale()) return { ok: false, code: "fenced" };
     const threadId = trigger.threadId ?? (trigger.meta.spawnsThread ? trigger.id : null);
+    const externalIsolated = Boolean(input.externalIsolated || input.admissionScope?.startsWith("external:"));
     const key = input.admissionScope
       ? `${agent.id}:${channel.id}:${threadId ?? "-"}:${input.admissionScope}`
       : `${agent.id}:${channel.id}:${threadId ?? "-"}`;
@@ -1299,6 +1303,7 @@ export class AgentRuntime implements RuntimePort {
             replyMeta: input.replyMeta,
             limits: input.limits,
             historyFilter: input.historyFilter,
+            externalIsolated,
           });
           return { kind: "started" as const, runId };
         }
@@ -1929,6 +1934,7 @@ export class AgentRuntime implements RuntimePort {
     replyMeta?: MessageMeta;
     limits?: RunLimits;
     historyFilter?: (row: MessageRow) => boolean;
+    externalIsolated?: boolean;
   }): Promise<string> {
     const { db, hub } = this.deps;
     const { agent, channel } = input;
@@ -2021,6 +2027,7 @@ export class AgentRuntime implements RuntimePort {
       errorCode: null,
       limits: input.limits,
       historyFilter: input.historyFilter,
+      externalIsolated: input.externalIsolated,
     };
     // The stop began during the writes above and already stopped every run it saw: this one doesn't start (the
     // next boot fails its row as interrupted, as after a fall).
@@ -2333,7 +2340,8 @@ export class AgentRuntime implements RuntimePort {
       const tools = offered.filter(
         (t) =>
           (!t.builtin || claudeApi || (remote !== null && t.builtin !== COMPUTER_TOOLSET)) &&
-          !(draftFor && t.name === "ask_user"),
+          !(draftFor && t.name === "ask_user") &&
+          !(live.externalIsolated && t.name === "recall_compacted_history"),
       );
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
@@ -2372,11 +2380,12 @@ export class AgentRuntime implements RuntimePort {
         // If the compacted span contains requester-scoped blocks (search results, pruned requester-scoped
         // previews, or recalled restricted archives), never persist it with a shared (null) audience:
         // restrict recall to the triggering requester (or this run when no person triggered it).
-        const audienceUserId =
-          baseAudience ??
-          (hasRequesterScopedBlocks(entries)
-            ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
-            : null);
+        const audienceUserId = live.externalIsolated
+          ? `run:${live.runId}`
+          : (baseAudience ??
+            (hasRequesterScopedBlocks(entries)
+              ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
+              : null));
         const runUntrustedSources = untrustedSources(live.risk);
         const runUntrusted = live.risk.flags.has("A") || runUntrustedSources.length > 0;
         return {
@@ -2419,6 +2428,7 @@ export class AgentRuntime implements RuntimePort {
       const toolCtx: ToolContext = {
         deps: this.deps,
         draftFor,
+        ...(live.externalIsolated ? { externalIsolated: true } : {}),
         sourceChannelId: live.sourceChannelId ?? null,
         workspaceId: live.workspaceId,
         agent: live.agent,

@@ -14,12 +14,14 @@ import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
 import { errorBody, HttpError, param, readJson } from "../http";
 import {
+  admitUnauthenticatedWebhook,
   createExternalChannelBridge,
   deleteExternalChannelBridge,
   listExternalChannelBridges,
   MAX_ALLOWLIST_ENTRIES,
   MAX_EXTERNAL_WEBHOOK_BODY,
   receiveExternalChannelWebhook,
+  resolveVerifiedClientAddress,
   rotateExternalChannelSecret,
   testExternalChannelBridge,
   updateExternalChannelBridge,
@@ -101,11 +103,26 @@ async function readRawBytes(req: Request, limit: number): Promise<Uint8Array> {
 }
 
 async function handleInboundWebhook(c: Ctx, pathToken?: string) {
+  const deps = c.get("deps");
+  // Resolve verified socket peer IP (honoring forwarded headers ONLY from configured trustedProxies)
+  // and enforce the bounded unauthenticated admission limit BEFORE reading/buffering the request body!
+  const clientKey = resolveVerifiedClientAddress(
+    c.env?.remoteAddress,
+    {
+      xForwardedFor: c.req.header("x-forwarded-for"),
+      xRealIp: c.req.header("x-real-ip"),
+    },
+    deps.config.trustedProxies,
+  );
+  const admitted = admitUnauthenticatedWebhook(deps, clientKey);
+  if (!admitted.ok) {
+    c.header("retry-after", "60");
+    return c.json(errorBody(admitted.code, admitted.message), admitted.status);
+  }
+
   const rawBytes = await readRawBytes(c.req.raw, MAX_EXTERNAL_WEBHOOK_BODY);
-  const forwarded = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
-  const clientKey = forwarded || c.req.header("x-real-ip")?.trim() || "direct";
   const out = await receiveExternalChannelWebhook(
-    c.get("deps"),
+    deps,
     param(c, "bridgeId"),
     {
       chatwootSignature: c.req.header("x-chatwoot-signature"),
@@ -115,6 +132,7 @@ async function handleInboundWebhook(c: Ctx, pathToken?: string) {
       webhookSecret: c.req.header("x-webhook-secret"),
       authorization: c.req.header("authorization"),
       clientKey,
+      unauthAdmitted: true,
       ...(pathToken !== undefined ? { pathToken } : {}),
     },
     rawBytes,
@@ -153,8 +171,8 @@ export function registerExternalChannels(app: Hono<AppEnv>) {
   app.patch(`${WORKSPACE}/external-channels/:bridgeId`, async (c) => {
     const me = requirePermission(c, "configure");
     const input = await readJson(c, updateBridgeBody);
-    const bridge = await updateExternalChannelBridge(c.get("deps"), me, param(c, "bridgeId"), input);
-    return c.json({ bridge });
+    const updated = await updateExternalChannelBridge(c.get("deps"), me, param(c, "bridgeId"), input);
+    return c.json(updated);
   });
 
   app.delete(`${WORKSPACE}/external-channels/:bridgeId`, async (c) => {

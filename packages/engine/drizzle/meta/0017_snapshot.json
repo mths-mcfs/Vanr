@@ -1,5 +1,5 @@
 {
-  "id": "5e1842c9-0bb8-4f7f-bc5f-bc31a28c96ab",
+  "id": "61532fb3-5802-450b-b583-0376c4548918",
   "prevId": "fa56e00f-a431-4b2a-bab8-3bfbca5c9594",
   "version": "7",
   "dialect": "postgresql",
@@ -10069,7 +10069,7 @@
       "checkConstraints": {
         "external_channel_events_outbound_status_chk": {
           "name": "external_channel_events_outbound_status_chk",
-          "value": "\"external_channel_events\".\"outbound_status\" in ('pending', 'sent', 'failed', 'skipped', 'revoked')"
+          "value": "\"external_channel_events\".\"outbound_status\" in ('pending', 'sending', 'sent', 'failed', 'ambiguous', 'skipped', 'revoked')"
         }
       },
       "isRLSEnabled": false

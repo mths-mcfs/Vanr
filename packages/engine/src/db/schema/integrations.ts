@@ -590,6 +590,7 @@ export interface ExternalChannelOutboundPayload {
     conversationId: string | null;
     chatId: string | null;
     accountId: string | null;
+    instanceId: string | null;
     isGroup: boolean;
     text: string;
   };
@@ -615,7 +616,7 @@ export const externalChannelEvents = pgTable(
     runId: text("run_id"),
     replyMessageId: text("reply_message_id"),
     outboundStatus: text("outbound_status", {
-      enum: ["pending", "sent", "failed", "skipped", "revoked"],
+      enum: ["pending", "sending", "sent", "failed", "ambiguous", "skipped", "revoked"],
     })
       .notNull()
       .default("skipped"),
@@ -629,7 +630,7 @@ export const externalChannelEvents = pgTable(
   (t) => [
     check(
       "external_channel_events_outbound_status_chk",
-      sql`${t.outboundStatus} in ('pending', 'sent', 'failed', 'skipped', 'revoked')`,
+      sql`${t.outboundStatus} in ('pending', 'sending', 'sent', 'failed', 'ambiguous', 'skipped', 'revoked')`,
     ),
     foreignKey({
       name: "external_channel_events_bridge_tenant_fk",

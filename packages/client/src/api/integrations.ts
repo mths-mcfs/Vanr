@@ -263,7 +263,7 @@ export const integrations = {
   updateExternalChannelBridge: e(
     "PATCH",
     "/api/v1/workspaces/:workspaceId/external-channels/:bridgeId",
-    s.field("bridge", C.ExternalChannelBridge),
+    C.ExternalChannelBridgeUpdated,
   ).body<T.UpdateExternalChannelBridgeInput>(),
   deleteExternalChannelBridge: e(
     "DELETE",

@@ -434,6 +434,16 @@ export interface ExternalChannelSecretRotated {
   tokenizedWebhookUrl: string | null;
 }
 
+/**
+ * Returned when updating a bridge. When the destination (`baseUrl` or Z-API `instanceId`) changes,
+ * a new inbound webhook credential is bound to the new destination epoch and returned once here.
+ */
+export interface ExternalChannelBridgeUpdated {
+  bridge: ExternalChannelBridge;
+  webhookSecret?: string;
+  tokenizedWebhookUrl?: string | null;
+}
+
 export interface CreateExternalChannelBridgeInput {
   provider: ExternalChannelProvider;
   label: string;

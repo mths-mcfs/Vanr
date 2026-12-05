@@ -618,7 +618,7 @@
       "table": "external_channel_events",
       "name": "external_channel_events_outbound_status_chk",
       "type": "c",
-      "definition": "CHECK ((outbound_status = ANY (ARRAY['pending'::text, 'sent'::text, 'failed'::text, 'skipped'::text, 'revoked'::text])))"
+      "definition": "CHECK ((outbound_status = ANY (ARRAY['pending'::text, 'sending'::text, 'sent'::text, 'failed'::text, 'ambiguous'::text, 'skipped'::text, 'revoked'::text])))"
     },
     {
       "table": "external_channel_events",

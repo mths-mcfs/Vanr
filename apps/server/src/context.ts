@@ -154,6 +154,8 @@ export interface RuntimePort {
     admissionScope?: string;
     /** Optional predicate restricting which thread history rows are included in the model prompt. */
     historyFilter?: (row: MessageRow) => boolean;
+    /** When true, withholds internal compaction archive recall tools and scopes any new archives to this run. */
+    externalIsolated?: boolean;
   }): Promise<
     | { ok: true; runId: string; done: Promise<void> }
     | { ok: false; code: "budget" | "personal_plan" | "busy" | "fenced" | "archived" }
@@ -234,6 +236,9 @@ export interface WorkspaceMember {
 }
 
 export type AppEnv = {
+  Bindings: {
+    remoteAddress?: string | null;
+  };
   Variables: {
     deps: AppDeps;
     user: SessionUser | null;

@@ -21,8 +21,7 @@ CREATE TABLE "external_channel_bridges" (
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "external_channel_bridges_workspace_id_id_uq" UNIQUE("workspace_id","id"),
 	CONSTRAINT "external_channel_bridges_provider_chk" CHECK ("external_channel_bridges"."provider" in ('chatwoot', 'uazapi', 'zapi'))
-);
---> statement-breakpoint
+);--> statement-breakpoint
 CREATE TABLE "external_channel_conversations" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
@@ -33,8 +32,7 @@ CREATE TABLE "external_channel_conversations" (
 	"thread_root_message_id" text NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
-);
---> statement-breakpoint
+);--> statement-breakpoint
 CREATE TABLE "external_channel_events" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
@@ -54,9 +52,8 @@ CREATE TABLE "external_channel_events" (
 	"outbound_claimed_at" timestamp with time zone,
 	"received_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "external_channel_events_outbound_status_chk" CHECK ("external_channel_events"."outbound_status" in ('pending', 'sent', 'failed', 'skipped', 'revoked'))
-);
---> statement-breakpoint
+	CONSTRAINT "external_channel_events_outbound_status_chk" CHECK ("external_channel_events"."outbound_status" in ('pending', 'sending', 'sent', 'failed', 'ambiguous', 'skipped', 'revoked'))
+);--> statement-breakpoint
 ALTER TABLE "external_channel_bridges" ADD CONSTRAINT "external_channel_bridges_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_channel_bridges" ADD CONSTRAINT "external_channel_bridges_channel_tenant_fk" FOREIGN KEY ("workspace_id","channel_id") REFERENCES "public"."channels"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_channel_bridges" ADD CONSTRAINT "external_channel_bridges_agent_tenant_fk" FOREIGN KEY ("workspace_id","agent_id") REFERENCES "public"."agents"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

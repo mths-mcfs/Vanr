@@ -153,7 +153,9 @@ export function ExternalChannels({ workspaceId }: { workspaceId: string }) {
         .then(
           (updated) => {
             outcome.done(
-              t(updated.enabled ? "extCh.resumedToast" : "extCh.pausedToast", { name: updated.label }),
+              t(updated.bridge.enabled ? "extCh.resumedToast" : "extCh.pausedToast", {
+                name: updated.bridge.label,
+              }),
             );
           },
           (error: unknown) => {
@@ -391,6 +393,17 @@ export function ExternalChannels({ workspaceId }: { workspaceId: string }) {
           agents={agents.data ?? []}
           onClose={() => setEditing(null)}
           onCloseAutoFocus={focus.onCloseAutoFocus}
+          onSecretCreated={(rotated) => {
+            setBanner({
+              bridgeId: rotated.bridge.id,
+              provider: rotated.bridge.provider,
+              label: rotated.bridge.label,
+              webhookUrl: rotated.bridge.webhookUrl,
+              tokenizedWebhookUrl: rotated.tokenizedWebhookUrl,
+              webhookSecret: rotated.webhookSecret,
+              rotated: true,
+            });
+          }}
         />
       )}
       <ConfirmDialog
@@ -514,6 +527,7 @@ function BridgeDialog({
     (baseUrl.trim().replace(/\/+$/, "") !== existing.baseUrl ||
       (provider === "zapi" && instanceId.trim().length > 0));
   const needsApiToken = existing === undefined || destinationChanged;
+  const needsWebhookSecret = destinationChanged && provider === "chatwoot";
   const needsInstanceId = existing === undefined && provider === "zapi";
   const canSubmit =
     label.trim().length > 0 &&
@@ -521,6 +535,7 @@ function BridgeDialog({
     agentId.length > 0 &&
     baseUrl.trim().length > 0 &&
     (!needsApiToken || apiToken.trim().length > 0) &&
+    (!needsWebhookSecret || webhookSecret.trim().length >= 16) &&
     (!needsInstanceId || instanceId.trim().length > 0);
 
   const onSubmit = (event: React.FormEvent) => {
@@ -547,7 +562,14 @@ function BridgeDialog({
             },
           })
           .then(
-            () => {
+            (updated) => {
+              if (updated.webhookSecret) {
+                onSecretCreated?.({
+                  bridge: updated.bridge,
+                  webhookSecret: updated.webhookSecret,
+                  tokenizedWebhookUrl: updated.tokenizedWebhookUrl ?? null,
+                });
+              }
               setApiToken("");
               setClientToken("");
               setWebhookSecret("");

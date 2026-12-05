@@ -7,6 +7,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { schema } from "@vanr/engine/db";
+import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
@@ -20,10 +21,12 @@ import {
   receiveExternalChannelWebhook,
   recoverPendingExternalDeliveries,
   redactExternalWebhookPath,
+  resolveVerifiedClientAddress,
   sendExternalChannelReply,
   testExternalChannelBridge,
 } from "../src/integrations/external-channels";
 import { postMessage } from "../src/messages";
+import { recallCompactedHistory, runTool } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
@@ -191,20 +194,33 @@ describe("external channels bridge", () => {
       expect(dbRow?.sealedSecret).not.toContain(apiToken);
       expect(dbRow?.sealedSecret).not.toContain(created.body.webhookSecret);
 
-      // Changing baseUrl without a fresh replacement apiToken is rejected!
+      // Changing baseUrl without a fresh apiToken OR without a fresh Chatwoot webhookSecret is rejected!
       const badDestChange = await call(t1.admin, "PATCH", `${t1.w}/external-channels/${bid}`, {
         baseUrl: "https://other-chatwoot.example",
       });
       expect(badDestChange.status).toBe(400);
+      const missingSecretDestChange = await call(t1.admin, "PATCH", `${t1.w}/external-channels/${bid}`, {
+        baseUrl: "https://other-chatwoot.example",
+        apiToken: "test-chatwoot-api-secret-placeholder-2",
+      });
+      expect(missingSecretDestChange.status).toBe(400);
+      const sameSecretDestChange = await call(t1.admin, "PATCH", `${t1.w}/external-channels/${bid}`, {
+        baseUrl: "https://other-chatwoot.example",
+        apiToken: "test-chatwoot-api-secret-placeholder-2",
+        webhookSecret: created.body.webhookSecret,
+      });
+      expect(sameSecretDestChange.status).toBe(400);
 
-      // Changing baseUrl WITH a fresh replacement apiToken succeeds and bumps version.
+      // Changing baseUrl WITH a fresh replacement apiToken + new webhookSecret succeeds and bumps version.
       const goodDestChange = await call(t1.admin, "PATCH", `${t1.w}/external-channels/${bid}`, {
         baseUrl: "https://other-chatwoot.example",
         apiToken: "test-chatwoot-api-secret-placeholder-2",
+        webhookSecret: "test-chatwoot-new-epoch-secret-placeholder",
       });
       expect(goodDestChange.status).toBe(200);
       expect(goodDestChange.body.bridge.baseUrl).toBe("https://other-chatwoot.example");
       expect(goodDestChange.body.bridge.version).toBe(2);
+      expect(goodDestChange.body.webhookSecret).toBe("test-chatwoot-new-epoch-secret-placeholder");
 
       // Concurrent PATCH and secret rotation serialize under FOR UPDATE without losing updates.
       const [patchRes, rotRes] = await Promise.all([
@@ -1127,6 +1143,7 @@ describe("external channels bridge", () => {
             conversationId: "100",
             chatId: null,
             accountId: "9",
+            instanceId: null,
             isGroup: false,
             text: "Hi",
           },
@@ -1233,7 +1250,10 @@ describe("external channels bridge", () => {
         expect(firstOutbound?.path).toBe("/api/v1/accounts/77/conversations/321/messages");
         expect(firstOutbound?.token).toBe(apiToken);
         expect(firstOutbound?.body.message_type).toBe("outgoing");
-        expect(firstOutbound?.body.content_attributes).toEqual({ vanr_origin: true });
+        expect(firstOutbound?.body.content_attributes).toMatchObject({
+          vanr_origin: true,
+          vanr_event_id: expect.stringMatching(/^ece_/),
+        });
         expect(String(firstOutbound?.body.content ?? "").length).toBeGreaterThan(0);
       } finally {
         mockProvider.stop(true);
@@ -1294,19 +1314,133 @@ describe("external channels bridge", () => {
       expect(acc2Body.threadId).toBeTruthy();
       expect(acc1Body.threadId).not.toBe(acc2Body.threadId);
 
-      // Change destination baseUrl -> bumps destination_epoch! Reusing event id 5001 & account 101 conv 55
-      // MUST NOT be treated as duplicate AND MUST start a fresh thread (not inherit old destination's thread)!
+      // Change destination baseUrl -> requires new Chatwoot webhookSecret & bumps destination_epoch!
+      // Old-destination HMAC signature MUST fail with 401; new secret + reused event/conv IDs start fresh!
+      const cwSecretEpoch2 = "test-cw-epoch-hmac-placeholder-2";
       const destUpdate = await call(t.admin, "PATCH", `${t.w}/external-channels/${cwId}`, {
         baseUrl: "https://cw-b.example",
         apiToken: "test-cw-epoch-api-2",
+        webhookSecret: cwSecretEpoch2,
       });
       expect(destUpdate.status).toBe(200);
-      const newDestRes = await postCw(101, 55, 5001, "New destination same IDs");
+      expect(destUpdate.body.webhookSecret).toBe(cwSecretEpoch2);
+
+      // Delayed callback signed with old-epoch secret MUST fail closed (401)!
+      const staleEpochRes = await postCw(101, 55, 5001, "Delayed old-destination callback");
+      expect(staleEpochRes.status).toBe(401);
+
+      const ts2 = String(Math.floor(Date.now() / 1000));
+      const rawEpoch2 = JSON.stringify({
+        event: "message_created",
+        id: 5001,
+        message_type: "incoming",
+        private: false,
+        content: "New destination same IDs",
+        conversation: { id: 55 },
+        account: { id: 101 },
+        sender: { id: 1, name: "Customer", phone_number: "+5511999991111", type: "contact" },
+      });
+      const newDestRes = await fetch(`${server.url}/api/v1/hooks/external-channels/${cwId}`, {
+        method: "POST",
+        headers: {
+          "x-chatwoot-timestamp": ts2,
+          "x-chatwoot-signature": signChatwoot(cwSecretEpoch2, ts2, rawEpoch2),
+        },
+        body: rawEpoch2,
+      });
       expect(newDestRes.status).toBe(200);
       const newDestBody = await jsonOf<{ duplicate?: boolean; threadId?: string }>(newDestRes);
       expect(newDestBody.duplicate).toBeUndefined();
       expect(newDestBody.threadId).toBeTruthy();
       expect(newDestBody.threadId).not.toBe(acc1Body.threadId);
+
+      // 1b) Z-API instanceId change auto-rotates tokenized callback URL AND rejects mismatched payload.instanceId!
+      const zapiEp = await call(t.admin, "POST", `${t.w}/external-channels`, {
+        provider: "zapi",
+        label: "Z-API Epoch Binding",
+        channelId: t.general,
+        agentId: t.agent.id,
+        baseUrl: "https://api.z-api.example",
+        apiToken: "test-zapi-ep-token-1",
+        instanceId: "inst_old",
+      });
+      expect(zapiEp.status).toBe(201);
+      const zapiId: string = zapiEp.body.bridge.id;
+      const zapiOldSecret: string = zapiEp.body.webhookSecret;
+
+      const zapiSwitched = await call(t.admin, "PATCH", `${t.w}/external-channels/${zapiId}`, {
+        instanceId: "inst_new",
+        apiToken: "test-zapi-ep-token-2",
+      });
+      expect(zapiSwitched.status).toBe(200);
+      expect(zapiSwitched.body.webhookSecret).toBeTruthy();
+      expect(zapiSwitched.body.webhookSecret).not.toBe(zapiOldSecret);
+      expect(zapiSwitched.body.tokenizedWebhookUrl).toContain(
+        `/api/v1/hooks/external-channels/${zapiId}/${zapiSwitched.body.webhookSecret}`,
+      );
+      const zapiNewSecret: string = zapiSwitched.body.webhookSecret;
+
+      // Old-instance token is rejected (401).
+      expect(
+        (
+          await fetch(
+            `${server.url}/api/v1/hooks/external-channels/${zapiId}/${encodeURIComponent(zapiOldSecret)}`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                type: "ReceivedCallback",
+                instanceId: "inst_old",
+                messageId: "z-old-1",
+                phone: "5511999991111",
+                fromMe: false,
+                text: { message: "From old instance" },
+              }),
+            },
+          )
+        ).status,
+      ).toBe(401);
+
+      // New token with MISMATCHED payload.instanceId fails closed with 403 external_channel.instance_mismatch!
+      const mismatchRes = await fetch(
+        `${server.url}/api/v1/hooks/external-channels/${zapiId}/${encodeURIComponent(zapiNewSecret)}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            type: "ReceivedCallback",
+            instanceId: "inst_old",
+            messageId: "z-mismatch-1",
+            phone: "5511999991111",
+            fromMe: false,
+            text: { message: "Wrong instanceId" },
+          }),
+        },
+      );
+      expect(mismatchRes.status).toBe(403);
+      expect((await jsonOf<{ error: { code: string } }>(mismatchRes)).error.code).toBe(
+        "external_channel.instance_mismatch",
+      );
+      const zapiEventsAfterMismatch = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(eq(schema.externalChannelEvents.bridgeId, zapiId));
+      expect(zapiEventsAfterMismatch).toHaveLength(0);
+
+      // Matching instanceId with new token succeeds!
+      const matchRes = await fetch(
+        `${server.url}/api/v1/hooks/external-channels/${zapiId}/${encodeURIComponent(zapiNewSecret)}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            type: "ReceivedCallback",
+            instanceId: "inst_new",
+            messageId: "z-match-1",
+            phone: "5511999991111",
+            fromMe: false,
+            text: { message: "Right instanceId" },
+          }),
+        },
+      );
+      expect(matchRes.status).toBe(200);
 
       // 2) UAZAPI: 1:1 chatId distinct from sender routes reply to chatId; group chats isolate threads &
       //    refuse auto-reply when only an individual participant is allowlisted, sending to group chatId only
@@ -1398,6 +1532,60 @@ describe("external channels bridge", () => {
       await server.deps.runtime.settle();
       expect(outboundCalls).toHaveLength(1);
       expect(JSON.parse(outboundCalls[0]?.body ?? "{}").number).toBe("1203630123456789@g.us");
+
+      // 3) WhatsApp `@lid` namespace preservation: `5511999990077@lid` MUST NOT collide with
+      //    `5511999990077@s.whatsapp.net` in conversation threads, allowlist matching, or outbound payloads!
+      outboundCalls.length = 0;
+      const lidBlockedRes = await fetch(uazHook, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-lid-1",
+            sender: "5511999990077@lid",
+            chatId: "5511999990077@lid",
+            text: "Hello from LID",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(lidBlockedRes.status).toBe(200);
+      const lidBlockedBody = await jsonOf<{ threadId: string; autoReplied: boolean; reason: string }>(
+        lidBlockedRes,
+      );
+      expect(lidBlockedBody.threadId).toBeTruthy();
+      expect(lidBlockedBody.threadId).not.toBe(dmBody.threadId);
+      expect(lidBlockedBody.autoReplied).toBe(false);
+      expect(lidBlockedBody.reason).toBe("sender_not_allowlisted");
+      expect(outboundCalls).toHaveLength(0);
+
+      // Explicitly allowlisting `5511999990077@lid` authorizes auto-reply AND sends `5511999990077@lid` intact!
+      expect(
+        (
+          await call(t.admin, "PATCH", `${t.w}/external-channels/${uazId}`, {
+            allowlist: ["+5511999990077", "5511999990077@lid"],
+          })
+        ).status,
+      ).toBe(200);
+      const lidAllowedRes = await fetch(uazHook, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-lid-2",
+            sender: "5511999990077@lid",
+            chatId: "5511999990077@lid",
+            text: "Follow up from LID",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(lidAllowedRes.status).toBe(202);
+      const lidAllowedBody = await jsonOf<{ threadId: string }>(lidAllowedRes);
+      expect(lidAllowedBody.threadId).toBe(lidBlockedBody.threadId);
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(1);
+      expect(JSON.parse(outboundCalls[0]?.body ?? "{}").number).toBe("5511999990077@lid");
     },
     SERVER_TEST_MS,
   );
@@ -1940,71 +2128,414 @@ describe("external channels bridge", () => {
   );
 
   test(
-    "bounds rate limiter memory against unknown bridgeIds and protects authenticated bridge quota from invalid-signature spam",
+    "bounds rate limiter memory against unknown bridgeIds, uses verified peer IP BEFORE reading body, and protects authenticated quota",
     async () => {
-      const t = await setupWorkspace();
+      expect(resolveVerifiedClientAddress("::ffff:127.0.0.1", { xForwardedFor: "198.51.100.7" }, [])).toBe(
+        "127.0.0.1",
+      );
+      expect(
+        resolveVerifiedClientAddress("::ffff:127.0.0.1", { xForwardedFor: "1.1.1.1, 203.0.113.10" }, [
+          "127.0.0.1",
+        ]),
+      ).toBe("203.0.113.10");
+
+      // 1) Default server (no TRUSTED_PROXIES): spoofed X-Forwarded-For CANNOT bypass the admission limiter,
+      //    and a throttled request with an oversized body gets 429 BEFORE reading the body (never 413)!
       configureExternalChannelLimitsForTest({
         unauthMaxBuckets: 5,
-        unauthMaxPerWindow: 20,
+        unauthMaxPerWindow: 2,
         inboundMaxPerWindow: 2,
       });
-
-      const created = await call(t.admin, "POST", `${t.w}/external-channels`, {
-        provider: "uazapi",
-        label: "Protected Quota Bridge",
-        channelId: t.general,
-        agentId: t.agent.id,
-        baseUrl: "https://uaz-quota.example",
-        apiToken: "test-uaz-quota-api-placeholder",
+      const rA = await fetch(`${server.url}/api/v1/hooks/external-channels/ecb_unknown_a`, {
+        method: "POST",
+        headers: { "x-forwarded-for": "198.51.100.1" },
+        body: "{}",
       });
-      expect(created.status).toBe(201);
-      const bid: string = created.body.bridge.id;
-      const validHook = `${server.url}/api/v1/hooks/external-channels/${bid}/${encodeURIComponent(created.body.webhookSecret)}`;
-
-      // 1) Flood 20 distinct unknown bridgeIds from 20 distinct IPs -> unauth map stays bounded <= 5 and
-      //    authenticated bridge maps retain ZERO entries for unknown IDs!
-      for (let i = 0; i < 20; i++) {
-        const res = await fetch(`${server.url}/api/v1/hooks/external-channels/ecb_unknown_${i}`, {
-          method: "POST",
-          headers: { "x-forwarded-for": `198.51.100.${i + 1}` },
-          body: "{}",
-        });
-        expect(res.status).toBe(404);
-      }
-      const afterFlood = getExternalChannelRateLimiterStatsForTest();
-      expect(afterFlood.unauthBucketCount).toBeLessThanOrEqual(5);
-      expect(afterFlood.inboundBucketCount).toBe(0);
-      expect(afterFlood.inboundInFlightCount).toBe(0);
-
-      // 2) Spam 10 invalid-signature requests against the REAL bridgeId -> all 401, ZERO authenticated quota consumed!
-      for (let i = 0; i < 10; i++) {
-        const bad = await fetch(`${server.url}/api/v1/hooks/external-channels/${bid}/bad-token-${i}`, {
-          method: "POST",
-          headers: { "x-forwarded-for": "203.0.113.50" },
-          body: "{}",
-        });
-        expect(bad.status).toBe(401);
-      }
+      const rB = await fetch(`${server.url}/api/v1/hooks/external-channels/ecb_unknown_b`, {
+        method: "POST",
+        headers: { "x-forwarded-for": "198.51.100.2" },
+        body: "{}",
+      });
+      const rC = await fetch(`${server.url}/api/v1/hooks/external-channels/ecb_unknown_c`, {
+        method: "POST",
+        headers: { "x-forwarded-for": "198.51.100.3" },
+        body: "x".repeat(MAX_EXTERNAL_WEBHOOK_BODY + 64),
+      });
+      expect(rA.status).toBe(404);
+      expect(rB.status).toBe(404);
+      expect(rC.status).toBe(429);
+      expect(rC.headers.get("retry-after")).toBe("60");
+      expect(getExternalChannelRateLimiterStatsForTest().unauthBucketCount).toBe(1);
       expect(getExternalChannelRateLimiterStatsForTest().inboundBucketCount).toBe(0);
 
-      // 3) Valid authenticated webhooks from the legitimate provider IP still have their FULL quota (2/2)!
-      const mkValid = (id: string) =>
-        fetch(validHook, {
-          method: "POST",
-          headers: { "x-forwarded-for": "203.0.113.99" },
-          body: JSON.stringify({
-            EventType: "messages",
-            message: {
-              messageid: id,
-              sender: "5511999990055@s.whatsapp.net",
-              text: `Ok ${id}`,
-              fromMe: false,
-            },
-          }),
+      // 2) Trusted-proxy server: distinct real client IPs get bounded buckets (<= unauthMaxBuckets),
+      //    unknown bridgeIds never enter inboundWindows, and invalid-signature spam never spends bridge quota!
+      const proxyServer = await startTestServer({
+        env: {
+          ALLOW_PRIVATE_NETWORKS: "true",
+          ALLOW_PLAINTEXT_INTEGRATIONS: "true",
+          TRUSTED_PROXIES: "127.0.0.1,::1",
+        },
+      });
+      try {
+        const owner = await signedIn(proxyServer, "ProxyOwner", "proxy-rl@external-channels.test");
+        const { workspaceId, general } = await seedWorkspace(proxyServer, owner);
+        const agent = await seedAgent(proxyServer, workspaceId, owner, "proxybot", [general]);
+        const w = ws(workspaceId);
+
+        configureExternalChannelLimitsForTest({
+          unauthMaxBuckets: 5,
+          unauthMaxPerWindow: 20,
+          inboundMaxPerWindow: 2,
         });
-      expect((await mkValid("q-1")).status).toBe(200);
-      expect((await mkValid("q-2")).status).toBe(200);
-      expect((await mkValid("q-3")).status).toBe(429);
+
+        const created = await call(owner, "POST", `${w}/external-channels`, {
+          provider: "uazapi",
+          label: "Protected Quota Bridge",
+          channelId: general,
+          agentId: agent.id,
+          baseUrl: "https://uaz-quota.example",
+          apiToken: "test-uaz-quota-api-placeholder",
+        });
+        expect(created.status).toBe(201);
+        const bid: string = created.body.bridge.id;
+        const validHook = `${proxyServer.url}/api/v1/hooks/external-channels/${bid}/${encodeURIComponent(created.body.webhookSecret)}`;
+
+        for (let i = 0; i < 20; i++) {
+          const res = await fetch(`${proxyServer.url}/api/v1/hooks/external-channels/ecb_unknown_${i}`, {
+            method: "POST",
+            headers: { "x-forwarded-for": `198.51.100.${i + 1}` },
+            body: "{}",
+          });
+          expect(res.status).toBe(404);
+        }
+        const afterFlood = getExternalChannelRateLimiterStatsForTest();
+        expect(afterFlood.unauthBucketCount).toBeLessThanOrEqual(5);
+        expect(afterFlood.inboundBucketCount).toBe(0);
+        expect(afterFlood.inboundInFlightCount).toBe(0);
+
+        for (let i = 0; i < 10; i++) {
+          const bad = await fetch(`${proxyServer.url}/api/v1/hooks/external-channels/${bid}/bad-token-${i}`, {
+            method: "POST",
+            headers: { "x-forwarded-for": "203.0.113.50" },
+            body: "{}",
+          });
+          expect(bad.status).toBe(401);
+        }
+        expect(getExternalChannelRateLimiterStatsForTest().inboundBucketCount).toBe(0);
+
+        const mkValid = (id: string) =>
+          fetch(validHook, {
+            method: "POST",
+            headers: { "x-forwarded-for": "203.0.113.99" },
+            body: JSON.stringify({
+              EventType: "messages",
+              message: {
+                messageid: id,
+                sender: "5511999990055@s.whatsapp.net",
+                text: `Ok ${id}`,
+                fromMe: false,
+              },
+            }),
+          });
+        expect((await mkValid("q-1")).status).toBe(200);
+        expect((await mkValid("q-2")).status).toBe(200);
+        expect((await mkValid("q-3")).status).toBe(429);
+      } finally {
+        await proxyServer.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "withholds recall_compacted_history from external-isolated runs, fences receipt commit under FOR SHARE, and reconciles crashed sending rows to ambiguous without blind redelivery",
+    async () => {
+      const seenToolNames: string[][] = [];
+      const toolInspectProvider: ModelProvider = {
+        kind: "fake",
+        async *stream(req) {
+          seenToolNames.push(req.tools.map((t) => t.name));
+          const text = "SAFE_EXTERNAL_ANSWER";
+          yield { type: "text", text };
+          yield {
+            type: "turn",
+            content: [{ type: "text", text }],
+            raw: null,
+            stop: "end_turn",
+            usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0, cacheWriteTokens: 0 },
+          };
+        },
+      };
+
+      const sentPayloads: { headers: Record<string, string> }[] = [];
+
+      const isoServer = await startTestServer({
+        env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
+        modelProvider: toolInspectProvider,
+        fetchExternal: Object.assign(
+          async (_input: string | URL | Request, init?: RequestInit) => {
+            const headers: Record<string, string> = {};
+            new Headers(init?.headers).forEach((v, k) => {
+              headers[k.toLowerCase()] = v;
+            });
+            sentPayloads.push({ headers });
+            return Response.json({ ok: true });
+          },
+          { preconnect: () => {} },
+        ) as typeof fetch,
+      });
+
+      try {
+        const owner = await signedIn(isoServer, "CompOwner", "comp-iso@external-channels.test");
+        const { workspaceId, general } = await seedWorkspace(isoServer, owner);
+        const agent = await seedAgent(isoServer, workspaceId, owner, "compbot", [general]);
+        const w = ws(workspaceId);
+
+        const created = await call(owner, "POST", `${w}/external-channels`, {
+          provider: "uazapi",
+          label: "Compaction & Sending Fence",
+          channelId: general,
+          agentId: agent.id,
+          baseUrl: "https://uaz-comp.example",
+          apiToken: "test-comp-api-placeholder",
+          allowlist: ["+5511999997700"],
+          autoReplyEnabled: true,
+        });
+        expect(created.status).toBe(201);
+        const bid: string = created.body.bridge.id;
+        const secret: string = created.body.webhookSecret;
+
+        let statusCommittedBeforeFetch: string | undefined;
+        let attemptsCommittedBeforeFetch: number | undefined;
+        const res1 = await receiveExternalChannelWebhook(
+          isoServer.deps,
+          bid,
+          { pathToken: secret },
+          Buffer.from(
+            JSON.stringify({
+              EventType: "messages",
+              message: {
+                messageid: "comp-evt-1",
+                sender: "5511999997700@s.whatsapp.net",
+                text: "First customer question",
+                fromMe: false,
+              },
+            }),
+            "utf8",
+          ),
+          {
+            afterSendingCommitted: async () => {
+              const [ev] = await isoServer.deps.db
+                .select({
+                  outboundStatus: schema.externalChannelEvents.outboundStatus,
+                  outboundAttempts: schema.externalChannelEvents.outboundAttempts,
+                })
+                .from(schema.externalChannelEvents)
+                .where(eq(schema.externalChannelEvents.bridgeId, bid));
+              statusCommittedBeforeFetch = ev?.outboundStatus;
+              attemptsCommittedBeforeFetch = ev?.outboundAttempts;
+            },
+          },
+        );
+        expect(res1.status).toBe(202);
+        const threadId = "body" in res1 ? (res1.body.threadId ?? "") : "";
+        expect(threadId).toBeTruthy();
+        await isoServer.deps.runtime.settle();
+
+        expect(sentPayloads).toHaveLength(1);
+        expect(statusCommittedBeforeFetch).toBe("sending");
+        expect(attemptsCommittedBeforeFetch).toBe(1);
+        expect(sentPayloads[0]?.headers["idempotency-key"]).toMatch(/^vanr-extch-ece_/);
+        expect(seenToolNames[0]).toBeDefined();
+        expect(seenToolNames[0]).not.toContain("recall_compacted_history");
+
+        const staffRunId = newId("run");
+        await isoServer.deps.db.insert(schema.runs).values({
+          id: staffRunId,
+          workspaceId,
+          agentId: agent.id,
+          channelId: general,
+          threadId,
+          status: "done",
+          what: "Staff discussion",
+          model: agent.model,
+        });
+        await isoServer.deps.db.insert(schema.threadCompactionArchives).values({
+          id: newId("tca"),
+          workspaceId,
+          channelId: general,
+          threadId,
+          runId: staffRunId,
+          audienceUserId: null,
+          spanHash: "span_hash_staff_secret_1",
+          summary: "Internal staff strategy discussion",
+          tokenCount: 42,
+          entriesJson: [
+            {
+              role: "user",
+              content: [{ type: "text", text: "INTERNAL_COMPACTED_STAFF_SECRET: discount cap is 5%" }],
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        });
+
+        const [chRow] = await isoServer.deps.db
+          .select()
+          .from(schema.channels)
+          .where(eq(schema.channels.id, general));
+        const [agRow] = await isoServer.deps.db
+          .select()
+          .from(schema.agents)
+          .where(eq(schema.agents.id, agent.id));
+        const directOut = await runTool(
+          {
+            deps: isoServer.deps,
+            workspaceId,
+            agent: agRow!,
+            channel: chRow!,
+            runId: newId("run"),
+            threadId,
+            trigger: null,
+            externalIsolated: true,
+            signal: new AbortController().signal,
+            risk: new RiskTracker(),
+            delegate: async () => "",
+            requestApproval: async () => ({ id: "", decision: "rejected", reason: "test", byName: "test" }),
+            settleApproval: async () => {},
+            recordDecision: async () => {},
+            standingRule: async () => null,
+            review: async () => null,
+            ask: async () => null,
+            recordAction: async () => {},
+            toolTerminal: () => {},
+            postCard: async () => {
+              throw new Error("unused");
+            },
+          },
+          [recallCompactedHistory],
+          "recall_compacted_history",
+          { query: "INTERNAL_COMPACTED_STAFF_SECRET" },
+        );
+        expect(directOut.content).not.toContain("INTERNAL_COMPACTED_STAFF_SECRET");
+        expect(directOut.content).toContain("unavailable");
+
+        // Receipt-time FOR SHARE fence aborts cleanly if bridge is paused right before receipt commit tx!
+        const pausedBeforeCommit = await receiveExternalChannelWebhook(
+          isoServer.deps,
+          bid,
+          { pathToken: secret },
+          Buffer.from(
+            JSON.stringify({
+              EventType: "messages",
+              message: {
+                messageid: "comp-evt-paused-mid-receipt",
+                sender: "5511999997700@s.whatsapp.net",
+                text: "Should abort in committing tx",
+                fromMe: false,
+              },
+            }),
+            "utf8",
+          ),
+          {
+            beforeReceiptCommit: async () => {
+              await call(owner, "PATCH", `${w}/external-channels/${bid}`, { enabled: false });
+            },
+          },
+        );
+        expect(pausedBeforeCommit.status).toBe(409);
+        const abortedEvs = await isoServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(
+            and(
+              eq(schema.externalChannelEvents.bridgeId, bid),
+              eq(schema.externalChannelEvents.externalEventId, "comp-evt-paused-mid-receipt"),
+            ),
+          );
+        expect(abortedEvs).toHaveLength(0);
+
+        // Simulate hard crash AFTER `'sending'` committed (provider already received POST):
+        // neither webhook replay NOR recovery sweep may send a second provider POST!
+        await call(owner, "PATCH", `${w}/external-channels/${bid}`, { enabled: true });
+        const crashEventId = newId("ece");
+        const crashMsgId = newId("msg");
+        await isoServer.deps.db.insert(schema.messages).values({
+          id: crashMsgId,
+          workspaceId,
+          channelId: general,
+          threadId,
+          authorKind: "agent",
+          authorId: agent.id,
+          body: "Ambiguous crash inbound",
+          clientId: `extch:${bid}:e1:evt-crash-mid-send`,
+        });
+        await isoServer.deps.db.insert(schema.externalChannelEvents).values({
+          id: crashEventId,
+          workspaceId,
+          bridgeId: bid,
+          destinationEpoch: 1,
+          externalEventId: "evt-crash-mid-send",
+          externalConversationKey: "sender:5511999997700",
+          senderId: "5511999997700",
+          messageId: crashMsgId,
+          threadId,
+          outboundStatus: "sending",
+          outboundAttempts: 1,
+          outboundPayloadJson: {
+            expectedVersion: 3,
+            event: {
+              externalEventId: "evt-crash-mid-send",
+              senderId: "5511999997700@s.whatsapp.net",
+              senderName: null,
+              conversationId: "5511999997700@s.whatsapp.net",
+              chatId: "5511999997700@s.whatsapp.net",
+              accountId: null,
+              instanceId: null,
+              isGroup: false,
+              text: "Ambiguous crash inbound",
+            },
+          },
+          outboundClaimedAt: new Date(Date.now() - 120_000),
+        });
+
+        const sendsBeforeCrashRecovery = sentPayloads.length;
+        const replaySending = await receiveExternalChannelWebhook(
+          isoServer.deps,
+          bid,
+          { pathToken: secret },
+          Buffer.from(
+            JSON.stringify({
+              EventType: "messages",
+              message: {
+                messageid: "evt-crash-mid-send",
+                sender: "5511999997700@s.whatsapp.net",
+                text: "Ambiguous crash inbound",
+                fromMe: false,
+              },
+            }),
+            "utf8",
+          ),
+        );
+        expect(replaySending.status).toBe(200);
+        expect("body" in replaySending ? replaySending.body.duplicate : false).toBe(true);
+        expect(sentPayloads.length).toBe(sendsBeforeCrashRecovery);
+
+        const resumed = await recoverPendingExternalDeliveries(isoServer.deps);
+        expect(resumed).toBe(0);
+        await isoServer.deps.runtime.settle();
+        expect(sentPayloads.length).toBe(sendsBeforeCrashRecovery);
+
+        const [reconciled] = await isoServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(eq(schema.externalChannelEvents.id, crashEventId));
+        expect(reconciled?.outboundStatus).toBe("ambiguous");
+        expect(reconciled?.outboundError).toBe("ambiguous_send_after_crash");
+        expect(reconciled?.outboundClaimedAt).toBeNull();
+      } finally {
+        await isoServer.stop();
+      }
     },
     SERVER_TEST_MS,
   );

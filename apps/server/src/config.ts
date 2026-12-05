@@ -57,6 +57,8 @@ const EnvSchema = z.object({
   WEB_DIST: z.string().optional(),
   /** Extra accepted origins (comma separated). Required in production; outside it, defaults to Vite (localhost:5173). */
   TRUSTED_ORIGINS: z.string().optional(),
+  /** Reverse proxy peer IPs (comma separated) allowed to supply X-Forwarded-For / X-Real-IP headers. Empty = trust socket peer IP only. */
+  TRUSTED_PROXIES: z.string().optional(),
   EDITION: z.enum(["selfhost", "cloud"]).default("selfhost"),
   NODE_ENV: z.string().optional(),
   /** Integrations may talk to local network addresses (default: only in the selfhost edition). */
@@ -155,6 +157,8 @@ export interface Config {
   webDist: string;
   /** Extra origins that Better Auth and the WebSockets accept, besides the public URL. */
   trustedOrigins: string[];
+  /** Verified reverse proxy peer IPs allowed to forward client addresses; empty trusts direct socket peer IPs only. */
+  trustedProxies: string[];
   /** Web Push: fixed VAPID keys (production) or null to generate a local pair. */
   push: { vapid: { publicKey: string; privateKey: string } | null; subject: string };
   debate: { defaultMode: "debate" | "vote"; spendCapPercent: number };
@@ -321,6 +325,10 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     connectorTaskInlineMs: e.CONNECTOR_TASK_INLINE_MS,
     webDist: e.WEB_DIST ?? new URL("../../web/dist", import.meta.url).pathname,
     trustedOrigins: trustedOrigins.length ? trustedOrigins : [DEV_ORIGIN],
+    trustedProxies: (e.TRUSTED_PROXIES ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
     push: {
       vapid:
         e.VAPID_PUBLIC_KEY && e.VAPID_PRIVATE_KEY
