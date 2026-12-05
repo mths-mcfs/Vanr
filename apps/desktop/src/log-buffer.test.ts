@@ -120,4 +120,57 @@ describe("log ring buffer and secret redaction", () => {
       expect(item.message).not.toContain(jsonSecret);
     }
   });
+
+  test("StreamLineRedactor handles same-indent cookie pairs, mixed-quote unclosed secrets, and preserves same-indent JSON sibling after next-line token", () => {
+    const buf = new LogRingBuffer({ maxEntries: 50, maxBytes: 16_384, maxLineLength: 256 });
+    const push = buf.createStreamPusher("stdout");
+
+    const cookieA = ["same", "indent", "cookie", "a1"].join("_");
+    const cookieB = ["same", "indent", "cookie", "b2"].join("_");
+    const singleQuoteP1 = ["sq", "head", "part1"].join("_");
+    const singleQuoteP2 = ["sq", "cont", "part2"].join("_");
+    const doubleQuoteP2 = ["dq", "cont", "part3"].join("_");
+    const jsonNextTok = ["json", "next", "val4"].join("_");
+
+    // 1. Same-indent cookie continuations (with and without trailing semicolon).
+    push("Cookie: session=init;");
+    push(`refresh=${cookieA};`);
+    push(`extra_cookie=${cookieB}`);
+    push("Host: app.vanr.dev");
+
+    // 2. Unclosed single-quoted password containing a double quote, continued across lines.
+    push(`password='${singleQuoteP1}"embedded_dq`);
+    push(`${singleQuoteP2}"still_inside`);
+    push(`final_tail'`);
+    push("after-single-quote");
+
+    // 3. Unclosed double-quoted secret containing a single quote, continued on next line.
+    push(`"secret": "open'quote`);
+    push(`${doubleQuoteP2}'end"`);
+
+    // 4. Next-line JSON token followed by a same-indent non-secret `"status": "ok"` sibling field.
+    push("{");
+    push('"token":');
+    push(`  "${jsonNextTok}",`);
+    push('  "status": "ok"');
+    push("}");
+
+    const msgs = buf.entries().map((e) => e.message);
+    for (const secret of [
+      cookieA,
+      cookieB,
+      singleQuoteP1,
+      singleQuoteP2,
+      "final_tail",
+      doubleQuoteP2,
+      jsonNextTok,
+    ]) {
+      for (const msg of msgs) {
+        expect(msg).not.toContain(secret);
+      }
+    }
+    expect(msgs).toContain("Host: app.vanr.dev");
+    expect(msgs).toContain("after-single-quote");
+    expect(msgs).toContain('  "status": "ok"');
+  });
 });

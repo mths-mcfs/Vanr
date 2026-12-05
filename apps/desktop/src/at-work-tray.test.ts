@@ -646,4 +646,238 @@ describe("AtWork system tray controller", () => {
     expect(tray3.title).toBe("Vanr");
     expect(tray3.tooltip).toContain("Sign in required");
   });
+
+  test("subscribes immediately when channel.created arrives while connected so the very first run.status_changed refreshes the tray", async () => {
+    const cookieHeader = `vanr.session_token=${["chan", "created", "tok", "1"].join("_")}`;
+    const channelsList: { id: string; name: string; visibility: string }[] = [
+      { id: "ch_general", name: "general", visibility: "public" },
+    ];
+    const subscribedBySocket = new Map<Bun.ServerWebSocket<undefined>, Set<string>>();
+    const activeSockets: Bun.ServerWebSocket<undefined>[] = [];
+    let runsNow: { agentId: string; runId: string; status: string; channelId: string }[] = [];
+
+    const toChannel = (channelId: string, event: { type: string; [k: string]: unknown }) => {
+      const frame = JSON.stringify({ type: "event", channelId, seq: 1, event });
+      for (const [ws, chans] of subscribedBySocket) {
+        if (chans.has(channelId)) ws.send(frame);
+      }
+    };
+    const toWorkspace = (event: { type: string; [k: string]: unknown }) => {
+      const frame = JSON.stringify({ type: "event", scope: "workspace", event });
+      for (const ws of activeSockets) ws.send(frame);
+    };
+
+    const server = Bun.serve<undefined>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (req.headers.get("cookie") !== cookieHeader) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (url.pathname === "/api/v1/realtime") {
+          if (srv.upgrade(req)) return undefined;
+          return new Response("upgrade required", { status: 426 });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_newch/channels") {
+          return Response.json({ channels: channelsList });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_newch/agents") {
+          return Response.json({
+            agents: [{ id: "a1", name: "Ada", handle: "ada", archivedAt: null }],
+          });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_newch/active-runs") {
+          return Response.json({ runs: runsNow });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        open(ws) {
+          activeSockets.push(ws);
+          subscribedBySocket.set(ws, new Set());
+          ws.send(JSON.stringify({ type: "ready", workspaceId: "ws_newch", userId: "usr_1" }));
+        },
+        message(ws, raw) {
+          const frame = JSON.parse(String(raw)) as { type?: string; channelId?: string };
+          if (frame.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong" }));
+            return;
+          }
+          if (frame.type === "subscribe" && typeof frame.channelId === "string") {
+            const exists = channelsList.some((c) => c.id === frame.channelId);
+            if (!exists) {
+              ws.send(JSON.stringify({ type: "error", code: "forbidden", channelId: frame.channelId }));
+              return;
+            }
+            subscribedBySocket.get(ws)?.add(frame.channelId);
+            ws.send(
+              JSON.stringify({ type: "subscribed", channelId: frame.channelId, epoch: "gen_1", seq: 0 }),
+            );
+          }
+        },
+        close(ws) {
+          subscribedBySocket.delete(ws);
+        },
+      },
+    });
+    servers.push(server);
+
+    const runtime = createHeadlessDesktopRuntime();
+    const tray = runtime.createTray({ title: "Vanr" });
+    const client = new HttpAtWorkClient({
+      serverUrl: `http://127.0.0.1:${server.port}`,
+      workspaceId: "ws_newch",
+      getAuthHeaders: () => ({ cookie: cookieHeader }),
+      realtimeWebSocket: true,
+    });
+    const controller = new AtWorkTrayController({
+      tray,
+      client,
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller);
+
+    controller.start();
+    const isSubscribedTo = (channelId: string) => {
+      const sock = activeSockets[0];
+      return Boolean(sock && subscribedBySocket.get(sock)?.has(channelId));
+    };
+    await waitFor(
+      () =>
+        controller.getSnapshot().status === "ok" &&
+        activeSockets.length === 1 &&
+        isSubscribedTo("ch_general"),
+      4_000,
+    );
+    expect(tray.title).toBe("Vanr");
+
+    // A brand-new public channel is created while the tray socket is already connected.
+    channelsList.push({ id: "ch_brand_new", name: "launch", visibility: "public" });
+    toWorkspace({ type: "channel.created", channelId: "ch_brand_new" });
+
+    await waitFor(() => isSubscribedTo("ch_brand_new"), 2_000);
+
+    // Very first run.status_changed on the newly created channel immediately updates the tray!
+    runsNow = [{ agentId: "a1", runId: "r_first", status: "running", channelId: "ch_brand_new" }];
+    toChannel("ch_brand_new", {
+      type: "run.status_changed",
+      runId: "r_first",
+      agentId: "a1",
+      status: "running",
+    });
+
+    await waitFor(() => controller.getSnapshot().activeAgents.length === 1, 2_000);
+    expect(tray.title).toBe("Vanr (1)");
+  });
+
+  test("invalidates in-flight HTTP 200 polls on 4401 and 4003 auth loss so delayed responses cannot restore active count", async () => {
+    const cookieHeader = `vanr.session_token=${["overlap", "auth", "tok", "1"].join("_")}`;
+
+    for (const closeCode of [4401, 4003] as const) {
+      let holdNextActiveRuns = false;
+      const held: { release: (() => void) | null; started: boolean } = { release: null, started: false };
+      const activeSockets: Bun.ServerWebSocket<undefined>[] = [];
+
+      const server = Bun.serve<undefined>({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req, srv) {
+          const url = new URL(req.url);
+          if (req.headers.get("cookie") !== cookieHeader) {
+            return new Response("unauthorized", { status: 401 });
+          }
+          if (url.pathname === "/api/v1/realtime") {
+            if (srv.upgrade(req)) return undefined;
+            return new Response("upgrade required", { status: 426 });
+          }
+          if (url.pathname === "/api/v1/workspaces/ws_overlap/channels") {
+            return Response.json({ channels: [{ id: "ch_1", name: "general", visibility: "public" }] });
+          }
+          if (url.pathname === "/api/v1/workspaces/ws_overlap/agents") {
+            return Response.json({
+              agents: [{ id: "a1", name: "Ada", handle: "ada", archivedAt: null }],
+            });
+          }
+          if (url.pathname === "/api/v1/workspaces/ws_overlap/active-runs") {
+            if (holdNextActiveRuns) {
+              held.started = true;
+              return new Promise<Response>((resolve) => {
+                held.release = () =>
+                  resolve(
+                    Response.json({
+                      runs: [{ agentId: "a1", runId: "r_stale", status: "running", channelId: "ch_1" }],
+                    }),
+                  );
+              });
+            }
+            return Response.json({
+              runs: [{ agentId: "a1", runId: "r_init", status: "running", channelId: "ch_1" }],
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+        websocket: {
+          open(ws) {
+            activeSockets.push(ws);
+            ws.send(JSON.stringify({ type: "ready", workspaceId: "ws_overlap", userId: "usr_1" }));
+          },
+          message(ws, raw) {
+            const frame = JSON.parse(String(raw)) as { type?: string; channelId?: string };
+            if (frame.type === "subscribe" && frame.channelId) {
+              ws.send(
+                JSON.stringify({ type: "subscribed", channelId: frame.channelId, epoch: "gen_1", seq: 0 }),
+              );
+            }
+          },
+        },
+      });
+      servers.push(server);
+
+      const runtime = createHeadlessDesktopRuntime();
+      const tray = runtime.createTray({ title: "Vanr" });
+      const client = new HttpAtWorkClient({
+        serverUrl: `http://127.0.0.1:${server.port}`,
+        workspaceId: "ws_overlap",
+        getAuthHeaders: () => ({ cookie: cookieHeader }),
+        realtimeWebSocket: true,
+      });
+      const controller = new AtWorkTrayController({
+        tray,
+        client,
+        runnerStatus: makeRunnerStatus("running"),
+        pollIntervalMs: 60_000,
+      });
+      controllers.push(controller);
+
+      controller.start();
+      await waitFor(() => controller.getSnapshot().status === "ok" && activeSockets.length === 1, 3_000);
+      expect(tray.title).toBe("Vanr (1)");
+
+      // Start an overlapping refresh and hold its HTTP 200 active-runs response in flight.
+      holdNextActiveRuns = true;
+      const inflightRefresh = controller.refreshNow();
+      await waitFor(() => held.started, 2_000);
+
+      // Deliver terminal auth close (4401 or 4003) BEFORE releasing the held 200 response.
+      activeSockets[0]?.close(closeCode, "auth ended");
+      await waitFor(() => controller.getSnapshot().status === "auth_required", 2_000);
+      expect(tray.title).toBe("Vanr");
+      expect(controller.getSnapshot().activeAgents).toEqual([]);
+
+      // Now release the stale HTTP 200 response -> MUST NOT overwrite auth_required or restore Vanr (1)!
+      held.release?.();
+      await inflightRefresh;
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(controller.getSnapshot().status).toBe("auth_required");
+      expect(controller.getSnapshot().activeAgents).toEqual([]);
+      expect(tray.title).toBe("Vanr");
+      expect(tray.tooltip).toContain("Sign in required");
+
+      controller.stop();
+      server.stop(true);
+    }
+  });
 });

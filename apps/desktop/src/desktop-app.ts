@@ -69,6 +69,7 @@ export interface DesktopAppOptions {
   readonly runnerExecPath?: string;
   readonly runnerExtraEnv?: Record<string, string>;
   readonly gracefulStopTimeoutMs?: number;
+  readonly pairCancelGraceMs?: number;
   readonly atWorkClient?: AtWorkClient | null;
   readonly getAuthHeaders?: () => Record<string, string>;
   readonly fetch?: AtWorkFetchLike;
@@ -174,6 +175,7 @@ export class DesktopApp {
       logBuffer: this.logBuffer,
       autoUpdate: this.config.runnerAutoUpdate,
       gracefulStopTimeoutMs: options.gracefulStopTimeoutMs,
+      pairCancelGraceMs: options.pairCancelGraceMs,
     });
   }
 

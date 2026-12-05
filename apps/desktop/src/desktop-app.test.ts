@@ -707,14 +707,25 @@ setInterval(() => {}, 1000);
     expect(app.getSetupState().runner.runnerId).toBe("runner_delayed_1");
   });
 
-  test("before-quit during an active pending pairing immediately cancels and reaps the pairing child", async () => {
-    const pairPidFile = join(root, "quit-during-pair.pid");
+  test("before-quit during an active pending pairing immediately cancels and reaps a SIGTERM-ignoring pairing tree under DEFAULT app options (<1s)", async () => {
+    const pidsFile = join(root, "quit-during-pair-tree.json");
+    const grandScript = join(root, "pair-grandchild.ts");
     const pendingPairStub = join(root, "pending-pair-stub.ts");
+    writeFileSync(grandScript, `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
     writeFileSync(
       pendingPairStub,
       `
+import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(pairPidFile)}, String(process.pid));
+const detachedChild = spawn(process.execPath, [${JSON.stringify(grandScript)}], {
+  stdio: "ignore",
+  detached: true,
+});
+detachedChild.unref();
+writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({
+  pairPid: process.pid,
+  detachedChildPid: detachedChild.pid,
+}));
 console.log("Code: QUT·111");
 console.log("Open http://127.0.0.1:4123/pair?code=QUT111");
 process.on("SIGTERM", () => {});
@@ -724,11 +735,11 @@ setInterval(() => {}, 1000);
 
     const configDir = join(root, "quit-pair-cfg");
     const runtime = createHeadlessDesktopRuntime();
+    // Deliberately use DEFAULT DesktopApp/RunnerSupervisor options (no gracefulStopTimeoutMs or pairCancelGraceMs override!).
     const app = new DesktopApp({
       runtime,
       configDir,
       runnerEntry: pendingPairStub,
-      gracefulStopTimeoutMs: 150,
     });
     apps.push(app);
     await app.start();
@@ -743,22 +754,27 @@ setInterval(() => {}, 1000);
     expect(started.started).toBe(true);
 
     await waitFor(
-      () => app.getSetupState().pairingPrompt?.userCode === "QUT·111" && Bun.file(pairPidFile).size > 0,
+      () => app.getSetupState().pairingPrompt?.userCode === "QUT·111" && Bun.file(pidsFile).size > 0,
       4_000,
     );
-    const pairChildPid = Number(readFileSync(pairPidFile, "utf8").trim());
+    const { pairPid, detachedChildPid } = JSON.parse(readFileSync(pidsFile, "utf8")) as {
+      pairPid: number;
+      detachedChildPid: number;
+    };
     const subreaperPid = app.supervisor.status().pid as number;
-    expect(isPidAlive(pairChildPid)).toBe(true);
+    expect(isPidAlive(pairPid)).toBe(true);
+    expect(isPidAlive(detachedChildPid)).toBe(true);
 
     const t0 = Date.now();
-    // Synchronous before-quit veto initiates async shutdown which MUST cancel pairing right away.
+    // Synchronous before-quit veto initiates async shutdown which MUST cancel & reap the pairing tree in <1s under defaults.
     expect(runtime.quit()).toBe(false);
     expect(runtime.quitCalled).toBe(false);
 
     await waitFor(() => runtime.quitCalled, 2_000);
     const quitDurationMs = Date.now() - t0;
     expect(quitDurationMs).toBeLessThan(1_000);
-    expect(isPidAlive(pairChildPid)).toBe(false);
+    expect(isPidAlive(pairPid)).toBe(false);
+    expect(isPidAlive(detachedChildPid)).toBe(false);
     expect(isPidAlive(subreaperPid)).toBe(false);
   });
 });

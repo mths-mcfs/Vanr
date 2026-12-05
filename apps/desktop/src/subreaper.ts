@@ -205,17 +205,19 @@ let shuttingDown = false;
 let resolveRunnerExit = null;
 const runnerExitPromise = new Promise((r) => { resolveRunnerExit = r; });
 
-async function finishAndExit(code, signal) {
+async function finishAndExit(code, signal, alreadyEscalated = false) {
   reapZombies();
   let tree = collectDescendants(runnerPid, runnerPgid);
   if (tree.pids.size > 0 || tree.groups.size > 0) {
-    signalSet(tree.pids, tree.groups, "SIGTERM");
-    const graceEnd = Date.now() + graceMs;
-    while (Date.now() < graceEnd) {
-      reapZombies();
-      tree = collectDescendants(runnerPid, runnerPgid);
-      if (tree.pids.size === 0 && tree.groups.size === 0) break;
-      await sleep(POLL_MS);
+    if (!alreadyEscalated) {
+      signalSet(tree.pids, tree.groups, "SIGTERM");
+      const graceEnd = Date.now() + graceMs;
+      while (Date.now() < graceEnd) {
+        reapZombies();
+        tree = collectDescendants(runnerPid, runnerPgid);
+        if (tree.pids.size === 0 && tree.groups.size === 0) break;
+        await sleep(POLL_MS);
+      }
     }
     if (tree.pids.size > 0 || tree.groups.size > 0) {
       const killEnd = Date.now() + HARD_KILL_CAP_MS;
@@ -260,7 +262,9 @@ async function beginParentStop(sig) {
   while (!runnerExited && Date.now() < graceEnd) {
     await Promise.race([runnerExitPromise, sleep(POLL_MS)]);
   }
+  let escalated = false;
   if (!runnerExited) {
+    escalated = true;
     const stuckTree = collectDescendants(runnerPid, runnerPgid);
     signalSet(stuckTree.pids, stuckTree.groups, "SIGKILL");
     if (runnerPid > 1) {
@@ -270,7 +274,7 @@ async function beginParentStop(sig) {
     await Promise.race([runnerExitPromise, sleep(HARD_KILL_CAP_MS)]);
   }
 
-  await finishAndExit(runnerExitCode, runnerExitSignal ?? sig);
+  await finishAndExit(runnerExitCode, runnerExitSignal ?? sig, escalated);
 }
 
 const onSignal = (sig) => {

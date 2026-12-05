@@ -424,6 +424,8 @@ export class HttpAtWorkClient implements AtWorkClient {
   private readonly subscribedChannels = new Set<string>();
   private knownChannelIds = new Set<string>();
   private channelSyncInFlight: Promise<void> | null = null;
+  private channelSyncVersion = 0;
+  private channelSyncPending = false;
 
   constructor(options: HttpAtWorkClientOptions) {
     this.serverUrl = validateServerUrl(options.serverUrl);
@@ -473,10 +475,17 @@ export class HttpAtWorkClient implements AtWorkClient {
       throw new AtWorkClientError("invalid_payload", "Invalid active-runs response payload");
     }
 
+    let addedFromRuns = false;
     for (const run of parsedRuns.data.runs) {
       if (run.channelId && run.channelId.length >= 1 && run.channelId.length <= 64) {
-        this.knownChannelIds.add(run.channelId);
+        if (!this.knownChannelIds.has(run.channelId)) {
+          this.knownChannelIds.add(run.channelId);
+          addedFromRuns = true;
+        }
       }
+    }
+    if (addedFromRuns) {
+      this.channelSyncVersion++;
     }
     if (this.activeSocket && this.activeSocket.readyState === WS_READY_OPEN) {
       this.reconcileSocketSubscriptions();
@@ -497,8 +506,12 @@ export class HttpAtWorkClient implements AtWorkClient {
    */
   private syncChannelSubscriptions(signal: AbortSignal, callbacks?: AtWorkEventCallbacks): Promise<void> {
     if (signal.aborted) return Promise.resolve();
-    if (this.channelSyncInFlight) return this.channelSyncInFlight;
+    if (this.channelSyncInFlight) {
+      this.channelSyncPending = true;
+      return this.channelSyncInFlight;
+    }
 
+    const startedVersion = this.channelSyncVersion;
     const run = (async () => {
       try {
         const ws = encodeURIComponent(this.workspaceId);
@@ -511,7 +524,15 @@ export class HttpAtWorkClient implements AtWorkClient {
         for (const ch of parsed.data.channels) {
           nextChannels.add(ch.id);
         }
-        this.knownChannelIds = nextChannels;
+        if (startedVersion === this.channelSyncVersion) {
+          this.knownChannelIds = nextChannels;
+        } else {
+          // A newer channel.created event arrived mid-fetch: keep newly learned channels and re-sync.
+          for (const id of nextChannels) {
+            this.knownChannelIds.add(id);
+          }
+          this.channelSyncPending = true;
+        }
         this.reconcileSocketSubscriptions();
       } catch (err) {
         if (signal.aborted) return;
@@ -529,6 +550,10 @@ export class HttpAtWorkClient implements AtWorkClient {
     })().finally(() => {
       if (this.channelSyncInFlight === run) {
         this.channelSyncInFlight = null;
+      }
+      if (this.channelSyncPending && !signal.aborted) {
+        this.channelSyncPending = false;
+        void this.syncChannelSubscriptions(signal, callbacks);
       }
     });
 
@@ -722,6 +747,15 @@ export class HttpAtWorkClient implements AtWorkClient {
             if (RELEVANT_RUN_EVENTS.has(frame.event.type)) {
               handlers.onRelevantEvent(frame.event.type);
             } else if (CHANNEL_LIST_EVENTS.has(frame.event.type)) {
+              const eventChannelId =
+                typeof (frame.event as { channelId?: unknown }).channelId === "string"
+                  ? (frame.event as { channelId: string }).channelId
+                  : null;
+              this.channelSyncVersion++;
+              if (eventChannelId && eventChannelId.length >= 1 && eventChannelId.length <= 64) {
+                this.knownChannelIds.add(eventChannelId);
+                this.reconcileSocketSubscriptions();
+              }
               void this.syncChannelSubscriptions(signal, handlers);
             }
           }
@@ -1081,7 +1115,10 @@ export class AtWorkTrayController {
 
   private started = false;
   private generation = 0;
+  private sessionEpoch = 0;
   private sessionAbort: AbortController | null = null;
+  private realtimeAbort: AbortController | null = null;
+  private pollAbort: AbortController | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight: Promise<void> | null = null;
   private realtimeRunning = false;
@@ -1122,10 +1159,11 @@ export class AtWorkTrayController {
     if (this.started) return;
     this.started = true;
     const gen = ++this.generation;
+    this.sessionEpoch++;
     this.sessionAbort = new AbortController();
     this.renderTray();
     if (this.client) {
-      this.startRealtimeLoop(gen, this.sessionAbort.signal);
+      this.startRealtimeLoop(gen, this.sessionEpoch);
       void this.pollOnce(gen);
     }
   }
@@ -1134,9 +1172,10 @@ export class AtWorkTrayController {
   stop(): void {
     this.started = false;
     this.generation++;
+    this.sessionEpoch++;
     this.clearPollTimer();
-    this.pollInFlight = null;
-    this.realtimeRunning = false;
+    this.abortInFlightPoll("tray_stopped");
+    this.abortRealtime("tray_stopped");
     if (this.sessionAbort) {
       this.sessionAbort.abort(new Error("tray_stopped"));
       this.sessionAbort = null;
@@ -1184,12 +1223,13 @@ export class AtWorkTrayController {
   async refreshNow(): Promise<AtWorkSnapshot> {
     if (!this.client) return this.getSnapshot();
     const gen = this.generation;
+    const epoch = this.sessionEpoch;
     const controller = this.sessionAbort ?? new AbortController();
     this.clearPollTimer();
-    await this.runSinglePoll(gen, controller.signal);
-    if (this.started && gen === this.generation) {
+    await this.runSinglePoll(gen, epoch, controller.signal);
+    if (this.started && gen === this.generation && epoch === this.sessionEpoch) {
       if (this.snapshot.status === "ok" && !this.realtimeRunning && this.sessionAbort) {
-        this.startRealtimeLoop(gen, this.sessionAbort.signal);
+        this.startRealtimeLoop(gen, this.sessionEpoch);
       }
       this.scheduleNextPoll(gen);
     }
@@ -1201,6 +1241,44 @@ export class AtWorkTrayController {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+  }
+
+  private abortInFlightPoll(reason: string): void {
+    if (this.pollAbort) {
+      this.pollAbort.abort(new Error(reason));
+      this.pollAbort = null;
+    }
+    this.pollInFlight = null;
+  }
+
+  private abortRealtime(reason: string): void {
+    this.realtimeRunning = false;
+    if (this.realtimeAbort) {
+      this.realtimeAbort.abort(new Error(reason));
+      this.realtimeAbort = null;
+    }
+  }
+
+  /**
+   * Invalidates the active session epoch, aborts any in-flight HTTP poll or realtime socket,
+   * clears stale active agents/runs, and transitions the tray immediately into `auth_required`.
+   */
+  private handleAuthLoss(reason: string, failures: number): void {
+    this.sessionEpoch++;
+    this.clearPollTimer();
+    this.abortInFlightPoll("auth_ended");
+    this.abortRealtime("auth_ended");
+    this.hydrated = false;
+    this.previousActiveById.clear();
+    this.snapshot = {
+      status: "auth_required",
+      activeAgents: [],
+      activeRuns: [],
+      lastUpdatedAt: this.snapshot.lastUpdatedAt,
+      lastError: reason,
+      consecutiveFailures: failures,
+    };
+    this.renderTray();
   }
 
   private scheduleNextPoll(gen: number): void {
@@ -1223,42 +1301,47 @@ export class AtWorkTrayController {
     this.pollTimer.unref?.();
   }
 
-  private startRealtimeLoop(gen: number, signal: AbortSignal): void {
+  private startRealtimeLoop(gen: number, epoch: number): void {
     const client = this.client;
-    if (!client?.connectEvents || this.realtimeRunning) return;
+    if (!client?.connectEvents || this.realtimeRunning || !this.sessionAbort) return;
     this.realtimeRunning = true;
+    const rtAbort = new AbortController();
+    this.realtimeAbort = rtAbort;
+    const parentSignal = this.sessionAbort.signal;
+    const onParentAbort = () => rtAbort.abort(parentSignal.reason);
+    if (parentSignal.aborted) {
+      rtAbort.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const signal = rtAbort.signal;
+
     void client
       .connectEvents(signal, {
         onRelevantEvent: () => {
-          if (gen !== this.generation || signal.aborted) return;
+          if (gen !== this.generation || epoch !== this.sessionEpoch || signal.aborted) return;
           this.clearPollTimer();
           void this.pollOnce(gen);
         },
         onReconnect: () => {
-          if (gen !== this.generation || signal.aborted) return;
+          if (gen !== this.generation || epoch !== this.sessionEpoch || signal.aborted) return;
           this.clearPollTimer();
           void this.pollOnce(gen);
         },
         onAuthEnded: () => {
-          if (gen !== this.generation || signal.aborted) return;
-          this.hydrated = false;
-          this.previousActiveById.clear();
-          this.snapshot = {
-            status: "auth_required",
-            activeAgents: [],
-            activeRuns: [],
-            lastUpdatedAt: this.snapshot.lastUpdatedAt,
-            lastError: "Session ended; sign in again",
-            consecutiveFailures: this.snapshot.consecutiveFailures,
-          };
-          this.renderTray();
+          if (gen !== this.generation || epoch !== this.sessionEpoch || signal.aborted) return;
+          this.handleAuthLoss("Session ended; sign in again", this.snapshot.consecutiveFailures);
         },
       })
       .catch(() => {
         // Polling remains authoritative if realtime fails.
       })
       .finally(() => {
-        if (gen === this.generation) {
+        parentSignal.removeEventListener("abort", onParentAbort);
+        if (this.realtimeAbort === rtAbort) {
+          this.realtimeAbort = null;
+        }
+        if (gen === this.generation && epoch === this.sessionEpoch) {
           this.realtimeRunning = false;
         }
       });
@@ -1266,25 +1349,42 @@ export class AtWorkTrayController {
 
   private async pollOnce(gen: number): Promise<void> {
     if (!this.started || gen !== this.generation || !this.sessionAbort) return;
-    await this.runSinglePoll(gen, this.sessionAbort.signal);
+    const epoch = this.sessionEpoch;
+    await this.runSinglePoll(gen, epoch, this.sessionAbort.signal);
     if (
       this.started &&
       gen === this.generation &&
+      epoch === this.sessionEpoch &&
       this.snapshot.status === "ok" &&
       !this.realtimeRunning &&
       this.sessionAbort
     ) {
-      this.startRealtimeLoop(gen, this.sessionAbort.signal);
+      this.startRealtimeLoop(gen, this.sessionEpoch);
     }
-    this.scheduleNextPoll(gen);
+    if (this.started && gen === this.generation && epoch === this.sessionEpoch) {
+      this.scheduleNextPoll(gen);
+    }
   }
 
-  private async runSinglePoll(gen: number, signal: AbortSignal): Promise<void> {
+  private async runSinglePoll(gen: number, epoch: number, parentSignal: AbortSignal): Promise<void> {
     if (this.pollInFlight) {
       await this.pollInFlight;
       return;
     }
-    const run = this.executePoll(gen, signal).finally(() => {
+    const pollController = new AbortController();
+    const onParentAbort = () => pollController.abort(parentSignal.reason);
+    if (parentSignal.aborted) {
+      pollController.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    this.pollAbort = pollController;
+
+    const run = this.executePoll(gen, epoch, pollController.signal).finally(() => {
+      parentSignal.removeEventListener("abort", onParentAbort);
+      if (this.pollAbort === pollController) {
+        this.pollAbort = null;
+      }
       if (this.pollInFlight === run) {
         this.pollInFlight = null;
       }
@@ -1293,13 +1393,13 @@ export class AtWorkTrayController {
     await run;
   }
 
-  private async executePoll(gen: number, signal: AbortSignal): Promise<void> {
+  private async executePoll(gen: number, epoch: number, signal: AbortSignal): Promise<void> {
     const client = this.client;
-    if (!client || signal.aborted) return;
+    if (!client || signal.aborted || gen !== this.generation || epoch !== this.sessionEpoch) return;
 
     try {
       const data = await client.fetchAtWork(signal);
-      if (gen !== this.generation || signal.aborted) return;
+      if (gen !== this.generation || epoch !== this.sessionEpoch || signal.aborted) return;
 
       const activeAgents = selectAgentsAtWork(data.agents, data.runs);
       this.snapshot = {
@@ -1313,7 +1413,7 @@ export class AtWorkTrayController {
       this.renderTray();
       this.emitTransitions(activeAgents);
     } catch (err) {
-      if (gen !== this.generation || signal.aborted) return;
+      if (gen !== this.generation || epoch !== this.sessionEpoch || signal.aborted) return;
       if (err instanceof AtWorkClientError && err.code === "aborted") return;
 
       const failures = this.snapshot.consecutiveFailures + 1;
@@ -1323,16 +1423,7 @@ export class AtWorkTrayController {
       }).text;
 
       if (isAuth) {
-        this.hydrated = false;
-        this.previousActiveById.clear();
-        this.snapshot = {
-          status: "auth_required",
-          activeAgents: [],
-          activeRuns: [],
-          lastUpdatedAt: this.snapshot.lastUpdatedAt,
-          lastError: safeErr,
-          consecutiveFailures: failures,
-        };
+        this.handleAuthLoss(safeErr, failures);
       } else {
         this.snapshot = {
           ...this.snapshot,
@@ -1340,8 +1431,8 @@ export class AtWorkTrayController {
           lastError: safeErr,
           consecutiveFailures: failures,
         };
+        this.renderTray();
       }
-      this.renderTray();
     }
   }
 

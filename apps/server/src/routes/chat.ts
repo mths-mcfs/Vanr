@@ -311,7 +311,7 @@ export function registerChat(app: Hono<AppEnv>) {
         visibility: z.enum(["public", "private"]).default("public"),
       }),
     );
-    const { db } = c.get("deps");
+    const { db, hub } = c.get("deps");
     const id = newId("ch");
     try {
       await db.transaction(async (tx) => {
@@ -335,6 +335,11 @@ export function registerChat(app: Hono<AppEnv>) {
     }
     const [row] = await db.select().from(channels).where(eq(channels.id, id));
     if (!row) throw notFound("Channel not found");
+    if (row.visibility === "public") {
+      hub.toWorkspace(me.workspaceId, { type: "channel.created", channelId: row.id });
+    } else {
+      hub.toUser(me.workspaceId, me.userId, { type: "channel.created", channelId: row.id });
+    }
     return c.json(toChannel(row, true, null), 201);
   });
 
@@ -370,7 +375,7 @@ export function registerChat(app: Hono<AppEnv>) {
   // 409 channel.name_taken: the owner renames that one first, nothing is renamed behind their back.
   app.post(`${WORKSPACE}/archived-channels/:channelId/restore`, async (c) => {
     const me = requireWorkspaceOwner(c);
-    const { db } = c.get("deps");
+    const { db, hub } = c.get("deps");
     const channelId = param(c, "channelId");
     let name = "";
     try {
@@ -399,6 +404,11 @@ export function registerChat(app: Hono<AppEnv>) {
     }
     const [row] = await db.select().from(channels).where(eq(channels.id, channelId));
     if (!row) throw notFound("Channel not found");
+    if (row.visibility === "public") {
+      hub.toWorkspace(me.workspaceId, { type: "channel.created", channelId: row.id });
+    } else {
+      hub.toUser(me.workspaceId, me.userId, { type: "channel.created", channelId: row.id });
+    }
     return c.json(toChannel(row, true, await defaultChannelId(db, me.workspaceId)));
   });
 
@@ -526,6 +536,12 @@ export function registerChat(app: Hono<AppEnv>) {
       .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, target.userId)));
     if (!person) throw notFound("Member not found");
     await add("person", person.userId);
+    if (channel.visibility === "private") {
+      c.get("deps").hub.toUser(me.workspaceId, person.userId, {
+        type: "channel.created",
+        channelId: channel.id,
+      });
+    }
     return c.body(null, 204);
   });
 
@@ -797,7 +813,7 @@ export function registerChat(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/dms`, async (c) => {
     const me = requireMember(c);
     const target = await readJson(c, memberTarget);
-    const { db } = c.get("deps");
+    const { db, hub } = c.get("deps");
     let other: { type: "person" | "agent"; id: string };
     if ("agentId" in target) {
       const agent = await agentInWorkspace(db, me.workspaceId, target.agentId);
@@ -812,7 +828,12 @@ export function registerChat(app: Hono<AppEnv>) {
       if (!person) throw notFound("Member not found");
       other = { type: "person", id: person.userId };
     }
-    return c.json({ channelId: await openDm(db, { workspaceId: me.workspaceId, userId: me.userId, other }) });
+    const channelId = await openDm(db, { workspaceId: me.workspaceId, userId: me.userId, other });
+    hub.toUser(me.workspaceId, me.userId, { type: "channel.created", channelId });
+    if (other.type === "person" && other.id !== me.userId) {
+      hub.toUser(me.workspaceId, other.id, { type: "channel.created", channelId });
+    }
+    return c.json({ channelId });
   });
 
   app.post(`${WORKSPACE}/channels/:channelId/read`, async (c) => {

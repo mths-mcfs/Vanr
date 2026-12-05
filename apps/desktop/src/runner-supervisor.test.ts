@@ -752,8 +752,13 @@ setInterval(() => {}, 1000);
     const nextLineAuth = ["next", "line", "bearer", "val1"].join("_");
     const foldedAuth = ["folded", "cont", "bearer", "val2"].join("_");
     const cookieCont = ["cookie", "cont", "secret", "val3"].join("_");
+    const sameIndentCookie = ["same", "indent", "cookie", "val3b"].join("_");
+    const stderrCookie = ["stderr", "same", "cookie", "val3c"].join("_");
     const jsonNextLine = ["json", "next", "tok", "val4"].join("_");
     const unclosedQuoteCont = ["unclosed", "quote", "val5"].join("_");
+    const mixedQuoteHead = ["mixed", "sq", "head", "val5b"].join("_");
+    const mixedQuoteCont = ["mixed", "sq", "cont", "val5c"].join("_");
+    const stderrMixedCont = ["stderr", "sq", "cont", "val5d"].join("_");
     const pemBegin = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
     const pemEnd = ["-----END", "PRIVATE", "KEY-----"].join(" ");
     const pemBody = ["MIIE", "fake", "pem", "body", "val6"].join("_");
@@ -768,17 +773,24 @@ process.stdout.write("  Bearer " + ${JSON.stringify(nextLineAuth)} + "\\n");
 process.stdout.write("  " + ${JSON.stringify(foldedAuth)} + "\\n");
 process.stdout.write("Host: app.vanr.dev\\n");
 process.stdout.write("Cookie: session=abc;\\n");
-process.stdout.write("  refresh=" + ${JSON.stringify(cookieCont)} + "\\n");
+process.stdout.write("  refresh=" + ${JSON.stringify(cookieCont)} + ";\\n");
+process.stdout.write("same_indent=" + ${JSON.stringify(sameIndentCookie)} + "\\n");
 process.stdout.write("{\\n");
-process.stdout.write("  \\"token\\":\\n");
-process.stdout.write("    \\"" + ${JSON.stringify(jsonNextLine)} + "\\",\\n");
+process.stdout.write("\\"token\\":\\n");
+process.stdout.write("  \\"" + ${JSON.stringify(jsonNextLine)} + "\\",\\n");
 process.stdout.write("  \\"status\\": \\"healthy\\"\\n");
 process.stdout.write("}\\n");
 process.stdout.write("\\"secret\\": \\"partA\\n");
 process.stdout.write(${JSON.stringify(unclosedQuoteCont)} + "\\"\\n");
+process.stdout.write("password='" + ${JSON.stringify(mixedQuoteHead)} + "\\"dq\\n");
+process.stdout.write(${JSON.stringify(mixedQuoteCont)} + "'\\n");
 process.stdout.write(${JSON.stringify(pemBegin)} + "\\n");
 process.stdout.write(${JSON.stringify(pemBody)} + "\\n");
 process.stdout.write(${JSON.stringify(pemEnd)} + "\\n");
+process.stderr.write("Cookie: sid=xyz;\\n");
+process.stderr.write("other=" + ${JSON.stringify(stderrCookie)} + "\\n");
+process.stderr.write("password='head\\"dq\\n");
+process.stderr.write(${JSON.stringify(stderrMixedCont)} + "'\\n");
 process.stderr.write("X-API-Key: head1\\\\\\n");
 process.stderr.write(${JSON.stringify(stderrCont)} + "\\n");
 process.stdout.write("after-multiline-check\\n");
@@ -796,8 +808,13 @@ process.exit(0);
       nextLineAuth,
       foldedAuth,
       cookieCont,
+      sameIndentCookie,
+      stderrCookie,
       jsonNextLine,
       unclosedQuoteCont,
+      mixedQuoteHead,
+      mixedQuoteCont,
+      stderrMixedCont,
       pemBody,
       stderrCont,
     ]) {

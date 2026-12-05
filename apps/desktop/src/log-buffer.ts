@@ -165,10 +165,25 @@ export function redactSecrets(input: string, extraSecrets?: ReadonlySet<string> 
 
 type ContinuationState =
   | { readonly kind: "none" }
-  | { readonly kind: "expect_value"; readonly baseIndent: number; readonly allowUnindented: boolean }
-  | { readonly kind: "folded_header"; readonly baseIndent: number }
+  | {
+      readonly kind: "expect_value";
+      readonly baseIndent: number;
+      readonly allowUnindented: boolean;
+      readonly isCookie: boolean;
+      readonly isJsonKey: boolean;
+    }
+  | { readonly kind: "folded_header"; readonly baseIndent: number; readonly isCookie: boolean }
   | { readonly kind: "open_quote"; readonly quote: '"' | "'" }
   | { readonly kind: "pem_block" };
+
+const COLON_HEADER_START_RE = /^[A-Za-z][A-Za-z0-9_-]*\s*:/;
+const JSON_PROPERTY_START_RE = /^"[A-Za-z0-9_.-]+"\s*:/;
+const JSON_KEY_PENDING_RE =
+  /^"(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|token|access_token|refresh_token|apikey|api_key|secret|password|passwd|credential|device_code|user_code|pairing_code|session_id|session)"\s*:\s*$/i;
+const COOKIE_CONTINUATION_LINE_RE =
+  /^[A-Za-z0-9_.$-]+=[^\s;]*(?:\s*;\s*[A-Za-z0-9_.$-]+(?:=[^\s;]*)?)*\s*;?$/;
+const SECRET_OPEN_QUOTE_RE =
+  /(?:"(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|token|access_token|refresh_token|apikey|api_key|secret|password|passwd|credential|deviceCode|userCode|pairingCode|verificationUrl|session)"|\b(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|token|access_token|refresh_token|api_key|apikey|secret|password|passwd|credential|session_id|session))\s*[:=]\s*(['"])/gi;
 
 function leadingIndentWidth(line: string): number {
   let width = 0;
@@ -198,6 +213,43 @@ function findUnescapedQuote(line: string, quote: '"' | "'"): number {
   return -1;
 }
 
+/**
+ * Finds a secret key/header whose value opens with `"` or `'` and never closes with an unescaped
+ * matching quote of the same character before end of line (so `"` inside `'...'` does not end a
+ * single-quoted secret, and `'` inside `"..."` does not end a double-quoted secret).
+ */
+function findOpenSecretQuote(
+  cleaned: string,
+): { readonly quote: '"' | "'"; readonly valueStartIndex: number } | null {
+  SECRET_OPEN_QUOTE_RE.lastIndex = 0;
+  let match = SECRET_OPEN_QUOTE_RE.exec(cleaned);
+  while (match !== null) {
+    const quote = match[1] as '"' | "'" | undefined;
+    if (quote) {
+      const valueStartIndex = match.index + match[0].length;
+      const rest = cleaned.slice(valueStartIndex);
+      if (findUnescapedQuote(rest, quote) < 0) {
+        return { quote, valueStartIndex };
+      }
+    }
+    match = SECRET_OPEN_QUOTE_RE.exec(cleaned);
+  }
+  return null;
+}
+
+function isCompleteClosedQuotedValue(trimmed: string): boolean {
+  const quote = trimmed[0];
+  if (quote !== '"' && quote !== "'") return false;
+  const closeIdx = findUnescapedQuote(trimmed.slice(1), quote);
+  if (closeIdx < 0) return false;
+  const after = trimmed.slice(closeIdx + 2).trim();
+  return after === "" || /^[,;}\]]+$/.test(after);
+}
+
+function isCompleteJsonScalarValue(trimmed: string): boolean {
+  return /^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*,?$/.test(trimmed);
+}
+
 function startsWithSecretKey(trimmed: string): boolean {
   return (
     /^(?:"?(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|token|access_token|refresh_token|apikey|api_key|secret|password|passwd|credential|device_code|user_code|pairing_code|session_id|session)"?\s*[:=])/i.test(
@@ -209,8 +261,9 @@ function startsWithSecretKey(trimmed: string): boolean {
 /**
  * Stateful line-by-line redactor for a single log stream (`stdout` or `stderr`).
  * Preserves continuation context across newline-delimited writes so folded HTTP headers,
- * multi-line JSON/YAML secret values, backslash-continued credentials, and PEM key blocks are
- * redacted before truncation without leaking continuation values.
+ * multi-line JSON/YAML secret values, same-indent cookie continuations, mixed-quote multi-line
+ * secrets, backslash-continued credentials, and PEM key blocks are redacted before truncation
+ * without leaking continuation values or clobbering non-secret sibling fields.
  */
 export class StreamLineRedactor {
   private state: ContinuationState = { kind: "none" };
@@ -239,7 +292,7 @@ export class StreamLineRedactor {
       return finalize(trimmed.length === 0 ? cleaned : `${leadingWs}${REDACTED}`);
     }
 
-    // 2. Unclosed quoted secret value spanning multiple lines.
+    // 2. Unclosed quoted secret value spanning multiple lines (matches exact opening quote char).
     if (this.state.kind === "open_quote") {
       const closeIdx = findUnescapedQuote(cleaned, this.state.quote);
       if (closeIdx < 0) {
@@ -258,21 +311,50 @@ export class StreamLineRedactor {
         this.state = { kind: "none" };
         return finalize(cleaned);
       }
-      const isNewUnrelatedHeader =
-        indent <= this.state.baseIndent &&
-        HEADER_OR_KV_START_RE.test(trimmed) &&
-        !startsWithSecretKey(trimmed);
+
+      const isNewUnrelatedHeader = this.state.isCookie
+        ? indent <= this.state.baseIndent &&
+          (COLON_HEADER_START_RE.test(trimmed) || JSON_PROPERTY_START_RE.test(trimmed)) &&
+          !startsWithSecretKey(trimmed)
+        : indent <= this.state.baseIndent &&
+          HEADER_OR_KV_START_RE.test(trimmed) &&
+          !startsWithSecretKey(trimmed);
+
       if (!isNewUnrelatedHeader && (indent > this.state.baseIndent || this.state.allowUnindented)) {
-        const trailingContinuation = /\\$/.test(trimmed);
-        const startsQuoted =
+        const trailingBackslash = /\\$/.test(trimmed);
+        const trailingCookieSemi = this.state.isCookie && /;\s*$/.test(trimmed);
+        const openKeyQuote = findOpenSecretQuote(cleaned);
+        const startsUnclosedQuote =
           (trimmed.startsWith('"') && findUnescapedQuote(trimmed.slice(1), '"') < 0) ||
           (trimmed.startsWith("'") && findUnescapedQuote(trimmed.slice(1), "'") < 0);
-        if (startsQuoted) {
+        const isClosedSingleValue =
+          !trailingBackslash &&
+          !trailingCookieSemi &&
+          !openKeyQuote &&
+          (isCompleteClosedQuotedValue(trimmed) ||
+            (this.state.isJsonKey && isCompleteJsonScalarValue(trimmed)));
+
+        if (openKeyQuote) {
+          this.state = { kind: "open_quote", quote: openKeyQuote.quote };
+        } else if (startsUnclosedQuote) {
           this.state = { kind: "open_quote", quote: trimmed[0] as '"' | "'" };
-        } else if (trailingContinuation) {
-          this.state = { kind: "expect_value", baseIndent: this.state.baseIndent, allowUnindented: true };
+        } else if (trailingBackslash || trailingCookieSemi) {
+          this.state = {
+            kind: "expect_value",
+            baseIndent: this.state.baseIndent,
+            allowUnindented: true,
+            isCookie: this.state.isCookie,
+            isJsonKey: false,
+          };
+        } else if (isClosedSingleValue) {
+          // Complete next-line JSON/quoted secret value: clear state so same-indent sibling fields survive.
+          this.state = { kind: "none" };
         } else {
-          this.state = { kind: "folded_header", baseIndent: this.state.baseIndent };
+          this.state = {
+            kind: "folded_header",
+            baseIndent: this.state.baseIndent,
+            isCookie: this.state.isCookie,
+          };
         }
         return finalize(`${leadingWs}${REDACTED}`);
       }
@@ -285,9 +367,29 @@ export class StreamLineRedactor {
         this.state = { kind: "none" };
         return finalize(cleaned);
       }
-      if (indent > this.state.baseIndent) {
-        if (/\\$/.test(trimmed)) {
-          this.state = { kind: "expect_value", baseIndent: this.state.baseIndent, allowUnindented: true };
+      // Never swallow a non-secret JSON sibling property (`"status": "ok"`), and hand off a fresh
+      // same-indent secret key (`password='...`) so its own continuation state is tracked cleanly.
+      if (
+        (JSON_PROPERTY_START_RE.test(trimmed) && !startsWithSecretKey(trimmed)) ||
+        (indent <= this.state.baseIndent && startsWithSecretKey(trimmed))
+      ) {
+        this.state = { kind: "none" };
+        return finalize(this.analyzeFreshLine(cleaned, extraSecrets));
+      }
+      const isSameIndentCookiePair =
+        this.state.isCookie &&
+        indent >= this.state.baseIndent &&
+        COOKIE_CONTINUATION_LINE_RE.test(trimmed) &&
+        !COLON_HEADER_START_RE.test(trimmed);
+      if (indent > this.state.baseIndent || isSameIndentCookiePair) {
+        if (/\\$/.test(trimmed) || (this.state.isCookie && /;\s*$/.test(trimmed))) {
+          this.state = {
+            kind: "expect_value",
+            baseIndent: this.state.baseIndent,
+            allowUnindented: true,
+            isCookie: this.state.isCookie,
+            isJsonKey: false,
+          };
         }
         return finalize(`${leadingWs}${REDACTED}`);
       }
@@ -308,38 +410,41 @@ export class StreamLineRedactor {
       return redactSecrets(cleaned, extraSecrets);
     }
 
-    // Unclosed double- or single-quoted value on a secret key/JSON property.
-    if (JSON_SECRET_UNCLOSED_RE.test(cleaned)) {
-      this.state = { kind: "open_quote", quote: '"' };
-      return redactSecrets(cleaned, extraSecrets);
-    }
-    const kvOpenQuote =
-      /\b(?:token|access_token|refresh_token|api_key|apikey|secret|password|passwd|credential|authorization|cookie)\s*[:=]\s*(['"])([^'"]*)$/i.exec(
-        cleaned,
-      );
-    if (kvOpenQuote?.[1]) {
-      const quote = kvOpenQuote[1] as '"' | "'";
-      if (findUnescapedQuote(kvOpenQuote[2] ?? "", quote) < 0) {
-        this.state = { kind: "open_quote", quote };
-        const prefix = cleaned.slice(0, cleaned.length - (kvOpenQuote[2]?.length ?? 0));
-        return redactSecrets(`${prefix}${REDACTED}`, extraSecrets);
-      }
+    // Unclosed double- or single-quoted value on a secret key/JSON property (preserving exact quote char).
+    const openQuote = findOpenSecretQuote(cleaned);
+    if (openQuote) {
+      this.state = { kind: "open_quote", quote: openQuote.quote };
+      const prefix = cleaned.slice(0, openQuote.valueStartIndex);
+      return `${redactSecrets(prefix, extraSecrets)}${REDACTED}`;
     }
 
-    // Secret key/header with value deferred to the next line (e.g. `Authorization:`, `"token":`, `Bearer`).
+    // Secret key/header with value deferred to the next line (e.g. `Authorization:`, `"token":`, `Cookie:`, `Bearer`).
     if (PENDING_SECRET_VALUE_RE.test(trimmed)) {
-      this.state = { kind: "expect_value", baseIndent: indent, allowUnindented: true };
+      this.state = {
+        kind: "expect_value",
+        baseIndent: indent,
+        allowUnindented: true,
+        isCookie: /(?:set-)?cookie\s*:/i.test(cleaned),
+        isJsonKey: JSON_KEY_PENDING_RE.test(trimmed),
+      };
       return redactSecrets(cleaned, extraSecrets);
     }
 
     const redacted = redactSecrets(cleaned, extraSecrets);
     if (redacted !== cleaned) {
+      const isCookie = /(?:set-)?cookie\s*:/i.test(cleaned);
       // Backslash or semicolon line continuation right after a redacted credential.
-      if (/\\$/.test(trimmed) || (/(?:set-)?cookie\s*:/i.test(cleaned) && /;\s*$/.test(trimmed))) {
-        this.state = { kind: "expect_value", baseIndent: indent, allowUnindented: true };
+      if (/\\$/.test(trimmed) || (isCookie && /;\s*$/.test(trimmed))) {
+        this.state = {
+          kind: "expect_value",
+          baseIndent: indent,
+          allowUnindented: true,
+          isCookie,
+          isJsonKey: false,
+        };
       } else if (FOLDABLE_SECRET_HEADER_RE.test(cleaned) && !/["']\s*,?\s*$/.test(trimmed)) {
-        // Non-JSON-closed secret header/line may fold onto deeper-indented continuation lines.
-        this.state = { kind: "folded_header", baseIndent: indent };
+        // Non-JSON-closed secret header/line may fold onto deeper-indented (or same-indent cookie) continuation lines.
+        this.state = { kind: "folded_header", baseIndent: indent, isCookie };
       }
     }
     return redacted;

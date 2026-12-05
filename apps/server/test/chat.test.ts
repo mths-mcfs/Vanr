@@ -468,6 +468,61 @@ describe("WebSocket", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "channel.created notifies workspace members for public channels, creator-only for private channels, and newly added private members",
+    async () => {
+      const { workspaceId, w, ana, beto } = await team();
+      const anaWs = await TestSocket.open(ana.browser, workspaceId);
+      const betoWs = await TestSocket.open(beto.browser, workspaceId);
+      try {
+        // 1. Public channel notifies every connected member in the workspace.
+        const pub = await ok(ana, "POST", `${w}/channels`, { name: "launch-live", visibility: "public" });
+        const anaPub = await anaWs.event("channel.created");
+        const betoPub = await betoWs.event("channel.created");
+        expect(anaPub.event).toEqual({ type: "channel.created", channelId: pub.id });
+        expect(betoPub.event).toEqual({ type: "channel.created", channelId: pub.id });
+
+        // Subscribing immediately receives the very first channel-scoped run.status_changed event.
+        expect((await betoWs.subscribe(pub.id)).type).toBe("subscribed");
+        server.deps.hub.toChannel(pub.id, {
+          type: "run.status_changed",
+          agentId: "agent_1",
+          runId: "run_1",
+          channelId: pub.id,
+          status: "running",
+        });
+        const firstRun = await betoWs.event("run.status_changed");
+        expect(firstRun.channelId).toBe(pub.id);
+        expect(firstRun.event).toMatchObject({
+          type: "run.status_changed",
+          runId: "run_1",
+          status: "running",
+        });
+
+        // 2. Private channel notifies ONLY its creator; non-members receive nothing and cannot subscribe.
+        const priv = await ok(ana, "POST", `${w}/channels`, { name: "secret-ops", visibility: "private" });
+        const anaPriv = await anaWs.event("channel.created");
+        expect(anaPriv.event).toEqual({ type: "channel.created", channelId: priv.id });
+        await expect(betoWs.event("channel.created", 250)).rejects.toThrow("timeout");
+        expect(await betoWs.subscribe(priv.id)).toMatchObject({
+          type: "error",
+          code: "forbidden",
+          channelId: priv.id,
+        });
+
+        // 3. Adding Beto to the private channel notifies Beto so they can subscribe right away.
+        await ok(ana, "POST", `${w}/channels/${priv.id}/members`, { userId: beto.user.id });
+        const betoAdded = await betoWs.event("channel.created");
+        expect(betoAdded.event).toEqual({ type: "channel.created", channelId: priv.id });
+        expect((await betoWs.subscribe(priv.id)).type).toBe("subscribed");
+      } finally {
+        anaWs.close();
+        betoWs.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 test(
