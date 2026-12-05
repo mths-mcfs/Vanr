@@ -4,8 +4,7 @@
 // mandatory live OS sandbox (`bubblewrap`/`seatbelt`), atomic `FileJournal` snapshots, linear-time
 // interruptible `glob`/`grep` matchers, and `StreamMasker`.
 
-import { closeSync, type Dir, type Dirent, lstatSync, mkdirSync, opendirSync } from "node:fs";
-import { opendir } from "node:fs/promises";
+import { closeSync, lstatSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type ApprovalPolicy,
@@ -28,6 +27,12 @@ import {
   maxSecretFormBytes,
   StreamMasker,
 } from "../secrets";
+import {
+  type BoundedDirEntry,
+  type BoundedDirHandle,
+  openBoundedDir,
+  openBoundedDirSync,
+} from "./dir-stream";
 import {
   atomicWriteFileSafe,
   ConcurrentFileConflictError,
@@ -314,16 +319,16 @@ function auditScratchDir(root: string): ScratchAudit {
     }
 
     try {
-      let dirHandle: Dir;
+      let dirHandle: BoundedDirHandle;
       try {
-        dirHandle = opendirSync(opened.anchor);
+        dirHandle = openBoundedDirSync(opened.anchor);
       } catch (err) {
         auditError = `Could not list scratchDir (${err instanceof Error ? err.message : String(err)})`;
         return snap();
       }
       try {
         while (true) {
-          let e: Dirent | null;
+          let e: BoundedDirEntry | null;
           try {
             e = dirHandle.readSync();
           } catch (err) {
@@ -331,7 +336,7 @@ function auditScratchDir(root: string): ScratchAudit {
             return snap();
           }
           if (e === null) break;
-          const name = String(e.name);
+          const name = e.name;
           const full = join(item.dir, name);
           const childAnchor = join(opened.anchor, name);
           let st: ReturnType<typeof lstatSync>;
@@ -668,7 +673,7 @@ export class RunnerCodeHost {
     if (isAbsolute(requestedPath)) {
       const lexical = resolve(requestedPath);
       if (inside(lexical, this.#realScratchDir)) {
-        const canonical = real(lexical);
+        const canonical = real(requestedPath);
         if (!inside(canonical, this.#realScratchDir)) {
           throw new RunnerError("outside_work_dir", "Path leaves scratchDir");
         }
@@ -785,9 +790,9 @@ export class RunnerCodeHost {
       }
 
       try {
-        let dirStream: Dir;
+        let dirStream: BoundedDirHandle;
         try {
-          dirStream = await opendir(openedDir.anchor);
+          dirStream = await openBoundedDir(openedDir.anchor);
         } catch {
           continue;
         }
@@ -798,13 +803,16 @@ export class RunnerCodeHost {
           while (true) {
             if (batchCount % 32 === 0) {
               this.#assertLive(callSignal);
-              if (performance.now() - lastYield >= HOST_YIELD_MS) {
+              if (
+                (batchCount > 0 && batchCount % 256 === 0) ||
+                performance.now() - lastYield >= HOST_YIELD_MS
+              ) {
                 await yieldMacrotask();
                 lastYield = performance.now();
                 this.#assertLive(callSignal);
               }
             }
-            let e: Dirent | null;
+            let e: BoundedDirEntry | null;
             try {
               e = await dirStream.read();
             } catch {
@@ -819,7 +827,7 @@ export class RunnerCodeHost {
               return { files: out, truncated };
             }
 
-            const name = String(e.name);
+            const name = e.name;
             if (opts.skipNodeModules && name === "node_modules") continue;
             if (name === ".git") continue;
             if (e.isSymbolicLink()) continue;

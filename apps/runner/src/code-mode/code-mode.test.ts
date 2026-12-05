@@ -1,14 +1,16 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import {
+import fs, {
   chmodSync,
   closeSync,
   constants,
+  Dir,
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -16,6 +18,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
@@ -27,11 +30,12 @@ import {
   MAX_CODE_MODE_LOGS,
   type NetworkPolicyFrame,
 } from "@vanr/engine/runner-protocol";
-import { Access, inside } from "../access";
+import { Access, inside, realExisting } from "../access";
 import { codeModeOp, type OpContext } from "../ops";
 import { serialize } from "../outbound";
 import { type CommandSandbox, defaultPolicyContext, sandboxOff, type WrapInput } from "../sandbox";
 import { maskBytesPrefix, SecretStore } from "../secrets";
+import { boundedDirBackend, openBoundedDir, openBoundedDirSync } from "./dir-stream";
 import {
   atomicWriteFileSafe,
   ConcurrentFileConflictError,
@@ -1709,5 +1713,232 @@ describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)",
     expect(v.after).toBe("🎉world🎉\n");
     expect(v.scratchTooBig).toBe("ToolError:too_large");
     expect(v.scratchTotalTooBig).toBe("ToolError:too_large");
+  });
+});
+
+describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)", () => {
+  test("Round 4 #1: incremental bounded dir reader bypasses Bun fs.readdir/Dir materialization, handles special entries, and never leaks FDs", async () => {
+    if (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) {
+      expect(boundedDirBackend()).toBe("bun-libc");
+    }
+
+    const openFdCount = () => (process.platform === "linux" ? readdirSync("/proc/self/fd").length : -1);
+
+    // 1. Direct verification of non-ASCII, literal backslash, symlink, FIFO, and FD hygiene.
+    const probeDir = mkdtempSync(join(tmpdir(), "cm-r4-probe-"));
+    try {
+      writeFileSync(join(probeDir, "émoji-😀.txt"), "u");
+      if (process.platform !== "win32") {
+        writeFileSync(join(probeDir, "a\\b.txt"), "bs");
+      }
+      symlinkSync("émoji-😀.txt", join(probeDir, "lnk.txt"));
+      const mkfifoRes = spawnSync("mkfifo", [join(probeDir, "pipe.fifo")]);
+
+      const fdBefore = openFdCount();
+      const syncNames = new Map<string, boolean>();
+      const sh = openBoundedDirSync(probeDir);
+      try {
+        while (true) {
+          const e = sh.readSync();
+          if (e === null) break;
+          syncNames.set(e.name, e.isSymbolicLink());
+        }
+      } finally {
+        sh.closeSync();
+        // Idempotent double-close must not throw or double-free.
+        sh.closeSync();
+      }
+      expect(() => sh.readSync()).toThrow();
+      expect(syncNames.has("émoji-😀.txt")).toBe(true);
+      if (process.platform !== "win32") expect(syncNames.has("a\\b.txt")).toBe(true);
+      expect(syncNames.get("lnk.txt")).toBe(true);
+      if (mkfifoRes.status === 0) expect(syncNames.has("pipe.fifo")).toBe(true);
+      expect(syncNames.has(".")).toBe(false);
+      expect(syncNames.has("..")).toBe(false);
+
+      // Early break + thrown error in async handle must release FD cleanly.
+      const ah = await openBoundedDir(probeDir);
+      try {
+        expect(await ah.read()).not.toBeNull();
+      } finally {
+        await ah.close();
+        await ah.close();
+      }
+      await expect(ah.read()).rejects.toThrow();
+
+      if (fdBefore >= 0) {
+        expect(openFdCount()).toBe(fdBefore);
+      }
+    } finally {
+      rmSync(probeDir, { recursive: true, force: true });
+    }
+
+    // 2. Prove glob walk cap, mid-walk abort, and sync scratch audit NEVER call fs.readdir/readdirSync/Dir.
+    const { ctx, root } = makeEnv();
+    for (let i = 0; i < 2_500; i++) {
+      writeFileSync(join(root, `file-${String(i).padStart(4, "0")}.txt`), "");
+    }
+    const scratch = mkdtempSync(join(tmpdir(), "cm-r4-scratch-"));
+    try {
+      for (let i = 0; i < 250; i++) {
+        writeFileSync(join(scratch, `s-${i}.txt`), "x");
+      }
+
+      const fdBefore = openFdCount();
+      const spies = [
+        spyOn(fs, "readdir").mockImplementation((() => {
+          throw new Error("fs.readdir must not be called");
+        }) as unknown as typeof fs.readdir),
+        spyOn(fs, "readdirSync").mockImplementation(() => {
+          throw new Error("fs.readdirSync must not be called");
+        }),
+        spyOn(fsp, "readdir").mockImplementation(() => {
+          throw new Error("fsp.readdir must not be called");
+        }),
+        spyOn(Dir.prototype, "read").mockImplementation(() => {
+          throw new Error("Dir.prototype.read must not be called");
+        }),
+        spyOn(Dir.prototype, "readSync").mockImplementation(() => {
+          throw new Error("Dir.prototype.readSync must not be called");
+        }),
+      ];
+      try {
+        const host = new RunnerCodeHost({
+          ctx,
+          policy: AUTO_SANDBOXED,
+          scratchDir: scratch,
+          deadlineMs: Date.now() + 20_000,
+          masks: () => [],
+          maxWalkEntries: 20,
+        });
+
+        // Bounded walk stops immediately at 20 entries on a 2,500-file directory.
+        const bounded = await host.dispatch("glob", { pattern: "*.txt" }, new AbortController().signal);
+        expect(bounded.ok).toBe(true);
+        if (bounded.ok) {
+          const val = bounded.value as { matches: string[]; truncated: boolean };
+          expect(val.truncated).toBe(true);
+          expect(val.matches.length).toBeLessThanOrEqual(20);
+        }
+
+        // Mid-walk abort via macrotask timer cancels an unbounded walk cleanly.
+        const fullHost = new RunnerCodeHost({
+          ctx,
+          policy: AUTO_SANDBOXED,
+          scratchDir: scratch,
+          deadlineMs: Date.now() + 20_000,
+          masks: () => [],
+        });
+        const abortCtrl = new AbortController();
+        setTimeout(() => abortCtrl.abort(), 0);
+        const aborted = await fullHost.dispatch("glob", { pattern: "*.txt" }, abortCtrl.signal);
+        expect(aborted).toMatchObject({ ok: false, error: { code: "cancelled" } });
+
+        // Sync scratch audit short-circuits on the 250-file scratchDir without invoking fs.readdirSync.
+        const auditReject = await host.dispatch(
+          "write",
+          { path: join(scratch, "extra.txt"), content: "overflow" },
+          new AbortController().signal,
+        );
+        expect(auditReject).toMatchObject({ ok: false, error: { code: "too_large" } });
+
+        for (const spy of spies) {
+          expect(spy).toHaveBeenCalledTimes(0);
+        }
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+      if (fdBefore >= 0) {
+        expect(openFdCount()).toBe(fdBefore);
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Round 4 #2: Code Mode rejects symlink-before-dotdot traversal in literal-backslash workspaces and scratchDir", async () => {
+    if (process.platform === "win32") return;
+
+    const bsBase = mkdtempSync(join(baseDir, "bs\\ws-"));
+    const workDir = join(bsBase, "work");
+    const homeDir = join(bsBase, "home");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    const access = new Access(() => ({
+      access: { folders: [], tools: { commands: true, browser: false, claude: false, codex: false } },
+      workDir,
+      paused: false,
+    }));
+    const root = access.agentRoot(agent);
+    const targetDir = join(root, "target");
+    mkdirSync(join(targetDir, "sub"), { recursive: true });
+    writeFileSync(join(targetDir, "secret.txt"), "INSIDE-TARGET\n");
+    symlinkSync("target/sub", join(root, "lnk"));
+
+    // Verify canonicalization matches POSIX `realpath -e`.
+    const rp = spawnSync("realpath", ["-e", `${root}/lnk/..`], { encoding: "utf8" });
+    expect(rp.status).toBe(0);
+    expect(realExisting(`${root}/lnk/..`)).toBe(rp.stdout.trim());
+
+    const ctx: OpContext = {
+      agent,
+      access,
+      sandbox: passThroughSandbox(),
+      policy: defaultPolicyContext(homeDir),
+      secrets: new SecretStore(homeDir),
+      signal: new AbortController().signal,
+    };
+
+    // Code Mode rejects traversing `lnk/../secret.txt` (cannot silently collapse `lnk/..`).
+    const res = await runCm(
+      ctx,
+      `
+      const wsErr = await read("lnk/../secret.txt")
+        .then(() => "ALLOWED")
+        .catch((e) => e.name + ":" + e.code);
+      return { wsErr };
+      `,
+    );
+    expect(res.kind).toBe("ok");
+    expect(JSON.parse(res.result as string)).toEqual({
+      wsErr: "PermissionDenied:not_allowed",
+    });
+
+    // Scratch paths with `symlink/..` also follow the symlink before `..` (in-root -> not_allowed; escaping -> outside_work_dir).
+    const scratch = mkdtempSync(join(tmpdir(), "cm-r4-sl-"));
+    try {
+      mkdirSync(join(scratch, "t", "s"), { recursive: true });
+      writeFileSync(join(scratch, "t", "x"), "hi");
+      symlinkSync("t/s", join(scratch, "sl"));
+      const outside = mkdtempSync(join(tmpdir(), "cm-r4-out-"));
+      try {
+        mkdirSync(join(outside, "child"), { recursive: true });
+        symlinkSync(join(outside, "child"), join(scratch, "esc"));
+        const host = new RunnerCodeHost({
+          ctx,
+          policy: AUTO_SANDBOXED,
+          scratchDir: scratch,
+          deadlineMs: Date.now() + 15_000,
+          masks: () => [],
+        });
+        const inScratch = await host.dispatch(
+          "read",
+          { path: `${scratch}/sl/../x` },
+          new AbortController().signal,
+        );
+        expect(inScratch).toMatchObject({ ok: false, error: { code: "not_allowed" } });
+        const escaped = await host.dispatch(
+          "read",
+          { path: `${scratch}/esc/..` },
+          new AbortController().signal,
+        );
+        expect(escaped).toMatchObject({ ok: false, error: { code: "outside_work_dir" } });
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });

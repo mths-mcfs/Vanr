@@ -212,56 +212,122 @@ export function rejectedFolder(path: string, ctx: { runnerHome: string; workDir:
   return null;
 }
 
-/**
- * Canonicalizes an existing path, preserving literal backslashes on POSIX (working around runtimes
- * whose `realpathSync` rewrites `\` to `/` on POSIX).
- */
-export function realExisting(path: string): string {
-  if (process.platform === "win32" || !path.includes("\\")) return realpathSync(path);
-  const abs = resolve(path);
-  let cur = "/";
-  const queue = abs.split("/").filter(Boolean);
-  let hops = 0;
-  while (queue.length > 0) {
-    const seg = queue.shift() as string;
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      cur = dirname(cur);
-      continue;
-    }
-    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
-    const st = lstatSync(next);
-    if (st.isSymbolicLink()) {
-      hops++;
-      if (hops > 40) {
-        const err = new Error(
-          `ELOOP: too many symbolic links encountered, realpath '${path}'`,
-        ) as NodeJS.ErrnoException;
-        err.code = "ELOOP";
-        throw err;
-      }
-      const target = readlinkSync(next);
-      if (target.startsWith("/")) cur = "/";
-      queue.unshift(...target.split("/").filter(Boolean));
-      continue;
-    }
-    if (queue.length > 0 && !st.isDirectory()) {
-      const err = new Error(`ENOTDIR: not a directory, realpath '${next}'`) as NodeJS.ErrnoException;
-      err.code = "ENOTDIR";
-      throw err;
-    }
-    cur = next;
-  }
-  if (path.endsWith("/") && !lstatSync(cur).isDirectory()) {
-    const err = new Error(`ENOTDIR: not a directory, realpath '${path}'`) as NodeJS.ErrnoException;
-    err.code = "ENOTDIR";
-    throw err;
-  }
-  return cur;
+const SYMLOOP_MAX = 40;
+
+function makeFsError(code: string, message: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
 }
 
-/** Real path (follows symlinks); if it does not exist yet, resolves the part that exists. */
+/**
+ * Resolves a POSIX path component-by-component left-to-right WITHOUT lexically collapsing `..`
+ * beforehand, so symlinks are always followed before any subsequent `..` is applied and literal
+ * backslashes remain ordinary filename characters (matching POSIX `realpath -e` on both Node and Bun).
+ */
+function walkPosixPath(inputPath: string, allowMissingTail: boolean): string {
+  if (inputPath === "") {
+    if (!allowMissingTail) {
+      throw makeFsError("ENOENT", "ENOENT: no such file or directory, realpath ''");
+    }
+    inputPath = process.cwd();
+  }
+  const trailingSlash = inputPath.length > 1 && inputPath.endsWith("/");
+  const raw = inputPath.startsWith("/") ? inputPath : `${process.cwd()}/${inputPath}`;
+  const queue = raw.split("/").filter(Boolean);
+  const stack: string[] = [];
+  const missingTail: string[] = [];
+  let hops = 0;
+  // Number of leading segments in `queue` originating from expanded symlink targets:
+  // an `ENOENT` on any of these indicates a broken symlink even when `allowMissingTail` is true.
+  let symlinkRemaining = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift() as string;
+    const fromSymlink = symlinkRemaining > 0;
+    if (fromSymlink) symlinkRemaining--;
+
+    if (!seg || seg === ".") continue;
+
+    if (missingTail.length > 0) {
+      if (seg === "..") {
+        missingTail.pop();
+      } else {
+        missingTail.push(seg);
+      }
+      continue;
+    }
+
+    if (seg === "..") {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+
+    const next = stack.length === 0 ? `/${seg}` : `/${stack.join("/")}/${seg}`;
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(next);
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
+      if (code === "ENOENT" && allowMissingTail) {
+        if (fromSymlink) {
+          throw new RunnerError("not_allowed", "A broken symlink cannot be resolved");
+        }
+        missingTail.push(seg);
+        continue;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      hops++;
+      if (hops > SYMLOOP_MAX) {
+        throw makeFsError("ELOOP", `ELOOP: too many symbolic links encountered, realpath '${inputPath}'`);
+      }
+      const target = readlinkSync(next);
+      if (target === "") {
+        throw makeFsError("ENOENT", `ENOENT: empty symlink target, realpath '${next}'`);
+      }
+      if (target.startsWith("/")) stack.length = 0;
+      const targetSegs = target.split("/").filter(Boolean);
+      if (target.length > 1 && target.endsWith("/")) {
+        // Force a directory check on the resolved target even when no caller segments follow.
+        targetSegs.push(".");
+      }
+      if (targetSegs.length > 0) {
+        queue.unshift(...targetSegs);
+        symlinkRemaining += targetSegs.length;
+      }
+      continue;
+    }
+
+    if (queue.length > 0 && !st.isDirectory()) {
+      throw makeFsError("ENOTDIR", `ENOTDIR: not a directory, realpath '${next}'`);
+    }
+    stack.push(seg);
+  }
+
+  const outParts = missingTail.length > 0 ? [...stack, ...missingTail] : stack;
+  const result = outParts.length === 0 ? "/" : `/${outParts.join("/")}`;
+  if (trailingSlash && missingTail.length === 0 && stack.length > 0 && !lstatSync(result).isDirectory()) {
+    throw makeFsError("ENOTDIR", `ENOTDIR: not a directory, realpath '${inputPath}'`);
+  }
+  return result;
+}
+
+/**
+ * Canonicalizes an existing path, following symlinks before resolving `..` and preserving literal
+ * backslashes on POSIX (matching POSIX `realpath -e` on both Node and Bun).
+ */
+export function realExisting(path: string): string {
+  if (process.platform === "win32") return realpathSync(path);
+  return walkPosixPath(path, false);
+}
+
+/** Real path (follows symlinks before resolving `..`); if the tail does not exist yet, resolves the existing prefix. */
 export function real(path: string): string {
+  if (process.platform !== "win32") return walkPosixPath(path, true);
   let cur = resolve(path);
   const rest: string[] = [];
   while (!existsSync(cur)) {
@@ -336,9 +402,10 @@ export class Access {
     const root = this.agentRoot(agent);
     if (!isAbsolute(path)) {
       const cleaned = path.replace(/^\/?workspace\//, "");
-      const target = resolve(root, cleaned);
-      if (!inside(target, root)) throw new RunnerError("outside_work_dir", "Path leaves the agent folder");
-      const r = real(target);
+      const lexical = resolve(root, cleaned);
+      if (!inside(lexical, root)) throw new RunnerError("outside_work_dir", "Path leaves the agent folder");
+      const rawTarget = process.platform === "win32" ? lexical : `${root}/${cleaned}`;
+      const r = real(rawTarget);
       if (!inside(r, real(root)) && !this.foldersFor(agent).some((f) => inside(r, f)))
         throw new RunnerError("outside_work_dir", "Path leaves the agent folder");
       return r;
