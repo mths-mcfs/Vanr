@@ -178,13 +178,15 @@ function parseSlideOrder(parts: Map<string, Uint8Array>, maxSlides: number): num
   for (const tag of rels.match(RELATIONSHIP_TAG) ?? []) {
     const id = ATTR_ID.exec(tag)?.[2] ?? "";
     const target = ATTR_TARGET.exec(tag)?.[2] ?? "";
-    targets.set(id, Number(/slide(\d+)\.xml$/.exec(target)?.[1]));
+    const rawNum = /slide(\d+)\.xml$/.exec(target)?.[1];
+    const slideNum = rawNum ? Number(rawNum) : Number.NaN;
+    targets.set(id, Number.isSafeInteger(slideNum) && slideNum > 0 ? slideNum : Number.NaN);
   }
   const shown: number[] = [];
   for (const tag of presentation.match(SLD_ID_TAG) ?? []) {
     const relId = ATTR_REL_ID.exec(tag)?.[2] ?? "";
     const slideNum = targets.get(relId) ?? Number.NaN;
-    if (Number.isNaN(slideNum)) return null;
+    if (!Number.isSafeInteger(slideNum) || slideNum <= 0) return null;
     shown.push(slideNum);
     if (shown.length > maxSlides) return null;
   }
@@ -328,7 +330,8 @@ function inSlideOrder(pages: Page[], slideOrder: number[] | null): Page[] {
   const shownPos = new Map<number, number>();
   for (let i = 0; i < slideOrder.length; i++) {
     const slideNum = slideOrder[i];
-    if (slideNum !== undefined && !shownPos.has(slideNum)) shownPos.set(slideNum, i + 1);
+    if (slideNum === undefined || !Number.isSafeInteger(slideNum) || slideNum <= 0) return pages;
+    if (!shownPos.has(slideNum)) shownPos.set(slideNum, i + 1);
   }
   const byFile = [...shownPos.keys()].sort((a, b) => a - b);
   return pages

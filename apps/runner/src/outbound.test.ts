@@ -975,4 +975,26 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
   expect(wireCombined).not.toBeNull();
   expect(wireCombined).not.toContain("old-val");
   expect(wireCombined).not.toContain("API_KEY");
+
+  // Shared label with boundary-overlapping credential never synthesizes the overlapping credential on the wire.
+  const boundaryMasks: [string, string][] = [
+    ["cred1", "[secret:TOKEN]"],
+    ["cred2", "[secret:TOKEN]"],
+    ["]tail", "[secret:TAIL]"],
+  ];
+  const boundaryFlows = new Flows(() => boundaryMasks);
+  const streamedBoundary =
+    boundaryFlows.push("stdout", "cr") +
+    boundaryFlows.push("stdout", "ed1tail") +
+    boundaryFlows.end("stdout");
+  expect(streamedBoundary).not.toContain("cred1");
+  expect(streamedBoundary).not.toContain("]tail");
+  const wireBoundary = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: `${streamedBoundary} cred2tail` },
+    boundaryMasks,
+  );
+  expect(wireBoundary).not.toBeNull();
+  expect(wireBoundary).not.toContain("cred1");
+  expect(wireBoundary).not.toContain("cred2");
+  expect(wireBoundary).not.toContain("]tail");
 });

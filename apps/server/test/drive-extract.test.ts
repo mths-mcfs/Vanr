@@ -578,4 +578,39 @@ describe("native extractor stdout cap and child lifecycle", () => {
       matchSpy.mockRestore();
     }
   });
+
+  test("out-of-range or non-finite PPTX slide numbers return null slideOrder and fall back to native page order", async () => {
+    const validPptx = makePptx([["One"], ["Two"]], [2, 1]);
+    const parts = Object.fromEntries(readZip(validPptx, () => true));
+    const relsPath = "ppt/_rels/presentation.xml.rels";
+    const relsXml = new TextDecoder().decode(parts[relsPath]);
+    const overflowPptx = zipSync({
+      ...parts,
+      [relsPath]: strToU8(relsXml.replace("slide2.xml", `slide${"9".repeat(400)}.xml`)),
+    });
+    const zeroPptx = zipSync({
+      ...parts,
+      [relsPath]: strToU8(relsXml.replace("slide2.xml", "slide0.xml")),
+    });
+
+    // parseSlideOrder rejects Infinity (overflow) and <= 0 slide numbers.
+    expect(prepareZipArchive(overflowPptx, DEFAULT_LIMITS)?.slideOrder).toBeNull();
+    expect(prepareZipArchive(zeroPptx, DEFAULT_LIMITS)?.slideOrder).toBeNull();
+
+    // Even if invalid/non-finite slideOrder is passed directly to Phase B, inSlideOrder falls back to native order.
+    const preparedValid = prepareZipArchive(validPptx, DEFAULT_LIMITS);
+    if (!preparedValid) throw new Error("expected prepared PPTX");
+    for (const invalidOrder of [
+      [Number.POSITIVE_INFINITY, 1],
+      [Number.NaN, 1],
+      [0, 1],
+      [1.5, 2],
+    ]) {
+      const pages = await extractPreparedZipDocument(preparedValid.stdin, PPTX, DEFAULT_LIMITS, invalidOrder);
+      expect(pages).toEqual([
+        { page: 1, markdown: "## One" },
+        { page: 2, markdown: "## Two" },
+      ]);
+    }
+  });
 });

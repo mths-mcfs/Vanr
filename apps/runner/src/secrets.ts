@@ -672,7 +672,17 @@ export function secretTextForms(value: string): string[] {
   return [...forms].filter((f) => f.length > 0);
 }
 
-const PLACEHOLDER_CANDIDATES = ["[redacted]", "[secret]", "[masked]", "***", "\u2588\u2588\u2588"];
+const PLACEHOLDER_CANDIDATES = [
+  "[redacted]",
+  "[secret]",
+  "<redacted>",
+  "***",
+  "###",
+  "~~~",
+  "___",
+  "---",
+  ":::",
+];
 
 interface PreparedForm {
   form: string;
@@ -696,14 +706,68 @@ interface PreparedMasks {
   labels: PreparedLabel[];
 }
 
-/** Picks a short replacement placeholder guaranteed not to contain any configured secret text form. */
-function safePlaceholder(forms: readonly { form: string }[]): string {
+/**
+ * Returns `true` if `candidate` shares any non-empty boundary overlap with `form`: a non-empty suffix
+ * of `candidate` is a prefix of `form`, or a non-empty prefix of `candidate` is a suffix of `form`.
+ */
+function hasTextBoundaryOverlap(candidate: string, form: string): boolean {
+  const max = Math.min(candidate.length, form.length);
+  for (let len = 1; len <= max; len++) {
+    if (form.startsWith(candidate.slice(-len)) || form.endsWith(candidate.slice(0, len))) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns `true` if `candidate` collides with any form in `forms` via containment (either direction)
+ * or non-empty boundary overlap.
+ */
+function hasBoundaryOrSubstrCollision(candidate: string, forms: readonly { form: string }[]): boolean {
+  if (!candidate.length) return false;
+  for (const { form } of forms) {
+    if (!form.length) continue;
+    if (candidate.includes(form) || form.includes(candidate) || hasTextBoundaryOverlap(candidate, form)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Picks a short replacement placeholder guaranteed to have zero containment and zero boundary overlap
+ * against every configured secret text form (and optionally an extra byte-level validator).
+ */
+function safePlaceholder(
+  forms: readonly { form: string }[],
+  extraCheck?: (candidate: string) => boolean,
+): string {
   const isSafe = (candidate: string) => {
     const candidateForms = secretTextForms(candidate);
-    return !forms.some(({ form }) => candidateForms.some((cf) => cf.includes(form)));
+    if (candidateForms.some((cf) => hasBoundaryOrSubstrCollision(cf, forms))) return false;
+    return extraCheck ? extraCheck(candidate) : true;
   };
   for (const candidate of PLACEHOLDER_CANDIDATES) {
     if (isSafe(candidate)) return candidate;
+  }
+  // Synthesize a short printable ASCII placeholder avoiding characters at any form's edges.
+  const edgeChars = new Set<number>();
+  for (const { form } of forms) {
+    if (!form.length) continue;
+    edgeChars.add(form.charCodeAt(0));
+    edgeChars.add(form.charCodeAt(form.length - 1));
+  }
+  const safeAscii: string[] = [];
+  for (let cp = 0x21; cp <= 0x7e; cp++) {
+    if (cp === 0x22 || cp === 0x5c || edgeChars.has(cp)) continue;
+    const ch = String.fromCharCode(cp);
+    if (isSafe(ch.repeat(3))) return ch.repeat(3);
+    safeAscii.push(ch);
+  }
+  for (let a = 0; a < safeAscii.length; a++) {
+    for (let b = 0; b < safeAscii.length; b++) {
+      const candidate = `${safeAscii[a]}${safeAscii[b]}${safeAscii[a]}`;
+      if (isSafe(candidate)) return candidate;
+    }
   }
   for (let cp = 0x2588; cp <= 0x25ff; cp++) {
     const candidate = String.fromCodePoint(cp).repeat(3);
@@ -746,12 +810,18 @@ function prepare(masks: readonly [string, string][]): PreparedMasks {
   for (const { value, label, ownForms } of entries) {
     const labelForms = label ? secretTextForms(label) : [];
     const sharedLabel = label ? (credsByLabel.get(label)?.size ?? 0) > 1 : false;
-    // If emitting `label` would contain another credential's form (or an ambiguous shared label
-    // containing any configured secret), substitute a collision-free placeholder instead.
+    // Reject emitting `label` whenever it collides (containment or boundary overlap) with another
+    // credential's form, or is a shared label colliding with any configured secret, or boundary-overlaps
+    // even its own secret (which would synthesize that secret against adjacent output).
     const collides =
       labelForms.length > 0 &&
-      rawForms.some(
-        ({ form, credId }) => (credId !== value || sharedLabel) && labelForms.some((lf) => lf.includes(form)),
+      labelForms.some((lf) =>
+        rawForms.some(({ form, credId }) => {
+          if (credId !== value || sharedLabel) {
+            return lf.includes(form) || form.includes(lf) || hasTextBoundaryOverlap(lf, form);
+          }
+          return form.includes(lf) || hasTextBoundaryOverlap(lf, form);
+        }),
       );
     const emitted = collides ? fallback() : label;
     for (const form of ownForms) {
@@ -916,33 +986,223 @@ export class StreamMasker {
 const latin1 = (b: Uint8Array) => Buffer.from(b).toString("latin1");
 const utf16be = (s: string) => Buffer.from(s, "utf16le").swap16();
 
+type ByteEncoding = "utf8" | "utf16le" | "utf16be" | "latin1";
+
+function encodeBytes(s: string, encoding: ByteEncoding): Uint8Array {
+  return encoding === "utf16be" ? utf16be(s) : Buffer.from(s, encoding);
+}
+
+function fitsLatin1(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0xff) return false;
+  }
+  return true;
+}
+
+function bytesContain(haystack: Uint8Array, needle: Uint8Array): boolean {
+  if (!needle.length || needle.length > haystack.length) return false;
+  return Buffer.from(haystack.buffer, haystack.byteOffset, haystack.byteLength).includes(needle);
+}
+
+function hasByteBoundaryOverlap(candidate: Uint8Array, form: Uint8Array): boolean {
+  const cLen = candidate.length;
+  const fLen = form.length;
+  const max = Math.min(cLen, fLen);
+  for (let len = 1; len <= max; len++) {
+    let suffixPrefix = true;
+    for (let k = 0; k < len; k++) {
+      if (candidate[cLen - len + k] !== form[k]) {
+        suffixPrefix = false;
+        break;
+      }
+    }
+    if (suffixPrefix) return true;
+    let prefixSuffix = true;
+    for (let k = 0; k < len; k++) {
+      if (candidate[k] !== form[fLen - len + k]) {
+        prefixSuffix = false;
+        break;
+      }
+    }
+    if (prefixSuffix) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns `true` if `candidateBytes` collides with any byte form in `forms` via containment (either
+ * direction) or non-empty boundary overlap.
+ */
+function hasByteCollision(candidateBytes: Uint8Array, forms: readonly Uint8Array[]): boolean {
+  if (!candidateBytes.length) return false;
+  for (const formBytes of forms) {
+    if (!formBytes.length) continue;
+    if (
+      bytesContain(candidateBytes, formBytes) ||
+      bytesContain(formBytes, candidateBytes) ||
+      hasByteBoundaryOverlap(candidateBytes, formBytes)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Selects a byte-encoded placeholder for `encoding` verified against BOTH text forms and ALL byte forms
+ * across every encoding (zero containment and zero boundary overlap).
+ */
+function safeBytePlaceholder(
+  encoding: ByteEncoding,
+  textForms: readonly { form: string }[],
+  allByteForms: readonly Uint8Array[],
+): Uint8Array {
+  const isSafe = (candidate: string): Uint8Array | null => {
+    if (encoding === "latin1" && !fitsLatin1(candidate)) return null;
+    const candidateForms = secretTextForms(candidate);
+    if (candidateForms.some((cf) => hasBoundaryOrSubstrCollision(cf, textForms))) return null;
+    const bytes = encodeBytes(candidate, encoding);
+    return hasByteCollision(bytes, allByteForms) ? null : bytes;
+  };
+  for (const candidate of PLACEHOLDER_CANDIDATES) {
+    const bytes = isSafe(candidate);
+    if (bytes) return bytes;
+  }
+  const edgeBytes = new Set<number>();
+  for (const fb of allByteForms) {
+    if (!fb.length) continue;
+    const first = fb[0];
+    const last = fb[fb.length - 1];
+    if (first !== undefined) edgeBytes.add(first);
+    if (last !== undefined) edgeBytes.add(last);
+  }
+  const utf16BlockedByNul = (encoding === "utf16le" || encoding === "utf16be") && edgeBytes.has(0);
+  if (!utf16BlockedByNul) {
+    const safeAscii: string[] = [];
+    for (let cp = 0x21; cp <= 0x7e; cp++) {
+      if (cp === 0x22 || cp === 0x5c || edgeBytes.has(cp)) continue;
+      const ch = String.fromCharCode(cp);
+      const bytes = isSafe(ch.repeat(3));
+      if (bytes) return bytes;
+      safeAscii.push(ch);
+    }
+    for (let a = 0; a < safeAscii.length; a++) {
+      for (let b = 0; b < safeAscii.length; b++) {
+        const bytes = isSafe(`${safeAscii[a]}${safeAscii[b]}${safeAscii[a]}`);
+        if (bytes) return bytes;
+      }
+    }
+  }
+  if (encoding !== "latin1") {
+    // Non-ASCII block/symbol code points (0x2588..0x25ff): free of 0x00 bytes in UTF-16LE/BE.
+    for (let cp = 0x2588; cp <= 0x25ff; cp++) {
+      const bytes = isSafe(String.fromCodePoint(cp).repeat(3));
+      if (bytes) return bytes;
+    }
+  } else {
+    for (let cp = 0xa1; cp <= 0xff; cp++) {
+      if (edgeBytes.has(cp)) continue;
+      const bytes = isSafe(String.fromCharCode(cp).repeat(3));
+      if (bytes) return bytes;
+    }
+  }
+  return new Uint8Array(0);
+}
+
 /**
  * The byte forms of each secret, as one latin1 character per byte, with the label in the same encoding: the
  * UTF-8 of each text form, and the value in UTF-16LE, UTF-16BE and, when every character fits, Latin-1 (a
- * legacy file).
+ * legacy file). Every emitted byte replacement is validated against all byte forms across all encodings.
  */
 function byteForms(masks: readonly [string, string][]): PreparedForm[] {
   const prepared = prepare(masks);
-  const out: PreparedForm[] = [];
-  for (const { form: f, label, credId } of prepared.forms) {
-    out.push({ form: latin1(Buffer.from(f, "utf8")), label: latin1(Buffer.from(label, "utf8")), credId });
-    out.push({
-      form: latin1(Buffer.from(f, "utf16le")),
-      label: latin1(Buffer.from(label, "utf16le")),
-      credId,
-    });
-    out.push({ form: latin1(utf16be(f)), label: latin1(utf16be(label)), credId });
-    if ([...f].every((c) => c.charCodeAt(0) <= 0xff))
-      out.push({
-        form: latin1(Buffer.from(f, "latin1")),
-        label: latin1(Buffer.from(label, "latin1")),
-        credId,
-      });
+  if (!prepared.forms.length) return [];
+
+  const credsByLabel = new Map<string, Set<string>>();
+  for (const { label, credId } of prepared.forms) {
+    if (!label) continue;
+    let set = credsByLabel.get(label);
+    if (!set) {
+      set = new Set();
+      credsByLabel.set(label, set);
+    }
+    set.add(credId);
   }
-  const seen = new Set<string>();
-  return out.filter(
-    (entry) => entry.form.length > 0 && !seen.has(entry.form) && seen.add(entry.form) !== undefined,
-  );
+
+  interface RawByteEntry {
+    formBytes: Uint8Array;
+    formKey: string;
+    encoding: ByteEncoding;
+    label: string;
+    credId: string;
+  }
+  const rawEntries: RawByteEntry[] = [];
+  const seenKeys = new Set<string>();
+  const allByteForms: Uint8Array[] = [];
+  const addEntry = (encoding: ByteEncoding, f: string, label: string, credId: string) => {
+    const formBytes = encodeBytes(f, encoding);
+    if (!formBytes.length) return;
+    const formKey = latin1(formBytes);
+    if (seenKeys.has(formKey)) return;
+    seenKeys.add(formKey);
+    rawEntries.push({ formBytes, formKey, encoding, label, credId });
+    allByteForms.push(formBytes);
+  };
+
+  for (const { form: f, label, credId } of prepared.forms) {
+    addEntry("utf8", f, label, credId);
+    addEntry("utf16le", f, label, credId);
+    addEntry("utf16be", f, label, credId);
+    if (fitsLatin1(f)) addEntry("latin1", f, label, credId);
+  }
+
+  const fallbackByEnc = new Map<ByteEncoding, Uint8Array>();
+  const getFallback = (encoding: ByteEncoding) => {
+    let cached = fallbackByEnc.get(encoding);
+    if (cached === undefined) {
+      cached = safeBytePlaceholder(encoding, prepared.forms, allByteForms);
+      fallbackByEnc.set(encoding, cached);
+    }
+    return cached;
+  };
+
+  const out: PreparedForm[] = [];
+  for (const entry of rawEntries) {
+    const { formKey, encoding, label, credId } = entry;
+    const sharedLabel = label ? (credsByLabel.get(label)?.size ?? 0) > 1 : false;
+    let emittedBytes: Uint8Array;
+    if (!label) {
+      emittedBytes = new Uint8Array(0);
+    } else if (encoding === "latin1" && !fitsLatin1(label)) {
+      emittedBytes = getFallback(encoding);
+    } else {
+      const candidateBytes = encodeBytes(label, encoding);
+      const collides = rawEntries.some((other) => {
+        if (other.credId !== credId || sharedLabel) {
+          return (
+            bytesContain(candidateBytes, other.formBytes) ||
+            bytesContain(other.formBytes, candidateBytes) ||
+            hasByteBoundaryOverlap(candidateBytes, other.formBytes)
+          );
+        }
+        // Single-credential own forms: allow strict self-containment and ignore the synthetic
+        // UTF-16LE trailing-NUL vs UTF-16BE leading-NUL pair of the same single credential.
+        if (
+          (encoding === "utf16le" && other.encoding === "utf16be") ||
+          (encoding === "utf16be" && other.encoding === "utf16le")
+        ) {
+          return bytesContain(other.formBytes, candidateBytes);
+        }
+        return (
+          bytesContain(other.formBytes, candidateBytes) ||
+          hasByteBoundaryOverlap(candidateBytes, other.formBytes)
+        );
+      });
+      emittedBytes = collides ? getFallback(encoding) : candidateBytes;
+    }
+    out.push({ form: formKey, label: latin1(emittedBytes), credId });
+  }
+  return out;
 }
 
 /** `maskSecrets` over bytes: each byte form of a secret becomes the bytes of its label in that encoding. */

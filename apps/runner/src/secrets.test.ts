@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { maskSecrets, StreamMasker } from "./secrets";
+import { maskBytes, maskSecrets, StreamMasker } from "./secrets";
 
 // Mask of the live output: a secret cut between pieces, and a multi-line secret that comes back from a
 // terminal with `\r\n`, never show up in clear.
@@ -194,21 +194,28 @@ describe("self-referential and overlapping mask labels", () => {
   });
 
   test("label preservation never exempts a secret overlapping past a label or matching inside label boundaries", () => {
-    const overlapping: [string, string][] = [
+    // Non-overlapping sibling credential keeps a single-credential self-referential label idempotent.
+    const nonOverlapping: [string, string][] = [
       ["TOKEN", "[secret:TOKEN]"],
-      ["TOKEN]tail", "[secret:OTHER]"],
+      ["OTHER_VAL", "[secret:OTHER]"],
     ];
-    // Genuine emitted label with no overlapping secret stays idempotent.
-    const emitted = stream(["TO", "KEN"], overlapping);
+    const emitted = stream(["TO", "KEN"], nonOverlapping);
     expect(emitted).toBe("[secret:TOKEN]");
-    expect(maskSecrets(emitted, overlapping)).toBe("[secret:TOKEN]");
+    expect(maskSecrets(emitted, nonOverlapping)).toBe("[secret:TOKEN]");
     for (let i = 0; i <= "[secret:TOKEN] ok".length; i++) {
-      expect(stream(["[secret:TOKEN] ok".slice(0, i), "[secret:TOKEN] ok".slice(i)], overlapping)).toBe(
+      expect(stream(["[secret:TOKEN] ok".slice(0, i), "[secret:TOKEN] ok".slice(i)], nonOverlapping)).toBe(
         "[secret:TOKEN] ok",
       );
     }
 
-    // Secret starting inside the label and extending past `]` is ALWAYS redacted (both batch and every stream cut).
+    // Secret whose prefix overlaps `[secret:TOKEN]` boundary blocks emitting `[secret:TOKEN]` so adjacent text
+    // cannot synthesize `TOKEN]tail`, and `[secret:TOKEN]tail` is always redacted (batch and every stream cut).
+    const overlapping: [string, string][] = [
+      ["TOKEN", "[secret:TOKEN]"],
+      ["TOKEN]tail", "[secret:OTHER]"],
+    ];
+    expect(maskSecrets("TOKENtail", overlapping)).not.toContain("TOKEN]tail");
+    expect(maskSecrets("TOKENtail", overlapping)).not.toContain("TOKEN");
     const leakInput = "[secret:TOKEN]tail";
     expect(maskSecrets(leakInput, overlapping)).toBe("[secret:[secret:OTHER]");
     for (let i = 0; i <= leakInput.length; i++) {
@@ -311,5 +318,60 @@ describe("self-referential and overlapping mask labels", () => {
     ];
     expect(maskSecrets("TOKEN", duplicateSameValue)).toBe("[secret:TOKEN]");
     expect(maskSecrets("[secret:TOKEN]", duplicateSameValue)).toBe("[secret:TOKEN]");
+  });
+
+  test("shared-label boundary overlap and byte-level placeholder collisions never synthesize or leak a secret", () => {
+    // Shared `[secret:TOKEN]` with a distinct credential overlapping the trailing `]` or leading `[` boundary.
+    const boundaryMasks: [string, string][] = [
+      ["cred1", "[secret:TOKEN]"],
+      ["cred2", "[secret:TOKEN]"],
+      ["]tail", "[secret:TAIL]"],
+      ["head[", "[secret:HEAD]"],
+    ];
+    for (const sample of ["cred1tail", "cred2tail", "headcred1", "headcred2", "headcred1tail"]) {
+      const batch = maskSecrets(sample, boundaryMasks);
+      for (const secret of ["cred1", "cred2", "]tail", "head["]) {
+        expect(batch).not.toContain(secret);
+      }
+      expect(maskSecrets(batch, boundaryMasks)).toBe(batch);
+      for (let i = 0; i <= sample.length; i++) {
+        expect(stream([sample.slice(0, i), sample.slice(i)], boundaryMasks)).toBe(batch);
+      }
+      // Verify across all four byte encodings in maskBytes.
+      const encodings = [
+        (s: string) => Buffer.from(s, "utf8"),
+        (s: string) => Buffer.from(s, "utf16le"),
+        (s: string) => Buffer.from(s, "utf16le").swap16(),
+        (s: string) => Buffer.from(s, "latin1"),
+      ];
+      for (const encode of encodings) {
+        const masked = maskBytes(encode(sample), boundaryMasks);
+        for (const secret of ["cred1", "cred2", "]tail", "head["]) {
+          for (const secretEncode of encodings) {
+            expect(masked.includes(secretEncode(secret))).toBe(false);
+          }
+        }
+      }
+    }
+
+    // Pure byte-level collision: UTF-16LE of `\u6572` is bytes `0x72 0x65` ("re"), which appears inside
+    // UTF-8 `[redacted]`, `[secret]`, and `<redacted>` even though `\u6572` does not appear in their text.
+    const byteCollisionMasks: [string, string][] = [
+      ["old-val", "[secret:API_KEY]"],
+      ["API_KEY", "[secret:API_KEY]"],
+      ["\u6572", "[secret:U]"],
+    ];
+    const utf16leTarget = Buffer.from("\u6572", "utf16le");
+    expect(utf16leTarget.toString("ascii")).toBe("re");
+    for (const enc of ["utf8", "utf16le", "utf16be", "latin1"] as const) {
+      const input =
+        enc === "utf16be" ? Buffer.from("old-val", "utf16le").swap16() : Buffer.from("old-val", enc);
+      const masked = maskBytes(input, byteCollisionMasks);
+      expect(masked.includes(utf16leTarget)).toBe(false);
+      expect(masked.includes(Buffer.from("old-val", "utf8"))).toBe(false);
+      expect(masked.includes(Buffer.from("API_KEY", "utf8"))).toBe(false);
+      expect(masked.includes(Buffer.from("\u6572", "utf8"))).toBe(false);
+      expect(masked.includes(Buffer.from("\u6572", "utf16le").swap16())).toBe(false);
+    }
   });
 });
