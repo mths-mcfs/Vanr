@@ -318,6 +318,47 @@ describe("bases XLSX export and import", () => {
         expect(mergeBombRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
+      // Non-anchored worksheet XML entry (e.g. foo/xl/worksheets/sheet2.xml) carrying an oversized mergeCell is rejected.
+      const nonAnchoredMergeBomb = zipSync({
+        "[Content_Types].xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+        ),
+        "_rels/.rels": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        ),
+        "xl/workbook.xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        ),
+        "xl/_rels/workbook.xml.rels": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        ),
+        "xl/worksheets/sheet1.xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>',
+        ),
+        "foo/xl/worksheets/sheet2.xml": enc.encode(
+          '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells></worksheet>',
+        ),
+      });
+      const nonAnchoredRes = await postImport(Buffer.from(nonAnchoredMergeBomb).toString("base64"));
+      expect(nonAnchoredRes.status).toBe(400);
+      expect(nonAnchoredRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Exceeding the <mergeCell> count cap (> 256 small disjoint merges) is rejected before ExcelJS runs O(N^2) checks.
+      const manyMerges = Array.from(
+        { length: 257 },
+        (_, idx) => `<mergeCell ref="A${idx + 2}:B${idx + 2}"/>`,
+      ).join("");
+      const manyMergesRes = await postImport(
+        Buffer.from(makeSheetZip(`<mergeCells count="257">${manyMerges}</mergeCells>`)).toString("base64"),
+      );
+      expect(manyMergesRes.status).toBe(400);
+      expect(manyMergesRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // An oversized <mergeCell> inside an XML comment does not false-positive and imports cleanly.
+      const commentedMerge = makeSheetZip('<!-- <mergeCell ref="A1:XFD1048576"/> -->');
+      const commentedMergeRes = await postImport(Buffer.from(commentedMerge).toString("base64"));
+      expect(commentedMergeRes.status).toBe(200);
+
       // Small valid merged cell range (both with extra non-ref attributes and from ExcelJS) imports cleanly.
       const extraAttrValid = makeSheetZip(
         '<mergeCells count="1"><mergeCell data-ref="ignored" ref="A2:B2"/></mergeCells>',

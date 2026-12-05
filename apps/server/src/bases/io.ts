@@ -57,6 +57,7 @@ export const XLSX_LIMITS = {
   maxCols: CSV_LIMITS.maxCols,
   maxCell: CSV_LIMITS.maxCell,
   maxTotalCells: 500_000,
+  maxMergeCells: 256,
 } as const;
 
 export type XlsxLimits = {
@@ -68,6 +69,7 @@ export type XlsxLimits = {
   maxCols: number;
   maxCell: number;
   maxTotalCells: number;
+  maxMergeCells?: number;
 };
 
 function csvError(err: unknown): never {
@@ -406,89 +408,143 @@ function mergeRangeCellCount(ref: string, limits: XlsxLimits): number | null {
   return span > limits.maxTotalCells ? null : span;
 }
 
-const MERGE_CELL_OPEN_RE = /<(?:[a-z_][a-z0-9_.-]*:)?mergeCell(?=[\s/>]|$)/gi;
+const XML_MERGE_TOKEN_RE = /<!--|<!\[CDATA\[|<(?:[a-z_][a-z0-9_.-]*:)?mergeCell(?=[\s/>]|$)/gi;
 const XML_ATTR_NAME_RE = /[a-z_:][a-z0-9_.:-]*/iy;
 const TRAILING_TAG_NAME_RE = /^<(?:[a-z_][a-z0-9_.-]*:)?[a-z0-9_.-]*$/i;
 
+type MergeScanState = {
+  tail: string;
+  mode: "normal" | "comment" | "cdata";
+};
+
 /**
- * Tokenizes `<mergeCell ...>` start/empty-element tags across streaming XML chunks.
- * Uses quote-aware attribute parsing so attributes like `data-ref="A1:A1"`, quoted `>` characters,
- * or embedded `ref="..."` values inside other attributes can never mask the real `ref` attribute.
+ * Tokenizes `<mergeCell ...>` start/empty-element tags across streaming XML chunks while skipping
+ * XML comments (`<!-- ... -->`) and CDATA (`<![CDATA[ ... ]]>`). Uses quote-aware attribute parsing
+ * so attributes like `data-ref="A1:A1"`, namespaced `x:ref`, quoted `>` characters, or embedded
+ * `ref="..."` values inside other attributes can never mask the real `ref` attribute.
  */
 function scanMergeCellRefs(
-  combined: string,
+  text: string,
+  prevState: MergeScanState,
   final: boolean,
-): { refs: string[]; tail: string; invalid: boolean } {
+): { refs: string[]; state: MergeScanState; invalid: boolean } {
+  const combined = prevState.tail + text;
   const refs: string[] = [];
-  let searchFrom = 0;
+  let mode = prevState.mode;
+  let pos = 0;
 
-  while (searchFrom < combined.length) {
-    MERGE_CELL_OPEN_RE.lastIndex = searchFrom;
-    const openMatch = MERGE_CELL_OPEN_RE.exec(combined);
+  while (pos < combined.length) {
+    if (mode === "comment") {
+      const endIdx = combined.indexOf("-->", pos);
+      if (endIdx === -1) {
+        if (!final) {
+          return { refs, state: { tail: combined.slice(-2), mode: "comment" }, invalid: false };
+        }
+        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      }
+      pos = endIdx + 3;
+      mode = "normal";
+      continue;
+    }
+
+    if (mode === "cdata") {
+      const endIdx = combined.indexOf("]]>", pos);
+      if (endIdx === -1) {
+        if (!final) {
+          return { refs, state: { tail: combined.slice(-2), mode: "cdata" }, invalid: false };
+        }
+        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      }
+      pos = endIdx + 3;
+      mode = "normal";
+      continue;
+    }
+
+    XML_MERGE_TOKEN_RE.lastIndex = pos;
+    const openMatch = XML_MERGE_TOKEN_RE.exec(combined);
     if (!openMatch) break;
 
+    if (openMatch[0] === "<!--") {
+      pos = openMatch.index + 4;
+      mode = "comment";
+      continue;
+    }
+    if (openMatch[0] === "<![CDATA[") {
+      pos = openMatch.index + 9;
+      mode = "cdata";
+      continue;
+    }
+    if (openMatch[0].startsWith("<![")) {
+      pos = openMatch.index + 1;
+      continue;
+    }
+
     const tagStart = openMatch.index;
-    let pos = tagStart + openMatch[0].length;
+    let cursor = tagStart + openMatch[0].length;
     const tagRefs: string[] = [];
     let closed = false;
 
-    while (pos < combined.length) {
-      while (pos < combined.length && /\s/.test(combined[pos] ?? "")) pos += 1;
-      if (pos >= combined.length) break;
+    while (cursor < combined.length) {
+      while (cursor < combined.length && /\s/.test(combined[cursor] ?? "")) cursor += 1;
+      if (cursor >= combined.length) break;
 
-      const ch = combined[pos];
+      const ch = combined[cursor];
       if (ch === ">") {
-        pos += 1;
+        cursor += 1;
         closed = true;
         break;
       }
       if (ch === "/") {
-        if (pos + 1 >= combined.length) {
+        if (cursor + 1 >= combined.length) {
           if (!final) {
             const tail = combined.slice(tagStart);
-            return { refs, tail, invalid: tail.length > 4096 };
+            return { refs, state: { tail, mode: "normal" }, invalid: tail.length > 4096 };
           }
-          return { refs, tail: "", invalid: true };
+          return { refs, state: { tail: "", mode: "normal" }, invalid: true };
         }
-        if (combined[pos + 1] !== ">") return { refs, tail: "", invalid: true };
-        pos += 2;
+        if (combined[cursor + 1] !== ">") {
+          return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+        }
+        cursor += 2;
         closed = true;
         break;
       }
 
-      XML_ATTR_NAME_RE.lastIndex = pos;
+      XML_ATTR_NAME_RE.lastIndex = cursor;
       const nameMatch = XML_ATTR_NAME_RE.exec(combined);
-      if (!nameMatch) return { refs, tail: "", invalid: true };
+      if (!nameMatch) return { refs, state: { tail: "", mode: "normal" }, invalid: true };
       const attrName = nameMatch[0];
-      pos += attrName.length;
+      cursor += attrName.length;
 
-      if (pos >= combined.length && !final) break;
+      if (cursor >= combined.length && !final) break;
 
-      while (pos < combined.length && /\s/.test(combined[pos] ?? "")) pos += 1;
-      if (pos >= combined.length) break;
-      if (combined[pos] !== "=") return { refs, tail: "", invalid: true };
-      pos += 1;
+      while (cursor < combined.length && /\s/.test(combined[cursor] ?? "")) cursor += 1;
+      if (cursor >= combined.length) break;
+      if (combined[cursor] !== "=") return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      cursor += 1;
 
-      while (pos < combined.length && /\s/.test(combined[pos] ?? "")) pos += 1;
-      if (pos >= combined.length) break;
-      const quote = combined[pos];
-      if (quote !== '"' && quote !== "'") return { refs, tail: "", invalid: true };
-      pos += 1;
+      while (cursor < combined.length && /\s/.test(combined[cursor] ?? "")) cursor += 1;
+      if (cursor >= combined.length) break;
+      const quote = combined[cursor];
+      if (quote !== '"' && quote !== "'") {
+        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
+      }
+      cursor += 1;
 
-      const closeQuote = combined.indexOf(quote, pos);
+      const closeQuote = combined.indexOf(quote, cursor);
       if (closeQuote === -1) {
         if (!final) {
           const tail = combined.slice(tagStart);
-          return { refs, tail, invalid: tail.length > 4096 };
+          return { refs, state: { tail, mode: "normal" }, invalid: tail.length > 4096 };
         }
-        return { refs, tail: "", invalid: true };
+        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
       }
 
-      const attrValue = combined.slice(pos, closeQuote);
-      pos = closeQuote + 1;
+      const attrValue = combined.slice(cursor, closeQuote);
+      cursor = closeQuote + 1;
 
-      if (pos < combined.length && !/[\s/>]/.test(combined[pos] ?? "")) {
-        return { refs, tail: "", invalid: true };
+      if (cursor < combined.length && !/[\s/>]/.test(combined[cursor] ?? "")) {
+        return { refs, state: { tail: "", mode: "normal" }, invalid: true };
       }
 
       const colon = attrName.lastIndexOf(":");
@@ -501,27 +557,36 @@ function scanMergeCellRefs(
     if (!closed) {
       if (!final) {
         const tail = combined.slice(tagStart);
-        return { refs, tail, invalid: tail.length > 4096 };
+        return { refs, state: { tail, mode: "normal" }, invalid: tail.length > 4096 };
       }
-      return { refs, tail: "", invalid: true };
+      return { refs, state: { tail: "", mode: "normal" }, invalid: true };
     }
 
-    if (tagRefs.length !== 1) return { refs, tail: "", invalid: true };
+    if (tagRefs.length !== 1) return { refs, state: { tail: "", mode: "normal" }, invalid: true };
     refs.push(tagRefs[0] as string);
-    searchFrom = pos;
+    pos = cursor;
   }
 
   if (!final) {
+    if (mode !== "normal") {
+      return { refs, state: { tail: combined.slice(-2), mode }, invalid: false };
+    }
     const lastLt = combined.lastIndexOf("<");
-    if (lastLt >= searchFrom) {
+    if (lastLt >= pos) {
       const trailing = combined.slice(lastLt);
-      if (trailing.length <= 128 && TRAILING_TAG_NAME_RE.test(trailing)) {
-        return { refs, tail: trailing, invalid: false };
+      if (
+        "<!--".startsWith(trailing) ||
+        "<![CDATA[".startsWith(trailing) ||
+        (trailing.length <= 128 && TRAILING_TAG_NAME_RE.test(trailing))
+      ) {
+        return { refs, state: { tail: trailing, mode: "normal" }, invalid: false };
       }
     }
+  } else if (mode !== "normal") {
+    return { refs, state: { tail: "", mode: "normal" }, invalid: true };
   }
 
-  return { refs, tail: "", invalid: false };
+  return { refs, state: { tail: "", mode: "normal" }, invalid: false };
 }
 
 /**
@@ -546,6 +611,8 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
   let declaredTotal = 0;
   let inflatedTotal = 0;
   let totalMergedCells = 0;
+  let totalMergeCellCount = 0;
+  const maxMergeCells = limits.maxMergeCells ?? XLSX_LIMITS.maxMergeCells;
   let hasContentTypes = false;
   let hasWorksheet = false;
   let failure: HttpError | null = null;
@@ -566,6 +633,7 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
         fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path"));
         return;
       }
+      const lowerName = name.toLowerCase();
       const isSheetXml = /^xl\/worksheets\/[^/]+\.xml$/i.test(name);
       if (name === "[Content_Types].xml") hasContentTypes = true;
       if (isSheetXml) hasWorksheet = true;
@@ -583,11 +651,12 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
         }
       }
 
-      const isXml = name.endsWith(".xml") || name.endsWith(".rels");
+      const isXmlEntry = lowerName.endsWith(".xml");
+      const isXml = isXmlEntry || lowerName.endsWith(".rels");
       const entryDecoder = isXml ? new TextDecoder("utf-8", { fatal: false }) : null;
       let entryInflated = 0;
       let xmlTail = "";
-      let mergeTail = "";
+      let mergeScanState: MergeScanState = { tail: "", mode: "normal" };
       entry.ondata = (err, chunk, final) => {
         if (failure) {
           entry.terminate();
@@ -621,15 +690,23 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
           }
           xmlTail = slice.slice(-24);
 
-          if (isSheetXml) {
-            const scanned = scanMergeCellRefs(mergeTail + text, final);
+          if (isXmlEntry) {
+            const scanned = scanMergeCellRefs(text, mergeScanState, final);
             if (scanned.invalid) {
               fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid"));
               entry.terminate();
               return;
             }
-            mergeTail = scanned.tail;
+            mergeScanState = scanned.state;
             for (const ref of scanned.refs) {
+              totalMergeCellCount += 1;
+              if (totalMergeCellCount > maxMergeCells) {
+                fail(
+                  new HttpError(400, "base.xlsx_unsafe", "Spreadsheet contains too many merged cell ranges"),
+                );
+                entry.terminate();
+                return;
+              }
               const span = mergeRangeCellCount(ref, limits);
               if (span === null) {
                 fail(
