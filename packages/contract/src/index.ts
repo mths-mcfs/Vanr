@@ -272,6 +272,7 @@ export type {
   Connection,
   ConnectorCatalog,
   ConnectorDef,
+  CreateExternalChannelBridgeInput,
   CustomConnectStart,
   CustomServer,
   CustomServerTool,
@@ -281,6 +282,11 @@ export type {
   DatabaseProvider,
   DatabaseTable,
   DatabaseUpdateInput,
+  ExternalChannelBridge,
+  ExternalChannelBridgeCreated,
+  ExternalChannelProvider,
+  ExternalChannelSecretRotated,
+  ExternalChannelTestResult,
   GitHubAppInstallation,
   GitHubAppRemoval,
   GitHubRepositories,
@@ -306,8 +312,9 @@ export type {
   StorageMigration,
   StorageTestResult,
   ToolAccess,
+  UpdateExternalChannelBridgeInput,
 } from "./integrations.ts";
-export { DEFAULT_MCP_SCOPES, MCP_SCOPES } from "./integrations.ts";
+export { DEFAULT_MCP_SCOPES, EXTERNAL_CHANNEL_PROVIDERS, MCP_SCOPES } from "./integrations.ts";
 export type {
   CriterionCheck,
   CriterionEvidence,

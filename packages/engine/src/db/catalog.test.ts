@@ -13,6 +13,7 @@ import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channe
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
+import externalChannels from "./fixtures/catalog-external-channels.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
@@ -48,6 +49,7 @@ const additions: Partial<Catalog>[] = [
   calendarAgents,
   mcpTokenScopes,
   memoryBitemporalAndArchives,
+  externalChannels,
 ];
 
 const sections = [
@@ -322,6 +324,81 @@ describe("the migrations", () => {
         }
         expect(windowRejected).toBe(true);
       }
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0017 enforces tenant-bound composite FKs, provider check, and durable event idempotency", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = journal.entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        const text = await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text();
+        for (const statement of text.split("--> statement-breakpoint"))
+          if (statement.trim()) await pg.exec(statement);
+      };
+      const target = tags.find((t) => t.startsWith("0017_")) ?? "";
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
+        insert into channels (id, workspace_id, name, visibility) values
+          ('ch1', 'w1', 'general', 'public'),
+          ('ch2', 'w2', 'general', 'public');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
+          ('ag1', 'w1', 'Lia', 'lia', 'm', 'u1', '{}'),
+          ('ag2', 'w2', 'Max', 'max', 'm', 'u2', '{}');
+      `);
+      await run(target);
+      // Same-workspace bridge succeeds with auto_reply_enabled defaulting to false and enabled defaulting to true.
+      await pg.exec(`
+        insert into external_channel_bridges
+          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
+        values
+          ('ecb_1', 'w1', 'chatwoot', 'Support', 'ch1', 'ag1', 'https://cw.example', 'v1.a.b.c', 'hash1');
+      `);
+      const rows = (
+        await pg.query<{ auto_reply_enabled: boolean; enabled: boolean; allowlist_json: string[] }>(
+          "select auto_reply_enabled, enabled, allowlist_json from external_channel_bridges where id = 'ecb_1'",
+        )
+      ).rows;
+      expect(rows).toEqual([{ auto_reply_enabled: false, enabled: true, allowlist_json: [] }]);
+      // Cross-workspace channel or agent is rejected by the tenant-bound composite FKs.
+      for (const badSql of [
+        `insert into external_channel_bridges
+          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
+         values ('ecb_xch', 'w1', 'chatwoot', 'Bad', 'ch2', 'ag1', 'https://cw.example', 'v1.a.b.c', 'h')`,
+        `insert into external_channel_bridges
+          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
+         values ('ecb_xag', 'w1', 'uazapi', 'Bad', 'ch1', 'ag2', 'https://uaz.example', 'v1.a.b.c', 'h')`,
+        `insert into external_channel_bridges
+          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
+         values ('ecb_badp', 'w1', 'baileys', 'Bad', 'ch1', 'ag1', 'https://x.example', 'v1.a.b.c', 'h')`,
+      ]) {
+        let rejected = false;
+        try {
+          await pg.exec(badSql);
+        } catch {
+          rejected = true;
+        }
+        expect(rejected).toBe(true);
+      }
+      // Event deduplication enforces unique (bridge_id, external_event_id) and tenant-bound bridge FK.
+      await pg.exec(`
+        insert into external_channel_events (id, workspace_id, bridge_id, external_event_id, sender_id)
+        values ('ece_1', 'w1', 'ecb_1', 'evt_1', '+5511999999999');
+      `);
+      let dupRejected = false;
+      try {
+        await pg.exec(`
+          insert into external_channel_events (id, workspace_id, bridge_id, external_event_id, sender_id)
+          values ('ece_2', 'w1', 'ecb_1', 'evt_1', '+5511999999999');
+        `);
+      } catch {
+        dupRejected = true;
+      }
+      expect(dupRejected).toBe(true);
     } finally {
       await pg.close();
     }

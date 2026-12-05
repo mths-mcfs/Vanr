@@ -3,8 +3,10 @@
 import type { AgentAction } from "./agents.ts";
 import type { AgentQuestion } from "./approvals.ts";
 import type { ThreadAssignmentInfo } from "./assignments.ts";
+import type { InjectionSignal } from "./browser.ts";
 import type { ActorRef, ActorType } from "./common.ts";
 import type { FileRef } from "./files.ts";
+import type { ExternalChannelProvider } from "./integrations.ts";
 import type { NetworkRequest } from "./runners.ts";
 import type { SecretRequest } from "./secrets.ts";
 
@@ -244,6 +246,16 @@ export interface MessageMeta {
   routineAlert?: { paused: boolean; routineId: string; runId: string; streak: number };
   /** Outside content pasted into the message (email, routine webhook): the run that reads it raises flag A with this source. */
   untrusted?: string;
+  /** External messaging bridge provenance (Chatwoot, UAZAPI, Z-API). */
+  externalChannel?: {
+    bridgeId: string;
+    provider: ExternalChannelProvider;
+    externalEventId: string;
+    conversationId?: string | null;
+    senderId: string;
+    senderName?: string | null;
+    injectionSignals?: InjectionSignal[];
+  };
   fromRoutine?: { name: string; routineId: string };
   isThreadRoot?: boolean;
   citedAgentIds?: string[];

@@ -1,7 +1,20 @@
 import type { McpScope } from "@vanr/contract";
 import { sql } from "drizzle-orm";
-import { boolean, index, integer, jsonb, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+  boolean,
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { agents } from "./agents";
+import { channels } from "./chat";
 import { createdAt, ts, updatedAt } from "./columns";
 import { workspaces } from "./workspaces";
 
@@ -471,5 +484,78 @@ export const mcpTokens = pgTable(
   (t) => [
     uniqueIndex("mcp_tokens_hash_uq").on(t.tokenHash),
     index("mcp_tokens_user_idx").on(t.workspaceId, t.userId),
+  ],
+);
+
+/**
+ * External messaging channel bridge (Chatwoot, UAZAPI, Z-API): connects an external support or managed WhatsApp
+ * provider to one workspace channel and one agent, bound strictly to the same workspace via composite foreign keys.
+ * Outbound auto-reply is off by default (`autoReplyEnabled: false`) and additionally gated on `allowlistJson`.
+ */
+export const externalChannelBridges = pgTable(
+  "external_channel_bridges",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    provider: text("provider", { enum: ["chatwoot", "uazapi", "zapi"] }).notNull(),
+    label: text("label").notNull(),
+    channelId: text("channel_id").notNull(),
+    agentId: text("agent_id").notNull(),
+    baseUrl: text("base_url").notNull(),
+    /** Sealed JSON holding provider API credentials and webhook signing/auth secret. */
+    sealedSecret: text("sealed_secret").notNull(),
+    /** SHA-256 hex digest of the webhook secret for constant-time verification without storing plaintext. */
+    webhookSecretHash: text("webhook_secret_hash").notNull(),
+    /** Normalized external sender identifiers allowed to receive outbound auto-replies. */
+    allowlistJson: jsonb("allowlist_json").$type<string[]>().notNull().default([]),
+    autoReplyEnabled: boolean("auto_reply_enabled").notNull().default(false),
+    enabled: boolean("enabled").notNull().default(true),
+    createdBy: text("created_by"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    check("external_channel_bridges_provider_chk", sql`${t.provider} in ('chatwoot', 'uazapi', 'zapi')`),
+    unique("external_channel_bridges_workspace_id_id_uq").on(t.workspaceId, t.id),
+    foreignKey({
+      name: "external_channel_bridges_channel_tenant_fk",
+      columns: [t.workspaceId, t.channelId],
+      foreignColumns: [channels.workspaceId, channels.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "external_channel_bridges_agent_tenant_fk",
+      columns: [t.workspaceId, t.agentId],
+      foreignColumns: [agents.workspaceId, agents.id],
+    }).onDelete("cascade"),
+    index("external_channel_bridges_workspace_idx").on(t.workspaceId),
+    index("external_channel_bridges_channel_idx").on(t.channelId),
+    index("external_channel_bridges_agent_idx").on(t.agentId),
+  ],
+);
+
+/**
+ * Durable inbound webhook deduplication log for external channel bridges. A unique `(bridge_id, external_event_id)`
+ * row is claimed atomically (`ON CONFLICT DO NOTHING`) before posting into Vanr or invoking an agent run so
+ * replayed or concurrent deliveries never duplicate messages or runs.
+ */
+export const externalChannelEvents = pgTable(
+  "external_channel_events",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    bridgeId: text("bridge_id").notNull(),
+    externalEventId: text("external_event_id").notNull(),
+    senderId: text("sender_id"),
+    messageId: text("message_id"),
+    receivedAt: ts("received_at").notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      name: "external_channel_events_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalChannelBridges.workspaceId, externalChannelBridges.id],
+    }).onDelete("cascade"),
+    uniqueIndex("external_channel_events_bridge_event_uq").on(t.bridgeId, t.externalEventId),
+    index("external_channel_events_received_idx").on(t.bridgeId, t.receivedAt),
   ],
 );

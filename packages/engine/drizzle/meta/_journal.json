@@ -120,6 +120,13 @@
       "when": 1796428018842,
       "tag": "0016_memory_bitemporal_and_archives",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796443560473,
+      "tag": "0017_external_channels",
+      "breakpoints": true
     }
   ]
 }

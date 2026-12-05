@@ -95,6 +95,15 @@ const EXTRAS: Record<string, string> = {
     "how many private drafts an agent writes for others, for its owner and admins (P34, A27); after the table",
   stopPrivateDrafts:
     "stops an agent's private drafts for others without showing them (P34, A27); after the table",
+  listExternalChannelBridges:
+    "lists external channel bridges (Chatwoot, UAZAPI, Z-API) for admins (#228 PR-3H); after the table",
+  createExternalChannelBridge: "creates an external channel bridge for admins (#228 PR-3H); after the table",
+  updateExternalChannelBridge: "updates an external channel bridge for admins (#228 PR-3H); after the table",
+  deleteExternalChannelBridge: "deletes an external channel bridge for admins (#228 PR-3H); after the table",
+  testExternalChannelBridge:
+    "tests connectivity for an external channel bridge (#228 PR-3H); after the table",
+  rotateExternalChannelSecret:
+    "rotates the webhook secret of an external channel bridge (#228 PR-3H); after the table",
 };
 
 const rows: Row[] = table.methods;

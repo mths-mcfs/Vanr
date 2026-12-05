@@ -385,3 +385,89 @@ export interface McpToken {
 export interface McpTokenCreated extends McpToken {
   token: string;
 }
+
+export type ExternalChannelProvider = "chatwoot" | "uazapi" | "zapi";
+
+export const EXTERNAL_CHANNEL_PROVIDERS = [
+  "chatwoot",
+  "uazapi",
+  "zapi",
+] as const satisfies readonly ExternalChannelProvider[];
+
+/**
+ * External channel bridge (Chatwoot, UAZAPI, Z-API) linking an external messaging service to one workspace
+ * channel and one agent. Secrets are sealed at rest and never returned after creation or rotation.
+ */
+export interface ExternalChannelBridge {
+  id: string;
+  provider: ExternalChannelProvider;
+  label: string;
+  channelId: string;
+  agentId: string;
+  baseUrl: string;
+  allowlist: string[];
+  /** Outbound auto-reply is off by default and requires both opt-in and a matching allowlist entry. */
+  autoReplyEnabled: boolean;
+  enabled: boolean;
+  /** Public webhook URL providers deliver events to; never carries a secret. */
+  webhookUrl: string;
+  webhookSecretConfigured: boolean;
+  apiTokenConfigured: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Returned once on creation so the admin can copy the webhook secret into the provider. */
+export interface ExternalChannelBridgeCreated {
+  bridge: ExternalChannelBridge;
+  webhookSecret: string;
+}
+
+/** Returned once when rotating the bridge's webhook secret. */
+export interface ExternalChannelSecretRotated {
+  bridge: ExternalChannelBridge;
+  webhookSecret: string;
+}
+
+export interface CreateExternalChannelBridgeInput {
+  provider: ExternalChannelProvider;
+  label: string;
+  channelId: string;
+  agentId: string;
+  baseUrl: string;
+  /** Outbound provider API token (Chatwoot api_access_token, UAZAPI token, or Z-API instance token). */
+  apiToken: string;
+  /** Optional provider metadata (Chatwoot accountId/inboxId, Z-API instanceId/clientToken). */
+  accountId?: string;
+  inboxId?: string;
+  instanceId?: string;
+  clientToken?: string;
+  /** Optional admin-supplied webhook secret (e.g. from Chatwoot); generated server-side if omitted. */
+  webhookSecret?: string;
+  /** External sender identifiers allowed to receive outbound auto-replies. */
+  allowlist?: string[];
+  /** Explicit opt-in for outbound auto-replies (defaults to false). */
+  autoReplyEnabled?: boolean;
+  enabled?: boolean;
+}
+
+export interface UpdateExternalChannelBridgeInput {
+  label?: string;
+  channelId?: string;
+  agentId?: string;
+  baseUrl?: string;
+  apiToken?: string;
+  accountId?: string | null;
+  inboxId?: string | null;
+  instanceId?: string | null;
+  clientToken?: string | null;
+  allowlist?: string[];
+  autoReplyEnabled?: boolean;
+  enabled?: boolean;
+}
+
+export interface ExternalChannelTestResult {
+  ok: boolean;
+  status: number | null;
+  message: string;
+}

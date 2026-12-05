@@ -8,6 +8,7 @@ import {
   pgTable,
   primaryKey,
   text,
+  unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { createdAt, ts } from "./columns";
@@ -44,6 +45,7 @@ export const channels = pgTable(
       .on(t.workspaceId, t.name)
       .where(sql`kind = 'channel' and archived_at is null`),
     uniqueIndex("channels_dm_uq").on(t.workspaceId, t.dmKey),
+    unique("channels_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("channels_workspace_idx").on(t.workspaceId),
   ],
 );

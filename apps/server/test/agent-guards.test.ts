@@ -165,6 +165,8 @@ const OTHER_FAMILIES: Record<string, string> = {
   debates: "debates; a debate picks only active agents",
   drafts: "the person's own private drafts; posting one goes through the channel post's checks",
   dms: "opens a DM, refused with an archived agent",
+  "external-channels":
+    "external channel bridges; create, update and inbound webhook runs refuse an archived agent",
   files: "the Drive",
   "github-app": "the GitHub installation",
   "invite-links": "invitations",

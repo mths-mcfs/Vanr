@@ -11,6 +11,7 @@ import {
   pgTable,
   primaryKey,
   text,
+  unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { createdAt, ts, updatedAt } from "./columns";
@@ -66,6 +67,7 @@ export const agents = pgTable(
   },
   (t) => [
     uniqueIndex("agents_handle_uq").on(t.workspaceId, t.handle),
+    unique("agents_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("agents_workspace_idx").on(t.workspaceId),
   ],
 );

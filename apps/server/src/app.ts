@@ -17,6 +17,7 @@ import { registerConversation } from "./routes/conversation";
 import { registerDebates } from "./routes/debates";
 import { registerDrive } from "./routes/drive";
 import { registerDriveUploads } from "./routes/drive-upload";
+import { registerExternalChannels, registerExternalChannelWebhook } from "./routes/external-channels";
 import { registerIntegrations } from "./routes/integrations";
 import { registerInvitations } from "./routes/invitations";
 import { registerIssueAi } from "./routes/issue-ai";
@@ -143,6 +144,9 @@ export function createApp(
     await next();
   });
 
+  // Cookie-free signed webhooks are mounted before authenticated workspace routes.
+  registerExternalChannelWebhook(app);
+
   registerWorkspaceScope(app);
   registerArchivedAgentGuard(app);
   registerWaitlist(app);
@@ -173,6 +177,7 @@ export function createApp(
   registerConnectors(app);
   registerMcp(app);
   registerIntegrations(app);
+  registerExternalChannels(app);
   registerRunners(app);
   registerRunnerRequests(app);
   registerAssignments(app);
