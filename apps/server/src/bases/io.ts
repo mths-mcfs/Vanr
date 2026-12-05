@@ -739,26 +739,45 @@ export function scanMergeCellRefs(
   return { refs, state: res.state, invalid: res.invalid };
 }
 
-/** Validates a canonical POSIX ZIP entry path (no leading `/`, `./`, `//`, `..`, `\`, or ASCII control chars). */
+const MAX_ZIP_PATH_BYTES = 512;
+const MAX_ZIP_PATH_DEPTH = 32;
+
+/** Validates a canonical POSIX ZIP entry path (<= 512 bytes, <= 32 segments, no leading `/`, `./`, `//`, `..`, `\`, or ASCII control chars). */
 function validateCanonicalZipEntryName(
   raw: string,
-): { name: string; lowerKey: string; isDir: boolean } | null {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: reject ASCII control bytes in ZIP paths.
-  if (!raw || raw.startsWith("/") || raw.includes("\\") || /[\x00-\x1f\x7f]/.test(raw)) {
+  rawByteLen?: number,
+): { name: string; lowerSegments: string[]; isDir: boolean } | null {
+  if (
+    !raw ||
+    raw.length > MAX_ZIP_PATH_BYTES ||
+    (rawByteLen !== undefined && rawByteLen > MAX_ZIP_PATH_BYTES) ||
+    raw.startsWith("/") ||
+    raw.includes("\\") ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: reject ASCII control bytes in ZIP paths.
+    /[\x00-\x1f\x7f]/.test(raw)
+  ) {
     return null;
   }
   const isDir = raw.endsWith("/");
   const body = isDir ? raw.slice(0, -1) : raw;
   if (!body) return null;
-  for (const seg of body.split("/")) {
+  const segments = body.split("/");
+  if (segments.length > MAX_ZIP_PATH_DEPTH) return null;
+  const lowerSegments: string[] = [];
+  for (const seg of segments) {
     if (!seg || seg === "." || seg === "..") return null;
+    lowerSegments.push(seg.toLowerCase());
   }
-  return { name: raw, lowerKey: body.toLowerCase(), isDir };
+  return { name: raw, lowerSegments, isDir };
+}
+
+interface ZipPathTrieNode {
+  kind: "implicit-dir" | "explicit-dir" | "file";
+  children: Map<string, ZipPathTrieNode>;
 }
 
 interface ZipCdEntry {
   name: string;
-  lowerKey: string;
   isDir: boolean;
   flags: number;
   method: number;
@@ -835,9 +854,7 @@ function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Zip
   };
 
   const cdEntries: ZipCdEntry[] = [];
-  const seenExplicitKeys = new Set<string>();
-  const fileKeys = new Set<string>();
-  const dirKeys = new Set<string>();
+  const pathTrieRoot: ZipPathTrieNode = { kind: "implicit-dir", children: new Map() };
   let declaredTotal = 0;
   let pos = cdOffset;
 
@@ -864,43 +881,60 @@ function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Zip
     if (pos + 46 + nlen + xlen + clen > eocdOffset || lhOffset >= cdOffset) {
       throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
     }
+    if (nlen > MAX_ZIP_PATH_BYTES) {
+      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path");
+    }
 
     const rawName = decodeName(pos + 46, nlen);
-    const canonical = validateCanonicalZipEntryName(rawName);
+    const canonical = validateCanonicalZipEntryName(rawName, nlen);
     if (!canonical) {
       throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path");
     }
 
-    // Reject duplicate explicit entries AND any collision between a file path and an explicit or
-    // implicit parent directory path in either order (e.g. `a/b` file + `a/b/c.xml`).
-    const segments = canonical.lowerKey.split("/");
-    const parentDirs: string[] = [];
-    for (let d = 1; d < segments.length; d++) {
-      const parent = segments.slice(0, d).join("/");
-      if (fileKeys.has(parent)) {
+    // Walk segments through an O(N) case-insensitive trie to reject exact duplicates, explicit
+    // dir-vs-file collisions, and implicit parent-dir-vs-file collisions in either entry order.
+    let trieNode = pathTrieRoot;
+    const lastSegIdx = canonical.lowerSegments.length - 1;
+    for (let s = 0; s < lastSegIdx; s++) {
+      const seg = canonical.lowerSegments[s] as string;
+      let child = trieNode.children.get(seg);
+      if (!child) {
+        child = { kind: "implicit-dir", children: new Map() };
+        trieNode.children.set(seg, child);
+      } else if (child.kind === "file") {
         throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains conflicting paths");
       }
-      parentDirs.push(parent);
+      trieNode = child;
     }
-    if (seenExplicitKeys.has(canonical.lowerKey)) {
-      throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains duplicate entries");
-    }
+    const leafSeg = canonical.lowerSegments[lastSegIdx] as string;
+    const existingNode = trieNode.children.get(leafSeg);
     if (canonical.isDir) {
-      if (fileKeys.has(canonical.lowerKey)) {
-        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains conflicting paths");
-      }
       if (csize !== 0 || usize !== 0) {
         throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid directory");
       }
-      dirKeys.add(canonical.lowerKey);
-    } else {
-      if (fileKeys.has(canonical.lowerKey) || dirKeys.has(canonical.lowerKey)) {
-        throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains conflicting paths");
+      if (existingNode) {
+        if (existingNode.kind === "file") {
+          throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains conflicting paths");
+        }
+        if (existingNode.kind === "explicit-dir") {
+          throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains duplicate entries");
+        }
+        existingNode.kind = "explicit-dir";
+      } else {
+        trieNode.children.set(leafSeg, { kind: "explicit-dir", children: new Map() });
       }
-      fileKeys.add(canonical.lowerKey);
+    } else {
+      if (existingNode) {
+        throw new HttpError(
+          400,
+          "base.xlsx_unsafe",
+          existingNode.kind === "file"
+            ? "Spreadsheet archive contains duplicate entries"
+            : "Spreadsheet archive contains conflicting paths",
+        );
+      }
+      trieNode.children.set(leafSeg, { kind: "file", children: new Map() });
     }
-    for (const parent of parentDirs) dirKeys.add(parent);
-    seenExplicitKeys.add(canonical.lowerKey);
 
     declaredTotal += usize;
     if (
@@ -912,7 +946,6 @@ function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Zip
 
     cdEntries.push({
       name: canonical.name,
-      lowerKey: canonical.lowerKey,
       isDir: canonical.isDir,
       flags,
       method,
@@ -1098,7 +1131,7 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
   let totalWorkbookRows = 0;
   let totalWorkbookCells = 0;
   let totalColDefs = 0;
-  let totalExpandedCols = 0;
+  let totalAllocatedCols = 0;
   const maxMergeCells = limits.maxMergeCells ?? XLSX_LIMITS.maxMergeCells;
   let hasContentTypes = false;
   let hasWorksheet = false;
@@ -1114,6 +1147,7 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
     currentCol: number;
     rowCount: number;
     cellsInRow: number;
+    maxColDef: number;
   }
 
   const makeSheetTokenHandler =
@@ -1169,10 +1203,15 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
           fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet column definition exceeds safe bounds"));
           return false;
         }
-        totalExpandedCols += maxCol - minCol + 1;
-        if (totalExpandedCols > MAX_EXPANDED_COLS_PER_WORKBOOK) {
-          fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet column definitions exceed safe bounds"));
-          return false;
+        // ExcelJS gap-fills `1..sheetMaxCol` with default column objects whenever a sheet declares
+        // a high `<col max>`, so charge the delta above this sheet's previous highest `max` immediately.
+        if (maxCol > sheet.maxColDef) {
+          totalAllocatedCols += maxCol - sheet.maxColDef;
+          sheet.maxColDef = maxCol;
+          if (totalAllocatedCols > MAX_EXPANDED_COLS_PER_WORKBOOK) {
+            fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet column definitions exceed safe bounds"));
+            return false;
+          }
         }
         return true;
       }
@@ -1304,7 +1343,13 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
     let entryInflated = 0;
     let xmlTail = "";
     let sheetScanState: MergeScanState = { tail: "", mode: "normal" };
-    const sheetCounters: SheetCounters = { currentRow: 0, currentCol: 0, rowCount: 0, cellsInRow: 0 };
+    const sheetCounters: SheetCounters = {
+      currentRow: 0,
+      currentCol: 0,
+      rowCount: 0,
+      cellsInRow: 0,
+      maxColDef: 0,
+    };
     const onSheetToken = makeSheetTokenHandler(sheetCounters);
 
     const processChunk = (chunk: Uint8Array, final: boolean): void => {
@@ -1409,7 +1454,13 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
       if (/<!(?:DOCTYPE|ENTITY)\b/i.test(sheetXml)) {
         throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML declarations are not allowed");
       }
-      const sheetCounters: SheetCounters = { currentRow: 0, currentCol: 0, rowCount: 0, cellsInRow: 0 };
+      const sheetCounters: SheetCounters = {
+        currentRow: 0,
+        currentCol: 0,
+        rowCount: 0,
+        cellsInRow: 0,
+        maxColDef: 0,
+      };
       const scanned = scanWorksheetXml(
         sheetXml,
         { tail: "", mode: "normal" },

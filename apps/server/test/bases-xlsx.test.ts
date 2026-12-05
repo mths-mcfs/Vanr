@@ -787,7 +787,26 @@ describe("bases XLSX export and import", () => {
       expect(expandedColsRes.status).toBe(400);
       expect(expandedColsRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Round 3 Fix 4: reject ZIP file collisions with implicit parent directories in EITHER order
+      // Round 4 Fix 1: narrow high-index <col min="16384" max="16384"/> across 3 sheets still triggers
+      // 3 * 16,384 = 49,152 gap-filled column allocations in ExcelJS and must be rejected pre-load.
+      const narrowHighColSheet = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="16384" max="16384" width="10"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>',
+      );
+      const gapFillColsBomb = zipSync(
+        {
+          ...benignEntries,
+          "xl/worksheets/sheet1.xml": narrowHighColSheet,
+          "xl/worksheets/sheet2.xml": narrowHighColSheet,
+          "xl/worksheets/sheet3.xml": narrowHighColSheet,
+        },
+        { level: 6 },
+      );
+      const gapFillColsRes = await postImport(gapFillColsBomb);
+      expect(gapFillColsRes.status).toBe(400);
+      expect(gapFillColsRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Round 3 Fix 4 + Round 4 Fix 2: O(N) segment trie rejects file collisions with implicit parent
+      // directories in EITHER order as well as overlong (> 512 bytes) and overly deep (> 32 segments) paths.
       for (const collidingEntries of [
         [
           ...Object.entries(benignEntries),
@@ -803,6 +822,17 @@ describe("bases XLSX export and import", () => {
           ...Object.entries(benignEntries),
           ["custom/part/child.xml", enc.encode("<x/>")] as [string, Uint8Array],
           ["CUSTOM/PART", enc.encode("file")] as [string, Uint8Array],
+        ],
+        [
+          ...Object.entries(benignEntries),
+          [`custom/${"a".repeat(520)}.xml`, enc.encode("<x/>")] as [string, Uint8Array],
+        ],
+        [
+          ...Object.entries(benignEntries),
+          [`${Array.from({ length: 33 }, (_, i) => `d${i}`).join("/")}/leaf.xml`, enc.encode("<x/>")] as [
+            string,
+            Uint8Array,
+          ],
         ],
       ]) {
         const collidingZip = zipSync(Object.fromEntries(collidingEntries), { level: 0 });
