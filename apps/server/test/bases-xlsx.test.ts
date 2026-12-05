@@ -7,7 +7,7 @@ import { createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import ExcelJS from "exceljs";
-import { zipSync } from "fflate";
+import { deflateSync, zipSync } from "fflate";
 import { databaseById } from "../src/bases/core";
 import {
   exportBaseName,
@@ -41,6 +41,94 @@ async function makeWorkbookBytes(rows: ExcelJS.CellValue[][], sheetName = "Sheet
   for (const row of rows) ws.addRow(row);
   const buf = await wb.xlsx.writeBuffer();
   return new Uint8Array(buf instanceof ArrayBuffer ? buf : (buf as Uint8Array));
+}
+
+/**
+ * Builds a valid ZIP whose final entry uses general-purpose bit 3 (0x0008) with a 12-byte unsigned
+ * or 16-byte signed data descriptor and DEFLATE compression, matching streaming ZIP producers.
+ */
+function makeZipWithDataDescriptorOnLastEntry(
+  entries: [string, Uint8Array][],
+  signedDescriptor: boolean,
+): Uint8Array {
+  const enc = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  entries.forEach(([name, raw], idx) => {
+    const isLast = idx === entries.length - 1;
+    const nameBytes = enc.encode(name);
+    const compressed = deflateSync(raw, { level: 6 });
+    const crc = Number(Bun.hash.crc32(raw)) >>> 0;
+    const flags = isLast ? 0x0008 : 0x0000;
+
+    const lfh = new Uint8Array(30 + nameBytes.byteLength);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, flags, true);
+    lv.setUint16(8, 8, true); // DEFLATE
+    lv.setUint32(14, isLast ? 0 : crc, true);
+    lv.setUint32(18, isLast ? 0 : compressed.byteLength, true);
+    lv.setUint32(22, isLast ? 0 : raw.byteLength, true);
+    lv.setUint16(26, nameBytes.byteLength, true);
+    lv.setUint16(28, 0, true);
+    lfh.set(nameBytes, 30);
+
+    const descriptor = isLast
+      ? (() => {
+          const d = new Uint8Array(signedDescriptor ? 16 : 12);
+          const dv = new DataView(d.buffer);
+          let p = 0;
+          if (signedDescriptor) {
+            dv.setUint32(p, 0x08074b50, true);
+            p += 4;
+          }
+          dv.setUint32(p, crc, true);
+          dv.setUint32(p + 4, compressed.byteLength, true);
+          dv.setUint32(p + 8, raw.byteLength, true);
+          return d;
+        })()
+      : new Uint8Array(0);
+
+    const cd = new Uint8Array(46 + nameBytes.byteLength);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, flags, true);
+    cv.setUint16(10, 8, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, compressed.byteLength, true);
+    cv.setUint32(24, raw.byteLength, true);
+    cv.setUint16(28, nameBytes.byteLength, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+
+    localParts.push(lfh, compressed, descriptor);
+    cdParts.push(cd);
+    offset += lfh.byteLength + compressed.byteLength + descriptor.byteLength;
+  });
+
+  const cdStart = offset;
+  const cdSize = cdParts.reduce((s, p) => s + p.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdStart, true);
+
+  const total = cdStart + cdSize + eocd.byteLength;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const part of [...localParts, ...cdParts, eocd]) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
 }
 
 /**
@@ -660,6 +748,91 @@ describe("bases XLSX export and import", () => {
       const relColRes = await postImport(relTargetColBomb);
       expect(relColRes.status).toBe(400);
       expect(relColRes.body.error?.code).toBe("base.xlsx_too_many_columns");
+
+      // Round 3 Fix 1: validate BOTH <col min> and <col max> + workbook-wide expanded column budget
+      for (const badColsXml of [
+        '<cols><col min="100000" max="100000" width="10"/></cols>',
+        '<cols><col min="100000" width="10"/></cols>',
+        '<cols><col max="10" width="10"/></cols>',
+        '<cols><col min="5" max="2" width="10"/></cols>',
+      ]) {
+        const badColZip = zipSync(
+          {
+            ...benignEntries,
+            "xl/worksheets/sheet1.xml": enc.encode(
+              `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${badColsXml}<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>`,
+            ),
+          },
+          { level: 0 },
+        );
+        const badColRes = await postImport(badColZip);
+        expect(badColRes.status).toBe(400);
+        expect(badColRes.body.error?.code).toBe("base.xlsx_unsafe");
+      }
+
+      // Excessive expanded <col> definitions across sheets (3 * 16,384 = 49,152 > 32,768) rejected pre-load
+      const wideColsSheet = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="16384" width="10"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>',
+      );
+      const expandedColsBomb = zipSync(
+        {
+          ...benignEntries,
+          "xl/worksheets/sheet1.xml": wideColsSheet,
+          "xl/worksheets/sheet2.xml": wideColsSheet,
+          "xl/worksheets/sheet3.xml": wideColsSheet,
+        },
+        { level: 6 },
+      );
+      const expandedColsRes = await postImport(expandedColsBomb);
+      expect(expandedColsRes.status).toBe(400);
+      expect(expandedColsRes.body.error?.code).toBe("base.xlsx_unsafe");
+
+      // Round 3 Fix 4: reject ZIP file collisions with implicit parent directories in EITHER order
+      for (const collidingEntries of [
+        [
+          ...Object.entries(benignEntries),
+          ["custom/part", enc.encode("file")] as [string, Uint8Array],
+          ["custom/part/child.xml", enc.encode("<x/>")] as [string, Uint8Array],
+        ],
+        [
+          ...Object.entries(benignEntries),
+          ["custom/part/child.xml", enc.encode("<x/>")] as [string, Uint8Array],
+          ["custom/part", enc.encode("file")] as [string, Uint8Array],
+        ],
+        [
+          ...Object.entries(benignEntries),
+          ["custom/part/child.xml", enc.encode("<x/>")] as [string, Uint8Array],
+          ["CUSTOM/PART", enc.encode("file")] as [string, Uint8Array],
+        ],
+      ]) {
+        const collidingZip = zipSync(Object.fromEntries(collidingEntries), { level: 0 });
+        const collidingRes = await postImport(collidingZip);
+        expect(collidingRes.status).toBe(400);
+        expect(collidingRes.body.error?.code).toBe("base.xlsx_unsafe");
+      }
+
+      // Round 3 Fix 2: valid 2-row workbooks whose final ZIP entry uses a 12-byte unsigned OR
+      // 16-byte signed data descriptor both inflate directly from validated CD/LFH slices and import cleanly.
+      const twoRowSheet = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Note</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Row1</t></is></c><c r="B2" t="inlineStr"><is><t>First</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Row2</t></is></c><c r="B3" t="inlineStr"><is><t>Second</t></is></c></row></sheetData></worksheet>',
+      );
+      const ddEntries: [string, Uint8Array][] = [
+        ["[Content_Types].xml", benignEntries["[Content_Types].xml"] as Uint8Array],
+        ["_rels/.rels", benignEntries["_rels/.rels"] as Uint8Array],
+        ["xl/workbook.xml", benignEntries["xl/workbook.xml"] as Uint8Array],
+        ["xl/_rels/workbook.xml.rels", benignEntries["xl/_rels/workbook.xml.rels"] as Uint8Array],
+        ["xl/worksheets/sheet1.xml", twoRowSheet],
+      ];
+      for (const signed of [false, true]) {
+        const ddZip = makeZipWithDataDescriptorOnLastEntry(ddEntries, signed);
+        expect(await parseXlsxBuffer(ddZip)).toEqual([
+          ["Name", "Note"],
+          ["Row1", "First"],
+          ["Row2", "Second"],
+        ]);
+        const ddRes = await postImport(ddZip);
+        expect(ddRes.status).toBe(200);
+      }
 
       // Oversized/spoofed <mergeCell> payloads rejected before ExcelJS xlsx.load runs
       for (const badMerge of [

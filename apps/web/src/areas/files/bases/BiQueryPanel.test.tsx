@@ -116,6 +116,47 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
   });
 
+  test("overlapping CSV file.text() reads keep the newer selection's import banner even when the older read starts its mutation later", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    if (!tasks) throw new Error("no seeded tasks base");
+
+    const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
+    await screen.findByRole("table", { name: "Grid" });
+
+    const rowsBefore = tasks.rows.length;
+    let resolveSlowText: ((text: string) => void) | undefined;
+    const slowCsv = new File(["Name\nOld 1"], "slow.csv", { type: "text/csv" });
+    slowCsv.text = () =>
+      new Promise<string>((resolve) => {
+        resolveSlowText = resolve;
+      });
+    const fastCsv = new File(["Name\nNew 1\nNew 2\nNew 3"], "fast.csv", { type: "text/csv" });
+
+    const csvHold = server.hold("importBaseTable");
+    const csvInput = screen.getByLabelText("Import CSV") as HTMLInputElement;
+
+    // 1. Select slowCsv first (seq #1) — suspended inside await file.text()
+    await app.user.upload(csvInput, slowCsv);
+    // 2. Select fastCsv second (seq #2) — file.text() finishes immediately and enters held importBaseTable
+    await app.user.upload(csvInput, fastCsv);
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "importBaseTable")).toHaveLength(1));
+
+    // 3. Now resolve slowCsv's file.text() while fastCsv is still in flight so slowCsv calls
+    // importCsv.mutateAsync AFTER fastCsv already called it (which previously dropped fastCsv's callback).
+    resolveSlowText?.("Name\nOld 1");
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "importBaseTable")).toHaveLength(2));
+
+    // 4. Release the server hold so both mutations finish — banner MUST reflect fastCsv (3 rows, seq #2)
+    csvHold.release();
+    await waitFor(() => {
+      expect(tasks.rows.length).toBe(rowsBefore + 4);
+      expect(screen.getByRole("button", { name: "Import CSV" }).hasAttribute("disabled")).toBe(false);
+    });
+    await screen.findByText("3 rows added, 0 skipped.");
+    expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
+  });
+
   test("Bases screen Import XLSX uploads raw binary File via importBaseXlsx (zero base64 JSON)", async () => {
     const server = newServer();
     const app = await renderApp({ path: `${W}/bases`, signedInAs: "usr_ana", server });

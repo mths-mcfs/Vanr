@@ -515,17 +515,18 @@ function Loaded({
                     const seq = ++importSeq.current;
                     const targetBaseId = base.id;
                     const targetTableId = table.id;
-                    importCsv.mutate(
-                      {
+                    try {
+                      const csv = await file.text();
+                      const result = await importCsv.mutateAsync({
                         workspaceId,
                         baseId: targetBaseId,
                         tableId: targetTableId,
-                        body: { csv: await file.text() },
-                      },
-                      {
-                        onSuccess: (result) => applyImportResult(seq, targetBaseId, targetTableId, result),
-                      },
-                    );
+                        body: { csv },
+                      });
+                      applyImportResult(seq, targetBaseId, targetTableId, result);
+                    } catch {
+                      // Mutation error state is rendered via `failure`.
+                    }
                   }
                 }}
               />
@@ -535,24 +536,24 @@ function Loaded({
                 accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 hidden
                 aria-label={t("base.importXlsx")}
-                onChange={(event) => {
+                onChange={async (event) => {
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (file !== undefined) {
                     const seq = ++importSeq.current;
                     const targetBaseId = base.id;
                     const targetTableId = table.id;
-                    importXlsx.mutate(
-                      {
+                    try {
+                      const result = await importXlsx.mutateAsync({
                         workspaceId,
                         baseId: targetBaseId,
                         tableId: targetTableId,
                         body: file,
-                      },
-                      {
-                        onSuccess: (result) => applyImportResult(seq, targetBaseId, targetTableId, result),
-                      },
-                    );
+                      });
+                      applyImportResult(seq, targetBaseId, targetTableId, result);
+                    } catch {
+                      // Mutation error state is rendered via `failure`.
+                    }
                   }
                 }}
               />
