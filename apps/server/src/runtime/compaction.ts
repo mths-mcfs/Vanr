@@ -65,6 +65,8 @@ export interface CompactionEntry {
   createdAt?: Date | string;
   /** Originating channel message id when this entry came from a persisted message (used for deletion scrubbing). */
   sourceMessageId?: string;
+  /** Referenced channel message ids carried by recalled compacted history entries (used for deletion scrubbing). */
+  sourceMessageIds?: string[];
   /** True for mid-turn assistant frames (e.g. tool-search `pause`) that must never end a turn. */
   incompleteTurn?: boolean;
   /** Originating agent id for non-channel internal entries (tool calls/results, mid-run frames). */
@@ -225,6 +227,7 @@ type AnnotatedToolResultBlock = ToolResultBlock & {
   toolName?: string;
   mailAccount?: string;
   toolScopes?: ArchivedToolScope[];
+  sourceMessageIds?: string[];
 };
 
 function isRequesterScopedToolResult(block: ToolResultBlock): boolean {
@@ -257,6 +260,7 @@ function pruneToolResultBlock(block: ToolResultBlock, toolName: string): Annotat
     ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
     ...(annotated.mailAccount ? { mailAccount: annotated.mailAccount } : {}),
     ...(annotated.toolScopes?.length ? { toolScopes: annotated.toolScopes } : {}),
+    ...(annotated.sourceMessageIds?.length ? { sourceMessageIds: annotated.sourceMessageIds } : {}),
   };
 }
 
@@ -533,6 +537,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       content: orig.message.content,
       ...(createdAtIso ? { createdAt: createdAtIso } : {}),
       ...(orig.sourceMessageId ? { sourceMessageId: orig.sourceMessageId } : {}),
+      ...(orig.sourceMessageIds?.length ? { sourceMessageIds: [...new Set(orig.sourceMessageIds)] } : {}),
       ...(orig.incompleteTurn ? { incompleteTurn: true } : {}),
       ...(orig.agentId ? { agentId: orig.agentId } : {}),
       ...(orig.toolScopes?.length ? { toolScopes: orig.toolScopes } : {}),
@@ -650,11 +655,32 @@ function entryHasToolBlocks(entry: ArchivedCompactionEntry): boolean {
   );
 }
 
+function blockSourceMessageIds(block: unknown): string[] {
+  if (typeof block !== "object" || block === null) return [];
+  const raw = (block as Record<string, unknown>).sourceMessageIds;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((id): id is string => typeof id === "string" && id.length > 0);
+}
+
+function entrySourceMessageIds(entry: ArchivedCompactionEntry): string[] {
+  const ids = new Set<string>();
+  if (entry.sourceMessageId) ids.add(entry.sourceMessageId);
+  if (entry.sourceMessageIds) {
+    for (const id of entry.sourceMessageIds) {
+      if (typeof id === "string" && id.length > 0) ids.add(id);
+    }
+  }
+  for (const block of entry.content) {
+    for (const id of blockSourceMessageIds(block)) ids.add(id);
+  }
+  return [...ids];
+}
+
 /**
  * Persists a lossless compaction archive span idempotently per `(runId, spanHash)`. Serializes with
  * concurrent message deletion/retraction (`forgetMessageText`) via the shared lock order
  * (`messages FOR SHARE -> channel advisory lock -> thread_compaction_archives`) and scrubs any source
- * message deleted or retracted after history load before persisting.
+ * message (direct or recalled via `sourceMessageIds`) deleted or retracted after history load before persisting.
  */
 export async function archiveCompactedSpan(
   db: Db,
@@ -671,7 +697,11 @@ export async function archiveCompactedSpan(
       : entry.untrustedSources;
     const stampedAgentId =
       entry.agentId ??
-      (!entry.sourceMessageId && scope.agentId && entryHasToolBlocks(entry) ? scope.agentId : undefined);
+      (!entry.sourceMessageId &&
+      scope.agentId &&
+      (entryHasToolBlocks(entry) || entry.incompleteTurn || (entry.toolScopes?.length ?? 0) > 0)
+        ? scope.agentId
+        : undefined);
     return {
       ...entry,
       ...(stampedAgentId ? { agentId: stampedAgentId } : {}),
@@ -679,9 +709,7 @@ export async function archiveCompactedSpan(
       ...(mergedSources && mergedSources.length > 0 ? { untrustedSources: mergedSources } : {}),
     };
   });
-  const sourceIds = [
-    ...new Set(baseEntries.flatMap((e) => (e.sourceMessageId ? [e.sourceMessageId] : []))),
-  ].sort();
+  const sourceIds = [...new Set(baseEntries.flatMap((e) => entrySourceMessageIds(e)))].sort();
 
   try {
     return await db.transaction(async (tx) => {
@@ -689,7 +717,12 @@ export async function archiveCompactedSpan(
       //    `deleteMessage` / `message_posted.undo` -> `forgetMessageText` so deadlocks cannot occur).
       const liveRows = sourceIds.length
         ? await tx
-            .select({ id: messages.id, deletedAt: messages.deletedAt, meta: messages.meta })
+            .select({
+              id: messages.id,
+              channelId: messages.channelId,
+              deletedAt: messages.deletedAt,
+              meta: messages.meta,
+            })
             .from(messages)
             .where(and(eq(messages.workspaceId, scope.workspaceId), inArray(messages.id, sourceIds)))
             .orderBy(asc(messages.id))
@@ -699,16 +732,47 @@ export async function archiveCompactedSpan(
 
       // 2. Serialize with `forgetMessageText` on the channel(s) so any delete/retract commits either strictly
       //    before our check above or waits to scrub the archive row we insert below.
-      await lockCompactionChannels(tx, [scope.channelId, scope.sourceChannelId]);
+      await lockCompactionChannels(tx, [
+        scope.channelId,
+        scope.sourceChannelId,
+        ...liveRows.map((r) => r.channelId),
+      ]);
 
-      // 3. Re-check deletion/retraction state of every sourceMessageId and scrub any deleted/retracted entry.
+      const isGone = (id: string) => {
+        const row = liveById.get(id);
+        return (
+          !row || row.deletedAt !== null || Boolean((row.meta as Record<string, unknown> | null)?.retracted)
+        );
+      };
+
+      // 3. Re-check deletion/retraction state of every direct and recalled sourceMessageId and scrub before insert.
       const entriesToStore: ArchivedCompactionEntry[] = baseEntries.map((entry) => {
-        if (!entry.sourceMessageId) return entry;
-        const row = liveById.get(entry.sourceMessageId);
-        const gone =
-          !row || row.deletedAt !== null || Boolean((row.meta as Record<string, unknown> | null)?.retracted);
-        if (!gone) return entry;
-        return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        if (entry.sourceMessageId && isGone(entry.sourceMessageId)) {
+          return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        }
+        let blockTagged = false;
+        let blockScrubbed = false;
+        const nextContent = entry.content.map((block) => {
+          const ids = blockSourceMessageIds(block);
+          if (ids.length === 0) return block;
+          blockTagged = true;
+          if (!ids.some(isGone)) return block;
+          blockScrubbed = true;
+          const rec = block as Record<string, unknown>;
+          const { searchResults: _sr, ...rest } = rec;
+          return {
+            ...rest,
+            ...(typeof rec.content === "string" ? { content: REMOVED_MESSAGE_TEXT } : {}),
+            ...(typeof rec.text === "string" ? { text: REMOVED_MESSAGE_TEXT } : {}),
+          };
+        });
+        if (blockScrubbed) {
+          return { ...entry, content: nextContent };
+        }
+        if (!blockTagged && entry.sourceMessageIds?.some(isGone)) {
+          return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        }
+        return entry;
       });
 
       const spanHash = contentSha256(

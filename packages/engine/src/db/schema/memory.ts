@@ -299,6 +299,8 @@ export interface ArchivedCompactionEntry {
   createdAt?: string;
   /** Originating channel message id when this entry came from a persisted chat message (for deletion scrubbing). */
   sourceMessageId?: string;
+  /** Referenced channel message ids carried by recalled compacted history entries (for deletion scrubbing). */
+  sourceMessageIds?: string[];
   pruned?: boolean;
   incompleteTurn?: boolean;
   /** Originating agent id for non-channel internal entries (tool calls/results, mid-run assistant frames). */

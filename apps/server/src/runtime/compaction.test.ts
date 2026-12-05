@@ -2555,4 +2555,600 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(reassembled).toContain("CHUNK_0949_DATA_LINE_TEXT");
     expect(reassembled).toContain("END_SENTINEL_OMEGA");
   });
+
+  test("Round 2 Finding 1: enforces toolScopes on pause/private/commentary text and fails closed on incomplete legacy cross-run results", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "r2-f1-scopes", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing r2-f1-scopes channel");
+
+    const [agent] = await server.deps.db
+      .insert(schema.agents)
+      .values({
+        id: newId("agt"),
+        workspaceId: workspaceA,
+        name: "BriefAgent",
+        handle: "brief-agent",
+        model: "claude-haiku-5-5",
+        ownerUserId: anaId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      })
+      .returning();
+    if (!agent) throw new Error("missing agent");
+
+    const policy: schema.MailPolicyRow = {
+      folders: [],
+      senderAllowlist: [],
+      lookbackDays: null,
+      recipientAllowlist: [],
+      sendsPerDay: 0,
+      autoSend: false,
+      senderAddress: null,
+    };
+    const [boardMail, teamMail] = await server.deps.db
+      .insert(schema.mailConnections)
+      .values([
+        {
+          id: newId("mlc"),
+          workspaceId: workspaceA,
+          provider: "imap",
+          via: "imap",
+          address: "board@acme-example.test",
+          label: "Board Inbox",
+          status: "active",
+          createdBy: anaId,
+        },
+        {
+          id: newId("mlc"),
+          workspaceId: workspaceA,
+          provider: "imap",
+          via: "imap",
+          address: "team@acme-example.test",
+          label: "Team Inbox",
+          status: "active",
+          createdBy: anaId,
+        },
+      ])
+      .returning();
+    if (!boardMail || !teamMail) throw new Error("missing mail connections");
+
+    await server.deps.db.insert(schema.agentMailboxes).values([
+      { agentId: agent.id, accountId: boardMail.id, workspaceId: workspaceA, level: "read", policy },
+      { agentId: agent.id, accountId: teamMail.id, workspaceId: workspaceA, level: "read", policy },
+    ]);
+    await server.deps.db.insert(schema.agentGrants).values({
+      agentId: agent.id,
+      workspaceId: workspaceA,
+      connectionId: "",
+      scope: "wiki:read",
+    });
+
+    const boardScope: schema.ArchivedToolScope = {
+      agentId: agent.id,
+      toolName: "mail_read",
+      mailAccount: "board@acme-example.test",
+    };
+    const wikiScope: schema.ArchivedToolScope = {
+      agentId: agent.id,
+      toolName: "open_wiki_page",
+    };
+    const pauseNote = "pause-frame-board-summary-alpha";
+    const privateTurnNote = "private-assistant-board-summary-beta";
+    const commentaryNote = "commentary-alongside-wiki-board-gamma";
+
+    // Archive 1: pause frame, private non-posted assistant turn, and assistant commentary alongside tool_use,
+    // all stamped with the accumulated toolScopes observed earlier in the run (as runtime.ts now does).
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_private_frames",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agent.id,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 3 private assistant frame(s)]",
+        archivedTokenCount: 140,
+        archivedEntries: [
+          {
+            role: "assistant",
+            incompleteTurn: true,
+            agentId: agent.id,
+            toolScopes: [boardScope],
+            content: [{ type: "text", text: `Pausing after reading board mail: ${pauseNote}` }],
+          },
+          {
+            role: "assistant",
+            agentId: agent.id,
+            toolScopes: [boardScope],
+            content: [{ type: "text", text: `Unposted internal turn: ${privateTurnNote}` }],
+          },
+          {
+            role: "assistant",
+            agentId: agent.id,
+            toolScopes: [boardScope, wikiScope],
+            content: [
+              { type: "text", text: `Cross-checking board mail: ${commentaryNote}` },
+              { type: "tool_use", id: "tu_w2", name: "open_wiki_page", input: { slug: "roadmap" } },
+            ],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    // While board@acme-example.test is granted, the same agent can recall all three frames.
+    const beforeRevoke = await runTool(
+      ctxFor({ agent, channel: chan, threadId: "thr_private_frames", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(beforeRevoke.content).toContain(pauseNote);
+    expect(beforeRevoke.content).toContain(privateTurnNote);
+    expect(beforeRevoke.content).toContain(commentaryNote);
+    expect(beforeRevoke.content).toContain("open_wiki_page");
+    expect(beforeRevoke.toolScopes).toContainEqual(boardScope);
+
+    // Revoke board@acme-example.test (keeping team@acme-example.test + wiki:read active):
+    // ALL three board-derived text frames MUST be omitted, while the independent open_wiki_page call stays readable!
+    await server.deps.db
+      .delete(schema.agentMailboxes)
+      .where(
+        and(eq(schema.agentMailboxes.agentId, agent.id), eq(schema.agentMailboxes.accountId, boardMail.id)),
+      );
+    const afterRevoke = await runTool(
+      ctxFor({ agent, channel: chan, threadId: "thr_private_frames", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(afterRevoke.content).not.toContain(pauseNote);
+    expect(afterRevoke.content).not.toContain(privateTurnNote);
+    expect(afterRevoke.content).not.toContain(commentaryNote);
+    expect(afterRevoke.content).toContain("open_wiki_page");
+
+    // Archive 2: legacy cross-run archive whose `runs` row STILL exists for the SAME agent, containing:
+    // (a) an orphan tool_result with NO paired tool_use / toolName, and
+    // (b) a mail_read tool_result with NO mailAccount (even though agent still has team@acme-example.test).
+    const legacyRunId = newId("run");
+    await server.deps.db.insert(schema.runs).values({
+      id: legacyRunId,
+      workspaceId: workspaceA,
+      channelId: chan.id,
+      threadId: "thr_legacy_orphan",
+      agentId: agent.id,
+      model: agent.model,
+      status: "done",
+      what: "legacy run",
+    });
+    const orphanBody = "legacy-unverified-tool-result-delta";
+    const noMailboxBody = "legacy-missing-mailbox-account-epsilon";
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_legacy_orphan",
+        runId: legacyRunId,
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: legacy orphan tool results]",
+        archivedTokenCount: 80,
+        archivedEntries: [
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", toolUseId: "tu_orphan_1", content: orphanBody, isError: false },
+              {
+                type: "tool_result",
+                toolUseId: "tu_mail_no_acct",
+                toolName: "mail_read",
+                content: noMailboxBody,
+                isError: false,
+              },
+            ],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    const sameAgentLaterRun = await runTool(
+      ctxFor({ agent, channel: chan, threadId: "thr_legacy_orphan", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(sameAgentLaterRun.content).not.toContain(orphanBody);
+    expect(sameAgentLaterRun.content).not.toContain(noMailboxBody);
+    expect(sameAgentLaterRun.content).toContain("omitted (tool access restricted)");
+  });
+
+  test("Round 2 Finding 2: recall_compacted_history carries sourceMessageIds so delete before OR after re-archiving scrubs cleanly", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "r2-f2-srcids", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing r2-f2-srcids channel");
+    const owner = { workspaceId: workspaceA, userId: anaId, role: "owner" as const, handle: "ana" };
+
+    const msgBeforeBody = "recalled-then-deleted-before-rearchive";
+    const msgAfterBody = "7391"; // Short 4-char message: untagged substring scrub would NEVER match inside a recall block!
+    const { message: mBefore } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: msgBeforeBody,
+      clientId: null,
+    });
+    const { message: mAfter } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: msgAfterBody,
+      clientId: null,
+    });
+
+    // Archive #1 stores both channel messages with their sourceMessageIds.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_src_before",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: original span A]",
+        archivedTokenCount: 40,
+        archivedEntries: [
+          {
+            role: "user",
+            sourceMessageId: mBefore.id,
+            content: [{ type: "text", text: `Ana: ${msgBeforeBody}` }],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_src_after",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: original span B]",
+        archivedTokenCount: 40,
+        archivedEntries: [
+          {
+            role: "user",
+            sourceMessageId: mAfter.id,
+            content: [{ type: "text", text: `Ana: ${msgAfterBody}` }],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    // Path A: recall mBefore -> delete mBefore -> compact & archive the run holding the recall result.
+    const recalledBefore = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_src_before", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(recalledBefore.content).toContain(msgBeforeBody);
+    expect(recalledBefore.sourceMessageIds).toEqual([mBefore.id]);
+
+    const [rowBefore] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, mBefore.id));
+    if (!rowBefore) throw new Error("missing rowBefore");
+    await deleteMessage(server.deps, owner, rowBefore);
+
+    const recallBlockBefore: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
+      agentId?: string;
+      toolName?: string;
+      sourceMessageIds?: string[];
+    } = {
+      type: "tool_result",
+      toolUseId: "tu_rec_before",
+      content: `${recalledBefore.content} ${"context ".repeat(70)}`,
+      isError: false,
+      agentId: agentA.id,
+      toolName: "recall_compacted_history",
+      sourceMessageIds: recalledBefore.sourceMessageIds,
+    };
+    const compactedBefore = await compactMessages({
+      entries: [
+        entry(textMsg("user", "Check earlier history"), "2026-12-04T10:00:00Z"),
+        {
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu_rec_before", name: "recall_compacted_history", input: {} }],
+          },
+          createdAt: "2026-12-04T10:00:05Z",
+          agentId: agentA.id,
+        },
+        {
+          message: { role: "user", content: [recallBlockBefore] },
+          createdAt: "2026-12-04T10:00:06Z",
+          agentId: agentA.id,
+          sourceMessageIds: recalledBefore.sourceMessageIds,
+        },
+        entry(textMsg("assistant", "Done."), "2026-12-04T10:00:10Z"),
+        entry(textMsg("user", "Follow up"), "2026-12-04T10:01:00Z"),
+      ],
+      budgetTokens: 180,
+      keepRecentToolTurns: 0,
+    });
+    expect(compactedBefore.compacted).toBe(true);
+    // Pruning preserves sourceMessageIds on the surviving placeholder block too!
+    const prunedBlockBefore = compactedBefore.entries[2]?.message.content[0] as
+      | Record<string, unknown>
+      | undefined;
+    expect(prunedBlockBefore?.sourceMessageIds).toEqual([mBefore.id]);
+
+    const runBeforeReArchive = newId("run");
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_rearchived_before",
+        runId: runBeforeReArchive,
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agentA.id,
+      },
+      compactedBefore,
+      server.deps.now(),
+    );
+    const recallAfterInsert = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_rearchived_before", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(recallAfterInsert.content).not.toContain(msgBeforeBody);
+    expect(recallAfterInsert.content).toContain("[message removed]");
+
+    // Path B: recall short message mAfter ("7391") -> re-archive while live -> THEN delete mAfter -> scrubbed!
+    const recalledAfter = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_src_after", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(recalledAfter.content).toContain(msgAfterBody);
+    expect(recalledAfter.sourceMessageIds).toEqual([mAfter.id]);
+
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_rearchived_after",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agentA.id,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: re-archived recall result]",
+        archivedTokenCount: 60,
+        archivedEntries: [
+          {
+            role: "user",
+            agentId: agentA.id,
+            sourceMessageIds: recalledAfter.sourceMessageIds,
+            content: [
+              {
+                type: "tool_result",
+                toolUseId: "tu_rec_after",
+                content: recalledAfter.content,
+                isError: false,
+                agentId: agentA.id,
+                toolName: "recall_compacted_history",
+                sourceMessageIds: recalledAfter.sourceMessageIds,
+              },
+            ],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+    // Multi-pass recall-of-recall still carries sourceMessageIds while live!
+    const pass2Live = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_rearchived_after", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(pass2Live.content).toContain(msgAfterBody);
+    expect(pass2Live.sourceMessageIds).toEqual([mAfter.id]);
+
+    // Now delete mAfter -> forgetMessageText scrubs the re-archived entry via sourceMessageIds!
+    const [rowAfter] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, mAfter.id));
+    if (!rowAfter) throw new Error("missing rowAfter");
+    await deleteMessage(server.deps, owner, rowAfter);
+
+    const pass2AfterDelete = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_rearchived_after", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(pass2AfterDelete.content).not.toContain(msgAfterBody);
+    expect(pass2AfterDelete.content).toContain("[message removed]");
+  });
+
+  test("Round 2 Finding 5: recall cursor binds query filter and slices strictly at UTF-16 code-point boundaries", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "r2-f5-cursor-utf16", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing r2-f5-cursor-utf16 channel");
+
+    const t1 = new Date("2026-12-04T11:00:00.000Z");
+    const matchingPayload = `TARGET_FILTER_ALPHA ${"matching-segment ".repeat(40)}END_MATCH_MARKER`;
+    const noiseLine = "UNRELATED_NOISE_ENTRY_SHOULD_NOT_APPEAR";
+    const insertedQuery = await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_query_cursor",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: mixed entries]",
+        archivedTokenCount: 300,
+        archivedEntries: [
+          { role: "user", createdAt: "2026-12-04T10:58:00Z", content: [{ type: "text", text: noiseLine }] },
+          {
+            role: "user",
+            createdAt: "2026-12-04T10:59:00Z",
+            content: [{ type: "text", text: matchingPayload }],
+          },
+        ],
+      },
+      t1,
+    );
+    if (!insertedQuery) throw new Error("missing query archive");
+
+    const cursorRe =
+      /\n\n\[Truncated at \d+ chars \(archive [^,]+, total \d+ chars\)\. Call recall_compacted_history with cursor="([^"]+)" to continue\.\]$/;
+
+    // (a) Follow cursor-only instructions (omitting `query` on page 2+) -> preserves exact filtered view!
+    const page1 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_query_cursor", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "TARGET_FILTER_ALPHA", maxChars: 240 },
+    );
+    expect(page1.isError).toBe(false);
+    expect(page1.content).not.toContain(noiseLine);
+    const m1 = page1.content.match(cursorRe);
+    if (!m1?.[1]) throw new Error("expected continuation cursor on page 1");
+
+    // Passing a DIFFERENT query with the cursor is rejected with a clear validation error.
+    const mismatched = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_query_cursor", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "DIFFERENT_QUERY", cursor: m1[1], maxChars: 240 },
+    );
+    expect(mismatched.isError).toBe(true);
+    expect(mismatched.content).toContain("does not match");
+
+    // Continue using cursor ONLY (without repeating `query`) until finished.
+    const filteredSlices: string[] = [page1.content.slice(0, m1.index)];
+    let nextCur: string | undefined = m1[1];
+    let guard = 0;
+    while (nextCur && guard++ < 15) {
+      const page = await runTool(
+        ctxFor({ channel: chan, threadId: "thr_query_cursor", runId: newId("run") }),
+        [recallCompactedHistory],
+        "recall_compacted_history",
+        { cursor: nextCur, maxChars: 240 },
+      );
+      expect(page.isError).toBe(false);
+      expect(page.content).not.toContain(noiseLine);
+      const mm = page.content.match(cursorRe);
+      if (mm?.[1]) {
+        filteredSlices.push(page.content.slice(0, mm.index));
+        nextCur = mm[1];
+      } else {
+        filteredSlices.push(page.content);
+        nextCur = undefined;
+      }
+    }
+    const fullFiltered = filteredSlices.join("");
+    expect(fullFiltered).not.toContain(noiseLine);
+    expect(fullFiltered).toBe(
+      `Archive ${insertedQuery.id} (300 tokens, ${t1.toISOString()})\n[Context compacted: mixed entries]\n[2026-12-04T10:59:00Z] user: ${matchingPayload}`,
+    );
+
+    // (b) Paginate right across supplementary Unicode characters (😀 U+1F600 and 𐐀 U+10400) with zero unpaired surrogates!
+    const unpairedSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const t2 = new Date("2026-12-04T11:05:00.000Z");
+    // Repeat pairs with both even and odd alignments so maxChars=201 guaranteed hits mid-pair boundaries!
+    const unicodeText = `${"😀𐐀".repeat(160)}A${"😀𐐀".repeat(160)}END_UTF16`;
+    const insertedUnicode = await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_utf16",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: unicode span]",
+        archivedTokenCount: 400,
+        archivedEntries: [
+          { role: "user", createdAt: "2026-12-04T11:04:00Z", content: [{ type: "text", text: unicodeText }] },
+        ],
+      },
+      t2,
+    );
+    if (!insertedUnicode) throw new Error("missing unicode archive");
+
+    const unicodeSlices: string[] = [];
+    let uCur: string | undefined;
+    let uPages = 0;
+    while (uPages < 20) {
+      const res = await runTool(
+        ctxFor({ channel: chan, threadId: "thr_utf16", runId: newId("run") }),
+        [recallCompactedHistory],
+        "recall_compacted_history",
+        uCur ? { cursor: uCur, maxChars: 201 } : { maxChars: 201 },
+      );
+      expect(res.isError).toBe(false);
+      // Zero unpaired UTF-16 surrogates in ANY page!
+      expect(unpairedSurrogateRe.test(res.content)).toBe(false);
+      uPages++;
+      const um = res.content.match(cursorRe);
+      if (um?.[1]) {
+        unicodeSlices.push(res.content.slice(0, um.index));
+        uCur = um[1];
+      } else {
+        unicodeSlices.push(res.content);
+        break;
+      }
+    }
+    expect(uPages).toBeGreaterThanOrEqual(6);
+    expect(unicodeSlices.join("")).toBe(
+      `Archive ${insertedUnicode.id} (400 tokens, ${t2.toISOString()})\n[Context compacted: unicode span]\n[2026-12-04T11:04:00Z] user: ${unicodeText}`,
+    );
+  });
 });

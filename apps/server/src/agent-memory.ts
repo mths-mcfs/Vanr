@@ -299,6 +299,8 @@ export async function memoriesAt(
   if (rows.length === 0) return [];
 
   const latestByMemory = new Map<string, MemoryVersionRow>();
+  const latestBitemporalByMemory = new Map<string, MemoryVersionRow>();
+  const hasAnyBitemporalVersion = new Set<string>();
   const VERSION_CHUNK = 1000;
   for (let i = 0; i < rows.length; i += VERSION_CHUNK) {
     const chunkIds = rows.slice(i, i + VERSION_CHUNK).map((r) => r.id);
@@ -307,25 +309,67 @@ export async function memoriesAt(
       .from(memoryVersions)
       .where(and(inArray(memoryVersions.memoryId, chunkIds), lte(memoryVersions.createdAt, recordedAt)))
       .orderBy(memoryVersions.memoryId, desc(memoryVersions.seq));
+    const legacyIds: string[] = [];
     for (const v of versions) {
       latestByMemory.set(v.memoryId, v);
+      // Every bitemporal-aware writer always persists a non-null `valid_from` on `memory_versions`
+      // (`row.validFrom ?? row.createdAt`). A version with `valid_from IS NULL` came from a legacy
+      // rolling-upgrade writer that omitted validity columns, so walk back to the latest version
+      // with non-null `valid_from` instead of misreading NULL as clearing `valid_until`.
+      if (v.validFrom === null) legacyIds.push(v.memoryId);
+    }
+    if (legacyIds.length > 0) {
+      const bitemporal = await db
+        .selectDistinctOn([memoryVersions.memoryId])
+        .from(memoryVersions)
+        .where(
+          and(
+            inArray(memoryVersions.memoryId, legacyIds),
+            lte(memoryVersions.createdAt, recordedAt),
+            isNotNull(memoryVersions.validFrom),
+          ),
+        )
+        .orderBy(memoryVersions.memoryId, desc(memoryVersions.seq));
+      for (const bv of bitemporal) {
+        latestBitemporalByMemory.set(bv.memoryId, bv);
+      }
+      const stillMissing = legacyIds.filter((id) => !latestBitemporalByMemory.has(id));
+      if (stillMissing.length > 0) {
+        const later = await db
+          .selectDistinct({ memoryId: memoryVersions.memoryId })
+          .from(memoryVersions)
+          .where(and(inArray(memoryVersions.memoryId, stillMissing), isNotNull(memoryVersions.validFrom)));
+        for (const r of later) hasAnyBitemporalVersion.add(r.memoryId);
+      }
     }
   }
 
   const out: MemoryRow[] = [];
   for (const row of rows) {
     const v = latestByMemory.get(row.id);
-    const reconstructed: MemoryRow = v
-      ? {
-          ...row,
-          text: v.text,
-          path: v.path,
-          archived: v.archived,
-          validFrom: v.validFrom,
-          validUntil: v.validUntil,
-          updatedAt: v.createdAt,
-        }
-      : row;
+    let reconstructed: MemoryRow;
+    if (v) {
+      const bv = v.validFrom === null ? latestBitemporalByMemory.get(row.id) : undefined;
+      const bounds =
+        v.validFrom !== null
+          ? { validFrom: v.validFrom, validUntil: v.validUntil }
+          : bv
+            ? { validFrom: bv.validFrom, validUntil: bv.validUntil }
+            : hasAnyBitemporalVersion.has(row.id)
+              ? { validFrom: null, validUntil: null }
+              : { validFrom: row.validFrom, validUntil: row.validUntil };
+      reconstructed = {
+        ...row,
+        text: v.text,
+        path: v.path,
+        archived: v.archived,
+        validFrom: bounds.validFrom,
+        validUntil: bounds.validUntil,
+        updatedAt: v.createdAt,
+      };
+    } else {
+      reconstructed = row;
+    }
     if (asOf) {
       const effectiveStart = reconstructed.validFrom ?? reconstructed.createdAt;
       if (effectiveStart.getTime() > asOf.getTime()) continue;
@@ -477,7 +521,10 @@ async function insertVersion(
     text: row.text,
     path: row.path,
     archived: row.archived,
-    validFrom: row.validFrom,
+    // Always record a non-null `valid_from` on bitemporal-aware versions (`row.validFrom ?? row.createdAt`)
+    // so `memoriesAt` can unambiguously tell legacy rolling-upgrade versions (`valid_from IS NULL`) apart
+    // from intentional clears of `valid_until` to unbounded (`valid_from IS NOT NULL, valid_until IS NULL`).
+    validFrom: row.validFrom ?? row.createdAt,
     validUntil: row.validUntil,
     sha256: contentSha256(row.text),
     ...authorCols(meta.author),

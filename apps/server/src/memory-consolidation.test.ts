@@ -858,6 +858,112 @@ describe("applying", () => {
     expect((await memoryOf(liveA.id)).archived).toBe(false);
     expect((await memoryOf(liveA.id)).supersededBy).toBeNull();
   });
+
+  test("Round 2 Finding 3: applyConsolidation samples clock AFTER acquiring row locks so sources expiring while waiting fail cleanly", async () => {
+    const agent = await newAgent("post_lock_clock");
+    const tBefore = new Date("2026-12-10T10:59:59.000Z");
+    const tExpire = new Date("2026-12-10T11:00:00.000Z");
+    const tAfter = new Date("2026-12-10T11:00:01.000Z");
+
+    const permanent = await remember(agent, "Permanent billing policy stays active.", { validUntil: null });
+    const expiring = await remember(agent, "Short-lived promo ends at 11:00.", {
+      validFrom: new Date("2026-12-10T10:00:00.000Z"),
+      validUntil: tExpire,
+    });
+    const mergeRow = await readyConsolidation(
+      agent,
+      [permanent, expiring],
+      [item("merge", [permanent, expiring], "Combined policy with short-lived promo.")],
+    );
+
+    // Start with clock BEFORE tExpire; advance clock PAST tExpire right when the `memories` row lock
+    // (`FOR NO KEY UPDATE`) resolves — simulating the source expiring while waiting on the row lock.
+    let currentClock = tBefore;
+    let clockAdvancedAtLock = false;
+    const lockAwareDb = new Proxy(server.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (cb: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
+            (
+              target.transaction as (
+                fn: (tx: unknown) => Promise<unknown>,
+                ...r: unknown[]
+              ) => Promise<unknown>
+            )(
+              (tx) => {
+                const wrappedTx = new Proxy(tx as object, {
+                  get(txTarget, txProp, txReceiver) {
+                    if (txProp === "select") {
+                      return (...args: unknown[]) => {
+                        const builder = (txTarget as { select: (...a: unknown[]) => unknown }).select(
+                          ...args,
+                        );
+                        const wrapChain = (obj: unknown, seenMemories = false): unknown =>
+                          new Proxy(obj as object, {
+                            get(bTarget, bProp, bReceiver) {
+                              if (bProp === "from") {
+                                return (tbl: unknown) => {
+                                  const next = (bTarget as { from: (t: unknown) => unknown }).from(tbl);
+                                  return wrapChain(next, tbl === memories);
+                                };
+                              }
+                              if (bProp === "for" && seenMemories) {
+                                return async (...fArgs: unknown[]) => {
+                                  const rows = await (
+                                    bTarget as { for: (...a: unknown[]) => Promise<unknown> }
+                                  ).for(...fArgs);
+                                  // Advance wall clock right as the memories row lock is acquired!
+                                  currentClock = tAfter;
+                                  clockAdvancedAtLock = true;
+                                  return rows;
+                                };
+                              }
+                              const val = Reflect.get(bTarget, bProp, bReceiver);
+                              if (typeof val === "function") {
+                                if (bProp === "then" || bProp === "catch" || bProp === "finally") {
+                                  return val.bind(bTarget);
+                                }
+                                return (...mArgs: unknown[]) => {
+                                  const res = val.apply(bTarget, mArgs);
+                                  return res && typeof res === "object" ? wrapChain(res, seenMemories) : res;
+                                };
+                              }
+                              return val;
+                            },
+                          });
+                        return wrapChain(builder);
+                      };
+                    }
+                    const val = Reflect.get(txTarget, txProp, txReceiver);
+                    return typeof val === "function" ? val.bind(txTarget) : val;
+                  },
+                });
+                return cb(wrappedTx);
+              },
+              ...rest,
+            );
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+
+    const depsWithLockClock = { ...server.deps, db: lockAwareDb, now: () => currentClock };
+    expect(await failure(applyConsolidation(depsWithLockClock, me, agent, mergeRow.id))).toEqual({
+      status: 409,
+      code: "memory_consolidation.changed",
+    });
+    expect(clockAdvancedAtLock).toBe(true);
+    const permAfter = await memoryOf(permanent.id);
+    expect(permAfter.archived).toBe(false);
+    expect(permAfter.validUntil).toBeNull();
+    expect(permAfter.supersededBy).toBeNull();
+    const createdConsolidations = await server.deps.db
+      .select()
+      .from(memories)
+      .where(and(eq(memories.agentId, agent.id), eq(memories.source, "consolidation")));
+    expect(createdConsolidations).toHaveLength(0);
+  });
 });
 
 describe("discarding and listing", () => {

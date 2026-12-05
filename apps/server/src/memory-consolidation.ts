@@ -485,7 +485,6 @@ async function consolidationOf(db: Db, agent: AgentRow, id: string) {
  */
 export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, agent: AgentRow, id: string) {
   await consolidationOf(deps.db, agent, id);
-  const at = deps.now();
   // Scope write checks to the agent's whole store so confined-channel consolidations keep their confinement
   // intact, while explicitly refusing any merge whose sources span different channels.
   const store = { scope: "agent" as const, workspaceId: agent.workspaceId, agentId: agent.id };
@@ -510,6 +509,9 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           .orderBy(asc(memories.id))
           .for("no key update")
       : [];
+    // Sample wall-clock time AFTER acquiring the store and row locks so a source expiring while we
+    // waited on a concurrent transaction is caught cleanly before any write executes.
+    const at = deps.now();
     const byId = new Map(current.map((m) => [m.id, m]));
     const expiredNoLongerStale = row.items.some(
       (item) =>

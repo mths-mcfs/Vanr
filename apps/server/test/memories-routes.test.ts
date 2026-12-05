@@ -1320,4 +1320,107 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "Round 2 Finding 4: legacy writer versions (valid_from=NULL, valid_until=NULL) preserve prior validity bounds while explicit bitemporal clears make them unbounded",
+    async () => {
+      const t = await team();
+      const jan1 = new Date("2026-01-01T00:00:00.000Z");
+      const jan2 = new Date("2026-01-02T00:00:00.000Z");
+      const jan3 = new Date("2026-01-03T00:00:00.000Z");
+      const jan4 = new Date("2026-01-04T00:00:00.000Z");
+      const jan5 = new Date("2026-01-05T00:00:00.000Z");
+
+      // 1. Bitemporal-aware create with validUntil = Jan 2 (version 1 gets non-null validFrom = Jan 1, validUntil = Jan 2).
+      const bounded = await createMemory(
+        server.deps.db,
+        jan1,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Holiday shipping cutoff is Jan 2.",
+          validFrom: null, // omitted explicit validFrom still records createdAt on version 1!
+          validUntil: jan2,
+          origin: { by: null, name: null, channel: null, at: jan1.toISOString() },
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+
+      // 2. Simulate a legacy rolling-upgrade writer updating text on Jan 3: it omits valid_from & valid_until
+      //    when inserting seq=2 into memory_versions (leaving both NULL) while memories.valid_until stays Jan 2.
+      const legacyText = "Holiday shipping cutoff is Jan 2 (edited by legacy binary).";
+      await server.deps.db
+        .update(schema.memories)
+        .set({ text: legacyText, updatedAt: jan3 })
+        .where(eq(schema.memories.id, bounded.id));
+      await server.deps.db.insert(schema.memoryVersions).values({
+        id: newId("mv"),
+        workspaceId: t.workspaceId,
+        memoryId: bounded.id,
+        seq: 2,
+        op: "update",
+        text: legacyText,
+        path: null,
+        archived: false,
+        sha256: contentSha256(legacyText),
+        authorKind: "person",
+        authorId: t.ana.user.id,
+        reason: "legacy text edit",
+        validFrom: null,
+        validUntil: null,
+        createdAt: jan3,
+      });
+
+      const base = and(eq(schema.memories.id, bounded.id), eq(schema.memories.scope, "agent"));
+      if (!base) throw new Error("missing base");
+
+      // At asOf = Jan 3 (> Jan 2) and recordedAt = Jan 3 (after legacy edit): expiry Jan 2 MUST still hold -> excluded!
+      expect(await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan3 })).toEqual([]);
+
+      // At asOf = Jan 1 12:00 (< Jan 2) and recordedAt = Jan 3: returns the updated legacy text WITH validUntil = Jan 2!
+      const jan1Noon = new Date("2026-01-01T12:00:00.000Z");
+      const beforeExpiry = await memoriesAt(server.deps.db, base, { asOf: jan1Noon, recordedAt: jan3 });
+      expect(beforeExpiry.map((m) => [m.id, m.text, m.validUntil?.toISOString()])).toEqual([
+        [bounded.id, legacyText, jan2.toISOString()],
+      ]);
+
+      // 3. Explicit bitemporal-aware clear on Jan 4 (PATCH { validUntil: null }) writes seq=3 with
+      //    validFrom != null and validUntil = null -> NOW unbounded at asOf = Jan 3, recordedAt = Jan 4!
+      clock = jan4;
+      await ok<Memory>(call(t.ana, t.workspaceId, "PATCH", `/memories/${bounded.id}`, { validUntil: null }));
+      const afterExplicitClear = await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan4 });
+      expect(afterExplicitClear.map((m) => [m.id, m.validUntil])).toEqual([[bounded.id, null]]);
+      // Historical replay at recordedAt = Jan 3 STILL excludes it at asOf = Jan 3!
+      expect(await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan3 })).toEqual([]);
+      // And after a further legacy edit at Jan 5, it stays unbounded (inherits seq=3's explicit clear)!
+      const legacyText2 = "Holiday shipping cutoff cleared (legacy edit 2).";
+      await server.deps.db
+        .update(schema.memories)
+        .set({ text: legacyText2, updatedAt: jan5 })
+        .where(eq(schema.memories.id, bounded.id));
+      await server.deps.db.insert(schema.memoryVersions).values({
+        id: newId("mv"),
+        workspaceId: t.workspaceId,
+        memoryId: bounded.id,
+        seq: 4,
+        op: "update",
+        text: legacyText2,
+        path: null,
+        archived: false,
+        sha256: contentSha256(legacyText2),
+        authorKind: "person",
+        authorId: t.ana.user.id,
+        reason: "legacy edit after clear",
+        validFrom: null,
+        validUntil: null,
+        createdAt: jan5,
+      });
+      const afterSecondLegacy = await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan5 });
+      expect(afterSecondLegacy.map((m) => [m.id, m.text, m.validUntil])).toEqual([
+        [bounded.id, legacyText2, null],
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
 });

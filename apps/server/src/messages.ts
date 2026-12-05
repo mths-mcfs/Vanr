@@ -500,6 +500,39 @@ export async function forgetMessageText(
           dirty = true;
           return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
         }
+        let matchedBlockSource = false;
+        let blockChanged = false;
+        const scrubbedBlocks = entry.content.map((block) => {
+          if (typeof block !== "object" || block === null) return block;
+          const rec = block as Record<string, unknown>;
+          const ids = Array.isArray(rec.sourceMessageIds) ? rec.sourceMessageIds : null;
+          if (!ids?.includes(msg.id)) return block;
+          matchedBlockSource = true;
+          const hasUnscrubbedContent =
+            typeof rec.content === "string" && rec.content !== REMOVED_MESSAGE_TEXT;
+          const hasUnscrubbedText = typeof rec.text === "string" && rec.text !== REMOVED_MESSAGE_TEXT;
+          const hasSearchResults = Array.isArray(rec.searchResults) && rec.searchResults.length > 0;
+          if (!hasUnscrubbedContent && !hasUnscrubbedText && !hasSearchResults) return block;
+          blockChanged = true;
+          const { searchResults: _sr, ...rest } = rec;
+          return {
+            ...rest,
+            ...(typeof rec.content === "string" ? { content: REMOVED_MESSAGE_TEXT } : {}),
+            ...(typeof rec.text === "string" ? { text: REMOVED_MESSAGE_TEXT } : {}),
+          };
+        });
+        if (matchedBlockSource) {
+          if (blockChanged) {
+            dirty = true;
+            return { ...entry, content: scrubbedBlocks };
+          }
+          return entry;
+        }
+        if (entry.sourceMessageIds?.includes(msg.id)) {
+          if (isAlreadyScrubbedEntry(entry.content)) return entry;
+          dirty = true;
+          return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        }
         if (!entry.sourceMessageId && needle) {
           if (isAlreadyScrubbedEntry(entry.content)) return entry;
           if (needle.length < MIN_UNTAGGED_INLINE_SCRUB_CHARS) {
