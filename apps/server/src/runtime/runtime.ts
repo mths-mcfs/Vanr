@@ -17,6 +17,7 @@ import { actionCredential, type CredentialRef } from "@vanr/engine/action-creden
 import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
+import { untrustedSources } from "@vanr/engine/memory";
 import { ADVISOR_MAX_TOKENS, advisorPairOk, utilityModel } from "@vanr/engine/models/catalog";
 import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
@@ -2341,6 +2342,8 @@ export class AgentRuntime implements RuntimePort {
           (hasRequesterScopedBlocks(entries)
             ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
             : null);
+        const runUntrustedSources = untrustedSources(live.risk);
+        const runUntrusted = live.risk.flags.has("A") || runUntrustedSources.length > 0;
         return {
           workspaceId: live.workspaceId,
           channelId: live.channel.id,
@@ -2348,6 +2351,7 @@ export class AgentRuntime implements RuntimePort {
           runId: live.runId,
           audienceUserId,
           sourceChannelId: live.sourceChannelId ?? null,
+          ...(runUntrusted ? { untrusted: true, untrustedSources: runUntrustedSources } : {}),
         };
       };
       const persistCompactionArchive = (compacted: CompactResult) =>
@@ -2717,10 +2721,13 @@ export class AgentRuntime implements RuntimePort {
       for (let turn = 0; turn < maxTurns; turn++) {
         turnNow = turn;
         for (const m of live.inbox.splice(0)) {
+          const untrustedSource =
+            typeof m.meta.untrusted === "string" && m.meta.untrusted ? m.meta.untrusted : null;
           historyEntries.push({
             message: await this.asModelMessage(live, m),
             createdAt: m.createdAt,
             sourceMessageId: m.id,
+            ...(untrustedSource ? { untrusted: true, untrustedSources: [untrustedSource] } : {}),
           });
         }
         const compacted = await compactMessages({
@@ -2841,6 +2848,7 @@ export class AgentRuntime implements RuntimePort {
             createdAt: this.deps.now(),
           });
           const outputs: ModelMessage["content"] = [];
+          const riskBeforeTools = live.risk.reasons.length;
           let first = true;
           let screenFailed = false;
           for (const call of calls) {
@@ -2881,9 +2889,20 @@ export class AgentRuntime implements RuntimePort {
             };
             outputs.push(toolResultBlock);
           }
+          const newToolUntrustedSources = [
+            ...new Set(
+              live.risk.reasons
+                .slice(riskBeforeTools)
+                .filter((r) => r.flag === "A")
+                .map((r) => r.source),
+            ),
+          ];
           historyEntries.push({
             message: { role: "user", content: outputs },
             createdAt: this.deps.now(),
+            ...(newToolUntrustedSources.length > 0
+              ? { untrusted: true, untrustedSources: newToolUntrustedSources }
+              : {}),
           });
           continue;
         }
@@ -3231,6 +3250,9 @@ export class AgentRuntime implements RuntimePort {
     for (const r of rows) {
       if (untaken.has(r.id)) continue;
       this.noteUntrusted(live, r);
+      const untrustedSource =
+        typeof r.meta.untrusted === "string" && r.meta.untrusted ? r.meta.untrusted : null;
+      const untrustedMeta = untrustedSource ? { untrusted: true, untrustedSources: [untrustedSource] } : {};
       if (ownSpeech(live, r)) {
         if (out.length === 0) continue; // the first turn has to be the asker's
         // A retracted post was taken back: the agent doesn't read it again either.
@@ -3238,12 +3260,14 @@ export class AgentRuntime implements RuntimePort {
           message: { role: "assistant", content: [{ type: "text", text: shownBody(r) || "(no text)" }] },
           createdAt: r.createdAt,
           sourceMessageId: r.id,
+          ...untrustedMeta,
         });
       } else
         out.push({
           message: { role: "user", content: [{ type: "text", text: speakerText(names, r, shownBody(r)) }] },
           createdAt: r.createdAt,
           sourceMessageId: r.id,
+          ...untrustedMeta,
         });
     }
     return out;

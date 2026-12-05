@@ -67,6 +67,7 @@ function remember(
   extra: {
     path?: string;
     about?: string | null;
+    channelId?: string | null;
     pinned?: boolean;
     untrusted?: boolean;
     validFrom?: Date | null;
@@ -83,6 +84,7 @@ function remember(
       scope: "agent",
       path: extra.path ?? null,
       about: extra.about ?? null,
+      channelId: extra.channelId ?? null,
       text,
       kind: "fact",
       pinned: extra.pinned ?? false,
@@ -714,6 +716,73 @@ describe("applying", () => {
     expect(futureDupAfter.archived).toBe(false);
     expect(futureDupAfter.validFrom?.toISOString()).toBe(nextYear.toISOString());
     expect(futureDupAfter.supersededBy).toBeNull();
+  });
+
+  test("Tier-1 consolidation isolates private-channel notes and preserves channelId on merged replacements", async () => {
+    const agent = await newAgent("channel_confined");
+    const [privA, privB] = await server.deps.db
+      .insert(schema.channels)
+      .values([
+        { id: newId("ch"), workspaceId, name: "private-alpha", visibility: "private" },
+        { id: newId("ch"), workspaceId, name: "private-beta", visibility: "private" },
+      ])
+      .returning();
+    if (!privA || !privB) throw new Error("missing private channels");
+
+    const confinedA1 = await remember(agent, "Client prefers net-15 billing.", {
+      about: "billing",
+      channelId: privA.id,
+    });
+    const confinedA2 = await remember(agent, "  client prefers net-15 billing! ", {
+      about: "billing",
+      channelId: privA.id,
+    });
+    const confinedB = await remember(agent, "Client prefers net-15 billing.", {
+      about: "billing",
+      channelId: privB.id,
+    });
+    const unconfined = await remember(agent, "Client prefers net-15 billing.", {
+      about: "billing",
+      channelId: null,
+    });
+
+    // Tier-1 groups strictly by channelId: only confinedA1 + confinedA2 merge; privB and unconfined never merge across boundaries.
+    const pre = runTier1PrePass([confinedA1, confinedA2, confinedB, unconfined], server.deps.now());
+    expect(pre.stats.deduplicated).toBe(1);
+    expect(pre.decided).toHaveLength(1);
+    expect(pre.decided[0]?.sources.sort()).toEqual([confinedA1.id, confinedA2.id].sort());
+    expect(pre.remaining.map((r) => r.id).sort()).toEqual([confinedB.id, unconfined.id].sort());
+
+    // Applying the confined-channel merge preserves `channelId: privA.id` on the replacement (never leaks to null).
+    const confinedRow = await readyConsolidation(agent, [confinedA1, confinedA2], pre.decided);
+    const applied = await applyConsolidation(server.deps, me, agent, confinedRow.id);
+    expect(applied.status).toBe("applied");
+
+    const a1After = await memoryOf(confinedA1.id);
+    const a2After = await memoryOf(confinedA2.id);
+    expect(a1After.archived).toBe(true);
+    expect(a2After.archived).toBe(true);
+    expect(a1After.supersededBy).toBeTruthy();
+    expect(a2After.supersededBy).toBe(a1After.supersededBy);
+    if (!a1After.supersededBy) throw new Error("expected merged replacement id");
+    const replacement = await memoryOf(a1After.supersededBy);
+    expect(replacement.archived).toBe(false);
+    expect(replacement.channelId).toBe(privA.id);
+
+    // Cross-channel merge proposal (confinedB + unconfined) is refused atomically without changing either note.
+    const badRow = await readyConsolidation(
+      agent,
+      [confinedB, unconfined],
+      [item("merge", [confinedB, unconfined], "Client prefers net-15 billing.")],
+    );
+    expect(await failure(applyConsolidation(server.deps, me, agent, badRow.id))).toEqual({
+      status: 409,
+      code: "memory_consolidation.changed",
+    });
+    expect((await memoryOf(confinedB.id)).archived).toBe(false);
+    expect((await memoryOf(confinedB.id)).channelId).toBe(privB.id);
+    expect((await memoryOf(unconfined.id)).archived).toBe(false);
+    expect((await memoryOf(unconfined.id)).channelId).toBeNull();
   });
 });
 

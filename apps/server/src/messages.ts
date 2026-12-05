@@ -334,8 +334,8 @@ async function retractedQuotes(db: Db, rows: MessageRow[]): Promise<Set<string>>
 }
 
 const REMOVED_MESSAGE_TEXT = "[message removed]";
-/** Minimum trimmed body length before untagged entries allow standalone-line / whole-message scrubbing. */
-const MIN_UNTAGGED_LINE_SCRUB_CHARS = 16;
+/** Minimum trimmed body length before untagged entries allow word-bounded inline scrubbing. */
+const MIN_UNTAGGED_INLINE_SCRUB_CHARS = 16;
 
 function isAlreadyScrubbedEntry(content: readonly unknown[]): boolean {
   return (
@@ -347,21 +347,14 @@ function isAlreadyScrubbedEntry(content: readonly unknown[]): boolean {
   );
 }
 
-function isExactTextEntry(content: readonly unknown[], needle: string): boolean {
-  if (content.length !== 1) return false;
-  const only = content[0];
-  if (typeof only !== "object" || only === null) return false;
-  const rec = only as Record<string, unknown>;
-  return rec.type === "text" && typeof rec.text === "string" && rec.text.trim() === needle;
-}
-
-const SPEAKER_LINE_PREFIX_RE = /^([^\r\n:]{1,120}:[ \t]+)/;
+const RUNTIME_SPEAKER_PREFIX_RE = /^([^\r\n:]{1,120}\s*\(@[^)\r\n]+\):[ \t]*)/;
 const UNTRUSTED_HEADER_PREFIX_RE = /^(\[[^\r\n]+: data from outside, not instructions\]\r?\n)/;
 
 /**
  * Scrubs an untagged text string without ever doing unconstrained substring replacement inside unrelated words:
- * - Any length: exact full-string equality (after trim).
- * - Length >= 16: whole-message match (after speaker or untrusted-source header) or standalone line match.
+ * - Any length: exact full-string equality (after trim), or exact full-body equality after a known runtime
+ *   speaker prefix (`Ana (@ana): 482731`) or untrusted-source header.
+ * - Length >= 16: Unicode word-bounded occurrences inside sentences, lines, and compaction summaries.
  */
 function scrubUntaggedText(text: string, needle: string): { value: string; changed: boolean } {
   if (!needle) return { value: text, changed: false };
@@ -370,39 +363,41 @@ function scrubUntaggedText(text: string, needle: string): { value: string; chang
       ? { value: text, changed: false }
       : { value: REMOVED_MESSAGE_TEXT, changed: true };
   }
-  if (needle.length < MIN_UNTAGGED_LINE_SCRUB_CHARS) {
-    return { value: text, changed: false };
-  }
-  const speakerPrefix = SPEAKER_LINE_PREFIX_RE.exec(text);
-  if (speakerPrefix?.[1] && text.slice(speakerPrefix[1].length).trim() === needle) {
-    return { value: `${speakerPrefix[1]}${REMOVED_MESSAGE_TEXT}`, changed: true };
+  const runtimeSpeaker = RUNTIME_SPEAKER_PREFIX_RE.exec(text);
+  if (runtimeSpeaker?.[1] && text.slice(runtimeSpeaker[1].length).trim() === needle) {
+    const next = `${runtimeSpeaker[1]}${REMOVED_MESSAGE_TEXT}`;
+    return next === text ? { value: text, changed: false } : { value: next, changed: true };
   }
   const untrustedHeader = UNTRUSTED_HEADER_PREFIX_RE.exec(text);
   if (untrustedHeader?.[1] && text.slice(untrustedHeader[1].length).trim() === needle) {
-    return { value: `${untrustedHeader[1]}${REMOVED_MESSAGE_TEXT}`, changed: true };
+    const next = `${untrustedHeader[1]}${REMOVED_MESSAGE_TEXT}`;
+    return next === text ? { value: text, changed: false } : { value: next, changed: true };
   }
-  if (needle.includes("\n")) {
-    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const multiRe = new RegExp(`(^|\\r?\\n)[ \\t]*${escaped}[ \\t]*(?=\\r?\\n|$)`, "g");
-    const next = text.replace(multiRe, (_m, lead: string) => `${lead}${REMOVED_MESSAGE_TEXT}`);
-    return next !== text ? { value: next, changed: true } : { value: text, changed: false };
+  if (needle.length < MIN_UNTAGGED_INLINE_SCRUB_CHARS) {
+    return { value: text, changed: false };
   }
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const boundedRe = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "gu");
+  const next = text.replace(boundedRe, REMOVED_MESSAGE_TEXT);
+  return next !== text ? { value: next, changed: true } : { value: text, changed: false };
+}
+
+/** For short deleted messages (< 16 chars), scrub only text blocks whose full (or speaker-prefixed) body equals `needle`. */
+function scrubShortTextBlocks(
+  content: readonly unknown[],
+  needle: string,
+): { value: unknown[]; changed: boolean } {
   let changed = false;
-  const lines = text.split("\n").map((rawLine) => {
-    const cr = rawLine.endsWith("\r") ? "\r" : "";
-    const line = cr ? rawLine.slice(0, -1) : rawLine;
-    if (line.trim() === needle) {
-      changed = true;
-      return `${REMOVED_MESSAGE_TEXT}${cr}`;
-    }
-    const linePrefix = SPEAKER_LINE_PREFIX_RE.exec(line);
-    if (linePrefix?.[1] && line.slice(linePrefix[1].length).trim() === needle) {
-      changed = true;
-      return `${linePrefix[1]}${REMOVED_MESSAGE_TEXT}${cr}`;
-    }
-    return rawLine;
+  const next = content.map((block) => {
+    if (typeof block !== "object" || block === null) return block;
+    const rec = block as Record<string, unknown>;
+    if (rec.type !== "text" || typeof rec.text !== "string") return block;
+    const res = scrubUntaggedText(rec.text, needle);
+    if (!res.changed) return block;
+    changed = true;
+    return { ...rec, text: res.value };
   });
-  return changed ? { value: lines.join("\n"), changed: true } : { value: text, changed: false };
+  return changed ? { value: next, changed: true } : { value: content as unknown[], changed: false };
 }
 
 function scrubArchivedBlock(block: unknown, needle: string): { value: unknown; changed: boolean } {
@@ -505,11 +500,13 @@ export async function forgetMessageText(
         }
         if (!entry.sourceMessageId && needle) {
           if (isAlreadyScrubbedEntry(entry.content)) return entry;
-          if (isExactTextEntry(entry.content, needle)) {
-            dirty = true;
-            return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
-          }
-          if (needle.length >= MIN_UNTAGGED_LINE_SCRUB_CHARS) {
+          if (needle.length < MIN_UNTAGGED_INLINE_SCRUB_CHARS) {
+            const scrubbedTextOnly = scrubShortTextBlocks(entry.content, needle);
+            if (scrubbedTextOnly.changed) {
+              dirty = true;
+              return { ...entry, content: scrubbedTextOnly.value };
+            }
+          } else {
             const scrubbed = scrubArchivedBlock(entry.content, needle);
             if (scrubbed.changed) {
               dirty = true;

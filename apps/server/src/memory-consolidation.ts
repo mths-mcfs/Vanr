@@ -204,10 +204,12 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
     active.push(row);
   }
 
-  // 3. Deduplicate exact normalized duplicates (scoped by path and normalized `about` so distinct subjects never merge).
+  // 3. Deduplicate exact normalized duplicates (scoped by channelId, path, and normalized `about` so
+  //    confined private-channel notes and distinct subjects never merge across boundaries).
   const groups = new Map<string, MemoryRow[]>();
   for (const row of active) {
     const key = JSON.stringify([
+      row.channelId ?? "",
       row.path ?? null,
       normalizeMemorySubject(row.about),
       normalizeMemoryText(row.text),
@@ -266,11 +268,12 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
   };
 }
 
-/** Without a real model: merges only the exact duplicates (same path, subject, and text ignoring case). */
+/** Without a real model: merges only the exact duplicates (same channel, path, subject, and text ignoring case). */
 function testConsolidation(read: readonly MemoryRow[]): ProposedItem[] {
   const groups = new Map<string, string[]>();
   for (const r of read) {
     const key = JSON.stringify([
+      r.channelId ?? "",
       r.path ?? null,
       normalizeMemorySubject(r.about),
       r.text.trim().toLocaleLowerCase(),
@@ -483,7 +486,9 @@ async function consolidationOf(db: Db, agent: AgentRow, id: string) {
 export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, agent: AgentRow, id: string) {
   await consolidationOf(deps.db, agent, id);
   const at = deps.now();
-  const store = agentStore(agent);
+  // Scope write checks to the agent's whole store so confined-channel consolidations keep their confinement
+  // intact, while explicitly refusing any merge whose sources span different channels.
+  const store = { scope: "agent" as const, workspaceId: agent.workspaceId, agentId: agent.id };
   const author = { type: "person" as const, id: me.userId };
   const result = await deps.db.transaction(async (tx) => {
     // The agent first, as every write to its store: an archive that landed after the route's check refuses here.
@@ -518,9 +523,15 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
     const rescheduledToFuture = current.some(
       (m) => m.validFrom !== null && m.validFrom.getTime() > at.getTime(),
     );
+    const crossChannelMerge = row.items.some((item) => {
+      if (item.action !== "merge") return false;
+      const channels = new Set(item.sources.map((mid) => byId.get(mid)?.channelId ?? null));
+      return channels.size > 1;
+    });
     const stale =
       expiredNoLongerStale ||
       rescheduledToFuture ||
+      crossChannelMerge ||
       ids.some((mid) => {
         const m = byId.get(mid);
         return !m || contentSha256(m.text) !== row.bases[mid];
@@ -555,6 +566,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           (sourceRows.length > 1 &&
             sourceRows.every(
               (s) =>
+                s.channelId === first.channelId &&
                 s.path === first.path &&
                 normalizeMemorySubject(s.about) === normalizeMemorySubject(first.about) &&
                 normalizeMemoryText(s.text) === normalizeMemoryText(first.text),
@@ -571,6 +583,8 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
             ? sourceExpiries.reduce((min, d) => (d.getTime() < min.getTime() ? d : min))
             : null;
         const alreadyExpired = mergedValidUntil !== null && mergedValidUntil.getTime() <= at.getTime();
+        // Propagate channel confinement from the sources (all sources share the same channelId due to crossChannelMerge guard).
+        const mergedChannelId = first.channelId;
         const merged = await createMemory(
           tx,
           at,
@@ -578,6 +592,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
             workspaceId: agent.workspaceId,
             agentId: agent.id,
             scope: "agent",
+            channelId: mergedChannelId,
             path: first.path,
             text: item.text,
             kind: first.kind,

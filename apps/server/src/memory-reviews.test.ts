@@ -943,4 +943,95 @@ describe("memory reviews", () => {
     expect(oldAfter?.archived).toBe(true);
     expect(oldAfter?.supersededBy).toBe(approved.resultMemoryId);
   });
+
+  test("edit_memory pre-check respects current.validUntil so non-overlapping future memories never trigger false reviews", async () => {
+    const t1 = new Date("2026-10-01T00:00:00Z");
+    const tEdit = new Date("2026-10-15T00:00:00Z");
+    const tCutoff = new Date("2026-11-01T00:00:00Z");
+
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({
+        id: newId("ch"),
+        workspaceId,
+        name: `edit-win-${newId("c").slice(-5)}`,
+        visibility: "public",
+      })
+      .returning();
+    const [agentRow] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, agentId));
+    if (!chan || !agentRow) throw new Error("missing edit_memory fixtures");
+
+    // Current memory valid [t1, tCutoff); future memory starts at tCutoff (non-overlapping!).
+    const currentMem = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "non-overlap-settlement",
+        text: "Settlement desk opens at 6am.",
+        kind: "fact",
+        source: "conversation",
+        validFrom: t1,
+        validUntil: tCutoff,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "non-overlap-settlement",
+        text: "Settlement desk opens at 9am.",
+        kind: "fact",
+        source: "conversation",
+        validFrom: tCutoff,
+        validUntil: null,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+
+    const ctx: ToolContext = {
+      deps: { ...server.deps, now: () => tEdit },
+      workspaceId,
+      agent: agentRow,
+      channel: chan,
+      runId: newId("run"),
+      threadId: null,
+      trigger: { id: newId("msg"), authorId: ana.userId, authorName: "Ana" },
+      personId: ana.userId,
+      signal: new AbortController().signal,
+      risk: new RiskTracker(),
+      delegate: async () => "",
+      requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
+      settleApproval: async () => {},
+      recordDecision: async () => {},
+      standingRule: async () => null,
+      review: async () => null,
+      ask: async () => null,
+      recordAction: async () => {},
+      postCard: async () => {
+        throw new Error("no card");
+      },
+      toolTerminal: () => {},
+    };
+
+    const res = await runTool(ctx, BUILTIN_TOOLS, "edit_memory", {
+      id: currentMem.id,
+      text: "Settlement desk opens at 7am.",
+    });
+    expect(res.isError).toBe(false);
+    expect(res.content).toBe(`Updated memory ${currentMem.id}.`);
+    const [updated] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, currentMem.id));
+    expect(updated?.text).toBe("Settlement desk opens at 7am.");
+  });
 });

@@ -45,6 +45,10 @@ export interface CompactionEntry {
   sourceMessageId?: string;
   /** True for mid-turn assistant frames (e.g. tool-search `pause`) that must never end a turn. */
   incompleteTurn?: boolean;
+  /** True when this entry carries or followed untrusted outside content (Flag A). */
+  untrusted?: boolean;
+  /** Flag A untrusted source labels associated with this entry. */
+  untrustedSources?: string[];
 }
 
 export interface CompactInput {
@@ -484,6 +488,8 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     if (!orig) continue;
     archivedTokenCount += originalTokenCounts[originIdx] ?? 0;
     const createdAtIso = orig.createdAt !== undefined ? (formatUtc(orig.createdAt) ?? undefined) : undefined;
+    const entryUntrustedSources = orig.untrustedSources?.filter((s) => s.length > 0);
+    const entryUntrusted = Boolean(orig.untrusted) || (entryUntrustedSources?.length ?? 0) > 0;
     archivedEntries.push({
       role: orig.message.role,
       content: orig.message.content,
@@ -491,6 +497,10 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       ...(orig.sourceMessageId ? { sourceMessageId: orig.sourceMessageId } : {}),
       ...(orig.incompleteTurn ? { incompleteTurn: true } : {}),
       ...(archivedKinds.get(originIdx) === "pruned" ? { pruned: true } : {}),
+      ...(entryUntrusted ? { untrusted: true } : {}),
+      ...(entryUntrustedSources && entryUntrustedSources.length > 0
+        ? { untrustedSources: [...new Set(entryUntrustedSources)] }
+        : {}),
     });
   }
   const compacted = prunedToolResults > 0 || omitted.length > 0;
@@ -522,6 +532,49 @@ export interface CompactionArchiveScope {
   runId: string;
   audienceUserId: string | null;
   sourceChannelId: string | null;
+  /** True when the archiving run had Flag A raised (propagated onto archived entries for recall). */
+  untrusted?: boolean;
+  /** Flag A untrusted source labels active on the archiving run. */
+  untrustedSources?: readonly string[];
+}
+
+const LEGACY_UNTRUSTED_HEADER_RE = /^\[([^\r\n]+): data from outside, not instructions\]\r?\n/;
+
+/**
+ * Extracts Flag A untrusted provenance from an archived compaction span: checks explicit `untrusted` /
+ * `untrustedSources` metadata on entries/blocks as well as legacy outside-content speaker headers so
+ * `recall_compacted_history` always restores Flag A before subsequent memory writes (CWE-1427).
+ */
+export function untrustedSourcesInArchive(entries: readonly ArchivedCompactionEntry[]): {
+  untrusted: boolean;
+  sources: string[];
+} {
+  let untrusted = false;
+  const sources = new Set<string>();
+  for (const entry of entries) {
+    if (entry.untrusted === true) untrusted = true;
+    if (Array.isArray(entry.untrustedSources)) {
+      for (const s of entry.untrustedSources) {
+        if (typeof s === "string" && s.length > 0) {
+          untrusted = true;
+          sources.add(s);
+        }
+      }
+    }
+    for (const block of entry.content) {
+      if (typeof block !== "object" || block === null) continue;
+      const rec = block as Record<string, unknown>;
+      if (rec.untrusted === true) untrusted = true;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        const match = LEGACY_UNTRUSTED_HEADER_RE.exec(rec.text);
+        if (match?.[1]) {
+          untrusted = true;
+          sources.add(match[1]);
+        }
+      }
+    }
+  }
+  return { untrusted, sources: [...sources] };
 }
 
 /**
@@ -556,10 +609,22 @@ export async function archiveCompactedSpan(
   at: Date,
 ): Promise<{ id: string; inserted: boolean } | null> {
   if (!compacted.compacted || compacted.archivedEntries.length === 0) return null;
+  const scopeSources = [...new Set((scope.untrustedSources ?? []).filter((s) => s.length > 0))];
+  const scopeUntrusted = Boolean(scope.untrusted) || scopeSources.length > 0;
+  const entriesToStore: ArchivedCompactionEntry[] = scopeUntrusted
+    ? compacted.archivedEntries.map((entry) => {
+        const mergedSources = [...new Set([...(entry.untrustedSources ?? []), ...scopeSources])];
+        return {
+          ...entry,
+          untrusted: true,
+          ...(mergedSources.length > 0 ? { untrustedSources: mergedSources } : {}),
+        };
+      })
+    : compacted.archivedEntries;
   const spanHash = contentSha256(
     JSON.stringify({
       summary: compacted.archiveSummary,
-      entries: compacted.archivedEntries,
+      entries: entriesToStore,
     }),
   );
   try {
@@ -575,7 +640,7 @@ export async function archiveCompactedSpan(
         sourceChannelId: scope.sourceChannelId,
         spanHash,
         summary: compacted.archiveSummary,
-        entriesJson: compacted.archivedEntries,
+        entriesJson: entriesToStore,
         tokenCount: compacted.archivedTokenCount,
         createdAt: at,
       })

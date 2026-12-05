@@ -62,7 +62,7 @@ import { channelNameOf, postMessage, reactionsFor } from "../messages";
 import { notifyReaction } from "../notify-sources";
 import { queueSend } from "../outbox";
 import { resolveFilters } from "../search-index";
-import { hasRequesterScopedBlocks } from "./compaction";
+import { hasRequesterScopedBlocks, untrustedSourcesInArchive } from "./compaction";
 import { linksIn } from "./preview";
 
 const {
@@ -698,6 +698,7 @@ const updateMemory = define({
         path: current.path,
         kind: current.kind,
         excludeId: current.id,
+        validUntil: current.validUntil,
       },
       at,
     );
@@ -1344,6 +1345,8 @@ export const recallCompactedHistory = define({
     const sections: string[] = [];
     let anyArchive = false;
     let hasRestrictedAudience = false;
+    let recalledUntrusted = false;
+    const recalledUntrustedSources = new Set<string>();
     let hitScanCap = false;
     const SCAN_BATCH = 50;
     const MAX_SCAN_BATCHES = 20;
@@ -1394,6 +1397,15 @@ export const recallCompactedHistory = define({
         ) {
           hasRestrictedAudience = true;
         }
+        const untrustedInfo = untrustedSourcesInArchive(archive.entriesJson);
+        if (untrustedInfo.untrusted) {
+          recalledUntrusted = true;
+          if (untrustedInfo.sources.length > 0) {
+            for (const src of untrustedInfo.sources) recalledUntrustedSources.add(src);
+          } else {
+            recalledUntrustedSources.add(`recall_compacted_history ${archive.id}`);
+          }
+        }
         sections.push(
           `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`,
         );
@@ -1423,7 +1435,17 @@ export const recallCompactedHistory = define({
         : "";
     const text = `${sections.join("\n\n---\n\n")}${suffix}`;
     const content = ctx.redact ? ctx.redact(text) : text;
-    return hasRestrictedAudience ? { content, requesterScoped: true } : content;
+    const reads: RiskReason[] = recalledUntrusted
+      ? [...recalledUntrustedSources].map((source): RiskReason => ({ flag: "A", source }))
+      : [];
+    if (hasRestrictedAudience || reads.length > 0) {
+      return {
+        content,
+        ...(hasRestrictedAudience ? { requesterScoped: true } : {}),
+        ...(reads.length > 0 ? { reads } : {}),
+      };
+    }
+    return content;
   },
 });
 
