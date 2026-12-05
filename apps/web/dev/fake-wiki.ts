@@ -4,6 +4,7 @@
 // page has no draft, and publishing one answers with the page as it is. Never part of the production
 // build.
 import type * as T from "@vanr/contract";
+import { deriveWikiProvenance } from "@vanr/engine/wiki/provenance";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type Version = {
@@ -62,12 +63,14 @@ export class FakeWiki {
   /** Each workspace's property definitions, with the version a write must name. */
   defs = new Map<string, { defs: T.WikiPropDef[]; version: number }>();
   reads: T.WikiTopRead[] = [];
+  gitConfigs = new Map<string, T.WikiGitConfig>();
 
   constructor(private readonly host: FilesHost & { nameOf?: (userId: string) => string | undefined }) {}
 
   seed(): void {
     this.pages = [];
     this.defs = new Map();
+    this.gitConfigs = new Map();
     this.defs.set("workspace_birchwood", {
       version: 1,
       defs: [
@@ -702,6 +705,104 @@ export class FakeWiki {
         return reply(200, { proposal, page: this.detail(page, scope) });
       }),
       listWikiAttachments: within(() => reply(200, { attachments: [] })),
+      getWikiPageProvenance: within((scope, params) => {
+        const page = this.find(scope.workspaceId, params.pageId);
+        if (page === undefined) return notFound();
+        return reply(
+          200,
+          deriveWikiProvenance(
+            page.versions.map((v) => ({
+              version: v.version,
+              body: v.body,
+              author: v.author,
+              createdAt: v.at,
+            })),
+          ),
+        );
+      }),
+      getWikiGitConfig: within((scope) => {
+        if (!admin(scope)) return fail(403, "forbidden", "Only workspace admins can manage Wiki Git sync");
+        return reply(
+          200,
+          this.gitConfigs.get(scope.workspaceId) ?? {
+            configured: false,
+            remoteUrl: null,
+            branch: "main",
+            baseDir: "",
+            username: null,
+            hasToken: false,
+            tokenPreview: null,
+            lastSyncAt: null,
+            lastCommitSha: null,
+            lastError: null,
+            lastSync: null,
+          },
+        );
+      }),
+      setWikiGitConfig: within((scope, params) => {
+        if (!admin(scope)) return fail(403, "forbidden", "Only workspace admins can manage Wiki Git sync");
+        const prev = this.gitConfigs.get(scope.workspaceId);
+        const token = typeof params.token === "string" ? params.token : undefined;
+        const next: T.WikiGitConfig = {
+          configured: true,
+          remoteUrl: text(params.remoteUrl) ?? "",
+          branch: text(params.branch) ?? "main",
+          baseDir: text(params.baseDir) ?? "",
+          username: params.username === null ? null : (text(params.username) ?? prev?.username ?? null),
+          hasToken: token !== undefined ? token.length > 0 : (prev?.hasToken ?? false),
+          tokenPreview:
+            token !== undefined
+              ? token.length >= 8
+                ? `…${token.slice(-4)}`
+                : token.length > 0
+                  ? "••••"
+                  : null
+              : (prev?.tokenPreview ?? null),
+          lastSyncAt: prev?.lastSyncAt ?? null,
+          lastCommitSha: prev?.lastCommitSha ?? null,
+          lastError: null,
+          lastSync: prev?.lastSync ?? null,
+        };
+        this.gitConfigs.set(scope.workspaceId, next);
+        return reply(200, next);
+      }),
+      deleteWikiGitConfig: within((scope) => {
+        if (!admin(scope)) return fail(403, "forbidden", "Only workspace admins can manage Wiki Git sync");
+        this.gitConfigs.delete(scope.workspaceId);
+        return reply(204, null);
+      }),
+      syncWikiGit: within((scope) => {
+        if (!admin(scope)) return fail(403, "forbidden", "Only workspace admins can run Wiki Git sync");
+        const cfg = this.gitConfigs.get(scope.workspaceId);
+        if (!cfg?.configured)
+          return fail(400, "wiki.git.not_configured", "Configure a Git repository before syncing");
+        const at = this.host.now().toISOString();
+        const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        const allWsPages = this.pages.filter(
+          (p) => p.workspaceId === scope.workspaceId && p.deletedAt === null,
+        );
+        const skippedRestricted = allWsPages.filter((p) => (p.access ?? null) !== null).length;
+        const summary: T.WikiGitSyncSummary = {
+          at,
+          commitSha: sha,
+          conflicts: [],
+          created: 0,
+          updated: 0,
+          deleted: 0,
+          pushed: allWsPages.length - skippedRestricted,
+          skippedRestricted,
+          status: "ok",
+        };
+        const updated: T.WikiGitConfig = {
+          ...cfg,
+          lastSyncAt: at,
+          lastCommitSha: sha,
+          lastError: null,
+          lastSync: summary,
+        };
+        this.gitConfigs.set(scope.workspaceId, updated);
+        return reply(200, { config: updated, summary });
+      }),
       importWiki: within((scope, params) => {
         const files = Array.isArray(params.files) ? (params.files as { path: string; text: string }[]) : [];
         let created = 0;

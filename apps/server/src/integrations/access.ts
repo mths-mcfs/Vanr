@@ -4,7 +4,7 @@
 import type { AccessInput, AccessLevel, AgentAccess, ScopeGrant } from "@vanr/contract";
 import type { ChannelRule } from "@vanr/engine/action-credential";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import { HttpError } from "../http";
 import { BUILTIN_SCOPES, builtinScopeOf, connectionScopes } from "./catalog";
 import { checkVersion, versionOf } from "./versions";
@@ -33,6 +33,7 @@ export async function activeConnections(db: Db, workspaceId: string): Promise<Co
         eq(connections.workspaceId, workspaceId),
         isNull(connections.revokedAt),
         isNull(connections.agentId),
+        ne(connections.connector, "wiki_git"),
       ),
     )
     .orderBy(connections.createdAt);

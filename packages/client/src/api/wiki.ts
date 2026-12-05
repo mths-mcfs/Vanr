@@ -150,4 +150,26 @@ export const wiki = {
     "/api/v1/workspaces/:workspaceId/wiki/attachments",
     s.field("attachments", s.array(C.WikiAttachment)),
   ),
+  /** Per-block and per-line authorship provenance (human vs agent) for a wiki page. */
+  getWikiPageProvenance: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/provenance",
+    C.WikiPageProvenance,
+  ),
+  /** Workspace admin-only wiki Git sync configuration and last sync summary. */
+  getWikiGitConfig: e("GET", "/api/v1/workspaces/:workspaceId/wiki/git", C.WikiGitConfig),
+  /** Configures or updates the workspace wiki Git remote and encrypted token (admins only). */
+  setWikiGitConfig: e(
+    "PUT",
+    "/api/v1/workspaces/:workspaceId/wiki/git",
+    C.WikiGitConfig,
+  ).body<T.WikiGitConfigInput>(),
+  /** Removes the workspace wiki Git sync configuration and stored token (admins only). */
+  deleteWikiGitConfig: e("DELETE", "/api/v1/workspaces/:workspaceId/wiki/git", NOTHING),
+  /** Manually runs a wiki Git sync against the configured remote (admins only). */
+  syncWikiGit: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/git/sync",
+    C.WikiGitSyncResult,
+  ).body<T.WikiGitSyncInput>(),
 };

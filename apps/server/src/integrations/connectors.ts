@@ -13,7 +13,7 @@ import { schema } from "@vanr/engine/db";
 import { newId, randomId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { PRODUCT } from "@vanr/product";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { isUniqueViolation } from "../db-errors";
@@ -472,7 +472,12 @@ export async function connectionById(deps: AppDeps, workspaceId: string, id: str
     .select()
     .from(connections)
     .where(
-      and(eq(connections.workspaceId, workspaceId), eq(connections.id, id), isNull(connections.revokedAt)),
+      and(
+        eq(connections.workspaceId, workspaceId),
+        eq(connections.id, id),
+        isNull(connections.revokedAt),
+        ne(connections.connector, "wiki_git"),
+      ),
     );
   if (!row) throw notFound("Connection not found");
   return row;

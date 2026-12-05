@@ -233,6 +233,7 @@ export function registerConnectors(app: Hono<AppEnv>) {
           isNull(connections.revokedAt),
           isNull(connections.agentId),
           ne(connections.status, "pending"),
+          ne(connections.connector, "wiki_git"),
         ),
       )
       .orderBy(connections.createdAt);

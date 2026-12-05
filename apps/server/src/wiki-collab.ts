@@ -17,6 +17,7 @@ import type { ActorRef } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { merge3 } from "@vanr/engine/wiki/merge";
+import type { LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
 import { and, eq, inArray } from "drizzle-orm";
 import * as Y from "yjs";
 import type { AppDeps } from "./context";
@@ -126,6 +127,11 @@ export interface WikiLive {
   discard(row: WikiRow, by: ActorRef, canBypassLock: boolean): Promise<void>;
   /** Waits for the queued work (tests and shutdown). */
   settled(): Promise<void>;
+  /** Live Hocuspocus draft provenance overlay for an authorized page (null when clean). */
+  liveProvenance(
+    row: Pick<WikiRow, "id" | "workspaceId" | "slug" | "version" | "body">,
+    db?: Db,
+  ): Promise<{ parentVersion: number; steps: LiveProvenanceStep[] } | null>;
   /** Pages held in memory now (a live document with its session). */
   loaded(): number;
   close(): Promise<void>;
@@ -164,6 +170,8 @@ interface Session {
   edits: number;
   editors: ActorRef[];
   editedAt: Date | null;
+  /** Recent Hocuspocus live update snapshots with their human author, for provenance attribution. */
+  liveSteps: LiveProvenanceStep[];
   /** A newer version that couldn't be merged into the draft (the changes cross). */
   conflictVersion: number | null;
   closed: boolean;
@@ -692,7 +700,15 @@ export function createWikiCollab(
     s.baseBody = row.body;
     s.dirty = target !== row.body;
     s.conflictVersion = null;
-    if (!s.dirty) s.editors = [];
+    if (!s.dirty) {
+      s.editors = [];
+      s.liveSteps = [];
+    } else {
+      const lastEditor = s.editors.at(-1);
+      s.liveSteps = lastEditor
+        ? [{ body: target, author: lastEditor, at: (s.editedAt ?? getDeps().now()).toISOString() }]
+        : [];
+    }
     const after = m.fromYDoc(doc);
     for (let i = 0; i < after.childCount; i++)
       if (i >= before.childCount || !after.child(i).eq(before.child(i))) return i;
@@ -757,6 +773,7 @@ export function createWikiCollab(
       const clean = {
         dirty: false,
         editors: [],
+        liveSteps: [] as LiveProvenanceStep[],
         parentVersion: page.version,
         baseBody: page.body,
         conflictVersion: null,
@@ -786,7 +803,10 @@ export function createWikiCollab(
     // What was typed while saving didn't go into the version: the draft stays dirty, with who edited, and
     // goes out on the next publish (or into the merge of a version that comes from outside).
     s.dirty = s.edits !== seen;
-    if (!s.dirty) s.editors = [];
+    if (!s.dirty) {
+      s.editors = [];
+      s.liveSteps = [];
+    }
     s.conflictVersion = null;
     await persist(s, doc);
     broadcast(name, { type: "published", version: saved.version });
@@ -919,6 +939,7 @@ export function createWikiCollab(
           edits: 0,
           editors: [],
           editedAt: null,
+          liveSteps: [],
           conflictVersion: null,
           closed: false,
         };
@@ -965,14 +986,24 @@ export function createWikiCollab(
       const s = sessions.get(documentName);
       const document = hocuspocus.documents.get(documentName);
       if (!s || !document) return;
+      const at = getDeps().now();
       s.dirty = true;
-      s.edits++;
-      s.editedAt = getDeps().now();
-      s.editors = [
-        ...s.editors.filter((e) => e.id !== context.userId),
-        { type: "person", id: context.userId },
-      ];
+      const editSeq = ++s.edits;
+      s.editedAt = at;
+      const actor: ActorRef = { type: "person", id: context.userId };
+      s.editors = [...s.editors.filter((e) => e.id !== context.userId), actor];
       armIdle(documentName, s, document);
+      const snapshot = await textOf(s, document).catch(() => null);
+      if (snapshot !== null && !s.closed && s.edits === editSeq) {
+        const step: LiveProvenanceStep = { body: snapshot, author: actor, at: at.toISOString() };
+        const prev = s.liveSteps.at(-1);
+        if (prev && prev.author.type === actor.type && prev.author.id === actor.id) {
+          s.liveSteps[s.liveSteps.length - 1] = step;
+        } else {
+          s.liveSteps.push(step);
+          if (s.liveSteps.length > 64) s.liveSteps.shift();
+        }
+      }
     },
     async onStoreDocument({ documentName, document }) {
       const s = sessions.get(documentName);
@@ -1168,6 +1199,7 @@ export function createWikiCollab(
       edits: 0,
       editors: saved.editors,
       editedAt: saved.editedAt,
+      liveSteps: [],
       conflictVersion: null,
       closed: false,
     };
@@ -1266,7 +1298,13 @@ export function createWikiCollab(
             const copy = new Y.Doc();
             try {
               Y.applyUpdate(copy, Y.encodeStateAsUpdate(doc));
-              const reset = { ...s, dirty: false, editors: [], conflictVersion: null };
+              const reset = {
+                ...s,
+                dirty: false,
+                editors: [],
+                liveSteps: [] as LiveProvenanceStep[],
+                conflictVersion: null,
+              };
               await persist(reset, copy, async (tx, page) => {
                 await requireWriter(tx, page.workspaceId, by);
                 await requireReader(tx, page, by);
@@ -1292,6 +1330,64 @@ export function createWikiCollab(
     },
     async settled() {
       while (queues.size) await Promise.all([...queues.values()]);
+    },
+    async liveProvenance(row, db) {
+      if (stopped) return null;
+      const name = docName(row.workspaceId, row.slug);
+      const loaded = hocuspocus.documents.get(name);
+      const s = sessions.get(name);
+      if (loaded && s && !s.closed) {
+        if (!s.dirty) return null;
+        if (s.liveSteps.length > 0) return { parentVersion: s.parentVersion, steps: [...s.liveSteps] };
+        const lastEditor = s.editors.at(-1);
+        if (!lastEditor) return null;
+        const body = await textOf(s, loaded).catch(() => null);
+        if (body === null) return null;
+        return {
+          parentVersion: s.parentVersion,
+          steps: [{ body, author: lastEditor, at: (s.editedAt ?? getDeps().now()).toISOString() }],
+        };
+      }
+      const reader = db ?? getDeps().db;
+      const [saved] = await reader.select().from(wikiPageDocs).where(eq(wikiPageDocs.pageId, row.id));
+      if (!saved?.dirty || saved.editors.length === 0) return null;
+      const lastEditor = saved.editors.at(-1);
+      if (!lastEditor) return null;
+      const baseBody =
+        saved.parentVersion === row.version
+          ? row.body
+          : ((
+              await reader
+                .select({ body: pageRevisions.body })
+                .from(pageRevisions)
+                .where(and(eq(pageRevisions.pageId, row.id), eq(pageRevisions.version, saved.parentVersion)))
+            )[0]?.body ?? row.body);
+      const doc = new Y.Doc();
+      try {
+        const offline: Session = {
+          pageId: row.id,
+          workspaceId: row.workspaceId,
+          parentVersion: saved.parentVersion,
+          baseBody,
+          dirty: true,
+          edits: 0,
+          editors: saved.editors,
+          editedAt: saved.editedAt,
+          liveSteps: [],
+          conflictVersion: null,
+          closed: false,
+        };
+        Y.applyUpdate(doc, await loadableState(offline, unb64(saved.state)));
+        const body = await textOf(offline, doc);
+        return {
+          parentVersion: saved.parentVersion,
+          steps: [{ body, author: lastEditor, at: (saved.editedAt ?? saved.updatedAt).toISOString() }],
+        };
+      } catch {
+        return null;
+      } finally {
+        doc.destroy();
+      }
     },
     loaded() {
       return hocuspocus.documents.size;

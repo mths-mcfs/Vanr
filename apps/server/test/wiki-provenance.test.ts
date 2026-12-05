@@ -1,0 +1,180 @@
+// Server route, Hocuspocus live-origin, and ACL tests for Human vs Agent Wiki Provenance.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { WikiPageProvenance } from "@vanr/contract";
+import type { RunningServer } from "../src/server";
+import { pageBySlug, savePage } from "../src/wiki";
+import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { call, seedAgent, ws } from "./route-calls";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
+import { wikiApi } from "./wiki-api";
+import { connect, until } from "./wiki-live";
+
+let server: RunningServer;
+beforeAll(async () => {
+  server = await startTestServer({ wikiDebounceMs: 50 });
+}, SERVER_TEST_MS);
+afterAll(() => server.stop(), SERVER_TEST_MS);
+
+let seq = 0;
+const email = (who: string) => `${who}${++seq}@wiki-prov.test`;
+const withApi = (p: Person) => ({ ...p, api: { wiki: wikiApi(p.browser) } });
+
+async function team() {
+  const ana = withApi(await signedIn(server, "Ana", email("ana")));
+  const { workspaceId, general } = await seedWorkspace(server, ana, "Provenance");
+  const beto = withApi(await memberOf(server, workspaceId, "Beto", email("beto")));
+  const scout = await seedAgent(server, workspaceId, ana, "scout", [general]);
+  return { workspaceId, general, ana, beto, scout };
+}
+
+describe("wiki provenance route & Hocuspocus live tracking", () => {
+  test(
+    "derives mixed human and agent per-block/per-line provenance from page_revisions and live Hocuspocus edits",
+    async () => {
+      const { workspaceId, ana, beto, scout } = await team();
+      const created = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Architecture",
+        body: "# Overview\n\nWritten by Ana.\n\n## Notes\n\nInitial note.\n",
+      });
+
+      // Agent updates the Notes section directly via server savePage (creating version 2).
+      const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
+      await savePage(server.deps, {
+        row,
+        author: { type: "agent", id: scout.id, actingFor: ana.user.id },
+        canBypassLock: false,
+        parentVersion: 1,
+        body: "# Overview\n\nWritten by Ana.\n\n## Notes\n\nUpdated by Scout agent.\n",
+        note: "agent update",
+      });
+
+      const res = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`);
+      expect(res.status).toBe(200);
+      const prov = res.body as WikiPageProvenance;
+      expect(prov.version).toBe(2);
+      expect(prov.hasLiveEdits).toBe(false);
+      expect(prov.blocks.map((b) => [b.blockIndex, b.authorKind, b.version, b.source])).toEqual([
+        [0, "person", 1, "revision"],
+        [1, "person", 1, "revision"],
+        [2, "person", 1, "revision"],
+        [3, "agent", 2, "revision"],
+      ]);
+      expect(prov.blocks[3]?.author).toEqual({ type: "agent", id: scout.id, actingFor: ana.user.id });
+
+      // Live Hocuspocus edit by Beto overlays as source="live", authorKind="person".
+      const docKey = `wiki/${workspaceId}/${created.slug}`;
+      const liveBeto = connect(server, beto.browser, workspaceId, docKey);
+      try {
+        await liveBeto.synced;
+        await liveBeto.edit((md) => md.replace("Written by Ana.", "Written by Ana and edited live by Beto."));
+        await until(async () => {
+          const liveRes = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`);
+          return (liveRes.body as WikiPageProvenance).hasLiveEdits === true;
+        });
+
+        const liveRes = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`);
+        expect(liveRes.status).toBe(200);
+        const liveProv = liveRes.body as WikiPageProvenance;
+        expect(liveProv.hasLiveEdits).toBe(true);
+        expect(liveProv.blocks[1]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: beto.user.id },
+          source: "live",
+          version: null,
+        });
+        // Untouched agent block remains attributed to the agent revision.
+        expect(liveProv.blocks[3]).toMatchObject({
+          authorKind: "agent",
+          version: 2,
+          source: "revision",
+        });
+
+        // Publish draft -> live edit becomes committed version 3 by Beto.
+        await beto.api.wiki.publishWikiPageDraft(workspaceId, created.slug);
+        const publishedRes = await call(
+          ana,
+          "GET",
+          `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`,
+        );
+        const pubProv = publishedRes.body as WikiPageProvenance;
+        expect(pubProv.version).toBe(3);
+        expect(pubProv.hasLiveEdits).toBe(false);
+        expect(pubProv.blocks[1]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: beto.user.id },
+          version: 3,
+          source: "revision",
+        });
+        expect(pubProv.blocks[3]).toMatchObject({
+          authorKind: "agent",
+          version: 2,
+          source: "revision",
+        });
+      } finally {
+        liveBeto.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "enforces page read ACLs and never exposes private, channel-restricted, or trashed revisions",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+
+      // Private page visible only to Ana.
+      const secretPage = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Board Compensation",
+        body: "Confidential salary bands.\n",
+      });
+      const restricted = await ana.api.wiki.setWikiPageAccess(workspaceId, secretPage.slug, {
+        kind: "private",
+        userIds: [ana.user.id],
+        agentIds: [],
+      });
+
+      expect(
+        (await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${restricted.slug}/provenance`)).status,
+      ).toBe(200);
+      const deniedPrivate = await call(
+        beto,
+        "GET",
+        `${ws(workspaceId)}/wiki/pages/${restricted.slug}/provenance`,
+      );
+      expect(deniedPrivate.status).toBe(404);
+      expect(JSON.stringify(deniedPrivate.body)).not.toContain("Confidential");
+
+      // Channel-restricted page visible only to private channel members.
+      const privChan = await seedChannel(server, workspaceId, {
+        name: "exec-only",
+        visibility: "private",
+        members: [ana],
+      });
+      const chanPage = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Exec Memo",
+        body: "Private channel notes.\n",
+      });
+      const chanRestricted = await ana.api.wiki.setWikiPageAccess(workspaceId, chanPage.slug, {
+        kind: "channel",
+        channelId: privChan,
+      });
+      expect(
+        (await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${chanRestricted.slug}/provenance`)).status,
+      ).toBe(200);
+      expect(
+        (await call(beto, "GET", `${ws(workspaceId)}/wiki/pages/${chanRestricted.slug}/provenance`)).status,
+      ).toBe(404);
+
+      // Trashed page returns 404 even to its creator (never exposes deleted revision provenance).
+      const doomed = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Deleted Notes",
+        body: "Will be trashed.\n",
+      });
+      await ana.api.wiki.deleteWikiPage(workspaceId, doomed.slug);
+      expect((await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${doomed.slug}/provenance`)).status).toBe(
+        404,
+      );
+    },
+    SERVER_TEST_MS,
+  );
+});

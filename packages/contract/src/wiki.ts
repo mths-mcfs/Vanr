@@ -267,3 +267,87 @@ export interface WikiTopRead {
   title: string;
   total: number;
 }
+
+export type WikiAuthorKind = "person" | "agent";
+
+export interface WikiProvenanceBlock {
+  author: ActorRef & { actingFor?: string };
+  authorKind: WikiAuthorKind;
+  blockIndex: number;
+  endLine: number;
+  source: "live" | "revision";
+  startLine: number;
+  updatedAt: string;
+  version: number | null;
+}
+
+export interface WikiProvenanceLine {
+  author: ActorRef & { actingFor?: string };
+  authorKind: WikiAuthorKind;
+  line: number;
+  source: "live" | "revision";
+  updatedAt: string;
+  version: number | null;
+}
+
+export interface WikiPageProvenance {
+  blocks: WikiProvenanceBlock[];
+  hasLiveEdits: boolean;
+  lines: WikiProvenanceLine[];
+  version: number;
+}
+
+export type WikiGitConflictKind = "content" | "delete_modify" | "restricted_collision";
+
+export interface WikiGitConflict {
+  kind: WikiGitConflictKind;
+  localContent: string | null;
+  path: string;
+  remoteContent: string | null;
+  slug: string | null;
+  title: string;
+}
+
+export interface WikiGitSyncSummary {
+  at: string;
+  commitSha: string | null;
+  conflicts: WikiGitConflict[];
+  created: number;
+  deleted: number;
+  pushed: number;
+  skippedRestricted: number;
+  status: "conflict" | "error" | "ok";
+  updated: number;
+}
+
+export interface WikiGitConfig {
+  baseDir: string;
+  branch: string;
+  configured: boolean;
+  hasToken: boolean;
+  lastCommitSha: string | null;
+  lastError: string | null;
+  lastSync: WikiGitSyncSummary | null;
+  lastSyncAt: string | null;
+  remoteUrl: string | null;
+  tokenPreview: string | null;
+  username: string | null;
+}
+
+export interface WikiGitConfigInput {
+  baseDir?: string;
+  branch?: string;
+  remoteUrl: string;
+  token?: string | null;
+  username?: string | null;
+}
+
+export interface WikiGitSyncInput {
+  direction?: "both" | "pull" | "push";
+  message?: string;
+}
+
+export interface WikiGitSyncResult {
+  config: WikiGitConfig;
+  summary: WikiGitSyncSummary;
+}

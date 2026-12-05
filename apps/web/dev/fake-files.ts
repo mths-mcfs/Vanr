@@ -562,6 +562,71 @@ export class FakeFiles {
         this.uploads.splice(at, 1);
         return reply(204, null);
       }),
+      uploadFile: within((scope, _params, raw) => {
+        if (!(raw instanceof FormData))
+          return fail(400, "file_required", "Send the file as multipart/form-data");
+        const entry = raw.get("file");
+        if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
+        const fileName =
+          "name" in entry && typeof entry.name === "string" && entry.name ? entry.name : "file";
+        const titleField = raw.get("title");
+        const title = typeof titleField === "string" && titleField.trim() ? titleField.trim() : fileName;
+        const now = this.host.now().toISOString();
+        const isBoard = fileName.toLowerCase().endsWith(".excalidraw");
+        const content = uploaded(fileName, entry.size, entry.type || "application/octet-stream", {
+          text: isBoard
+            ? JSON.stringify({ type: "excalidraw", version: 2, elements: [], appState: {}, files: {} })
+            : null,
+        });
+        const file: FakeFile = {
+          workspaceId: scope.workspaceId,
+          id: this.host.id("fil"),
+          title,
+          kind: "file",
+          channelId: null,
+          threadId: null,
+          createdBy: person(scope.user.id),
+          createdAt: now,
+          deletedAt: null,
+          versions: [{ version: 1, content, author: person(scope.user.id), createdAt: now, note: null }],
+        };
+        this.files.push(file);
+        this.host.emit(scope.workspaceId, { type: "file.created", fileId: file.id, channelId: null });
+        return reply(201, this.detail(file, scope));
+      }),
+      uploadFileVersion: within((scope, params, raw) => {
+        const file = this.find(scope.workspaceId, params.fileId);
+        if (file === undefined) return notFound();
+        if (!(raw instanceof FormData))
+          return fail(400, "file_required", "Send the file as multipart/form-data");
+        const entry = raw.get("file");
+        if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
+        const latest = file.versions.at(-1);
+        const fileName =
+          "name" in entry && typeof entry.name === "string" && entry.name
+            ? entry.name
+            : latest?.content.kind === "file"
+              ? latest.content.name
+              : file.title;
+        const prevText = latest?.content.kind === "file" ? latest.content.text : null;
+        const noteField = raw.get("note");
+        const now = this.host.now().toISOString();
+        file.versions.push({
+          version: (latest?.version ?? 0) + 1,
+          content: uploaded(fileName, entry.size, entry.type || "application/octet-stream", {
+            text: prevText,
+          }),
+          author: person(scope.user.id),
+          createdAt: now,
+          note: typeof noteField === "string" && noteField.trim() ? noteField.trim() : null,
+        });
+        this.host.emit(scope.workspaceId, {
+          type: "file.updated",
+          fileId: file.id,
+          channelId: file.channelId,
+        });
+        return reply(200, this.detail(file, scope));
+      }),
 
       getSearch: within((scope, params) => {
         const q = text(params.q) ?? "";

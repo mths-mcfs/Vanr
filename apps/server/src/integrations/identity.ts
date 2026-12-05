@@ -9,7 +9,7 @@ import type {
 import { ALL_CONNECTIONS } from "@vanr/engine/action-credential";
 import type { Db } from "@vanr/engine/db";
 import { schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import { type AgentRow, type ChannelViewer, visibleAgentChannel } from "../agents";
 import type { AppDeps } from "../context";
 import { isUniqueViolation } from "../db-errors";
@@ -161,7 +161,12 @@ export async function scopeTarget(deps: AppDeps, workspaceId: string, id: string
     .select()
     .from(connections)
     .where(
-      and(eq(connections.workspaceId, workspaceId), eq(connections.id, id), isNull(connections.revokedAt)),
+      and(
+        eq(connections.workspaceId, workspaceId),
+        eq(connections.id, id),
+        isNull(connections.revokedAt),
+        ne(connections.connector, "wiki_git"),
+      ),
     );
   return row ?? null;
 }

@@ -32,6 +32,7 @@ import {
   PinOff,
   Trash2,
   Undo2,
+  UserCheck,
   UserRoundCheck,
   Users,
 } from "lucide-react";
@@ -44,6 +45,7 @@ import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { href } from "../../../routes.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
+import type { ProvenanceOverlay } from "../editor/provenance.ts";
 import {
   ActorFace,
   linkResolver,
@@ -69,7 +71,7 @@ import { SidePanel } from "./SidePanel.tsx";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
 /** A target with a file extension other than Markdown names an attachment. */
-const ATTACHMENT = /\.[a-z0-9]{2,5}$/i;
+const ATTACHMENT = /\.[a-z0-9]{2,12}$/i;
 /** `?at=Heading`: the heading a link to this page points at, scrolled to once the editor is ready. */
 const PageAddress = z.object({ at: z.string().max(400).optional() });
 const NO_ANCHOR: z.infer<typeof PageAddress> = {};
@@ -118,6 +120,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [moving, setMoving] = useState(false);
   const [picked, setPicked] = useState<Picked | null>(null);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
+  const [showProvenance, setShowProvenance] = useState(false);
   const editor = useRef<EditorHandle>(null);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
@@ -145,7 +148,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const client = useVanrClient();
   useEffect(() => {
     if (!gone) return;
-    for (const method of ["getWikiPageAnnotations", "getWikiPagePanel"] as const)
+    for (const method of ["getWikiPageAnnotations", "getWikiPagePanel", "getWikiPageProvenance"] as const)
       queries.removeQueries({
         queryKey: prefixKey(client, { method, args: { workspaceId, pageId: slug } } as KeyPrefix),
       });
@@ -201,6 +204,44 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
   );
   const proposed = useProposed(review, p?.body ?? "");
+  const provenanceQuery = useApiQuery(
+    "getWikiPageProvenance",
+    { workspaceId, pageId: slug },
+    { enabled: p !== undefined && showProvenance },
+  );
+  const provenanceData = showProvenance && !provenanceQuery.isError ? provenanceQuery.data : undefined;
+  const provenanceOverlay = useMemo<ProvenanceOverlay | null>(() => {
+    if (!showProvenance || provenanceData === undefined) return null;
+    const humanLabel = t("provenance.human");
+    const agentLabel = t("provenance.agent");
+    return {
+      blocks: provenanceData.blocks,
+      humanLabel,
+      agentLabel,
+      titleFor: (block) => {
+        const who = name(block.author);
+        const kind = block.authorKind === "agent" ? agentLabel : humanLabel;
+        return block.source === "live" || block.version === null
+          ? t("provenance.blockLive", { kind, who, when: when(block.updatedAt) })
+          : t("provenance.blockVersion", {
+              kind,
+              who,
+              version: block.version,
+              when: when(block.updatedAt),
+            });
+      },
+    };
+  }, [showProvenance, provenanceData, name, t, when]);
+  const provenanceCounts = useMemo(() => {
+    if (provenanceData === undefined) return null;
+    let human = 0;
+    let agent = 0;
+    for (const block of provenanceData.blocks) {
+      if (block.authorKind === "agent") agent++;
+      else human++;
+    }
+    return { human, agent };
+  }, [provenanceData]);
 
   const pages = tree.data ?? [];
   const resolveSlug = useMemo(() => linkResolver(pages), [pages]);
@@ -704,7 +745,38 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             >
               {t("comments.onSelection")}
             </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="wiki-provenance__toggle"
+              icon={<Icon icon={UserCheck} />}
+              aria-pressed={showProvenance}
+              onClick={() => setShowProvenance((on) => !on)}
+            >
+              {t("provenance.toggle")}
+            </Button>
           </div>
+          {showProvenance && (
+            <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
+              {provenanceQuery.isPending ? (
+                <span className="page__muted">{common("state.loading")}</span>
+              ) : provenanceQuery.isError ? (
+                <span className="page__muted">{t("provenance.failed")}</span>
+              ) : provenanceCounts !== null ? (
+                <>
+                  <span className="wiki-provenance__pill wiki-provenance__pill--person">
+                    {t("provenance.humanCount", { count: provenanceCounts.human })}
+                  </span>
+                  <span className="wiki-provenance__pill wiki-provenance__pill--agent">
+                    {t("provenance.agentCount", { count: provenanceCounts.agent })}
+                  </span>
+                  {provenanceData?.hasLiveEdits && (
+                    <span className="wiki-provenance__live">{t("provenance.liveNote")}</span>
+                  )}
+                </>
+              ) : null}
+            </section>
+          )}
           {source !== null && source.kind === "static" && p.body.trim() === "" ? (
             <p className="wiki-doc__empty">{t("page.empty")}</p>
           ) : (
@@ -719,6 +791,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 pages={pages}
                 hooks={hooks}
                 proposed={proposed}
+                provenance={provenanceOverlay}
                 renderChange={(change, edited) => (
                   <ProposedChangeCard
                     workspaceId={workspaceId}

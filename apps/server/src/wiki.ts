@@ -1,12 +1,20 @@
 // The workspace's wiki: markdown pages with versions, folders, tags, typed properties, alternate titles,
 // [[page]] links (page_links table), a 30-day trash and the agents' reads. Every saved version updates the
 // links, the search (seam 5) and the page's live session, if there is one.
-import type { ActorRef, WikiDraft, WikiPage, WikiPageSummary, WikiVersion } from "@vanr/contract";
+import type {
+  ActorRef,
+  WikiDraft,
+  WikiPage,
+  WikiPageProvenance,
+  WikiPageSummary,
+  WikiVersion,
+} from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyProps, type PropDef, type PropError, type Props } from "@vanr/engine/props";
 import { slugify } from "@vanr/engine/wiki/links";
+import { deriveWikiProvenance, type LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
 import { and, asc, desc, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
@@ -209,6 +217,49 @@ export async function historyOf(db: Db, pageId: string): Promise<WikiVersion[]> 
     at: v.createdAt.toISOString(),
     note: v.note,
   }));
+}
+
+const MAX_PROVENANCE_REVISIONS = 500;
+
+/**
+ * Per-block and per-line authorship provenance for an already ACL-verified page row, derived from
+ * committed `page_revisions` (bounded to `version <= row.version`) plus an optional live Hocuspocus
+ * draft overlay when the draft sits on `row.version`.
+ */
+export async function provenanceOf(
+  db: Db,
+  row: Pick<WikiRow, "id" | "version" | "body" | "updatedBy" | "updatedAt">,
+  liveOverlay?: { parentVersion: number; steps: LiveProvenanceStep[] } | null,
+): Promise<WikiPageProvenance> {
+  const recent = await db
+    .select({
+      version: pageRevisions.version,
+      body: pageRevisions.body,
+      author: pageRevisions.author,
+      createdAt: pageRevisions.createdAt,
+    })
+    .from(pageRevisions)
+    .where(and(eq(pageRevisions.pageId, row.id), lte(pageRevisions.version, row.version)))
+    .orderBy(desc(pageRevisions.version))
+    .limit(MAX_PROVENANCE_REVISIONS);
+  const snapshots =
+    recent.length > 0
+      ? recent.reverse().map((r) => ({
+          version: r.version,
+          body: r.body,
+          author: r.author,
+          createdAt: r.createdAt.toISOString(),
+        }))
+      : [
+          {
+            version: row.version,
+            body: row.body,
+            author: row.updatedBy,
+            createdAt: row.updatedAt.toISOString(),
+          },
+        ];
+  const liveSteps = liveOverlay && liveOverlay.parentVersion === row.version ? liveOverlay.steps : [];
+  return deriveWikiProvenance(snapshots, liveSteps);
 }
 
 async function draftOf(db: Db, pageId: string): Promise<WikiDraft | null> {

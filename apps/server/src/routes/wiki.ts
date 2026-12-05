@@ -44,6 +44,7 @@ import {
   pageBySlug,
   patchPage,
   propSchemaOf,
+  provenanceOf,
   purgePage,
   rejectNul,
   requireDeleter,
@@ -72,9 +73,10 @@ import {
 } from "../wiki-annotations";
 import { CHANGES_PAGE, logChange, readChanges, readIndex } from "../wiki-changes";
 import { CHECK_NOW_GAP_MS, checkWorkspace, readChecks } from "../wiki-checks";
+import { deleteWikiGitConfig, getWikiGitConfig, saveWikiGitConfig, syncWikiGit } from "../wiki-git";
 import { linkingPages, panelOf, planRenames, viewerEdges } from "../wiki-links";
 import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki-vault";
-import { requireMember, WORKSPACE } from "../workspace-scope";
+import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { workspaceOutOfBudget } from "../workspace-spend";
 
 const { knowledgePages, pageRevisions, wikiPageViews } = schema;
@@ -590,6 +592,17 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await readPage(c, me, async (db, row) => ({ versions: await historyOf(db, row.id) })));
   });
 
+  app.get(`${WORKSPACE}/wiki/pages/:pageId/provenance`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    return c.json(
+      await readPage(c, me, async (tx, row) => {
+        const overlay = await deps.wikiLive.liveProvenance(row, tx);
+        return provenanceOf(tx, row, overlay);
+      }),
+    );
+  });
+
   app.get(`${WORKSPACE}/wiki/pages/:pageId/versions/:versionId`, async (c) => {
     const me = requireMember(c);
     const v = await readPage(c, me, (db, row) => versionRow(db, row, Number(param(c, "versionId"))));
@@ -993,5 +1006,48 @@ export function registerWiki(app: Hono<AppEnv>) {
     // What it could check is stored; the pairs left wait for a check with budget.
     if (ran === "out_of_budget") throw workspaceOutOfBudget();
     return c.json(await snapshot(deps.db, (tx) => readChecks(tx, viewerOf(me))));
+  });
+
+  // Manual, ACL-bound, SSRF-guarded Wiki Git sync (workspace admins only; zero auto-sync).
+  app.get(`${WORKSPACE}/wiki/git`, async (c) => {
+    const me = requirePermission(c, "configure");
+    return c.json(await getWikiGitConfig(c.get("deps"), me.workspaceId));
+  });
+
+  app.put(`${WORKSPACE}/wiki/git`, async (c) => {
+    const me = requirePermission(c, "configure");
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          remoteUrl: z.string().trim().min(1).max(1000),
+          branch: z.string().trim().min(1).max(120).optional(),
+          baseDir: z.string().trim().max(160).optional(),
+          username: z.string().trim().max(120).nullable().optional(),
+          token: z.string().max(2000).nullable().optional(),
+        })
+        .strict(),
+    );
+    return c.json(await saveWikiGitConfig(c.get("deps"), me, input));
+  });
+
+  app.delete(`${WORKSPACE}/wiki/git`, async (c) => {
+    const me = requirePermission(c, "configure");
+    await deleteWikiGitConfig(c.get("deps"), me);
+    return c.body(null, 204);
+  });
+
+  app.post(`${WORKSPACE}/wiki/git/sync`, async (c) => {
+    const me = requirePermission(c, "configure");
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          direction: z.enum(["both", "pull", "push"]).optional(),
+          message: z.string().trim().max(200).optional(),
+        })
+        .strict(),
+    );
+    return c.json(await syncWikiGit(c.get("deps"), me, input));
   });
 }
