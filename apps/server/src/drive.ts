@@ -478,10 +478,12 @@ export async function addVersion(
         })
         .where(and(eq(files.id, row.id), eq(files.version, row.version)))
         .returning();
-      if (!updated)
+      if (!updated) {
+        const [latest] = await tx.select({ version: files.version }).from(files).where(eq(files.id, row.id));
         throw new HttpError(409, "file.version_conflict", "Someone saved a newer version", {
-          currentVersion: row.version + 1,
+          currentVersion: latest?.version ?? row.version + 1,
         });
+      }
       const [version] = await tx
         .insert(fileVersions)
         .values({
@@ -500,6 +502,7 @@ export async function addVersion(
   );
   await reindex(deps, { kind: "file", id: result.row.id });
   publishFile(deps, "file.updated", result.row);
+  deps.whiteboardLive?.fileSaved(result.row, result.version.text);
   return result;
 }
 
@@ -527,6 +530,7 @@ export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Prom
   });
   if (!updated) throw notFound("File not found");
   publishFileDeleted(deps, updated);
+  deps.whiteboardLive?.fileClosed(updated);
   return updated;
 }
 

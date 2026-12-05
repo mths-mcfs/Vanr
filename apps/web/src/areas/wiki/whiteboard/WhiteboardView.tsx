@@ -1,19 +1,22 @@
 // Lazy-loaded interactive Excalidraw whiteboard surface for `.excalidraw` workspace files & wiki
 // attachments. Self-hosts Excalidraw assets under `/assets/excalidraw/` (zero third-party CDN calls),
-// follows Vanr's sage/obsidian light & dark themes, and validates scenes strictly on load and save.
+// follows Vanr's sage/obsidian light & dark themes, supports live shared co-editing over authenticated
+// WebSocket rooms, validates scenes strictly on load and save, and preserves pending edits on 409 conflicts.
 import "@excalidraw/excalidraw/index.css";
 import "../../../styles/wiki.css";
 import { Excalidraw } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState } from "@excalidraw/excalidraw/types";
 import { Button, Callout, Chip, Icon } from "@vanr/ui";
-import { Save } from "lucide-react";
+import { RefreshCw, Save, Users } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppearance } from "../../../app/theme.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { parseExcalidraw, sanitizeWhiteboardUrl, serializeExcalidraw } from "./excalidraw-parse.ts";
+import { EXCALIDRAW_ASSET_URL_PREFIX, installFirstPartyFontFaceGuard } from "./first-party-assets.ts";
+import { useWhiteboardCollab } from "./useWhiteboardCollab.ts";
 
 /** Self-hosted asset base path populated by Vite (`vite.config.ts`) and served by `@vanr/server`. */
-export const EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL ?? "/"}assets/excalidraw/`;
+export const EXCALIDRAW_ASSET_PATH = `${(import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "")}${EXCALIDRAW_ASSET_URL_PREFIX}`;
 
 declare global {
   interface Window {
@@ -21,8 +24,9 @@ declare global {
   }
 }
 
-/** Configures Excalidraw to resolve its fonts and runtime assets strictly from self-hosted files. */
+/** Configures Excalidraw to resolve its fonts and runtime assets strictly from self-hosted first-party files. */
 export function ensureSelfHostedExcalidrawAssets(): string {
+  installFirstPartyFontFaceGuard();
   if (typeof window !== "undefined") {
     window.EXCALIDRAW_ASSET_PATH = EXCALIDRAW_ASSET_PATH;
   }
@@ -53,22 +57,42 @@ function useResolvedTheme(): "light" | "dark" {
   return systemDark ? "dark" : "light";
 }
 
+function sceneSignature(
+  elements: readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
+  files: Record<string, unknown>,
+): string {
+  return JSON.stringify({
+    elements: elements.map((el) => [el.id, el.version ?? 0, el.versionNonce ?? 0, el.isDeleted ?? false]),
+    files: Object.keys(files).sort(),
+  });
+}
+
 export interface WhiteboardViewProps {
   raw: string;
   title: string;
+  workspaceId?: string;
+  fileId?: string;
+  fileVersion?: number;
   editable?: boolean;
   saving?: boolean;
   saveError?: string | null;
-  onSave?: (serializedJson: string) => Promise<void> | void;
+  conflictVersion?: number | null;
+  onSave?: (serializedJson: string, parentVersion?: number) => Promise<void> | void;
+  onReloadLatest?: () => Promise<void> | void;
 }
 
 export default function WhiteboardView({
   raw,
   title,
+  workspaceId,
+  fileId,
+  fileVersion,
   editable = false,
   saving = false,
   saveError = null,
+  conflictVersion = null,
   onSave,
+  onReloadLatest,
 }: WhiteboardViewProps) {
   ensureSelfHostedExcalidrawAssets();
   const t = useMessages("wiki");
@@ -80,20 +104,25 @@ export default function WhiteboardView({
   const [localError, setLocalError] = useState<string | null>(null);
   const [prevRaw, setPrevRaw] = useState(raw);
   const baselineSig = useRef<string>("");
+  const lastSentSig = useRef<string>("");
+  const applyingRemoteRef = useRef(false);
 
+  // Reset dirty flag when a new persisted snapshot arrives, UNLESS there is an active 409 conflict
+  // (in which case the user's pending edits MUST stay preserved on screen until explicitly resolved).
   if (prevRaw !== raw) {
     setPrevRaw(raw);
-    setDirty(false);
-    setLocalError(null);
+    if (conflictVersion === null) {
+      setDirty(false);
+      setLocalError(null);
+    }
   }
 
   const initialData = useMemo<ExcalidrawInitialDataState | null>(() => {
     if (!parsed.ok) return null;
     const { elements, appState, files } = parsed.document;
-    baselineSig.current = JSON.stringify({
-      elements: elements.map((el) => [el.id, el.version ?? 0, el.versionNonce ?? 0, el.isDeleted ?? false]),
-      files: Object.keys(files).sort(),
-    });
+    const sig = sceneSignature(elements, files);
+    baselineSig.current = sig;
+    lastSentSig.current = sig;
     return {
       elements: elements as unknown as ExcalidrawInitialDataState["elements"],
       appState: {
@@ -109,68 +138,155 @@ export default function WhiteboardView({
     };
   }, [parsed, theme]);
 
+  const applyRemoteScene = useCallback((sceneJson: string, markSaved: boolean) => {
+    const incoming = parseExcalidraw(sceneJson);
+    if (!incoming.ok) return;
+    const sig = sceneSignature(incoming.document.elements, incoming.document.files);
+    if (sig === lastSentSig.current) {
+      if (markSaved) {
+        baselineSig.current = sig;
+        setDirty(false);
+      }
+      return;
+    }
+    const api = apiRef.current;
+    if (!api) return;
+    applyingRemoteRef.current = true;
+    try {
+      if (typeof api.addFiles === "function") {
+        const fileList = Object.values(incoming.document.files);
+        if (fileList.length > 0) {
+          api.addFiles(fileList as unknown as Parameters<ExcalidrawImperativeAPI["addFiles"]>[0]);
+        }
+      }
+      if (typeof api.updateScene === "function") {
+        api.updateScene({
+          elements: incoming.document.elements as unknown as Parameters<
+            ExcalidrawImperativeAPI["updateScene"]
+          >[0]["elements"],
+        });
+      }
+      lastSentSig.current = sig;
+      if (markSaved) {
+        baselineSig.current = sig;
+        setDirty(false);
+      } else {
+        setDirty(sig !== baselineSig.current);
+      }
+    } finally {
+      applyingRemoteRef.current = false;
+    }
+  }, []);
+
+  const collab = useWhiteboardCollab({
+    workspaceId,
+    fileId,
+    enabled: editable && parsed.ok && Boolean(workspaceId) && Boolean(fileId),
+    onRemoteScene: (sceneJson) => {
+      if (conflictVersion !== null) return;
+      applyRemoteScene(sceneJson, false);
+    },
+    onRemoteSaved: (_version, sceneJson) => {
+      if (conflictVersion !== null) return;
+      if (sceneJson) applyRemoteScene(sceneJson, true);
+    },
+  });
+
   const handleChange = useCallback(
     (
       elements: readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
-      _appState: unknown,
+      appState: unknown,
       files: Record<string, unknown>,
     ) => {
-      if (!editable) return;
-      const sig = JSON.stringify({
-        elements: elements.map((el) => [el.id, el.version ?? 0, el.versionNonce ?? 0, el.isDeleted ?? false]),
-        files: Object.keys(files).sort(),
-      });
-      if (sig !== baselineSig.current) setDirty(true);
+      if (!editable || applyingRemoteRef.current) return;
+      const sig = sceneSignature(elements, files);
+      const changed = sig !== baselineSig.current;
+      setDirty((prev) => (prev === changed ? prev : changed));
+      if (collab.connected && sig !== lastSentSig.current) {
+        const serialized = serializeExcalidraw({
+          elements,
+          appState: (appState ?? {}) as Record<string, unknown>,
+          files,
+        });
+        if (serialized.ok) {
+          lastSentSig.current = sig;
+          collab.sendScene(serialized.json);
+        }
+      }
     },
-    [editable],
+    [collab, editable],
   );
 
-  const handleSave = useCallback(async () => {
-    if (!editable || !onSave) return;
-    setLocalError(null);
-    const api = apiRef.current;
-    const elements = api ? api.getSceneElements() : parsed.ok ? parsed.document.elements : [];
-    const appState = api ? (api.getAppState() as unknown as Record<string, unknown>) : {};
-    const files = api ? (api.getFiles() as unknown as Record<string, unknown>) : {};
-    const serialized = serializeExcalidraw({
-      elements,
-      appState: {
-        viewBackgroundColor: appState.viewBackgroundColor,
-        gridSize: appState.gridSize,
-        gridStep: appState.gridStep,
-        gridModeEnabled: appState.gridModeEnabled,
-        theme,
-      },
-      files,
-    });
-    if (!serialized.ok) {
-      setLocalError(
-        serialized.error === "too_large" ? t("whiteboard.tooLarge") : t("whiteboard.invalid.body"),
+  const handleSave = useCallback(
+    async (explicitParentVersion?: number) => {
+      if (!onSave || !apiRef.current) return;
+      setLocalError(null);
+      const elements = apiRef.current.getSceneElements();
+      const appState = apiRef.current.getAppState() as Record<string, unknown>;
+      const files = apiRef.current.getFiles() as Record<string, unknown>;
+      const serialized = serializeExcalidraw({ elements, appState, files });
+      if (!serialized.ok) {
+        setLocalError(
+          serialized.error === "too_large" ? t("whiteboard.tooLarge") : t("whiteboard.invalid.body"),
+        );
+        return;
+      }
+      const parentVersion = explicitParentVersion ?? conflictVersion ?? collab.liveVersion ?? fileVersion;
+      try {
+        await onSave(serialized.json, parentVersion);
+      } catch {
+        // Conflict or save error is surfaced by the caller; keep pending edits intact on screen.
+        return;
+      }
+      const sig = sceneSignature(
+        elements as readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
+        files,
       );
-      return;
+      baselineSig.current = sig;
+      lastSentSig.current = sig;
+      setDirty(false);
+    },
+    [collab.liveVersion, conflictVersion, fileVersion, onSave, t],
+  );
+
+  const handleReload = useCallback(async () => {
+    setLocalError(null);
+    await onReloadLatest?.();
+    const fresh = parseExcalidraw(raw);
+    if (fresh.ok && apiRef.current && typeof apiRef.current.updateScene === "function") {
+      applyingRemoteRef.current = true;
+      try {
+        apiRef.current.updateScene({
+          elements: fresh.document.elements as unknown as Parameters<
+            ExcalidrawImperativeAPI["updateScene"]
+          >[0]["elements"],
+        });
+      } finally {
+        applyingRemoteRef.current = false;
+      }
     }
-    await onSave(serialized.json);
     setDirty(false);
-  }, [editable, onSave, parsed, t, theme]);
+  }, [onReloadLatest, raw]);
 
   if (!parsed.ok || initialData === null) {
     return (
       <div className="wiki-whiteboard__invalid">
         <Callout tone="warning" title={t("whiteboard.invalid.title")}>
-          {parsed.ok === false && parsed.error === "too_large"
+          {!parsed.ok && parsed.error === "too_large"
             ? t("whiteboard.tooLarge")
             : t("whiteboard.invalid.body")}
         </Callout>
         <details className="wiki-whiteboard__raw">
           <summary>{t("whiteboard.rawToggle")}</summary>
-          <pre className="files__text">{raw.slice(0, 8192)}</pre>
+          <pre className="files__text">{raw.slice(0, 64_000)}</pre>
         </details>
       </div>
     );
   }
 
-  const label = title !== "" ? `${t("whiteboard.label")}: ${title}` : t("whiteboard.label");
-  const errorMessage = localError ?? saveError;
+  const label = `${t("whiteboard.label")}: ${title}`;
+  const error = localError ?? saveError;
+  const langCode = locale === "pt-BR" ? "pt-BR" : "en";
 
   return (
     <section className="wiki-whiteboard" data-theme={theme} aria-label={label}>
@@ -178,49 +294,86 @@ export default function WhiteboardView({
         <Chip>
           {editable ? (dirty ? t("whiteboard.unsaved") : t("whiteboard.saved")) : t("whiteboard.readOnly")}
         </Chip>
+        {collab.connected && (
+          <Chip icon={<Icon icon={Users} size="sm" />}>
+            {collab.peers.length > 0
+              ? t("whiteboard.peers", { count: collab.peers.length })
+              : t("whiteboard.live")}
+          </Chip>
+        )}
         {editable && onSave !== undefined && (
           <Button
             size="sm"
             variant="primary"
             icon={<Icon icon={Save} />}
             loading={saving}
-            disabled={!dirty && !saving}
+            disabled={!dirty && conflictVersion === null}
             onClick={() => void handleSave()}
           >
             {t("whiteboard.save")}
           </Button>
         )}
       </div>
-      {errorMessage !== null && (
-        <Callout tone="danger" role="alert">
-          {errorMessage}
+      {conflictVersion !== null && editable && onSave !== undefined && (
+        <Callout
+          tone="warning"
+          role="alert"
+          title={t("whiteboard.conflict.title")}
+          actions={
+            <>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={saving}
+                onClick={() => void handleSave(conflictVersion)}
+              >
+                {t("whiteboard.saveOver", { version: conflictVersion })}
+              </Button>
+              {onReloadLatest !== undefined && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<Icon icon={RefreshCw} />}
+                  onClick={() => void handleReload()}
+                >
+                  {t("whiteboard.reloadLatest")}
+                </Button>
+              )}
+            </>
+          }
+        >
+          {t("whiteboard.conflict.body", { version: conflictVersion })}
         </Callout>
       )}
-      <div className="wiki-whiteboard__stage">
+      {error !== null && conflictVersion === null && (
+        <Callout tone="danger" role="alert">
+          {error}
+        </Callout>
+      )}
+      <div className="wiki-whiteboard__canvas">
         <Excalidraw
           excalidrawAPI={(api) => {
             apiRef.current = api;
           }}
           initialData={initialData}
           theme={theme}
-          langCode={locale === "pt-BR" ? "pt-BR" : "en"}
+          langCode={langCode}
           viewModeEnabled={!editable}
           aiEnabled={false}
           validateEmbeddable={false}
-          handleKeyboardGlobally={false}
-          UIOptions={{
-            canvasActions: {
-              saveToActiveFile: false,
-              loadScene: false,
-              toggleTheme: false,
-              export: { saveFileToDisk: true },
-            },
+          onLinkOpen={(element, event) => {
+            const safe = typeof element.link === "string" ? sanitizeWhiteboardUrl(element.link) : null;
+            if (!safe) {
+              event.preventDefault();
+            }
           }}
           onChange={handleChange}
-          onLinkOpen={(element, event) => {
-            event.preventDefault();
-            const safe = typeof element.link === "string" ? sanitizeWhiteboardUrl(element.link) : null;
-            if (safe !== null) window.open(safe, "_blank", "noopener,noreferrer");
+          UIOptions={{
+            canvasActions: {
+              loadScene: false,
+              saveToActiveFile: false,
+              toggleTheme: false,
+            },
           }}
         />
       </div>

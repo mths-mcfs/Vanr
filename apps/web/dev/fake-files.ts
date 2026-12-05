@@ -602,6 +602,18 @@ export class FakeFiles {
         const entry = raw.get("file");
         if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
         const latest = file.versions.at(-1);
+        const rawParent = raw.get("parentVersion") ?? raw.get("expectedVersion");
+        if (typeof rawParent === "string" && rawParent.trim() !== "") {
+          const expected = Number(rawParent);
+          if (!Number.isInteger(expected) || expected < 1) {
+            return fail(400, "invalid_request", "parentVersion must be a positive integer");
+          }
+          if (expected !== (latest?.version ?? 0)) {
+            return fail(409, "file.version_conflict", "Someone saved a newer version", {
+              currentVersion: latest?.version ?? 1,
+            });
+          }
+        }
         const fileName =
           "name" in entry && typeof entry.name === "string" && entry.name
             ? entry.name

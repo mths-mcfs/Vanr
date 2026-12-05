@@ -5,17 +5,21 @@
 // - Manual trigger ONLY (no background polling, no auto-push on page edit).
 // - ACL-bound: ONLY exports workspace-wide pages (`access IS NULL`). Private and channel-restricted
 //   pages are never exported, and incoming pulls never overwrite or expose restricted pages.
+//   Page ACL and version are rechecked at the point of each DB and Git effect, and persisted
+//   conflict previews are filtered against live page read ACLs on every GET.
 // - Encrypted credential storage with ZERO DB migrations: reuses `connections` (`connector = "wiki_git"`)
-//   with AES-256-GCM sealing (`createSealer(authSecret, "wiki-git")`). Raw PATs/tokens are never returned
-//   in API responses, error messages, or logs.
+//   with AES-256-GCM sealing (`createSealer(authSecret, "wiki-git")`) bound to the remote URL.
+//   Raw PATs/tokens are never returned in API responses, conflict previews, error messages, or logs.
 // - SSRF-guarded custom `isomorphic-git` `HttpClient` routed strictly through `guardedFetch`
 //   (`integrations/net.ts` + `packages/engine/src/net-address.ts`), blocking private/loopback/link-local/
-//   CGNAT/ULA/metadata IPs, plaintext HTTP, DNS rebinding, and redirects to blocked targets.
-//   Production defaults NEVER weaken; tests inject an explicit transport/policy only via DI overrides.
-// - Strict bounds & 3-way conflict safety: virtual in-memory bounded FS (no host FS escapes or symlinks),
-//   per-workspace atomic sync lock, explicit conflict reporting preserving both local and remote versions.
+//   CGNAT/ULA/metadata IPs, plaintext HTTP, query strings, userinfo credentials, DNS rebinding, and
+//   redirects to blocked targets. Production defaults NEVER weaken.
+// - Whole-operation deadline, ownership-fenced atomic lease, and config-version fenced finalization.
+// - Pre-decode Git packfile object/size/bomb bounding + bounded in-memory FS + explicit 3-way conflict
+//   preservation (including first-pull collisions, missing tracked branches, unsupported paths, and
+//   frontmatter/property validation errors).
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   ActorRef,
   WikiGitConfig,
@@ -33,7 +37,7 @@ import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/engine/wik
 import { bodyTags } from "@vanr/engine/wiki/links";
 import { merge3 } from "@vanr/engine/wiki/merge";
 import { frontmatterToProps, propsToFrontmatter } from "@vanr/engine/wiki/props-vault";
-import { and, eq, isNull, lt, or } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, or } from "drizzle-orm";
 import { deflateSync, inflateSync } from "fflate";
 import git, {
   type GitHttpRequest,
@@ -61,6 +65,8 @@ import {
   trashPage,
   type WikiRow,
 } from "./wiki";
+import { readablePagesSql, type WikiViewer } from "./wiki-access";
+import { inspectAndBoundPackPayload, type PackBoundLimits } from "./wiki-git-pack";
 import { checkLinks } from "./wiki-links";
 
 const { connections, knowledgePages } = schema;
@@ -69,6 +75,7 @@ const { connections, knowledgePages } = schema;
 export const WIKI_GIT_CONNECTOR = "wiki_git" as const;
 
 const rowIdFor = (workspaceId: string) => `wiki_git:${workspaceId}`;
+const configLabelFor = (version: number) => `Wiki Git Sync v${version}`;
 
 /** Hard resource and safety limits for Wiki Git Sync. */
 export const WIKI_GIT_LIMITS = {
@@ -76,6 +83,12 @@ export const WIKI_GIT_LIMITS = {
   maxRepoBytes: 20 * 1024 * 1024,
   /** Maximum bytes for a single markdown blob (1 MiB). */
   maxBlobBytes: 1 * 1024 * 1024,
+  /** Maximum bytes for a single non-blob Git object (commit/tree/delta) (2 MiB). */
+  maxObjectBytes: 2 * 1024 * 1024,
+  /** Maximum aggregate decoded bytes across pack inflation and markdown tree decoding (16 MiB). */
+  maxDecodedBytes: 16 * 1024 * 1024,
+  /** Maximum Git objects allowed inside a fetched packfile before inflating. */
+  maxObjects: 5_000,
   /** Maximum markdown files synced per workspace repository. */
   maxFiles: 500,
   /** Maximum canonical relative path length in characters. */
@@ -86,13 +99,16 @@ export const WIKI_GIT_LIMITS = {
   maxConflictContentChars: 100_000,
   /** Maximum conflicts persisted in lastSync summary. */
   maxConflicts: 100,
-  /** End-to-end sync timeout & lease expiry (60 s). */
+  /** Whole-operation sync deadline & lease TTL (60 s). */
   timeoutMs: 60_000,
 } as const;
 
 export type WikiGitLimits = {
   maxRepoBytes: number;
   maxBlobBytes: number;
+  maxObjectBytes: number;
+  maxDecodedBytes: number;
+  maxObjects: number;
   maxFiles: number;
   maxPathLength: number;
   maxDepth: number;
@@ -115,6 +131,11 @@ export interface WikiGitTestOverrides {
   httpClient?: HttpClient;
   netPolicy?: NetPolicy;
   limits?: Partial<WikiGitLimits>;
+  /** Optional test hooks to inject deterministic mid-sync concurrency races. */
+  onAfterFetch?: () => Promise<void>;
+  onBeforeTrash?: () => Promise<void>;
+  onBeforePush?: () => Promise<void>;
+  onBeforeFinalize?: () => Promise<void>;
 }
 
 interface ManifestEntry {
@@ -131,6 +152,8 @@ interface ManifestEntry {
 
 interface StoredWikiGitSecret {
   v: 1;
+  configVersion: number;
+  sealedRemoteUrl: string;
   token: string | null;
   username: string | null;
   branch: string;
@@ -139,11 +162,21 @@ interface StoredWikiGitSecret {
   lastSyncAt: string | null;
   lastError: string | null;
   lastSync: WikiGitSyncSummary | null;
+  /** Internal map from conflict path -> pageId so GET can recheck live read ACLs before returning previews. */
+  conflictPageIds: Record<string, string>;
   manifest: Record<string, ManifestEntry>;
 }
 
 const storedConflictSchema = z.object({
-  kind: z.enum(["content", "delete_modify", "restricted_collision"]),
+  detail: z.string().nullable().optional(),
+  kind: z.enum([
+    "branch_missing",
+    "content",
+    "delete_modify",
+    "frontmatter_error",
+    "path_unsupported",
+    "restricted_collision",
+  ]),
   localContent: z.string().nullable(),
   path: z.string(),
   remoteContent: z.string().nullable(),
@@ -165,6 +198,8 @@ const storedSummarySchema = z.object({
 
 const storedSecretSchema = z.object({
   v: z.literal(1),
+  configVersion: z.number().int().min(1).optional(),
+  sealedRemoteUrl: z.string().optional(),
   token: z.string().nullable(),
   username: z.string().nullable(),
   branch: z.string(),
@@ -173,6 +208,7 @@ const storedSecretSchema = z.object({
   lastSyncAt: z.string().nullable(),
   lastError: z.string().nullable(),
   lastSync: storedSummarySchema.nullable(),
+  conflictPageIds: z.record(z.string(), z.string()).optional(),
   manifest: z.record(
     z.string(),
     z.object({
@@ -216,6 +252,14 @@ function tokenPreviewOf(token: string | null): string | null {
   return token.length >= 8 ? `…${token.slice(-4)}` : "••••";
 }
 
+function secretsOf(secret: Pick<StoredWikiGitSecret, "token" | "username">): string[] {
+  return [
+    secret.token,
+    secret.token && secret.username ? `${secret.username}:${secret.token}` : null,
+    secret.token ? `x-access-token:${secret.token}` : null,
+  ].filter((s): s is string => !!s);
+}
+
 /** Strips URL-embedded `user:pass@` and Authorization tokens, then redacts all secret encodings. */
 export function redactGitText(raw: unknown, secrets: ReadonlyArray<string | null | undefined>): string {
   const msg = raw instanceof Error ? raw.message : String(raw);
@@ -223,6 +267,23 @@ export function redactGitText(raw: unknown, secrets: ReadonlyArray<string | null
     .replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[redacted]@")
     .replace(/\b(Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]");
   return outsideText(scrubbed, secrets);
+}
+
+function redactConflict(
+  conflict: WikiGitConflict,
+  secrets: ReadonlyArray<string | null | undefined>,
+  maxChars: number,
+): WikiGitConflict {
+  const redactOpt = (value: string | null | undefined): string | null =>
+    value === null || value === undefined ? null : capConflictText(redactGitText(value, secrets), maxChars);
+  return {
+    ...conflict,
+    path: redactGitText(conflict.path, secrets),
+    title: redactGitText(conflict.title, secrets),
+    localContent: redactOpt(conflict.localContent),
+    remoteContent: redactOpt(conflict.remoteContent),
+    ...(conflict.detail !== undefined ? { detail: redactOpt(conflict.detail) } : {}),
+  };
 }
 
 /** Strictly validates a git branch name (rejecting `..`, control chars, `.lock`, etc.). */
@@ -262,7 +323,7 @@ export function validateCanonicalGitPath(
   if (parts.length === 0 || parts.length > limits.maxDepth) return null;
   for (const part of parts) {
     if (!part || part === "." || part === "..") return null;
-    if (part.startsWith(".")) return null; // Rejects .git, .github, hidden files/folders
+    if (part.startsWith(".")) return null;
     if (part.toLowerCase() === ".git") return null;
   }
   return parts.join("/");
@@ -284,7 +345,7 @@ export function validateGitBaseDir(raw: string | undefined): string {
 
 /**
  * Validates a Git remote URL strictly through Vanr's SSRF guard (`checkServerUrl`).
- * Production always enforces HTTPS + public IPs + no embedded `user:pass@` credentials.
+ * Production always enforces HTTPS + public IPs + no embedded `user:pass@` credentials + no query strings.
  */
 export async function validateGitRemoteUrl(
   raw: string,
@@ -301,7 +362,13 @@ export async function validateGitRemoteUrl(
     }
   }
   const url = await checkServerUrl(trimmed, policy.allowPrivate, policy.resolve, policy.allowPlaintext);
-  // Strip trailing hash/search noise while keeping clean HTTPS path.
+  if (url.username || url.password) {
+    throw new HttpError(400, "invalid_url", "Git remote URL cannot contain embedded credentials");
+  }
+  if (url.search && url.search !== "?") {
+    throw new HttpError(400, "invalid_url", "Git remote URL cannot contain query parameters");
+  }
+  url.search = "";
   url.hash = "";
   return url.toString();
 }
@@ -311,11 +378,16 @@ export async function validateGitRemoteUrl(
 async function collectRequestBody(
   body: AsyncIterableIterator<Uint8Array> | undefined,
   maxBytes: number,
+  deadlineMs: number,
+  now: () => Date,
 ): Promise<Uint8Array | undefined> {
   if (!body) return undefined;
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of body) {
+    if (now().getTime() >= deadlineMs) {
+      throw new HttpError(504, "wiki.git.timeout", "Git remote timed out");
+    }
     const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
     total += bytes.byteLength;
     if (total > maxBytes) {
@@ -339,6 +411,8 @@ async function readBoundedResponse(
   res: Response,
   counter: { bytes: number },
   maxBytes: number,
+  deadlineMs: number,
+  now: () => Date,
 ): Promise<Uint8Array> {
   const declared = Number(res.headers.get("content-length") ?? 0);
   if (Number.isFinite(declared) && declared > 0 && counter.bytes + declared > maxBytes) {
@@ -351,6 +425,10 @@ async function readBoundedResponse(
   let size = 0;
   try {
     for (;;) {
+      if (now().getTime() >= deadlineMs) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(504, "wiki.git.timeout", "Git remote timed out");
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
@@ -383,29 +461,47 @@ async function* singleChunk(bytes: Uint8Array): AsyncIterableIterator<Uint8Array
 /**
  * Builds an `isomorphic-git` `HttpClient` strictly routed through `guardedFetch` (SSRF, DNS rebinding,
  * redirect validation, cross-origin credential stripping), enforcing cumulative transfer caps,
- * operation timeouts, and credential redaction on all errors.
+ * a single whole-operation deadline, pre-decode packfile bounds, and credential redaction on all errors.
  */
 export function createGuardedGitHttpClient(opts: {
   fetchFn: typeof fetch;
   policy?: NetPolicy;
   maxBytes?: number;
   timeoutMs?: number;
+  deadlineMs?: number;
+  signal?: AbortSignal;
+  now?: () => Date;
+  packLimits?: PackBoundLimits;
   secrets?: readonly string[];
 }): HttpClient {
   const policy = opts.policy ?? DEFAULT_GIT_NET_POLICY;
   const maxBytes = opts.maxBytes ?? WIKI_GIT_LIMITS.maxRepoBytes;
-  const timeoutMs = opts.timeoutMs ?? WIKI_GIT_LIMITS.timeoutMs;
+  const now = opts.now ?? (() => new Date());
+  const deadlineMs = opts.deadlineMs ?? now().getTime() + (opts.timeoutMs ?? WIKI_GIT_LIMITS.timeoutMs);
   const secrets = opts.secrets ?? [];
+  const packLimits: PackBoundLimits = opts.packLimits ?? {
+    maxObjects: WIKI_GIT_LIMITS.maxObjects,
+    maxBlobBytes: WIKI_GIT_LIMITS.maxBlobBytes,
+    maxObjectBytes: WIKI_GIT_LIMITS.maxObjectBytes,
+    maxDecodedBytes: WIKI_GIT_LIMITS.maxDecodedBytes,
+  };
   const safeFetch = guardedFetch(opts.fetchFn, policy.allowPrivate, policy.resolve, policy.allowPlaintext);
   const downloaded = { bytes: 0 };
 
   return {
     async request(req: GitHttpRequest): Promise<GitHttpResponse> {
+      const remainingMs = deadlineMs - now().getTime();
+      if (remainingMs <= 0 || opts.signal?.aborted) {
+        throw new HttpError(504, "wiki.git.timeout", "Git remote timed out");
+      }
       // Pre-validate URL before even buffering body.
       parseServerUrl(req.url, policy.allowPrivate, policy.allowPlaintext);
-      const bodyBytes = await collectRequestBody(req.body, maxBytes);
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
-      const signal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
+      const bodyBytes = await collectRequestBody(req.body, maxBytes, deadlineMs, now);
+      const timeoutSignal = AbortSignal.timeout(Math.max(1, remainingMs));
+      const signals: AbortSignal[] = [timeoutSignal];
+      if (opts.signal) signals.push(opts.signal);
+      if (req.signal) signals.push(req.signal);
+      const signal = signals.length === 1 ? timeoutSignal : AbortSignal.any(signals);
       const headers = new Headers(req.headers);
       // Do not forward arbitrary host overrides; guardedFetch pins Host from the validated URL.
       headers.delete("host");
@@ -421,12 +517,25 @@ export function createGuardedGitHttpClient(opts: {
         if (err instanceof HttpError) {
           throw new HttpError(err.status, err.code, redactGitText(err, secrets));
         }
-        if (err instanceof DOMException && err.name === "TimeoutError") {
+        if (
+          (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) ||
+          opts.signal?.aborted ||
+          now().getTime() >= deadlineMs
+        ) {
           throw new HttpError(504, "wiki.git.timeout", "Git remote timed out");
         }
         throw new HttpError(502, "wiki.git.unreachable", redactGitText(err, secrets) || "Git remote failed");
       }
-      const data = await readBoundedResponse(res, downloaded, maxBytes);
+      const data = await readBoundedResponse(res, downloaded, maxBytes, deadlineMs, now);
+      // Inspect and bound packfiles BEFORE handing bytes to isomorphic-git for indexing/inflation.
+      const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        (ct.includes("git-upload-pack-result") || req.url.includes("git-upload-pack"))
+      ) {
+        await inspectAndBoundPackPayload(data, { ...packLimits, maxRepoBytes: maxBytes }, deadlineMs, now);
+      }
       const resHeaders: Record<string, string> = {};
       res.headers.forEach((value, key) => {
         resHeaders[key.toLowerCase()] = value;
@@ -451,172 +560,184 @@ function fsError(code: string, message: string): NodeJS.ErrnoException {
   return err;
 }
 
-function normVirtualPath(raw: string): string {
-  const replaced = raw.replace(/\\/g, "/");
-  const parts: string[] = [];
-  for (const part of replaced.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") parts.pop();
-    else parts.push(part);
-  }
-  return `/${parts.join("/")}`;
+interface StatLike {
+  type: "file" | "dir";
+  mode: number;
+  size: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  uid: number;
+  gid: number;
+  dev: number;
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
 }
 
-function parentDirOf(p: string): string {
-  const idx = p.lastIndexOf("/");
-  return idx <= 0 ? "/" : p.slice(0, idx);
+function makeStat(type: "file" | "dir", size: number, ino: number, mtimeMs: number): StatLike {
+  return {
+    type,
+    mode: type === "dir" ? 0o40755 : 0o100644,
+    size,
+    ino,
+    mtimeMs,
+    ctimeMs: mtimeMs,
+    uid: 1,
+    gid: 1,
+    dev: 1,
+    isFile: () => type === "file",
+    isDirectory: () => type === "dir",
+    isSymbolicLink: () => false,
+  };
 }
 
 /**
- * In-memory `PromiseFsClient` for `isomorphic-git`. Never touches host disk, forbids symlinks
- * unconditionally (`EPERM`), and enforces strict total byte and entry count caps.
+ * Bounded in-memory PromiseFsClient for isomorphic-git.
+ * Never touches the host filesystem, rejects path traversal and symlinks, and caps total stored bytes
+ * and file count so malicious remotes cannot exhaust memory or disk.
  */
 export function createMemoryGitFs(maxTotalBytes: number, maxEntries = 10_000) {
-  const files = new Map<string, Uint8Array>();
   const dirs = new Set<string>(["/"]);
+  const files = new Map<string, { data: Uint8Array; ino: number; mtimeMs: number }>();
   let totalBytes = 0;
+  let nextIno = 1;
 
-  const statObj = (isDir: boolean, size: number) => ({
-    type: isDir ? "dir" : "file",
-    mode: isDir ? 0o040755 : 0o100644,
-    size,
-    ino: 0,
-    mtimeMs: 0,
-    ctimeMs: 0,
-    uid: 0,
-    gid: 0,
-    dev: 0,
-    isFile: () => !isDir,
-    isDirectory: () => isDir,
-    isSymbolicLink: () => false,
-  });
-
-  const ensureDirRecursive = (p: string) => {
-    const parts = p.split("/").filter(Boolean);
-    let cur = "";
-    for (const seg of parts) {
-      cur += `/${seg}`;
-      if (files.has(cur)) throw fsError("EEXIST", `File exists at ${cur}`);
-      dirs.add(cur);
+  const norm = (raw: string): string => {
+    if (raw.includes("\0") || raw.includes("\\")) throw fsError("EINVAL", "Invalid path");
+    const parts = raw.split("/");
+    const stack: string[] = [];
+    for (const p of parts) {
+      if (!p || p === ".") continue;
+      if (p === "..") {
+        if (stack.length === 0) throw fsError("EACCES", "Path traversal denied");
+        stack.pop();
+      } else {
+        stack.push(p);
+      }
     }
+    return `/${stack.join("/")}`;
   };
 
+  const parentOf = (p: string): string => {
+    const idx = p.lastIndexOf("/");
+    return idx <= 0 ? "/" : p.slice(0, idx);
+  };
+
+  const ensureParentDir = (p: string) => {
+    const parent = parentOf(p);
+    if (!dirs.has(parent)) throw fsError("ENOENT", `No such directory: ${parent}`);
+  };
+
+  const toBytes = (data: Uint8Array | string): Uint8Array =>
+    typeof data === "string" ? enc.encode(data) : new Uint8Array(data);
+
   return {
+    totalBytes: () => totalBytes,
     promises: {
-      async readFile(filepath: string, options?: string | { encoding?: string }) {
-        const p = normVirtualPath(filepath);
-        const data = files.get(p);
-        if (data === undefined) {
-          if (dirs.has(p)) throw fsError("EISDIR", `Is a directory: ${p}`);
-          throw fsError("ENOENT", `No such file: ${p}`);
-        }
-        const encoding = typeof options === "string" ? options : options?.encoding;
+      async readFile(path: string, opts?: string | { encoding?: string }) {
+        const p = norm(path);
+        const entry = files.get(p);
+        if (!entry) throw fsError("ENOENT", `ENOENT: ${p}`);
+        const encoding = typeof opts === "string" ? opts : opts?.encoding;
         if (encoding === "utf8" || encoding === "utf-8") {
-          return Buffer.from(data).toString("utf8");
+          return Buffer.from(entry.data).toString("utf8");
         }
-        return Buffer.from(data);
+        return new Uint8Array(entry.data);
       },
-      async writeFile(filepath: string, data: string | Uint8Array, _options?: unknown) {
-        const p = normVirtualPath(filepath);
-        if (dirs.has(p)) throw fsError("EISDIR", `Is a directory: ${p}`);
-        const parent = parentDirOf(p);
-        if (!dirs.has(parent)) throw fsError("ENOENT", `Parent directory missing: ${parent}`);
-        const bytes = typeof data === "string" ? enc.encode(data) : new Uint8Array(data);
+      async writeFile(path: string, data: Uint8Array | string) {
+        const p = norm(path);
+        ensureParentDir(p);
+        if (dirs.has(p)) throw fsError("EISDIR", `EISDIR: ${p}`);
+        const bytes = toBytes(data);
         const prev = files.get(p);
-        const nextTotal = totalBytes - (prev?.byteLength ?? 0) + bytes.byteLength;
+        const prevSize = prev?.data.byteLength ?? 0;
+        const nextTotal = totalBytes - prevSize + bytes.byteLength;
         if (nextTotal > maxTotalBytes) {
-          throw new HttpError(413, "wiki.git.too_large", "Repository exceeds size limit", {
+          throw new HttpError(413, "wiki.git.too_large", "Repository exceeds memory cap", {
             maxBytes: maxTotalBytes,
           });
         }
         if (!prev && files.size + dirs.size >= maxEntries) {
-          throw new HttpError(413, "wiki.git.too_many_files", "Repository exceeds file limit", {
-            max: maxEntries,
+          throw new HttpError(413, "wiki.git.too_many_files", "Repository exceeds entry cap", {
+            maxEntries,
           });
         }
-        files.set(p, bytes);
         totalBytes = nextTotal;
+        files.set(p, { data: bytes, ino: prev?.ino ?? ++nextIno, mtimeMs: Date.now() });
       },
-      async unlink(filepath: string) {
-        const p = normVirtualPath(filepath);
+      async unlink(path: string) {
+        const p = norm(path);
         const prev = files.get(p);
-        if (prev === undefined) throw fsError("ENOENT", `No such file: ${p}`);
+        if (!prev) throw fsError("ENOENT", `ENOENT: ${p}`);
+        totalBytes -= prev.data.byteLength;
         files.delete(p);
-        totalBytes -= prev.byteLength;
       },
-      async readdir(filepath: string) {
-        const p = normVirtualPath(filepath);
-        if (files.has(p)) throw fsError("ENOTDIR", `Not a directory: ${p}`);
-        if (!dirs.has(p)) throw fsError("ENOENT", `No such directory: ${p}`);
+      async readdir(path: string) {
+        const p = norm(path);
+        if (!dirs.has(p)) throw fsError("ENOENT", `ENOENT: ${p}`);
         const prefix = p === "/" ? "/" : `${p}/`;
-        const children = new Set<string>();
-        for (const key of files.keys()) {
-          if (!key.startsWith(prefix)) continue;
-          const rest = key.slice(prefix.length);
-          const slash = rest.indexOf("/");
-          children.add(slash < 0 ? rest : rest.slice(0, slash));
+        const names = new Set<string>();
+        for (const d of dirs) {
+          if (d !== p && d.startsWith(prefix)) {
+            const rest = d.slice(prefix.length);
+            if (!rest.includes("/")) names.add(rest);
+          }
         }
-        for (const key of dirs) {
-          if (key === p || !key.startsWith(prefix)) continue;
-          const rest = key.slice(prefix.length);
-          const slash = rest.indexOf("/");
-          children.add(slash < 0 ? rest : rest.slice(0, slash));
+        for (const f of files.keys()) {
+          if (f.startsWith(prefix)) {
+            const rest = f.slice(prefix.length);
+            if (!rest.includes("/")) names.add(rest);
+          }
         }
-        return [...children].sort();
+        return [...names].sort();
       },
-      async mkdir(filepath: string, options?: { recursive?: boolean } | number) {
-        const p = normVirtualPath(filepath);
-        const recursive = typeof options === "object" && options?.recursive === true;
-        if (files.has(p)) throw fsError("EEXIST", `File exists: ${p}`);
+      async mkdir(path: string, opts?: { recursive?: boolean }) {
+        const p = norm(path);
+        if (files.has(p)) throw fsError("EEXIST", `EEXIST: ${p}`);
         if (dirs.has(p)) {
-          if (recursive) return;
-          throw fsError("EEXIST", `Directory exists: ${p}`);
+          if (opts?.recursive) return;
+          throw fsError("EEXIST", `EEXIST: ${p}`);
         }
-        if (recursive) {
-          ensureDirRecursive(p);
+        if (opts?.recursive) {
+          const parts = p.split("/").filter(Boolean);
+          let cur = "";
+          for (const part of parts) {
+            cur += `/${part}`;
+            if (files.has(cur)) throw fsError("EEXIST", `EEXIST: ${cur}`);
+            dirs.add(cur);
+          }
           return;
         }
-        const parent = parentDirOf(p);
-        if (!dirs.has(parent)) throw fsError("ENOENT", `Parent missing: ${parent}`);
-        if (files.size + dirs.size >= maxEntries) {
-          throw new HttpError(413, "wiki.git.too_many_files", "Repository exceeds file limit", {
-            max: maxEntries,
-          });
-        }
+        ensureParentDir(p);
         dirs.add(p);
       },
-      async rmdir(filepath: string) {
-        const p = normVirtualPath(filepath);
-        if (!dirs.has(p)) throw fsError("ENOENT", `No such directory: ${p}`);
-        if (p === "/") throw fsError("EPERM", "Cannot remove root");
+      async rmdir(path: string) {
+        const p = norm(path);
+        if (!dirs.has(p) || p === "/") throw fsError("ENOENT", `ENOENT: ${p}`);
         const prefix = `${p}/`;
-        for (const k of files.keys()) if (k.startsWith(prefix)) throw fsError("ENOTEMPTY", "Not empty");
-        for (const k of dirs) if (k.startsWith(prefix)) throw fsError("ENOTEMPTY", "Not empty");
+        for (const d of dirs) if (d.startsWith(prefix)) throw fsError("ENOTEMPTY", `ENOTEMPTY: ${p}`);
+        for (const f of files.keys()) if (f.startsWith(prefix)) throw fsError("ENOTEMPTY", `ENOTEMPTY: ${p}`);
         dirs.delete(p);
       },
-      async stat(filepath: string) {
-        const p = normVirtualPath(filepath);
+      async stat(path: string) {
+        const p = norm(path);
         const f = files.get(p);
-        if (f !== undefined) return statObj(false, f.byteLength);
-        if (dirs.has(p)) return statObj(true, 0);
-        throw fsError("ENOENT", `No such path: ${p}`);
+        if (f) return makeStat("file", f.data.byteLength, f.ino, f.mtimeMs);
+        if (dirs.has(p)) return makeStat("dir", 0, 1, Date.now());
+        throw fsError("ENOENT", `ENOENT: ${p}`);
       },
-      async lstat(filepath: string) {
-        const p = normVirtualPath(filepath);
-        const f = files.get(p);
-        if (f !== undefined) return statObj(false, f.byteLength);
-        if (dirs.has(p)) return statObj(true, 0);
-        throw fsError("ENOENT", `No such path: ${p}`);
+      async lstat(path: string) {
+        return this.stat(path);
       },
-      async readlink(_filepath: string) {
-        throw fsError("EINVAL", "Symlinks are not permitted");
+      async readlink(path: string) {
+        throw fsError("EINVAL", `Symlinks are not supported: ${path}`);
       },
-      async symlink(_target: string, _filepath: string) {
-        throw fsError("EPERM", "Symlinks are not permitted");
+      async symlink(_target: string, _path: string) {
+        throw fsError("EPERM", "Symlinks are forbidden in Wiki Git sync");
       },
-      async chmod(filepath: string, _mode: number) {
-        const p = normVirtualPath(filepath);
-        if (!files.has(p) && !dirs.has(p)) throw fsError("ENOENT", `No such path: ${p}`);
+      async chmod() {
+        // No-op in virtual FS.
       },
     },
   };
@@ -640,8 +761,22 @@ function emptyConfig(): WikiGitConfig {
   };
 }
 
-function toPublicConfig(remoteUrl: string | null, secret: StoredWikiGitSecret | null): WikiGitConfig {
+function toPublicConfig(
+  remoteUrl: string | null,
+  secret: StoredWikiGitSecret | null,
+  summaryOverride?: WikiGitSyncSummary | null,
+): WikiGitConfig {
   if (!remoteUrl || !secret) return emptyConfig();
+  const secrets = secretsOf(secret);
+  const rawSummary = summaryOverride !== undefined ? summaryOverride : secret.lastSync;
+  const safeSummary: WikiGitSyncSummary | null = rawSummary
+    ? {
+        ...rawSummary,
+        conflicts: rawSummary.conflicts.map((c) =>
+          redactConflict(c, secrets, WIKI_GIT_LIMITS.maxConflictContentChars),
+        ),
+      }
+    : null;
   return {
     configured: true,
     remoteUrl,
@@ -652,8 +787,8 @@ function toPublicConfig(remoteUrl: string | null, secret: StoredWikiGitSecret | 
     tokenPreview: tokenPreviewOf(secret.token),
     lastSyncAt: secret.lastSyncAt,
     lastCommitSha: secret.lastCommitSha,
-    lastError: secret.lastError,
-    lastSync: secret.lastSync,
+    lastError: secret.lastError ? redactGitText(secret.lastError, secrets) : null,
+    lastSync: safeSummary,
   };
 }
 
@@ -683,6 +818,9 @@ async function readStoredRow(
   if (!parsed.success) {
     throw new HttpError(500, "wiki.git.corrupt_config", "Stored Wiki Git configuration is invalid");
   }
+  // Bind sealed credentials to their remote URL: never reuse a token if the URL drifted.
+  const boundToken =
+    parsed.data.sealedRemoteUrl && parsed.data.sealedRemoteUrl !== row.serverUrl ? null : parsed.data.token;
   const normalizedManifest: Record<string, ManifestEntry> = {};
   for (const [k, v] of Object.entries(parsed.data.manifest)) {
     normalizedManifest[k] = {
@@ -694,7 +832,17 @@ async function readStoredRow(
       contentDeflated: v.contentDeflated,
     };
   }
-  return { row, secret: { ...parsed.data, manifest: normalizedManifest } };
+  return {
+    row,
+    secret: {
+      ...parsed.data,
+      configVersion: parsed.data.configVersion ?? 1,
+      sealedRemoteUrl: parsed.data.sealedRemoteUrl ?? row.serverUrl,
+      token: boundToken,
+      conflictPageIds: parsed.data.conflictPageIds ?? {},
+      manifest: normalizedManifest,
+    },
+  };
 }
 
 async function writeStoredRow(
@@ -707,6 +855,7 @@ async function writeStoredRow(
   const now = deps.now();
   const sealed = gitSealer(deps).seal(JSON.stringify(secret));
   const authKind = secret.token ? ("api_key" as const) : ("none" as const);
+  const label = configLabelFor(secret.configVersion);
   await deps.db
     .insert(connections)
     .values({
@@ -714,8 +863,8 @@ async function writeStoredRow(
       workspaceId,
       connector: WIKI_GIT_CONNECTOR,
       custom: false,
-      label: "Wiki Git Sync",
-      accountDisplayName: secret.branch,
+      label,
+      accountDisplayName: null,
       serverUrl: remoteUrl,
       authKind,
       secret: sealed,
@@ -728,8 +877,8 @@ async function writeStoredRow(
     .onConflictDoUpdate({
       target: connections.id,
       set: {
+        label,
         serverUrl: remoteUrl,
-        accountDisplayName: secret.branch,
         authKind,
         secret: sealed,
         status: "active",
@@ -747,10 +896,94 @@ async function requireAdminInDb(db: Db, workspaceId: string, userId: string): Pr
   }
 }
 
-export async function getWikiGitConfig(deps: AppDeps, workspaceId: string): Promise<WikiGitConfig> {
+/**
+ * Filters persisted conflict local previews against current page ACLs.
+ * Any page that became restricted, was trashed, or is not currently readable by `viewer` has its
+ * `localContent` and `slug` stripped before returning from GET.
+ */
+async function filterSummaryForViewer(
+  deps: AppDeps,
+  workspaceId: string,
+  secret: StoredWikiGitSecret,
+  viewer?: WikiViewer,
+): Promise<WikiGitSyncSummary | null> {
+  if (!secret.lastSync) return null;
+  if (secret.lastSync.conflicts.length === 0) return secret.lastSync;
+
+  const ids = new Set<string>();
+  const slugs = new Set<string>();
+  for (const c of secret.lastSync.conflicts) {
+    const mappedId = secret.conflictPageIds[c.path];
+    if (mappedId) ids.add(mappedId);
+    if (c.slug) slugs.add(c.slug);
+  }
+
+  const pageFilters = [];
+  if (ids.size > 0) pageFilters.push(inArray(knowledgePages.id, [...ids]));
+  if (slugs.size > 0) pageFilters.push(inArray(knowledgePages.slug, [...slugs]));
+
+  const liveRows =
+    pageFilters.length > 0
+      ? await deps.db
+          .select({
+            id: knowledgePages.id,
+            slug: knowledgePages.slug,
+            access: knowledgePages.access,
+          })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.workspaceId, workspaceId),
+              isNull(knowledgePages.deletedAt),
+              or(...pageFilters),
+              viewer ? readablePagesSql(viewer) : isNull(knowledgePages.access),
+            ),
+          )
+      : [];
+
+  const readableWorkspaceWideIds = new Set<string>();
+  const readableWorkspaceWideSlugs = new Set<string>();
+  for (const row of liveRows) {
+    if (row.access === null) {
+      readableWorkspaceWideIds.add(row.id);
+      readableWorkspaceWideSlugs.add(row.slug);
+    }
+  }
+
+  const sanitizedConflicts: WikiGitConflict[] = secret.lastSync.conflicts.map((conflict) => {
+    if (conflict.kind === "restricted_collision") {
+      return { ...conflict, slug: null, localContent: null, remoteContent: null };
+    }
+    if (conflict.localContent === null && conflict.slug === null) {
+      return conflict;
+    }
+    const mappedId = secret.conflictPageIds[conflict.path];
+    const allowed =
+      (mappedId !== undefined && readableWorkspaceWideIds.has(mappedId)) ||
+      (mappedId === undefined && conflict.slug !== null && readableWorkspaceWideSlugs.has(conflict.slug));
+    if (allowed) return conflict;
+    return {
+      ...conflict,
+      slug: null,
+      localContent: null,
+    };
+  });
+
+  return {
+    ...secret.lastSync,
+    conflicts: sanitizedConflicts,
+  };
+}
+
+export async function getWikiGitConfig(
+  deps: AppDeps,
+  workspaceId: string,
+  viewer?: WikiViewer,
+): Promise<WikiGitConfig> {
   const stored = await readStoredRow(deps, workspaceId);
   if (!stored) return emptyConfig();
-  return toPublicConfig(stored.row.serverUrl, stored.secret);
+  const safeSummary = await filterSummaryForViewer(deps, workspaceId, stored.secret, viewer);
+  return toPublicConfig(stored.row.serverUrl, stored.secret, safeSummary);
 }
 
 export async function saveWikiGitConfig(
@@ -775,13 +1008,25 @@ export async function saveWikiGitConfig(
 
   const existing = await readStoredRow(deps, me.workspaceId);
   const prev = existing?.secret;
-  const remoteChanged =
-    existing !== null &&
-    (existing.row.serverUrl !== remoteUrl || prev?.branch !== branch || prev?.baseDir !== baseDir);
+  const remoteUrlChanged = existing !== null && existing.row.serverUrl !== remoteUrl;
+  const remoteTargetChanged =
+    existing !== null && (remoteUrlChanged || prev?.branch !== branch || prev?.baseDir !== baseDir);
 
   let token: string | null;
   if (input.token === undefined) {
-    token = prev?.token ?? null;
+    if (remoteUrlChanged) {
+      // Never transfer an existing PAT to a different remote URL without explicit re-entry.
+      if (prev?.token) {
+        throw new HttpError(
+          400,
+          "wiki.git.credential_required",
+          "Provide a new token or clear the token when changing the remote URL",
+        );
+      }
+      token = null;
+    } else {
+      token = prev?.token ?? null;
+    }
   } else if (input.token === null || input.token.trim() === "") {
     token = null;
   } else {
@@ -792,15 +1037,18 @@ export async function saveWikiGitConfig(
 
   const nextSecret: StoredWikiGitSecret = {
     v: 1,
+    configVersion: (prev?.configVersion ?? 0) + 1,
+    sealedRemoteUrl: remoteUrl,
     token,
-    username: username === undefined ? (prev?.username ?? null) : username,
+    username: username === undefined ? (remoteUrlChanged ? null : (prev?.username ?? null)) : username,
     branch,
     baseDir,
-    lastCommitSha: remoteChanged ? null : (prev?.lastCommitSha ?? null),
-    lastSyncAt: remoteChanged ? null : (prev?.lastSyncAt ?? null),
-    lastError: remoteChanged ? null : (prev?.lastError ?? null),
-    lastSync: remoteChanged ? null : (prev?.lastSync ?? null),
-    manifest: remoteChanged ? {} : (prev?.manifest ?? {}),
+    lastCommitSha: remoteTargetChanged ? null : (prev?.lastCommitSha ?? null),
+    lastSyncAt: remoteTargetChanged ? null : (prev?.lastSyncAt ?? null),
+    lastError: remoteTargetChanged ? null : (prev?.lastError ?? null),
+    lastSync: remoteTargetChanged ? null : (prev?.lastSync ?? null),
+    conflictPageIds: remoteTargetChanged ? {} : (prev?.conflictPageIds ?? {}),
+    manifest: remoteTargetChanged ? {} : (prev?.manifest ?? {}),
   };
 
   await writeStoredRow(deps, me.workspaceId, me.userId, remoteUrl, nextSecret);
@@ -821,57 +1069,185 @@ export async function deleteWikiGitConfig(deps: AppDeps, me: WorkspaceMember): P
     );
 }
 
-// ---- Per-workspace atomic sync lock (in-memory + DB lease) ----
+// ---- Per-workspace ownership-fenced atomic sync lease & whole-operation deadline ----
 
-const activeWorkspaceSyncs = new Set<string>();
+interface SyncLease {
+  owner: string;
+  configLabel: string;
+  deadlineMs: number;
+  abort: AbortController;
+  timer: ReturnType<typeof setTimeout>;
+}
 
-async function acquireSyncLock(deps: AppDeps, workspaceId: string, timeoutMs: number): Promise<void> {
-  if (activeWorkspaceSyncs.has(workspaceId)) {
+const activeWorkspaceSyncs = new Map<string, { owner: string; deadlineMs: number }>();
+
+async function acquireSyncLock(
+  deps: AppDeps,
+  workspaceId: string,
+  configVersion: number,
+  timeoutMs: number,
+): Promise<SyncLease> {
+  const now = deps.now();
+  const nowMs = now.getTime();
+  const current = activeWorkspaceSyncs.get(workspaceId);
+  if (current && nowMs < current.deadlineMs) {
     throw new HttpError(409, "wiki.git.sync_in_progress", "A Wiki Git sync is already running");
   }
-  activeWorkspaceSyncs.add(workspaceId);
-  const now = deps.now();
-  const staleBefore = new Date(now.getTime() - timeoutMs);
+
+  const owner = `lease:${randomUUID()}`;
+  const configLabel = configLabelFor(configVersion);
+  const deadlineMs = nowMs + timeoutMs;
+  const expiresAt = new Date(deadlineMs);
+  activeWorkspaceSyncs.set(workspaceId, { owner, deadlineMs });
+
   try {
     const claimed = await deps.db
       .update(connections)
-      .set({ vettedAt: now })
+      .set({ vettedAt: expiresAt, accountDisplayName: owner })
       .where(
         and(
           eq(connections.id, rowIdFor(workspaceId)),
           eq(connections.workspaceId, workspaceId),
           eq(connections.connector, WIKI_GIT_CONNECTOR),
+          eq(connections.label, configLabel),
           isNull(connections.revokedAt),
-          or(isNull(connections.vettedAt), lt(connections.vettedAt, staleBefore)),
+          or(isNull(connections.vettedAt), lte(connections.vettedAt, now)),
         ),
       )
       .returning({ id: connections.id });
+
     if (claimed.length === 0) {
-      activeWorkspaceSyncs.delete(workspaceId);
+      if (activeWorkspaceSyncs.get(workspaceId)?.owner === owner) {
+        activeWorkspaceSyncs.delete(workspaceId);
+      }
+      // Distinguish deleted/changed config from an active sync lease.
+      const [row] = await deps.db
+        .select({ label: connections.label, vettedAt: connections.vettedAt })
+        .from(connections)
+        .where(
+          and(
+            eq(connections.id, rowIdFor(workspaceId)),
+            eq(connections.workspaceId, workspaceId),
+            eq(connections.connector, WIKI_GIT_CONNECTOR),
+            isNull(connections.revokedAt),
+          ),
+        );
+      if (!row) {
+        throw new HttpError(400, "wiki.git.not_configured", "Configure a Git repository before syncing");
+      }
+      if (row.label !== configLabel) {
+        throw new HttpError(
+          409,
+          "wiki.git.config_changed",
+          "Wiki Git configuration changed while starting sync",
+        );
+      }
       throw new HttpError(409, "wiki.git.sync_in_progress", "A Wiki Git sync is already running");
     }
   } catch (err) {
-    activeWorkspaceSyncs.delete(workspaceId);
+    if (activeWorkspaceSyncs.get(workspaceId)?.owner === owner) {
+      activeWorkspaceSyncs.delete(workspaceId);
+    }
     throw err;
+  }
+
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(new Error("wiki.git.timeout")), timeoutMs);
+  return { owner, configLabel, deadlineMs, abort, timer };
+}
+
+function assertNotExpired(deps: AppDeps, lease: SyncLease): void {
+  if (lease.abort.signal.aborted || deps.now().getTime() >= lease.deadlineMs) {
+    throw new HttpError(504, "wiki.git.timeout", "Git sync exceeded operation deadline");
   }
 }
 
-async function releaseSyncLock(deps: AppDeps, workspaceId: string): Promise<void> {
-  activeWorkspaceSyncs.delete(workspaceId);
-  await deps.db
-    .update(connections)
-    .set({ vettedAt: null })
+/** Verifies this worker still owns an unexpired lease on the exact config version started with. */
+async function assertLeaseHeld(deps: AppDeps, workspaceId: string, lease: SyncLease): Promise<void> {
+  assertNotExpired(deps, lease);
+  const now = deps.now();
+  const [row] = await deps.db
+    .select({ id: connections.id })
+    .from(connections)
     .where(
       and(
         eq(connections.id, rowIdFor(workspaceId)),
         eq(connections.workspaceId, workspaceId),
         eq(connections.connector, WIKI_GIT_CONNECTOR),
+        eq(connections.label, lease.configLabel),
+        eq(connections.accountDisplayName, lease.owner),
+        isNull(connections.revokedAt),
+        gt(connections.vettedAt, now),
+      ),
+    );
+  if (!row) {
+    throw new HttpError(
+      409,
+      "wiki.git.lease_lost",
+      "Wiki Git sync lease expired or configuration changed mid-sync",
+    );
+  }
+}
+
+/**
+ * Persists sync results or sanitized error status ONLY if the row still exists, matches our
+ * exact configVersion, and is still held by our unexpired lease owner token. Never uses upsert,
+ * so a deleted config is never resurrected and an admin edit mid-sync is never overwritten.
+ */
+async function finalizeSyncRow(
+  deps: AppDeps,
+  workspaceId: string,
+  lease: SyncLease,
+  remoteUrl: string,
+  secret: StoredWikiGitSecret,
+): Promise<boolean> {
+  const now = deps.now();
+  if (lease.abort.signal.aborted || now.getTime() >= lease.deadlineMs) return false;
+  const sealed = gitSealer(deps).seal(JSON.stringify(secret));
+  const updated = await deps.db
+    .update(connections)
+    .set({
+      secret: sealed,
+      serverUrl: remoteUrl,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(connections.id, rowIdFor(workspaceId)),
+        eq(connections.workspaceId, workspaceId),
+        eq(connections.connector, WIKI_GIT_CONNECTOR),
+        eq(connections.label, lease.configLabel),
+        eq(connections.accountDisplayName, lease.owner),
+        isNull(connections.revokedAt),
+        gt(connections.vettedAt, now),
+      ),
+    )
+    .returning({ id: connections.id });
+  return updated.length > 0;
+}
+
+async function releaseSyncLock(deps: AppDeps, workspaceId: string, lease: SyncLease): Promise<void> {
+  clearTimeout(lease.timer);
+  if (activeWorkspaceSyncs.get(workspaceId)?.owner === lease.owner) {
+    activeWorkspaceSyncs.delete(workspaceId);
+  }
+  await deps.db
+    .update(connections)
+    .set({ vettedAt: null, accountDisplayName: null })
+    .where(
+      and(
+        eq(connections.id, rowIdFor(workspaceId)),
+        eq(connections.workspaceId, workspaceId),
+        eq(connections.connector, WIKI_GIT_CONNECTOR),
+        eq(connections.accountDisplayName, lease.owner),
       ),
     )
     .catch((err) => log.warn("wiki.git_lock_release_failed", { workspaceId, err }));
 }
 
 // ---- Markdown serialization & Git tree helpers ----
+
+const VANR_ID_KEY = "vanr_id";
 
 const fileSafe = (s: string) =>
   [...s]
@@ -885,10 +1261,13 @@ const pageKey = (folder: string, title: string) => `${folder}\u0000${title.toLow
 
 function renderPageMarkdown(page: WikiRow, defs: readonly PropDef[]): string {
   const data = {
+    [VANR_ID_KEY]: page.id,
     ...(page.aliases.length ? { aliases: page.aliases } : {}),
     ...(page.tags.length ? { tags: page.tags } : {}),
     ...Object.fromEntries(
-      Object.entries(propsToFrontmatter(defs, page.props)).filter(([k]) => k.toLowerCase() !== "title"),
+      Object.entries(propsToFrontmatter(defs, page.props)).filter(
+        ([k]) => k.toLowerCase() !== "title" && k.toLowerCase() !== VANR_ID_KEY,
+      ),
     ),
     title: page.title,
   };
@@ -916,11 +1295,8 @@ function titleFromRelPath(relPath: string): { folder: string; baseTitle: string 
   };
 }
 
-function parseRemoteNote(
-  relPath: string,
-  content: string,
-  defs: readonly PropDef[],
-): {
+interface ParsedRemoteNote {
+  vanrId: string | null;
   title: string;
   folder: string;
   body: string;
@@ -928,41 +1304,100 @@ function parseRemoteNote(
   aliases: string[];
   props: Props;
   nextDefs: PropDef[];
-} {
+}
+
+type ParseNoteOutcome = { ok: true; note: ParsedRemoteNote } | { ok: false; detail: string };
+
+/**
+ * Parses a remote markdown note safely.
+ * Reports YAML frontmatter parse errors and rejected/over-limit typed properties explicitly
+ * rather than silently dropping them or mutating `defs`.
+ */
+function parseRemoteNoteSafe(relPath: string, content: string, defs: readonly PropDef[]): ParseNoteOutcome {
   const cleanText = normalizeEol(content).replace(/^\uFEFF/, "");
   if (cleanText.includes("\0")) {
-    throw new HttpError(400, "wiki.invalid_text", "A note cannot contain a NUL character");
+    return { ok: false, detail: `Note at "${relPath}" contains a NUL character` };
   }
   const { folder, baseTitle } = titleFromRelPath(relPath);
   const fm = splitFrontmatter(cleanText);
+  if (fm.error !== null) {
+    return { ok: false, detail: `Frontmatter YAML parse error (${fm.error}) in "${relPath}"` };
+  }
   const meta = vaultMeta(fm.data);
+  let vanrId: string | null = null;
+  const userRest: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(meta.rest)) {
+    if (key.toLowerCase() === VANR_ID_KEY) {
+      if (typeof value === "string" && value.trim()) vanrId = value.trim().slice(0, 128);
+      continue;
+    }
+    userRest[key] = value;
+  }
+
   const title = (meta.title ?? baseTitle)
     .replace(new RegExp(TITLE_BREAKS_LINK.source, "g"), "")
     .trim()
     .slice(0, 200);
   if (!title) {
-    throw new HttpError(400, "wiki.git.invalid_note", `Note at "${relPath}" has no valid title`);
+    return { ok: false, detail: `Note at "${relPath}" has no valid title` };
   }
   if (fm.body.length > MAX_BODY) {
-    throw new HttpError(413, "wiki.git.blob_too_large", `Note at "${relPath}" exceeds maximum page length`);
+    return { ok: false, detail: `Note at "${relPath}" exceeds maximum page length` };
   }
-  checkLinks(fm.body);
-  const converted = frontmatterToProps(defs, meta.rest);
+  try {
+    checkLinks(fm.body);
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : "Invalid wiki link syntax" };
+  }
+
+  const converted = frontmatterToProps(defs, userRest);
+  if (converted.rejected.length > 0 || converted.overLimit.length > 0) {
+    const bad = [...new Set([...converted.rejected, ...converted.overLimit])].slice(0, 10).join(", ");
+    return {
+      ok: false,
+      detail: `Rejected frontmatter properties (${bad}) in "${relPath}"`,
+    };
+  }
+
   return {
-    title,
-    folder,
-    body: fm.body,
-    tags: [...meta.tags, ...bodyTags(fm.body)],
-    aliases: meta.aliases,
-    props: converted.write,
-    nextDefs: converted.defs,
+    ok: true,
+    note: {
+      vanrId,
+      title,
+      folder,
+      body: fm.body,
+      tags: [...meta.tags, ...bodyTags(fm.body)],
+      aliases: meta.aliases,
+      props: converted.write,
+      nextDefs: converted.defs,
+    },
   };
+}
+
+/** Semantic comparison between an existing local page and a parsed remote note (ignoring vanr_id formatting). */
+function samePageSemantics(page: WikiRow, note: ParsedRemoteNote, defs: readonly PropDef[]): boolean {
+  if (page.folder !== note.folder || page.title !== note.title) return false;
+  if (normalizeEol(page.body) !== normalizeEol(note.body)) return false;
+  const normList = (arr: readonly string[]) => JSON.stringify([...new Set(arr.map((s) => s.trim()))].sort());
+  if (normList(page.tags) !== normList(note.tags)) return false;
+  if (normList(page.aliases) !== normList(note.aliases)) return false;
+  const localFm = propsToFrontmatter(defs, page.props);
+  const remoteFm = propsToFrontmatter(note.nextDefs, note.props);
+  const normProps = (obj: Record<string, unknown>) =>
+    JSON.stringify(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b)));
+  return normProps(localFm) === normProps(remoteFm);
+}
+
+interface RejectedTreeEntry {
+  path: string;
+  reason: string;
+  isHidden: boolean;
 }
 
 /**
  * Walks a Git commit tree safely without checking out files to disk.
  * Rejects symlinks (mode 120000), submodules (mode 160000), path traversals, dotfiles,
- * oversized blobs, non-UTF-8 files, and NUL bytes.
+ * oversized blobs, aggregate decoded memory overruns, non-UTF-8 files, NUL bytes, and case collisions.
  */
 async function readRemoteMarkdownTree(
   fs: ReturnType<typeof createMemoryGitFs>,
@@ -970,27 +1405,53 @@ async function readRemoteMarkdownTree(
   treeOid: string,
   baseDir: string,
   limits: WikiGitLimits,
-): Promise<{ files: Map<string, string>; rejectedPaths: string[] }> {
+  checkDeadline: () => void,
+): Promise<{ files: Map<string, string>; rejectedEntries: RejectedTreeEntry[] }> {
   const files = new Map<string, string>();
-  const rejectedPaths: string[] = [];
+  const rejectedEntries: RejectedTreeEntry[] = [];
+  const byLower = new Map<string, string[]>();
+  let aggregateDecodedBytes = 0;
 
   async function walk(oid: string, prefix: string, depth: number) {
+    checkDeadline();
     if (depth > limits.maxDepth) {
-      rejectedPaths.push(prefix || "/");
+      const rel = stripBaseDir(baseDir, prefix || "");
+      rejectedEntries.push({
+        path: rel ?? (prefix || "/"),
+        reason: "Folder nesting exceeds maximum depth",
+        isHidden: false,
+      });
       return;
     }
     const { tree } = await git.readTree({ fs, dir, oid });
     for (const entry of tree) {
+      checkDeadline();
+      const fullPath = prefix ? `${prefix}/${entry.path}` : entry.path;
+
       // Never follow or accept symlinks (120000) or submodules (160000).
       if (entry.mode === "120000" || entry.mode === "160000" || entry.type === "commit") {
-        const badPath = prefix ? `${prefix}/${entry.path}` : entry.path;
-        if (stripBaseDir(baseDir, badPath) !== null) rejectedPaths.push(badPath);
+        const rel = stripBaseDir(baseDir, fullPath);
+        if (rel !== null) {
+          rejectedEntries.push({
+            path: rel,
+            reason:
+              entry.mode === "120000"
+                ? "Symbolic links are not supported"
+                : "Git submodules are not supported",
+            isHidden: entry.path.startsWith("."),
+          });
+        }
         continue;
       }
-      const fullPath = prefix ? `${prefix}/${entry.path}` : entry.path;
+
       if (entry.type === "tree") {
-        // Skip hidden dirs (.git, .github, etc.) and dirs outside baseDir.
-        if (entry.path.startsWith(".")) continue;
+        if (entry.path.startsWith(".")) {
+          const rel = stripBaseDir(baseDir, fullPath);
+          if (rel !== null) {
+            rejectedEntries.push({ path: rel, reason: "Hidden directories are skipped", isHidden: true });
+          }
+          continue;
+        }
         if (
           baseDir &&
           !baseDir.startsWith(fullPath) &&
@@ -1002,13 +1463,20 @@ async function readRemoteMarkdownTree(
         await walk(entry.oid, fullPath, depth + 1);
         continue;
       }
+
       if (entry.type !== "blob") continue;
       const rel = stripBaseDir(baseDir, fullPath);
       if (rel === null) continue;
       if (!/\.md$/i.test(rel)) continue;
+
+      const isHidden = rel.split("/").some((part) => part.startsWith("."));
       const canonical = validateCanonicalGitPath(rel, limits);
       if (!canonical) {
-        rejectedPaths.push(rel);
+        rejectedEntries.push({
+          path: rel,
+          reason: isHidden ? "Hidden dotfile skipped" : "Unsupported or invalid path",
+          isHidden,
+        });
         continue;
       }
       if (files.size >= limits.maxFiles) {
@@ -1022,23 +1490,47 @@ async function readRemoteMarkdownTree(
           maxBytes: limits.maxBlobBytes,
         });
       }
+      aggregateDecodedBytes += blob.byteLength;
+      if (aggregateDecodedBytes > limits.maxDecodedBytes) {
+        throw new HttpError(413, "wiki.git.too_large", "Remote repository exceeds decoded size limit", {
+          maxBytes: limits.maxDecodedBytes,
+        });
+      }
       let decoded: string;
       try {
         decoded = strictUtf8.decode(blob);
       } catch {
-        rejectedPaths.push(canonical);
+        rejectedEntries.push({ path: canonical, reason: "File is not valid UTF-8", isHidden: false });
         continue;
       }
       if (decoded.includes("\0")) {
-        rejectedPaths.push(canonical);
+        rejectedEntries.push({ path: canonical, reason: "File contains NUL bytes", isHidden: false });
         continue;
       }
       files.set(canonical, normalizeEol(decoded));
+      const lower = canonical.toLowerCase();
+      const list = byLower.get(lower);
+      if (list) list.push(canonical);
+      else byLower.set(lower, [canonical]);
     }
   }
 
   await walk(treeOid, "", 0);
-  return { files, rejectedPaths };
+
+  // Detect case-colliding paths (e.g., Docs/Note.md vs docs/note.md) and preserve both sides without deleting.
+  for (const colliding of byLower.values()) {
+    if (colliding.length < 2) continue;
+    for (const p of colliding) {
+      files.delete(p);
+      rejectedEntries.push({
+        path: p,
+        reason: `Case-colliding paths in remote repository (${colliding.join(", ")})`,
+        isHidden: false,
+      });
+    }
+  }
+
+  return { files, rejectedEntries };
 }
 
 function gitTreeSortKey(entry: TreeEntry): string {
@@ -1130,6 +1622,23 @@ function capConflictText(text: string | null, maxChars: number): string | null {
   return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
 }
 
+interface StagedRemoteWrite {
+  pageId: string;
+  plannedVersion: number;
+  relPath: string;
+  fullPath: string;
+  bytes: Uint8Array;
+  prevManifestEntry: ManifestEntry | undefined;
+  nextManifestEntry: ManifestEntry;
+}
+
+interface StagedRemoteDelete {
+  pageId: string;
+  relPath: string;
+  fullPath: string;
+  prevManifestEntry: ManifestEntry;
+}
+
 /**
  * Runs a manual, ACL-bound, SSRF-guarded Wiki Git sync for the workspace.
  * Only workspace admins (`configure`) may invoke this.
@@ -1154,16 +1663,12 @@ export async function syncWikiGit(
   const secretState = stored.secret;
   const policy = overrides?.netPolicy ?? DEFAULT_GIT_NET_POLICY;
   const direction = input.direction ?? "both";
-  const secretsForRedaction = [
-    secretState.token,
-    secretState.token && secretState.username ? `${secretState.username}:${secretState.token}` : null,
-    secretState.token ? `x-access-token:${secretState.token}` : null,
-  ].filter((s): s is string => !!s);
+  const secretsForRedaction = secretsOf(secretState);
 
   // Re-validate remote URL under active SSRF policy before connecting (defends against DNS changes).
   await validateGitRemoteUrl(remoteUrl, policy);
 
-  await acquireSyncLock(deps, me.workspaceId, limits.timeoutMs);
+  const lease = await acquireSyncLock(deps, me.workspaceId, secretState.configVersion, limits.timeoutMs);
 
   const dir = "/repo";
   const fs = createMemoryGitFs(limits.maxRepoBytes, limits.maxFiles * 12 + 4000);
@@ -1173,7 +1678,15 @@ export async function syncWikiGit(
       fetchFn: deps.fetchExternal,
       policy,
       maxBytes: limits.maxRepoBytes,
-      timeoutMs: limits.timeoutMs,
+      deadlineMs: lease.deadlineMs,
+      signal: lease.abort.signal,
+      now: deps.now,
+      packLimits: {
+        maxObjects: limits.maxObjects,
+        maxBlobBytes: limits.maxBlobBytes,
+        maxObjectBytes: limits.maxObjectBytes,
+        maxDecodedBytes: limits.maxDecodedBytes,
+      },
       secrets: secretsForRedaction,
     });
 
@@ -1182,7 +1695,18 @@ export async function syncWikiGit(
       ? { username: secretState.username || "x-access-token", password: secretState.token }
       : undefined;
 
+  const conflicts: WikiGitConflict[] = [];
+  const conflictPageIds: Record<string, string> = {};
+
+  const recordConflict = (conflict: WikiGitConflict, pageId?: string) => {
+    if (conflicts.length < limits.maxConflicts) {
+      conflicts.push(redactConflict(conflict, secretsForRedaction, limits.maxConflictContentChars));
+    }
+    if (pageId) conflictPageIds[conflict.path] = pageId;
+  };
+
   try {
+    assertNotExpired(deps, lease);
     await git.init({ fs, dir, defaultBranch: secretState.branch });
 
     // 1. Discover remote branch ref and fetch if non-empty.
@@ -1193,10 +1717,70 @@ export async function syncWikiGit(
       prefix: refName,
       onAuth,
     });
+    assertNotExpired(deps, lease);
+
     const branchRef = refs.find((r) => r.ref === refName);
     let remoteHeadOid: string | null = branchRef?.oid ?? null;
     let remoteTreeOid: string | null = null;
     const remoteFiles = new Map<string, string>();
+    const rejectedEntries: RejectedTreeEntry[] = [];
+
+    // Guard against a missing previously-tracked branch: NEVER silently trash synced pages.
+    const hadTrackedState =
+      secretState.lastCommitSha !== null || Object.keys(secretState.manifest).length > 0;
+    if (!remoteHeadOid && hadTrackedState) {
+      const restrictedRows = await deps.db
+        .select({ id: knowledgePages.id })
+        .from(knowledgePages)
+        .where(and(eq(knowledgePages.workspaceId, me.workspaceId), isNull(knowledgePages.deletedAt)));
+      let skippedRestrictedCount = 0;
+      if (restrictedRows.length > 0) {
+        const all = await deps.db
+          .select({ access: knowledgePages.access })
+          .from(knowledgePages)
+          .where(and(eq(knowledgePages.workspaceId, me.workspaceId), isNull(knowledgePages.deletedAt)));
+        skippedRestrictedCount = all.filter((r) => r.access !== null).length;
+      }
+
+      recordConflict({
+        path: refName,
+        kind: "branch_missing",
+        slug: null,
+        title: secretState.branch,
+        localContent: null,
+        remoteContent: null,
+        detail: `Tracked branch "${secretState.branch}" is missing on the remote repository; restore or reconfigure the branch before syncing`,
+      });
+
+      const syncedAt = deps.now().toISOString();
+      const summary: WikiGitSyncSummary = {
+        at: syncedAt,
+        commitSha: secretState.lastCommitSha,
+        conflicts,
+        created: 0,
+        deleted: 0,
+        pushed: 0,
+        skippedRestricted: skippedRestrictedCount,
+        status: "conflict",
+        updated: 0,
+      };
+      const nextSecret: StoredWikiGitSecret = {
+        ...secretState,
+        lastSyncAt: syncedAt,
+        lastError: null,
+        lastSync: summary,
+        conflictPageIds,
+      };
+      const saved = await finalizeSyncRow(deps, me.workspaceId, lease, remoteUrl, nextSecret);
+      if (!saved) {
+        throw new HttpError(
+          409,
+          "wiki.git.lease_lost",
+          "Wiki Git sync lease expired or configuration changed mid-sync",
+        );
+      }
+      return { config: toPublicConfig(remoteUrl, nextSecret, summary), summary };
+    }
 
     if (remoteHeadOid) {
       const fetched = await git.fetch({
@@ -1209,12 +1793,21 @@ export async function syncWikiGit(
         tags: false,
         onAuth,
       });
+      assertNotExpired(deps, lease);
       remoteHeadOid = fetched.fetchHead ?? remoteHeadOid;
       const { commit } = await git.readCommit({ fs, dir, oid: remoteHeadOid });
       remoteTreeOid = commit.tree;
-      const walked = await readRemoteMarkdownTree(fs, dir, remoteTreeOid, secretState.baseDir, limits);
+      const walked = await readRemoteMarkdownTree(fs, dir, remoteTreeOid, secretState.baseDir, limits, () =>
+        assertNotExpired(deps, lease),
+      );
       for (const [p, content] of walked.files) remoteFiles.set(p, content);
+      rejectedEntries.push(...walked.rejectedEntries);
     }
+
+    if (overrides?.onAfterFetch) {
+      await overrides.onAfterFetch();
+    }
+    await assertLeaseHeld(deps, me.workspaceId, lease);
 
     // 2. Load workspace pages and enforce ACL boundary (ONLY workspace-wide pages `access IS NULL`).
     const allLivePages = await deps.db
@@ -1223,6 +1816,7 @@ export async function syncWikiGit(
       .where(and(eq(knowledgePages.workspaceId, me.workspaceId), isNull(knowledgePages.deletedAt)));
 
     const eligiblePages: WikiRow[] = [];
+    const eligibleById = new Map<string, WikiRow>();
     const restrictedPageIds = new Set<string>();
     const restrictedKeys = new Set<string>();
     for (const row of allLivePages) {
@@ -1231,32 +1825,30 @@ export async function syncWikiGit(
         restrictedKeys.add(pageKey(row.folder, row.title));
       } else {
         eligiblePages.push(row);
+        eligibleById.set(row.id, row);
       }
     }
-    const skippedRestricted = restrictedPageIds.size;
+    let skippedRestricted = restrictedPageIds.size;
 
     const schemaNow = await propSchemaOf(deps.db, me.workspaceId);
     let defs: PropDef[] = schemaNow.defs;
 
-    // 3. Map each eligible local page to a canonical repo-relative path.
+    // 3. Map each eligible local page to its stable repo-relative path (preserving tracked manifest paths first!).
     const manifestByPageId = new Map<string, { path: string; entry: ManifestEntry }>();
     for (const [path, entry] of Object.entries(secretState.manifest)) {
       manifestByPageId.set(entry.pageId, { path, entry });
     }
 
     const localByPath = new Map<string, { page: WikiRow; content: string }>();
+    const localPathByPageId = new Map<string, string>();
     const usedPaths = new Set<string>();
     const sortedEligible = [...eligiblePages].sort((a, b) =>
       a.folder !== b.folder ? a.folder.localeCompare(b.folder) : a.title.localeCompare(b.title),
     );
-    for (const p of sortedEligible) {
-      const folderPart = p.folder ? `${p.folder.split("/").map(fileSafe).join("/")}/` : "";
-      let rel = `${folderPart}${fileSafe(p.title)}.md`;
-      for (let n = 2; usedPaths.has(rel.toLowerCase()); n++) {
-        rel = `${folderPart}${fileSafe(p.title)} (${n}).md`;
-      }
-      const canonical = validateCanonicalGitPath(rel, limits);
-      if (!canonical) continue;
+
+    const assignLocalPath = (p: WikiRow, relPath: string): boolean => {
+      const canonical = validateCanonicalGitPath(relPath, limits);
+      if (!canonical) return false;
       if (localByPath.size >= limits.maxFiles) {
         throw new HttpError(413, "wiki.git.too_many_files", "Workspace has too many wiki pages to sync", {
           max: limits.maxFiles,
@@ -1264,6 +1856,158 @@ export async function syncWikiGit(
       }
       usedPaths.add(canonical.toLowerCase());
       localByPath.set(canonical, { page: p, content: renderPageMarkdown(p, defs) });
+      localPathByPageId.set(p.id, canonical);
+      return true;
+    };
+
+    // Pass 3a: preserve exact tracked repository paths for pages whose folder did not change.
+    const unassigned: WikiRow[] = [];
+    for (const p of sortedEligible) {
+      const tracked = manifestByPageId.get(p.id);
+      if (
+        tracked &&
+        titleFromRelPath(tracked.path).folder === p.folder &&
+        !usedPaths.has(tracked.path.toLowerCase())
+      ) {
+        if (assignLocalPath(p, tracked.path)) continue;
+      }
+      unassigned.push(p);
+    }
+
+    // Pass 3b: assign canonical paths to untracked or folder-moved pages.
+    for (const p of unassigned) {
+      const folderPart = p.folder ? `${p.folder.split("/").map(fileSafe).join("/")}/` : "";
+      let rel = `${folderPart}${fileSafe(p.title)}.md`;
+      for (let n = 2; usedPaths.has(rel.toLowerCase()); n++) {
+        rel = `${folderPart}${fileSafe(p.title)} (${n}).md`;
+      }
+      assignLocalPath(p, rel);
+    }
+
+    // Protect any tracked/local path affected by rejected remote tree entries (never treat as deleted!).
+    const rejectedByLower = new Map<string, RejectedTreeEntry>();
+    const rejectedDirPrefixes: string[] = [];
+    for (const rej of rejectedEntries) {
+      rejectedByLower.set(rej.path.toLowerCase(), rej);
+      if (rej.reason.includes("depth") || rej.reason.includes("Hidden directories")) {
+        rejectedDirPrefixes.push(`${rej.path.toLowerCase()}/`);
+      }
+    }
+    const matchingRejectionFor = (relPath: string): RejectedTreeEntry | null => {
+      const lower = relPath.toLowerCase();
+      const exact = rejectedByLower.get(lower);
+      if (exact) return exact;
+      for (const prefix of rejectedDirPrefixes) {
+        if (lower.startsWith(prefix)) {
+          return (
+            rejectedByLower.get(prefix.slice(0, -1)) ?? {
+              path: relPath,
+              reason: "Parent path rejected",
+              isHidden: false,
+            }
+          );
+        }
+      }
+      return null;
+    };
+
+    // Pre-pass 3.5: Resolve stable page IDs & title collisions on untracked remote files BEFORE classification.
+    // Prevents a first pull with a different filename and matching title/ID from silently overwriting
+    // an existing workspace page without a merge base.
+    const eligibleByKey = new Map<string, WikiRow>(eligiblePages.map((p) => [pageKey(p.folder, p.title), p]));
+    const preHandledPaths = new Set<string>();
+    const nextManifest: Record<string, ManifestEntry> = {};
+
+    for (const [relPath, remoteContent] of [...remoteFiles.entries()].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      if (secretState.manifest[relPath]) continue; // Tracked path goes through 3-way reconciliation below.
+      if (localByPath.has(relPath)) continue; // Same-path collision handled in reconciliation below.
+
+      const parsedOutcome = parseRemoteNoteSafe(relPath, remoteContent, defs);
+      if (!parsedOutcome.ok) {
+        const { baseTitle } = titleFromRelPath(relPath);
+        recordConflict({
+          path: relPath,
+          kind: "frontmatter_error",
+          slug: null,
+          title: baseTitle,
+          localContent: null,
+          remoteContent,
+          detail: parsedOutcome.detail,
+        });
+        preHandledPaths.add(relPath);
+        continue;
+      }
+
+      const parsed = parsedOutcome.note;
+      // Restricted page collision by stable ID or (folder, title).
+      if (
+        (parsed.vanrId && restrictedPageIds.has(parsed.vanrId)) ||
+        restrictedKeys.has(pageKey(parsed.folder, parsed.title))
+      ) {
+        const { baseTitle } = titleFromRelPath(relPath);
+        recordConflict({
+          path: relPath,
+          kind: "restricted_collision",
+          slug: null,
+          title: baseTitle,
+          localContent: null,
+          remoteContent: null,
+        });
+        preHandledPaths.add(relPath);
+        continue;
+      }
+
+      const matchedPage =
+        (parsed.vanrId ? eligibleById.get(parsed.vanrId) : undefined) ??
+        eligibleByKey.get(pageKey(parsed.folder, parsed.title));
+
+      if (matchedPage) {
+        const existingLocalPath = localPathByPageId.get(matchedPage.id);
+        if (existingLocalPath && existingLocalPath !== relPath) {
+          if (samePageSemantics(matchedPage, parsed, defs)) {
+            // Identical content on both sides -> converge cleanly under the remote path without duplicating/deleting.
+            const moved = localByPath.get(existingLocalPath);
+            if (moved) {
+              localByPath.delete(existingLocalPath);
+              localByPath.set(relPath, moved);
+              localPathByPageId.set(matchedPage.id, relPath);
+              const lSha = sha256Hex(moved.content);
+              const rSha = sha256Hex(remoteContent);
+              nextManifest[relPath] = {
+                pageId: matchedPage.id,
+                slug: matchedPage.slug,
+                sha256: rSha,
+                localSha256: lSha,
+                remoteSha256: rSha,
+                contentDeflated: packText(remoteContent),
+              };
+              preHandledPaths.add(relPath);
+              preHandledPaths.add(existingLocalPath);
+            }
+          } else {
+            // Both sides already have different content and lack a common merge base -> require explicit conflict decision.
+            const localEntry = localByPath.get(existingLocalPath);
+            recordConflict(
+              {
+                path: relPath,
+                kind: "content",
+                slug: matchedPage.slug,
+                title: matchedPage.title,
+                localContent: localEntry?.content ?? renderPageMarkdown(matchedPage, defs),
+                remoteContent,
+                detail: `Existing workspace page "${matchedPage.title}" differs from remote "${relPath}" with no common sync base`,
+              },
+              matchedPage.id,
+            );
+            preHandledPaths.add(relPath);
+            preHandledPaths.add(existingLocalPath);
+            const prevManifest = secretState.manifest[existingLocalPath];
+            if (prevManifest) nextManifest[existingLocalPath] = prevManifest;
+          }
+        }
+      }
     }
 
     // 4. Plan 3-way reconciliation across union(base, local, remote).
@@ -1274,39 +2018,68 @@ export async function syncWikiGit(
     ]);
 
     const actor: ActorRef = { type: "person", id: me.userId };
-    const nextManifest: Record<string, ManifestEntry> = {};
-    const conflicts: WikiGitConflict[] = [];
-    const repoWrites = new Map<string, Uint8Array>();
-    const repoDeletes = new Set<string>();
-    const pagesToCreate: { path: string; note: ReturnType<typeof parseRemoteNote>; content: string }[] = [];
+    const stagedWrites: StagedRemoteWrite[] = [];
+    const stagedDeletes: StagedRemoteDelete[] = [];
+    const pagesToCreate: { path: string; note: ParsedRemoteNote; content: string }[] = [];
     const pagesToUpdate: {
       path: string;
       row: WikiRow;
-      note: ReturnType<typeof parseRemoteNote>;
+      note: ParsedRemoteNote;
       finalContent: string;
       alsoPush: boolean;
+      prevManifestEntry: ManifestEntry | undefined;
     }[] = [];
-    const pagesToTrash: { path: string; row: WikiRow }[] = [];
+    const pagesToTrash: { path: string; row: WikiRow; prevManifestEntry: ManifestEntry | undefined }[] = [];
 
-    const eligibleByKey = new Map<string, WikiRow>(eligiblePages.map((p) => [pageKey(p.folder, p.title), p]));
-
-    const recordConflict = (conflict: WikiGitConflict) => {
-      if (conflicts.length < limits.maxConflicts) {
-        conflicts.push({
-          ...conflict,
-          localContent: capConflictText(conflict.localContent, limits.maxConflictContentChars),
-          remoteContent: capConflictText(conflict.remoteContent, limits.maxConflictContentChars),
-        });
+    const checkRestrictedCollision = (relPath: string, content: string): boolean => {
+      const { folder, baseTitle } = titleFromRelPath(relPath);
+      const fm = splitFrontmatter(content);
+      const meta = vaultMeta(fm.data);
+      for (const [k, v] of Object.entries(meta.rest)) {
+        if (k.toLowerCase() === VANR_ID_KEY && typeof v === "string" && restrictedPageIds.has(v.trim())) {
+          return true;
+        }
       }
+      const noteTitle = (meta.title ?? baseTitle)
+        .replace(new RegExp(TITLE_BREAKS_LINK.source, "g"), "")
+        .trim()
+        .slice(0, 200);
+      return restrictedKeys.has(pageKey(folder, noteTitle));
     };
 
+    // Emit conflicts for non-hidden rejected remote tree entries not already represented in `allPaths`.
+    const surfacedRejected = new Set<string>();
+
     for (const relPath of [...allPaths].sort()) {
+      if (preHandledPaths.has(relPath)) continue;
+
       const baseEntry = secretState.manifest[relPath];
       const baseContent = baseEntry ? normalizeEol(unpackText(baseEntry.contentDeflated)) : undefined;
       const local = localByPath.get(relPath);
       const remote = remoteFiles.get(relPath);
 
-      // ACL protection: if previously tracked page became restricted, never export or overwrite it.
+      // Guard against unsupported/rejected/case-colliding remote tree entries: preserve both sides!
+      const rej = matchingRejectionFor(relPath);
+      if (rej) {
+        surfacedRejected.add(rej.path.toLowerCase());
+        const { baseTitle } = titleFromRelPath(relPath);
+        recordConflict(
+          {
+            path: relPath,
+            kind: "path_unsupported",
+            slug: local?.page.slug ?? null,
+            title: local?.page.title ?? baseTitle,
+            localContent: local?.content ?? null,
+            remoteContent: null,
+            detail: rej.reason,
+          },
+          local?.page.id,
+        );
+        if (baseEntry) nextManifest[relPath] = baseEntry;
+        continue;
+      }
+
+      // ACL protection: if previously tracked page became restricted, never export, delete, or overwrite it.
       if (baseEntry && restrictedPageIds.has(baseEntry.pageId)) {
         if (remote !== undefined && remote !== baseContent) {
           const { baseTitle } = titleFromRelPath(relPath);
@@ -1322,18 +2095,6 @@ export async function syncWikiGit(
         nextManifest[relPath] = baseEntry;
         continue;
       }
-
-      // Check if an incoming remote note collides with an existing restricted page's (folder, title).
-      const checkRestrictedCollision = (content: string): boolean => {
-        const { folder, baseTitle } = titleFromRelPath(relPath);
-        const fm = splitFrontmatter(content);
-        const meta = vaultMeta(fm.data);
-        const noteTitle = (meta.title ?? baseTitle)
-          .replace(new RegExp(TITLE_BREAKS_LINK.source, "g"), "")
-          .trim()
-          .slice(0, 200);
-        return restrictedKeys.has(pageKey(folder, noteTitle));
-      };
 
       const localContent = local?.content;
       const localChanged = baseEntry
@@ -1376,9 +2137,8 @@ export async function syncWikiGit(
         }
         const full = repoFullPath(secretState.baseDir, relPath);
         if (localContent !== undefined && local) {
-          repoWrites.set(full, enc.encode(localContent));
           const sha = sha256Hex(localContent);
-          nextManifest[relPath] = {
+          const nextEntry: ManifestEntry = {
             pageId: local.page.id,
             slug: local.page.slug,
             sha256: sha,
@@ -1386,9 +2146,24 @@ export async function syncWikiGit(
             remoteSha256: sha,
             contentDeflated: packText(localContent),
           };
-        } else {
-          // Local page was deleted (and not restricted, checked above) -> remove from remote.
-          repoDeletes.add(full);
+          stagedWrites.push({
+            pageId: local.page.id,
+            plannedVersion: local.page.version,
+            relPath,
+            fullPath: full,
+            bytes: enc.encode(localContent),
+            prevManifestEntry: baseEntry,
+            nextManifestEntry: nextEntry,
+          });
+          nextManifest[relPath] = nextEntry;
+        } else if (baseEntry) {
+          // Local page was deleted (and not restricted, checked above) -> stage remove from remote.
+          stagedDeletes.push({
+            pageId: baseEntry.pageId,
+            relPath,
+            fullPath: full,
+            prevManifestEntry: baseEntry,
+          });
         }
         continue;
       }
@@ -1400,7 +2175,7 @@ export async function syncWikiGit(
           continue;
         }
         if (remote !== undefined) {
-          if (checkRestrictedCollision(remote)) {
+          if (checkRestrictedCollision(relPath, remote)) {
             const { baseTitle } = titleFromRelPath(relPath);
             recordConflict({
               path: relPath,
@@ -1413,44 +2188,66 @@ export async function syncWikiGit(
             if (baseEntry) nextManifest[relPath] = baseEntry;
             continue;
           }
-          const parsed = parseRemoteNote(relPath, remote, defs);
+          const parsedOutcome = parseRemoteNoteSafe(relPath, remote, defs);
+          if (!parsedOutcome.ok) {
+            const { baseTitle } = titleFromRelPath(relPath);
+            recordConflict(
+              {
+                path: relPath,
+                kind: "frontmatter_error",
+                slug: local?.page.slug ?? null,
+                title: local?.page.title ?? baseTitle,
+                localContent: local?.content ?? null,
+                remoteContent: remote,
+                detail: parsedOutcome.detail,
+              },
+              local?.page.id,
+            );
+            if (baseEntry) nextManifest[relPath] = baseEntry;
+            continue;
+          }
+          const parsed = parsedOutcome.note;
           defs = parsed.nextDefs;
-          const targetRow = local?.page ?? eligibleByKey.get(pageKey(parsed.folder, parsed.title));
-          if (targetRow) {
+          if (local?.page) {
             pagesToUpdate.push({
               path: relPath,
-              row: targetRow,
+              row: local.page,
               note: parsed,
               finalContent: remote,
               alsoPush: false,
+              prevManifestEntry: baseEntry,
             });
           } else {
+            // Truly new remote page (identity collisions against existing local pages were already resolved above).
             pagesToCreate.push({ path: relPath, note: parsed, content: remote });
           }
         } else if (local) {
-          // Remote deleted an unmodified page -> move to wiki trash (30-day recoverable).
-          pagesToTrash.push({ path: relPath, row: local.page });
+          // Remote deleted an unmodified tracked page -> move to wiki trash (rechecked under page lock!).
+          pagesToTrash.push({ path: relPath, row: local.page, prevManifestEntry: baseEntry });
         }
         continue;
       }
 
-      // Case 5: Both sides changed differently (or first sync collision with no base).
+      // Case 5: Both sides changed differently (or first sync same-path collision with no merge base).
       if (baseEntry) nextManifest[relPath] = baseEntry;
 
       if (localContent === undefined || remote === undefined) {
         const { baseTitle } = titleFromRelPath(relPath);
-        recordConflict({
-          path: relPath,
-          kind: "delete_modify",
-          slug: local?.page.slug ?? null,
-          title: local?.page.title ?? baseTitle,
-          localContent: localContent ?? null,
-          remoteContent: remote ?? null,
-        });
+        recordConflict(
+          {
+            path: relPath,
+            kind: "delete_modify",
+            slug: local?.page.slug ?? null,
+            title: local?.page.title ?? baseTitle,
+            localContent: localContent ?? null,
+            remoteContent: remote ?? null,
+          },
+          local?.page.id,
+        );
         continue;
       }
 
-      if (checkRestrictedCollision(remote)) {
+      if (checkRestrictedCollision(relPath, remote)) {
         const { baseTitle } = titleFromRelPath(relPath);
         recordConflict({
           path: relPath,
@@ -1463,15 +2260,65 @@ export async function syncWikiGit(
         continue;
       }
 
-      // Attempt clean 3-way merge when we have a common base and non-clashing frontmatter.
+      // If no base (first sync on same filename), check semantic identity before declaring a conflict.
+      if (baseContent === undefined && local) {
+        const parsedOutcome = parseRemoteNoteSafe(relPath, remote, defs);
+        if (!parsedOutcome.ok) {
+          recordConflict(
+            {
+              path: relPath,
+              kind: "frontmatter_error",
+              slug: local.page.slug,
+              title: local.page.title,
+              localContent,
+              remoteContent: remote,
+              detail: parsedOutcome.detail,
+            },
+            local.page.id,
+          );
+          continue;
+        }
+        if (samePageSemantics(local.page, parsedOutcome.note, defs)) {
+          const lSha = sha256Hex(local.content);
+          const rSha = sha256Hex(remote);
+          nextManifest[relPath] = {
+            pageId: local.page.id,
+            slug: local.page.slug,
+            sha256: rSha,
+            localSha256: lSha,
+            remoteSha256: rSha,
+            contentDeflated: packText(remote),
+          };
+          continue;
+        }
+      }
+
+      // Attempt clean 3-way merge when we have a common base and valid non-clashing frontmatter.
       let mergedSuccessfully = false;
       if (baseContent !== undefined && local) {
         const baseFm = splitFrontmatter(baseContent);
         const localFm = splitFrontmatter(localContent);
         const remoteFm = splitFrontmatter(remote);
-        const baseMetaJson = JSON.stringify(baseFm.data);
-        const localMetaJson = JSON.stringify(localFm.data);
-        const remoteMetaJson = JSON.stringify(remoteFm.data);
+        if (remoteFm.error !== null) {
+          recordConflict(
+            {
+              path: relPath,
+              kind: "frontmatter_error",
+              slug: local.page.slug,
+              title: local.page.title,
+              localContent,
+              remoteContent: remote,
+              detail: `Frontmatter YAML parse error (${remoteFm.error}) in "${relPath}"`,
+            },
+            local.page.id,
+          );
+          continue;
+        }
+        const stripId = (obj: Record<string, unknown>) =>
+          Object.fromEntries(Object.entries(obj).filter(([k]) => k.toLowerCase() !== VANR_ID_KEY));
+        const baseMetaJson = JSON.stringify(stripId(baseFm.data));
+        const localMetaJson = JSON.stringify(stripId(localFm.data));
+        const remoteMetaJson = JSON.stringify(stripId(remoteFm.data));
         const metaCompatible =
           localMetaJson === remoteMetaJson ||
           localMetaJson === baseMetaJson ||
@@ -1479,19 +2326,38 @@ export async function syncWikiGit(
         if (metaCompatible) {
           const merged = merge3(baseFm.body, localFm.body, remoteFm.body);
           if (merged.ok && merged.text.length <= MAX_BODY) {
-            const winningMeta = remoteMetaJson !== baseMetaJson ? remoteFm.data : localFm.data;
+            const winningMeta = {
+              [VANR_ID_KEY]: local.page.id,
+              ...(remoteMetaJson !== baseMetaJson ? stripId(remoteFm.data) : stripId(localFm.data)),
+            };
             const head =
               formatFrontmatter(winningMeta) ||
               (splitFrontmatter(merged.text).body !== merged.text ? "---\n---\n" : "");
             const mergedFull = `${head}${merged.text}`;
-            const parsed = parseRemoteNote(relPath, mergedFull, defs);
-            defs = parsed.nextDefs;
+            const parsedOutcome = parseRemoteNoteSafe(relPath, mergedFull, defs);
+            if (!parsedOutcome.ok) {
+              recordConflict(
+                {
+                  path: relPath,
+                  kind: "frontmatter_error",
+                  slug: local.page.slug,
+                  title: local.page.title,
+                  localContent,
+                  remoteContent: remote,
+                  detail: parsedOutcome.detail,
+                },
+                local.page.id,
+              );
+              continue;
+            }
+            defs = parsedOutcome.note.nextDefs;
             pagesToUpdate.push({
               path: relPath,
               row: local.page,
-              note: parsed,
+              note: parsedOutcome.note,
               finalContent: mergedFull,
               alsoPush: direction !== "pull",
+              prevManifestEntry: baseEntry,
             });
             mergedSuccessfully = true;
           }
@@ -1500,16 +2366,38 @@ export async function syncWikiGit(
 
       if (!mergedSuccessfully) {
         const { baseTitle } = titleFromRelPath(relPath);
-        recordConflict({
-          path: relPath,
-          kind: "content",
-          slug: local?.page.slug ?? null,
-          title: local?.page.title ?? baseTitle,
-          localContent,
-          remoteContent: remote,
-        });
+        recordConflict(
+          {
+            path: relPath,
+            kind: "content",
+            slug: local?.page.slug ?? null,
+            title: local?.page.title ?? baseTitle,
+            localContent,
+            remoteContent: remote,
+          },
+          local?.page.id,
+        );
       }
     }
+
+    // Surface any remaining non-hidden rejected remote tree entries (symlinks, submodules, case collisions, invalid UTF-8).
+    for (const rej of rejectedEntries) {
+      if (rej.isHidden || surfacedRejected.has(rej.path.toLowerCase())) continue;
+      surfacedRejected.add(rej.path.toLowerCase());
+      const { baseTitle } = titleFromRelPath(rej.path);
+      recordConflict({
+        path: rej.path,
+        kind: "path_unsupported",
+        slug: null,
+        title: baseTitle,
+        localContent: null,
+        remoteContent: null,
+        detail: rej.reason,
+      });
+    }
+
+    // Verify lease is still valid before committing ANY local database mutations.
+    await assertLeaseHeld(deps, me.workspaceId, lease);
 
     // 5. Commit local wiki writes (pulls & clean 3-way merges).
     const schemaChanged = JSON.stringify(defs) !== JSON.stringify(schemaNow.defs);
@@ -1558,6 +2446,7 @@ export async function syncWikiGit(
     }
 
     for (const item of pagesToUpdate) {
+      await assertLeaseHeld(deps, me.workspaceId, lease);
       let saved: WikiRow;
       try {
         saved = await savePage(deps, {
@@ -1573,7 +2462,7 @@ export async function syncWikiGit(
           props: item.note.props,
           note: "git sync",
           inTx: async (_tx, locked) => {
-            // Enforce ACL inside locked transaction so a concurrent restriction cannot be bypassed.
+            // Enforce workspace-wide ACL inside locked transaction so a concurrent restriction cannot be bypassed.
             if (locked.access !== null) {
               throw new HttpError(
                 409,
@@ -1585,6 +2474,7 @@ export async function syncWikiGit(
         });
       } catch (err) {
         if (err instanceof HttpError && err.code === "wiki.git.restricted_collision") {
+          skippedRestricted++;
           const { baseTitle } = titleFromRelPath(item.path);
           recordConflict({
             path: item.path,
@@ -1594,6 +2484,23 @@ export async function syncWikiGit(
             localContent: null,
             remoteContent: null,
           });
+          if (item.prevManifestEntry) nextManifest[item.path] = item.prevManifestEntry;
+          continue;
+        }
+        if (err instanceof HttpError && err.code === "wiki.stale_draft") {
+          recordConflict(
+            {
+              path: item.path,
+              kind: "content",
+              slug: item.row.slug,
+              title: item.row.title,
+              localContent: null,
+              remoteContent: item.finalContent,
+              detail: "Page was edited concurrently during Git sync",
+            },
+            item.row.id,
+          );
+          if (item.prevManifestEntry) nextManifest[item.path] = item.prevManifestEntry;
           continue;
         }
         throw err;
@@ -1603,8 +2510,7 @@ export async function syncWikiGit(
       const lSha = sha256Hex(rendered);
       if (item.alsoPush) {
         const full = repoFullPath(secretState.baseDir, item.path);
-        repoWrites.set(full, enc.encode(rendered));
-        nextManifest[item.path] = {
+        const nextEntry: ManifestEntry = {
           pageId: saved.id,
           slug: saved.slug,
           sha256: lSha,
@@ -1612,6 +2518,16 @@ export async function syncWikiGit(
           remoteSha256: lSha,
           contentDeflated: packText(rendered),
         };
+        stagedWrites.push({
+          pageId: saved.id,
+          plannedVersion: saved.version,
+          relPath: item.path,
+          fullPath: full,
+          bytes: enc.encode(rendered),
+          prevManifestEntry: item.prevManifestEntry,
+          nextManifestEntry: nextEntry,
+        });
+        nextManifest[item.path] = nextEntry;
       } else {
         const rSha = sha256Hex(item.finalContent);
         nextManifest[item.path] = {
@@ -1625,18 +2541,175 @@ export async function syncWikiGit(
       }
     }
 
-    for (const item of pagesToTrash) {
-      // Double-check page is still unrestricted before trashing.
-      if (item.row.access !== null) continue;
-      await trashPage(deps, item.row, me);
-      deletedCount++;
+    if (pagesToTrash.length > 0 && overrides?.onBeforeTrash) {
+      await overrides.onBeforeTrash();
     }
 
-    // 6. Create Git commit & push if there are staged remote changes.
+    for (const item of pagesToTrash) {
+      await assertLeaseHeld(deps, me.workspaceId, lease);
+      try {
+        await trashPage(deps, item.row, me, async (_tx, locked) => {
+          // Recheck workspace-wide ACL and exact planned version under the committing page lock!
+          if (locked.access !== null) {
+            throw new HttpError(
+              409,
+              "wiki.git.restricted_collision",
+              "Restricted pages cannot be trashed by Git sync",
+            );
+          }
+          if (locked.version !== item.row.version) {
+            throw new HttpError(
+              409,
+              "wiki.git.version_changed",
+              "Page was edited concurrently before Git sync could trash it",
+            );
+          }
+        });
+        deletedCount++;
+      } catch (err) {
+        if (err instanceof HttpError && err.code === "wiki.git.restricted_collision") {
+          skippedRestricted++;
+          const { baseTitle } = titleFromRelPath(item.path);
+          recordConflict({
+            path: item.path,
+            kind: "restricted_collision",
+            slug: null,
+            title: baseTitle,
+            localContent: null,
+            remoteContent: null,
+          });
+          if (item.prevManifestEntry) nextManifest[item.path] = item.prevManifestEntry;
+          continue;
+        }
+        if (err instanceof HttpError && err.code === "wiki.git.version_changed") {
+          recordConflict(
+            {
+              path: item.path,
+              kind: "delete_modify",
+              slug: item.row.slug,
+              title: item.row.title,
+              localContent: null,
+              remoteContent: null,
+              detail: "Page was edited locally before remote deletion could be applied",
+            },
+            item.row.id,
+          );
+          if (item.prevManifestEntry) nextManifest[item.path] = item.prevManifestEntry;
+          continue;
+        }
+        if (err instanceof HttpError && err.status === 404) {
+          // Already trashed concurrently.
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    // 6. Recheck workspace-wide ACL, planned version, and lease right at the point of Git push!
+    if ((stagedWrites.length > 0 || stagedDeletes.length > 0) && overrides?.onBeforePush) {
+      await overrides.onBeforePush();
+    }
+
+    const repoWrites = new Map<string, Uint8Array>();
+    const repoDeletes = new Set<string>();
+
+    if (direction !== "pull" && (stagedWrites.length > 0 || stagedDeletes.length > 0)) {
+      await assertLeaseHeld(deps, me.workspaceId, lease);
+
+      const stagedIds = [
+        ...new Set([...stagedWrites.map((w) => w.pageId), ...stagedDeletes.map((d) => d.pageId)]),
+      ];
+      const freshRows =
+        stagedIds.length > 0
+          ? await deps.db
+              .select({
+                id: knowledgePages.id,
+                slug: knowledgePages.slug,
+                title: knowledgePages.title,
+                version: knowledgePages.version,
+                access: knowledgePages.access,
+                deletedAt: knowledgePages.deletedAt,
+              })
+              .from(knowledgePages)
+              .where(
+                and(eq(knowledgePages.workspaceId, me.workspaceId), inArray(knowledgePages.id, stagedIds)),
+              )
+          : [];
+      const freshById = new Map(freshRows.map((r) => [r.id, r]));
+
+      for (const write of stagedWrites) {
+        const current = freshById.get(write.pageId);
+        if (!current || current.deletedAt !== null) {
+          // Page was trashed/deleted mid-sync -> do not push stale bytes.
+          if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
+          else delete nextManifest[write.relPath];
+          const { baseTitle } = titleFromRelPath(write.relPath);
+          recordConflict({
+            path: write.relPath,
+            kind: "delete_modify",
+            slug: null,
+            title: baseTitle,
+            localContent: null,
+            remoteContent: null,
+            detail: "Page was deleted concurrently before Git push",
+          });
+          continue;
+        }
+        if (current.access !== null) {
+          // Page became restricted mid-sync -> MUST NOT export!
+          skippedRestricted++;
+          if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
+          else delete nextManifest[write.relPath];
+          const { baseTitle } = titleFromRelPath(write.relPath);
+          recordConflict({
+            path: write.relPath,
+            kind: "restricted_collision",
+            slug: null,
+            title: baseTitle,
+            localContent: null,
+            remoteContent: null,
+          });
+          continue;
+        }
+        if (current.version !== write.plannedVersion) {
+          // Page was edited concurrently -> skip exporting stale snapshot and report conflict.
+          if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
+          else delete nextManifest[write.relPath];
+          recordConflict(
+            {
+              path: write.relPath,
+              kind: "content",
+              slug: current.slug,
+              title: current.title,
+              localContent: null,
+              remoteContent: null,
+              detail: "Page changed concurrently before Git push; re-run sync to push the latest version",
+            },
+            current.id,
+          );
+          continue;
+        }
+        repoWrites.set(write.fullPath, write.bytes);
+        nextManifest[write.relPath] = write.nextManifestEntry;
+      }
+
+      for (const del of stagedDeletes) {
+        const current = freshById.get(del.pageId);
+        if (current && current.deletedAt === null) {
+          // Page was restored or became restricted mid-sync -> do not delete from remote!
+          if (current.access !== null) skippedRestricted++;
+          nextManifest[del.relPath] = del.prevManifestEntry;
+          continue;
+        }
+        repoDeletes.add(del.fullPath);
+      }
+    }
+
     let pushedCount = 0;
     let finalCommitSha = remoteHeadOid;
 
     if (direction !== "pull" && (repoWrites.size > 0 || repoDeletes.size > 0)) {
+      await assertLeaseHeld(deps, me.workspaceId, lease);
       const nextTreeOid = await buildUpdatedTree(fs, dir, remoteTreeOid, repoWrites, repoDeletes);
       const treeOid = nextTreeOid ?? (await git.writeTree({ fs, dir, tree: [] }));
       if (treeOid !== remoteTreeOid) {
@@ -1664,6 +2737,7 @@ export async function syncWikiGit(
           },
         });
         await git.writeRef({ fs, dir, ref: refName, value: newCommitOid, force: true });
+        await assertLeaseHeld(deps, me.workspaceId, lease);
         const pushResult = await git.push({
           fs,
           http,
@@ -1685,17 +2759,21 @@ export async function syncWikiGit(
       }
     }
 
+    if (overrides?.onBeforeFinalize) {
+      await overrides.onBeforeFinalize();
+    }
+
     const syncedAt = deps.now().toISOString();
     const summary: WikiGitSyncSummary = {
       at: syncedAt,
       commitSha: finalCommitSha,
       conflicts,
       created: createdCount,
-      updated: updatedCount,
       deleted: deletedCount,
       pushed: pushedCount,
       skippedRestricted,
       status: conflicts.length > 0 ? "conflict" : "ok",
+      updated: updatedCount,
     };
 
     const updatedSecret: StoredWikiGitSecret = {
@@ -1704,9 +2782,17 @@ export async function syncWikiGit(
       lastSyncAt: syncedAt,
       lastError: null,
       lastSync: summary,
+      conflictPageIds,
       manifest: nextManifest,
     };
-    await writeStoredRow(deps, me.workspaceId, me.userId, remoteUrl, updatedSecret);
+    const finalized = await finalizeSyncRow(deps, me.workspaceId, lease, remoteUrl, updatedSecret);
+    if (!finalized) {
+      throw new HttpError(
+        409,
+        "wiki.git.lease_lost",
+        "Wiki Git sync lease expired or configuration changed mid-sync",
+      );
+    }
 
     return {
       config: toPublicConfig(remoteUrl, updatedSecret),
@@ -1714,12 +2800,12 @@ export async function syncWikiGit(
     };
   } catch (err) {
     const safeError = redactGitText(err, secretsForRedaction) || "Wiki Git sync failed";
-    // Persist sanitized failure status without leaking secrets.
+    // Persist sanitized failure status ONLY if our lease & config version are still active (never upserts!).
     const failedSecret: StoredWikiGitSecret = {
       ...secretState,
       lastError: safeError,
     };
-    await writeStoredRow(deps, me.workspaceId, me.userId, remoteUrl, failedSecret).catch(() => {});
+    await finalizeSyncRow(deps, me.workspaceId, lease, remoteUrl, failedSecret).catch(() => {});
     if (err instanceof HttpError) {
       throw new HttpError(err.status, err.code, safeError);
     }
@@ -1732,6 +2818,6 @@ export async function syncWikiGit(
     }
     throw new HttpError(502, "wiki.git.sync_failed", safeError);
   } finally {
-    await releaseSyncLock(deps, me.workspaceId);
+    await releaseSyncLock(deps, me.workspaceId, lease);
   }
 }

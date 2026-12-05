@@ -45,12 +45,14 @@ export {
   CLOSE_SESSION_ENDED,
   createRealtime,
   type EventScope,
+  openWhiteboardSocket,
   RealtimeClient,
   type RealtimeEvent,
   type RealtimeOptions,
   type RealtimeStatus,
   reconnectDelay,
   type SocketLike,
+  whiteboardCollabUrl,
   wikiCollabUrl,
 } from "./realtime/socket.ts";
 export { type UploadOptions, type UploadProgress, uploadInParts } from "./upload.ts";

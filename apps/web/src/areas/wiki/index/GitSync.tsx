@@ -36,8 +36,9 @@ function SyncSummaryBox({ summary }: { summary: WikiGitSyncSummary }) {
         >
           <ul className="wiki-git__conflicts">
             {summary.conflicts.map((conflict) => (
-              <li key={conflict.path}>
+              <li key={`${conflict.kind}:${conflict.path}`}>
                 <strong>{conflict.path}</strong> — {t(`git.conflict.${conflict.kind}`)}
+                {conflict.detail ? ` (${conflict.detail})` : ""}
               </li>
             ))}
           </ul>

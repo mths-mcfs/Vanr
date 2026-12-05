@@ -2,7 +2,9 @@
 // admin-only Wiki Git Sync access in the Wiki Index.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
+import { deriveWikiProvenance, provenanceBlockHash } from "@vanr/engine/wiki/provenance";
 import { renderApp } from "../../../../test/app.tsx";
+import { alignProvenanceBlocks } from "../editor/provenance.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
@@ -60,6 +62,35 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
       expect(editor.querySelector('[data-provenance-label="Humano"]')).not.toBeNull();
       expect(editor.querySelector('[data-provenance-label="Agente"]')).not.toBeNull();
     });
+  });
+
+  test("aligns gutter blocks by content anchor across setext headings and inserted local paragraphs without shifting", () => {
+    const prov = deriveWikiProvenance([
+      {
+        version: 1,
+        body: "Release Title\n-------------\n\nHuman intro.\n",
+        author: { type: "person", id: "usr_ana" },
+        createdAt: "2026-11-01T10:00:00.000Z",
+      },
+      {
+        version: 2,
+        body: "Release Title\n-------------\n\nHuman intro.\n\nAgent checklist.\n",
+        author: { type: "agent", id: "agt_scout" },
+        createdAt: "2026-11-02T10:00:00.000Z",
+      },
+    ]);
+    // Setext heading is 1 block (not 2), and an unsynced inserted paragraph at index 1 MUST NOT shift Agent onto Human!
+    const docBlocks = [
+      { blockType: "heading" as const, textHash: provenanceBlockHash("Release Title") },
+      { blockType: "paragraph" as const, textHash: provenanceBlockHash("Newly typed unsynced paragraph.") },
+      { blockType: "paragraph" as const, textHash: provenanceBlockHash("Human intro.") },
+      { blockType: "paragraph" as const, textHash: provenanceBlockHash("Agent checklist.") },
+    ];
+    const aligned = alignProvenanceBlocks(docBlocks, prov.blocks);
+    expect(aligned[0]?.authorKind).toBe("person");
+    expect(aligned[1]).toBeUndefined();
+    expect(aligned[2]?.authorKind).toBe("person");
+    expect(aligned[3]?.authorKind).toBe("agent");
   });
 });
 

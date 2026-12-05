@@ -490,6 +490,7 @@ export type {
   WikiPropDef,
   WikiProposal,
   WikiProvenanceBlock,
+  WikiProvenanceBlockType,
   WikiProvenanceLine,
   WikiTopRead,
   WikiTrashedPage,

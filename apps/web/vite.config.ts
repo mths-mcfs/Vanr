@@ -1,15 +1,18 @@
 // Dev server and build of the web app. In development `/api` goes to the fake server
 // (`bun run dev:api`) or to a real one named by VANR_API_URL.
-import { cpSync, existsSync, readFileSync, statSync } from "node:fs";
+import { cpSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
+import {
+  EXCALIDRAW_ASSET_URL_PREFIX,
+  stripExcalidrawExternalFallback,
+} from "./src/areas/wiki/whiteboard/first-party-assets.ts";
 
 const api = process.env.VANR_API_URL ?? "http://127.0.0.1:4319";
 const require = createRequire(import.meta.url);
 
-const EXCALIDRAW_ASSET_URL_PREFIX = "/assets/excalidraw/";
 const MIME_BY_EXT: Record<string, string> = {
   ".woff2": "font/woff2",
   ".woff": "font/woff",
@@ -45,6 +48,12 @@ function excalidrawSelfHostedAssets(): Plugin {
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir);
     },
+    transform(code, id) {
+      if (!id.includes("@excalidraw") || !code.includes("ASSETS_FALLBACK_URL")) return null;
+      const rewritten = stripExcalidrawExternalFallback(code);
+      if (rewritten === code) return null;
+      return { code: rewritten, map: null };
+    },
     configureServer(server) {
       const prod = excalidrawProdDir();
       if (!prod) return;
@@ -76,6 +85,17 @@ function excalidrawSelfHostedAssets(): Plugin {
       }
       const fontsSrc = join(prod, "fonts");
       cpSync(fontsSrc, join(outDir, "assets", "excalidraw", "fonts"), { recursive: true });
+      // Verify the built whiteboard chunk carries ZERO third-party CDN fallbacks.
+      const assetsDir = join(outDir, "assets");
+      if (existsSync(assetsDir)) {
+        for (const name of readdirSync(assetsDir)) {
+          if (!name.startsWith("WhiteboardView") || !name.endsWith(".js")) continue;
+          const built = readFileSync(join(assetsDir, name), "utf8");
+          if (built.includes("esm.sh") || built.includes("unpkg.com")) {
+            throw new Error(`Whiteboard bundle "${name}" still contains a third-party CDN fallback URL`);
+          }
+        }
+      }
     },
   };
 }

@@ -314,6 +314,13 @@ export default {
   "whiteboard.unsaved": "Alterações não salvas",
   "whiteboard.readOnly": "Só leitura",
   "whiteboard.save": "Salvar quadro branco",
+  "whiteboard.live": "Coedição ao vivo",
+  "whiteboard.peers": { one: "{count} pessoa aqui", other: "{count} pessoas aqui" },
+  "whiteboard.conflict.title": "Uma versão mais nova do quadro branco foi salva",
+  "whiteboard.conflict.body":
+    "Suas edições pendentes continuam na tela. Salve por cima da versão {version} ou recarregue o quadro salvo.",
+  "whiteboard.saveOver": "Salvar sobre a versão {version}",
+  "whiteboard.reloadLatest": "Recarregar última versão",
   "whiteboard.loadFailed": "Não foi possível carregar o quadro branco",
   "whiteboard.invalid.title": "Não foi possível ler este quadro branco",
   "whiteboard.invalid.body": "O arquivo não é um documento Excalidraw válido.",
@@ -355,8 +362,13 @@ export default {
     one: "{count} arquivo tem conflito",
     other: "{count} arquivos têm conflitos",
   },
+  "git.conflict.branch_missing": "A branch acompanhada sumiu no remoto (nada foi apagado).",
   "git.conflict.content": "Alterado na wiki e no Git (ambas as versões foram preservadas).",
   "git.conflict.delete_modify": "Apagado de um lado e editado do outro.",
+  "git.conflict.frontmatter_error":
+    "Frontmatter ou propriedades tipadas inválidas (valores locais foram mantidos).",
+  "git.conflict.path_unsupported":
+    "Caminho inválido, não suportado ou com colisão de maiúsculas (ambos preservados).",
   "git.conflict.restricted_collision": "Bloqueado por colidir com uma página restrita.",
 
   "error.wiki.access.channel": "Escolha um canal que você lê.",
@@ -382,6 +394,8 @@ export default {
   "error.wiki.too_many_links": "Esta página tem links demais.",
   "error.payload_too_large": "Isso é grande demais para enviar.",
   "error.file.too_large": "O arquivo tem mais de 50 MB.",
+  "error.file.version_conflict":
+    "Alguém salvou uma versão mais nova antes. Suas edições pendentes continuam preservadas.",
   "error.file_required": "Escolha um arquivo antes.",
   "error.not_available": "Isto ainda não está disponível.",
   "error.blocked_host": "Esse endereço resolve para uma rede privada ou bloqueada.",
@@ -393,9 +407,13 @@ export default {
   "error.wiki.git.auth_failed": "O repositório Git recusou o token de acesso.",
   "error.wiki.git.too_large": "O repositório Git passa do limite de tamanho.",
   "error.wiki.git.too_many_files": "Há arquivos demais na wiki para sincronizar de uma vez.",
+  "error.wiki.git.too_many_objects": "O packfile Git passa do limite máximo de objetos.",
   "error.wiki.git.blob_too_large": "Um arquivo do repositório Git é grande demais.",
   "error.wiki.git.push_rejected": "O repositório Git recusou o envio. Sincronize novamente para mesclar.",
   "error.wiki.git.timeout": "O repositório Git demorou demais para responder.",
+  "error.wiki.git.credential_required": "Informe um novo token ou limpe o token ao trocar a URL remota.",
+  "error.wiki.git.lease_lost": "A trava da sincronização expirou ou a configuração mudou. Tente novamente.",
+  "error.wiki.git.config_changed": "A configuração mudou ao iniciar a sincronização. Tente novamente.",
 
   "note.renamed": "Renomeada de “{title}”",
   "note.restored": "Versão {version} restaurada",

@@ -64,6 +64,7 @@ export class FakeWiki {
   defs = new Map<string, { defs: T.WikiPropDef[]; version: number }>();
   reads: T.WikiTopRead[] = [];
   gitConfigs = new Map<string, T.WikiGitConfig>();
+  attachments: T.WikiAttachment[] = [];
 
   constructor(private readonly host: FilesHost & { nameOf?: (userId: string) => string | undefined }) {}
 
@@ -71,6 +72,7 @@ export class FakeWiki {
     this.pages = [];
     this.defs = new Map();
     this.gitConfigs = new Map();
+    this.attachments = [];
     this.defs.set("workspace_birchwood", {
       version: 1,
       defs: [
@@ -704,7 +706,7 @@ export class FakeWiki {
         }
         return reply(200, { proposal, page: this.detail(page, scope) });
       }),
-      listWikiAttachments: within(() => reply(200, { attachments: [] })),
+      listWikiAttachments: within(() => reply(200, { attachments: this.attachments })),
       getWikiPageProvenance: within((scope, params) => {
         const page = this.find(scope.workspaceId, params.pageId);
         if (page === undefined) return notFound();

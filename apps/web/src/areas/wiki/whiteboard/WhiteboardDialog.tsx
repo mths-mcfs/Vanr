@@ -2,6 +2,7 @@
 // lets members create new `.excalidraw` boards synced to workspace files, and lazy-loads
 // Excalidraw strictly on demand inside Suspense.
 import { useQueryClient } from "@tanstack/react-query";
+import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { Button, Callout, Dialog, DialogContent, EmptyState, Field, Icon, Input } from "@vanr/ui";
 import { ArrowLeft, PenTool, Plus } from "lucide-react";
@@ -21,7 +22,15 @@ function normalizeBoardName(raw: string): string {
   return EXCALIDRAW_EXT.test(clean) ? clean : `${clean}.excalidraw`;
 }
 
-export function WhiteboardDialog({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+export function WhiteboardDialog({
+  workspaceId,
+  initialFileId = null,
+  onClose,
+}: {
+  workspaceId: string;
+  initialFileId?: string | null;
+  onClose: () => void;
+}) {
   const t = useMessages("wiki");
   const common = useMessages("common");
   const describe = useErrorMessage("wiki");
@@ -31,9 +40,10 @@ export function WhiteboardDialog({ workspaceId, onClose }: { workspaceId: string
 
   const files = useApiQuery("listFiles", { workspaceId });
   const attachments = useApiQuery("listWikiAttachments", { workspaceId });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialFileId);
   const [name, setName] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflictVersion, setConflictVersion] = useState<number | null>(null);
 
   const boards = useMemo(() => {
     const attachmentIds = new Set(
@@ -74,9 +84,22 @@ export function WhiteboardDialog({ workspaceId, onClose }: { workspaceId: string
   const saveBoard = useApiMutation("uploadFileVersion", {
     onSuccess: async (saved) => {
       setSaveError(null);
+      setConflictVersion(null);
       await refreshFiles(saved.id);
     },
-    onError: (error) => {
+    onError: async (error) => {
+      if (isApiError(error) && error.rawCode === "file.version_conflict") {
+        const fromParams =
+          typeof error.params?.currentVersion === "number" ? error.params.currentVersion : null;
+        if (fromParams !== null) {
+          setConflictVersion(fromParams);
+        } else if (selectedId !== null) {
+          const newest = await client.api.getFile({ workspaceId, fileId: selectedId }).catch(() => null);
+          setConflictVersion(newest?.version ?? (active.data?.version ?? 1) + 1);
+        }
+        setSaveError(null);
+        return;
+      }
       setSaveError(describe(error));
     },
   });
@@ -117,6 +140,7 @@ export function WhiteboardDialog({ workspaceId, onClose }: { workspaceId: string
                 onClick={() => {
                   setSelectedId(null);
                   setSaveError(null);
+                  setConflictVersion(null);
                 }}
               >
                 {t("whiteboard.backToList")}
@@ -140,10 +164,20 @@ export function WhiteboardDialog({ workspaceId, onClose }: { workspaceId: string
                 <WhiteboardView
                   raw={activeText}
                   title={detail.title}
+                  workspaceId={workspaceId}
+                  fileId={detail.id}
+                  fileVersion={detail.version}
                   editable={detail.viewVersion === detail.version}
                   saving={saveBoard.isPending}
                   saveError={saveError}
-                  onSave={async (json) => {
+                  conflictVersion={conflictVersion}
+                  onReloadLatest={async () => {
+                    setConflictVersion(null);
+                    setSaveError(null);
+                    await refreshFiles(detail.id);
+                    await active.refetch();
+                  }}
+                  onSave={async (json, parentVersion) => {
                     const fileName =
                       detail.content.kind === "file" ? detail.content.name : normalizeBoardName(detail.title);
                     await saveBoard.mutateAsync({
@@ -155,6 +189,7 @@ export function WhiteboardDialog({ workspaceId, onClose }: { workspaceId: string
                           fileName: fileName || "whiteboard.excalidraw",
                         },
                         note: "whiteboard",
+                        ...(parentVersion !== undefined ? { parentVersion } : {}),
                       },
                     });
                   }}

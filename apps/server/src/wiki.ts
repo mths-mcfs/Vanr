@@ -10,12 +10,18 @@ import type {
   WikiVersion,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import type { BlobStore } from "@vanr/engine/blobs";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyProps, type PropDef, type PropError, type Props } from "@vanr/engine/props";
 import { slugify } from "@vanr/engine/wiki/links";
-import { deriveWikiProvenance, type LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
+import {
+  deriveWikiProvenance,
+  type LiveProvenanceStep,
+  type RevisionSnapshot,
+} from "@vanr/engine/wiki/provenance";
 import { and, asc, desc, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
 import { forbidden, HttpError, notFound } from "./http";
@@ -226,10 +232,85 @@ const MAX_PROVENANCE_REVISIONS = 500;
  * committed `page_revisions` (bounded to `version <= row.version`) plus an optional live Hocuspocus
  * draft overlay when the draft sits on `row.version`.
  */
+const provenanceStepSchema = z.object({
+  body: z.string(),
+  author: z.object({
+    type: z.enum(["person", "agent"]),
+    id: z.string(),
+    actingFor: z.string().optional(),
+  }),
+  at: z.string(),
+});
+
+const provenanceSidecarSchema = z.object({
+  parentVersion: z.number().int().min(0).optional(),
+  steps: z.array(provenanceStepSchema).max(64),
+});
+
+export const wikiProvDraftKey = (workspaceId: string, pageId: string) =>
+  `wiki-prov/${workspaceId}/${pageId}/draft.json`;
+
+export const wikiProvRevKey = (workspaceId: string, pageId: string, version: number) =>
+  `wiki-prov/${workspaceId}/${pageId}/rev-${version}.json`;
+
+export async function readProvenanceSidecar(
+  blobs: BlobStore | undefined,
+  key: string,
+  expectedParentVersion?: number,
+): Promise<LiveProvenanceStep[] | null> {
+  if (!blobs) return null;
+  try {
+    const entry = await blobs.get(key);
+    if (!entry) return null;
+    const raw: unknown = JSON.parse(new TextDecoder("utf-8").decode(entry.bytes));
+    const parsed = provenanceSidecarSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    if (
+      expectedParentVersion !== undefined &&
+      parsed.data.parentVersion !== undefined &&
+      parsed.data.parentVersion !== expectedParentVersion
+    ) {
+      return null;
+    }
+    return parsed.data.steps;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeProvenanceSidecar(
+  blobs: BlobStore | undefined,
+  key: string,
+  payload: { parentVersion?: number; steps: readonly LiveProvenanceStep[] },
+): Promise<void> {
+  if (!blobs) return;
+  try {
+    if (payload.steps.length === 0) {
+      await blobs.delete(key);
+      return;
+    }
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({
+        ...(payload.parentVersion !== undefined ? { parentVersion: payload.parentVersion } : {}),
+        steps: payload.steps.slice(-64),
+      }),
+    );
+    await blobs.put(key, bytes, "application/json");
+  } catch {
+    // Non-fatal: provenance sidecars never block wiki edits or publishes.
+  }
+}
+
+/**
+ * Derives per-line and per-block authorship provenance from the page's committed revision history
+ * (`page_revisions`), multi-author collaborative publish sidecars, and optional live Hocuspocus edits.
+ * Callers MUST verify page read access before calling.
+ */
 export async function provenanceOf(
   db: Db,
-  row: Pick<WikiRow, "id" | "version" | "body" | "updatedBy" | "updatedAt">,
+  row: Pick<WikiRow, "id" | "workspaceId" | "version" | "body" | "updatedBy" | "updatedAt">,
   liveOverlay?: { parentVersion: number; steps: LiveProvenanceStep[] } | null,
+  blobs?: BlobStore,
 ): Promise<WikiPageProvenance> {
   const recent = await db
     .select({
@@ -242,14 +323,24 @@ export async function provenanceOf(
     .where(and(eq(pageRevisions.pageId, row.id), lte(pageRevisions.version, row.version)))
     .orderBy(desc(pageRevisions.version))
     .limit(MAX_PROVENANCE_REVISIONS);
-  const snapshots =
-    recent.length > 0
-      ? recent.reverse().map((r) => ({
-          version: r.version,
-          body: r.body,
-          author: r.author,
-          createdAt: r.createdAt.toISOString(),
-        }))
+  const ordered = recent.reverse();
+  const subStepsByRev = blobs
+    ? await Promise.all(
+        ordered.map((r) => readProvenanceSidecar(blobs, wikiProvRevKey(row.workspaceId, row.id, r.version))),
+      )
+    : ordered.map(() => null);
+  const snapshots: RevisionSnapshot[] =
+    ordered.length > 0
+      ? ordered.map((r, idx) => {
+          const subSteps = subStepsByRev[idx];
+          return {
+            version: r.version,
+            body: r.body,
+            author: r.author,
+            createdAt: r.createdAt.toISOString(),
+            ...(subSteps && subSteps.length > 0 ? { subSteps } : {}),
+          };
+        })
       : [
           {
             version: row.version,
@@ -258,8 +349,18 @@ export async function provenanceOf(
             createdAt: row.updatedAt.toISOString(),
           },
         ];
-  const liveSteps = liveOverlay && liveOverlay.parentVersion === row.version ? liveOverlay.steps : [];
-  return deriveWikiProvenance(snapshots, liveSteps);
+  if (liveOverlay && liveOverlay.steps.length > 0 && liveOverlay.parentVersion <= row.version) {
+    const baseSnapshots =
+      liveOverlay.parentVersion === row.version
+        ? snapshots
+        : snapshots.filter((s) => s.version <= liveOverlay.parentVersion);
+    const derived = deriveWikiProvenance(
+      baseSnapshots.length > 0 ? baseSnapshots : snapshots,
+      liveOverlay.steps,
+    );
+    return { ...derived, version: row.version };
+  }
+  return deriveWikiProvenance(snapshots, []);
 }
 
 async function draftOf(db: Db, pageId: string): Promise<WikiDraft | null> {
@@ -812,11 +913,17 @@ async function deletablePage(
 }
 
 /** Sends to the trash: gone from lists, inbound links and search; comes back within 30 days. */
-export async function trashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMember): Promise<WikiRow> {
+export async function trashPage(
+  deps: AppDeps,
+  row: WikiRow,
+  me: WorkspaceMember,
+  inTx?: (tx: Tx, page: WikiRow) => Promise<void>,
+): Promise<WikiRow> {
   const at = deps.now();
   // Leaves the search in the same commit that puts it in the trash (seam 5).
   const trashed = await writeTx(deps.db, async (tx) => {
-    await deletablePage(tx, row.id, me, false);
+    const locked = await deletablePage(tx, row.id, me, false);
+    await inTx?.(tx, locked);
     const [r] = await tx
       .update(knowledgePages)
       .set({

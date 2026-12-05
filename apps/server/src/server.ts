@@ -49,6 +49,12 @@ import { AgentRuntime } from "./runtime/runtime";
 import { backfillSearch, createSearchIndex, searchTick } from "./search-index";
 import { FirstUserPlace, SIGNUP_QUEUE_LIMITS, type SignupQueueLimits, signupDecision } from "./signup-queue";
 import { postgresLedger } from "./usage-ledger";
+import {
+  createWhiteboardCollab,
+  WHITEBOARD_COLLAB_PATH,
+  WHITEBOARD_MAX_FRAME,
+  type WhiteboardSocketData,
+} from "./whiteboard-collab";
 import { purgeWikiTrash } from "./wiki";
 import {
   COLLAB_PATH,
@@ -192,12 +198,19 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     },
     { idlePublishMs: opts.wikiIdlePublishMs, debounceMs: opts.wikiDebounceMs },
   );
-  type SocketData = BrowserSocketData | RunnerSocketData | CollabSocketData;
+  const whiteboard = createWhiteboardCollab(() => {
+    if (!depsRef) throw new Error("server not started");
+    return depsRef;
+  });
+  type SocketData = BrowserSocketData | RunnerSocketData | CollabSocketData | WhiteboardSocketData;
   const isRunner = (ws: Bun.ServerWebSocket<SocketData>): ws is Bun.ServerWebSocket<RunnerSocketData> =>
     ws.data.kind === "runner";
   const isBrowser = (ws: Bun.ServerWebSocket<SocketData>): ws is BrowserSocket => ws.data.kind === "browser";
   const isWiki = (ws: Bun.ServerWebSocket<SocketData>): ws is Bun.ServerWebSocket<CollabSocketData> =>
     ws.data.kind === "wiki";
+  const isWhiteboard = (
+    ws: Bun.ServerWebSocket<SocketData>,
+  ): ws is Bun.ServerWebSocket<WhiteboardSocketData> => ws.data.kind === "whiteboard";
   const upgradeRequired = () =>
     Response.json(errorBody("upgrade_required", "Use WebSocket"), { status: 426 });
 
@@ -234,6 +247,14 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       if (srv.upgrade(req, { data: check.data })) return undefined;
       return upgradeRequired();
     }
+    // Collaborative Excalidraw whiteboards: session cookie, origin, membership, and Drive file ACL before upgrade.
+    if (depsRef && path === WHITEBOARD_COLLAB_PATH) {
+      const check = await whiteboard.upgrade(req, origins);
+      if (!check.ok) return check.response;
+      if (closing) return stoppingResponse();
+      if (srv.upgrade(req, { data: check.data })) return undefined;
+      return upgradeRequired();
+    }
     return handler(req);
   }
 
@@ -250,9 +271,10 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     },
     websocket: {
       // The biggest frame any side may send (a runner's live view frame); each handler has its own limit.
-      maxPayloadLength: Math.max(8 * 1024 * 1024, WIKI_MAX_FRAME),
+      maxPayloadLength: Math.max(8 * 1024 * 1024, WIKI_MAX_FRAME, WHITEBOARD_MAX_FRAME),
       open(ws) {
         if (isWiki(ws)) return collab.socket.open(ws);
+        if (isWhiteboard(ws)) return whiteboard.socket.open(ws);
         if (!depsRef) return;
         if (isRunner(ws)) runnerOpen(depsRef, ws);
         else if (isBrowser(ws)) browserOpen(depsRef, ws);
@@ -263,6 +285,11 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
           if ((typeof raw === "string" ? Buffer.byteLength(raw) : raw.byteLength) > WIKI_MAX_FRAME)
             return ws.close(1009, "frame too large");
           return collab.socket.message(ws, raw);
+        }
+        if (isWhiteboard(ws)) {
+          if ((typeof raw === "string" ? Buffer.byteLength(raw) : raw.byteLength) > WHITEBOARD_MAX_FRAME)
+            return ws.close(1009, "frame too large");
+          return whiteboard.socket.message(ws, raw);
         }
         if (!depsRef) return;
         try {
@@ -275,6 +302,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       },
       close(ws, code, reason) {
         if (isWiki(ws)) return collab.socket.close(ws, code, reason);
+        if (isWhiteboard(ws)) return whiteboard.socket.close(ws);
         if (!depsRef) return;
         if (isRunner(ws)) {
           const deps = depsRef;
@@ -291,6 +319,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   // up there is no connection to close. Before that, the wiki closes its live sessions, saving the drafts it
   // held in memory (publishing them as versions where it can), while the listener and the database are up.
   undo.push(() => collab.live.close());
+  undo.push(() => whiteboard.live.close());
   undo.push(() => runnersHub.closeAll());
   const port = server.port ?? config.port;
   const publicUrl = config.port === 0 ? `http://localhost:${port}` : config.publicUrl;
@@ -345,6 +374,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     onSessionEnded: async (sessionId) => {
       hub.dropSession(sessionId);
       collab.live.sessionEnded(sessionId);
+      whiteboard.live.sessionEnded(sessionId);
       if (depsRef) await revalidateInterventions(depsRef, sessionId);
     },
   });
@@ -388,6 +418,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     runtime: opts.runtime ? opts.runtime(runtime.port()) : runtime.port(),
     testModelFor: (workspaceId) => testModelCheck(deps, workspaceId, opts.forceFakeModels === true),
     wikiLive: collab.live,
+    whiteboardLive: whiteboard.live,
     assignmentEngine: createEngine(
       () => deps,
       opts.engine ?? (effective.db.kind === "postgres" ? "dbos" : "local"),

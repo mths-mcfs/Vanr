@@ -29,11 +29,15 @@ import {
   MAX_BODY,
   pageBySlug,
   pageLock,
+  readProvenanceSidecar,
   requireReader,
   requireWriter,
   type SaveOrigin,
   savePage,
   type WikiRow,
+  wikiProvDraftKey,
+  wikiProvRevKey,
+  writeProvenanceSidecar,
   writeTx,
 } from "./wiki";
 import { readablePagesSql } from "./wiki-access";
@@ -159,6 +163,10 @@ interface Ctx {
   peer: Peer;
 }
 
+interface TrackedProvenanceStep extends LiveProvenanceStep {
+  editSeq: number;
+}
+
 interface Session {
   pageId: string;
   workspaceId: string;
@@ -171,7 +179,7 @@ interface Session {
   editors: ActorRef[];
   editedAt: Date | null;
   /** Recent Hocuspocus live update snapshots with their human author, for provenance attribution. */
-  liveSteps: LiveProvenanceStep[];
+  liveSteps: TrackedProvenanceStep[];
   /** A newer version that couldn't be merged into the draft (the changes cross). */
   conflictVersion: number | null;
   closed: boolean;
@@ -591,10 +599,33 @@ export function createWikiCollab(
     return v?.body ?? current.body;
   }
 
+  const stripStepSeq = (steps: readonly TrackedProvenanceStep[]): LiveProvenanceStep[] =>
+    steps.map(({ body, author, at }) => ({ body, author, at }));
+
+  const recordStep = (s: Session, step: TrackedProvenanceStep) => {
+    const prev = s.liveSteps.at(-1);
+    if (prev && prev.author.type === step.author.type && prev.author.id === step.author.id) {
+      s.liveSteps[s.liveSteps.length - 1] = step;
+    } else {
+      s.liveSteps.push(step);
+      if (s.liveSteps.length > 64) s.liveSteps.shift();
+    }
+  };
+
   /** The page's markdown the document holds now (what a publish would save). */
   async function textOf(s: Session, doc: Y.Doc) {
     const m = await markdown();
     return m.serializePreserving(m.fromYDoc(doc), s.baseBody);
+  }
+
+  /** Synchronous serialization when Milkdown is already warm (avoids dropping overlapping live updates). */
+  function textOfSync(s: Session, doc: Y.Doc): string | null {
+    if (!md) return null;
+    try {
+      return md.serializePreserving(md.fromYDoc(doc), s.baseBody);
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -625,6 +656,10 @@ export function createWikiCollab(
         .insert(wikiPageDocs)
         .values({ pageId: s.pageId, ...values })
         .onConflictDoUpdate({ target: wikiPageDocs.pageId, set: values });
+    });
+    await writeProvenanceSidecar(deps.blobs, wikiProvDraftKey(s.workspaceId, s.pageId), {
+      parentVersion: s.parentVersion,
+      steps: s.dirty ? stripStepSeq(s.liveSteps) : [],
     });
   }
 
@@ -695,6 +730,8 @@ export function createWikiCollab(
       }
       target = merged.text;
     }
+    const oldBaseBody = s.baseBody;
+    const oldSteps = [...s.liveSteps];
     m.replaceYContent(doc, target, "wiki-server");
     s.parentVersion = row.version;
     s.baseBody = row.body;
@@ -704,10 +741,27 @@ export function createWikiCollab(
       s.editors = [];
       s.liveSteps = [];
     } else {
-      const lastEditor = s.editors.at(-1);
-      s.liveSteps = lastEditor
-        ? [{ body: target, author: lastEditor, at: (s.editedAt ?? getDeps().now()).toISOString() }]
-        : [];
+      // Rebase each recorded live step onto the new base body so earlier authors retain attribution.
+      const rebasedSteps: TrackedProvenanceStep[] = [];
+      for (const step of oldSteps) {
+        const mergedStep = merge3(oldBaseBody, step.body, row.body);
+        if (mergedStep.ok && mergedStep.text !== row.body && mergedStep.text.length <= MAX_BODY) {
+          rebasedSteps.push({ ...step, body: mergedStep.text });
+        }
+      }
+      const lastRebased = rebasedSteps.at(-1);
+      if (!lastRebased || lastRebased.body !== target) {
+        const lastEditor = s.editors.at(-1);
+        if (lastEditor) {
+          rebasedSteps.push({
+            body: target,
+            author: lastEditor,
+            at: (s.editedAt ?? getDeps().now()).toISOString(),
+            editSeq: s.edits,
+          });
+        }
+      }
+      s.liveSteps = rebasedSteps.slice(-64);
     }
     const after = m.fromYDoc(doc);
     for (let i = 0; i < after.childCount; i++)
@@ -773,7 +827,7 @@ export function createWikiCollab(
       const clean = {
         dirty: false,
         editors: [],
-        liveSteps: [] as LiveProvenanceStep[],
+        liveSteps: [] as TrackedProvenanceStep[],
         parentVersion: page.version,
         baseBody: page.body,
         conflictVersion: null,
@@ -788,6 +842,7 @@ export function createWikiCollab(
       else Object.assign(s, { parentVersion: page.version, baseBody: page.body, conflictVersion: null });
       return page;
     }
+    const publishedSteps = s.liveSteps.filter((st) => st.editSeq <= seen);
     const saved = await savePage(deps, {
       row: page,
       author: by,
@@ -798,6 +853,15 @@ export function createWikiCollab(
       origin: "live",
       attributionOnly: opts.automatic === true,
     });
+    // Retain per-author attribution for multi-author collaborative drafts across publish.
+    if (
+      publishedSteps.length > 0 &&
+      publishedSteps.some((st) => st.author.type !== by.type || st.author.id !== by.id)
+    ) {
+      await writeProvenanceSidecar(deps.blobs, wikiProvRevKey(s.workspaceId, s.pageId, saved.version), {
+        steps: stripStepSeq(publishedSteps),
+      });
+    }
     s.parentVersion = saved.version;
     s.baseBody = saved.body;
     // What was typed while saving didn't go into the version: the draft stays dirty, with who edited, and
@@ -806,6 +870,8 @@ export function createWikiCollab(
     if (!s.dirty) {
       s.editors = [];
       s.liveSteps = [];
+    } else {
+      s.liveSteps = s.liveSteps.filter((st) => st.editSeq > seen);
     }
     s.conflictVersion = null;
     await persist(s, doc);
@@ -944,13 +1010,27 @@ export function createWikiCollab(
           closed: false,
         };
         if (saved) {
+          const persistedSteps = saved.dirty
+            ? await readProvenanceSidecar(
+                deps.blobs,
+                wikiProvDraftKey(workspaceId, page.id),
+                saved.parentVersion,
+              )
+            : null;
+          const restoredSteps: TrackedProvenanceStep[] = (persistedSteps ?? []).map((st, idx) => ({
+            ...st,
+            editSeq: idx + 1,
+          }));
           Object.assign(s, {
             parentVersion: saved.parentVersion,
             baseBody: await versionBody(page.id, saved.parentVersion, page),
             dirty: saved.dirty,
+            edits: restoredSteps.length,
             editors: saved.editors,
             editedAt: saved.editedAt,
+            liveSteps: restoredSteps,
           });
+          await markdown();
           Y.applyUpdate(document, await loadableState(s, unb64(saved.state)));
           await reconcile(s, document, page);
         } else {
@@ -985,7 +1065,7 @@ export function createWikiCollab(
       if (!connection || !context?.userId) return;
       const s = sessions.get(documentName);
       const document = hocuspocus.documents.get(documentName);
-      if (!s || !document) return;
+      if (!s || !document || s.closed) return;
       const at = getDeps().now();
       s.dirty = true;
       const editSeq = ++s.edits;
@@ -993,16 +1073,15 @@ export function createWikiCollab(
       const actor: ActorRef = { type: "person", id: context.userId };
       s.editors = [...s.editors.filter((e) => e.id !== context.userId), actor];
       armIdle(documentName, s, document);
+      // Capture snapshot synchronously from warm Milkdown instance so overlapping edits never drop steps.
+      const syncSnapshot = textOfSync(s, document);
+      if (syncSnapshot !== null) {
+        recordStep(s, { body: syncSnapshot, author: actor, at: at.toISOString(), editSeq });
+        return;
+      }
       const snapshot = await textOf(s, document).catch(() => null);
-      if (snapshot !== null && !s.closed && s.edits === editSeq) {
-        const step: LiveProvenanceStep = { body: snapshot, author: actor, at: at.toISOString() };
-        const prev = s.liveSteps.at(-1);
-        if (prev && prev.author.type === actor.type && prev.author.id === actor.id) {
-          s.liveSteps[s.liveSteps.length - 1] = step;
-        } else {
-          s.liveSteps.push(step);
-          if (s.liveSteps.length > 64) s.liveSteps.shift();
-        }
+      if (snapshot !== null && !s.closed) {
+        recordStep(s, { body: snapshot, author: actor, at: at.toISOString(), editSeq });
       }
     },
     async onStoreDocument({ documentName, document }) {
@@ -1190,16 +1269,27 @@ export function createWikiCollab(
     const [page] = await deps.db.select().from(knowledgePages).where(eq(knowledgePages.id, row.id));
     if (!page) return null;
     const doc = new Y.Doc();
+    const persistedSteps = saved.dirty
+      ? await readProvenanceSidecar(
+          deps.blobs,
+          wikiProvDraftKey(row.workspaceId, row.id),
+          saved.parentVersion,
+        )
+      : null;
+    const restoredSteps: TrackedProvenanceStep[] = (persistedSteps ?? []).map((st, idx) => ({
+      ...st,
+      editSeq: idx + 1,
+    }));
     const offline: Session = {
       pageId: row.id,
       workspaceId: row.workspaceId,
       parentVersion: saved.parentVersion,
       baseBody: await versionBody(row.id, saved.parentVersion, page),
       dirty: saved.dirty,
-      edits: 0,
+      edits: restoredSteps.length,
       editors: saved.editors,
       editedAt: saved.editedAt,
-      liveSteps: [],
+      liveSteps: restoredSteps,
       conflictVersion: null,
       closed: false,
     };
@@ -1302,7 +1392,7 @@ export function createWikiCollab(
                 ...s,
                 dirty: false,
                 editors: [],
-                liveSteps: [] as LiveProvenanceStep[],
+                liveSteps: [] as TrackedProvenanceStep[],
                 conflictVersion: null,
               };
               await persist(reset, copy, async (tx, page) => {
@@ -1338,7 +1428,8 @@ export function createWikiCollab(
       const s = sessions.get(name);
       if (loaded && s && !s.closed) {
         if (!s.dirty) return null;
-        if (s.liveSteps.length > 0) return { parentVersion: s.parentVersion, steps: [...s.liveSteps] };
+        if (s.liveSteps.length > 0)
+          return { parentVersion: s.parentVersion, steps: stripStepSeq(s.liveSteps) };
         const lastEditor = s.editors.at(-1);
         if (!lastEditor) return null;
         const body = await textOf(s, loaded).catch(() => null);
@@ -1348,9 +1439,18 @@ export function createWikiCollab(
           steps: [{ body, author: lastEditor, at: (s.editedAt ?? getDeps().now()).toISOString() }],
         };
       }
-      const reader = db ?? getDeps().db;
+      const deps = getDeps();
+      const reader = db ?? deps.db;
       const [saved] = await reader.select().from(wikiPageDocs).where(eq(wikiPageDocs.pageId, row.id));
       if (!saved?.dirty || saved.editors.length === 0) return null;
+      const persistedSteps = await readProvenanceSidecar(
+        deps.blobs,
+        wikiProvDraftKey(row.workspaceId, row.id),
+        saved.parentVersion,
+      );
+      if (persistedSteps && persistedSteps.length > 0) {
+        return { parentVersion: saved.parentVersion, steps: persistedSteps };
+      }
       const lastEditor = saved.editors.at(-1);
       if (!lastEditor) return null;
       const baseBody =

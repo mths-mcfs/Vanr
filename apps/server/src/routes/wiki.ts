@@ -598,7 +598,7 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(
       await readPage(c, me, async (tx, row) => {
         const overlay = await deps.wikiLive.liveProvenance(row, tx);
-        return provenanceOf(tx, row, overlay);
+        return provenanceOf(tx, row, overlay, deps.blobs);
       }),
     );
   });
@@ -1011,7 +1011,7 @@ export function registerWiki(app: Hono<AppEnv>) {
   // Manual, ACL-bound, SSRF-guarded Wiki Git sync (workspace admins only; zero auto-sync).
   app.get(`${WORKSPACE}/wiki/git`, async (c) => {
     const me = requirePermission(c, "configure");
-    return c.json(await getWikiGitConfig(c.get("deps"), me.workspaceId));
+    return c.json(await getWikiGitConfig(c.get("deps"), me.workspaceId, viewerOf(me)));
   });
 
   app.put(`${WORKSPACE}/wiki/git`, async (c) => {

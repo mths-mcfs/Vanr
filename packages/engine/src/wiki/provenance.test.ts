@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { deriveWikiProvenance, splitMarkdownBlocks } from "./provenance.ts";
+import { deriveWikiProvenance, provenanceBlockHash, splitMarkdownBlocks } from "./provenance.ts";
 
 const HUMAN = { type: "person" as const, id: "usr_ana" };
 const AGENT = { type: "agent" as const, id: "agt_scout", actingFor: "usr_ana" };
@@ -27,14 +27,53 @@ describe("splitMarkdownBlocks", () => {
       "| 1 | 2 |",
     ].join("\n");
 
-    expect(splitMarkdownBlocks(md)).toEqual([
-      { blockIndex: 0, startLine: 1, endLine: 1 },
-      { blockIndex: 1, startLine: 3, endLine: 4 },
-      { blockIndex: 2, startLine: 6, endLine: 8 },
-      { blockIndex: 3, startLine: 10, endLine: 10 },
-      { blockIndex: 4, startLine: 12, endLine: 13 },
-      { blockIndex: 5, startLine: 15, endLine: 17 },
+    expect(
+      splitMarkdownBlocks(md).map(({ blockIndex, blockType, startLine, endLine }) => ({
+        blockIndex,
+        blockType,
+        startLine,
+        endLine,
+      })),
+    ).toEqual([
+      { blockIndex: 0, blockType: "heading", startLine: 1, endLine: 1 },
+      { blockIndex: 1, blockType: "paragraph", startLine: 3, endLine: 4 },
+      { blockIndex: 2, blockType: "code", startLine: 6, endLine: 8 },
+      { blockIndex: 3, blockType: "blockquote", startLine: 10, endLine: 10 },
+      { blockIndex: 4, blockType: "list", startLine: 12, endLine: 13 },
+      { blockIndex: 5, blockType: "table", startLine: 15, endLine: 17 },
     ]);
+  });
+
+  test("treats CommonMark setext headings (--- and ===) as a single heading block", () => {
+    const md = [
+      "Release Plan",
+      "------------",
+      "",
+      "Sub Heading",
+      "===========",
+      "",
+      "Body paragraph.",
+      "",
+      "---",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(
+      blocks.map(({ blockIndex, blockType, startLine, endLine }) => [
+        blockIndex,
+        blockType,
+        startLine,
+        endLine,
+      ]),
+    ).toEqual([
+      [0, "heading", 1, 2],
+      [1, "heading", 4, 5],
+      [2, "paragraph", 7, 7],
+      [3, "thematic_break", 9, 9],
+    ]);
+    expect(blocks[0]?.textHash).toBe(provenanceBlockHash("Release Plan"));
+    expect(blocks[1]?.textHash).toBe(provenanceBlockHash("Sub Heading"));
+    expect(blocks[2]?.textHash).toBe(provenanceBlockHash("Body paragraph."));
   });
 
   test("returns empty list for blank documents", () => {
@@ -125,5 +164,57 @@ describe("deriveWikiProvenance", () => {
 
     expect(prov.version).toBe(2);
     expect(prov.blocks.map((b) => b.authorKind)).toEqual(["person", "agent"]);
+  });
+
+  test("preserves original authorship when an unchanged paragraph moves to another position", () => {
+    const prov = deriveWikiProvenance([
+      {
+        version: 1,
+        body: "# Roadmap\n\nHuman intro paragraph.\n",
+        author: HUMAN,
+        createdAt: "2026-11-01T10:00:00.000Z",
+      },
+      {
+        version: 2,
+        body: "# Roadmap\n\nHuman intro paragraph.\n\nAgent drafted section line 1.\nAgent drafted section line 2.\n",
+        author: AGENT,
+        createdAt: "2026-11-02T12:00:00.000Z",
+      },
+      {
+        version: 3,
+        // Human moves the unchanged Agent paragraph above the Human intro paragraph without editing its text.
+        body: "# Roadmap\n\nAgent drafted section line 1.\nAgent drafted section line 2.\n\nHuman intro paragraph.\n\nNew human footer.\n",
+        author: OTHER_HUMAN,
+        createdAt: "2026-11-03T14:00:00.000Z",
+      },
+    ]);
+
+    expect(prov.blocks).toHaveLength(4);
+    expect(prov.blocks[0]).toMatchObject({
+      blockType: "heading",
+      authorKind: "person",
+      author: HUMAN,
+      version: 1,
+    });
+    // Moved unchanged Agent block keeps Agent's original authorship and version!
+    expect(prov.blocks[1]).toMatchObject({
+      blockType: "paragraph",
+      authorKind: "agent",
+      author: AGENT,
+      version: 2,
+      updatedAt: "2026-11-02T12:00:00.000Z",
+    });
+    expect(prov.blocks[2]).toMatchObject({
+      blockType: "paragraph",
+      authorKind: "person",
+      author: HUMAN,
+      version: 1,
+    });
+    expect(prov.blocks[3]).toMatchObject({
+      blockType: "paragraph",
+      authorKind: "person",
+      author: OTHER_HUMAN,
+      version: 3,
+    });
   });
 });

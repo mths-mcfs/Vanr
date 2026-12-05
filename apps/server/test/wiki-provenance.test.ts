@@ -177,4 +177,141 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "preserves multi-author live attribution across overlapping edits, rebase onto agent save, offline reload, and publish",
+    async () => {
+      const { workspaceId, ana, beto, scout } = await team();
+      const created = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Collab Spec",
+        body: "# Spec\n\nSection A.\n\nSection B.\n\nSection C.\n",
+      });
+
+      const docKey = `wiki/${workspaceId}/${created.slug}`;
+      const liveAna = connect(server, ana.browser, workspaceId, docKey);
+      const liveBeto = connect(server, beto.browser, workspaceId, docKey);
+      try {
+        await Promise.all([liveAna.synced, liveBeto.synced]);
+
+        // Overlapping edits by Ana (Section A) and Beto (Section B).
+        await liveAna.edit((md) => md.replace("Section A.", "Section A edited by Ana."));
+        await until(async () => (await liveBeto.md()).includes("Section A edited by Ana."));
+        await liveBeto.edit((md) => md.replace("Section B.", "Section B edited by Beto."));
+        await until(async () => (await liveAna.md()).includes("Section B edited by Beto."));
+
+        // Wait for debounced draft persistence so provenance sidecar is written to storage.
+        await until(async () => {
+          const r = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`);
+          const p = r.body as WikiPageProvenance;
+          return (
+            p.hasLiveEdits &&
+            p.blocks[1]?.author.id === ana.user.id &&
+            p.blocks[2]?.author.id === beto.user.id
+          );
+        });
+
+        // External agent save on disjoint Section C triggers live rebase (`reconcile`).
+        const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
+        await savePage(server.deps, {
+          row,
+          author: { type: "agent", id: scout.id, actingFor: ana.user.id },
+          canBypassLock: false,
+          parentVersion: 1,
+          body: "# Spec\n\nSection A.\n\nSection B.\n\nSection C authored by Scout.\n",
+          note: "agent section c",
+        });
+
+        await until(async () => (await liveAna.md()).includes("Section C authored by Scout."));
+
+        // After rebase, Ana's block stays Ana, Beto's stays Beto, and Section C is Agent!
+        const afterRebase = (
+          await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
+        ).body as WikiPageProvenance;
+        expect(afterRebase.version).toBe(2);
+        expect(afterRebase.hasLiveEdits).toBe(true);
+        expect(afterRebase.blocks[1]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: ana.user.id },
+          source: "live",
+        });
+        expect(afterRebase.blocks[2]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: beto.user.id },
+          source: "live",
+        });
+        expect(afterRebase.blocks[3]).toMatchObject({
+          authorKind: "agent",
+          author: { type: "agent", id: scout.id },
+          version: 2,
+          source: "revision",
+        });
+
+        // Publish multi-author collaborative draft as Ana -> Beto's block MUST retain Beto's attribution!
+        await ana.api.wiki.publishWikiPageDraft(workspaceId, created.slug);
+        const afterPublish = (
+          await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
+        ).body as WikiPageProvenance;
+        expect(afterPublish.version).toBe(3);
+        expect(afterPublish.hasLiveEdits).toBe(false);
+        expect(afterPublish.blocks[1]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: ana.user.id },
+          version: 3,
+          source: "revision",
+        });
+        expect(afterPublish.blocks[2]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: beto.user.id },
+          version: 3,
+          source: "revision",
+        });
+        expect(afterPublish.blocks[3]).toMatchObject({
+          authorKind: "agent",
+          author: { type: "agent", id: scout.id },
+          version: 2,
+          source: "revision",
+        });
+
+        // Now verify offline draft sidecar survives unload when a dirty draft cannot auto-publish (conflict):
+        // Ana edits Section A and Beto edits Section B; Scout saves a conflicting change to Section A.
+        await liveAna.edit((md) => md.replace("Section A edited by Ana.", "Section A round 2 by Ana."));
+        await until(async () => (await liveBeto.md()).includes("Section A round 2 by Ana."));
+        await liveBeto.edit((md) => md.replace("Section B edited by Beto.", "Section B round 2 by Beto."));
+        await until(async () => (await liveAna.md()).includes("Section B round 2 by Beto."));
+        const rowV3 = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
+        await savePage(server.deps, {
+          row: rowV3,
+          author: { type: "agent", id: scout.id, actingFor: ana.user.id },
+          canBypassLock: false,
+          parentVersion: 3,
+          body: "# Spec\n\nSection A conflicting edit by Scout.\n\nSection B edited by Beto.\n\nSection C authored by Scout.\n",
+          note: "agent conflict",
+        });
+        // Close both sockets: because the draft has a conflict, beforeUnloadDocument leaves it dirty on disk!
+        liveAna.close();
+        liveBeto.close();
+        // Wait for unload + persisted offline read:
+        await Bun.sleep(150);
+        const offlineDraft = (
+          await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
+        ).body as WikiPageProvenance;
+        expect(offlineDraft.version).toBe(4);
+        expect(offlineDraft.hasLiveEdits).toBe(true);
+        expect(offlineDraft.blocks[1]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: ana.user.id },
+          source: "live",
+        });
+        expect(offlineDraft.blocks[2]).toMatchObject({
+          authorKind: "person",
+          author: { type: "person", id: beto.user.id },
+          source: "live",
+        });
+      } finally {
+        liveAna.close();
+        liveBeto.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });

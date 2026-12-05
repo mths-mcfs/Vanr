@@ -17,6 +17,8 @@ export type SocketSource = {
   wikiSocket?: new (
     url: string,
   ) => WebSocket;
+  /** Optional socket factory for collaborative `.excalidraw` whiteboard rooms in tests. */
+  whiteboardSocket?: (url: string) => SocketLike;
 };
 
 /** The browser's own WebSocket, against this origin. */

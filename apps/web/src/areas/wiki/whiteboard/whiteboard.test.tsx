@@ -2,7 +2,8 @@
 // self-hosted asset path, Vanr light/dark theme sync, Drive sync, and isolation from .canvas.
 import { describe, expect, mock, test } from "bun:test";
 import { act, screen, waitFor } from "@testing-library/react";
-import { useEffect } from "react";
+import type { SocketLike } from "@vanr/client";
+import { useEffect, useRef, useState } from "react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { memoryStore, STORAGE_KEYS } from "../../../platform/storage.ts";
 import {
@@ -26,18 +27,28 @@ type MockExcalidrawProps = {
 
 const captured: { props: MockExcalidrawProps | null } = { props: null };
 const latestProps = (): MockExcalidrawProps | null => captured.props;
-let mockElements: unknown[] = [];
 
 mock.module("@excalidraw/excalidraw/index.css", () => ({}));
 mock.module("@excalidraw/excalidraw", () => ({
   Excalidraw(props: MockExcalidrawProps) {
     captured.props = props;
+    const [elements, setElements] = useState<unknown[]>(() =>
+      Array.isArray(props.initialData?.elements) ? [...props.initialData.elements] : [],
+    );
+    const elementsRef = useRef<unknown[]>(elements);
+    elementsRef.current = elements;
     useEffect(() => {
-      mockElements = Array.isArray(props.initialData?.elements) ? [...props.initialData.elements] : [];
       props.excalidrawAPI?.({
-        getSceneElements: () => mockElements,
+        getSceneElements: () => elementsRef.current,
         getAppState: () => ({ gridSize: 20, theme: props.theme ?? "light" }),
         getFiles: () => ({}),
+        updateScene: (scene: { elements?: unknown[] }) => {
+          if (Array.isArray(scene.elements)) {
+            elementsRef.current = [...scene.elements];
+            setElements(elementsRef.current);
+          }
+        },
+        addFiles: () => {},
       });
     }, [props]);
 
@@ -47,24 +58,27 @@ mock.module("@excalidraw/excalidraw", () => ({
         data-theme={props.theme}
         data-lang={props.langCode}
         data-readonly={String(Boolean(props.viewModeEnabled))}
+        data-element-count={String(elements.length)}
       >
         <button
           type="button"
           onClick={() => {
-            mockElements = [
-              ...mockElements,
+            const next = [
+              ...elementsRef.current,
               {
-                id: "rect_new",
+                id: `rect_${elementsRef.current.length + 1}`,
                 type: "rectangle",
                 x: 10,
                 y: 20,
                 width: 120,
                 height: 60,
                 version: 1,
-                versionNonce: 42,
+                versionNonce: 42 + elementsRef.current.length,
               },
             ];
-            props.onChange?.(mockElements, { theme: props.theme }, {});
+            elementsRef.current = next;
+            setElements(next);
+            props.onChange?.(next, { theme: props.theme }, {});
           }}
         >
           Draw rectangle
@@ -388,5 +402,393 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     await act(async () => {});
     expect(board.getAttribute("data-theme")).toBe("dark");
     expect(latestProps()?.theme).toBe("dark");
+  });
+
+  test("Finding 9a: preserves Excalidraw 0.18.1 cropped images, elbow arrow segments, and safe customData on round-trip", () => {
+    const raw = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "https://excalidraw.com",
+      elements: [
+        {
+          id: "img_cropped",
+          type: "image",
+          x: 40,
+          y: 50,
+          width: 240,
+          height: 160,
+          angle: 0,
+          strokeColor: "transparent",
+          backgroundColor: "transparent",
+          fillStyle: "solid",
+          strokeWidth: 2,
+          strokeStyle: "solid",
+          roughness: 1,
+          opacity: 100,
+          groupIds: [],
+          frameId: null,
+          index: "a0",
+          roundness: null,
+          seed: 123,
+          version: 4,
+          versionNonce: 999,
+          isDeleted: false,
+          boundElements: null,
+          updated: 1700000000000,
+          link: null,
+          locked: false,
+          fileId: "file_png_1",
+          status: "saved",
+          scale: [1, 1],
+          crop: {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+            naturalWidth: 640,
+            naturalHeight: 480,
+          },
+          customData: { layer: "architecture", tags: ["v2"] },
+        },
+        {
+          id: "elbow_arrow",
+          type: "arrow",
+          x: 100,
+          y: 120,
+          width: 180,
+          height: 90,
+          points: [
+            [0, 0],
+            [90, 0],
+            [90, 90],
+            [180, 90],
+          ],
+          elbowed: true,
+          fixedSegments: [{ start: [90, 0], end: [90, 90], index: 1 }],
+          startIsSpecial: true,
+          endIsSpecial: false,
+          startBinding: { elementId: "img_cropped", focus: 0, gap: 4, fixedPoint: [1, 0.5] },
+          endBinding: null,
+          startArrowhead: null,
+          endArrowhead: "arrow",
+        },
+      ],
+      appState: { viewBackgroundColor: "#ffffff", gridSize: 20 },
+      files: {
+        file_png_1: {
+          id: "file_png_1",
+          mimeType: "image/png",
+          dataURL: "data:image/png;base64,iVBORw0KGgo=",
+        },
+      },
+    });
+
+    const parsed = parseExcalidraw(raw);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const img = parsed.document.elements[0];
+    expect(img?.crop).toEqual({
+      x: 10,
+      y: 20,
+      width: 300,
+      height: 200,
+      naturalWidth: 640,
+      naturalHeight: 480,
+    });
+    expect(img?.customData).toEqual({ layer: "architecture", tags: ["v2"] });
+
+    const elbow = parsed.document.elements[1];
+    expect(elbow?.elbowed).toBe(true);
+    expect(elbow?.fixedSegments).toEqual([{ start: [90, 0], end: [90, 90], index: 1 }]);
+    expect(elbow?.startIsSpecial).toBe(true);
+    expect(elbow?.endIsSpecial).toBe(false);
+
+    // Serialize and re-parse -> fields survive complete round-trip!
+    const serialized = serializeExcalidraw(parsed.document);
+    expect(serialized.ok).toBe(true);
+    if (!serialized.ok) return;
+    const roundTrip = parseExcalidraw(serialized.json);
+    expect(roundTrip.ok).toBe(true);
+    if (!roundTrip.ok) return;
+    expect(roundTrip.document.elements[0]?.crop).toEqual(img?.crop);
+    expect(roundTrip.document.elements[1]?.fixedSegments).toEqual(elbow?.fixedSegments);
+    expect(roundTrip.document.elements[1]?.startIsSpecial).toBe(true);
+    expect(roundTrip.document.elements[1]?.endIsSpecial).toBe(false);
+  });
+
+  test("Finding 8: preserves pending whiteboard edits on 409 version conflict and retries over latest version", async () => {
+    const server = newServer();
+    const boardJson = createEmptyExcalidraw("light");
+    server.files.files.push({
+      id: "fil_conflict_board",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "conflict.excalidraw",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: null,
+          content: {
+            kind: "file",
+            name: "conflict.excalidraw",
+            size: boardJson.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: boardJson,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_conflict_board",
+      signedInAs: "usr_ana",
+      server,
+    });
+
+    await screen.findByTestId("mock-excalidraw");
+    await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
+    await waitFor(() => expect(screen.getByText("Unsaved changes")).toBeDefined());
+
+    // Another collaborator saves version 2 on the server while Ana has pending edits!
+    const boardFile = server.files.files.find((f) => f.id === "fil_conflict_board");
+    boardFile?.versions.push({
+      version: 2,
+      createdAt: "2026-11-10T10:05:00Z",
+      author: { id: "usr_iris", type: "person" },
+      note: "remote edit",
+      content: {
+        kind: "file",
+        name: "conflict.excalidraw",
+        size: boardJson.length,
+        contentType: "application/json",
+        detectedType: "application/json",
+        text: boardJson,
+        hasPreview: false,
+        hasThumb: false,
+        extract: "none",
+        extractError: null,
+        totalPages: 0,
+      },
+    });
+
+    // Saving conditionally on parentVersion=1 hits 409 -> conflict banner appears and pending edits STAY!
+    await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
+    expect(await screen.findByText("A newer whiteboard version was saved")).toBeDefined();
+    expect(screen.getByText("Unsaved changes")).toBeDefined();
+    expect(screen.getByTestId("mock-excalidraw").getAttribute("data-element-count")).toBe("1");
+
+    // Clicking "Save over version 2" sends parentVersion=2 and succeeds (version 3)!
+    await app.user.click(screen.getByRole("button", { name: "Save over version 2" }));
+    await waitFor(() => expect(boardFile?.versions.length).toBe(3));
+    expect(screen.queryByText("A newer whiteboard version was saved")).toBeNull();
+  });
+
+  test("Finding 8: synchronizes live whiteboard edits between two co-editors over shared socket room", async () => {
+    const server = newServer();
+    const boardJson = createEmptyExcalidraw("light");
+    server.files.files.push({
+      id: "fil_live_board",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "collab.excalidraw",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: null,
+          content: {
+            kind: "file",
+            name: "collab.excalidraw",
+            size: boardJson.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: boardJson,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    // In-memory co-editing room hub connecting two SocketLike peers.
+    const peers: Array<{ user: { userId: string; name: string }; sock: SocketLike }> = [];
+    const makeWhiteboardSocket = (user: { userId: string; name: string }) => (): SocketLike => {
+      let state = 1;
+      const sock: SocketLike = {
+        get readyState() {
+          return state;
+        },
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data: string) {
+          const msg = JSON.parse(data) as { type: string; scene?: string };
+          if (msg.type === "scene" && typeof msg.scene === "string") {
+            for (const p of peers) {
+              if (p.sock === sock) continue;
+              p.sock.onmessage?.({
+                data: JSON.stringify({
+                  type: "scene",
+                  scene: msg.scene,
+                  baseVersion: 1,
+                  senderId: user.userId,
+                  senderName: user.name,
+                }),
+              });
+            }
+          }
+        },
+        close() {
+          state = 3;
+          const idx = peers.findIndex((p) => p.sock === sock);
+          if (idx >= 0) peers.splice(idx, 1);
+        },
+      };
+      peers.push({ user, sock });
+      queueMicrotask(() => {
+        sock.onopen?.({});
+        const peerList = peers.map((p) => p.user);
+        sock.onmessage?.({
+          data: JSON.stringify({ type: "welcome", baseVersion: 1, scene: null, peers: peerList }),
+        });
+        for (const p of peers) {
+          p.sock.onmessage?.({ data: JSON.stringify({ type: "peers", peers: peerList }) });
+        }
+      });
+      return sock;
+    };
+
+    const appA = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_live_board",
+      signedInAs: "usr_ana",
+      server,
+      whiteboardSocket: makeWhiteboardSocket({ userId: "usr_ana", name: "Ana" }),
+    });
+    const appB = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_live_board",
+      signedInAs: "usr_iris",
+      server,
+      whiteboardSocket: makeWhiteboardSocket({ userId: "usr_iris", name: "Iris" }),
+    });
+
+    const boards = await screen.findAllByTestId("mock-excalidraw");
+    expect(boards).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByText("2 people here").length).toBeGreaterThanOrEqual(1));
+
+    // Ana draws a rectangle -> Iris's whiteboard receives the live scene update!
+    const drawButtons = screen.getAllByRole("button", { name: "Draw rectangle" });
+    await appA.user.click(drawButtons[0] as HTMLElement);
+    await waitFor(() => expect(boards[1]?.getAttribute("data-element-count")).toBe("1"));
+
+    appA.unmount();
+    appB.unmount();
+  });
+
+  test("Finding 8: clicking a .excalidraw attachment link inside a wiki page opens WhiteboardDialog directly", async () => {
+    captured.props = null;
+    const server = newServer();
+    const boardJson = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      elements: [],
+      appState: {},
+      files: {},
+    });
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      slug: "system-map",
+      title: "System map",
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "System map",
+          body: "See [[arch.excalidraw]] for the diagram.\n",
+          author: { type: "person", id: "usr_ana" },
+          at: "2026-11-10T10:00:00Z",
+          note: null,
+        },
+      ],
+    });
+    server.wiki.attachments.push({
+      fileId: "fil_wiki_board",
+      path: "wiki/arch.excalidraw",
+      contentType: "application/vnd.excalidraw+json",
+    });
+    server.files.files.push({
+      id: "fil_wiki_board",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "arch.excalidraw",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: null,
+          content: {
+            kind: "file",
+            name: "arch.excalidraw",
+            size: boardJson.length,
+            contentType: "application/vnd.excalidraw+json",
+            detectedType: "application/json",
+            text: boardJson,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/wiki/system-map",
+      signedInAs: "usr_ana",
+      server,
+    });
+    const link = await screen.findByRole("link", { name: "arch.excalidraw" });
+    await app.user.click(link);
+    // Opens WhiteboardDialog in-place without navigating to /files!
+    await screen.findByTestId("mock-excalidraw");
+    expect(app.address()).toBe("/workspace/workspace_birchwood/wiki/system-map");
+    app.unmount();
   });
 });

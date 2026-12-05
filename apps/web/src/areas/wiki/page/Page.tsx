@@ -55,6 +55,7 @@ import {
   useRole,
   useWikiRefresh,
 } from "../shared.tsx";
+import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
 import { AccessDialog, accessSummary } from "./Access.tsx";
 import {
   Annotations,
@@ -109,6 +110,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [busy, setBusy] = useState<ReadonlySet<Exclude<Busy, null>>>(new Set());
   const [title, setTitle] = useState<string | null>(null);
   const [history, setHistory] = useState(false);
+  const [openWhiteboardId, setOpenWhiteboardId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [sharing, setSharing] = useState(false);
   // Who reads the page is being saved: restricting moves it to a new address and closes this live document.
@@ -280,7 +282,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         if (to === slug && anchor !== null && editor.current?.scrollToHeading(anchor) === true) return;
         void go("wikiPage", { workspaceId, pageId: to }, anchor === null ? {} : { search: { at: anchor } });
       },
-      openFile: (fileId: string) => void go("files", { workspaceId }, { search: { file: fileId } }),
+      openFile: (fileId: string) => {
+        const attachment = (attachments.data ?? []).find((file) => file.fileId === fileId);
+        if (attachment !== undefined && /\.excalidraw$/i.test(attachment.path)) {
+          setOpenWhiteboardId(fileId);
+          return;
+        }
+        void go("files", { workspaceId }, { search: { file: fileId } });
+      },
       imageUrl: async (fileId: string) => {
         const download = await api.getFileBlob({ workspaceId, fileId, query: {} });
         return URL.createObjectURL(await download.blob());
@@ -296,7 +305,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             ? href("files", { workspaceId }, { file: resolved.fileId })
             : href("wiki", { workspaceId }, { new: target }),
     }),
-    [api, create, go, resolve, slug, workspaceId],
+    [api, attachments.data, create, go, resolve, slug, workspaceId],
   );
   // Each source keeps its identity while its document is the same: a new object would make the editor
   // again, losing the cursor and the undo history (a pin or a status change gives a new page object).
@@ -844,6 +853,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               void go("wikiPage", { workspaceId, pageId: saved.slug }, { replace: true });
             } else setSharing(false);
           }}
+        />
+      )}
+      {openWhiteboardId !== null && (
+        <WhiteboardDialog
+          workspaceId={workspaceId}
+          initialFileId={openWhiteboardId}
+          onClose={() => setOpenWhiteboardId(null)}
         />
       )}
       {history && (

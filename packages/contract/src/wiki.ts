@@ -270,13 +270,24 @@ export interface WikiTopRead {
 
 export type WikiAuthorKind = "person" | "agent";
 
+export type WikiProvenanceBlockType =
+  | "blockquote"
+  | "code"
+  | "heading"
+  | "list"
+  | "paragraph"
+  | "table"
+  | "thematic_break";
+
 export interface WikiProvenanceBlock {
   author: ActorRef & { actingFor?: string };
   authorKind: WikiAuthorKind;
   blockIndex: number;
+  blockType: WikiProvenanceBlockType;
   endLine: number;
   source: "live" | "revision";
   startLine: number;
+  textHash: string;
   updatedAt: string;
   version: number | null;
 }
@@ -297,9 +308,16 @@ export interface WikiPageProvenance {
   version: number;
 }
 
-export type WikiGitConflictKind = "content" | "delete_modify" | "restricted_collision";
+export type WikiGitConflictKind =
+  | "branch_missing"
+  | "content"
+  | "delete_modify"
+  | "frontmatter_error"
+  | "path_unsupported"
+  | "restricted_collision";
 
 export interface WikiGitConflict {
+  detail?: string | null;
   kind: WikiGitConflictKind;
   localContent: string | null;
   path: string;

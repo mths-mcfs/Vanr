@@ -94,6 +94,53 @@ const RoundnessSchema = z
   .strict()
   .nullable();
 
+const ImageCropSchema = z
+  .object({
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite().min(0),
+    height: z.number().finite().min(0),
+    naturalWidth: z.number().finite().min(0),
+    naturalHeight: z.number().finite().min(0),
+  })
+  .strict()
+  .nullable();
+
+const FixedSegmentSchema = z
+  .object({
+    start: PointTupleSchema,
+    end: PointTupleSchema,
+    index: z.number().int().min(0),
+  })
+  .strict();
+
+const FORBIDDEN_CUSTOM_DATA_KEYS = new Set(["html", "srcdoc", "generationData", "script"]);
+
+function isSafeCustomDataValue(value: unknown, depth: number): boolean {
+  if (depth > 4) return false;
+  if (value === null || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") return value.length <= 1024;
+  if (Array.isArray(value)) {
+    return value.length <= 64 && value.every((item) => isSafeCustomDataValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > 20) return false;
+    return entries.every(
+      ([k, v]) =>
+        !DANGEROUS_KEYS.has(k) &&
+        !FORBIDDEN_CUSTOM_DATA_KEYS.has(k.toLowerCase()) &&
+        isSafeCustomDataValue(v, depth + 1),
+    );
+  }
+  return false;
+}
+
+const SafeCustomDataSchema = z
+  .record(z.string().min(1).max(64), z.unknown())
+  .refine((obj) => isSafeCustomDataValue(obj, 0) && JSON.stringify(obj).length <= 4096, "unsafe customData");
+
 const SafeColorSchema = z.string().max(64).regex(SAFE_COLOR_RE);
 
 export const ExcalidrawElementSchema = z
@@ -129,6 +176,7 @@ export const ExcalidrawElementSchema = z
       .optional()
       .transform((value) => (typeof value === "string" ? sanitizeWhiteboardUrl(value) : null)),
     locked: z.boolean().optional(),
+    customData: SafeCustomDataSchema.optional(),
     // Text elements
     text: z.string().max(100_000).optional(),
     originalText: z.string().max(100_000).optional(),
@@ -139,7 +187,7 @@ export const ExcalidrawElementSchema = z
     containerId: z.string().max(128).nullable().optional(),
     autoResize: z.boolean().optional(),
     lineHeight: z.number().finite().min(0.1).max(10).optional(),
-    // Linear & freedraw elements
+    // Linear, elbow arrow & freedraw elements
     points: z.array(PointTupleSchema).max(10_000).optional(),
     lastCommittedPoint: PointTupleSchema.nullable().optional(),
     startBinding: BindingSchema.nullable().optional(),
@@ -147,12 +195,17 @@ export const ExcalidrawElementSchema = z
     startArrowhead: z.string().max(32).nullable().optional(),
     endArrowhead: z.string().max(32).nullable().optional(),
     elbowed: z.boolean().optional(),
+    fixedSegments: z.array(FixedSegmentSchema).max(1_000).nullable().optional(),
+    startIsSpecial: z.boolean().nullable().optional(),
+    endIsSpecial: z.boolean().nullable().optional(),
+    polygon: z.boolean().optional(),
     pressures: z.array(z.number().finite()).max(10_000).optional(),
     simulatePressure: z.boolean().optional(),
     // Image & frame elements
     fileId: z.string().max(128).nullable().optional(),
     status: z.enum(["pending", "saved", "error"]).optional(),
     scale: z.tuple([z.number().finite(), z.number().finite()]).optional(),
+    crop: ImageCropSchema.optional(),
     name: z.string().max(256).nullable().optional(),
   })
   .strip();

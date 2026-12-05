@@ -236,6 +236,9 @@ const WRITES: Record<string, How> = {
   "wiki-git.ts deleteWikiGitConfig: delete(connections)": {
     ends: "removes workspace wiki Git sync config (workspace-scoped, no agent)",
   },
+  "wiki-git.ts finalizeSyncRow: update(connections)": {
+    books: "lease-fenced workspace wiki Git sync summary and manifest (workspace-scoped, no agent)",
+  },
   "wiki-git.ts releaseSyncLock: update(connections)": {
     books: "clears workspace wiki Git sync lease (workspace-scoped, no agent)",
   },
