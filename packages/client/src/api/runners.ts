@@ -1,7 +1,7 @@
 // Runners (the paired hosts agents work on), their pairing, the agent's environment and its network requests.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
-import { endpoint as e, NOTHING } from "../endpoint.ts";
+import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 import { DesktopRelease, RunnerOutages } from "./shapes.ts";
 
@@ -110,4 +110,30 @@ export const runners = {
     "/api/v1/workspaces/:workspaceId/network-requests/:networkRequestId",
     C.NetworkRequest,
   ),
+  getRunTerminal: e("GET", "/api/v1/workspaces/:workspaceId/runs/:runId/terminal", C.RunTerminalStatus),
+  checkRunTerminal: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/status",
+    C.RunTerminalStatus,
+  ).body<{ leaseId?: string }>(),
+  takeoverRunTerminal: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/takeover",
+    C.RunTerminalStatus,
+  ).body<{ action: "acquire" | "release"; attemptId: string; leaseId: string }>(),
+  sendRunTerminalInput: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/input",
+    C.RunTerminalInputResult,
+  ).body<{ attemptId: string; leaseId: string; data: string }>(),
+  resizeRunTerminal: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/resize",
+    C.RunTerminalResizeResult,
+  ).body<{ attemptId: string; leaseId: string; cols: number; rows: number }>(),
+  streamRunTerminal: e("POST", "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/stream", DOWNLOAD).body<{
+    attemptId: string;
+    leaseId: string;
+    afterOffset?: number;
+  }>(),
 };

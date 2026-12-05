@@ -1,0 +1,36 @@
+/* Scoped styles for interactive live terminal keyboard takeover. */
+@layer vanr.app {
+  .terminal-takeover__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .terminal-takeover__status {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-decision-wash);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-xs);
+    font-weight: var(--vr-weight-medium);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .terminal-takeover__note {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .terminal-takeover__surface[data-interactive="true"] {
+    border: 2px solid var(--vr-decision);
+    outline: var(--vr-border) solid var(--vr-decision);
+    outline-offset: -1px;
+  }
+}

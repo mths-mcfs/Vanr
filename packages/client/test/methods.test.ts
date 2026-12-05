@@ -95,6 +95,15 @@ const EXTRAS: Record<string, string> = {
     "how many private drafts an agent writes for others, for its owner and admins (P34, A27); after the table",
   stopPrivateDrafts:
     "stops an agent's private drafts for others without showing them (P34, A27); after the table",
+  getRunTerminal: "live interactive terminal status and controller lease for a run (#228); after the table",
+  checkRunTerminal:
+    "checks live interactive terminal status with a tab leaseId in the JSON body (#228); after the table",
+  takeoverRunTerminal:
+    "acquires or releases keyboard control of a live interactive terminal (#228); after the table",
+  sendRunTerminalInput: "sends keyboard input to an active interactive terminal (#228); after the table",
+  resizeRunTerminal: "resizes an active interactive terminal PTY (#228); after the table",
+  streamRunTerminal:
+    "streams ephemeral post-input live terminal output to the active controller (#228); after the table",
   listExternalChannelBridges:
     "lists external channel bridges (Chatwoot, UAZAPI, Z-API) for admins (#228 PR-3H); after the table",
   createExternalChannelBridge: "creates an external channel bridge for admins (#228 PR-3H); after the table",

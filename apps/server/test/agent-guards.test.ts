@@ -256,6 +256,22 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
     checked: "routines: a replay is a routine run, which refuses an archived agent (agent_gone)",
   },
   "POST /runs/:runId/cancel": { ends: "stops a run" },
+  "POST /runs/:runId/terminal/takeover": {
+    checked:
+      "terminal: acquiring keyboard control refuses an archived agent (agent.archived); release stays open",
+  },
+  "POST /runs/:runId/terminal/input": {
+    checked: "terminal: sending terminal input refuses an archived agent (agent.archived)",
+  },
+  "POST /runs/:runId/terminal/resize": {
+    checked: "terminal: resizing a terminal refuses an archived agent (agent.archived)",
+  },
+  "POST /runs/:runId/terminal/stream": {
+    checked: "terminal: streaming live terminal output refuses an archived agent (agent.archived)",
+  },
+  "POST /runs/:runId/terminal/status": {
+    none: "terminal: reads live terminal status without mutating state (leaseId in body stays out of URL logs)",
+  },
   "POST /connector-tasks/:taskId/cancel": { ends: "cancels an MCP task" },
   "DELETE /channels/:channelId/members/agents/:agentId": { ends: "takes the agent out of a channel" },
   "POST /assignments/:assignmentId/close": { ends: "closes the assignment" },
