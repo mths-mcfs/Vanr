@@ -186,12 +186,48 @@ function secretFormPattern(form: string): RegExp {
   return new RegExp(parts.join(""), "g");
 }
 
+interface FormCursor {
+  readonly form: string;
+  readonly re: RegExp | null;
+  nextStart: number;
+  nextEnd: number;
+}
+
+function advanceCursor(m: FormCursor, raw: string, from: number): void {
+  if (from >= raw.length) {
+    m.nextStart = -1;
+    m.nextEnd = -1;
+    return;
+  }
+  if (m.re !== null) {
+    m.re.lastIndex = from;
+    const hit = m.re.exec(raw);
+    if (hit === null) {
+      m.nextStart = -1;
+      m.nextEnd = -1;
+    } else {
+      m.nextStart = hit.index;
+      m.nextEnd = hit.index + hit[0].length;
+    }
+  } else {
+    const at = raw.indexOf(m.form, from);
+    if (at === -1) {
+      m.nextStart = -1;
+      m.nextEnd = -1;
+    } else {
+      m.nextStart = at;
+      m.nextEnd = at + m.form.length;
+    }
+  }
+}
+
 /**
  * Removes echoed connection credentials from an outbound tool result without truncating or stripping lines.
- * Matches every credential form against the original text and merges overlapping spans before replacing, so
- * overlapping literal + percent-encoded forms collapse cleanly into `[redacted]` with no leaked prefix.
+ * Uses a single-pass streaming interval merge with O(K) auxiliary memory (one cursor per distinct form) so
+ * overlapping/adjacent literal and percent-encoded forms collapse cleanly into `[redacted]` without
+ * materializing or sorting a per-match tuple array on large match-dense responses.
  */
-function redactToolOutput(
+export function redactToolOutput(
   raw: string,
   secrets: readonly string[],
   redact?: (text: string) => string,
@@ -212,39 +248,56 @@ function redactToolOutput(
       if (f) forms.add(f);
     }
   }
-  const ranges: [number, number][] = [];
-  for (const f of forms) {
-    if (f.includes("%")) {
-      const re = secretFormPattern(f);
-      for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
-        ranges.push([m.index, m.index + m[0].length]);
-        re.lastIndex = m.index + 1;
-      }
-    } else {
-      for (let at = raw.indexOf(f); at !== -1; at = raw.indexOf(f, at + 1)) {
-        ranges.push([at, at + f.length]);
-      }
-    }
-  }
   let out = raw;
-  if (ranges.length > 0) {
-    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-    const merged: [number, number][] = [];
-    for (const [start, end] of ranges) {
-      const prev = merged.at(-1);
-      if (prev && start <= prev[1]) {
-        if (end > prev[1]) prev[1] = end;
-      } else {
-        merged.push([start, end]);
+  if (forms.size > 0 && raw.length > 0) {
+    const cursors: FormCursor[] = [];
+    for (const form of forms) {
+      const m: FormCursor = {
+        form,
+        re: form.includes("%") ? secretFormPattern(form) : null,
+        nextStart: -1,
+        nextEnd: -1,
+      };
+      advanceCursor(m, raw, 0);
+      if (m.nextStart !== -1) cursors.push(m);
+    }
+    if (cursors.length > 0) {
+      let result = "";
+      let written = 0;
+      for (;;) {
+        let best: FormCursor | null = null;
+        for (const m of cursors) {
+          if (
+            m.nextStart !== -1 &&
+            (best === null ||
+              m.nextStart < best.nextStart ||
+              (m.nextStart === best.nextStart && m.nextEnd > best.nextEnd))
+          ) {
+            best = m;
+          }
+        }
+        if (best === null) break;
+        const start = best.nextStart;
+        let end = best.nextEnd;
+        advanceCursor(best, raw, Math.max(best.nextStart + 1, end - best.form.length + 1));
+        let extended = true;
+        while (extended) {
+          extended = false;
+          for (const m of cursors) {
+            while (m.nextStart !== -1 && m.nextStart <= end) {
+              if (m.nextEnd > end) {
+                end = m.nextEnd;
+                extended = true;
+              }
+              advanceCursor(m, raw, Math.max(m.nextStart + 1, end - m.form.length + 1));
+            }
+          }
+        }
+        result += raw.slice(written, start) + REDACTED;
+        written = end;
       }
+      out = result + raw.slice(written);
     }
-    let result = "";
-    let cursor = 0;
-    for (const [start, end] of merged) {
-      result += raw.slice(cursor, start) + REDACTED;
-      cursor = end;
-    }
-    out = result + raw.slice(cursor);
   }
   return redact ? redact(out) : out;
 }

@@ -21,7 +21,6 @@ import {
   EXTRACT_TIMEOUT_MS,
   extractPreparedZipDocument,
   type Page,
-  type SlideMeta,
 } from "./drive-extract-core";
 import { confirmBlobs, DestinationChanged, discardBlob, StorageUnavailable } from "./integrations/storage";
 import { log } from "./logger";
@@ -84,18 +83,18 @@ type WorkerMessage = { child: number | null } | { ok: true; pages: Page[] } | { 
 
 type ZipPrepMessage =
   | { ok: true; empty: true }
-  | { ok: true; empty: false; stdin: Uint8Array; slideMeta: SlideMeta }
+  | { ok: true; empty: false; stdin: Uint8Array; slideOrder: number[] | null }
   | { ok: false; error: string };
 
 /**
- * Phase A of zip extraction: runs synchronous `readZip` + `zipSync` inside a terminable Worker so slow or
- * hostile archives never block the server's main event loop and can be preempted cleanly with zero native
- * child processes spawned inside the Worker.
+ * Phase A of zip extraction: runs synchronous `readZip`, `zipSync`, and PPTX slide-order parsing inside a
+ * terminable Worker so slow or hostile archives never block the server's main event loop and can be
+ * preempted cleanly with zero native child processes spawned inside the Worker.
  */
 function prepareZipInWorker(
   bytes: Uint8Array,
   timeoutMs: number,
-): Promise<{ stdin: Uint8Array; slideMeta: SlideMeta } | null> {
+): Promise<{ stdin: Uint8Array; slideOrder: number[] | null } | null> {
   if (timeoutMs <= 0) return Promise.reject(new Error("extraction timed out"));
   const worker = new Worker(new URL("./drive-extract-core.ts", import.meta.url).href);
   return new Promise((resolve, reject) => {
@@ -115,7 +114,7 @@ function prepareZipInWorker(
       settled = true;
       cleanup();
       if (!data.ok) reject(new Error(data.error));
-      else resolve(data.empty ? null : { stdin: data.stdin, slideMeta: data.slideMeta });
+      else resolve(data.empty ? null : { stdin: data.stdin, slideOrder: data.slideOrder });
     };
     worker.onerror = (e) => {
       if (settled) return;
@@ -151,7 +150,7 @@ export async function extractInWorker(
     const prepared = await prepareZipInWorker(bytes, timeoutMs);
     if (!prepared) return [];
     const remainingMs = deadline - Date.now();
-    return extractPreparedZipDocument(prepared.stdin, type, DEFAULT_LIMITS, prepared.slideMeta, remainingMs);
+    return extractPreparedZipDocument(prepared.stdin, type, DEFAULT_LIMITS, prepared.slideOrder, remainingMs);
   }
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url).href);
   return new Promise<Page[]>((resolve, reject) => {

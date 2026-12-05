@@ -235,4 +235,81 @@ describe("self-referential and overlapping mask labels", () => {
       ]),
     ).toBe("[secret:OTHER]");
   });
+
+  test("distinct credentials sharing a display label never exempt or leak each other in batch or StreamMasker", () => {
+    // Case 1: Both credentials match inside their shared display label `[secret:TOKEN]`.
+    const sharedOverlap: [string, string][] = [
+      ["TOKEN", "[secret:TOKEN]"],
+      ["secret:TOKEN", "[secret:TOKEN]"],
+    ];
+    for (const sample of ["TOKEN", "secret:TOKEN", "[secret:TOKEN]", "x [secret:TOKEN] y"]) {
+      const batch = maskSecrets(sample, sharedOverlap);
+      expect(batch).not.toContain("TOKEN");
+      expect(batch).not.toContain("secret:TOKEN");
+      // Double-pass is idempotent and stays leak-free.
+      expect(maskSecrets(batch, sharedOverlap)).toBe(batch);
+      for (let i = 0; i <= sample.length; i++) {
+        expect(stream([sample.slice(0, i), sample.slice(i)], sharedOverlap)).toBe(batch);
+      }
+    }
+
+    // Case 2: Rotated/multi-agent shared label where credA's label contains credB's raw value.
+    const rotatedShared: [string, string][] = [
+      ["old-val", "[secret:API_KEY]"],
+      ["API_KEY", "[secret:API_KEY]"],
+    ];
+    for (const sample of [
+      "old-val",
+      "API_KEY",
+      "[secret:API_KEY]",
+      "a=old-val b=[secret:API_KEY] c=API_KEY",
+    ]) {
+      const batch = maskSecrets(sample, rotatedShared);
+      expect(batch).not.toContain("old-val");
+      expect(batch).not.toContain("API_KEY");
+      expect(maskSecrets(batch, rotatedShared)).toBe(batch);
+      for (let i = 0; i <= sample.length; i++) {
+        expect(stream([sample.slice(0, i), sample.slice(i)], rotatedShared)).toBe(batch);
+      }
+    }
+
+    // Case 3: Distinct fragments sharing `[secret:TOKEN]` both match inside it.
+    const fragments: [string, string][] = [
+      ["TO", "[secret:TOKEN]"],
+      ["KEN", "[secret:TOKEN]"],
+    ];
+    const fragOut = maskSecrets("[secret:TOKEN]", fragments);
+    expect(fragOut).not.toContain("TO");
+    expect(fragOut).not.toContain("KEN");
+    for (let i = 0; i <= "[secret:TOKEN]".length; i++) {
+      expect(stream(["[secret:TOKEN]".slice(0, i), "[secret:TOKEN]".slice(i)], fragments)).toBe(fragOut);
+    }
+
+    // Case 4: Fallback placeholder dynamically avoids colliding with another configured secret.
+    const placeholderCollision: [string, string][] = [
+      ["old-val", "[secret:API_KEY]"],
+      ["API_KEY", "[secret:API_KEY]"],
+      ["redacted", "[secret:R]"],
+    ];
+    const safeOut = maskSecrets("old-val", placeholderCollision);
+    expect(safeOut).not.toContain("old-val");
+    expect(safeOut).not.toContain("API_KEY");
+    expect(safeOut).not.toContain("redacted");
+    expect(maskSecrets(safeOut, placeholderCollision)).toBe(safeOut);
+
+    // Case 5: Non-colliding rotated values sharing a label keep their normal display label, and
+    // duplicate entries for the exact same raw secret value preserve single-credential idempotency.
+    const normalRotation: [string, string][] = [
+      ["sk-old-111", "[secret:API_KEY]"],
+      ["sk-new-222", "[secret:API_KEY]"],
+    ];
+    expect(maskSecrets("sk-old-111 sk-new-222", normalRotation)).toBe("[secret:API_KEY] [secret:API_KEY]");
+
+    const duplicateSameValue: [string, string][] = [
+      ["TOKEN", "[secret:TOKEN]"],
+      ["TOKEN", "[secret:TOKEN]"],
+    ];
+    expect(maskSecrets("TOKEN", duplicateSameValue)).toBe("[secret:TOKEN]");
+    expect(maskSecrets("[secret:TOKEN]", duplicateSameValue)).toBe("[secret:TOKEN]");
+  });
 });

@@ -8,7 +8,7 @@ import type { AgentRow } from "../src/agents";
 import { type ChannelRow, channelInWorkspace } from "../src/channels";
 import { replaceGrants } from "../src/integrations/access";
 import { connectCustom, integrationSealer, saveCustomTools } from "../src/integrations/connectors";
-import { argsValidator, connectionTools, toolsFor } from "../src/integrations/tools";
+import { argsValidator, connectionTools, redactToolOutput, toolsFor } from "../src/integrations/tools";
 import type { RunningServer } from "../src/server";
 import { type FakeMcp, startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -708,5 +708,33 @@ describe("a connector tool's arguments", () => {
     });
     expect(check.safeParse({ x_item: "bolt" }).success).toBe(true);
     expect(check.safeParse({ y_item: "bolt" }).success).toBe(false);
+  });
+});
+
+describe("redactToolOutput streaming interval merge", () => {
+  test("merges overlapping literal, percent-encoded, self-overlapping, and adjacent forms without leaks", () => {
+    // Overlapping literal + uppercase/lowercase percent-encoded forms.
+    expect(redactToolOutput("a tok/tok%2Ftok b tok/tok%2ftok c", ["tok/tok"])).toBe(
+      "a [redacted] b [redacted] c",
+    );
+    // Self-overlapping matches (`aba` inside `ababa`) and cascading multi-secret overlaps.
+    expect(redactToolOutput("x ababa y", ["aba"])).toBe("x [redacted] y");
+    expect(redactToolOutput("pre aaabccc post", ["ccc", "aaa", "abcc"])).toBe("pre [redacted] post");
+    // Adjacent vs non-adjacent occurrences.
+    expect(redactToolOutput("toktok tok tok", ["tok"])).toBe("[redacted] [redacted] [redacted]");
+  });
+
+  test("redacts large match-dense responses quickly with bounded O(K) auxiliary state", () => {
+    // 120 KB of repeated separated short matches (~40,000 distinct intervals) plus 100 KB of adjacent matches.
+    const separated = "ab ".repeat(40_000);
+    const adjacent = "ab".repeat(50_000);
+    const t0 = performance.now();
+    const outSep = redactToolOutput(separated, ["ab"]);
+    const outAdj = redactToolOutput(adjacent, ["ab"]);
+    const elapsedMs = performance.now() - t0;
+
+    expect(outSep).toBe("[redacted] ".repeat(40_000));
+    expect(outAdj).toBe("[redacted]");
+    expect(elapsedMs).toBeLessThan(1000);
   });
 });

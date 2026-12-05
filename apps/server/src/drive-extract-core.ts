@@ -156,35 +156,57 @@ async function readStdoutCapped(
   return new TextDecoder().decode(concat(chunks, total));
 }
 
-export interface SlideMeta {
-  presentation?: string;
-  rels?: string;
-}
+const RELATIONSHIP_TAG = /<(?:\w+:)?Relationship\s[^<>]*>/g;
+const SLD_ID_TAG = /<(?:\w+:)?sldId\s[^<>]*>/g;
+const ATTR_ID = /\sId\s*=\s*(["'])(.*?)\1/s;
+const ATTR_TARGET = /\sTarget\s*=\s*(["'])(.*?)\1/s;
+const ATTR_REL_ID = /\s\w+:id\s*=\s*(["'])(.*?)\1/s;
 
-function slideMetaOf(parts: Map<string, Uint8Array>): SlideMeta {
-  const presentation = parts.get("ppt/presentation.xml");
-  const rels = parts.get("ppt/_rels/presentation.xml.rels");
-  return {
-    ...(presentation ? { presentation: new TextDecoder().decode(presentation) } : {}),
-    ...(rels ? { rels: new TextDecoder().decode(rels) } : {}),
-  };
+/**
+ * Computes the presentation's slide display order as slide file numbers (`slideN.xml` -> `N`), bounded by
+ * `maxSlides`, or `null` if this archive is not a PPTX or its slide-order metadata is missing/unparseable.
+ * Runs inside the ZIP Worker so raw presentation XML never crosses to or is parsed on the main thread.
+ */
+function parseSlideOrder(parts: Map<string, Uint8Array>, maxSlides: number): number[] | null {
+  const presentationBytes = parts.get("ppt/presentation.xml");
+  const relsBytes = parts.get("ppt/_rels/presentation.xml.rels");
+  if (!presentationBytes || !relsBytes) return null;
+  const dec = new TextDecoder();
+  const presentation = dec.decode(presentationBytes);
+  const rels = dec.decode(relsBytes);
+  const targets = new Map<string, number>();
+  for (const tag of rels.match(RELATIONSHIP_TAG) ?? []) {
+    const id = ATTR_ID.exec(tag)?.[2] ?? "";
+    const target = ATTR_TARGET.exec(tag)?.[2] ?? "";
+    targets.set(id, Number(/slide(\d+)\.xml$/.exec(target)?.[1]));
+  }
+  const shown: number[] = [];
+  for (const tag of presentation.match(SLD_ID_TAG) ?? []) {
+    const relId = ATTR_REL_ID.exec(tag)?.[2] ?? "";
+    const slideNum = targets.get(relId) ?? Number.NaN;
+    if (Number.isNaN(slideNum)) return null;
+    shown.push(slideNum);
+    if (shown.length > maxSlides) return null;
+  }
+  return shown.length ? shown : null;
 }
 
 /**
  * Phase A of zip-document extraction (runs inside a terminable Worker off the main thread): validates and
- * inflates only text parts within `limits`, repacks them into a clean uncompressed ZIP for Xberg, and keeps
- * only the tiny PPTX slide-order XML metadata needed after extraction. Spawns no child process.
+ * inflates only text parts within `limits`, repacks them into a clean uncompressed ZIP for Xberg, and
+ * pre-computes any PPTX slide display order as a bounded integer array (never transferring raw XML to the
+ * main thread). Spawns no child process.
  */
 export function prepareZipArchive(
   bytes: Uint8Array,
   limits: ExtractLimits = DEFAULT_LIMITS,
   deadlineMs?: number,
-): { stdin: Uint8Array; slideMeta: SlideMeta } | null {
+): { stdin: Uint8Array; slideOrder: number[] | null } | null {
   const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits, deadlineMs);
   if (!parts.size) return null;
   return {
     stdin: zipSync(Object.fromEntries(parts), { level: 0 }),
-    slideMeta: slideMetaOf(parts),
+    slideOrder: parseSlideOrder(parts, limits.entries),
   };
 }
 
@@ -192,7 +214,7 @@ async function runNativeExtract(
   stdin: Uint8Array,
   type: string,
   limits: ExtractLimits,
-  slideMeta: SlideMeta,
+  slideOrder: number[] | null,
   onChild?: OnChild,
   signal?: AbortSignal,
 ): Promise<Page[]> {
@@ -255,7 +277,7 @@ async function runNativeExtract(
     throw new ExtractError("the document extractor returned invalid output");
   }
   if ("error" in result) throw new ExtractError(result.error);
-  return inSlideOrder(result.pages, slideMeta);
+  return inSlideOrder(result.pages, slideOrder);
 }
 
 async function zipDocument(
@@ -271,7 +293,7 @@ async function zipDocument(
   if (!prepared) return [];
   if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs))
     throw signal?.reason instanceof Error ? signal.reason : new Error("extraction timed out");
-  return runNativeExtract(prepared.stdin, type, limits, prepared.slideMeta, onChild, signal);
+  return runNativeExtract(prepared.stdin, type, limits, prepared.slideOrder, onChild, signal);
 }
 
 /**
@@ -283,7 +305,7 @@ export async function extractPreparedZipDocument(
   stdin: Uint8Array,
   type: string,
   limits: ExtractLimits = DEFAULT_LIMITS,
-  slideMeta: SlideMeta = {},
+  slideOrder: number[] | null = null,
   timeoutMs = EXTRACT_TIMEOUT_MS,
   onChild?: OnChild,
 ): Promise<Page[]> {
@@ -293,33 +315,28 @@ export async function extractPreparedZipDocument(
     controller.abort(new Error("extraction timed out"));
   }, timeoutMs);
   try {
-    const pages = await runNativeExtract(stdin, type, limits, slideMeta, onChild, controller.signal);
+    const pages = await runNativeExtract(stdin, type, limits, slideOrder, onChild, controller.signal);
     return capped(pages, limits.textChars);
   } finally {
     clearTimeout(timer);
   }
 }
 
-const attribute = (tag: string, name: string) =>
-  new RegExp(`\\s${name}\\s*=\\s*(["'])(.*?)\\1`, "s").exec(tag)?.[2] ?? "";
-
-/** Xberg numbers the slides by their files (slide1.xml, slide2.xml); the presentation may show them in another order. */
-function inSlideOrder(pages: Page[], meta: SlideMeta): Page[] {
-  const tags = (xml: string | undefined, tag: string) =>
-    (xml ?? "").match(new RegExp(`<(?:\\w+:)?${tag}\\s[^<>]*>`, "g")) ?? [];
-  const targets = new Map(
-    tags(meta.rels, "Relationship").map((t) => [
-      attribute(t, "Id"),
-      Number(/slide(\d+)\.xml$/.exec(attribute(t, "Target"))?.[1]),
-    ]),
-  );
-  const shown = tags(meta.presentation, "sldId").map(
-    (t) => targets.get(attribute(t, "\\w+:id")) ?? Number.NaN,
-  );
-  if (shown.some(Number.isNaN)) return pages;
-  const byFile = [...new Set(shown)].sort((a, b) => a - b);
+/** Xberg numbers the slides by their files (slide1.xml, slide2.xml); reorder into presentation display order in O(n log n). */
+function inSlideOrder(pages: Page[], slideOrder: number[] | null): Page[] {
+  if (!slideOrder?.length) return pages;
+  const shownPos = new Map<number, number>();
+  for (let i = 0; i < slideOrder.length; i++) {
+    const slideNum = slideOrder[i];
+    if (slideNum !== undefined && !shownPos.has(slideNum)) shownPos.set(slideNum, i + 1);
+  }
+  const byFile = [...shownPos.keys()].sort((a, b) => a - b);
   return pages
-    .map((p) => ({ ...p, page: shown.indexOf(byFile[p.page - 1] ?? -1) + 1 || p.page }))
+    .map((p) => {
+      const slideNum = byFile[p.page - 1];
+      const target = slideNum !== undefined ? shownPos.get(slideNum) : undefined;
+      return { ...p, page: target ?? p.page };
+    })
     .sort((a, b) => a.page - b.page);
 }
 
@@ -384,7 +401,7 @@ if (!Bun.isMainThread) {
         scope.postMessage({ ok: true, empty: true });
         return;
       }
-      scope.postMessage({ ok: true, empty: false, stdin: prepared.stdin, slideMeta: prepared.slideMeta }, [
+      scope.postMessage({ ok: true, empty: false, stdin: prepared.stdin, slideOrder: prepared.slideOrder }, [
         prepared.stdin.buffer as ArrayBuffer,
       ]);
     } catch (err) {

@@ -938,4 +938,41 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
     stream: "stdout",
     chunk: "[secret:[secret:OTHER]",
   });
+
+  // Two distinct credentials sharing the same display label never exempt or leak each other on the wire.
+  const sharedLabelMasks: [string, string][] = [
+    ["TOKEN", "[secret:TOKEN]"],
+    ["secret:TOKEN", "[secret:TOKEN]"],
+  ];
+  const sharedFlows = new Flows(() => sharedLabelMasks);
+  const streamedShared =
+    sharedFlows.push("stdout", "a=[secret:TO") +
+    sharedFlows.push("stdout", "KEN] b=TOKEN c=secret:TOKEN") +
+    sharedFlows.end("stdout");
+  expect(streamedShared).not.toContain("TOKEN");
+  expect(streamedShared).not.toContain("secret:TOKEN");
+  const wireShared = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: "[secret:TOKEN]" },
+    sharedLabelMasks,
+  );
+  expect(wireShared).not.toBeNull();
+  expect(wireShared).not.toContain("TOKEN");
+  expect(wireShared).not.toContain("secret:TOKEN");
+
+  // Multi-agent / rotation case: Agent 1 emits `[secret:API_KEY]` for `old-val`, then `serialize` masks
+  // with the combined runner masks containing Agent 2's `API_KEY = "API_KEY"` under the same label.
+  const agent1Flows = new Flows(() => [["old-val", "[secret:API_KEY]"]]);
+  const agent1Chunk = agent1Flows.push("stdout", "val=old-val") + agent1Flows.end("stdout");
+  expect(agent1Chunk).toBe("val=[secret:API_KEY]");
+  const combinedMasks: [string, string][] = [
+    ["old-val", "[secret:API_KEY]"],
+    ["API_KEY", "[secret:API_KEY]"],
+  ];
+  const wireCombined = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: `${agent1Chunk} old-val` },
+    combinedMasks,
+  );
+  expect(wireCombined).not.toBeNull();
+  expect(wireCombined).not.toContain("old-val");
+  expect(wireCombined).not.toContain("API_KEY");
 });

@@ -482,7 +482,7 @@ describe("native extractor stdout cap and child lifecycle", () => {
       // timeout (5 ms) directly on Phase B.
       await expect(extractInWorker(slow.slice(), EPUB, 200)).rejects.toThrow("extraction timed out");
       await expect(
-        extractPreparedZipDocument(prepared.stdin, EPUB, DEFAULT_LIMITS, prepared.slideMeta, 5),
+        extractPreparedZipDocument(prepared.stdin, EPUB, DEFAULT_LIMITS, prepared.slideOrder, 5),
       ).rejects.toThrow("extraction timed out");
       expect(pids.length).toBeGreaterThanOrEqual(2);
       // Immediately after rejection, every spawned child is already dead AND reaped (no /proc/<pid> zombie).
@@ -527,6 +527,55 @@ describe("native extractor stdout cap and child lifecycle", () => {
     } finally {
       inflateSpy.mockRestore();
       spawnSpy.mockRestore();
+    }
+  });
+
+  test("multi-slide PPTX reorders slides in Worker Phase A with zero XML parsing on the main thread", async () => {
+    const slides = Array.from({ length: 11 }, (_, i) => [`File ${i + 1}`]);
+    const pptx = makePptx(slides, [11, 2, 10, 1]);
+
+    // Phase A returns only the clean archive and a bounded integer slideOrder array (no raw XML strings).
+    const preparedPptx = prepareZipArchive(pptx, DEFAULT_LIMITS);
+    expect(preparedPptx).not.toBeNull();
+    expect(preparedPptx?.slideOrder).toEqual([11, 2, 10, 1]);
+    expect(Object.keys(preparedPptx ?? {}).sort()).toEqual(["slideOrder", "stdin"]);
+
+    const preparedDocx = prepareZipArchive(makeDocx([{ text: "No slides" }]), DEFAULT_LIMITS);
+    expect(preparedDocx?.slideOrder).toBeNull();
+
+    // End-to-end Worker extraction reorders slides properly with zero main-thread inflation or XML matching.
+    let mainInflateCalls = 0;
+    let mainXmlMatchCalls = 0;
+    const origPush = UnzipInflate.prototype.push;
+    const origMatch = String.prototype.match;
+    const inflateSpy = spyOn(UnzipInflate.prototype, "push").mockImplementation(function (
+      this: UnzipInflate,
+      chunk,
+      final,
+    ) {
+      mainInflateCalls++;
+      return origPush.call(this, chunk, final);
+    });
+    const matchSpy = spyOn(String.prototype, "match").mockImplementation(function (
+      this: string,
+      matcher: string | RegExp | { [Symbol.match](s: string): RegExpMatchArray | null },
+    ) {
+      if (this.includes("sldId") || this.includes("Relationship")) mainXmlMatchCalls++;
+      return origMatch.call(this, matcher as RegExp);
+    } as typeof String.prototype.match);
+    try {
+      const pages = await extractInWorker(pptx.slice(), PPTX);
+      expect(pages).toEqual([
+        { page: 1, markdown: "## File 11" },
+        { page: 2, markdown: "## File 2" },
+        { page: 3, markdown: "## File 10" },
+        { page: 4, markdown: "## File 1" },
+      ]);
+      expect(mainInflateCalls).toBe(0);
+      expect(mainXmlMatchCalls).toBe(0);
+    } finally {
+      inflateSpy.mockRestore();
+      matchSpy.mockRestore();
     }
   });
 });
