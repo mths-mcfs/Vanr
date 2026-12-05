@@ -118,6 +118,12 @@ describe("RunStepsView interactive terminal takeover", () => {
         leaseId: string;
         data: string;
       }) => Promise<{ ok: boolean; expiresAt: string }>;
+      onResize?: (body: {
+        attemptId: string;
+        leaseId: string;
+        cols: number;
+        rows: number;
+      }) => Promise<{ cols: number; rows: number; expiresAt: string }>;
       onStream?: (
         body: { attemptId: string; leaseId: string; afterOffset?: number },
         signal?: AbortSignal,
@@ -182,6 +188,7 @@ describe("RunStepsView interactive terminal takeover", () => {
         const body = (args as { body: { attemptId: string; leaseId: string; cols: number; rows: number } })
           .body;
         calls.push({ method, body });
+        if (overrides?.onResize) return overrides.onResize(body);
         return {
           cols: body.cols,
           rows: body.rows,
@@ -1154,5 +1161,293 @@ describe("RunStepsView interactive terminal takeover", () => {
     await waitFor(() => expect(termRegion.textContent).toContain("DEPLOYED: ok"));
     expect(streamCalls).toHaveLength(1);
     view.unmount();
+  });
+
+  test("does not abort draining SSE reader when an in-flight resize rejects with 409 after running flips false", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+    let streamAborted = false;
+    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let rejectResize: (err: unknown) => void = () => {};
+    let resizeStarted = false;
+
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_15",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onResize: () => {
+          resizeStarted = true;
+          return new Promise((_resolve, reject) => {
+            rejectResize = reject;
+          });
+        },
+        onStream: async (_body, signal) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              activeController = controller;
+              const onAbort = () => {
+                streamAborted = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    // Give the terminal container non-zero dimensions so TerminalView triggers sendResize on takeover.
+    Object.defineProperty(termRegion, "clientWidth", { value: 640, configurable: true });
+    Object.defineProperty(termRegion, "clientHeight", { value: 320, configurable: true });
+
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(activeController).not.toBeNull());
+    await waitFor(() => expect(resizeStarted).toBe(true));
+
+    // Step finishes (`running: false`) while both resize and the SSE drain are still in flight.
+    view.setStep({
+      ...step,
+      running: false,
+      output: "[interactive output omitted after human keyboard input]",
+    });
+    await waitFor(() => expect(termRegion.getAttribute("data-interactive")).toBeNull());
+
+    // Now the in-flight resize resolves with 409: MUST NOT abort the draining SSE reader!
+    await act(async () => {
+      rejectResize(new ApiError({ status: 409, code: "http_409", message: "Terminal exited" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(streamAborted).toBe(false);
+
+    // Server emits final chunk and clean EOF -> final chunk renders and stays visible!
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 13\nevent: output\ndata: ${JSON.stringify({ offset: 13, data: "DEPLOYED: ok\n" })}\n\n`,
+        ),
+      );
+      activeController?.close();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(termRegion.textContent).toContain("DEPLOYED: ok"));
+    view.unmount();
+  });
+
+  test("preserves drained liveOutput across post-EOF status polls and when clean SSE EOF arrives before running flips false", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+
+    // Ordering (a): clean SSE EOF arrives BEFORE `running` flips false, triggering a status poll
+    // returning `{ active: false, interactive: false, reason: "inactive", heldByMe: false }`,
+    // followed by a second status poll AND THEN `running` flipping false.
+    let controllerA: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const viewA = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_16",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onStream: async (_body, signal) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerA = controller;
+              const onAbort = () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(controllerA).not.toBeNull());
+
+    // Server ends the attempt normally BEFORE `running` flips false on the client.
+    viewA.setStatus(
+      {
+        active: false,
+        interactive: false,
+        attemptId: null,
+        reason: "inactive",
+        canTakeover: false,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      null,
+    );
+    await act(async () => {
+      controllerA?.enqueue(
+        encoder.encode(
+          `id: 16\nevent: output\ndata: ${JSON.stringify({ offset: 16, data: "EOF-BEFORE-DONE\n" })}\n\n`,
+        ),
+      );
+      controllerA?.close();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const regionA = await screen.findByRole("region", { name: "The command's terminal" });
+    await waitFor(() => expect(regionA.textContent).toContain("EOF-BEFORE-DONE"));
+    await waitFor(() => expect(regionA.getAttribute("data-interactive")).toBeNull());
+
+    // Additional status poll returning inactive/heldByMe:false MUST NOT wipe the drained liveOutput.
+    await act(async () => {
+      await viewA.queryClient.refetchQueries();
+    });
+    expect(regionA.textContent).toContain("EOF-BEFORE-DONE");
+
+    // Now `running` transitions true -> false: drained liveOutput MUST remain visible!
+    viewA.setStep({
+      ...step,
+      running: false,
+      output: "[interactive output omitted after human keyboard input]",
+    });
+    await waitFor(() => expect(regionA.textContent).toContain("EOF-BEFORE-DONE"));
+    viewA.unmount();
+
+    // Ordering (b): `running` flips false first, clean SSE EOF completes, and a previously in-flight
+    // status poll resolves AFTER clean SSE EOF with `{ active: false, interactive: false, heldByMe: false }`.
+    let controllerB: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const viewB = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_17",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onStream: async (_body, signal) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerB = controller;
+              const onAbort = () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(controllerB).not.toBeNull());
+
+    // Push final chunk and clean EOF after `running` flips false.
+    viewB.setStep({
+      ...step,
+      running: false,
+      output: "[interactive output omitted after human keyboard input]",
+    });
+    await act(async () => {
+      controllerB?.enqueue(
+        encoder.encode(
+          `id: 14\nevent: output\ndata: ${JSON.stringify({ offset: 14, data: "POST-EOF-POLL\n" })}\n\n`,
+        ),
+      );
+      controllerB?.close();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const regionB = await screen.findByRole("region", { name: "The command's terminal" });
+    await waitFor(() => expect(regionB.textContent).toContain("POST-EOF-POLL"));
+
+    // Simulate a late status poll settling in query cache after clean EOF with inactive/heldByMe:false.
+    viewB.setStatus(
+      {
+        active: false,
+        interactive: false,
+        attemptId: null,
+        reason: "inactive",
+        canTakeover: false,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      null,
+    );
+    await act(async () => {
+      viewB.queryClient.setQueryData(["runTerminal", "workspace_birchwood", "run_live_1"], {
+        data: {
+          active: false,
+          interactive: false,
+          attemptId: null,
+          reason: "inactive",
+          canTakeover: false,
+          controllerUserId: null,
+          heldByMe: false,
+          expiresAt: null,
+        },
+        checkedLeaseId: null,
+      });
+      await Promise.resolve();
+    });
+    expect(regionB.textContent).toContain("POST-EOF-POLL");
+    viewB.unmount();
   });
 });
