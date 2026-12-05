@@ -48,7 +48,31 @@ async function api(actor: { browser: Browser }, method: string, path: string, pa
   const text = await res.text();
   // biome-ignore lint/suspicious/noExplicitAny: test helper inspects JSON payloads directly
   const body: any = text ? JSON.parse(text) : null;
-  return { status: res.status, body };
+  return { status: res.status, headers: res.headers, body };
+}
+
+async function waitForTerminalStatus(
+  actor: { browser: Browser },
+  ws: string,
+  runId: string,
+  predicate: (body: {
+    active?: boolean;
+    interactive?: boolean;
+    attemptId?: string | null;
+    reason?: string;
+  }) => boolean,
+  timeoutMs = 5000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  let last = await api(actor, "GET", `${ws}/runs/${runId}/terminal`);
+  while (!predicate(last.body ?? {})) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for terminal status; last=${JSON.stringify(last.body)}`);
+    }
+    await Bun.sleep(15);
+    last = await api(actor, "GET", `${ws}/runs/${runId}/terminal`);
+  }
+  return last;
 }
 
 async function connectMockRunner(credential: string, features: string[]) {
@@ -325,6 +349,7 @@ describe("interactive live terminal HTTP endpoints", () => {
     ).toBe(true);
     const viewerStatus = await api(fx.viewer, "GET", `${fx.ws}/runs/${runId}/terminal`);
     expect(viewerStatus.status).toBe(200);
+    expect(viewerStatus.headers.get("cache-control")).toBe("no-store");
     expect(viewerStatus.body).toMatchObject({
       active: true,
       interactive: true,
@@ -492,7 +517,12 @@ describe("interactive live terminal HTTP endpoints", () => {
       chunk: "",
       terminal: { state: "ready", interactive: true, reason: "pty" },
     });
-    await Bun.sleep(20);
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptA,
+    );
 
     const tab1 = "lease-tab-1";
     const tab2 = "lease-tab-2";
@@ -581,7 +611,12 @@ describe("interactive live terminal HTTP endpoints", () => {
       chunk: "",
       terminal: { state: "ready", interactive: true, reason: "pty" },
     });
-    await Bun.sleep(20);
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptB,
+    );
 
     const acqB = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "acquire",
@@ -622,6 +657,7 @@ describe("interactive live terminal HTTP endpoints", () => {
 
     // Attempt B is still held by tab1 and accepts valid Attempt B input.
     const statusB = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    expect(statusB.headers.get("cache-control")).toBe("no-store");
     expect(statusB.body).toMatchObject({ attemptId: attemptB, heldByMe: true, leaseId: tab1 });
     expect(
       (
@@ -857,8 +893,12 @@ describe("interactive live terminal HTTP endpoints", () => {
         chunk: "",
         terminal: { state: "closed", interactive: false, reason },
       });
-      await Bun.sleep(20);
-      const st = await api(fx.admin, "GET", `${fx.ws}/runs/${publicRun}/terminal`);
+      const st = await waitForTerminalStatus(
+        fx.admin,
+        fx.ws,
+        publicRun,
+        (s) => s.active === true && s.interactive === false && s.attemptId === attId && s.reason === reason,
+      );
       expect(st.body).toMatchObject({ active: true, interactive: false, reason });
       expect(
         (
@@ -897,7 +937,12 @@ describe("interactive live terminal HTTP endpoints", () => {
       chunk: "",
       terminal: { state: "ready", interactive: true, reason: "pty" },
     });
-    await Bun.sleep(20);
+    await waitForTerminalStatus(
+      fx.admin,
+      fx.ws,
+      publicRun,
+      (s) => s.interactive === true && s.attemptId === revAttemptId,
+    );
     // Oversized input (> 4 KB) is rejected with 400.
     expect(
       (
@@ -978,7 +1023,12 @@ describe("interactive live terminal HTTP endpoints", () => {
       chunk: "",
       terminal: { state: "ready", interactive: true, reason: "pty" },
     });
-    await Bun.sleep(20);
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptId,
+    );
 
     // Acquire lease while agent is active.
     const acquired = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
@@ -1000,12 +1050,24 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect(statusAfter.status).toBe(200);
     expect(statusAfter.body.canTakeover).toBe(false);
 
+    // Stale leaseId on a failing input transaction must NOT clear the active holder's lease.
+    const staleInputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+      attemptId,
+      leaseId: "lease-stale-l1",
+      data: "stale\n",
+    });
+    expect([staleInputRes.status, staleInputRes.body?.error?.code]).toEqual([409, "agent.archived"]);
+    const statusAfterStale = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    expect(statusAfterStale.body).toMatchObject({ heldByMe: true, leaseId });
+
     const inputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
       attemptId,
       leaseId,
       data: "hi\n",
     });
     expect([inputRes.status, inputRes.body?.error?.code]).toEqual([409, "agent.archived"]);
+    const statusAfterMatching = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    expect(statusAfterMatching.body).toMatchObject({ heldByMe: false, leaseId: null });
 
     // Lease was cleared when input hit archived agent; resize and re-acquire also refuse with agent.archived.
     const resizeRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {

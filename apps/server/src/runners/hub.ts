@@ -538,10 +538,11 @@ export class RunnerHub {
     runId: string,
     userId: string,
     now = Date.now(),
-    expected?: TerminalTargetExpectation,
+    expected?: TerminalTargetExpectation & { leaseId?: string | null },
   ): boolean {
     const term = this.terminalForRun(workspaceId, runId, now);
     if (!term || !this.matchesTarget(term, expected) || term.controllerUserId !== userId) return false;
+    if (expected?.leaseId !== undefined && term.leaseId !== expected.leaseId) return false;
     term.controllerUserId = null;
     term.leaseId = null;
     term.leaseExpiresAt = null;

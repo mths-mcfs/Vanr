@@ -96,6 +96,11 @@ function ToolStep({
 }
 
 type LeaseHandle = { attemptId: string; leaseId: string };
+type PendingAcquire = LeaseHandle & { startedAt: number };
+
+const PENDING_ACQUIRE_TTL_MS = 15_000;
+
+const isLeaseEndedStatus = (status: number) => status === 403 || status === 409 || status === 410;
 
 const createLeaseId = () =>
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -126,15 +131,18 @@ function CallTerminal({
   const [activeLease, setActiveLease] = useState<LeaseHandle | null>(null);
   const [busy, setBusy] = useState(false);
   const [endedNotice, setEndedNotice] = useState(false);
+  const [inputErrorNotice, setInputErrorNotice] = useState(false);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   /** Lease owned by THIS tab (distinct attemptId + leaseId prevents cross-attempt & multi-tab drift). */
   const activeLeaseRef = useRef<LeaseHandle | null>(null);
   /** Acquire attempt whose HTTP outcome is pending or uncertain (reconciled against polled status). */
-  const pendingAcquireRef = useRef<LeaseHandle | null>(null);
+  const pendingAcquireRef = useRef<PendingAcquire | null>(null);
   /** True while a release was initiated locally so reconciliation doesn't flash an unexpected ended notice. */
   const pendingReleaseRef = useRef(false);
   /** Monotonic generation incremented on every takeover/release/lease-loss so stale queued chunks drop. */
   const takeoverGenRef = useRef(0);
+  /** Monotonic generation incremented on input delivery failure or takeover reset to abort queued paste chunks. */
+  const inputQueueGenRef = useRef(0);
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   /** Serializes multi-chunk pastes so chunks > 4 KB reach the runner in strict FIFO order. */
@@ -145,12 +153,14 @@ function CallTerminal({
   const fallbackToReadOnly = useCallback((showNotice: boolean) => {
     const hadLease = activeLeaseRef.current !== null;
     takeoverGenRef.current += 1;
+    inputQueueGenRef.current += 1;
     inputQueueRef.current = Promise.resolve();
     activeLeaseRef.current = null;
     pendingAcquireRef.current = null;
     pendingReleaseRef.current = false;
     if (mountedRef.current) {
       if (hadLease && showNotice) setEndedNotice(true);
+      setInputErrorNotice(false);
       setActiveLease(null);
       setExpiresAt(null);
     }
@@ -171,16 +181,27 @@ function CallTerminal({
           data.attemptId === pendingAcquire.attemptId &&
           data.leaseId === pendingAcquire.leaseId
         ) {
+          const lease: LeaseHandle = {
+            attemptId: pendingAcquire.attemptId,
+            leaseId: pendingAcquire.leaseId,
+          };
           pendingAcquireRef.current = null;
           pendingReleaseRef.current = false;
           takeoverGenRef.current += 1;
-          activeLeaseRef.current = pendingAcquire;
-          setActiveLease(pendingAcquire);
+          inputQueueGenRef.current += 1;
+          activeLeaseRef.current = lease;
+          setActiveLease(lease);
           setExpiresAt(data.expiresAt);
           setEndedNotice(false);
+          setInputErrorNotice(false);
           return;
         }
-        if (!busyRef.current) {
+        // Keep pendingAcquireRef across negative polls while an uncertain acquire() may still be landing
+        // on the server; clear only if the attempt changed or the short reconciliation window expired.
+        if (
+          data.attemptId !== pendingAcquire.attemptId ||
+          (!busyRef.current && Date.now() - pendingAcquire.startedAt >= PENDING_ACQUIRE_TTL_MS)
+        ) {
           pendingAcquireRef.current = null;
         }
         return;
@@ -229,6 +250,7 @@ function CallTerminal({
     return () => {
       mountedRef.current = false;
       takeoverGenRef.current += 1;
+      inputQueueGenRef.current += 1;
       inputQueueRef.current = Promise.resolve();
       const lease = activeLeaseRef.current ?? pendingAcquireRef.current;
       activeLeaseRef.current = null;
@@ -250,13 +272,14 @@ function CallTerminal({
     if (!workspaceId || !runId || !attemptId || busyRef.current) return;
     const lease: LeaseHandle =
       pendingAcquireRef.current?.attemptId === attemptId
-        ? pendingAcquireRef.current
+        ? { attemptId: pendingAcquireRef.current.attemptId, leaseId: pendingAcquireRef.current.leaseId }
         : { attemptId, leaseId: createLeaseId() };
-    pendingAcquireRef.current = lease;
+    pendingAcquireRef.current = { ...lease, startedAt: Date.now() };
     pendingReleaseRef.current = false;
     busyRef.current = true;
     setBusy(true);
     setEndedNotice(false);
+    setInputErrorNotice(false);
     let uncertain = false;
     try {
       const next = await client.api.takeoverRunTerminal({
@@ -286,6 +309,7 @@ function CallTerminal({
         next.leaseId === lease.leaseId;
       if (active) {
         takeoverGenRef.current += 1;
+        inputQueueGenRef.current += 1;
         activeLeaseRef.current = lease;
         setActiveLease(lease);
         setExpiresAt(next.expiresAt);
@@ -305,7 +329,7 @@ function CallTerminal({
           .catch(() => {});
         return;
       }
-      if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+      if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
         fallbackToReadOnly(true);
         void status.refetch();
       } else {
@@ -330,6 +354,7 @@ function CallTerminal({
     if (!workspaceId || !runId || !lease || busyRef.current) return;
     // Immediately invalidate any queued/in-flight input chunks from this takeover session.
     takeoverGenRef.current += 1;
+    inputQueueGenRef.current += 1;
     inputQueueRef.current = Promise.resolve();
     pendingReleaseRef.current = true;
     busyRef.current = true;
@@ -344,7 +369,7 @@ function CallTerminal({
       fallbackToReadOnly(false);
       if (mountedRef.current) void status.refetch();
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+      if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
         fallbackToReadOnly(false);
         if (mountedRef.current) void status.refetch();
       } else {
@@ -369,11 +394,13 @@ function CallTerminal({
       const lease = activeLeaseRef.current;
       if (!workspaceId || !runId || !lease || busyRef.current) return;
       const gen = takeoverGenRef.current;
+      const queueGen = inputQueueGenRef.current;
       inputQueueRef.current = inputQueueRef.current.then(async () => {
         const cur = activeLeaseRef.current;
         if (
           !mountedRef.current ||
           takeoverGenRef.current !== gen ||
+          inputQueueGenRef.current !== queueGen ||
           !cur ||
           cur.attemptId !== lease.attemptId ||
           cur.leaseId !== lease.leaseId
@@ -386,15 +413,26 @@ function CallTerminal({
             runId,
             body: { attemptId: lease.attemptId, leaseId: lease.leaseId, data },
           });
-          if (mountedRef.current && takeoverGenRef.current === gen) {
+          if (mountedRef.current && takeoverGenRef.current === gen && inputQueueGenRef.current === queueGen) {
             setExpiresAt(res.expiresAt);
+            setInputErrorNotice(false);
           }
         } catch (err) {
-          if (!mountedRef.current || takeoverGenRef.current !== gen) return;
-          if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+          if (
+            !mountedRef.current ||
+            takeoverGenRef.current !== gen ||
+            inputQueueGenRef.current !== queueGen
+          ) {
+            return;
+          }
+          // Abort all remaining queued paste chunks so later chunks never land out of order after a failure.
+          inputQueueGenRef.current += 1;
+          inputQueueRef.current = Promise.resolve();
+          if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
             fallbackToReadOnly(true);
             void status.refetch();
           }
+          setInputErrorNotice(true);
         }
       });
     },
@@ -419,7 +457,7 @@ function CallTerminal({
         })
         .catch((err) => {
           if (!mountedRef.current || takeoverGenRef.current !== gen) return;
-          if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+          if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
             fallbackToReadOnly(true);
             void status.refetch();
           }
@@ -479,6 +517,11 @@ function CallTerminal({
       {endedNotice && !takenOver && (
         <p className="terminal-takeover__note" role="status">
           {shell("terminal.ended")}
+        </p>
+      )}
+      {inputErrorNotice && (
+        <p className="terminal-takeover__note chat-note--danger" role="alert">
+          {shell("terminal.inputFailed")}
         </p>
       )}
       <Suspense fallback={<Spinner label={t("step.terminalLoading")} />}>

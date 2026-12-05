@@ -604,6 +604,19 @@ describe("runner hub", () => {
       }),
     ).toMatchObject({ ok: false, code: "terminal.not_interactive" });
 
+    // releaseTerminalIfHeldBy respects leaseId so a stale lease L1 never clears a newer lease L2 of the same user.
+    expect(
+      hub.releaseTerminalIfHeldBy("w1", "run_1", "u1", t0 + 3600, {
+        attemptId: "ta_1",
+        runnerId: "term-1",
+        leaseId: "lease-stale",
+      }),
+    ).toBe(false);
+    expect(hub.getTerminalStatus("w1", "run_1", t0 + 3600)).toMatchObject({
+      controllerUserId: "u1",
+      leaseId: "lease-a",
+    });
+
     // Lease expires after TERMINAL_LEASE_MS of inactivity, allowing u2 to take over.
     const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();

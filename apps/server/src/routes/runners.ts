@@ -857,7 +857,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     runId: string,
     agentId: string,
     userId: string,
-    target: { attemptId: string | null; runnerId: string | null },
+    target: { attemptId: string | null; runnerId: string | null; leaseId?: string | null },
     fn: () => T,
   ): Promise<T> => {
     try {
@@ -896,7 +896,9 @@ export function registerRunners(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const { session, isAuthorized, agentArchived } = await resolveTerminalAccess(deps, me, param(c, "runId"));
-    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived));
+    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived), 200, {
+      "cache-control": "no-store",
+    });
   });
 
   app.post(`${WORKSPACE}/runs/:runId/terminal/takeover`, async (c) => {
@@ -922,11 +924,12 @@ export function registerRunners(app: Hono<AppEnv>) {
       }),
     );
     const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    const releaseTarget = { ...target, leaseId: input.leaseId };
     // Acquiring control of an archived agent's terminal is refused while holding the agent row lock across
     // the synchronous hub dispatch; releasing stays open.
     const res =
       input.action === "acquire"
-        ? await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target, () =>
+        ? await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, releaseTarget, () =>
             deps.runners.takeoverTerminal(
               me.workspaceId,
               runId,
@@ -990,17 +993,25 @@ export function registerRunners(app: Hono<AppEnv>) {
       );
     }
     const target = { attemptId: input.attemptId, runnerId: session.runnerId };
-    const res = await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target, () =>
-      deps.runners.sendTerminalInput(
-        me.workspaceId,
-        runId,
-        me.userId,
-        input.attemptId,
-        input.leaseId,
-        input.data,
-        deps.now().getTime(),
-        target,
-      ),
+    const releaseTarget = { ...target, leaseId: input.leaseId };
+    const res = await withActiveTerminalAgent(
+      deps,
+      me.workspaceId,
+      runId,
+      agentId,
+      me.userId,
+      releaseTarget,
+      () =>
+        deps.runners.sendTerminalInput(
+          me.workspaceId,
+          runId,
+          me.userId,
+          input.attemptId,
+          input.leaseId,
+          input.data,
+          deps.now().getTime(),
+          target,
+        ),
     );
     if (!res.ok) throw new HttpError(res.status, res.code, res.message);
     const body: RunTerminalInputResult = { ok: true, expiresAt: res.expiresAt };
@@ -1031,18 +1042,26 @@ export function registerRunners(app: Hono<AppEnv>) {
       }),
     );
     const target = { attemptId: input.attemptId, runnerId: session.runnerId };
-    const res = await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target, () =>
-      deps.runners.resizeTerminal(
-        me.workspaceId,
-        runId,
-        me.userId,
-        input.attemptId,
-        input.leaseId,
-        input.cols,
-        input.rows,
-        deps.now().getTime(),
-        target,
-      ),
+    const releaseTarget = { ...target, leaseId: input.leaseId };
+    const res = await withActiveTerminalAgent(
+      deps,
+      me.workspaceId,
+      runId,
+      agentId,
+      me.userId,
+      releaseTarget,
+      () =>
+        deps.runners.resizeTerminal(
+          me.workspaceId,
+          runId,
+          me.userId,
+          input.attemptId,
+          input.leaseId,
+          input.cols,
+          input.rows,
+          deps.now().getTime(),
+          target,
+        ),
     );
     if (!res.ok) throw conflict(res.code, res.message);
     const body: RunTerminalResizeResult = { cols: res.cols, rows: res.rows, expiresAt: res.expiresAt };

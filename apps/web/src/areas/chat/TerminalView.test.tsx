@@ -177,7 +177,12 @@ describe("RunStepsView interactive terminal takeover", () => {
         <RunStepsView steps={[step]} label="Steps" workspaceId="workspace_birchwood" runId="run_live_1" />
       </AppProviders>,
     );
-    return { ...view, calls, setStatus: (next: RunTerminalStatus) => (current = next) };
+    return {
+      ...view,
+      calls,
+      queryClient: runtime.queryClient,
+      setStatus: (next: RunTerminalStatus) => (current = next),
+    };
   }
 
   test("acquires keyboard takeover with attemptId + leaseId, shows amber state, and releases", async () => {
@@ -331,6 +336,13 @@ describe("RunStepsView interactive terminal takeover", () => {
       fireEvent.click(btn);
     });
     racing.unmount();
+    const takeoverBodies = () =>
+      racing.calls
+        .filter((c) => c.method === "takeoverRunTerminal")
+        .map((c) => c.body as { action: string; attemptId: string; leaseId: string });
+    const preResolveCount = takeoverBodies().length;
+    expect(takeoverBodies().map((b) => b.action)).toEqual(["acquire", "release"]);
+
     resolveAcquire({
       active: true,
       interactive: true,
@@ -342,13 +354,13 @@ describe("RunStepsView interactive terminal takeover", () => {
       leaseId: acquiredLeaseId,
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
-    await waitFor(() =>
-      expect(
-        racing.calls
-          .filter((c) => c.method === "takeoverRunTerminal")
-          .map((c) => (c.body as { action: string }).action),
-      ).toEqual(["acquire", "release"]),
-    );
+    // The delayed post-acquire release MUST happen strictly after the deferred acquire resolves.
+    await waitFor(() => expect(takeoverBodies()).toHaveLength(preResolveCount + 1));
+    expect(takeoverBodies().at(-1)).toEqual({
+      action: "release",
+      attemptId: "ta_4",
+      leaseId: acquiredLeaseId,
+    });
   });
 
   test("uncertain network error on release keeps Release button while server still holds lease, and uncertain acquire reconciles", async () => {
@@ -523,6 +535,138 @@ describe("RunStepsView interactive terminal takeover", () => {
     });
     expect(sentChunks).toHaveLength(1);
     expect(sentChunks[0]?.data).toBe("a".repeat(4096));
+    view.unmount();
+  });
+
+  test("aborts remaining queued paste chunks when chunk 2 fails, shows error notice, and keeps lease active", async () => {
+    const user = userEvent.setup();
+    const sentChunks: string[] = [];
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_8",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        leaseId: null,
+        expiresAt: null,
+      },
+      {
+        onInput: async (body) => {
+          sentChunks.push(body.data);
+          if (sentChunks.length === 2) {
+            throw new ApiError({ status: 429, code: "http_429", message: "Slow down" });
+          }
+          return { ok: true, expiresAt: new Date(Date.now() + 120_000).toISOString() };
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+
+    // Paste > 8 KB so TerminalView splits into 3 sequential chunks: chunk 1 succeeds, chunk 2 fails, chunk 3 must abort.
+    const helper = termRegion.querySelector("textarea");
+    expect(helper).not.toBeNull();
+    const threeChunkPaste = `${"a".repeat(4096)}${"b".repeat(4096)}${"c".repeat(128)}`;
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: (type: string) => (type === "text/plain" ? threeChunkPaste : "") },
+    });
+    await act(async () => {
+      helper?.dispatchEvent(pasteEvent);
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Input delivery was interrupted; remaining text was not sent");
+    // Drain microtasks to prove chunk 3 is never dispatched and chunk 2 is never retried.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(sentChunks).toEqual(["a".repeat(4096), "b".repeat(4096)]);
+    // Lease stays active on non-403/409/410 failure so user can continue typing.
+    expect(screen.getByRole("button", { name: "Release keyboard" })).toBeTruthy();
+    expect(termRegion.getAttribute("data-interactive")).toBe("true");
+
+    // Subsequent fresh input succeeds and clears the interrupted-delivery alert.
+    const followUp = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(followUp, "clipboardData", {
+      value: { getData: (type: string) => (type === "text/plain" ? "ok" : "") },
+    });
+    await act(async () => {
+      helper?.dispatchEvent(followUp);
+    });
+    await waitFor(() => expect(sentChunks).toEqual(["a".repeat(4096), "b".repeat(4096), "ok"]));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    view.unmount();
+  });
+
+  test("keeps pendingAcquireRef across a negative poll so a delayed server acquire still reconciles", async () => {
+    const user = userEvent.setup();
+    let pendingLeaseId = "";
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_9",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        leaseId: null,
+        expiresAt: null,
+      },
+      {
+        onTakeover: async (body) => {
+          if (body.action === "acquire") {
+            pendingLeaseId = body.leaseId;
+            // Network error before server finishes committing the acquire (first poll still sees heldByMe: false).
+            throw new TypeError("Failed to fetch");
+          }
+          return {
+            active: true,
+            interactive: true,
+            attemptId: "ta_9",
+            reason: "pty",
+            canTakeover: true,
+            controllerUserId: null,
+            heldByMe: false,
+            leaseId: null,
+            expiresAt: null,
+          };
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+
+    // Wait for the immediate post-error negative poll to complete.
+    await waitFor(() =>
+      expect(view.calls.filter((c) => c.method === "getRunTerminal").length).toBeGreaterThanOrEqual(2),
+    );
+    expect(screen.getByRole("button", { name: "Take over keyboard" })).toBeTruthy();
+
+    // Now the delayed acquire finishes landing on the server; the next poll must still reconcile to Release.
+    view.setStatus({
+      active: true,
+      interactive: true,
+      attemptId: "ta_9",
+      reason: "pty",
+      canTakeover: true,
+      controllerUserId: "usr_ana",
+      heldByMe: true,
+      leaseId: pendingLeaseId,
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    });
+    await act(async () => {
+      await view.queryClient.refetchQueries();
+    });
+    await screen.findByRole("button", { name: "Release keyboard" });
     view.unmount();
   });
 });
