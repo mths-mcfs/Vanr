@@ -27,6 +27,7 @@ const WIKI_READS = [
   "getWikiSearch",
   "getWikiPage",
   "getWikiPageHistory",
+  "getWikiPageProvenance",
   "getWikiPagePanel",
   "getWikiPageAnnotations",
   "getWikiPageDiff",

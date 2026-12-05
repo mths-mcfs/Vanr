@@ -8,6 +8,7 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { SocketLike } from "@vanr/client";
 import { ManualClock } from "@vanr/client/testing";
 import { type CookieJar, FakeServer, newJar, type SeedName } from "../dev/fake-server.ts";
 import { IdleWikiSocket } from "../dev/fake-wiki.ts";
@@ -37,6 +38,8 @@ export type RenderOptions = {
   wikiSocket?: new (
     url: string,
   ) => WebSocket;
+  /** Optional whiteboard co-editing socket factory for testing shared `.excalidraw` sessions. */
+  whiteboardSocket?: (url: string) => SocketLike;
 };
 
 /** The app's runtime over the fake server, without rendering it: for tests of one piece. */
@@ -59,6 +62,7 @@ export function newTestRuntime(options: RenderOptions) {
       createSocket: server.socketFactory(jar),
       random: () => 0,
       wikiSocket: options.wikiSocket ?? (IdleWikiSocket as unknown as new (url: string) => WebSocket),
+      ...(options.whiteboardSocket !== undefined && { whiteboardSocket: options.whiteboardSocket }),
     },
     clock,
     languages: options.languages ?? ["en-US"],

@@ -1,13 +1,27 @@
 // The workspace's wiki: markdown pages with versions, folders, tags, typed properties, alternate titles,
 // [[page]] links (page_links table), a 30-day trash and the agents' reads. Every saved version updates the
 // links, the search (seam 5) and the page's live session, if there is one.
-import type { ActorRef, WikiDraft, WikiPage, WikiPageSummary, WikiVersion } from "@vanr/contract";
+import type {
+  ActorRef,
+  WikiDraft,
+  WikiPage,
+  WikiPageProvenance,
+  WikiPageSummary,
+  WikiVersion,
+} from "@vanr/contract";
 import { can } from "@vanr/contract";
+import type { BlobStore } from "@vanr/engine/blobs";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyProps, type PropDef, type PropError, type Props } from "@vanr/engine/props";
 import { slugify } from "@vanr/engine/wiki/links";
+import {
+  deriveWikiProvenance,
+  type LiveProvenanceStep,
+  type RevisionSnapshot,
+} from "@vanr/engine/wiki/provenance";
 import { and, asc, desc, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
 import { forbidden, HttpError, notFound } from "./http";
@@ -211,6 +225,348 @@ export async function historyOf(db: Db, pageId: string): Promise<WikiVersion[]> 
   }));
 }
 
+const MAX_PROVENANCE_REVISIONS = 500;
+
+/**
+ * Per-block and per-line authorship provenance for an already ACL-verified page row, derived from
+ * committed `page_revisions` (bounded to `version <= row.version`) plus an optional live Hocuspocus
+ * draft overlay when the draft sits on `row.version`.
+ */
+const provenanceStepSchema = z.object({
+  body: z.string(),
+  author: z.object({
+    type: z.enum(["person", "agent"]),
+    id: z.string(),
+    actingFor: z.string().optional(),
+  }),
+  at: z.string(),
+});
+
+const provenanceSidecarSchema = z.object({
+  parentVersion: z.number().int().min(0).optional(),
+  steps: z.array(provenanceStepSchema).max(64),
+});
+
+const provenanceIndexSchema = z.object({
+  versions: z.array(z.number().int().min(1)),
+  hasDraft: z.boolean().optional(),
+});
+
+const SIDECAR_IO_CONCURRENCY = 8;
+const pageSidecarLocks = new Map<string, Promise<void>>();
+
+/** Test seam for deterministic publish-vs-purge provenance sidecar race tests; no-op in production. */
+export const wikiProvenanceHooks = {
+  beforeSidecarWrite: async (_key: string): Promise<void> => {},
+};
+
+async function withPageSidecarLock<T>(workspaceId: string, pageId: string, fn: () => Promise<T>): Promise<T> {
+  const lockKey = `${workspaceId}:${pageId}`;
+  const prev = pageSidecarLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = prev.catch(() => {}).then(() => gate);
+  pageSidecarLocks.set(lockKey, next);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (pageSidecarLocks.get(lockKey) === next) {
+      pageSidecarLocks.delete(lockKey);
+    }
+  }
+}
+
+export const wikiProvIndexKey = (workspaceId: string, pageId: string) =>
+  `wiki-prov/${workspaceId}/${pageId}/index.json`;
+
+export const wikiProvDraftKey = (workspaceId: string, pageId: string) =>
+  `wiki-prov/${workspaceId}/${pageId}/draft.json`;
+
+export const wikiProvRevKey = (workspaceId: string, pageId: string, version: number) =>
+  `wiki-prov/${workspaceId}/${pageId}/rev-${version}.json`;
+
+async function runBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const limit = Math.min(Math.max(1, concurrency), items.length);
+  const runners = Array.from({ length: limit }, async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx] as T, idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function parseSidecarKeyMeta(
+  key: string,
+):
+  | { workspaceId: string; pageId: string; kind: "draft" }
+  | { workspaceId: string; pageId: string; kind: "rev"; version: number }
+  | null {
+  const m = /^wiki-prov\/([^/]+)\/([^/]+)\/(draft|rev-(\d+))\.json$/.exec(key);
+  if (!m) return null;
+  const workspaceId = m[1] ?? "";
+  const pageId = m[2] ?? "";
+  if (m[3] === "draft") return { workspaceId, pageId, kind: "draft" };
+  const version = Number.parseInt(m[4] ?? "", 10);
+  return Number.isInteger(version) && version >= 1 ? { workspaceId, pageId, kind: "rev", version } : null;
+}
+
+async function readProvenanceIndex(
+  blobs: BlobStore | undefined,
+  workspaceId: string,
+  pageId: string,
+): Promise<{ versions: number[]; hasDraft: boolean } | null> {
+  if (!blobs) return null;
+  try {
+    const entry = await blobs.get(wikiProvIndexKey(workspaceId, pageId));
+    if (!entry) return null;
+    const raw: unknown = JSON.parse(new TextDecoder("utf-8").decode(entry.bytes));
+    const parsed = provenanceIndexSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    return { versions: parsed.data.versions, hasDraft: parsed.data.hasDraft ?? false };
+  } catch {
+    return null;
+  }
+}
+
+async function updateProvenanceIndexUnlocked(
+  blobs: BlobStore,
+  meta: NonNullable<ReturnType<typeof parseSidecarKeyMeta>>,
+  present: boolean,
+): Promise<void> {
+  const key = wikiProvIndexKey(meta.workspaceId, meta.pageId);
+  const current = (await readProvenanceIndex(blobs, meta.workspaceId, meta.pageId)) ?? {
+    versions: [],
+    hasDraft: false,
+  };
+  const versions = new Set(current.versions);
+  let hasDraft = current.hasDraft;
+  if (meta.kind === "draft") {
+    hasDraft = present;
+  } else if (present) {
+    versions.add(meta.version);
+  } else {
+    versions.delete(meta.version);
+  }
+  const sortedVersions = [...versions].sort((a, b) => a - b);
+  if (sortedVersions.length === 0 && !hasDraft) {
+    await blobs.delete(key);
+    return;
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify({ versions: sortedVersions, hasDraft }));
+  await blobs.put(key, bytes, "application/json");
+}
+
+/**
+ * Deletes all provenance sidecar blobs (draft, index manifest, known revision versions, indexed
+ * versions, and any matching keys under the page prefix) for a purged page.
+ * Serialized with `writeProvenanceSidecar` via `withPageSidecarLock` so delayed publishes cannot
+ * recreate sidecar or index blobs after purge.
+ */
+export async function deletePageProvenanceSidecars(
+  blobs: BlobStore | undefined,
+  workspaceId: string,
+  pageId: string,
+  knownVersions: readonly number[] = [],
+): Promise<void> {
+  if (!blobs) return;
+  try {
+    await withPageSidecarLock(workspaceId, pageId, async () => {
+      const prefix = `wiki-prov/${workspaceId}/${pageId}/`;
+      const [index, allKeys] = await Promise.all([
+        readProvenanceIndex(blobs, workspaceId, pageId),
+        blobs.keys().catch(() => [] as string[]),
+      ]);
+      const keys = new Set<string>([
+        wikiProvDraftKey(workspaceId, pageId),
+        wikiProvIndexKey(workspaceId, pageId),
+      ]);
+      for (const version of knownVersions) {
+        if (Number.isInteger(version) && version >= 1) {
+          keys.add(wikiProvRevKey(workspaceId, pageId, version));
+        }
+      }
+      if (index) {
+        for (const version of index.versions) {
+          keys.add(wikiProvRevKey(workspaceId, pageId, version));
+        }
+      }
+      for (const rawKey of allKeys) {
+        const normalized = rawKey.replaceAll("\\", "/");
+        if (normalized.startsWith(prefix)) {
+          keys.add(normalized);
+        }
+      }
+      await runBounded([...keys], SIDECAR_IO_CONCURRENCY, async (key) => {
+        await blobs.delete(key).catch(() => {});
+      });
+    });
+  } catch {
+    // Non-fatal: blob cleanup never fails an already-committed purge.
+  }
+}
+
+export async function readProvenanceSidecar(
+  blobs: BlobStore | undefined,
+  key: string,
+  expectedParentVersion?: number,
+): Promise<LiveProvenanceStep[] | null> {
+  if (!blobs) return null;
+  try {
+    const entry = await blobs.get(key);
+    if (!entry) return null;
+    const raw: unknown = JSON.parse(new TextDecoder("utf-8").decode(entry.bytes));
+    const parsed = provenanceSidecarSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    if (
+      expectedParentVersion !== undefined &&
+      parsed.data.parentVersion !== undefined &&
+      parsed.data.parentVersion !== expectedParentVersion
+    ) {
+      return null;
+    }
+    return parsed.data.steps;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeProvenanceSidecar(
+  blobs: BlobStore | undefined,
+  key: string,
+  payload: { parentVersion?: number; steps: readonly LiveProvenanceStep[] },
+  db?: Db,
+): Promise<void> {
+  if (!blobs) return;
+  const meta = parseSidecarKeyMeta(key);
+  try {
+    await wikiProvenanceHooks.beforeSidecarWrite(key);
+    const run = async () => {
+      if (meta && db) {
+        const [exists] = await db
+          .select({ id: knowledgePages.id })
+          .from(knowledgePages)
+          .where(and(eq(knowledgePages.id, meta.pageId), eq(knowledgePages.workspaceId, meta.workspaceId)))
+          .limit(1);
+        if (!exists) {
+          if (payload.steps.length === 0) {
+            await blobs.delete(key).catch(() => {});
+          }
+          return;
+        }
+      }
+      if (payload.steps.length === 0) {
+        await blobs.delete(key);
+        if (meta) await updateProvenanceIndexUnlocked(blobs, meta, false);
+        return;
+      }
+      const bytes = new TextEncoder().encode(
+        JSON.stringify({
+          ...(payload.parentVersion !== undefined ? { parentVersion: payload.parentVersion } : {}),
+          steps: payload.steps.slice(-64),
+        }),
+      );
+      await blobs.put(key, bytes, "application/json");
+      if (meta) await updateProvenanceIndexUnlocked(blobs, meta, true);
+    };
+    if (meta) {
+      await withPageSidecarLock(meta.workspaceId, meta.pageId, run);
+    } else {
+      await run();
+    }
+  } catch {
+    // Non-fatal: provenance sidecars never block wiki edits or publishes.
+  }
+}
+
+/**
+ * Derives per-line and per-block authorship provenance from the page's committed revision history
+ * (`page_revisions`), indexed multi-author publish sidecars (read with bounded concurrency), and
+ * optional live Hocuspocus edits. Callers MUST verify page read access before calling.
+ */
+export async function provenanceOf(
+  db: Db,
+  row: Pick<WikiRow, "id" | "workspaceId" | "version" | "body" | "updatedBy" | "updatedAt">,
+  liveOverlay?: { parentVersion: number; steps: LiveProvenanceStep[] } | null,
+  blobs?: BlobStore,
+): Promise<WikiPageProvenance> {
+  const recent = await db
+    .select({
+      version: pageRevisions.version,
+      body: pageRevisions.body,
+      author: pageRevisions.author,
+      createdAt: pageRevisions.createdAt,
+    })
+    .from(pageRevisions)
+    .where(and(eq(pageRevisions.pageId, row.id), lte(pageRevisions.version, row.version)))
+    .orderBy(desc(pageRevisions.version))
+    .limit(MAX_PROVENANCE_REVISIONS);
+  const ordered = recent.reverse();
+  const sidecarByVersion = new Map<number, LiveProvenanceStep[]>();
+  if (blobs && ordered.length > 0) {
+    const index = await readProvenanceIndex(blobs, row.workspaceId, row.id);
+    if (index && index.versions.length > 0) {
+      const indexedSet = new Set(index.versions);
+      const versionsToFetch = ordered.map((r) => r.version).filter((v) => indexedSet.has(v));
+      const fetched = await runBounded(versionsToFetch, SIDECAR_IO_CONCURRENCY, (version) =>
+        readProvenanceSidecar(blobs, wikiProvRevKey(row.workspaceId, row.id, version)),
+      );
+      for (let i = 0; i < versionsToFetch.length; i++) {
+        const v = versionsToFetch[i];
+        const steps = fetched[i];
+        if (v !== undefined && steps && steps.length > 0) {
+          sidecarByVersion.set(v, steps);
+        }
+      }
+    }
+  }
+  const snapshots: RevisionSnapshot[] =
+    ordered.length > 0
+      ? ordered.map((r) => {
+          const subSteps = sidecarByVersion.get(r.version);
+          return {
+            version: r.version,
+            body: r.body,
+            author: r.author,
+            createdAt: r.createdAt.toISOString(),
+            ...(subSteps && subSteps.length > 0 ? { subSteps } : {}),
+          };
+        })
+      : [
+          {
+            version: row.version,
+            body: row.body,
+            author: row.updatedBy,
+            createdAt: row.updatedAt.toISOString(),
+          },
+        ];
+  if (liveOverlay && liveOverlay.steps.length > 0 && liveOverlay.parentVersion <= row.version) {
+    const baseSnapshots =
+      liveOverlay.parentVersion === row.version
+        ? snapshots
+        : snapshots.filter((s) => s.version <= liveOverlay.parentVersion);
+    const derived = deriveWikiProvenance(
+      baseSnapshots.length > 0 ? baseSnapshots : snapshots,
+      liveOverlay.steps,
+    );
+    return { ...derived, version: row.version };
+  }
+  return deriveWikiProvenance(snapshots, []);
+}
+
 async function draftOf(db: Db, pageId: string): Promise<WikiDraft | null> {
   const [d] = await db
     .select({
@@ -333,6 +689,7 @@ export async function createPages(
   author: Author,
   inputs: readonly NewPage[],
   propSchema?: { defs: PropDef[]; version: number },
+  inTx?: (tx: Tx) => Promise<void>,
 ): Promise<WikiRow[]> {
   for (const input of inputs) {
     checkTitle(input.title);
@@ -343,6 +700,7 @@ export async function createPages(
   const at = deps.now();
   const rows = await writeTx(deps.db, async (tx) => {
     await requireWriter(tx, workspaceId, author);
+    if (inTx) await inTx(tx);
     if (propSchema) await writePropSchema(tx, workspaceId, propSchema.defs, propSchema.version, at);
     const out: WikiRow[] = [];
     for (const input of inputs) out.push(await insertPage(tx, { ...input, workspaceId }, at));
@@ -761,11 +1119,17 @@ async function deletablePage(
 }
 
 /** Sends to the trash: gone from lists, inbound links and search; comes back within 30 days. */
-export async function trashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMember): Promise<WikiRow> {
+export async function trashPage(
+  deps: AppDeps,
+  row: WikiRow,
+  me: WorkspaceMember,
+  inTx?: (tx: Tx, page: WikiRow) => Promise<void>,
+): Promise<WikiRow> {
   const at = deps.now();
   // Leaves the search in the same commit that puts it in the trash (seam 5).
   const trashed = await writeTx(deps.db, async (tx) => {
-    await deletablePage(tx, row.id, me, false);
+    const locked = await deletablePage(tx, row.id, me, false);
+    await inTx?.(tx, locked);
     const [r] = await tx
       .update(knowledgePages)
       .set({
@@ -813,18 +1177,26 @@ export async function untrashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMemb
  * be allowed when it commits; the trash tick passes none and checks the page is still due.
  */
 export async function purgePage(deps: AppDeps, row: WikiRow, me?: WorkspaceMember) {
-  const gone = await writeTx(deps.db, async (tx) => {
+  const purgedRevisions = await writeTx(deps.db, async (tx) => {
     if (me) await deletablePage(tx, row.id, me, true, pageLock.forDelete);
     else {
       const page = await pageLock.forDelete(tx, row.id);
-      if (!page?.deletedAt || !page.expungeAt || page.expungeAt > deps.now()) return false;
+      if (!page?.deletedAt || !page.expungeAt || page.expungeAt > deps.now()) return null;
     }
+    const revRows = await tx
+      .select({ version: pageRevisions.version })
+      .from(pageRevisions)
+      .where(eq(pageRevisions.pageId, row.id));
     await tx.delete(knowledgePages).where(eq(knowledgePages.id, row.id));
     await unindex(tx, deps, { kind: "wiki", id: row.id });
-    return true;
+    return revRows.map((r) => r.version);
   });
-  if (gone) deps.wikiLive.pageClosed(row);
-  return gone;
+  if (purgedRevisions !== null) {
+    deps.wikiLive.pageClosed(row);
+    await deletePageProvenanceSidecars(deps.blobs, row.workspaceId, row.id, purgedRevisions);
+    return true;
+  }
+  return false;
 }
 
 /** A page written outside createPage (redoing an undone creation): links and search. */
@@ -864,9 +1236,11 @@ export async function savePropSchema(
   defs: PropDef[],
   parentVersion: number,
   author: Author,
+  inTx?: (tx: Tx) => Promise<void>,
 ): Promise<{ defs: PropDef[]; version: number }> {
   return writeTx(deps.db, async (tx) => {
     await requireWriter(tx, workspaceId, author);
+    if (inTx) await inTx(tx);
     return writePropSchema(tx, workspaceId, defs, parentVersion, deps.now());
   });
 }

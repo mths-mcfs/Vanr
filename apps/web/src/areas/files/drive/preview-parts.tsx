@@ -1,21 +1,23 @@
 // The content of a file version as the preview shows it: written content drawn from its data, and an
 // uploaded file by the type its bytes have (image, PDF, audio, video), a converted preview, its plain
 // text, the text read from each page, or just its type and size.
-import type { ArgsOf } from "@vanr/client";
-import { useApiQuery, useVanrClient } from "@vanr/client/react";
+import { type ArgsOf, isApiError } from "@vanr/client";
+import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { FileContent, FileDetail } from "@vanr/contract";
 import { Button, Callout, Chip } from "@vanr/ui";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { ScreenError, ScreenLoading } from "../../../app/screens.tsx";
+import { ScreenError, ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { formatBytes } from "../shared.tsx";
 
 const CanvasView = lazy(() => import("../../wiki/canvas/CanvasView.tsx"));
+const WhiteboardView = lazy(() => import("../../wiki/whiteboard/WhiteboardView.tsx"));
 
 type UploadedContent = Extract<FileContent, { kind: "file" }>;
 
 const IMAGE = /^image\/(png|jpeg|gif|webp|avif|bmp)$/;
 const CANVAS_EXT = /\.canvas$/i;
+const EXCALIDRAW_EXT = /\.excalidraw$/i;
 
 /**
  * A local address for a version's bytes, read through the client: `url` once they arrive, `failed` when
@@ -114,22 +116,55 @@ function Uploaded({
   detail,
   content,
   page,
+  onUpdated,
 }: {
   workspaceId: string;
   detail: FileDetail;
   content: UploadedContent;
   page?: number;
+  onUpdated?: () => Promise<void>;
 }) {
   const t = useMessages("files");
   const common = useMessages("common");
+  const describe = useErrorMessage("files");
   const { locale } = useLocale();
+  const client = useVanrClient();
+  const [boardSaveError, setBoardSaveError] = useState<string | null>(null);
+  const [boardConflictVersion, setBoardConflictVersion] = useState<number | null>(null);
+  const saveBoard = useApiMutation("uploadFileVersion", {
+    onSuccess: async () => {
+      setBoardSaveError(null);
+      setBoardConflictVersion(null);
+      await onUpdated?.();
+    },
+    onError: async (error) => {
+      if (isApiError(error) && error.rawCode === "file.version_conflict") {
+        const fromParams =
+          typeof error.params?.currentVersion === "number" ? error.params.currentVersion : null;
+        if (fromParams !== null) {
+          setBoardConflictVersion(fromParams);
+        } else {
+          const newest = await client.api.getFile({ workspaceId, fileId: detail.id }).catch(() => null);
+          setBoardConflictVersion(newest?.version ?? detail.version + 1);
+        }
+        setBoardSaveError(null);
+        return;
+      }
+      setBoardSaveError(describe(error));
+    },
+  });
   const type = content.detectedType ?? "";
   const isCanvas = CANVAS_EXT.test(content.name) || CANVAS_EXT.test(detail.title);
+  const isExcalidraw = !isCanvas && (EXCALIDRAW_EXT.test(content.name) || EXCALIDRAW_EXT.test(detail.title));
   const canvasText = isCanvas ? content.text : null;
+  const excalidrawText = isExcalidraw ? content.text : null;
   const canRenderCanvas = canvasText !== null;
+  const canRenderExcalidraw = excalidrawText !== null;
   const media =
-    !canRenderCanvas && (IMAGE.test(type) || type === "application/pdf" || /^(audio|video)\//.test(type));
-  const showsPreview = !canRenderCanvas && !media && content.hasPreview;
+    !canRenderCanvas &&
+    !canRenderExcalidraw &&
+    (IMAGE.test(type) || type === "application/pdf" || /^(audio|video)\//.test(type));
+  const showsPreview = !canRenderCanvas && !canRenderExcalidraw && !media && content.hasPreview;
   // Only the views that show the bytes read them: plain text, pages and metadata need none.
   const { url, failed, retry } = useBlobUrl(
     {
@@ -149,6 +184,49 @@ function Uploaded({
     view = (
       <Suspense fallback={<ScreenLoading />}>
         <CanvasView workspaceId={workspaceId} raw={canvasText} title={detail.title} />
+      </Suspense>
+    );
+  } else if (excalidrawText !== null) {
+    const canSaveBoard = detail.viewVersion === detail.version;
+    view = (
+      <Suspense fallback={<ScreenLoading />}>
+        <WhiteboardView
+          raw={excalidrawText}
+          title={detail.title}
+          workspaceId={workspaceId}
+          fileId={detail.id}
+          fileVersion={detail.version}
+          editable={canSaveBoard}
+          saving={saveBoard.isPending}
+          saveError={boardSaveError}
+          conflictVersion={boardConflictVersion}
+          {...(canSaveBoard && {
+            onReloadLatest: async () => {
+              setBoardConflictVersion(null);
+              setBoardSaveError(null);
+              const fresh = await client.api.getFile({ workspaceId, fileId: detail.id });
+              await onUpdated?.();
+              if (fresh.content.kind === "file" && fresh.content.text !== null) {
+                return { raw: fresh.content.text, version: fresh.version };
+              }
+              return null;
+            },
+            onSave: async (json: string, parentVersion?: number) => {
+              await saveBoard.mutateAsync({
+                workspaceId,
+                fileId: detail.id,
+                body: {
+                  file: {
+                    blob: new Blob([json], { type: "application/json" }),
+                    fileName: content.name || "whiteboard.excalidraw",
+                  },
+                  note: "whiteboard",
+                  ...(parentVersion !== undefined ? { parentVersion } : {}),
+                },
+              });
+            },
+          })}
+        />
       </Suspense>
     );
   } else if (media || showsPreview) {
@@ -203,10 +281,12 @@ export function FileBody({
   workspaceId,
   detail,
   page,
+  onUpdated,
 }: {
   workspaceId: string;
   detail: FileDetail;
   page?: number;
+  onUpdated?: () => Promise<void>;
 }) {
   const content = detail.content;
   switch (content.kind) {
@@ -262,6 +342,7 @@ export function FileBody({
           detail={detail}
           content={content}
           {...(page !== undefined && { page })}
+          {...(onUpdated !== undefined && { onUpdated })}
         />
       );
   }

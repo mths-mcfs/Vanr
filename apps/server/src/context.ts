@@ -24,6 +24,7 @@ import type { ComputerProvider } from "./runners/cloud-provider";
 import type { RunnerHub } from "./runners/hub";
 import type { RunEnd, RunFence, RunLimits } from "./runtime/runtime";
 import type { ApprovalOutcome, RevisedApproval } from "./runtime/tools";
+import type { WhiteboardLive } from "./whiteboard-collab";
 import type { WikiLive } from "./wiki-collab";
 
 /** Everything the routes need. */
@@ -67,6 +68,8 @@ export interface AppDeps {
   runtime: RuntimePort;
   /** The wiki's live sessions (wiki-collab): every saved version reaches the open editors. */
   wikiLive: WikiLive;
+  /** Collaborative Excalidraw whiteboard rooms: broadcasts live scene updates and version bumps. */
+  whiteboardLive?: WhiteboardLive;
   /** For each agent of the workspace, whether the test model answers it now (no key). */
   testModelFor: (
     workspaceId: string,

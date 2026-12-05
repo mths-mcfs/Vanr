@@ -280,7 +280,12 @@ function Opened({
             </div>
           </div>
         ) : (
-          <FileBody workspaceId={workspaceId} detail={detail} {...(page !== undefined && { page })} />
+          <FileBody
+            workspaceId={workspaceId}
+            detail={detail}
+            {...(page !== undefined && { page })}
+            onUpdated={fresh}
+          />
         )}
       </div>
       <aside className="files__aside" aria-label={t("preview.about")}>

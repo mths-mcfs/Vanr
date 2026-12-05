@@ -1276,6 +1276,241 @@
     line-height: var(--vr-text-xs-lh);
   }
 
+  /* ---------- provenance gutter ---------- */
+
+  .wiki-provenance__toggle[aria-pressed="true"] {
+    background: var(--vr-bg-active);
+    border-color: var(--vr-line-control);
+    color: var(--vr-fg);
+  }
+
+  .wiki-provenance__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-sunken);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .wiki-provenance__pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 var(--vr-space-2);
+    border-radius: var(--vr-radius-pill);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .wiki-provenance__pill--person {
+    background: var(--vr-neutral-wash);
+    color: var(--vr-neutral-fg);
+  }
+
+  .wiki-provenance__pill--agent {
+    background: var(--vr-info-wash);
+    color: var(--vr-info-fg);
+  }
+
+  .wiki-provenance__live {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .wiki-editor--provenance .wiki-provenance__block {
+    position: relative;
+    padding-inline-start: var(--vr-space-3);
+    border-inline-start: var(--vr-ring) solid var(--vr-line-control);
+  }
+
+  .wiki-editor--provenance .wiki-provenance__block--agent {
+    border-inline-start-color: var(--vr-info-fg);
+  }
+
+  .wiki-editor--provenance .wiki-provenance__block::before {
+    content: attr(data-provenance-label);
+    display: inline-block;
+    margin-inline-end: var(--vr-space-2);
+    padding: 0 var(--vr-space-1);
+    border-radius: var(--vr-radius-1);
+    background: var(--vr-neutral-wash);
+    color: var(--vr-neutral-fg);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-medium);
+    vertical-align: middle;
+  }
+
+  .wiki-editor--provenance .wiki-provenance__block--agent::before {
+    background: var(--vr-info-wash);
+    color: var(--vr-info-fg);
+  }
+
+  /* ---------- Excalidraw whiteboard ---------- */
+
+  .wiki-whiteboard {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    gap: var(--vr-space-2);
+    width: 100%;
+    min-height: 0;
+  }
+
+  .wiki-whiteboard__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-whiteboard__dialog {
+    --_width: min(68rem, calc(100vw - 2rem));
+  }
+
+  .wiki-whiteboard__canvas {
+    position: relative;
+    flex: 0 0 auto;
+    width: 100%;
+    height: 62vh;
+    min-height: 24rem;
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-canvas);
+    overflow: hidden;
+  }
+
+  .wiki-whiteboard__canvas > .excalidraw {
+    width: 100%;
+    height: 100%;
+  }
+
+  .wiki-whiteboard .excalidraw {
+    --color-primary: var(--vr-accent);
+    --color-primary-darker: var(--vr-accent-hover);
+    --color-primary-darkest: var(--vr-accent-hover);
+    --color-primary-light: var(--vr-accent-wash);
+    --color-surface-low: var(--vr-bg-raised);
+    --color-surface-mid: var(--vr-bg-sunken);
+    --color-surface-high: var(--vr-bg-hover);
+    --color-surface-lowest: var(--vr-bg-canvas);
+    --color-on-surface: var(--vr-fg);
+    --color-on-primary-container: var(--vr-fg);
+    --color-surface-primary-container: var(--vr-accent-wash);
+    --color-border-outline: var(--vr-line-control);
+    --color-border-outline-variant: var(--vr-line);
+    --default-bg-color: var(--vr-bg-canvas);
+    --island-bg-color: var(--vr-bg-raised);
+    --popup-bg-color: var(--vr-bg-overlay);
+    --popup-text-color: var(--vr-fg);
+  }
+
+  .wiki-whiteboard__body,
+  .wiki-whiteboard__list,
+  .wiki-whiteboard__invalid {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .wiki-whiteboard__create {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-3);
+  }
+
+  .wiki-whiteboard__items {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .wiki-whiteboard__item {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    width: 100%;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .wiki-whiteboard__item:hover {
+    background: var(--vr-bg-hover);
+  }
+
+  .wiki-whiteboard__item:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 2px;
+  }
+
+  .wiki-whiteboard__raw summary {
+    cursor: pointer;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  /* ---------- Wiki Git sync ---------- */
+
+  .wiki-git {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+  }
+
+  .wiki-git__row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--vr-space-3);
+  }
+
+  .wiki-git__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-git__summary {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-sunken);
+  }
+
+  .wiki-git__stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-git__conflicts {
+    margin: 0;
+    padding-inline-start: var(--vr-space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+  }
+
   /* ---------- narrow screens ---------- */
 
   @container (max-width: 46rem) {

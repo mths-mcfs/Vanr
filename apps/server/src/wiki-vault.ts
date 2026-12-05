@@ -189,6 +189,7 @@ const CONTENT_TYPES: Record<string, string> = {
   csv: "text/csv",
   json: "application/json",
   canvas: "application/json",
+  excalidraw: "application/json",
 };
 const contentTypeOf = (path: string) =>
   CONTENT_TYPES[path.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";

@@ -167,6 +167,21 @@ export function wikiCollabUrl(baseUrl: string, workspaceId: string): string {
   return `${ws}/api/v1/wiki/collab?workspaceId=${encodeURIComponent(workspaceId)}`;
 }
 
+/**
+ * The socket of a collaborative Excalidraw whiteboard (/api/v1/wiki/whiteboard/collab): authenticates
+ * with the session cookie and broadcasts validated scene snapshots to co-editors on the same Drive file.
+ */
+export function whiteboardCollabUrl(baseUrl: string, workspaceId: string, fileId: string): string {
+  const origin = baseUrl || pageOrigin();
+  const ws = origin.replace(/^http/, "ws");
+  return `${ws}/api/v1/wiki/whiteboard/collab?workspaceId=${encodeURIComponent(workspaceId)}&fileId=${encodeURIComponent(fileId)}`;
+}
+
+/** Opens a whiteboard collaboration socket using the configured factory or the browser WebSocket. */
+export function openWhiteboardSocket(url: string, createSocket?: (url: string) => SocketLike): SocketLike {
+  return createSocket ? createSocket(url) : browserSocket(url);
+}
+
 export class RealtimeClient {
   private socket: SocketLike | null = null;
   private attempt = 0;

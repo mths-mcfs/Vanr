@@ -287,10 +287,20 @@ export class FakeFiles {
   /** The operations, by the client's method names; `raw` is the request body as sent. */
   operations(): Record<
     string,
-    (params: Record<string, unknown>, session: string | undefined, raw: unknown) => FilesReply
+    (
+      params: Record<string, unknown>,
+      session: string | undefined,
+      raw: unknown,
+    ) => FilesReply | Promise<FilesReply>
   > {
     const within =
-      (handler: (scope: Scope, params: Record<string, unknown>, raw: unknown) => FilesReply) =>
+      (
+        handler: (
+          scope: Scope,
+          params: Record<string, unknown>,
+          raw: unknown,
+        ) => FilesReply | Promise<FilesReply>,
+      ) =>
       (params: Record<string, unknown>, session: string | undefined, raw: unknown) => {
         const scope = this.host.scope(params, session);
         return "status" in scope ? scope : handler(scope, params, raw);
@@ -561,6 +571,102 @@ export class FakeFiles {
         if (at === -1) return notFound();
         this.uploads.splice(at, 1);
         return reply(204, null);
+      }),
+      uploadFile: within((scope, _params, raw) => {
+        if (!(raw instanceof FormData))
+          return fail(400, "file_required", "Send the file as multipart/form-data");
+        const entry = raw.get("file");
+        if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
+        const fileName =
+          "name" in entry && typeof entry.name === "string" && entry.name ? entry.name : "file";
+        const titleField = raw.get("title");
+        const title = typeof titleField === "string" && titleField.trim() ? titleField.trim() : fileName;
+        const now = this.host.now().toISOString();
+        const isBoard = fileName.toLowerCase().endsWith(".excalidraw");
+        const content = uploaded(fileName, entry.size, entry.type || "application/octet-stream", {
+          text: isBoard
+            ? JSON.stringify({ type: "excalidraw", version: 2, elements: [], appState: {}, files: {} })
+            : null,
+        });
+        const file: FakeFile = {
+          workspaceId: scope.workspaceId,
+          id: this.host.id("fil"),
+          title,
+          kind: "file",
+          channelId: null,
+          threadId: null,
+          createdBy: person(scope.user.id),
+          createdAt: now,
+          deletedAt: null,
+          versions: [{ version: 1, content, author: person(scope.user.id), createdAt: now, note: null }],
+        };
+        this.files.push(file);
+        this.host.emit(scope.workspaceId, { type: "file.created", fileId: file.id, channelId: null });
+        return reply(201, this.detail(file, scope));
+      }),
+      uploadFileVersion: within(async (scope, params, raw) => {
+        if (!(raw instanceof FormData))
+          return fail(400, "file_required", "Send the file as multipart/form-data");
+        const entry = raw.get("file");
+        if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
+        const initialFile = this.find(scope.workspaceId, params.fileId);
+        if (initialFile === undefined) return notFound();
+        const initialLatest = initialFile.versions.at(-1);
+        const initialFileName =
+          "name" in entry && typeof entry.name === "string" && entry.name
+            ? entry.name
+            : initialLatest?.content.kind === "file"
+              ? initialLatest.content.name
+              : initialFile.title;
+        const mime = entry.type || "application/octet-stream";
+        const isTextual =
+          mime.startsWith("text/") ||
+          mime === "application/json" ||
+          /\.(excalidraw|canvas|json|md|txt)$/i.test(initialFileName);
+        // Await reading uploaded bytes BEFORE checking `parentVersion` and mutating `file.versions`
+        // so two concurrent uploads with the same `parentVersion` serialize cleanly (one 200, one 409).
+        const readText = isTextual ? await entry.text() : null;
+
+        const file = this.find(scope.workspaceId, params.fileId);
+        if (file === undefined) return notFound();
+        const latest = file.versions.at(-1);
+        const rawParent = raw.get("parentVersion") ?? raw.get("expectedVersion");
+        if (typeof rawParent === "string" && rawParent.trim() !== "") {
+          const expected = Number(rawParent);
+          if (!Number.isInteger(expected) || expected < 1) {
+            return fail(400, "invalid_request", "parentVersion must be a positive integer");
+          }
+          if (expected !== (latest?.version ?? 0)) {
+            return fail(409, "file.version_conflict", "Someone saved a newer version", {
+              currentVersion: latest?.version ?? 1,
+            });
+          }
+        }
+        const fileName =
+          "name" in entry && typeof entry.name === "string" && entry.name
+            ? entry.name
+            : latest?.content.kind === "file"
+              ? latest.content.name
+              : file.title;
+        const prevText = latest?.content.kind === "file" ? latest.content.text : null;
+        const uploadedText = isTextual ? readText : prevText;
+        const noteField = raw.get("note");
+        const now = this.host.now().toISOString();
+        file.versions.push({
+          version: (latest?.version ?? 0) + 1,
+          content: uploaded(fileName, entry.size, mime, {
+            text: uploadedText,
+          }),
+          author: person(scope.user.id),
+          createdAt: now,
+          note: typeof noteField === "string" && noteField.trim() ? noteField.trim() : null,
+        });
+        this.host.emit(scope.workspaceId, {
+          type: "file.updated",
+          fileId: file.id,
+          channelId: file.channelId,
+        });
+        return reply(200, this.detail(file, scope));
       }),
 
       getSearch: within((scope, params) => {

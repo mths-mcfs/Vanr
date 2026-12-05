@@ -84,6 +84,7 @@ export const files = {
   uploadFileVersion: e("POST", "/api/v1/workspaces/:workspaceId/files/:fileId/files", C.FileDetail).form<{
     file: { blob: Blob; fileName: string };
     note?: string;
+    parentVersion?: number;
   }>(),
   createFileUpload: e(
     "POST",
