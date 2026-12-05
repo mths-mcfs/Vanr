@@ -63,10 +63,28 @@ function useResolvedTheme(): "light" | "dark" {
   return systemDark ? "dark" : "light";
 }
 
-function sceneSignature(
-  elements: readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
+type SignatureElement = {
+  id: string;
+  version?: number;
+  versionNonce?: number;
+  isDeleted?: boolean;
+};
+
+/** Canonical signature of visible (non-deleted) elements + files for committed vs live dirty comparison. */
+function visibleSceneSignature(
+  elements: readonly SignatureElement[],
   files: Record<string, unknown>,
 ): string {
+  return JSON.stringify({
+    elements: elements
+      .filter((el) => !el.isDeleted)
+      .map((el) => [el.id, el.version ?? 0, el.versionNonce ?? 0]),
+    files: Object.keys(files).sort(),
+  });
+}
+
+/** Full signature including `isDeleted: true` tombstones for collab broadcasts and canvas reconciliation. */
+function fullSceneSignature(elements: readonly SignatureElement[], files: Record<string, unknown>): string {
   return JSON.stringify({
     elements: elements.map((el) => [el.id, el.version ?? 0, el.versionNonce ?? 0, el.isDeleted ?? false]),
     files: Object.keys(files).sort(),
@@ -113,16 +131,20 @@ export default function WhiteboardView({
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const [dirty, setDirty] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const initialSig = parsed.ok ? sceneSignature(parsed.document.elements, parsed.document.files) : "";
-  const baselineSig = useRef<string>(initialSig);
+  const initialVisibleSig = parsed.ok
+    ? visibleSceneSignature(parsed.document.elements, parsed.document.files)
+    : "";
+  const initialFullSig = parsed.ok ? fullSceneSignature(parsed.document.elements, parsed.document.files) : "";
+  const baselineSig = useRef<string>(initialVisibleSig);
   const baselineVersionRef = useRef<number | undefined>(fileVersion);
-  const lastSentSig = useRef<string>(initialSig);
+  const lastSentSig = useRef<string>(initialFullSig);
   const applyingRemoteRef = useRef(false);
   // Tracks the exact Drive file version whose scene has actually been loaded or reconciled locally.
   // Normal Save uses this version so a client never stamps a newer version onto an older unmerged scene.
   const syncedVersionRef = useRef<number | undefined>(fileVersion);
   const currentDocRef = useRef<SafeExcalidrawDocument | null>(parsed.ok ? parsed.document : null);
   const prevRawRef = useRef<string>(raw);
+  const prevVersionRef = useRef<number | undefined>(fileVersion);
   const prevFileIdRef = useRef<string | undefined>(fileId);
   const prevEditableRef = useRef<boolean>(editable);
   const pendingRemoteRef = useRef<{
@@ -178,39 +200,55 @@ export default function WhiteboardView({
 
   const readLocalDocument = useCallback((): SafeExcalidrawDocument | null => {
     const api = apiRef.current;
-    if (api && typeof api.getSceneElements === "function") {
-      const serialized = serializeExcalidraw({
-        elements: api.getSceneElements(),
-        appState: (typeof api.getAppState === "function" ? api.getAppState() : {}) as Record<string, unknown>,
-        files: (typeof api.getFiles === "function" ? api.getFiles() : {}) as Record<string, unknown>,
-      });
-      if (serialized.ok) {
-        const reparsed = parseExcalidraw(serialized.json);
-        if (reparsed.ok) return reparsed.document;
+    if (api) {
+      // Include `isDeleted: true` tombstones so reconciling a Drive refetch or peer scene
+      // never resurrects shapes the user deleted locally while a save was in flight.
+      const elements =
+        typeof api.getSceneElementsIncludingDeleted === "function"
+          ? api.getSceneElementsIncludingDeleted()
+          : typeof api.getSceneElements === "function"
+            ? api.getSceneElements()
+            : null;
+      if (elements !== null) {
+        const serialized = serializeExcalidraw({
+          elements,
+          appState: (typeof api.getAppState === "function" ? api.getAppState() : {}) as Record<
+            string,
+            unknown
+          >,
+          files: (typeof api.getFiles === "function" ? api.getFiles() : {}) as Record<string, unknown>,
+        });
+        if (serialized.ok) {
+          const reparsed = parseExcalidraw(serialized.json);
+          if (reparsed.ok) return reparsed.document;
+        }
       }
     }
     return currentDocRef.current;
   }, []);
 
-  // Reconcile fresh persisted Drive snapshots when `raw`, `fileId`, or `editable` changes.
-  // Never clear `dirty` or overwrite unpersisted live canvas edits during a post-save `raw` refetch:
-  // always compare the live canvas signature against the latest committed persisted baseline.
+  // Reconcile fresh persisted Drive snapshots when `raw`, `fileVersion`, `fileId`, or `editable` changes.
+  // Never clear `dirty` or overwrite unpersisted live canvas edits (or deletion tombstones) during a
+  // refetch: always compare visible live canvas elements against the latest committed persisted baseline.
   useEffect(() => {
     const switchedFile = prevFileIdRef.current !== fileId;
     const switchedEditable = prevEditableRef.current !== editable;
     const rawChanged = prevRawRef.current !== raw;
+    const versionChanged = prevVersionRef.current !== fileVersion;
     prevFileIdRef.current = fileId;
     prevEditableRef.current = editable;
     prevRawRef.current = raw;
+    prevVersionRef.current = fileVersion;
 
     if (!parsed.ok) return;
-    const persistedSig = sceneSignature(parsed.document.elements, parsed.document.files);
+    const persistedVisibleSig = visibleSceneSignature(parsed.document.elements, parsed.document.files);
+    const persistedFullSig = fullSceneSignature(parsed.document.elements, parsed.document.files);
 
     if (switchedFile || switchedEditable || !editable || reloadPendingRef.current) {
       reloadPendingRef.current = false;
-      baselineSig.current = persistedSig;
+      baselineSig.current = persistedVisibleSig;
       baselineVersionRef.current = fileVersion;
-      lastSentSig.current = persistedSig;
+      lastSentSig.current = persistedFullSig;
       if (fileVersion !== undefined) syncedVersionRef.current = fileVersion;
       currentDocRef.current = parsed.document;
       applyDocumentToCanvas(parsed.document);
@@ -219,7 +257,7 @@ export default function WhiteboardView({
       return;
     }
 
-    if (!rawChanged || conflictVersion !== null) return;
+    if ((!rawChanged && !versionChanged) || conflictVersion !== null) return;
 
     setLocalError(null);
     if (
@@ -227,7 +265,7 @@ export default function WhiteboardView({
       baselineVersionRef.current === undefined ||
       fileVersion >= baselineVersionRef.current
     ) {
-      baselineSig.current = persistedSig;
+      baselineSig.current = persistedVisibleSig;
       if (fileVersion !== undefined) {
         baselineVersionRef.current = fileVersion;
         syncedVersionRef.current = Math.max(syncedVersionRef.current ?? 0, fileVersion);
@@ -241,14 +279,15 @@ export default function WhiteboardView({
     if (!mergedResult.ok) return;
 
     const mergedDoc = mergedResult.document;
-    const mergedSig = sceneSignature(mergedDoc.elements, mergedDoc.files);
-    const localSig = localDoc ? sceneSignature(localDoc.elements, localDoc.files) : "";
-    if (mergedSig !== localSig) {
+    const mergedFullSig = fullSceneSignature(mergedDoc.elements, mergedDoc.files);
+    const localFullSig = localDoc ? fullSceneSignature(localDoc.elements, localDoc.files) : "";
+    if (mergedFullSig !== localFullSig) {
       applyDocumentToCanvas(mergedDoc);
     } else {
       currentDocRef.current = mergedDoc;
     }
-    setDirty(mergedSig !== baselineSig.current);
+    const mergedVisibleSig = visibleSceneSignature(mergedDoc.elements, mergedDoc.files);
+    setDirty(mergedVisibleSig !== baselineSig.current);
   }, [applyDocumentToCanvas, conflictVersion, editable, fileId, fileVersion, parsed, raw, readLocalDocument]);
 
   const applyRemoteScene = useCallback(
@@ -260,12 +299,11 @@ export default function WhiteboardView({
     ) => {
       const incoming = parseExcalidraw(sceneJson);
       if (!incoming.ok) return;
-      const incomingSig = sceneSignature(incoming.document.elements, incoming.document.files);
-      const persistedParsed = persistedSceneJson ? parseExcalidraw(persistedSceneJson) : null;
-      const persistedSig =
-        persistedParsed && persistedParsed.ok
-          ? sceneSignature(persistedParsed.document.elements, persistedParsed.document.files)
-          : incomingSig;
+      const persistedParsed =
+        typeof persistedSceneJson === "string" ? parseExcalidraw(persistedSceneJson) : null;
+      const persistedSig = persistedParsed?.ok
+        ? visibleSceneSignature(persistedParsed.document.elements, persistedParsed.document.files)
+        : null;
       if (!apiRef.current) {
         pendingRemoteRef.current = { sceneJson, mode, version: remoteVersion, persistedSceneJson };
         return;
@@ -278,22 +316,24 @@ export default function WhiteboardView({
       if (!mergedResult.ok) return;
 
       const mergedDoc = mergedResult.document;
-      const mergedSig = sceneSignature(mergedDoc.elements, mergedDoc.files);
-      const localSig = localDoc ? sceneSignature(localDoc.elements, localDoc.files) : "";
+      const mergedFullSig = fullSceneSignature(mergedDoc.elements, mergedDoc.files);
+      const localFullSig = localDoc ? fullSceneSignature(localDoc.elements, localDoc.files) : "";
 
-      if (mergedSig !== localSig) {
+      if (mergedFullSig !== localFullSig) {
         applyDocumentToCanvas(mergedDoc);
       } else {
         currentDocRef.current = mergedDoc;
       }
 
-      lastSentSig.current = mergedSig;
+      lastSentSig.current = mergedFullSig;
       if (remoteVersion !== undefined) {
         const prevVer = syncedVersionRef.current ?? 0;
         if (remoteVersion > prevVer) syncedVersionRef.current = remoteVersion;
       }
 
-      if (mode === "saved") {
+      // Only advance the committed persisted baseline when the server supplied a valid `persistedScene`.
+      // Falling back to the live room `scene` would mark unpersisted live-only drawings clean.
+      if (mode === "saved" && persistedSig !== null) {
         if (
           remoteVersion === undefined ||
           baselineVersionRef.current === undefined ||
@@ -304,10 +344,9 @@ export default function WhiteboardView({
             baselineVersionRef.current = remoteVersion;
           }
         }
-        setDirty(mergedSig !== baselineSig.current);
-      } else {
-        setDirty(mergedSig !== baselineSig.current);
       }
+      const mergedVisibleSig = visibleSceneSignature(mergedDoc.elements, mergedDoc.files);
+      setDirty(mergedVisibleSig !== baselineSig.current);
     },
     [applyDocumentToCanvas, readLocalDocument],
   );
@@ -327,16 +366,13 @@ export default function WhiteboardView({
   });
 
   const handleChange = useCallback(
-    (
-      elements: readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
-      appState: unknown,
-      files: Record<string, unknown>,
-    ) => {
+    (elements: readonly SignatureElement[], appState: unknown, files: Record<string, unknown>) => {
       if (!editable || applyingRemoteRef.current) return;
-      const sig = sceneSignature(elements, files);
-      const changed = sig !== baselineSig.current;
+      const visibleSig = visibleSceneSignature(elements, files);
+      const changed = visibleSig !== baselineSig.current;
       setDirty((prev) => (prev === changed ? prev : changed));
-      if (sig !== lastSentSig.current) {
+      const fullSig = fullSceneSignature(elements, files);
+      if (fullSig !== lastSentSig.current) {
         const serialized = serializeExcalidraw({
           elements,
           appState: (appState ?? {}) as Record<string, unknown>,
@@ -346,7 +382,7 @@ export default function WhiteboardView({
           const reparsed = parseExcalidraw(serialized.json);
           if (reparsed.ok) currentDocRef.current = reparsed.document;
           if (collab.connected) {
-            lastSentSig.current = sig;
+            lastSentSig.current = fullSig;
             collab.sendScene(serialized.json);
           }
         }
@@ -369,10 +405,8 @@ export default function WhiteboardView({
         );
         return;
       }
-      const savedSig = sceneSignature(
-        elements as readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
-        files,
-      );
+      const savedVisibleSig = visibleSceneSignature(elements as readonly SignatureElement[], files);
+      const savedFullSig = fullSceneSignature(elements as readonly SignatureElement[], files);
       // Only explicit conflict-overwrite passes `explicitParentVersion`; normal Save uses the exact
       // version whose scene this client actually loaded/reconciled, preventing silent clobbering!
       const parentVersion = explicitParentVersion ?? syncedVersionRef.current ?? fileVersion;
@@ -388,7 +422,7 @@ export default function WhiteboardView({
         baselineVersionRef.current === undefined ||
         committedVersion >= baselineVersionRef.current
       ) {
-        baselineSig.current = savedSig;
+        baselineSig.current = savedVisibleSig;
         if (committedVersion !== undefined) {
           baselineVersionRef.current = committedVersion;
         }
@@ -397,11 +431,14 @@ export default function WhiteboardView({
         syncedVersionRef.current = Math.max(syncedVersionRef.current ?? 0, committedVersion);
       }
       const liveDoc = readLocalDocument();
-      const currentLiveSig = liveDoc ? sceneSignature(liveDoc.elements, liveDoc.files) : savedSig;
-      if (currentLiveSig === savedSig) {
-        lastSentSig.current = savedSig;
+      const currentVisibleSig = liveDoc
+        ? visibleSceneSignature(liveDoc.elements, liveDoc.files)
+        : savedVisibleSig;
+      const currentFullSig = liveDoc ? fullSceneSignature(liveDoc.elements, liveDoc.files) : savedFullSig;
+      if (currentFullSig === savedFullSig) {
+        lastSentSig.current = savedFullSig;
       }
-      setDirty(currentLiveSig !== baselineSig.current);
+      setDirty(currentVisibleSig !== baselineSig.current);
     },
     [fileVersion, onSave, readLocalDocument, t],
   );
@@ -422,14 +459,15 @@ export default function WhiteboardView({
     if (freshRaw !== null) {
       const fresh = parseExcalidraw(freshRaw);
       if (fresh.ok) {
-        const sig = sceneSignature(fresh.document.elements, fresh.document.files);
+        const visibleSig = visibleSceneSignature(fresh.document.elements, fresh.document.files);
+        const fullSig = fullSceneSignature(fresh.document.elements, fresh.document.files);
         applyDocumentToCanvas(fresh.document);
-        baselineSig.current = sig;
+        baselineSig.current = visibleSig;
         if (freshVersion !== undefined) {
           baselineVersionRef.current = freshVersion;
           syncedVersionRef.current = freshVersion;
         }
-        lastSentSig.current = sig;
+        lastSentSig.current = fullSig;
         setDirty(false);
         return;
       }

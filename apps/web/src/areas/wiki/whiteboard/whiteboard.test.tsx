@@ -41,7 +41,9 @@ mock.module("@excalidraw/excalidraw", () => ({
     elementsRef.current = elements;
     useEffect(() => {
       props.excalidrawAPI?.({
-        getSceneElements: () => elementsRef.current,
+        getSceneElements: () =>
+          elementsRef.current.filter((el) => !(el as { isDeleted?: boolean }).isDeleted),
+        getSceneElementsIncludingDeleted: () => elementsRef.current,
         getAppState: () => ({ gridSize: 20, theme: props.theme ?? "light" }),
         getFiles: () => ({}),
         updateScene: (scene: { elements?: unknown[] }) => {
@@ -54,14 +56,15 @@ mock.module("@excalidraw/excalidraw", () => ({
       });
     }, [props]);
 
+    const visibleElements = elements.filter((el) => !(el as { isDeleted?: boolean }).isDeleted);
     return (
       <div
         data-testid="mock-excalidraw"
         data-theme={props.theme}
         data-lang={props.langCode}
         data-readonly={String(Boolean(props.viewModeEnabled))}
-        data-element-count={String(elements.length)}
-        data-element-ids={elements.map((el) => String((el as { id?: string }).id ?? "")).join(",")}
+        data-element-count={String(visibleElements.length)}
+        data-element-ids={visibleElements.map((el) => String((el as { id?: string }).id ?? "")).join(",")}
       >
         <button
           type="button"
@@ -85,6 +88,34 @@ mock.module("@excalidraw/excalidraw", () => ({
           }}
         >
           Draw rectangle
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const next = [...elementsRef.current];
+            for (let i = next.length - 1; i >= 0; i--) {
+              const cur = next[i] as {
+                id?: string;
+                version?: number;
+                versionNonce?: number;
+                isDeleted?: boolean;
+              };
+              if (!cur.isDeleted) {
+                next[i] = {
+                  ...cur,
+                  version: (cur.version ?? 1) + 1,
+                  versionNonce: (cur.versionNonce ?? 1) + 1,
+                  isDeleted: true,
+                };
+                break;
+              }
+            }
+            elementsRef.current = next;
+            setElements(next);
+            props.onChange?.(next, { theme: props.theme }, {});
+          }}
+        >
+          Delete last element
         </button>
       </div>
     );
@@ -1177,5 +1208,366 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       true,
     );
     app.unmount();
+  });
+
+  test("Round 5 P1 #1: preserves deletion tombstones across held save and Drive v2 refetch", async () => {
+    const server = newServer();
+    const v1Json = createEmptyExcalidraw("light");
+    const fileRecord = {
+      id: "fil_round5_tombstone",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "tombstone.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null as string | null,
+          content: {
+            kind: "file" as const,
+            name: "tombstone.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    };
+    server.files.files.push(fileRecord);
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_round5_tombstone",
+      signedInAs: "usr_ana",
+      server,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+
+    // 1. Draw rect_1 and start a held Drive save (v2 will persist rect_1).
+    await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
+
+    const heldSave = server.hold("uploadFileVersion");
+    await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
+
+    // 2. Delete rect_1 locally WHILE v2 save is still in flight!
+    await app.user.click(screen.getByRole("button", { name: "Delete last element" }));
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe(""));
+
+    // 3. Release v2 save and let Drive refetch v2 (which contains rect_1!).
+    heldSave.release();
+    await waitFor(() => expect(fileRecord.versions).toHaveLength(2));
+    expect(fileRecord.versions.find((v) => v.version === 2)?.content.text).toContain("rect_1");
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Deleted rect_1 MUST NOT reappear, and "Unsaved changes" + Save MUST remain active!
+    expect(board.getAttribute("data-element-ids")).toBe("");
+    expect(screen.getByText("Unsaved changes")).toBeDefined();
+    expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    // 4. Saving v3 persists the deletion (no rect_1) and clears "Unsaved changes" cleanly!
+    await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
+    await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
+    expect(fileRecord.versions.find((v) => v.version === 3)?.content.text).not.toContain("rect_1");
+    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+    expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    app.unmount();
+  });
+
+  test("Round 5 P2 #2: advances synced version on byte-identical Drive revision refetch so next save sends parentVersion=2", async () => {
+    const server = newServer();
+    const v1Json = createEmptyExcalidraw("light");
+    const fileRecord = {
+      id: "fil_round5_identical_v2",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "identical.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null as string | null,
+          content: {
+            kind: "file" as const,
+            name: "identical.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    };
+    server.files.files.push(fileRecord);
+
+    // Collab socket stays closed (disconnected) to verify Drive refetch alone advances syncedVersionRef!
+    const closedSocket = (): SocketLike => ({
+      readyState: 3,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close() {},
+    });
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_round5_identical_v2",
+      signedInAs: "usr_ana",
+      server,
+      whiteboardSocket: closedSocket,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+
+    // Push a byte-identical v2 on the server and emit `file.updated` so Drive refetches v2 with identical `raw`.
+    fileRecord.versions.push({
+      version: 2,
+      createdAt: "2026-11-10T10:02:00Z",
+      author: { id: "usr_iris", type: "person" as const },
+      note: "byte-identical v2",
+      content: {
+        kind: "file" as const,
+        name: "identical.excalidraw",
+        size: v1Json.length,
+        contentType: "application/json",
+        detectedType: "application/json",
+        text: v1Json,
+        hasPreview: false,
+        hasThumb: false,
+        extract: "none" as const,
+        extractError: null,
+        totalPages: 0,
+      },
+    });
+    await act(async () => {
+      server.emit("workspace_birchwood", {
+        type: "file.updated",
+        fileId: "fil_round5_identical_v2",
+        channelId: null,
+      });
+    });
+    await waitFor(() => expect(screen.getByText(/v2/i)).toBeDefined());
+
+    // Now draw rect_1 and click Save -> MUST send parentVersion=2 and succeed with v3 (NO 409 conflict!).
+    await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
+    await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
+
+    await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
+    expect(screen.queryByRole("button", { name: "Reload latest" })).toBeNull();
+    expect(fileRecord.versions.find((v) => v.version === 3)?.content.text).toContain("rect_1");
+    app.unmount();
+  });
+
+  test("Round 5 P2 #3: WS saved event with persistedScene: null does NOT clear dirty state for unpersisted live drawings", async () => {
+    const server = newServer();
+    const v1Json = createEmptyExcalidraw("light");
+    const fileRecord = {
+      id: "fil_round5_null_persisted",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "null-persisted.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null as string | null,
+          content: {
+            kind: "file" as const,
+            name: "null-persisted.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    };
+    server.files.files.push(fileRecord);
+
+    let clientSock: SocketLike | null = null;
+    const makeSocket = (): SocketLike => {
+      let state = 1;
+      const sock: SocketLike = {
+        get readyState() {
+          return state;
+        },
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send() {},
+        close() {
+          state = 3;
+        },
+      };
+      clientSock = sock;
+      queueMicrotask(() => {
+        sock.onopen?.({});
+        sock.onmessage?.({
+          data: JSON.stringify({ type: "welcome", baseVersion: 1, scene: null, peers: [] }),
+        });
+      });
+      return sock;
+    };
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_round5_null_persisted",
+      signedInAs: "usr_ana",
+      server,
+      whiteboardSocket: makeSocket,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+
+    // Draw locally, then receive WS `saved` where `persistedScene` is `null`!
+    await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
+
+    const liveOnlyScene = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "vanr",
+      elements: [
+        {
+          id: "rect_1",
+          type: "rectangle",
+          x: 10,
+          y: 20,
+          width: 120,
+          height: 60,
+          version: 1,
+          versionNonce: 42,
+        },
+        {
+          id: "live_peer_shape",
+          type: "ellipse",
+          x: 180,
+          y: 60,
+          width: 60,
+          height: 60,
+          version: 1,
+          versionNonce: 77,
+        },
+      ],
+      appState: { gridSize: 20, theme: "light" },
+      files: {},
+    });
+
+    await act(async () => {
+      clientSock?.onmessage?.({
+        data: JSON.stringify({
+          type: "saved",
+          version: 2,
+          scene: liveOnlyScene,
+          persistedScene: null,
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      const ids = (board.getAttribute("data-element-ids") ?? "").split(",").filter(Boolean).sort();
+      expect(ids).toEqual(["live_peer_shape", "rect_1"]);
+    });
+    // Baseline MUST NOT have been overwritten with liveOnlyScene -> Unsaved changes & Save stay active!
+    expect(screen.getByText("Unsaved changes")).toBeDefined();
+    expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    app.unmount();
+  });
+
+  test("Round 5 P3 #4: concurrent uploadFileVersion calls with parentVersion=1 produce one 200 and one 409", async () => {
+    const server = newServer();
+    const v1Json = createEmptyExcalidraw("light");
+    const fileRecord = {
+      id: "fil_round5_concurrent",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "concurrent.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null as string | null,
+          content: {
+            kind: "file" as const,
+            name: "concurrent.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    };
+    server.files.files.push(fileRecord);
+
+    const jar = { session: server.sessionFor("usr_ana") };
+    const fetchFn = server.fetch(jar);
+    const makeForm = (tag: string) => {
+      const form = new FormData();
+      form.set("file", new File([`{"tag":"${tag}"}`], "concurrent.excalidraw", { type: "application/json" }));
+      form.set("parentVersion", "1");
+      return form;
+    };
+
+    const url = "http://vanr.test/api/v1/workspaces/workspace_birchwood/files/fil_round5_concurrent/files";
+    const [resA, resB] = await Promise.all([
+      fetchFn(url, { method: "POST", body: makeForm("A") }),
+      fetchFn(url, { method: "POST", body: makeForm("B") }),
+    ]);
+
+    expect([resA.status, resB.status].sort((a, b) => a - b)).toEqual([200, 409]);
+    expect(fileRecord.versions.map((v) => v.version)).toEqual([1, 2]);
   });
 });

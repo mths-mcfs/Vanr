@@ -605,12 +605,30 @@ export class FakeFiles {
         return reply(201, this.detail(file, scope));
       }),
       uploadFileVersion: within(async (scope, params, raw) => {
-        const file = this.find(scope.workspaceId, params.fileId);
-        if (file === undefined) return notFound();
         if (!(raw instanceof FormData))
           return fail(400, "file_required", "Send the file as multipart/form-data");
         const entry = raw.get("file");
         if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
+        const initialFile = this.find(scope.workspaceId, params.fileId);
+        if (initialFile === undefined) return notFound();
+        const initialLatest = initialFile.versions.at(-1);
+        const initialFileName =
+          "name" in entry && typeof entry.name === "string" && entry.name
+            ? entry.name
+            : initialLatest?.content.kind === "file"
+              ? initialLatest.content.name
+              : initialFile.title;
+        const mime = entry.type || "application/octet-stream";
+        const isTextual =
+          mime.startsWith("text/") ||
+          mime === "application/json" ||
+          /\.(excalidraw|canvas|json|md|txt)$/i.test(initialFileName);
+        // Await reading uploaded bytes BEFORE checking `parentVersion` and mutating `file.versions`
+        // so two concurrent uploads with the same `parentVersion` serialize cleanly (one 200, one 409).
+        const readText = isTextual ? await entry.text() : null;
+
+        const file = this.find(scope.workspaceId, params.fileId);
+        if (file === undefined) return notFound();
         const latest = file.versions.at(-1);
         const rawParent = raw.get("parentVersion") ?? raw.get("expectedVersion");
         if (typeof rawParent === "string" && rawParent.trim() !== "") {
@@ -631,12 +649,7 @@ export class FakeFiles {
               ? latest.content.name
               : file.title;
         const prevText = latest?.content.kind === "file" ? latest.content.text : null;
-        const mime = entry.type || "application/octet-stream";
-        const isTextual =
-          mime.startsWith("text/") ||
-          mime === "application/json" ||
-          /\.(excalidraw|canvas|json|md|txt)$/i.test(fileName);
-        const uploadedText = isTextual ? await entry.text() : prevText;
+        const uploadedText = isTextual ? readText : prevText;
         const noteField = raw.get("note");
         const now = this.host.now().toISOString();
         file.versions.push({
