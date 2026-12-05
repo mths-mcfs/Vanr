@@ -895,3 +895,106 @@ test("a required list, text or record that fails takes its neutral value; the jo
     ).toEqual(["done", 0, "ok", []]);
   }
 });
+
+test("StreamMasker (Flows) followed by serialize never double-expands a self-referential mask label", () => {
+  const selfMasks: [string, string][] = [["TOKEN", "[secret TOKEN]"]];
+  const flows = new Flows(() => selfMasks);
+  const chunk = flows.push("stdout", "val=TOK") + flows.push("stdout", "EN!") + flows.end("stdout");
+  expect(chunk).toBe("val=[secret TOKEN]!");
+
+  const raw = serialize({ type: "output", id: "req_1", stream: "stdout", chunk }, selfMasks);
+  expect(raw).not.toBeNull();
+  expect(JSON.parse(raw as string)).toEqual({
+    type: "output",
+    id: "req_1",
+    stream: "stdout",
+    chunk: "val=[secret TOKEN]!",
+  });
+
+  // Unmasked occurrences alongside an already-masked label are still masked cleanly.
+  const rawMixed = serialize(
+    { type: "harness.event", id: "req_1", event: { kind: "text", text: `${chunk} TOKEN` } },
+    selfMasks,
+  );
+  expect(JSON.parse(rawMixed as string)).toEqual({
+    type: "harness.event",
+    id: "req_1",
+    event: { kind: "text", text: "val=[secret TOKEN]! [secret TOKEN]" },
+  });
+
+  // Final socket serialization still redacts a configured secret overlapping past a self-referential label.
+  const overlapping: [string, string][] = [
+    ["TOKEN", "[secret:TOKEN]"],
+    ["TOKEN]tail", "[secret:OTHER]"],
+  ];
+  const rawOverlap = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: "[secret:TOKEN]tail" },
+    overlapping,
+  );
+  expect(rawOverlap).not.toContain("TOKEN]tail");
+  expect(JSON.parse(rawOverlap as string)).toEqual({
+    type: "output",
+    id: "req_1",
+    stream: "stdout",
+    chunk: "[secret:[secret:OTHER]",
+  });
+
+  // Two distinct credentials sharing the same display label never exempt or leak each other on the wire.
+  const sharedLabelMasks: [string, string][] = [
+    ["TOKEN", "[secret:TOKEN]"],
+    ["secret:TOKEN", "[secret:TOKEN]"],
+  ];
+  const sharedFlows = new Flows(() => sharedLabelMasks);
+  const streamedShared =
+    sharedFlows.push("stdout", "a=[secret:TO") +
+    sharedFlows.push("stdout", "KEN] b=TOKEN c=secret:TOKEN") +
+    sharedFlows.end("stdout");
+  expect(streamedShared).not.toContain("TOKEN");
+  expect(streamedShared).not.toContain("secret:TOKEN");
+  const wireShared = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: "[secret:TOKEN]" },
+    sharedLabelMasks,
+  );
+  expect(wireShared).not.toBeNull();
+  expect(wireShared).not.toContain("TOKEN");
+  expect(wireShared).not.toContain("secret:TOKEN");
+
+  // Multi-agent / rotation case: Agent 1 emits `[secret:API_KEY]` for `old-val`, then `serialize` masks
+  // with the combined runner masks containing Agent 2's `API_KEY = "API_KEY"` under the same label.
+  const agent1Flows = new Flows(() => [["old-val", "[secret:API_KEY]"]]);
+  const agent1Chunk = agent1Flows.push("stdout", "val=old-val") + agent1Flows.end("stdout");
+  expect(agent1Chunk).toBe("val=[secret:API_KEY]");
+  const combinedMasks: [string, string][] = [
+    ["old-val", "[secret:API_KEY]"],
+    ["API_KEY", "[secret:API_KEY]"],
+  ];
+  const wireCombined = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: `${agent1Chunk} old-val` },
+    combinedMasks,
+  );
+  expect(wireCombined).not.toBeNull();
+  expect(wireCombined).not.toContain("old-val");
+  expect(wireCombined).not.toContain("API_KEY");
+
+  // Shared label with boundary-overlapping credential never synthesizes the overlapping credential on the wire.
+  const boundaryMasks: [string, string][] = [
+    ["cred1", "[secret:TOKEN]"],
+    ["cred2", "[secret:TOKEN]"],
+    ["]tail", "[secret:TAIL]"],
+  ];
+  const boundaryFlows = new Flows(() => boundaryMasks);
+  const streamedBoundary =
+    boundaryFlows.push("stdout", "cr") +
+    boundaryFlows.push("stdout", "ed1tail") +
+    boundaryFlows.end("stdout");
+  expect(streamedBoundary).not.toContain("cred1");
+  expect(streamedBoundary).not.toContain("]tail");
+  const wireBoundary = serialize(
+    { type: "output", id: "req_1", stream: "stdout", chunk: `${streamedBoundary} cred2tail` },
+    boundaryMasks,
+  );
+  expect(wireBoundary).not.toBeNull();
+  expect(wireBoundary).not.toContain("cred1");
+  expect(wireBoundary).not.toContain("cred2");
+  expect(wireBoundary).not.toContain("]tail");
+});

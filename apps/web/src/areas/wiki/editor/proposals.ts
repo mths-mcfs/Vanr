@@ -101,17 +101,34 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
   if (md.type === "code" || md.type === "inlineCode") {
     // Each of its lines comes after what a quote, an item or an indent puts before it, and one of a block ends
-    // the Markdown's. A block's first is the one after the fence, which may name the same.
+    // the Markdown's. A block's first is the one after the fence, which may name the same. An inline code span
+    // starts after its opening backticks and any stripped padding space.
     const block = md.type === "code";
     const fenced = block && /^(```|~~~)/.test(body.slice(start, start + 3));
-    let [till, place] = [Math.max(fenced ? body.indexOf("\n", start) : -1, start - 1), to];
+    const ticks = block ? 0 : (/^`+/.exec(body.slice(start, end))?.[0].length ?? 0);
+    const open = start + ticks;
+    const close = end - ticks;
+    const inner = ticks > 0 && close > open ? body.slice(open, close) : "";
+    const padded =
+      ticks > 0 &&
+      inner.length >= 2 &&
+      body[open] === " " &&
+      /[ \n\r]$/.test(inner) &&
+      /[^ \n\r]/.test(inner);
+    let [till, place] = [
+      block ? Math.max(fenced ? body.indexOf("\n", start) : -1, start - 1) : open + (padded ? 1 : 0) - 1,
+      to,
+    ];
     for (const [n, line] of raw.split("\n").entries()) {
       if (n > 0) children.push({ start: till, end: till + 1, from: place, to: ++place, children: [] });
       const next = body.indexOf("\n", till + 1);
-      const inside = block ? (next === -1 ? body.length : next) - line.length : body.indexOf(line, till + 1);
+      const cr = next !== -1 && body[next - 1] === "\r" && !line.endsWith("\r") ? 1 : 0;
+      const inside = block
+        ? (next === -1 ? body.length : next - cr) - line.length
+        : body.indexOf(line, till + 1);
       const ends = inside === -1 ? null : endsOf(line, body, inside);
       till = inside + line.length;
-      if (ends === null || till > end) {
+      if (ends === null || till > close) {
         children.length = 0;
         break;
       }

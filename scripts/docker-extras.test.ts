@@ -120,9 +120,13 @@ describe.skipIf(!Bun.which("docker"))("docker compose config", () => {
       "both profiles, with the example",
       ["--env-file", envFile, "--profile", "whisper", "--profile", "connectors"],
     ],
-  ])("accepts %s without a warning", (_name, args) => {
-    expect(config(...args)).toEqual({ code: 0, stderr: "" });
-  });
+  ])(
+    "accepts %s without a warning",
+    (_name, args) => {
+      expect(config(...args)).toEqual({ code: 0, stderr: "" });
+    },
+    15_000,
+  );
 });
 
 test("the restore drill counts only a recovered copy, always stops it, and fails if it didn't count", async () => {

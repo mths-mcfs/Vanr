@@ -2,13 +2,20 @@
 // against a hostile file (zip bomb, a zip with thousands of entries, a document that repeats itself, the Worker's
 // deadline).
 import { describe, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { strToU8, UnzipInflate, zipSync } from "fflate";
 import sharp from "sharp";
 import { extractInWorker } from "../src/drive-extract";
-import { DEFAULT_LIMITS, extractPages, readZip } from "../src/drive-extract-core";
+import {
+  DEFAULT_LIMITS,
+  extractPages,
+  extractPreparedZipDocument,
+  prepareZipArchive,
+  readZip,
+} from "../src/drive-extract-core";
 import { makeDocx, makeEpub, makeOdt, makePdf, makePptx, makeXlsx, makeZip } from "./files";
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -409,4 +416,201 @@ test("ZIP limits stop incremental inflation before a whole compressed entry expa
   } finally {
     spy.mockRestore();
   }
+});
+
+describe("native extractor stdout cap and child lifecycle", () => {
+  test("stdout exceeding stdoutBytes aborts extraction, kills and reaps the child, and clears onChild", async () => {
+    const docx = makeDocx([{ text: "A".repeat(2048) }]);
+    const events: (number | null)[] = [];
+    await expect(
+      extractPages(docx, DOCX, { ...DEFAULT_LIMITS, stdoutBytes: 64 }, (pid) => events.push(pid)),
+    ).rejects.toThrow("exceeds the size limit");
+    expect(events.length).toBe(2);
+    expect(typeof events[0]).toBe("number");
+    expect(events[1]).toBeNull();
+    const running = Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "extract-native"])
+      .stdout.toString()
+      .split("\n")
+      .filter(Boolean);
+    expect(running).toEqual([]);
+  });
+
+  test("stdout read error kills and reaps the child and reports null to onChild", async () => {
+    let killed = false;
+    let reaped = false;
+    const events: (number | null)[] = [];
+    const spawn = spyOn(Bun, "spawn").mockImplementation((() => ({
+      pid: 987654,
+      stdout: new ReadableStream<Uint8Array>({
+        pull() {
+          throw new Error("broken pipe");
+        },
+      }),
+      kill() {
+        killed = true;
+      },
+      exited: Promise.resolve().then(() => {
+        reaped = true;
+        return 137;
+      }),
+    })) as unknown as typeof Bun.spawn);
+    try {
+      await expect(
+        extractPages(makeDocx([{ text: "hello" }]), DOCX, DEFAULT_LIMITS, (pid) => events.push(pid)),
+      ).rejects.toThrow("broken pipe");
+      expect(killed).toBe(true);
+      expect(reaped).toBe(true);
+      expect(events).toEqual([987654, null]);
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
+  test("timeout kills and reaps the native child (neither live process nor zombie remains)", async () => {
+    const slow = makeEpub(["A".repeat(1_000_000)], Array(5000).fill(0));
+    const prepared = prepareZipArchive(slow, DEFAULT_LIMITS);
+    if (!prepared) throw new Error("expected prepared archive");
+    const origSpawn = Bun.spawn;
+    const pids: number[] = [];
+    const spawn = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
+      const proc = origSpawn(...args);
+      pids.push(proc.pid);
+      return proc;
+    }) as typeof Bun.spawn);
+    try {
+      // Running-child timeout through full split-phase extractInWorker (200 ms) plus tight spawn-window
+      // timeout (5 ms) directly on Phase B.
+      await expect(extractInWorker(slow.slice(), EPUB, 200)).rejects.toThrow("extraction timed out");
+      await expect(
+        extractPreparedZipDocument(prepared.stdin, EPUB, DEFAULT_LIMITS, prepared.slideOrder, 5),
+      ).rejects.toThrow("extraction timed out");
+      expect(pids.length).toBeGreaterThanOrEqual(2);
+      // Immediately after rejection, every spawned child is already dead AND reaped (no /proc/<pid> zombie).
+      for (const pid of pids) {
+        expect(existsSync(`/proc/${pid}`)).toBe(false);
+      }
+      const running = Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "extract-native"])
+        .stdout.toString()
+        .split("\n")
+        .filter(Boolean);
+      expect(running).toEqual([]);
+    } finally {
+      spawn.mockRestore();
+    }
+  }, 15_000);
+
+  test("split-phase zip extraction runs archive prep in the Worker and spawns native extractor on the main supervisor", async () => {
+    const docx = makeDocx([{ text: "Split phase verification" }]);
+    const origSpawn = Bun.spawn;
+    let mainInflateCalls = 0;
+    let mainSpawnCalls = 0;
+    const origPush = UnzipInflate.prototype.push;
+    const inflateSpy = spyOn(UnzipInflate.prototype, "push").mockImplementation(function (
+      this: UnzipInflate,
+      chunk,
+      final,
+    ) {
+      mainInflateCalls++;
+      return origPush.call(this, chunk, final);
+    });
+    const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
+      mainSpawnCalls++;
+      return origSpawn(...args);
+    }) as typeof Bun.spawn);
+    try {
+      const pages = await extractInWorker(docx.slice(), DOCX);
+      expect(pages).toEqual([{ page: 1, markdown: "Split phase verification" }]);
+      // Phase A ran in the Worker, so the main thread performed zero zip inflation.
+      expect(mainInflateCalls).toBe(0);
+      // Phase B ran under the main supervisor, so main-thread Bun.spawn observed the native child.
+      expect(mainSpawnCalls).toBe(1);
+    } finally {
+      inflateSpy.mockRestore();
+      spawnSpy.mockRestore();
+    }
+  });
+
+  test("multi-slide PPTX reorders slides in Worker Phase A with zero XML parsing on the main thread", async () => {
+    const slides = Array.from({ length: 11 }, (_, i) => [`File ${i + 1}`]);
+    const pptx = makePptx(slides, [11, 2, 10, 1]);
+
+    // Phase A returns only the clean archive and a bounded integer slideOrder array (no raw XML strings).
+    const preparedPptx = prepareZipArchive(pptx, DEFAULT_LIMITS);
+    expect(preparedPptx).not.toBeNull();
+    expect(preparedPptx?.slideOrder).toEqual([11, 2, 10, 1]);
+    expect(Object.keys(preparedPptx ?? {}).sort()).toEqual(["slideOrder", "stdin"]);
+
+    const preparedDocx = prepareZipArchive(makeDocx([{ text: "No slides" }]), DEFAULT_LIMITS);
+    expect(preparedDocx?.slideOrder).toBeNull();
+
+    // End-to-end Worker extraction reorders slides properly with zero main-thread inflation or XML matching.
+    let mainInflateCalls = 0;
+    let mainXmlMatchCalls = 0;
+    const origPush = UnzipInflate.prototype.push;
+    const origMatch = String.prototype.match;
+    const inflateSpy = spyOn(UnzipInflate.prototype, "push").mockImplementation(function (
+      this: UnzipInflate,
+      chunk,
+      final,
+    ) {
+      mainInflateCalls++;
+      return origPush.call(this, chunk, final);
+    });
+    const matchSpy = spyOn(String.prototype, "match").mockImplementation(function (
+      this: string,
+      matcher: string | RegExp | { [Symbol.match](s: string): RegExpMatchArray | null },
+    ) {
+      if (this.includes("sldId") || this.includes("Relationship")) mainXmlMatchCalls++;
+      return origMatch.call(this, matcher as RegExp);
+    } as typeof String.prototype.match);
+    try {
+      const pages = await extractInWorker(pptx.slice(), PPTX);
+      expect(pages).toEqual([
+        { page: 1, markdown: "## File 11" },
+        { page: 2, markdown: "## File 2" },
+        { page: 3, markdown: "## File 10" },
+        { page: 4, markdown: "## File 1" },
+      ]);
+      expect(mainInflateCalls).toBe(0);
+      expect(mainXmlMatchCalls).toBe(0);
+    } finally {
+      inflateSpy.mockRestore();
+      matchSpy.mockRestore();
+    }
+  });
+
+  test("out-of-range or non-finite PPTX slide numbers return null slideOrder and fall back to native page order", async () => {
+    const validPptx = makePptx([["One"], ["Two"]], [2, 1]);
+    const parts = Object.fromEntries(readZip(validPptx, () => true));
+    const relsPath = "ppt/_rels/presentation.xml.rels";
+    const relsXml = new TextDecoder().decode(parts[relsPath]);
+    const overflowPptx = zipSync({
+      ...parts,
+      [relsPath]: strToU8(relsXml.replace("slide2.xml", `slide${"9".repeat(400)}.xml`)),
+    });
+    const zeroPptx = zipSync({
+      ...parts,
+      [relsPath]: strToU8(relsXml.replace("slide2.xml", "slide0.xml")),
+    });
+
+    // parseSlideOrder rejects Infinity (overflow) and <= 0 slide numbers.
+    expect(prepareZipArchive(overflowPptx, DEFAULT_LIMITS)?.slideOrder).toBeNull();
+    expect(prepareZipArchive(zeroPptx, DEFAULT_LIMITS)?.slideOrder).toBeNull();
+
+    // Even if invalid/non-finite slideOrder is passed directly to Phase B, inSlideOrder falls back to native order.
+    const preparedValid = prepareZipArchive(validPptx, DEFAULT_LIMITS);
+    if (!preparedValid) throw new Error("expected prepared PPTX");
+    for (const invalidOrder of [
+      [Number.POSITIVE_INFINITY, 1],
+      [Number.NaN, 1],
+      [0, 1],
+      [1.5, 2],
+    ]) {
+      const pages = await extractPreparedZipDocument(preparedValid.stdin, PPTX, DEFAULT_LIMITS, invalidOrder);
+      expect(pages).toEqual([
+        { page: 1, markdown: "## One" },
+        { page: 2, markdown: "## Two" },
+      ]);
+    }
+  });
 });

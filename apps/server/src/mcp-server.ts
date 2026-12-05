@@ -19,7 +19,7 @@ import { newId, randomId } from "@vanr/engine/ids";
 import { isStorable } from "@vanr/engine/props";
 import type { SourceKind } from "@vanr/engine/search";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, count, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { McpError, McpServer } from "tmcp";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
@@ -216,7 +216,7 @@ export async function memberForToken(
     .where(
       and(
         eq(mcpTokens.id, row.id),
-        sql`(${mcpTokens.lastUsedAt} is null or ${mcpTokens.lastUsedAt} < ${new Date(now.getTime() - 60_000)})`,
+        or(isNull(mcpTokens.lastUsedAt), lt(mcpTokens.lastUsedAt, new Date(now.getTime() - 60_000))),
       ),
     );
   return {

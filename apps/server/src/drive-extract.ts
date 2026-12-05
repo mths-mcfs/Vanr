@@ -13,10 +13,15 @@ import {
   sniffType,
 } from "@vanr/engine/file-type";
 import { randomId } from "@vanr/engine/ids";
-import { and, asc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "./context";
-import { DEFAULT_LIMITS, EXTRACT_TIMEOUT_MS, type Page } from "./drive-extract-core";
+import {
+  DEFAULT_LIMITS,
+  EXTRACT_TIMEOUT_MS,
+  extractPreparedZipDocument,
+  type Page,
+} from "./drive-extract-core";
 import { confirmBlobs, DestinationChanged, discardBlob, StorageUnavailable } from "./integrations/storage";
 import { log } from "./logger";
 import { reindex } from "./search-index";
@@ -57,7 +62,8 @@ const THUMB_TYPES = /^image\/(png|jpeg|gif|webp|avif)$/;
 const AUDIO_TYPES = /^audio\/(mpeg|wav|ogg|mp4|webm)$/;
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 /** With 4 versions per pass, the last one still starts before its claim goes stale. */
-const WHISPER_TIMEOUT_MS = 2 * 60_000;
+export const WHISPER_TIMEOUT_MS = 2 * 60_000;
+export const WHISPER_TIMEOUT_ERROR = "whisper transcription timed out";
 
 /** The types the extraction Worker reads. */
 const hasText = (type: string) =>
@@ -75,43 +81,127 @@ export function extractable(type: string, drive: AppDeps["config"]["drive"]): bo
 
 type WorkerMessage = { child: number | null } | { ok: true; pages: Page[] } | { ok: false; error: string };
 
+type ZipPrepMessage =
+  | { ok: true; empty: true }
+  | { ok: true; empty: false; stdin: Uint8Array; slideOrder: number[] | null }
+  | { ok: false; error: string };
+
 /**
- * Extracts in a Worker; past the deadline the Worker is terminated (a PDF that hangs doesn't hold the server), and
- * so is the process it started, which wouldn't end with it.
+ * Phase A of zip extraction: runs synchronous `readZip`, `zipSync`, and PPTX slide-order parsing inside a
+ * terminable Worker so slow or hostile archives never block the server's main event loop and can be
+ * preempted cleanly with zero native child processes spawned inside the Worker.
  */
-export function extractInWorker(
+function prepareZipInWorker(
+  bytes: Uint8Array,
+  timeoutMs: number,
+): Promise<{ stdin: Uint8Array; slideOrder: number[] | null } | null> {
+  if (timeoutMs <= 0) return Promise.reject(new Error("extraction timed out"));
+  const worker = new Worker(new URL("./drive-extract-core.ts", import.meta.url).href);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.terminate();
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("extraction timed out"));
+    }, timeoutMs);
+    worker.onmessage = ({ data }: MessageEvent<ZipPrepMessage>) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!data.ok) reject(new Error(data.error));
+      else resolve(data.empty ? null : { stdin: data.stdin, slideOrder: data.slideOrder });
+    };
+    worker.onerror = (e) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(e.message || "extraction worker crashed"));
+    };
+    worker.onmessageerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("extraction worker message failed"));
+    };
+    worker.postMessage({ zipPrep: true, bytes, limits: DEFAULT_LIMITS }, [bytes.buffer as ArrayBuffer]);
+  });
+}
+
+/**
+ * Extracts off the request path with a deadline.
+ * - Zip documents use a split-phase pipeline: Phase A runs synchronous zip inflation and archive rebuild in
+ *   a terminable Worker (never blocking the main event loop, never spawning children); Phase B runs ONLY the
+ *   async native extractor subprocess directly under this supervisor so the child handle is always killed
+ *   and reaped before settling.
+ * - Pure-JS extractors (PDF, HTML, text) run in a Worker with a hard timeout.
+ */
+export async function extractInWorker(
   bytes: Uint8Array,
   type: string,
   timeoutMs = EXTRACT_TIMEOUT_MS,
 ): Promise<Page[]> {
+  if (isZipDocument(type)) {
+    const deadline = Date.now() + timeoutMs;
+    const prepared = await prepareZipInWorker(bytes, timeoutMs);
+    if (!prepared) return [];
+    const remainingMs = deadline - Date.now();
+    return extractPreparedZipDocument(prepared.stdin, type, DEFAULT_LIMITS, prepared.slideOrder, remainingMs);
+  }
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url).href);
   return new Promise<Page[]>((resolve, reject) => {
     let child: number | null = null;
-    const timer = setTimeout(() => {
-      worker.terminate();
+    let settled = false;
+    const killChild = (pid: number | null) => {
+      if (pid === null) return;
       try {
-        if (child !== null) process.kill(child, "SIGKILL");
+        process.kill(pid, "SIGKILL");
       } catch {
         // It ended by itself just before.
       }
-      reject(new Error("extraction timed out"));
-    }, timeoutMs);
-    const done = () => {
+    };
+    const cleanup = () => {
       clearTimeout(timer);
+      killChild(child);
+      child = null;
       worker.terminate();
     };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("extraction timed out"));
+    }, timeoutMs);
     worker.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
       if ("child" in data) {
+        if (settled) {
+          killChild(data.child);
+          return;
+        }
         child = data.child;
         return;
       }
-      done();
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (data.ok) resolve(data.pages);
       else reject(new Error(data.error));
     };
     worker.onerror = (e) => {
-      done();
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new Error(e.message || "extraction worker crashed"));
+    };
+    worker.onmessageerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("extraction worker message failed"));
     };
     worker.postMessage({ bytes, type }, [bytes.buffer as ArrayBuffer]);
   });
@@ -143,21 +233,33 @@ async function officeToPdf(url: string, bytes: Uint8Array, fileName: string): Pr
 }
 
 /** Speech to text through a whisper.cpp server. Only with WHISPER_URL. */
-async function transcribe(url: string, bytes: Uint8Array, fileName: string): Promise<Page[]> {
+async function transcribe(
+  url: string,
+  bytes: Uint8Array,
+  fileName: string,
+  timeoutMs = WHISPER_TIMEOUT_MS,
+): Promise<Page[]> {
   if (bytes.length > MAX_AUDIO_BYTES) throw new Error("audio is too large to transcribe");
   const form = new FormData();
   form.set("file", new Blob([bytes]), fileName);
   form.set("language", "auto");
   form.set("response_format", "json");
-  const res = await fetch(`${url}/inference`, {
-    method: "POST",
-    body: form,
-    signal: AbortSignal.timeout(WHISPER_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new Error(`whisper ${res.status}`);
-  const { text } = (await res.json()) as { text?: unknown };
-  if (typeof text !== "string") throw new Error("whisper: no text in the answer");
-  const markdown = text.trim().slice(0, DEFAULT_LIMITS.textChars);
+  let payload: { text?: unknown };
+  try {
+    const res = await fetch(`${url}/inference`, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`whisper ${res.status}`);
+    payload = (await res.json()) as { text?: unknown };
+  } catch (err) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"))
+      throw new Error(WHISPER_TIMEOUT_ERROR);
+    throw err;
+  }
+  if (typeof payload.text !== "string") throw new Error("whisper: no text in the answer");
+  const markdown = payload.text.trim().slice(0, DEFAULT_LIMITS.textChars);
   return markdown ? [{ page: 1, markdown }] : [];
 }
 
@@ -171,17 +273,25 @@ async function claim(deps: AppDeps, batch: number): Promise<VersionRow[]> {
       .select({ fileId: fileVersions.fileId, version: fileVersions.version })
       .from(fileVersions)
       .where(
-        or(
-          eq(fileVersions.extractStatus, "pending"),
-          and(
-            eq(fileVersions.extractStatus, "working"),
-            lt(fileVersions.extractClaimedAt, new Date(now.getTime() - STALE_MS)),
+        and(
+          exists(
+            tx
+              .select({ id: files.id })
+              .from(files)
+              .where(and(eq(files.id, fileVersions.fileId), isNull(files.deletedAt))),
           ),
-          // Marked after a long storage outage: tried again once an hour.
-          and(
-            eq(fileVersions.extractStatus, "failed"),
-            eq(fileVersions.extractError, STORAGE_GAVE_UP),
-            lt(fileVersions.extractClaimedAt, new Date(now.getTime() - STORAGE_BACKOFF.recheckMs)),
+          or(
+            eq(fileVersions.extractStatus, "pending"),
+            and(
+              eq(fileVersions.extractStatus, "working"),
+              lt(fileVersions.extractClaimedAt, new Date(now.getTime() - STALE_MS)),
+            ),
+            // Marked after a long storage outage: tried again once an hour.
+            and(
+              eq(fileVersions.extractStatus, "failed"),
+              eq(fileVersions.extractError, STORAGE_GAVE_UP),
+              lt(fileVersions.extractClaimedAt, new Date(now.getTime() - STORAGE_BACKOFF.recheckMs)),
+            ),
           ),
         ),
       )
@@ -272,9 +382,30 @@ async function waitForStorage(deps: AppDeps, v: VersionRow, written: string[]): 
     .where(ownClaim(v));
 }
 
-async function extractOne(deps: AppDeps, v: VersionRow, timeoutMs: number): Promise<void> {
+async function extractOne(
+  deps: AppDeps,
+  v: VersionRow,
+  timeoutMs: number,
+  whisperTimeoutMs: number,
+): Promise<void> {
   if (v.extractAttempts > MAX_ATTEMPTS) {
     await finish(deps, v, { extractStatus: "failed", extractError: "gave up after repeated failures" }, []);
+    return;
+  }
+  // A file trashed right after claim is skipped without opening its blob or spending an attempt.
+  const [parent] = await deps.db
+    .select({ deletedAt: files.deletedAt })
+    .from(files)
+    .where(eq(files.id, v.fileId));
+  if (!parent || parent.deletedAt !== null) {
+    await deps.db
+      .update(fileVersions)
+      .set({
+        extractStatus: "pending",
+        extractClaimedAt: null,
+        extractAttempts: Math.max(0, v.extractAttempts - 1),
+      })
+      .where(ownClaim(v));
     return;
   }
   const written: string[] = [];
@@ -309,7 +440,7 @@ async function extractOne(deps: AppDeps, v: VersionRow, timeoutMs: number): Prom
     }
     const whisper = deps.config.drive.whisperUrl;
     if (whisper && AUDIO_TYPES.test(type)) {
-      set.pages = await transcribe(whisper, bytes, v.fileName ?? "audio");
+      set.pages = await transcribe(whisper, bytes, v.fileName ?? "audio", whisperTimeoutMs);
     } else if (hasText(sourceType)) {
       // The Worker keeps the bytes (transferred): send a copy if the thumbnail still uses them.
       set.pages = await extractInWorker(source === bytes ? bytes.slice() : source, sourceType, timeoutMs);
@@ -330,17 +461,29 @@ async function extractOne(deps: AppDeps, v: VersionRow, timeoutMs: number): Prom
 /** One round of the queue (the runtime's tick). Returns how many versions it handled. */
 export async function extractPending(
   deps: AppDeps,
-  opts: { batch?: number; timeoutMs?: number } = {},
+  opts: { batch?: number; timeoutMs?: number; whisperTimeoutMs?: number } = {},
 ): Promise<number> {
   const claimed = await claim(deps, opts.batch ?? 4);
-  for (const v of claimed) await extractOne(deps, v, opts.timeoutMs ?? EXTRACT_TIMEOUT_MS);
-  // Search: only the current version of each file counts.
+  const timeoutMs = opts.timeoutMs ?? EXTRACT_TIMEOUT_MS;
+  const whisperTimeoutMs = opts.whisperTimeoutMs ?? WHISPER_TIMEOUT_MS;
+  for (const v of claimed) {
+    try {
+      await extractOne(deps, v, timeoutMs, whisperTimeoutMs);
+    } catch (err) {
+      log.warn("drive.extract_item_failed", {
+        fileId: v.fileId,
+        version: v.version,
+        err: err instanceof Error ? err.message.slice(0, 300) : String(err),
+      });
+    }
+  }
+  // Search: only the current version of each live file counts.
   const ids = [...new Set(claimed.map((v) => v.fileId))];
   if (ids.length) {
     const current = await deps.db
       .select({ id: files.id, version: files.version })
       .from(files)
-      .where(inArray(files.id, ids));
+      .where(and(inArray(files.id, ids), isNull(files.deletedAt)));
     for (const a of current)
       if (claimed.some((v) => v.fileId === a.id && v.version === a.version))
         await reindex(deps, { kind: "file", id: a.id });

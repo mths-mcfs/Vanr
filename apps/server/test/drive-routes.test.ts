@@ -11,7 +11,7 @@ import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { purgeTrash } from "../src/drive";
-import { extractPending, MAX_AUDIO_BYTES } from "../src/drive-extract";
+import { extractPending, MAX_AUDIO_BYTES, WHISPER_TIMEOUT_ERROR } from "../src/drive-extract";
 import { expireUploads, PART_SIZE, uploadFolder } from "../src/routes/drive-upload";
 import type { RunningServer } from "../src/server";
 import { makeDocx, makeOdt, makePdf, makePng, makePptx, makeXlsx } from "./files";
@@ -951,7 +951,8 @@ describe("audio", () => {
     "with WHISPER_URL the audio is transcribed; a failure says why",
     async () => {
       const asked: Record<string, unknown>[] = [];
-      let answer = () => Response.json({ text: " Reunião sobre o telhado.\n" });
+      let answer: () => Response | Promise<Response> = () =>
+        Response.json({ text: " Reunião sobre o telhado.\n" });
       const whisper = Bun.serve({
         port: 0,
         hostname: "127.0.0.1",
@@ -1021,10 +1022,56 @@ describe("audio", () => {
           extractError: "audio is too large to transcribe",
         });
         expect(asked.length).toBe(calls);
+
+        // A stalled Whisper server hits the explicit timeout error, distinct from HTTP or payload failures.
+        answer = () =>
+          new Promise<Response>(() => {
+            // Never resolves; aborted by whisperTimeoutMs.
+          });
+        const slow = await uploaded(ana, workspaceId, wav(), "slow.wav");
+        await extractPending(heard.deps, { whisperTimeoutMs: 50 });
+        expect(await content(slow.id)).toMatchObject({
+          extract: "failed",
+          extractError: WHISPER_TIMEOUT_ERROR,
+        });
       } finally {
         await heard.stop();
         await whisper.stop(true);
       }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "trashed files are skipped by extraction without opening their blobs, and extract once restored",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const doc = await uploaded(ana, workspaceId, makePdf(["Confidential contract"]), "trashed.pdf");
+      expect(doc.content).toMatchObject({ extract: "pending" });
+
+      const trashRes = await ana.browser.json(`${W(workspaceId)}/files/${doc.id}`, "DELETE");
+      expect(trashRes.status).toBe(204);
+
+      let opened = 0;
+      const origOpen = server.deps.blobs.open.bind(server.deps.blobs);
+      server.deps.blobs.open = async (...args) => {
+        opened++;
+        return origOpen(...args);
+      };
+      try {
+        // Claim skips trashed files completely.
+        expect(await extractPending(server.deps)).toBe(0);
+        expect(opened).toBe(0);
+      } finally {
+        server.deps.blobs.open = origOpen;
+      }
+
+      // Once restored, the pending version is claimed and extracted cleanly.
+      const restoreRes = await ana.browser.json(`${W(workspaceId)}/files/${doc.id}/restore`, "POST");
+      expect(restoreRes.status).toBe(200);
+      expect(await extractPending(server.deps)).toBe(1);
+      const { pages } = await body(await ana.browser.fetch(`${W(workspaceId)}/files/${doc.id}/text`));
+      expect(pages).toEqual([{ page: 1, markdown: "Confidential contract" }]);
     },
     SERVER_TEST_MS,
   );

@@ -20,13 +20,18 @@ export interface ExtractLimits {
   entries: number;
   /** Text characters in the result (the rest is cut). */
   textChars: number;
+  /** Maximum bytes read from the native extractor's stdout before killing it. */
+  stdoutBytes?: number;
 }
+
+export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 
 export const DEFAULT_LIMITS: ExtractLimits = {
   entryBytes: 20 * 1024 * 1024,
   zipBytes: 100 * 1024 * 1024,
   entries: 2000,
   textChars: 5_000_000,
+  stdoutBytes: MAX_STDOUT_BYTES,
 };
 
 export class ExtractError extends Error {}
@@ -38,6 +43,7 @@ export function readZip(
   bytes: Uint8Array,
   want: (name: string) => boolean,
   limits: ExtractLimits = DEFAULT_LIMITS,
+  deadlineMs?: number,
 ): Map<string, Uint8Array> {
   const out = new Map<string, Uint8Array>();
   let total = 0;
@@ -75,8 +81,13 @@ export function readZip(
   try {
     // DEFLATE can expand roughly 1032 bytes per input byte. Bound each synchronous inflate.
     const step = Math.max(1, Math.min(1024, Math.floor(Math.min(limits.entryBytes, limits.zipBytes) / 1032)));
-    for (let at = 0; at < bytes.length && !failure; at += step)
+    for (let at = 0; at < bytes.length && !failure; at += step) {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        failure = new Error("extraction timed out");
+        break;
+      }
       uz.push(bytes.subarray(at, at + step), at + step >= bytes.length);
+    }
   } catch (err) {
     if (!failure) throw new ExtractError(`invalid zip: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -115,54 +126,220 @@ export type OnChild = (pid: number | null) => void;
  * zip with only the parts that passed the limits: it finds entries through the central directory and `readZip`
  * through the local headers, so the original could show each of them a different file.
  */
-async function zipDocument(
+async function readStdoutCapped(
+  stream: ReadableStream<Uint8Array> | number | undefined,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!stream || typeof stream === "number") return "";
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const onAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new ExtractError("the document output exceeds the size limit");
+      chunks.push(value);
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    reader.cancel().catch(() => {});
+  }
+  return new TextDecoder().decode(concat(chunks, total));
+}
+
+const RELATIONSHIP_TAG = /<(?:\w+:)?Relationship\s[^<>]*>/g;
+const SLD_ID_TAG = /<(?:\w+:)?sldId\s[^<>]*>/g;
+const ATTR_ID = /\sId\s*=\s*(["'])(.*?)\1/s;
+const ATTR_TARGET = /\sTarget\s*=\s*(["'])(.*?)\1/s;
+const ATTR_REL_ID = /\s\w+:id\s*=\s*(["'])(.*?)\1/s;
+
+/**
+ * Computes the presentation's slide display order as slide file numbers (`slideN.xml` -> `N`), bounded by
+ * `maxSlides`, or `null` if this archive is not a PPTX or its slide-order metadata is missing/unparseable.
+ * Runs inside the ZIP Worker so raw presentation XML never crosses to or is parsed on the main thread.
+ */
+function parseSlideOrder(parts: Map<string, Uint8Array>, maxSlides: number): number[] | null {
+  const presentationBytes = parts.get("ppt/presentation.xml");
+  const relsBytes = parts.get("ppt/_rels/presentation.xml.rels");
+  if (!presentationBytes || !relsBytes) return null;
+  const dec = new TextDecoder();
+  const presentation = dec.decode(presentationBytes);
+  const rels = dec.decode(relsBytes);
+  const targets = new Map<string, number>();
+  for (const tag of rels.match(RELATIONSHIP_TAG) ?? []) {
+    const id = ATTR_ID.exec(tag)?.[2] ?? "";
+    const target = ATTR_TARGET.exec(tag)?.[2] ?? "";
+    const rawNum = /slide(\d+)\.xml$/.exec(target)?.[1];
+    const slideNum = rawNum ? Number(rawNum) : Number.NaN;
+    targets.set(id, Number.isSafeInteger(slideNum) && slideNum > 0 ? slideNum : Number.NaN);
+  }
+  const shown: number[] = [];
+  for (const tag of presentation.match(SLD_ID_TAG) ?? []) {
+    const relId = ATTR_REL_ID.exec(tag)?.[2] ?? "";
+    const slideNum = targets.get(relId) ?? Number.NaN;
+    if (!Number.isSafeInteger(slideNum) || slideNum <= 0) return null;
+    shown.push(slideNum);
+    if (shown.length > maxSlides) return null;
+  }
+  return shown.length ? shown : null;
+}
+
+/**
+ * Phase A of zip-document extraction (runs inside a terminable Worker off the main thread): validates and
+ * inflates only text parts within `limits`, repacks them into a clean uncompressed ZIP for Xberg, and
+ * pre-computes any PPTX slide display order as a bounded integer array (never transferring raw XML to the
+ * main thread). Spawns no child process.
+ */
+export function prepareZipArchive(
   bytes: Uint8Array,
+  limits: ExtractLimits = DEFAULT_LIMITS,
+  deadlineMs?: number,
+): { stdin: Uint8Array; slideOrder: number[] | null } | null {
+  const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits, deadlineMs);
+  if (!parts.size) return null;
+  return {
+    stdin: zipSync(Object.fromEntries(parts), { level: 0 }),
+    slideOrder: parseSlideOrder(parts, limits.entries),
+  };
+}
+
+async function runNativeExtract(
+  stdin: Uint8Array,
   type: string,
   limits: ExtractLimits,
+  slideOrder: number[] | null,
   onChild?: OnChild,
+  signal?: AbortSignal,
 ): Promise<Page[]> {
-  const parts = readZip(bytes, (name) => TEXT_PART.test(name), limits);
-  if (!parts.size) return [];
+  if (signal?.aborted)
+    throw signal.reason instanceof Error ? signal.reason : new Error("extraction timed out");
   const child = Bun.spawn(
     [process.execPath, `${import.meta.dir}/extract-native.ts`, type, JSON.stringify(limits)],
     {
       cwd: import.meta.dir,
       env: {},
-      stdin: zipSync(Object.fromEntries(parts), { level: 0 }),
+      stdin,
       stdout: "pipe",
       stderr: "ignore",
     },
   );
-  onChild?.(child.pid);
-  const out = await new Response(child.stdout).text();
-  const code = await child.exited;
-  onChild?.(null);
+  const maxStdout = limits.stdoutBytes ?? MAX_STDOUT_BYTES;
+  let reaped = false;
+  const killAndReap = async () => {
+    if (!reaped) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      await child.exited.catch(() => {});
+      reaped = true;
+    }
+  };
+  const onAbort = () => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let out: string;
+  let code: number;
+  try {
+    onChild?.(child.pid);
+    if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+    out = await readStdoutCapped(child.stdout, maxStdout, signal);
+    code = await child.exited;
+    reaped = true;
+    if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+  } catch (err) {
+    await killAndReap();
+    if (signal?.aborted)
+      throw signal.reason instanceof Error ? signal.reason : new Error("extraction timed out");
+    throw err;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    onChild?.(null);
+  }
   if (code !== 0) throw new ExtractError("the document takes too much memory or time to read");
-  const result = JSON.parse(out) as { pages: Page[] } | { error: string };
+  let result: { pages: Page[] } | { error: string };
+  try {
+    result = JSON.parse(out) as { pages: Page[] } | { error: string };
+  } catch {
+    throw new ExtractError("the document extractor returned invalid output");
+  }
   if ("error" in result) throw new ExtractError(result.error);
-  return inSlideOrder(result.pages, parts);
+  return inSlideOrder(result.pages, slideOrder);
 }
 
-const attribute = (tag: string, name: string) =>
-  new RegExp(`\\s${name}\\s*=\\s*(["'])(.*?)\\1`, "s").exec(tag)?.[2] ?? "";
+async function zipDocument(
+  bytes: Uint8Array,
+  type: string,
+  limits: ExtractLimits,
+  onChild?: OnChild,
+  signal?: AbortSignal,
+  deadlineMs?: number,
+): Promise<Page[]> {
+  if (signal?.aborted) throw signal.reason ?? new Error("extraction timed out");
+  const prepared = prepareZipArchive(bytes, limits, deadlineMs);
+  if (!prepared) return [];
+  if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs))
+    throw signal?.reason instanceof Error ? signal.reason : new Error("extraction timed out");
+  return runNativeExtract(prepared.stdin, type, limits, prepared.slideOrder, onChild, signal);
+}
 
-/** Xberg numbers the slides by their files (slide1.xml, slide2.xml); the presentation may show them in another order. */
-function inSlideOrder(pages: Page[], parts: Map<string, Uint8Array>): Page[] {
-  const tags = (part: string, tag: string) =>
-    new TextDecoder().decode(parts.get(part)).match(new RegExp(`<(?:\\w+:)?${tag}\\s[^<>]*>`, "g")) ?? [];
-  const targets = new Map(
-    tags("ppt/_rels/presentation.xml.rels", "Relationship").map((t) => [
-      attribute(t, "Id"),
-      Number(/slide(\d+)\.xml$/.exec(attribute(t, "Target"))?.[1]),
-    ]),
-  );
-  const shown = tags("ppt/presentation.xml", "sldId").map(
-    (t) => targets.get(attribute(t, "\\w+:id")) ?? Number.NaN,
-  );
-  if (shown.some(Number.isNaN)) return pages;
-  const byFile = [...new Set(shown)].sort((a, b) => a - b);
+/**
+ * Phase B of zip-document extraction (runs directly under the main supervisor): executes ONLY the async
+ * native Xberg subprocess on already-sanitized archive bytes with a hard timeout, guaranteeing the child
+ * handle is always killed and reaped (`child.exited`) before settling.
+ */
+export async function extractPreparedZipDocument(
+  stdin: Uint8Array,
+  type: string,
+  limits: ExtractLimits = DEFAULT_LIMITS,
+  slideOrder: number[] | null = null,
+  timeoutMs = EXTRACT_TIMEOUT_MS,
+  onChild?: OnChild,
+): Promise<Page[]> {
+  if (timeoutMs <= 0) throw new Error("extraction timed out");
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error("extraction timed out"));
+  }, timeoutMs);
+  try {
+    const pages = await runNativeExtract(stdin, type, limits, slideOrder, onChild, controller.signal);
+    return capped(pages, limits.textChars);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Xberg numbers the slides by their files (slide1.xml, slide2.xml); reorder into presentation display order in O(n log n). */
+function inSlideOrder(pages: Page[], slideOrder: number[] | null): Page[] {
+  if (!slideOrder?.length) return pages;
+  const shownPos = new Map<number, number>();
+  for (let i = 0; i < slideOrder.length; i++) {
+    const slideNum = slideOrder[i];
+    if (slideNum === undefined || !Number.isSafeInteger(slideNum) || slideNum <= 0) return pages;
+    if (!shownPos.has(slideNum)) shownPos.set(slideNum, i + 1);
+  }
+  const byFile = [...shownPos.keys()].sort((a, b) => a - b);
   return pages
-    .map((p) => ({ ...p, page: shown.indexOf(byFile[p.page - 1] ?? -1) + 1 || p.page }))
+    .map((p) => {
+      const slideNum = byFile[p.page - 1];
+      const target = slideNum !== undefined ? shownPos.get(slideNum) : undefined;
+      return { ...p, page: target ?? p.page };
+    })
     .sort((a, b) => a.page - b.page);
 }
 
@@ -209,4 +386,29 @@ export async function extractPages(
     else if (text.trim()) pages = [{ page: 1, markdown: text }];
   }
   return capped(pages, limits.textChars);
+}
+
+/**
+ * Worker handler for Phase A zip preparation when `drive-extract-core.ts` is launched directly as a Worker.
+ * Ignores messages without `zipPrep`, so importing this module from `extract-worker.ts` has no effect.
+ */
+if (!Bun.isMainThread) {
+  const scope = globalThis as unknown as Pick<Worker, "addEventListener" | "postMessage">;
+  scope.addEventListener("message", (e: MessageEvent<unknown>) => {
+    const data = e.data;
+    if (!data || typeof data !== "object" || !("zipPrep" in data)) return;
+    const { bytes, limits } = data as { zipPrep: true; bytes: Uint8Array; limits: ExtractLimits };
+    try {
+      const prepared = prepareZipArchive(bytes, limits);
+      if (!prepared) {
+        scope.postMessage({ ok: true, empty: true });
+        return;
+      }
+      scope.postMessage({ ok: true, empty: false, stdin: prepared.stdin, slideOrder: prepared.slideOrder }, [
+        prepared.stdin.buffer as ArrayBuffer,
+      ]);
+    } catch (err) {
+      scope.postMessage({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 }

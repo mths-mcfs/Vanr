@@ -11,6 +11,7 @@ import { effectiveLevel } from "@vanr/engine/action-credential";
 import { schema } from "@vanr/engine/db";
 import type { Preview } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
+import { injectionNotice } from "@vanr/engine/injection";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace, requireAgentEditor } from "../agents";
@@ -397,7 +398,9 @@ const inboxList = define({
     const rows = await recent(ctx.deps, box.id, input.limit, [ctx.channel.id]);
     if (rows.length === 0) return `No emails yet in ${box.address}.`;
     const lines = rows.map((r) => `${r.id}\t${r.at.toISOString()}\t${r.direction}\t${r.from}\t${r.subject}`);
-    return `Mailbox ${box.address}\nid\tdate\tdirection\tfrom\tsubject\n${lines.join("\n")}`;
+    const text = `Mailbox ${box.address}\nid\tdate\tdirection\tfrom\tsubject\n${lines.join("\n")}`;
+    const notice = injectionNotice("email", ...rows.map((r) => r.subject));
+    return notice ? `${notice}\n\n${text}` : text;
   },
 });
 
@@ -422,7 +425,7 @@ const inboxRead = define({
         ),
       );
     if (!row) throw new ToolInputError(`No email ${input.id} in your mailbox.`);
-    return [
+    const text = [
       `From: ${row.from}`,
       `To: ${row.to.join(", ")}`,
       ...(row.cc.length ? [`Cc: ${row.cc.join(", ")}`] : []),
@@ -431,6 +434,8 @@ const inboxRead = define({
       "",
       row.text,
     ].join("\n");
+    const notice = injectionNotice("email", row.subject, row.text);
+    return notice ? `${notice}\n\n${text}` : text;
   },
 });
 
