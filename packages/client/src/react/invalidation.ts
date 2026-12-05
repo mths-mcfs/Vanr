@@ -369,8 +369,19 @@ function parseMessageQueryKey(
   };
 }
 
-const byMessageTime = (a: Message, b: Message) =>
-  a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt < b.createdAt ? -1 : 1;
+function compareIsoTimestamps(a: string, b: string): number {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (!Number.isNaN(aMs) && !Number.isNaN(bMs)) {
+    return aMs < bMs ? -1 : aMs > bMs ? 1 : 0;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+const byMessageTime = (a: Message, b: Message) => {
+  const cmp = compareIsoTimestamps(a.createdAt, b.createdAt);
+  return cmp !== 0 ? cmp : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
 
 function insertChronological(list: readonly Message[], message: Message): Message[] {
   const last = list.at(-1);
@@ -437,6 +448,8 @@ function hasRepublishSignals(message: Message): boolean {
     message.replyCount > 0 ||
     message.meta?.retracted !== undefined ||
     message.meta?.isThreadRoot === true ||
+    (message.meta?.replyTo !== undefined && message.meta.replyTo.excerpt === "") ||
+    (message.meta?.files?.some((file) => file.deleted === true) ?? false) ||
     message.actions.length > 0 ||
     message.reactions.length > 0 ||
     message.memories.length > 0 ||
@@ -450,18 +463,42 @@ function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message
   // republished on retract, redo, delete, or quote scrub, or an older historical message).
   if (hasRepublishSignals(message)) return true;
   const last = current.at(-1);
-  if (last !== undefined && message.createdAt < last.createdAt) return true;
+  if (last !== undefined && compareIsoTimestamps(message.createdAt, last.createdAt) < 0) return true;
   return false;
+}
+
+function classifyEditOrder(existing: Message, incoming: Message): "apply" | "stale" | "tie" {
+  // Deletions and retraction state transitions are authoritative even when `editedAt` is unchanged.
+  if (incoming.deletedAt != null) return "apply";
+  if ((existing.meta?.retracted !== undefined) !== (incoming.meta?.retracted !== undefined)) {
+    return "apply";
+  }
+  if (existing.editedAt === null) return "apply";
+  if (incoming.editedAt === null) return "stale";
+  const cmp = compareIsoTimestamps(incoming.editedAt, existing.editedAt);
+  if (cmp < 0) return "stale";
+  if (cmp === 0 && incoming.body !== existing.body) return "tie";
+  return "apply";
+}
+
+function hasScrubbedQuoteChange(existing: Message, incoming: Message): boolean {
+  return (
+    existing.meta?.replyTo !== undefined &&
+    existing.meta.replyTo.excerpt !== "" &&
+    incoming.meta?.replyTo?.excerpt === ""
+  );
 }
 
 function mergeExistingMessage(existing: Message, incoming: Message): Message {
   // Shared channel events omit reader-specific fields (`usage` when `seesSpend` is false, `runId`
   // for closed draft runs) and `postMessage` echoes omit hydrated extras (`actions`, `reactions`,
-  // `memories`, `receipts`). Apply confirmed event fields while preserving hydrated reader state.
+  // `memories`, `receipts`). Apply confirmed event fields while preserving hydrated reader state
+  // and never regressing a cached root's `replyCount` on concurrent edits/republishes.
   const isDeleted = incoming.deletedAt != null;
   const isRetracted = incoming.meta?.retracted !== undefined;
   return {
     ...incoming,
+    replyCount: Math.max(existing.replyCount ?? 0, incoming.replyCount ?? 0),
     runId: incoming.runId ?? existing.runId,
     usage: incoming.usage ?? existing.usage,
     actions: incoming.actions.length > 0 ? incoming.actions : existing.actions,
@@ -480,6 +517,27 @@ function mergeExistingMessage(existing: Message, incoming: Message): Message {
   };
 }
 
+function hasBoundaryTimestampTie(
+  list: readonly Message[],
+  next: readonly Message[],
+  message: Message,
+  limit: number,
+): boolean {
+  if (next.length <= limit) return false;
+  const oldest = list[0];
+  const newest = list.at(-1);
+  if (oldest !== undefined && compareIsoTimestamps(message.createdAt, oldest.createdAt) === 0) return true;
+  if (newest !== undefined && compareIsoTimestamps(message.createdAt, newest.createdAt) === 0) return true;
+  const cut = next.length - limit;
+  const lastEvicted = next[cut - 1];
+  const firstKept = next[cut];
+  return (
+    lastEvicted !== undefined &&
+    firstKept !== undefined &&
+    compareIsoTimestamps(lastEvicted.createdAt, firstKept.createdAt) === 0
+  );
+}
+
 function patchPosted(
   current: readonly Message[],
   message: Message,
@@ -494,6 +552,11 @@ function patchPosted(
     if (existing !== undefined) {
       // Keep a deleted tombstone even if a late post echo arrives afterwards.
       if (existing.deletedAt && !message.deletedAt) return { kind: "unchanged" };
+      const order = classifyEditOrder(existing, message);
+      if (order === "stale") {
+        return hasScrubbedQuoteChange(existing, message) ? { kind: "fallback" } : { kind: "unchanged" };
+      }
+      if (order === "tie") return { kind: "fallback" };
       const next = current.slice();
       next[existingIndex] = mergeExistingMessage(existing, message);
       return { kind: "patched", next };
@@ -522,26 +585,34 @@ function patchPosted(
     if (message.id === parsed.threadId) return { kind: "patched", next: [message, ...current] };
     const hasRoot = current[0]?.id === parsed.threadId;
     const root = hasRoot ? current[0] : undefined;
-    let replies = insertChronological(hasRoot ? current.slice(1) : current, message);
+    const baseReplies = hasRoot ? current.slice(1) : current;
+    let replies = insertChronological(baseReplies, message);
+    if (hasBoundaryTimestampTie(baseReplies, replies, message, parsed.limit)) return { kind: "fallback" };
     if (replies.length > parsed.limit) replies = replies.slice(-parsed.limit);
     const out = root ? [root, ...replies] : replies;
     return sameList(current, out) ? { kind: "unchanged" } : { kind: "patched", next: out };
   }
 
   let next = insertChronological(current, message);
+  if (hasBoundaryTimestampTie(current, next, message, parsed.limit)) return { kind: "fallback" };
   if (next.length > parsed.limit) next = next.slice(-parsed.limit);
   return sameList(current, next) ? { kind: "unchanged" } : { kind: "patched", next };
 }
 
-function patchUpdated(current: readonly Message[], message: Message): readonly Message[] {
+function patchUpdated(current: readonly Message[], message: Message): PatchResult {
   const index = current.findIndex((m) => m.id === message.id);
-  if (index === -1) return current;
+  if (index === -1) return { kind: "unchanged" };
   const existing = current[index];
-  if (existing === undefined) return current;
-  if (existing.deletedAt && !message.deletedAt) return current;
+  if (existing === undefined) return { kind: "unchanged" };
+  if (existing.deletedAt && !message.deletedAt) return { kind: "unchanged" };
+  const order = classifyEditOrder(existing, message);
+  if (order === "stale") {
+    return hasScrubbedQuoteChange(existing, message) ? { kind: "fallback" } : { kind: "unchanged" };
+  }
+  if (order === "tie") return { kind: "fallback" };
   const next = current.slice();
   next[index] = mergeExistingMessage(existing, message);
-  return next;
+  return { kind: "patched", next };
 }
 
 function patchDeleted(current: readonly Message[], messageId: string): readonly Message[] {
@@ -702,17 +773,31 @@ export function patchMessageCacheForEvent(
       continue;
     }
 
-    const next =
-      event.type === "message.updated"
-        ? patchUpdated(current, event.payload.message)
-        : patchDeleted(current, event.payload.messageId);
+    if (event.type === "message.updated") {
+      const result = patchUpdated(current, event.payload.message);
+      if (result.kind === "fallback") {
+        if (inFlight) inFlightKeys.push(query.queryKey);
+        else fallbackKeys.push(query.queryKey);
+      } else if (result.kind === "patched") {
+        qc.setQueryData(query.queryKey, result.next);
+        // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
+        if (inFlight) inFlightKeys.push(query.queryKey);
+      } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
+        // Unseen or stale edited IDs must not mutate idle pages, but an in-flight fetch may have
+        // already read the pre-event row on the server and must be replaced before it resolves.
+        inFlightKeys.push(query.queryKey);
+      }
+      continue;
+    }
+
+    const next = patchDeleted(current, event.payload.messageId);
 
     if (next !== current) {
       qc.setQueryData(query.queryKey, next);
       // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
       if (inFlight) inFlightKeys.push(query.queryKey);
     } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
-      // Unseen edited/deleted IDs must not be inserted into idle pages, but an in-flight fetch may have
+      // Unseen deleted IDs must not mutate idle pages, but an in-flight fetch may have
       // already read the pre-event row on the server and must be replaced before it resolves.
       inFlightKeys.push(query.queryKey);
     }

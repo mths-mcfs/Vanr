@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
+import { parseMentions } from "@vanr/engine/text";
 import { parseWikiLinks, resolveTarget } from "@vanr/engine/wiki/links";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 import {
@@ -131,6 +132,36 @@ describe("Composer structured context helpers", () => {
         { kind: "wiki", slug: "roadmap-1", title: "Roadmap #1" },
       ]),
     ).toBe("Check [[Roadmap #1]]\n\n[[roadmap-1|Roadmap #1]]");
+  });
+
+  test("serializes wiki chips whose titles contain @mentions as bare [[slug]] so no unintended mention is introduced", () => {
+    const pages = [
+      { slug: "release-notes-scout", title: "Release notes @scout", folder: "" },
+      { slug: "ops-release-notes", title: "Release notes @scout", folder: "Ops" },
+      { slug: "contact", title: "Email a@b.com", folder: "" },
+    ];
+    const single = serializeBodyWithChips("Please review", [
+      { kind: "wiki", slug: "release-notes-scout", title: "Release notes @scout" },
+    ]);
+    expect(single).toBe("Please review\n\n[[release-notes-scout]]");
+    expect(parseMentions(single)).toEqual([]);
+    expect(parseWikiLinks(single).map((link) => resolveTarget(link.target, pages)?.slug)).toEqual([
+      "release-notes-scout",
+    ]);
+
+    const disambiguated = serializeBodyWithChips("Compare", [
+      { kind: "wiki", slug: "release-notes-scout", title: "Release notes @scout", disambiguate: true },
+      {
+        kind: "wiki",
+        slug: "ops-release-notes",
+        title: "Release notes @scout",
+        folder: "Ops",
+        disambiguate: true,
+      },
+      { kind: "wiki", slug: "contact", title: "Email a@b.com" },
+    ]);
+    expect(disambiguated).toBe("Compare\n\n[[release-notes-scout]] [[ops-release-notes]] [[Email a@b.com]]");
+    expect(parseMentions(disambiguated)).toEqual([]);
   });
 
   test("does not let code spans or escaped wiki link literals suppress attached wiki chips", () => {
@@ -290,7 +321,7 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     );
   });
 
-  test("disambiguates duplicate-title wiki picks and reflects chip @mentions in answering preview and submit", async () => {
+  test("disambiguates duplicate-title wiki picks and never introduces unintended @mentions from wiki chip titles", async () => {
     const server = newServer();
     server.wiki.pages.push(
       {
@@ -341,8 +372,8 @@ describe("Composer #channel and [[wiki]] pickers", () => {
       },
       {
         workspaceId: WS,
-        slug: "notes-for-scout",
-        title: "Notes for @scout",
+        slug: "release-notes-scout",
+        title: "Release notes @scout",
         folder: "Print",
         tags: [],
         altTitles: [],
@@ -352,7 +383,7 @@ describe("Composer #channel and [[wiki]] pickers", () => {
         versions: [
           {
             version: 1,
-            title: "Notes for @scout",
+            title: "Release notes @scout",
             body: "Handoff notes",
             author: { type: "person", id: "usr_ana" },
             at: at(-18),
@@ -373,18 +404,20 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     const chipList = await screen.findByRole("list", { name: "Attached context" });
     expect(within(chipList).getByText("Eng/Checklist")).toBeDefined();
 
-    // Pick a wiki page whose title mentions @scout: answering preview updates before sending.
-    await app.user.type(field, "[[[[Notes for");
+    // Pick a wiki page titled "Release notes @scout": must serialize as bare [[slug]] with zero @scout mention.
+    await app.user.type(field, "[[[[Release notes");
     const wikiList2 = await screen.findByRole("listbox", { name: "Wiki pages to reference" });
-    await app.user.click(await within(wikiList2).findByRole("option", { name: /Notes for @scout/ }));
-    expect(await screen.findByText("Scout will answer")).toBeDefined();
+    await app.user.click(await within(wikiList2).findByRole("option", { name: /Release notes @scout/ }));
+    expect(within(chipList).getByText("Release notes @scout")).toBeDefined();
+    expect(screen.queryByText("Scout will answer")).toBeNull();
 
     await app.user.keyboard("{Enter}");
     await waitFor(() =>
       expect(server.calls.some((call) => call.method === "createChannelMessage")).toBe(true),
     );
     const sent = server.calls.find((call) => call.method === "createChannelMessage");
-    expect(sent?.params.body).toBe("[[eng-checklist|Checklist]] [[Notes for @scout]]");
+    expect(sent?.params.body).toBe("[[eng-checklist|Checklist]] [[release-notes-scout]]");
+    expect(parseMentions(String(sent?.params.body ?? ""))).toEqual([]);
   });
 });
 
@@ -818,6 +851,54 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     expect(await within(thread).findByRole("alert")).toBeDefined();
     expect(within(thread).queryByText("Waiting on approval")).toBeNull();
     const fallbackCard = await within(liveRun).findByRole("article", { name: "Post in #print-queue" });
+    expect(within(fallbackCard).getByRole("button", { name: "Let it send" })).toBeDefined();
+  });
+
+  test("channel history keeps inline approval actions visible when a forced history refresh fails", async () => {
+    const server = newServer();
+    server.state.messages.push(
+      message({
+        id: "msg_chan_apr",
+        author: { type: "agent", id: "agt_scout" },
+        body: "Channel approval message",
+        meta: { approvalId: "apr_post" },
+        createdAt: at(-10),
+      }),
+    );
+    const channelRun = server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_post",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      initiatedBy: "usr_ana",
+    });
+    channelRun.status = "paused_for_approval";
+
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    const liveRun = await screen.findByRole("region", { name: "Scout at work" });
+
+    // Initially the channel message renders apr_post and LiveRuns deduplicates it.
+    expect(await screen.findByText("Channel approval message")).toBeDefined();
+    expect(await screen.findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
+    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" })).toBeNull();
+
+    // Force channel history refresh to fail: History shows ScreenError (hiding MessageLog) while
+    // keeping LiveRuns rendered with EMPTY_APPROVAL_IDS so the Approve button stays actionable.
+    server.force(
+      "listChannelMessages",
+      { kind: "error", status: 500, code: "internal" },
+      Number.POSITIVE_INFINITY,
+    );
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries();
+    });
+
+    expect(await screen.findByText("The messages didn't load")).toBeDefined();
+    expect(screen.queryByText("Channel approval message")).toBeNull();
+    const liveAfterError = await screen.findByRole("region", { name: "Scout at work" });
+    const fallbackCard = await within(liveAfterError).findByRole("article", {
+      name: "Post in #print-queue",
+    });
     expect(within(fallbackCard).getByRole("button", { name: "Let it send" })).toBeDefined();
   });
 });

@@ -1422,4 +1422,278 @@ describe("incremental message cache patching", () => {
     offInactive();
     qc.clear();
   });
+
+  test("routes scrubbed-quote republish of an uncached moved thread root (0 replies) to fallback reconciliation without evicting a 1-row page", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const m1 = makeMessage({
+      id: "msg_1",
+      body: "only row on page",
+      createdAt: "2026-11-03T09:00:00.000Z",
+    });
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 1 },
+    });
+    qc.setQueryData(liveKey, [m1]);
+
+    // Moved thread root with 0 replies and no getThread cache entry, republished with a scrubbed quote.
+    const movedRootScrubbed = makeMessage({
+      id: "msg_moved_quote_only",
+      body: "moved root quoting deleted message",
+      threadId: null,
+      replyCount: 0,
+      createdAt: "2026-11-03T10:00:00.000Z",
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "",
+          messageId: "msg_deleted_target",
+          threadId: null,
+        },
+      },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: movedRootScrubbed },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+
+    // Must not insert the ambiguous scrubbed-quote republish or evict m1; routes to fallback invalidation.
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // A normal brand-new post with an active (non-empty) quote still patches directly without invalidation.
+    qc.setQueryData(liveKey, [m1]);
+    const normalQuotePost = makeMessage({
+      id: "msg_normal_quote",
+      body: "quoting an active message",
+      createdAt: "2026-11-03T10:05:00.000Z",
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "still visible",
+          messageId: "msg_1",
+          threadId: null,
+        },
+      },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: normalQuotePost },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_normal_quote"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    qc.clear();
+  });
+
+  test("ignores strictly older out-of-order edits and falls back on same-millisecond edit ties without overwriting the newer edit", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const initial = makeMessage({
+      id: "msg_1",
+      body: "v0",
+      createdAt: "2026-11-03T09:00:00.000Z",
+      editedAt: null,
+    });
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    qc.setQueryData(liveKey, [initial]);
+
+    // Edit #2 arrives first.
+    const edit2 = makeMessage({
+      ...initial,
+      body: "edit #2 (latest)",
+      editedAt: "2026-11-03T10:00:02.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      { type: "message.updated", payload: { message: edit2 }, scope: { kind: "channel", channelId: "ch_1" } },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // Edit #1 (strictly older editedAt) arrives late: ignored without invalidation.
+    const edit1Older = makeMessage({
+      ...initial,
+      body: "edit #1 (stale)",
+      editedAt: "2026-11-03T10:00:01.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: edit1Older },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // Late unedited message.posted echo (editedAt: null) cannot regress edit #2 either.
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: initial },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // Same-millisecond tie with a different body: never overwrites edit #2; routes to fallback reconciliation.
+    const edit1SameMs = makeMessage({
+      ...initial,
+      body: "edit #1 (same ms)",
+      editedAt: "2026-11-03T10:00:02.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: edit1SameMs },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    qc.clear();
+  });
+
+  test("routes same-millisecond createdAt ties at page limit boundary to fallback reconciliation instead of risking wrong eviction", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const m1 = makeMessage({ id: "msg_a", body: "first", createdAt: "2026-11-03T10:00:00.000Z" });
+    const m2 = makeMessage({ id: "msg_c", body: "second", createdAt: "2026-11-03T10:00:05.000Z" });
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 2 },
+    });
+    qc.setQueryData(liveKey, [m1, m2]);
+
+    // New message with identical millisecond createdAt as the newest boundary row at limit: fallback, no eviction.
+    const sameNewestMs = makeMessage({
+      id: "msg_b",
+      body: "same ms as newest",
+      createdAt: "2026-11-03T10:00:05.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: sameNewestMs },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_a", "msg_c"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Same-millisecond eviction cut tie (two oldest rows share createdAt when a newer message pushes over limit).
+    const t1 = makeMessage({ id: "msg_t1", body: "tie 1", createdAt: "2026-11-03T10:00:00.000Z" });
+    const t2 = makeMessage({ id: "msg_t2", body: "tie 2", createdAt: "2026-11-03T10:00:00.000Z" });
+    qc.setQueryData(liveKey, [t1, t2]);
+    const newer = makeMessage({ id: "msg_t3", body: "newer", createdAt: "2026-11-03T10:00:09.000Z" });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: newer },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_t1", "msg_t2"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    qc.clear();
+  });
+
+  test("preserves cached root replyCount across concurrent edits while still honoring authoritative thread.info_changed", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const root = makeMessage({
+      id: "msg_root",
+      body: "v1",
+      replyCount: 4,
+      createdAt: "2026-11-03T09:00:00.000Z",
+    });
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    qc.setQueryData(liveKey, [root]);
+
+    // Concurrent edit carrying stale lower replyCount (2) must not regress cached replyCount (4).
+    const editedRoot = makeMessage({
+      ...root,
+      body: "v2 edited",
+      replyCount: 2,
+      editedAt: "2026-11-03T09:05:00.000Z",
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: editedRoot },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    const afterEdit = (qc.getQueryData(liveKey) as Message[])[0];
+    expect(afterEdit?.body).toBe("v2 edited");
+    expect(afterEdit?.replyCount).toBe(4);
+
+    // Authoritative thread.info_changed can still lower replyCount (e.g. after a reply deletion).
+    await invalidateForEvent(
+      qc,
+      {
+        type: "thread.info_changed",
+        payload: { threadId: "msg_root", channelId: "ch_1", replyCount: 3 },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.replyCount).toBe(3);
+
+    qc.clear();
+  });
 });

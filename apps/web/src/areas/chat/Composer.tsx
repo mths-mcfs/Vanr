@@ -204,14 +204,17 @@ function titleRoundTripsAsTarget(title: string): boolean {
 const chipReference = (chip: ContextChip, disambiguate = false) => {
   if (chip.kind === "channel") return `#${chip.name}`;
   if (!disambiguate && chip.disambiguate !== true && titleRoundTripsAsTarget(chip.title)) {
-    return `[[${chip.title}]]`;
+    const candidate = `[[${chip.title}]]`;
+    if (parseMentions(candidate).length === 0) return candidate;
   }
-  // Shared-title pages and titles containing link grammar delimiters target the unique slug (`resolveTarget` step 1).
+  // Shared-title pages and titles containing link grammar delimiters or @mentions target the unique
+  // slug (`resolveTarget` step 1). Never emit a display label that introduces an @mention.
   const label = chip.title.trim();
   if (label !== "" && !WIKI_LABEL_UNSAFE.test(label)) {
     const candidate = `[[${chip.slug}|${label}]]`;
     const parsed = parseWikiLinks(candidate);
     if (
+      parseMentions(candidate).length === 0 &&
       parsed.length === 1 &&
       !parsed[0]?.embed &&
       parsed[0]?.raw === candidate &&
