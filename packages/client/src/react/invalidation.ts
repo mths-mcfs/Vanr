@@ -303,6 +303,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     keys: (p, ctx) => [
       ws(ctx)("listDeskConversations"),
       ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
+      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
     ],
   },
   "desk.message_created": {

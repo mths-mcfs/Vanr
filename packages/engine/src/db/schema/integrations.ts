@@ -1,6 +1,16 @@
 import type { McpScope } from "@vanr/contract";
 import { sql } from "drizzle-orm";
-import { boolean, index, integer, jsonb, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { agents } from "./agents";
 import { createdAt, ts, updatedAt } from "./columns";
 import { workspaces } from "./workspaces";
@@ -188,7 +198,10 @@ export const mailConnections = pgTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [uniqueIndex("mail_connections_address_uq").on(t.workspaceId, t.address)],
+  (t) => [
+    uniqueIndex("mail_connections_address_uq").on(t.workspaceId, t.address),
+    unique("mail_connections_workspace_id_id_uq").on(t.workspaceId, t.id),
+  ],
 );
 
 export const agentMailboxes = pgTable(

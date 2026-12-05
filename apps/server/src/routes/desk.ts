@@ -9,7 +9,7 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { errorBody, HttpError, param, readJson } from "../http";
+import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import * as desk from "../integrations/desk-bridges";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
@@ -69,6 +69,10 @@ const createMsgBody = z
     attachments: z.array(attach).max(10).optional(),
   })
   .strict() satisfies z.ZodType<T.CreateDeskMessageInput>;
+const listMsgsQuery = z.object({
+  before: z.string().trim().min(1).max(80).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
 const createDraftBody = z
   .object({
     agentId: s(80).optional(),
@@ -233,17 +237,16 @@ export function registerDesk(app: Hono<AppEnv>) {
   );
   app.get(
     `${C}/:conversationId/messages`,
-    mem(async (d, me, c) => {
-      const lim = Number(c.req.query("limit") ?? Number.NaN);
-      return c.json({
-        messages: await desk.listDeskMessages(
+    mem(async (d, me, c) =>
+      c.json(
+        await desk.listDeskMessages(
           d,
           me.workspaceId,
           param(c, "conversationId"),
-          Number.isFinite(lim) ? lim : 100,
+          readQuery(c, listMsgsQuery),
         ),
-      });
-    }),
+      ),
+    ),
   );
   app.post(
     `${C}/:conversationId/messages`,

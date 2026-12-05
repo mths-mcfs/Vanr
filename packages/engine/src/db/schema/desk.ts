@@ -55,9 +55,7 @@ export const externalBridges = pgTable(
     platform: text("platform", { enum: PLAT }).$type<T.DeskPlatform>().notNull(),
     provider: text("provider", { enum: PROV }).$type<T.DeskProvider>().notNull(),
     label: text("label").notNull(),
-    mailConnectionId: text("mail_connection_id").references(() => mailConnections.id, {
-      onDelete: "set null",
-    }),
+    mailConnectionId: text("mail_connection_id"),
     baseUrl: text("base_url"),
     accountRef: text("account_ref"),
     sealedSecrets: text("sealed_secrets").notNull(),
@@ -88,6 +86,11 @@ export const externalBridges = pgTable(
       "external_bridges_platform_provider_chk",
       sql`(${t.platform} = 'whatsapp' and ${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud')) or (${t.platform} = 'instagram' and ${t.provider} = 'instagram_meta') or (${t.platform} = 'facebook' and ${t.provider} = 'messenger_meta') or (${t.platform} = 'email' and ${t.provider} = 'email_imap')`,
     ),
+    foreignKey({
+      name: "external_bridges_mail_conn_tenant_fk",
+      columns: [t.workspaceId, t.mailConnectionId],
+      foreignColumns: [mailConnections.workspaceId, mailConnections.id],
+    }).onDelete("set null"),
     foreignKey({
       name: "external_bridges_agent_tenant_fk",
       columns: [t.workspaceId, t.agentId],
@@ -125,6 +128,12 @@ export const externalConversations = pgTable(
   },
   (t) => [
     unique("external_conversations_workspace_id_id_uq").on(t.workspaceId, t.id),
+    unique("external_conversations_tenant_bridge_epoch_uq").on(
+      t.workspaceId,
+      t.id,
+      t.bridgeId,
+      t.destinationEpoch,
+    ),
     check(
       "external_conversations_platform_chk",
       sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email')`,
@@ -194,8 +203,13 @@ export const externalMessages = pgTable(
     ),
     foreignKey({
       name: "external_messages_conversation_tenant_fk",
-      columns: [t.workspaceId, t.conversationId],
-      foreignColumns: [externalConversations.workspaceId, externalConversations.id],
+      columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
+      foreignColumns: [
+        externalConversations.workspaceId,
+        externalConversations.id,
+        externalConversations.bridgeId,
+        externalConversations.destinationEpoch,
+      ],
     }).onDelete("cascade"),
     foreignKey({
       name: "external_messages_bridge_tenant_fk",

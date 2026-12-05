@@ -35,8 +35,8 @@ export const desk = {
   listDeskMessages: e(
     "GET",
     `${C0}/:conversationId/messages`,
-    s.field("messages", s.array(C.DeskMessage)),
-  ).query<{ limit?: number }>(),
+    C.DeskMessagePage,
+  ).query<T.DeskMessagesQuery>(),
   createDeskMessage: e(
     "POST",
     `${C0}/:conversationId/messages`,

@@ -345,16 +345,20 @@ describe("the migrations", () => {
       await pg.exec(`
         insert into workspaces (id, name) values ('w1','W1'), ('w2','W2');
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
-          ('ag1','w1','Lia','lia','m','u1','{}'), ('ag2','w2','Max','max','m','u2','{}');`);
+          ('ag1','w1','Lia','lia','m','u1','{}'), ('ag2','w2','Max','max','m','u2','{}');
+        insert into mail_connections (id, workspace_id, provider, via, address, label) values
+          ('mc1','w1','imap','imap','a@w1.test','W1'), ('mc2','w2','imap','imap','a@w2.test','W2');`);
       await run(target);
       await pg.exec(`
-        insert into external_bridges (id,workspace_id,platform,provider,label,base_url,account_ref,sealed_secrets,webhook_secret_hash,agent_id)
-          values ('eb_1','w1','whatsapp','whatsapp_cloud','Support','https://graph.example','pn_1','s','h1','ag1');
-        insert into external_conversations (id,workspace_id,bridge_id,platform,destination_epoch,external_key,contact_handle,assigned_agent_id)
-          values ('ec_1','w1','eb_1','whatsapp',1,'chat:5511999999999','5511999999999','ag1');
+        insert into external_bridges (id,workspace_id,platform,provider,label,mail_connection_id,base_url,account_ref,sealed_secrets,webhook_secret_hash,agent_id) values
+          ('eb_1','w1','whatsapp','whatsapp_cloud','Support','mc1','https://graph.example','pn_1','s','h1','ag1'),
+          ('eb_2','w1','whatsapp','uazapi','Other',null,'https://uaz.example',null,'s','h2',null);
+        insert into external_conversations (id,workspace_id,bridge_id,platform,destination_epoch,external_key,contact_handle,assigned_agent_id) values
+          ('ec_1','w1','eb_1','whatsapp',1,'chat:5511999999999','5511999999999','ag1'),
+          ('ec_2','w1','eb_1','whatsapp',2,'chat:5511999999999','5511999999999','ag1');
         insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,external_message_id,delivery_status) values
           ('em_1','w1','ec_1','eb_1',1,'inbound','contact','hi','wamid.1','received'),
-          ('em_2','w1','ec_1','eb_1',2,'inbound','contact','e2','wamid.1','received'),
+          ('em_2','w1','ec_2','eb_1',2,'inbound','contact','e2','wamid.1','received'),
           ('em_n1','w1','ec_1','eb_1',1,'internal_note','person','n1',null,'internal'),
           ('em_n2','w1','ec_1','eb_1',1,'internal_note','person','n2',null,'internal');`);
       expect(
@@ -368,12 +372,20 @@ describe("the migrations", () => {
         `insert into external_bridges (id,workspace_id,platform,provider,label,sealed_secrets,webhook_secret_hash) values ('b1','w1','whatsapp','email_imap','B','s','h')`,
         `insert into external_bridges (id,workspace_id,platform,provider,label,sealed_secrets,webhook_secret_hash) values ('b2','w1','whatsapp','unknown_provider','B','s','h')`,
         `insert into external_bridges (id,workspace_id,platform,provider,label,sealed_secrets,webhook_secret_hash,agent_id) values ('b3','w1','whatsapp','uazapi','B','s','h','ag2')`,
+        `insert into external_bridges (id,workspace_id,platform,provider,label,mail_connection_id,sealed_secrets,webhook_secret_hash) values ('b4','w1','email','email_imap','BadMail','mc2','s','h')`,
         `insert into external_conversations (id,workspace_id,bridge_id,platform,destination_epoch,external_key,contact_handle) values ('c2','w2','eb_1','whatsapp',1,'k','h')`,
         `insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,external_message_id,delivery_status) values ('m3','w1','ec_1','eb_1',1,'inbound','contact','d','wamid.1','received')`,
         `insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,delivery_status) values ('m4','w1','ec_1','eb_1',1,'internal_note','person','x','pending')`,
+        `insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,delivery_status) values ('m5','w1','ec_1','eb_2',1,'inbound','contact','wrong-bridge','received')`,
+        `insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,delivery_status) values ('m6','w1','ec_1','eb_1',2,'inbound','contact','wrong-epoch','received')`,
       ]) {
         await expect(pg.exec(sql)).rejects.toThrow();
       }
+      await pg.exec(`delete from mail_connections where id = 'mc1'`);
+      expect(
+        (await pg.query("select workspace_id, mail_connection_id from external_bridges where id = 'eb_1'"))
+          .rows[0],
+      ).toEqual({ workspace_id: "w1", mail_connection_id: null });
       await pg.exec(`delete from workspaces where id = 'w1'`);
       expect((await pg.query("select id from external_bridges where id = 'eb_1'")).rows).toHaveLength(0);
     } finally {

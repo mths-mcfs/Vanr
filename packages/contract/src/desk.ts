@@ -167,6 +167,16 @@ export interface DeskMessage {
   updatedAt: string;
 }
 
+export interface DeskMessagesQuery {
+  before?: string;
+  limit?: number;
+}
+
+export interface DeskMessagePage {
+  messages: DeskMessage[];
+  nextBefore: string | null;
+}
+
 export interface CreateDeskMessageInput {
   direction: "outbound" | "internal_note";
   body: string;

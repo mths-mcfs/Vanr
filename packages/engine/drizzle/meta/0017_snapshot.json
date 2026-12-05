@@ -1,5 +1,5 @@
 {
-  "id": "d503f9a5-a17b-4edf-8d00-e6928beb7cac",
+  "id": "20105a79-d250-4b39-bb82-47fef132d84a",
   "prevId": "fa56e00f-a431-4b2a-bab8-3bfbca5c9594",
   "version": "7",
   "dialect": "postgresql",
@@ -8496,12 +8496,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "external_bridges_mail_connection_id_mail_connections_id_fk": {
-          "name": "external_bridges_mail_connection_id_mail_connections_id_fk",
+        "external_bridges_mail_conn_tenant_fk": {
+          "name": "external_bridges_mail_conn_tenant_fk",
           "tableFrom": "external_bridges",
           "tableTo": "mail_connections",
-          "columnsFrom": ["mail_connection_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["workspace_id", "mail_connection_id"],
+          "columnsTo": ["workspace_id", "id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         },
@@ -8765,6 +8765,11 @@
           "name": "external_conversations_workspace_id_id_uq",
           "nullsNotDistinct": false,
           "columns": ["workspace_id", "id"]
+        },
+        "external_conversations_tenant_bridge_epoch_uq": {
+          "name": "external_conversations_tenant_bridge_epoch_uq",
+          "nullsNotDistinct": false,
+          "columns": ["workspace_id", "id", "bridge_id", "destination_epoch"]
         }
       },
       "policies": {},
@@ -9006,8 +9011,8 @@
           "name": "external_messages_conversation_tenant_fk",
           "tableFrom": "external_messages",
           "tableTo": "external_conversations",
-          "columnsFrom": ["workspace_id", "conversation_id"],
-          "columnsTo": ["workspace_id", "id"],
+          "columnsFrom": ["workspace_id", "conversation_id", "bridge_id", "destination_epoch"],
+          "columnsTo": ["workspace_id", "id", "bridge_id", "destination_epoch"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -10528,7 +10533,13 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "mail_connections_workspace_id_id_uq": {
+          "name": "mail_connections_workspace_id_id_uq",
+          "nullsNotDistinct": false,
+          "columns": ["workspace_id", "id"]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false

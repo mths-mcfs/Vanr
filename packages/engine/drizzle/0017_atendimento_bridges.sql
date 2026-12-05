@@ -1,4 +1,5 @@
 ALTER TABLE "agents" ADD CONSTRAINT "agents_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
+ALTER TABLE "mail_connections" ADD CONSTRAINT "mail_connections_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
 CREATE TABLE "external_bridges" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
@@ -48,6 +49,7 @@ CREATE TABLE "external_conversations" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "external_conversations_workspace_id_id_uq" UNIQUE("workspace_id","id"),
+	CONSTRAINT "external_conversations_tenant_bridge_epoch_uq" UNIQUE("workspace_id","id","bridge_id","destination_epoch"),
 	CONSTRAINT "external_conversations_platform_chk" CHECK ("external_conversations"."platform" in ('whatsapp', 'instagram', 'facebook', 'email')),
 	CONSTRAINT "external_conversations_status_chk" CHECK ("external_conversations"."status" in ('open', 'pending', 'resolved')),
 	CONSTRAINT "external_conversations_auto_reply_override_chk" CHECK ("external_conversations"."auto_reply_override" in ('inherit', 'on', 'off'))
@@ -82,14 +84,14 @@ CREATE TABLE "external_messages" (
 );
 --> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_mail_connection_id_mail_connections_id_fk" FOREIGN KEY ("mail_connection_id") REFERENCES "public"."mail_connections"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_mail_conn_tenant_fk" FOREIGN KEY ("workspace_id","mail_connection_id") REFERENCES "public"."mail_connections"("workspace_id","id") ON DELETE set null ("mail_connection_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_agent_tenant_fk" FOREIGN KEY ("workspace_id","agent_id") REFERENCES "public"."agents"("workspace_id","id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_assigned_user_id_users_id_fk" FOREIGN KEY ("assigned_user_id") REFERENCES "public"."users"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_bridge_tenant_fk" FOREIGN KEY ("workspace_id","bridge_id") REFERENCES "public"."external_bridges"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_agent_tenant_fk" FOREIGN KEY ("workspace_id","assigned_agent_id") REFERENCES "public"."agents"("workspace_id","id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_conversation_tenant_fk" FOREIGN KEY ("workspace_id","conversation_id") REFERENCES "public"."external_conversations"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_conversation_tenant_fk" FOREIGN KEY ("workspace_id","conversation_id","bridge_id","destination_epoch") REFERENCES "public"."external_conversations"("workspace_id","id","bridge_id","destination_epoch") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_bridge_tenant_fk" FOREIGN KEY ("workspace_id","bridge_id") REFERENCES "public"."external_bridges"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "external_bridges_workspace_idx" ON "external_bridges" USING btree ("workspace_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "external_conversations_bridge_epoch_key_uq" ON "external_conversations" USING btree ("bridge_id","destination_epoch","external_key");--> statement-breakpoint

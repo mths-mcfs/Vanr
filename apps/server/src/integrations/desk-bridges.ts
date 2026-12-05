@@ -787,6 +787,8 @@ export async function verifyMetaWebhookChallenge(
   if (!adm.ok) return adm;
   const [b] = await deps.db.select().from(bridges).where(eq(bridges.id, bridgeId));
   if (!b) return rej(404 as const, "not_found", "Unknown bridge");
+  if (!ENABLED.has(b.provider))
+    return rej(501 as const, "bridge.provider_not_enabled", `Provider "${b.provider}" is not enabled`);
   if (!b.enabled || !META.has(b.provider) || !b.verifyTokenHash)
     return rej(403 as const, "webhook.verification_rejected", "Verification rejected");
   if (q.mode?.trim() !== "subscribe") return rej(400 as const, "invalid_request", "Invalid hub.mode");
@@ -1128,8 +1130,8 @@ async function fencedLaunch(
   launch: () => Promise<Response>,
   onSending: () => void,
 ): Promise<FencedResult> {
-  const rev = (reason: string, deleted = reason === "bridge_deleted"): FencedResult => ({
-    kind: "revoked",
+  const rev = (reason: string, deleted = reason === "bridge_deleted") => ({
+    kind: "revoked" as const,
     reason,
     deleted,
   });
@@ -1146,11 +1148,16 @@ async function fencedLaunch(
   });
   if (!stepA.ok) return rev(stepA.reason, stepA.deleted);
   onSending();
-  return deps.db.transaction(async (tx) => {
+  const stepB = await deps.db.transaction(async (tx) => {
     const fg = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true });
     if (!fg.ok) return rev(fg.reason, fg.deleted);
-    return sig.aborted ? rev(abortReason(null, sig)) : { kind: "response" as const, res: await launch() };
+    if (sig.aborted) return rev(abortReason(null, sig));
+    const pending = launch();
+    pending.catch(() => {});
+    return { kind: "launched" as const, pending };
   });
+  if (stepB.kind === "revoked") return stepB;
+  return { kind: "response" as const, res: await stepB.pending };
 }
 
 function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): Promise<void> {
@@ -1189,7 +1196,9 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
         let attempts = claimed.deliveryAttempts;
         let lastErr: string | null = null;
         const maxAtt = Math.max(1, lim.maxAttempts);
-        for (let attempt = 1; attempt <= maxAtt; attempt++) {
+        if (attempts >= maxAtt) return await finish("failed", attempts, "retry_budget_exhausted");
+        let retryStep = 0;
+        while (attempts < maxAtt) {
           const abort = trackAbort(claimed.bridgeId);
           try {
             const pre = await evalLiveGate(deps.db, claimed, p);
@@ -1233,14 +1242,15 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
               });
               return;
             }
-            if (!sent.retryable || attempt >= maxAtt) break;
+            if (!sent.retryable || attempts >= maxAtt) break;
             sending = false;
             await deps.db
               .update(msgs)
               .set({ deliveryStatus: "pending", deliveryError: lastErr, updatedAt: deps.now() })
               .where(and(eq(msgs.id, claimed.id), eq(msgs.deliveryStatus, "sending")));
             try {
-              await sleepAbortable(lim.outboundRetryDelayMs * attempt, sig);
+              retryStep += 1;
+              await sleepAbortable(lim.outboundRetryDelayMs * retryStep, sig);
             } catch (err) {
               const r = abortReason(err, sig);
               return await finish("revoked", attempts, r, r === "bridge_deleted");
@@ -1336,7 +1346,17 @@ export async function recoverPendingDeskDeliveries(
   return count;
 }
 
-const fenceTag = (s: string) => s.replace(/<(\/?\s*(?:customer_transcript|internal_notes)\b)/gi, "‹$1");
+const safeTag = (s: string) =>
+  s
+    .replace(/<\s*(\/?\s*(?:customer_transcript|internal_notes)\b)/gi, "‹$1")
+    .replace(/<\/?(?:customer_transcript|internal_notes)[^>]*>/gi, (m) =>
+      m.replaceAll("<", "‹").replaceAll(">", "›"),
+    );
+const safeMeta = (s: string) =>
+  safeTag(s)
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[<>]/g, (c) => (c === "<" ? "‹" : "›"))
+    .trim();
 
 async function saveMsg(
   deps: AppDeps,
@@ -1348,31 +1368,36 @@ async function saveMsg(
   touch?: { unreadZero?: boolean },
 ): Promise<MsgRow> {
   const now = deps.now();
-  const [row] = await deps.db
-    .insert(msgs)
-    .values({
-      id: newId("ems"),
-      workspaceId: c.workspaceId,
-      conversationId: c.id,
-      bridgeId: c.bridgeId,
-      destinationEpoch: c.destinationEpoch,
-      createdAt: now,
-      updatedAt: now,
-      ...fields,
-    })
-    .returning();
-  if (!row) throw new Error("Failed to insert Desk message");
-  if (touch) {
-    await deps.db
-      .update(convs)
-      .set({
-        lastMessageAt: now,
-        lastMessagePreview: row.body.slice(0, 160),
-        ...(touch.unreadZero ? { unreadCount: 0 } : {}),
+  const row = await deps.db.transaction(async (tx) => {
+    const [inserted] = await tx
+      .insert(msgs)
+      .values({
+        id: newId("ems"),
+        workspaceId: c.workspaceId,
+        conversationId: c.id,
+        bridgeId: c.bridgeId,
+        destinationEpoch: c.destinationEpoch,
+        createdAt: now,
         updatedAt: now,
+        ...fields,
       })
-      .where(eq(convs.id, c.id));
-  }
+      .returning();
+    if (!inserted) throw new Error("Failed to insert Desk message");
+    if (touch) {
+      const [touched] = await tx
+        .update(convs)
+        .set({
+          lastMessageAt: now,
+          lastMessagePreview: inserted.body.slice(0, 160),
+          ...(touch.unreadZero ? { unreadCount: 0 } : {}),
+          updatedAt: now,
+        })
+        .where(byConv(c.workspaceId, c.id))
+        .returning({ id: convs.id });
+      if (!touched) throw notFound("Conversation not found");
+    }
+    return inserted;
+  });
   emit(deps, c.workspaceId, "desk.message_created", {
     conversationId: c.id,
     messageId: row.id,
@@ -1398,21 +1423,31 @@ async function runDeskAgent(
       .select()
       .from(msgs)
       .where(cond)
-      .orderBy(desc(msgs.createdAt))
+      .orderBy(desc(msgs.createdAt), desc(msgs.id))
       .limit(mode.kind === "auto" ? 30 : 40)
   ).reverse();
-  const cust = hist
+  const handle = safeMeta(conv.contactHandle);
+  const contactName = conv.contactName ? safeMeta(conv.contactName) : "";
+  const subject = conv.subject ? safeMeta(conv.subject) : "";
+  const headerLines = [
+    contactName ? `Contact: ${contactName} (${handle})` : handle ? `Contact: ${handle}` : "",
+    subject ? `Subject: ${subject}` : "",
+  ].filter(Boolean);
+  const msgLines = hist
     .filter((m) => m.direction !== "internal_note")
-    .map(
-      (m) =>
-        `${m.untrustedMetaJson?.notice ? `${m.untrustedMetaJson.notice}\n` : ""}${m.direction === "inbound" ? `Customer (${m.senderName || conv.contactHandle})` : `Support (${m.senderName || "Agent"})`}: ${fenceTag(m.body)}`,
-    )
-    .join("\n");
+    .map((m) => {
+      const label =
+        m.direction === "inbound"
+          ? `Customer (${safeMeta(m.senderName || conv.contactName || "") || handle})`
+          : `Support (${safeMeta(m.senderName || "Agent") || "Agent"})`;
+      return `${m.untrustedMetaJson?.notice ? `${m.untrustedMetaJson.notice}\n` : ""}${label}: ${safeTag(m.body)}`;
+    });
+  const cust = [...headerLines, ...msgLines].join("\n");
   const notes =
     mode.kind === "draft"
       ? hist
           .filter((m) => m.direction === "internal_note")
-          .map((m) => `Staff (${m.senderName || "Team"}): ${fenceTag(m.body)}`)
+          .map((m) => `Staff (${safeMeta(m.senderName || "Team") || "Team"}): ${safeTag(m.body)}`)
           .join("\n")
       : "";
   const sys = [
@@ -1436,7 +1471,7 @@ async function runDeskAgent(
     initiatedBy: mode.kind === "draft" ? mode.userId : null,
     system: sys,
     prompt,
-    what: `desk ${mode.kind === "auto" ? "auto-reply" : "draft"} (${conv.contactHandle})`,
+    what: `desk ${mode.kind === "auto" ? "auto-reply" : "draft"} (${handle})`,
     maxTokens: mode.kind === "auto" ? 1000 : 1200,
     source: "chat",
   });
@@ -1550,8 +1585,8 @@ export async function receiveDeskWebhook(
     for (const ev of parsed.events) {
       const externalKey = convKeyOf(ev);
       const norm = normSender(ev.senderId) || ev.senderId;
-      const sigs = injectionSignals(ev.senderName, ev.text);
-      const notice = injectionNotice("external channel", ev.senderName, ev.text);
+      const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text);
+      const notice = injectionNotice("external channel", ev.senderName, ev.senderId, ev.text);
       const meta: T.DeskUntrustedMeta = {
         source: `external:${bridge.provider}:${bridge.id}:${norm}`,
         ...(sigs.length ? { injectionSignals: sigs } : {}),
@@ -1767,16 +1802,33 @@ export async function listDeskMessages(
   deps: AppDeps,
   wsId: string,
   cid: string,
-  limit = 100,
-): Promise<T.DeskMessage[]> {
+  q: T.DeskMessagesQuery = {},
+): Promise<T.DeskMessagePage> {
   await deskConversationById(deps.db, wsId, cid);
+  const limit = Math.min(Math.max(Math.trunc(q.limit ?? 100), 1), 200);
+  const where = [eq(msgs.workspaceId, wsId), eq(msgs.conversationId, cid)];
+  if (q.before) {
+    const [cursor] = await deps.db
+      .select({ id: msgs.id })
+      .from(msgs)
+      .where(and(eq(msgs.id, q.before), eq(msgs.workspaceId, wsId), eq(msgs.conversationId, cid)));
+    if (!cursor) throw badRequest("Unknown cursor", { field: "before" });
+    where.push(
+      sql`(${msgs.createdAt}, ${msgs.id}) < (select created_at, id from external_messages where id = ${cursor.id})`,
+    );
+  }
   const rows = await deps.db
     .select()
     .from(msgs)
-    .where(and(eq(msgs.workspaceId, wsId), eq(msgs.conversationId, cid)))
-    .orderBy(asc(msgs.createdAt), asc(msgs.id))
-    .limit(Math.min(Math.max(limit, 1), 200));
-  return rows.map(toDeskMessage);
+    .where(and(...where))
+    .orderBy(desc(msgs.createdAt), desc(msgs.id))
+    .limit(limit + 1);
+  const hasMore = rows.length > limit;
+  const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
+  return {
+    messages: page.map(toDeskMessage),
+    nextBefore: hasMore ? (page[0]?.id ?? null) : null,
+  };
 }
 
 async function writableBridge(deps: AppDeps, wsId: string, conv: ConvRow) {
@@ -1854,6 +1906,7 @@ export async function retryDeskMessage(
     .update(msgs)
     .set({
       deliveryStatus: "pending",
+      deliveryAttempts: 0,
       deliveryError: null,
       deliveryClaimedAt: null,
       deliveryPayloadJson: payload,
@@ -1862,6 +1915,10 @@ export async function retryDeskMessage(
     .where(and(eq(msgs.id, existing.id), eq(msgs.deliveryStatus, "failed")))
     .returning();
   if (!reset) throw new HttpError(409, "desk.retry_not_allowed", "Message is no longer failed");
+  emit(deps, me.workspaceId, "desk.conversation_updated", {
+    conversationId: conv.id,
+    bridgeId: bridge.id,
+  });
   await dispatchOutbound(deps, reset.id, opts);
   return toDeskMessage(reset);
 }

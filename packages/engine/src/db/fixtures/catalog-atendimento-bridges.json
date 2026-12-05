@@ -1,5 +1,4 @@
 {
-  "extensions": [],
   "tables": ["external_bridges", "external_conversations", "external_messages"],
   "columns": [
     {
@@ -548,9 +547,9 @@
     },
     {
       "table": "external_bridges",
-      "name": "external_bridges_mail_connection_id_mail_connections_id_fk",
+      "name": "external_bridges_mail_conn_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (mail_connection_id) REFERENCES mail_connections(id) ON DELETE SET NULL"
+      "definition": "FOREIGN KEY (workspace_id, mail_connection_id) REFERENCES mail_connections(workspace_id, id) ON DELETE SET NULL (mail_connection_id)"
     },
     {
       "table": "external_bridges",
@@ -728,6 +727,12 @@
     },
     {
       "table": "external_conversations",
+      "name": "external_conversations_tenant_bridge_epoch_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id, bridge_id, destination_epoch)"
+    },
+    {
+      "table": "external_conversations",
       "name": "external_conversations_unread_count_not_null",
       "type": "n",
       "definition": "NOT NULL unread_count"
@@ -790,7 +795,7 @@
       "table": "external_messages",
       "name": "external_messages_conversation_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, conversation_id) REFERENCES external_conversations(workspace_id, id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE"
     },
     {
       "table": "external_messages",
@@ -881,6 +886,12 @@
       "name": "external_messages_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "mail_connections",
+      "name": "mail_connections_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
     }
   ],
   "indexes": [
@@ -916,6 +927,11 @@
     },
     {
       "table": "external_conversations",
+      "name": "external_conversations_tenant_bridge_epoch_uq",
+      "definition": "CREATE UNIQUE INDEX external_conversations_tenant_bridge_epoch_uq ON public.external_conversations USING btree (workspace_id, id, bridge_id, destination_epoch)"
+    },
+    {
+      "table": "external_conversations",
       "name": "external_conversations_workspace_id_id_uq",
       "definition": "CREATE UNIQUE INDEX external_conversations_workspace_id_id_uq ON public.external_conversations USING btree (workspace_id, id)"
     },
@@ -943,9 +959,11 @@
       "table": "external_messages",
       "name": "external_messages_pkey",
       "definition": "CREATE UNIQUE INDEX external_messages_pkey ON public.external_messages USING btree (id)"
+    },
+    {
+      "table": "mail_connections",
+      "name": "mail_connections_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX mail_connections_workspace_id_id_uq ON public.mail_connections USING btree (workspace_id, id)"
     }
-  ],
-  "sequences": [],
-  "triggers": [],
-  "functions": []
+  ]
 }

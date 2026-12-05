@@ -262,6 +262,8 @@ export type {
   DeskDraftResult,
   DeskMessage,
   DeskMessageDirection,
+  DeskMessagePage,
+  DeskMessagesQuery,
   DeskPlatform,
   DeskProvider,
   DeskSenderType,
