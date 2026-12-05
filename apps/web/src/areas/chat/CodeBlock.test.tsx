@@ -205,7 +205,11 @@ describe("CodeBlock", () => {
 
   test("all Shiki and diff tokens in chat.css avoid --vr-decision and pass WCAG >= 4.5:1 across all themes and accents", () => {
     const chatCss = readFileSync(join(import.meta.dir, "../../styles/chat.css"), "utf8");
-    const codeSection = chatCss.slice(chatCss.indexOf(".chat-code {"));
+    const start = chatCss.indexOf(".chat-code {");
+    const end = chatCss.indexOf("/* GFM pipe tables", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const codeSection = chatCss.slice(start, end);
     expect(codeSection).not.toContain("--vr-decision");
 
     const shikiVars = new Map(

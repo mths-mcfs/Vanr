@@ -41,6 +41,7 @@ import { ThreadPanel } from "./Thread.tsx";
 
 const ThreadAddress = z.object({ thread: z.string().min(1).max(64).optional() });
 const NO_THREAD: z.infer<typeof ThreadAddress> = {};
+const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
 
 /** A message to bring on screen; `at` changes on every request, even for the same message. */
 type Focus = { id: string; at: number };
@@ -185,6 +186,15 @@ function History({
   const lastServer = [...messages].reverse().find((message) => message.local === undefined);
   useMarkRead(workspaceId, channelId, member, lastServer?.id);
   const answers = new Set(messages.map((message) => message.id));
+  const shownApprovalIds = new Set(
+    messages.flatMap((message) =>
+      message.deletedAt == null &&
+      message.meta.retracted === undefined &&
+      message.meta.approvalId !== undefined
+        ? [message.meta.approvalId]
+        : [],
+    ),
+  );
   const { lost } = history;
   useEffect(() => {
     if (lost) onLost();
@@ -224,12 +234,25 @@ function History({
   if (history.latest.isPending) return <ScreenLoading />;
   if (history.latest.isError)
     return (
-      <ScreenError
-        title={t("history.failed")}
-        error={history.latest.error}
-        onRetry={() => void history.latest.refetch()}
-        namespace="chat"
-      />
+      <div className="chat__body" ref={root}>
+        <div className="chat__scroll">
+          <div className="chat__column">
+            <ScreenError
+              title={t("history.failed")}
+              error={history.latest.error}
+              onRetry={() => void history.latest.refetch()}
+              namespace="chat"
+            />
+            <LiveRuns
+              runs={live}
+              now={now}
+              onCheck={() => void active.refetch()}
+              scope={root}
+              shownApprovalIds={EMPTY_APPROVAL_IDS}
+            />
+          </div>
+        </div>
+      </div>
     );
 
   return (
@@ -276,7 +299,13 @@ function History({
               )}
             />
           )}
-          <LiveRuns runs={live} now={now} onCheck={() => void active.refetch()} scope={root} />
+          <LiveRuns
+            runs={live}
+            now={now}
+            onCheck={() => void active.refetch()}
+            scope={root}
+            shownApprovalIds={shownApprovalIds}
+          />
           <Drafts threadId={null} />
         </div>
       </div>

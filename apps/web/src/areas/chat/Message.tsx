@@ -308,29 +308,38 @@ function EditBox({ message, onClose }: { message: Message; onClose: () => void }
   );
 }
 
-function ChatApproval({ approvalId }: { approvalId: string }) {
+export function ChatApproval({ approvalId }: { approvalId: string }) {
   const t = useMessages("chat");
   const common = useMessages("common");
   const { workspaceId, me, directory, readableChannels } = useConversation();
   const approval = useApiQuery("getApproval", { workspaceId, approvalId });
-  if (approval.isPending) return <Skeleton shape="block" />;
+  if (approval.isPending)
+    return (
+      <div className="chat-decision" data-state="loading">
+        <Skeleton shape="block" />
+      </div>
+    );
   if (approval.isError)
     return (
-      <p className="chat-note chat-note--danger">
-        {t("card.approvalFailed")}{" "}
-        <button type="button" className="app-link-button" onClick={() => void approval.refetch()}>
-          {common("action.retry")}
-        </button>
-      </p>
+      <div className="chat-decision" data-state="error">
+        <p className="chat-note chat-note--danger">
+          {t("card.approvalFailed")}{" "}
+          <button type="button" className="app-link-button" onClick={() => void approval.refetch()}>
+            {common("action.retry")}
+          </button>
+        </p>
+      </div>
     );
   return (
-    <ApprovalCard
-      workspaceId={workspaceId}
-      approval={approval.data}
-      me={me}
-      directory={directory}
-      readableChannels={readableChannels}
-    />
+    <div className="chat-decision" data-status={approval.data.status}>
+      <ApprovalCard
+        workspaceId={workspaceId}
+        approval={approval.data}
+        me={me}
+        directory={directory}
+        readableChannels={readableChannels}
+      />
+    </div>
   );
 }
 

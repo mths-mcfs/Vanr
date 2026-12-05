@@ -3,17 +3,20 @@
 // the run panel shows everything. The answer streams under its row. Whoever may stop a run gets a stop
 // button (and two quick Escapes stop the latest one they may stop); a run that went quiet offers to check
 // on it.
+import { useApiQuery } from "@vanr/client/react";
 import { plainTerminal } from "@vanr/engine/terminal";
 import { AgentSigil, Icon, StatusBadge } from "@vanr/ui";
 import { ChevronRight } from "lucide-react";
-import { type RefObject, useEffect, useId, useRef, useState } from "react";
+import { type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { elapsed, runBadge, StopRun, useStopRun } from "../../frame/RunControls.tsx";
 import { RunPlan, RunStepsView } from "../../frame/RunStepsView.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { useConversation } from "./context.tsx";
 import { isQuiet, type LiveRun, type LiveStep } from "./live.ts";
+import { ChatApproval } from "./Message.tsx";
 import { RunDetails } from "./Steps.tsx";
+import { ToolOutputCards } from "./ToolCards.tsx";
 
 /** The preview is the end of the run: this many steps, and this many lines of a command's output. */
 const PREVIEW_STEPS = 5;
@@ -66,18 +69,76 @@ function Preview({ run, id, name }: { run: LiveRun; id: string; name: string }) 
   );
 }
 
+/** Inline approval cards for a live run currently paused for approval (deduped against message cards). */
+function LiveRunApprovals({
+  runId,
+  shownApprovalIds,
+}: {
+  runId: string;
+  shownApprovalIds: ReadonlySet<string> | undefined;
+}) {
+  const t = useMessages("chat");
+  const common = useMessages("common");
+  const { workspaceId } = useConversation();
+  const pending = useApiQuery("listApprovals", { workspaceId, query: { status: "pending" } });
+  const [seenIds, setSeenIds] = useState<string[]>([]);
+  const matchedIds = useMemo(
+    () =>
+      (pending.data ?? [])
+        .filter((approval) => approval.runId === runId && shownApprovalIds?.has(approval.id) !== true)
+        .map((approval) => approval.id),
+    [pending.data, runId, shownApprovalIds],
+  );
+
+  useEffect(() => {
+    if (matchedIds.length === 0) return;
+    setSeenIds((current) => {
+      const missing = matchedIds.filter((id) => !current.includes(id));
+      return missing.length === 0 ? current : [...current, ...missing];
+    });
+  }, [matchedIds]);
+
+  const ids = useMemo(() => {
+    const combined = [...new Set([...seenIds, ...matchedIds])];
+    return shownApprovalIds === undefined ? combined : combined.filter((id) => !shownApprovalIds.has(id));
+  }, [seenIds, matchedIds, shownApprovalIds]);
+
+  if (ids.length === 0) {
+    if (!pending.isError) return null;
+    return (
+      <section className="chat-live__approvals" aria-label={t("run.approval")}>
+        <p className="chat-note chat-note--danger">
+          {t("card.approvalFailed")}{" "}
+          <button type="button" className="app-link-button" onClick={() => void pending.refetch()}>
+            {common("action.retry")}
+          </button>
+        </p>
+      </section>
+    );
+  }
+  return (
+    <section className="chat-live__approvals" aria-label={t("run.approval")}>
+      {ids.map((approvalId) => (
+        <ChatApproval key={approvalId} approvalId={approvalId} />
+      ))}
+    </section>
+  );
+}
+
 function LiveRunView({
   run,
   now,
   onCheck,
   stop,
   stopping,
+  shownApprovalIds,
 }: {
   run: LiveRun;
   now: number;
   onCheck: () => void;
   stop: (runId: string) => void;
   stopping: boolean;
+  shownApprovalIds: ReadonlySet<string> | undefined;
 }) {
   const t = useMessages("chat");
   const { directory, mayStop } = useConversation();
@@ -86,6 +147,7 @@ function LiveRunView({
   const name = directory.agentName(run.agentId);
   const time = elapsed(now - run.startedAt);
   const ended = run.endedAt !== null;
+  const waitingApproval = !ended && run.status === "paused_for_approval";
   const step = currentStep(run.steps);
   return (
     <section
@@ -93,6 +155,7 @@ function LiveRunView({
       aria-label={t("run.label", { agent: name })}
       data-ended={ended || undefined}
       data-open={open || undefined}
+      data-waiting={waitingApproval || undefined}
     >
       <header className="chat-live__head">
         <button
@@ -128,6 +191,8 @@ function LiveRunView({
         )}
       </header>
       {open && <Preview run={run} id={preview} name={name} />}
+      {waitingApproval && <LiveRunApprovals runId={run.runId} shownApprovalIds={shownApprovalIds} />}
+      <ToolOutputCards steps={run.steps} />
       {run.consulting !== null && !ended && (
         <p className="chat-note" role="status">
           {t("run.asking", { agent: directory.agentName(run.consulting) })}
@@ -187,6 +252,7 @@ export function LiveRuns({
   onCheck,
   scope,
   thread = null,
+  shownApprovalIds,
 }: {
   runs: readonly LiveRun[];
   now: number;
@@ -195,6 +261,8 @@ export function LiveRuns({
   scope: RefObject<HTMLElement | null>;
   /** The thread shown, or null for the conversation itself. */
   thread?: string | null;
+  /** Approvals already rendered by messages in this view, so live runs don't duplicate them. */
+  shownApprovalIds?: ReadonlySet<string>;
 }) {
   const t = useMessages("chat");
   const { workspaceId, directory, mayStop } = useConversation();
@@ -221,6 +289,7 @@ export function LiveRuns({
               onCheck={onCheck}
               stop={stop}
               stopping={stopping}
+              shownApprovalIds={shownApprovalIds}
             />
           ))}
         </div>
