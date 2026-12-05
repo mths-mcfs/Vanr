@@ -935,4 +935,146 @@ describe("AtWork system tray controller", () => {
       server.stop(true);
     }
   });
+
+  test("coalesces resync/realtime triggers arriving during an in-flight poll into one follow-up refresh and cancels follow-up on auth loss", async () => {
+    const cookieHeader = `vanr.session_token=${["coalesce", "resync", "tok", "1"].join("_")}`;
+    let activeRunsRequests = 0;
+    let holdNextEmptyPoll = false;
+    const held: { release: (() => void) | null; started: boolean } = { release: null, started: false };
+    const releaseHeld = () => {
+      held.release?.();
+    };
+    let runsNow: { agentId: string; runId: string; status: string; channelId: string }[] = [];
+    const activeSockets: Bun.ServerWebSocket<undefined>[] = [];
+
+    const server = Bun.serve<undefined>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (req.headers.get("cookie") !== cookieHeader) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (url.pathname === "/api/v1/realtime") {
+          if (srv.upgrade(req)) return undefined;
+          return new Response("upgrade required", { status: 426 });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_coal/channels") {
+          return Response.json({ channels: [{ id: "ch_1", name: "general", visibility: "public" }] });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_coal/agents") {
+          return Response.json({
+            agents: [{ id: "a1", name: "Ada", handle: "ada", archivedAt: null }],
+          });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_coal/active-runs") {
+          activeRunsRequests++;
+          if (holdNextEmptyPoll) {
+            holdNextEmptyPoll = false;
+            held.started = true;
+            return new Promise<Response>((resolve) => {
+              held.release = () => resolve(Response.json({ runs: [] }));
+            });
+          }
+          return Response.json({ runs: runsNow });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        open(ws) {
+          activeSockets.push(ws);
+          ws.send(JSON.stringify({ type: "ready", workspaceId: "ws_coal", userId: "usr_1" }));
+        },
+        message(ws, raw) {
+          const frame = JSON.parse(String(raw)) as { type?: string; channelId?: string };
+          if (frame.type === "subscribe" && frame.channelId) {
+            ws.send(
+              JSON.stringify({ type: "subscribed", channelId: frame.channelId, epoch: "gen_1", seq: 0 }),
+            );
+          }
+        },
+      },
+    });
+    servers.push(server);
+
+    const runtime = createHeadlessDesktopRuntime();
+    const tray = runtime.createTray({ title: "Vanr" });
+    const client = new HttpAtWorkClient({
+      serverUrl: `http://127.0.0.1:${server.port}`,
+      workspaceId: "ws_coal",
+      getAuthHeaders: () => ({ cookie: cookieHeader }),
+      realtimeWebSocket: true,
+    });
+    const controller = new AtWorkTrayController({
+      tray,
+      client,
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller);
+
+    controller.start();
+    await waitFor(() => controller.getSnapshot().status === "ok" && activeSockets.length === 1, 3_000);
+    expect(tray.title).toBe("Vanr");
+    const baselineRequests = activeRunsRequests;
+
+    // Hold an empty active-runs HTTP 200 in flight while a burst of 3 `resync: true` frames arrives.
+    holdNextEmptyPoll = true;
+    const inflight = controller.refreshNow();
+    await waitFor(() => held.started, 2_000);
+    expect(activeRunsRequests).toBe(baselineRequests + 1);
+
+    runsNow = [{ agentId: "a1", runId: "r_after_resync", status: "running", channelId: "ch_1" }];
+    for (let i = 0; i < 3; i++) {
+      activeSockets[0]?.send(
+        JSON.stringify({
+          type: "subscribed",
+          channelId: `ch_resync_${i}`,
+          epoch: "gen_1",
+          seq: 10 + i,
+          resync: true,
+          reason: "evicted",
+        }),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Release the stale empty 200 -> EXACTLY ONE coalesced follow-up refresh runs and updates tray to Vanr (1)!
+    releaseHeld();
+    await inflight;
+    await waitFor(() => tray.title === "Vanr (1)", 2_000);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(activeRunsRequests).toBe(baselineRequests + 2);
+
+    // If 4401 arrives during a held poll with a queued resync follow-up, ZERO follow-up request runs.
+    const beforeAuthLoss = activeRunsRequests;
+    held.started = false;
+    held.release = null;
+    holdNextEmptyPoll = true;
+    const secondPoll = controller.refreshNow();
+    await waitFor(() => held.started, 2_000);
+    expect(activeRunsRequests).toBe(beforeAuthLoss + 1);
+
+    activeSockets[0]?.send(
+      JSON.stringify({
+        type: "subscribed",
+        channelId: "ch_resync_auth",
+        epoch: "gen_1",
+        seq: 99,
+        resync: true,
+        reason: "evicted",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    activeSockets[0]?.close(4401, "session ended");
+    await waitFor(() => controller.getSnapshot().status === "auth_required", 2_000);
+
+    releaseHeld();
+    await secondPoll;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(activeRunsRequests).toBe(beforeAuthLoss + 1);
+    expect(controller.getSnapshot().status).toBe("auth_required");
+    expect(controller.getSnapshot().activeAgents).toEqual([]);
+    expect(tray.title).toBe("Vanr");
+  });
 });

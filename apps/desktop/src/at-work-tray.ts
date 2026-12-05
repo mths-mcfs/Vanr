@@ -1178,6 +1178,7 @@ export class AtWorkTrayController {
   private pollAbort: AbortController | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight: Promise<void> | null = null;
+  private pendingFollowUpRefresh = false;
   private realtimeRunning = false;
   private hydrated = false;
   private previousActiveById = new Map<string, AtWorkAgent>();
@@ -1301,6 +1302,7 @@ export class AtWorkTrayController {
   }
 
   private abortInFlightPoll(reason: string): void {
+    this.pendingFollowUpRefresh = false;
     if (this.pollAbort) {
       this.pollAbort.abort(new Error(reason));
       this.pollAbort = null;
@@ -1425,23 +1427,45 @@ export class AtWorkTrayController {
 
   private async runSinglePoll(gen: number, epoch: number, parentSignal: AbortSignal): Promise<void> {
     if (this.pollInFlight) {
+      if (gen === this.generation && epoch === this.sessionEpoch && !parentSignal.aborted) {
+        this.pendingFollowUpRefresh = true;
+      }
       await this.pollInFlight;
       return;
     }
-    const pollController = new AbortController();
-    const onParentAbort = () => pollController.abort(parentSignal.reason);
-    if (parentSignal.aborted) {
-      pollController.abort(parentSignal.reason);
-    } else {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
-    }
-    this.pollAbort = pollController;
 
-    const run = this.executePoll(gen, epoch, pollController.signal).finally(() => {
-      parentSignal.removeEventListener("abort", onParentAbort);
-      if (this.pollAbort === pollController) {
-        this.pollAbort = null;
+    const run = (async () => {
+      while (gen === this.generation && epoch === this.sessionEpoch && !parentSignal.aborted) {
+        this.pendingFollowUpRefresh = false;
+        const pollController = new AbortController();
+        const onParentAbort = () => pollController.abort(parentSignal.reason);
+        if (parentSignal.aborted) {
+          pollController.abort(parentSignal.reason);
+        } else {
+          parentSignal.addEventListener("abort", onParentAbort, { once: true });
+        }
+        this.pollAbort = pollController;
+
+        try {
+          await this.executePoll(gen, epoch, pollController.signal);
+        } finally {
+          parentSignal.removeEventListener("abort", onParentAbort);
+          if (this.pollAbort === pollController) {
+            this.pollAbort = null;
+          }
+        }
+
+        if (
+          !this.pendingFollowUpRefresh ||
+          gen !== this.generation ||
+          epoch !== this.sessionEpoch ||
+          this.snapshot.status === "auth_required" ||
+          parentSignal.aborted
+        ) {
+          break;
+        }
       }
+    })().finally(() => {
       if (this.pollInFlight === run) {
         this.pollInFlight = null;
       }
