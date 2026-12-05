@@ -6,6 +6,7 @@
 // bounded response streaming, redirect blocking, SSRF guard, and per-bridge rate limiting.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
+import { type AddressInfo, createServer } from "node:net";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
@@ -1750,7 +1751,8 @@ describe("external channels bridge", () => {
       expect(newUazInstBody.threadId).not.toBe(dmBody.threadId);
       await server.deps.runtime.settle();
 
-      // 5) Switching an existing Chatwoot `accountId` ALSO requires new apiToken + new webhookSecret and bumps epoch!
+      // 5) Switching an existing Chatwoot `accountId` ALSO requires a DIFFERENT apiToken + new webhookSecret and bumps epoch!
+      const cwAcctApi1 = ["cw", "acct", "api", "v1"].join("-");
       const cwAcctSecret1 = ["cw", "acct", "wh", "v1", "0000"].join("-");
       const cwAcctSecret2 = ["cw", "acct", "wh", "v2", "0000"].join("-");
       const cwAcctBridge = await call(t.admin, "POST", `${t.w}/external-channels`, {
@@ -1759,7 +1761,7 @@ describe("external channels bridge", () => {
         channelId: t.general,
         agentId: t.agent.id,
         baseUrl: "https://cw-acct.example",
-        apiToken: ["cw", "acct", "api", "v1"].join("-"),
+        apiToken: cwAcctApi1,
         accountId: "42",
         webhookSecret: cwAcctSecret1,
       });
@@ -1768,6 +1770,13 @@ describe("external channels bridge", () => {
       expect(
         (await call(t.admin, "PATCH", `${t.w}/external-channels/${cwAcctId}`, { accountId: "99" })).status,
       ).toBe(400);
+      // Reusing the SAME apiToken while switching accountId (even with a new webhookSecret) MUST fail with 400!
+      const sameTokenAccountSwitch = await call(t.admin, "PATCH", `${t.w}/external-channels/${cwAcctId}`, {
+        accountId: "99",
+        apiToken: cwAcctApi1,
+        webhookSecret: cwAcctSecret2,
+      });
+      expect(sameTokenAccountSwitch.status).toBe(400);
       const cwAcctSwitched = await call(t.admin, "PATCH", `${t.w}/external-channels/${cwAcctId}`, {
         accountId: "99",
         apiToken: ["cw", "acct", "api", "v2"].join("-"),
@@ -2729,6 +2738,109 @@ describe("external channels bridge", () => {
         expect(reconciled?.outboundClaimedAt).toBeNull();
       } finally {
         await isoServer.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "classifies live HTTP 429 strictly from status headers even if the error body drops mid-stream and retries to sent",
+    async () => {
+      configureExternalChannelLimitsForTest({ outboundRetryDelayMs: 15 });
+
+      let postAttempts = 0;
+      const tcpServer = createServer((socket) => {
+        let reqBuf = "";
+        let responded = false;
+        socket.on("data", (chunk) => {
+          if (responded) return;
+          reqBuf += chunk.toString("utf8");
+          const headerEnd = reqBuf.indexOf("\r\n\r\n");
+          if (headerEnd === -1) return;
+          const headersPart = reqBuf.slice(0, headerEnd);
+          const clMatch = /^content-length:\s*(\d+)/im.exec(headersPart);
+          const contentLength = clMatch ? Number(clMatch[1]) : 0;
+          const bodyBytes = Buffer.byteLength(reqBuf.slice(headerEnd + 4), "utf8");
+          if (bodyBytes < contentLength) return;
+
+          responded = true;
+          postAttempts++;
+          if (postAttempts === 1) {
+            // Send 429 headers + partial chunked body, then abruptly reset the TCP socket mid-body
+            // so `readCappedResponseText` encounters a real mid-body transport failure.
+            socket.write(
+              "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npartial\r\n",
+              () => {
+                setTimeout(() => {
+                  socket.resetAndDestroy();
+                }, 10);
+              },
+            );
+            return;
+          }
+          const okBody = '{"ok":true}';
+          socket.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${okBody.length}\r\nConnection: close\r\n\r\n${okBody}`,
+          );
+        });
+      });
+
+      await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", () => resolve()));
+      const port = (tcpServer.address() as AddressInfo).port;
+
+      const dropServer = await startTestServer({
+        env: {
+          ALLOW_PRIVATE_NETWORKS: "true",
+          ALLOW_PLAINTEXT_INTEGRATIONS: "true",
+        },
+        fetchExternal: fetch,
+      });
+
+      try {
+        const owner = await signedIn(dropServer, "DropOwner", "drop-429@external-channels.test");
+        const { workspaceId, general } = await seedWorkspace(dropServer, owner);
+        const agent = await seedAgent(dropServer, workspaceId, owner, "dropbot", [general]);
+        const w = ws(workspaceId);
+
+        const created = await call(owner, "POST", `${w}/external-channels`, {
+          provider: "uazapi",
+          label: "Live 429 Body Drop",
+          channelId: general,
+          agentId: agent.id,
+          baseUrl: `http://127.0.0.1:${port}`,
+          apiToken: ["uaz", "drop", "429", "tok"].join("-"),
+          allowlist: ["+5511999998811"],
+          autoReplyEnabled: true,
+        });
+        expect(created.status).toBe(201);
+        const bid: string = created.body.bridge.id;
+        const hookUrl = `${dropServer.url}/api/v1/hooks/external-channels/${bid}/${encodeURIComponent(created.body.webhookSecret)}`;
+
+        const hookRes = await fetch(hookUrl, {
+          method: "POST",
+          body: JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "evt-429-body-drop",
+              sender: "5511999998811@s.whatsapp.net",
+              text: "Hello through flaky 429",
+              fromMe: false,
+            },
+          }),
+        });
+        expect(hookRes.status).toBe(202);
+        await dropServer.deps.runtime.settle();
+
+        expect(postAttempts).toBe(2);
+        const [ev] = await dropServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(eq(schema.externalChannelEvents.bridgeId, bid));
+        expect(ev?.outboundStatus).toBe("sent");
+        expect(ev?.outboundAttempts).toBe(2);
+      } finally {
+        await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+        await dropServer.stop();
       }
     },
     SERVER_TEST_MS,

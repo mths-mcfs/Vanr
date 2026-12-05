@@ -583,6 +583,18 @@ export async function readCappedResponseText(
   return Buffer.concat(chunks, size).toString("utf8");
 }
 
+/** Best-effort variant of `readCappedResponseText` for diagnostic error bodies after status headers arrive. */
+async function readBestEffortResponseText(
+  res: Response,
+  limit = MAX_PROVIDER_RESPONSE_BYTES,
+): Promise<string> {
+  try {
+    return await readCappedResponseText(res, limit);
+  } catch {
+    return "";
+  }
+}
+
 type FencedSendResult =
   | { kind: "response"; res: Response }
   | { kind: "revoked"; reason: string; deleted: boolean };
@@ -975,6 +987,12 @@ export async function updateExternalChannelBridge(
         throw badRequest("Changing the destination URL or instance requires providing a new API token", {
           field: "apiToken",
         });
+      }
+      if (timingSafeSecretHashMatch(nextApiToken, sha256Hex(currentSecrets.apiToken))) {
+        throw badRequest(
+          "Changing the destination URL, instance, or account requires providing a different API token",
+          { field: "apiToken" },
+        );
       }
       if (currentSecrets.clientToken && input.clientToken === undefined) {
         throw badRequest(
@@ -1672,7 +1690,9 @@ export async function sendExternalChannelReply(
       res.body?.cancel().catch(() => {});
       return { ok: true, status: res.status };
     }
-    const errText = await readCappedResponseText(res);
+    // Classify delivery strictly from the received HTTP status: a mid-body stream drop/close while reading
+    // diagnostic error text must NEVER fall into the post-launch catch and turn a confirmed 429/4xx into `ambiguous`.
+    const errText = await readBestEffortResponseText(res);
     // Only 429 proves the provider rate-limited before accepting the POST. 5xx responses (e.g. 500/502/503/504)
     // are uncertain post-dispatch outcomes because providers do not guarantee server-side POST deduplication:
     // mark them `ambiguous` instead of blindly sending a duplicate message.
