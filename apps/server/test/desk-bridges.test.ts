@@ -621,6 +621,69 @@ describe("Round 8 regression coverage", () => {
         sock.close();
       }
 
+      // R9 P3: Settlement after a concurrent bridge revocation must not emit desk.conversation_updated for deleted rows.
+      const { body: revCreated } = await t.mkBridge({
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "R9Revoke",
+        baseUrl: "https://uaz.example",
+        apiToken: synth("uaz", "r9", "tok", "01"),
+      });
+      const revBridgeId: string = revCreated.bridge.id;
+      const { conversationId: revCid } = (await (
+        await postHook(
+          revCreated.tokenizedWebhookUrl,
+          JSON.stringify({
+            message: {
+              messageid: "r9-in-1",
+              chatid: "5511944440000@s.whatsapp.net",
+              sender: "5511944440000",
+              text: "Hello before revoke",
+            },
+          }),
+        )
+      ).json()) as { conversationId: string };
+      await settle(server);
+      const revEvents: Record<string, unknown>[] = [];
+      const origToWs = server.deps.hub.toWorkspace.bind(server.deps.hub);
+      let revRelease: (() => void) | undefined;
+      try {
+        let revStarted!: () => void;
+        const onRevStart = new Promise<void>((r) => {
+          revStarted = r;
+        });
+        const revGate = new Promise<void>((r) => {
+          revRelease = r;
+        });
+        externalHandler = async () => {
+          revStarted();
+          await revGate;
+          return Response.json({ ok: true });
+        };
+        const revSend = await t.sendMsg(revCid, "outbound", "in-flight-during-revoke");
+        expect(revSend.status).toBe(201);
+        await onRevStart;
+        server.deps.hub.toWorkspace = ((wsId, ev) => {
+          if (wsId === t.workspaceId) revEvents.push(ev as Record<string, unknown>);
+          return origToWs(wsId, ev);
+        }) as typeof server.deps.hub.toWorkspace;
+        expect((await call(t.admin, "DELETE", `${t.w}/desk/bridges/${revBridgeId}`)).status).toBe(204);
+        revRelease?.();
+        await settle(server);
+        expect((await call(t.member, "GET", `${t.w}/desk/conversations/${revCid}/messages`)).status).toBe(
+          404,
+        );
+        expect(revEvents.some((e) => e.type === "desk.bridge_updated" && e.bridgeId === revBridgeId)).toBe(
+          true,
+        );
+        expect(
+          revEvents.some((e) => e.type === "desk.conversation_updated" && e.conversationId === revCid),
+        ).toBe(false);
+      } finally {
+        server.deps.hub.toWorkspace = origToWs;
+        revRelease?.();
+      }
+
       // P2 #5: Atomic transaction rolls back message insert if conversation preview update fails.
       externalCalls.length = 0;
       externalHandler = () => Response.json({ ok: true });

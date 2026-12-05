@@ -1174,7 +1174,7 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
       ) => {
         settled = true;
         if (deleted) return;
-        await deps.db
+        const [updated] = await deps.db
           .update(msgs)
           .set({
             deliveryStatus: status,
@@ -1183,7 +1183,9 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
             deliveryClaimedAt: null,
             updatedAt: deps.now(),
           })
-          .where(eq(msgs.id, claimed.id));
+          .where(eq(msgs.id, claimed.id))
+          .returning({ id: msgs.id });
+        if (!updated) return;
         emit(deps, claimed.workspaceId, "desk.conversation_updated", {
           conversationId: claimed.conversationId,
           bridgeId: claimed.bridgeId,
