@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,13 +14,27 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
-import type { ApprovalPolicyFrame, CodeModeResult, NetworkPolicyFrame } from "@vanr/engine/runner-protocol";
-import { Access } from "../access";
+import {
+  type ApprovalPolicyFrame,
+  type CodeModeResult,
+  codeModeResult,
+  MAX_CODE_MODE_LOGS,
+  type NetworkPolicyFrame,
+} from "@vanr/engine/runner-protocol";
+import { Access, inside } from "../access";
 import { codeModeOp, type OpContext } from "../ops";
 import { serialize } from "../outbound";
 import { type CommandSandbox, defaultPolicyContext, sandboxOff } from "../sandbox";
-import { SecretStore } from "../secrets";
-import { type CodeModeExtraOptions, childEnv, RunnerCodeSandbox } from "./index";
+import { maskBytesPrefix, SecretStore } from "../secrets";
+import {
+  type CodeModeExtraOptions,
+  childEnv,
+  compileGlob,
+  compileSafeRegex,
+  cutUtf8Bytes,
+  RunnerCodeHost,
+  RunnerCodeSandbox,
+} from "./index";
 
 const baseDir = mkdtempSync(join(tmpdir(), "runner-code-mode-"));
 afterAll(() => rmSync(baseDir, { recursive: true, force: true }));
@@ -470,7 +487,10 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
 
   test("StreamMasker masks secrets BEFORE entering QuickJS, BEFORE grep/edit/truncation, and over WS frames", async () => {
     const { ctx, root } = makeEnv({ useSecrets: true });
-    writeFileSync(join(root, "config.txt"), `token=${AGENT_MASK_FIXTURE}\nglobal=${GLOBAL_MASK_FIXTURE}\n`);
+    writeFileSync(
+      join(root, "config.txt"),
+      `token=${AGENT_MASK_FIXTURE}\nglobal=${GLOBAL_MASK_FIXTURE}\nplain=fixture-line\n`,
+    );
 
     const res = await runCm(
       ctx,
@@ -478,7 +498,13 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
       const f = await read("config.txt");
       const gAgent = await grep(${JSON.stringify(AGENT_MASK_FIXTURE.slice(0, 8))});
       const gGlobal = await grep(${JSON.stringify(GLOBAL_MASK_FIXTURE.slice(0, 8))});
-      const editOracle = await edit("config.txt", ${JSON.stringify(AGENT_MASK_FIXTURE)}, "x").catch((e) => e.name + ":" + e.code);
+      // Raw secret guess and totally bogus guess must yield the EXACT SAME no_match error (zero oracle).
+      const editSecretGuess = await edit("config.txt", ${JSON.stringify(AGENT_MASK_FIXTURE)}, "x").catch((e) => e.name + ":" + e.code);
+      const editWrongGuess = await edit("config.txt", "completely-nonexistent-value", "x").catch((e) => e.name + ":" + e.code);
+      // Editing text overlapping a masked secret span must be rejected with PermissionDenied:not_allowed.
+      const editMaskedSpan = await edit("config.txt", "[secret:API_KEY]", "x").catch((e) => e.name + ":" + e.code);
+      // Plain match ("fixture" also occurs inside raw secrets!) uses ONLY masked count (1, not 3) and keeps secrets intact.
+      const editPlain = await edit("config.txt", "fixture", "updated");
       const b = await bash("printf '%s|%s' \\"$API_KEY\\" \\"" + ${JSON.stringify(GLOBAL_MASK_FIXTURE)} + "\\"");
       const constructed = ["glbl", "mask", "fixture", "778899"].join("-");
       console.log("logged:", constructed);
@@ -487,7 +513,10 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
         readHasRaw: f.content.includes("554433") || f.content.includes("778899"),
         grepAgentCount: gAgent.matches.length,
         grepGlobalCount: gGlobal.matches.length,
-        editOracle,
+        editSecretGuess,
+        editWrongGuess,
+        editMaskedSpan,
+        editPlain,
         bashStdout: b.stdout,
         bashHasRaw: b.stdout.includes("554433") || b.stdout.includes("778899"),
         [constructed]: constructed,
@@ -506,7 +535,13 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
     expect(val.readContent).toContain("[secret:GLOBAL]");
     expect(val.grepAgentCount).toBe(0);
     expect(val.grepGlobalCount).toBe(0);
-    expect(val.editOracle).toBe("PermissionDenied:not_allowed");
+    expect(val.editSecretGuess).toBe("ToolError:no_match");
+    expect(val.editWrongGuess).toBe("ToolError:no_match");
+    expect(val.editMaskedSpan).toBe("PermissionDenied:not_allowed");
+    expect(val.editPlain).toMatchObject({ replacements: 1 });
+    expect(readFileSync(join(root, "config.txt"), "utf8")).toBe(
+      `token=${AGENT_MASK_FIXTURE}\nglobal=${GLOBAL_MASK_FIXTURE}\nplain=updated-line\n`,
+    );
     expect(val.bashHasRaw).toBe(false);
     expect(val.bashStdout).toBe("[secret:API_KEY]|[secret:GLOBAL]");
     expect(val["[secret:GLOBAL]"]).toBe("[secret:GLOBAL]");
@@ -768,5 +803,396 @@ describe("Runner Local Code Mode: VM attack suite, resource caps & PID reaping",
     );
     expect(hugeArgs.kind).toBe("ok");
     expect(JSON.parse(hugeArgs.result as string)).toContain("invalid-args");
+  });
+});
+
+describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)", () => {
+  test("Finding 1: undo() preserves intervening external edits, skips conflicted entries, and retains snapshots on I/O failure", async () => {
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "doc.txt"), "original\n");
+    writeFileSync(join(root, "untouched.txt"), "base\n");
+
+    const scratch = mkdtempSync(join(tmpdir(), "cm-undo-reg-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const sig = new AbortController().signal;
+
+      // Code Mode edits two files and creates a third.
+      expect(
+        (await host.dispatch("edit", { path: "doc.txt", oldText: "original", newText: "cm-edit" }, sig)).ok,
+      ).toBe(true);
+      expect(
+        (await host.dispatch("edit", { path: "untouched.txt", oldText: "base", newText: "cm-two" }, sig)).ok,
+      ).toBe(true);
+      expect((await host.dispatch("write", { path: "created.txt", content: "new-file" }, sig)).ok).toBe(true);
+
+      // External writer saves a newer edit to doc.txt BEFORE undo().
+      writeFileSync(join(root, "doc.txt"), "external-later-save\n");
+
+      const undoReply = await host.dispatch("undo", {}, sig);
+      expect(undoReply.ok).toBe(true);
+      const u = (undoReply as { ok: true; value: Record<string, unknown> }).value;
+      // created.txt and untouched.txt reverted cleanly; doc.txt was skipped and retained!
+      expect(u.revertedCount).toBe(2);
+      expect(u.skippedCount).toBe(1);
+      expect(u.remainingCount).toBe(1);
+      expect((u.skipped as { path: string; reason: string }[])[0]).toMatchObject({
+        path: "doc.txt",
+        reason: "modified_externally",
+      });
+      expect((u.rollbackBoundary as { journaledFileOpsReverted: boolean }).journaledFileOpsReverted).toBe(
+        false,
+      );
+      // External save MUST NOT be overwritten!
+      expect(readFileSync(join(root, "doc.txt"), "utf8")).toBe("external-later-save\n");
+      expect(readFileSync(join(root, "untouched.txt"), "utf8")).toBe("base\n");
+      expect(existsSync(join(root, "created.txt"))).toBe(false);
+      expect(host.mutationSummary().filesChanged).toEqual(["doc.txt"]);
+
+      // I/O error during undo retains the snapshot so a later retry still restores the file.
+      const lockedDir = join(root, "locked");
+      mkdirSync(lockedDir, { recursive: true });
+      writeFileSync(join(lockedDir, "f.txt"), "v0\n");
+      const host2 = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      expect(
+        (await host2.dispatch("edit", { path: "locked/f.txt", oldText: "v0", newText: "v1" }, sig)).ok,
+      ).toBe(true);
+      chmodSync(lockedDir, 0o500);
+      try {
+        const failedUndo = await host2.dispatch("undo", {}, sig);
+        expect(failedUndo.ok).toBe(true);
+        const fu = (failedUndo as { ok: true; value: Record<string, unknown> }).value;
+        expect(fu.revertedCount).toBe(0);
+        expect(fu.skippedCount).toBe(1);
+        expect(fu.remainingCount).toBe(1);
+        expect((fu.skipped as { reason: string }[])[0]?.reason).toBe("io_error");
+        expect(readFileSync(join(lockedDir, "f.txt"), "utf8")).toBe("v1\n");
+      } finally {
+        chmodSync(lockedDir, 0o700);
+      }
+      // Snapshot was NOT discarded: retrying undo() after permissions recover restores v0!
+      const retryUndo = await host2.dispatch("undo", {}, sig);
+      expect(retryUndo.ok).toBe(true);
+      expect(
+        (retryUndo as { ok: true; value: { revertedCount: number; remainingCount: number } }).value,
+      ).toMatchObject({
+        revertedCount: 1,
+        remainingCount: 0,
+      });
+      expect(readFileSync(join(lockedDir, "f.txt"), "utf8")).toBe("v0\n");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 3: bash fails closed when sandbox is off even with allow command rule; scratchDir is outside agentRoot and honors explicit ask rules", async () => {
+    const { ctx: offCtx } = makeEnv({ sandbox: sandboxOff() });
+    const refused = await runCm(
+      offCtx,
+      `return await bash("echo allowed-cmd").catch((e) => e.name + ":" + e.code);`,
+      {
+        policy: {
+          mode: "manual",
+          sandboxed: false,
+          rules: [{ kind: "command", prefix: "echo", action: "allow" }],
+        },
+      },
+    );
+    expect(refused.kind).toBe("ok");
+    expect(JSON.parse(refused.result as string)).toBe("PermissionDenied:sandbox_not_ready");
+    expect(refused.bashRan).toBe(false);
+
+    // scratchDir lives strictly outside agentRoot, and an explicit path `ask` rule blocks scratch writes too.
+    const { ctx, root } = makeEnv();
+    const res = await runCm(
+      ctx,
+      `
+      const w = await write(scratchDir + "/blocked.txt", "no").catch((e) => e.name + ":" + e.code);
+      return { scratchDir, w };
+      `,
+      {
+        policy: {
+          mode: "auto",
+          sandboxed: true,
+          rules: [{ kind: "path", prefix: tmpdir(), action: "ask" }],
+        },
+      },
+    );
+    expect(res.kind).toBe("ok");
+    const parsed = JSON.parse(res.result as string);
+    expect(inside(parsed.scratchDir, root)).toBe(false);
+    expect(parsed.w).toBe("PermissionDenied:approval_required");
+  });
+
+  test("Finding 4: rejects hard links, non-regular files (FIFO/dir), and symlinked parent components across file ops", async () => {
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "real.txt"), "hello\n");
+    linkSync(join(root, "real.txt"), join(root, "hardlink.txt"));
+    mkdirSync(join(root, "real-sub"), { recursive: true });
+    writeFileSync(join(root, "real-sub", "inner.txt"), "inner\n");
+    symlinkSync(join(root, "real-sub"), join(root, "link-sub"));
+    mkdirSync(join(root, "a-dir"), { recursive: true });
+
+    const fifoPath = join(root, "named.pipe");
+    const mkfifo = spawnSync("mkfifo", [fifoPath]);
+    const hasFifo = mkfifo.status === 0;
+
+    const res = await runCm(
+      ctx,
+      `
+      const tryOp = async (fn) => {
+        try { await fn(); return "ALLOWED"; }
+        catch (e) { return e.name + ":" + e.code; }
+      };
+      return {
+        readHardlink: await tryOp(() => read("hardlink.txt")),
+        writeHardlink: await tryOp(() => write("hardlink.txt", "x")),
+        editHardlink: await tryOp(() => edit("hardlink.txt", "hello", "bye")),
+        readLinkParent: await tryOp(() => read("link-sub/inner.txt")),
+        writeLinkParent: await tryOp(() => write("link-sub/new.txt", "x")),
+        editLinkParent: await tryOp(() => edit("link-sub/inner.txt", "inner", "x")),
+        globLinkParent: await tryOp(() => glob("*", { path: "link-sub" })),
+        readDir: await tryOp(() => read("a-dir")),
+        writeDir: await tryOp(() => write("a-dir", "x")),
+        editDir: await tryOp(() => edit("a-dir", "a", "b")),
+        readFifo: ${hasFifo} ? await tryOp(() => read("named.pipe")) : "skipped",
+        writeFifo: ${hasFifo} ? await tryOp(() => write("named.pipe", "x")) : "skipped",
+        editFifo: ${hasFifo} ? await tryOp(() => edit("named.pipe", "a", "b")) : "skipped",
+        grepFiles: (await grep("hello")).matches.map((m) => m.path),
+        globFiles: (await glob("**/*")).matches,
+      };
+      `,
+    );
+    expect(res.kind).toBe("ok");
+    const v = JSON.parse(res.result as string);
+    expect(v.readHardlink).toBe("PermissionDenied:not_allowed");
+    expect(v.writeHardlink).toBe("PermissionDenied:not_allowed");
+    expect(v.editHardlink).toBe("PermissionDenied:not_allowed");
+    expect(v.readLinkParent).toBe("PermissionDenied:not_allowed");
+    expect(v.writeLinkParent).toBe("PermissionDenied:not_allowed");
+    expect(v.editLinkParent).toBe("PermissionDenied:not_allowed");
+    expect(v.globLinkParent).toBe("PermissionDenied:not_allowed");
+    expect(v.readDir).toBe("ToolError:bad_request");
+    expect(v.writeDir).toBe("ToolError:bad_request");
+    expect(v.editDir).toBe("ToolError:bad_request");
+    if (hasFifo) {
+      expect(v.readFifo).toBe("ToolError:bad_request");
+      expect(v.writeFifo).toBe("ToolError:bad_request");
+      expect(v.editFifo).toBe("ToolError:bad_request");
+    }
+    expect(v.grepFiles).toEqual([]);
+    expect(v.globFiles).not.toContain("hardlink.txt");
+    expect(v.globFiles).not.toContain("named.pipe");
+    expect(v.globFiles).not.toContain("link-sub/inner.txt");
+  });
+
+  test("Finding 5: secret-bearing filenames cannot be probed via glob/grep, and truncated source reads never leak a secret prefix", async () => {
+    // Direct unit proof: maskBytesPrefix with sourceTruncated=true NEVER flushes a trailing partial secret prefix.
+    const partialCutBuf = Buffer.from(`${"a".repeat(56)}${GLOBAL_MASK_FIXTURE.slice(0, 8)}`, "utf8");
+    const nonEofMasked = maskBytesPrefix(partialCutBuf, [[GLOBAL_MASK_FIXTURE, "[secret:GLOBAL]"]], 64, true);
+    expect(nonEofMasked.truncated).toBe(true);
+    expect(nonEofMasked.bytes.toString("utf8")).toBe("a".repeat(56));
+    expect(nonEofMasked.bytes.toString("utf8")).not.toContain("glbl");
+
+    const { ctx, root } = makeEnv({ useSecrets: true });
+    writeFileSync(join(root, `dump-${GLOBAL_MASK_FIXTURE}.txt`), "needle-content\n");
+    // Secret starts at byte 56, straddling a 64-byte source read cutoff.
+    writeFileSync(join(root, "straddle.txt"), `${"a".repeat(56)}${GLOBAL_MASK_FIXTURE}${"z".repeat(60)}`);
+
+    const res = await runCm(
+      ctx,
+      `
+      const gRaw = await glob("*778899*");
+      const gMasked = await glob("*secret:GLOBAL*");
+      const grepRawGlob = await grep("needle", { glob: "*778899*" });
+      const grepAll = await grep("needle", { glob: "*.txt" });
+      const rSourceCut = await read("straddle.txt");
+      const rMaxBytes = await read("straddle.txt", { maxBytes: 60 });
+      return {
+        gRaw: gRaw.matches,
+        gMasked: gMasked.matches,
+        grepRawCount: grepRawGlob.matches.length,
+        grepAllPaths: grepAll.matches.map((m) => m.path),
+        rSourceCut,
+        rMaxBytes,
+      };
+      `,
+      { extra: { maxReadSourceBytes: 64 } },
+    );
+    expect(res.kind).toBe("ok");
+    const v = JSON.parse(res.result as string);
+    expect(v.gRaw).toEqual([]);
+    expect(v.gMasked).toEqual(["dump-[secret:GLOBAL].txt"]);
+    expect(v.grepRawCount).toBe(0);
+    expect(v.grepAllPaths).toEqual(["dump-[secret:GLOBAL].txt"]);
+    expect(v.rSourceCut.truncated).toBe(true);
+    expect(v.rSourceCut.content).not.toContain("glbl-");
+    expect(v.rSourceCut.content).not.toContain("778899");
+    expect(v.rMaxBytes.truncated).toBe(true);
+    expect(v.rMaxBytes.content).not.toContain("glbl-");
+    expect(Buffer.byteLength(v.rMaxBytes.content, "utf8")).toBeLessThanOrEqual(60);
+  });
+
+  test("Finding 6: linear-time regex/glob resists ReDoS, rejects non-regular features, interrupts scans at deadline, and aborts edit before commit", async () => {
+    // 1. Direct Thompson NFA + DP glob timing verification on classic catastrophic-backtracking inputs.
+    const t0 = performance.now();
+    const evilRe = compileSafeRegex("(a+)+$", true);
+    expect(evilRe(`${"a".repeat(5_000)}!`)).toBe(false);
+    const polyRe = compileSafeRegex(".*a.*a.*a.*a.*a.*b$", true);
+    expect(polyRe(`${"a".repeat(2_000)}!`)).toBe(false);
+    const evilGlob = compileGlob("*a*a*a*a*a*a*a*a*a*a*b");
+    expect(evilGlob(`${"a".repeat(200)}!`)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(() => compileSafeRegex("(a+)\\1", true)).toThrow(/Backreferences/);
+    expect(() => compileSafeRegex("(?=foo)bar", true)).toThrow(/Lookahead/);
+    expect(() => compileSafeRegex("a{5000}", true)).toThrow();
+
+    // 2. End-to-end grep with ReDoS pattern and unsupported backreference.
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "long.txt"), `${"a".repeat(2_000)}!\nhello-123\n`);
+    let ticks = 0;
+    const ticker = setInterval(() => ticks++, 10);
+    const grepRes = await runCm(
+      ctx,
+      `
+      const redos = await grep("(a+)+$", { regex: true });
+      const backref = await grep("(a+)\\\\1", { regex: true }).catch((e) => e.name + ":" + e.code);
+      const valid = await grep("^hello-[0-9]+$", { regex: true });
+      return { redosCount: redos.matches.length, backref, validCount: valid.matches.length };
+      `,
+    );
+    clearInterval(ticker);
+    expect(grepRes.kind).toBe("ok");
+    expect(JSON.parse(grepRes.result as string)).toEqual({
+      redosCount: 0,
+      backref: "ToolError:invalid-args",
+      validCount: 1,
+    });
+    expect(ticks).toBeGreaterThanOrEqual(1);
+
+    // 3. Cancellation arriving while `edit` awaits masks aborts BEFORE writing to disk.
+    const abortCtrl = new AbortController();
+    writeFileSync(join(root, "abort-edit.txt"), "before\n");
+    const slowSecretCtx: OpContext = {
+      ...ctx,
+      secrets: {
+        secretFiles: () => [],
+        masks: async () => {
+          abortCtrl.abort();
+          return [];
+        },
+        materialize: async () => ({ env: {}, masks: [], release: () => {} }),
+      } as unknown as SecretStore,
+    };
+    const scratch = mkdtempSync(join(tmpdir(), "cm-abort-edit-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx: slowSecretCtx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const reply = await host.dispatch(
+        "edit",
+        { path: "abort-edit.txt", oldText: "before", newText: "after" },
+        abortCtrl.signal,
+      );
+      expect(reply).toMatchObject({ ok: false, error: { code: "cancelled" } });
+      expect(readFileSync(join(root, "abort-edit.txt"), "utf8")).toBe("before\n");
+
+      // 4. Expired deadline interrupts a large directory walk immediately without blocking.
+      for (let i = 0; i < 40; i++) {
+        mkdirSync(join(root, `d-${i}`), { recursive: true });
+        writeFileSync(join(root, `d-${i}`, "f.txt"), "x");
+      }
+      const expiredHost = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() - 1,
+        masks: () => [],
+      });
+      const timedOutWalk = await expiredHost.dispatch(
+        "glob",
+        { pattern: "**/*" },
+        new AbortController().signal,
+      );
+      expect(timedOutWalk).toMatchObject({ ok: false, error: { code: "timeout" } });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 7: caps log entries to MAX_CODE_MODE_LOGS (2000), preserves truncation marker, and passes server schema", async () => {
+    const { ctx } = makeEnv();
+    const res = await runCm(
+      ctx,
+      `
+      for (let i = 0; i < 2200; i++) console.log("l" + i);
+      return "done";
+      `,
+      { timeoutSeconds: 15 },
+    );
+    expect(res.kind).toBe("ok");
+    expect(res.truncated).toBe(true);
+    expect(res.logs.length).toBe(MAX_CODE_MODE_LOGS);
+    expect(res.logs.at(-1)?.level).toBe("warn");
+    expect(res.logs.at(-1)?.text).toContain("console output truncated");
+    expect(res.output).toContain("console output truncated");
+    // Must validate cleanly against the server's exact `codeModeResult` wire schema!
+    expect(() => codeModeResult.parse(res)).not.toThrow();
+  });
+
+  test("Finding 8: read({ maxBytes }) enforces a true UTF-8 byte budget without splitting multi-byte characters", async () => {
+    expect(cutUtf8Bytes("éééé", 4)).toEqual({ text: "éé", cut: true });
+    expect(cutUtf8Bytes("中文测试", 4)).toEqual({ text: "中", cut: true });
+    expect(cutUtf8Bytes("😀😀", 4)).toEqual({ text: "😀", cut: true });
+    expect(cutUtf8Bytes("a😀b", 4)).toEqual({ text: "a", cut: true });
+    expect(cutUtf8Bytes("a😀b", 5)).toEqual({ text: "a😀", cut: true });
+
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "accents.txt"), "éééé");
+    writeFileSync(join(root, "cjk.txt"), "中文测试");
+    writeFileSync(join(root, "emoji.txt"), "😀😀");
+    writeFileSync(join(root, "mixed.txt"), "a😀b");
+
+    const res = await runCm(
+      ctx,
+      `
+      return {
+        accents: await read("accents.txt", { maxBytes: 4 }),
+        cjk: await read("cjk.txt", { maxBytes: 4 }),
+        emoji: await read("emoji.txt", { maxBytes: 4 }),
+        mixed: await read("mixed.txt", { maxBytes: 4 }),
+      };
+      `,
+    );
+    expect(res.kind).toBe("ok");
+    const v = JSON.parse(res.result as string);
+    expect(v.accents.content).toBe("éé");
+    expect(Buffer.byteLength(v.accents.content, "utf8")).toBe(4);
+    expect(v.accents.truncated).toBe(true);
+    expect(v.cjk.content).toBe("中");
+    expect(Buffer.byteLength(v.cjk.content, "utf8")).toBe(3);
+    expect(v.cjk.truncated).toBe(true);
+    expect(v.emoji.content).toBe("😀");
+    expect(Buffer.byteLength(v.emoji.content, "utf8")).toBe(4);
+    expect(v.emoji.truncated).toBe(true);
+    expect(v.mixed.content).toBe("a");
+    expect(Buffer.byteLength(v.mixed.content, "utf8")).toBe(1);
+    expect(v.mixed.truncated).toBe(true);
   });
 });

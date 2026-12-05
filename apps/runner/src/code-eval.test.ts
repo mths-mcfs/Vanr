@@ -144,6 +144,22 @@ test("refused with commands off or the runner paused, and canceled by the server
   await expect(codeEvalOp(ctx({ signal: abort.signal }), args)).rejects.toMatchObject({ code: "canceled" });
 });
 
+test("emitted standalone bundle embeds the full Apache-2.0 license and upstream NOTICE", async () => {
+  const bytes = await bundleRunner();
+  const text = new TextDecoder("utf-8").decode(bytes);
+  expect(text.startsWith("#!/usr/bin/env node\n")).toBe(true);
+  // Apache-2.0 §4 redistribution terms + upstream NOTICE attributions must travel in the single-file bundle.
+  expect(text).toContain("Apache License");
+  expect(text).toContain("Version 2.0, January 2004");
+  expect(text).toContain("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION");
+  expect(text).toContain("4. Redistribution.");
+  expect(text).toContain("Copyright 2026 The agent-code-mode authors");
+  expect(text).toContain("Copyright 2026 OnlyTerp (https://github.com/OnlyTerp)");
+  expect(text).toContain("Turnpack");
+  expect(text).toContain("quickjs-emscripten");
+  expect(text).toContain("Fabrice Bellard");
+});
+
 test.each(["node", "bun"])(
   "the emitted bundle, alone in a non-ASCII folder without node_modules, runs code.eval and code.mode under %s",
   async (runtime) => {

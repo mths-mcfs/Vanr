@@ -642,12 +642,16 @@ export interface CodeModeResult {
   durationMs: number;
 }
 
+export const MAX_CODE_MODE_LOGS = 2_000;
+
 export const codeModeResult = z.object({
   kind: z.enum(["ok", "error", "timeout", "oom", "killed"]),
   result: z.string().nullable(),
   error: z.string().nullable(),
   output: z.string(),
-  logs: z.array(z.object({ level: z.enum(["log", "info", "warn", "error"]), text: z.string() })).max(2_000),
+  logs: z
+    .array(z.object({ level: z.enum(["log", "info", "warn", "error"]), text: z.string() }))
+    .max(MAX_CODE_MODE_LOGS),
   calls: z.number().int().min(0),
   readExternal: z.boolean(),
   mutated: z.boolean(),

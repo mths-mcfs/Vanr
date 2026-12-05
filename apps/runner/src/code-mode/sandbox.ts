@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MAX_CODE_MODE_LOGS } from "@vanr/engine/runner-protocol";
 // Side-effect import ensures Bun.build includes child.ts and the embedded QuickJS singlefile variant in the bundle.
 import "./child";
 import {
@@ -39,6 +40,7 @@ export const MAX_ALLOWED_CALLS = 200;
 export interface RunnerCodeSandboxOptions {
   readonly maxCalls?: number;
   readonly maxLogBytes?: number;
+  readonly maxLogEntries?: number;
   readonly maxLogLineChars?: number;
   readonly maxResultChars?: number;
   readonly maxArgsChars?: number;
@@ -70,6 +72,7 @@ export interface RunnerCodeRunOutcome {
 const DEFAULTS = {
   maxCalls: 64,
   maxLogBytes: 64 * 1024,
+  maxLogEntries: MAX_CODE_MODE_LOGS,
   maxLogLineChars: 4_000,
   maxResultChars: 128 * 1024,
   maxArgsChars: 512 * 1024,
@@ -239,7 +242,9 @@ export class RunnerCodeSandbox {
         session?.finish({ ok: false, kind: "oom", error: { name: "ReplyBufferFull", message } }),
     });
 
+    const maxLogEntries = Math.min(MAX_CODE_MODE_LOGS, positive(o.maxLogEntries, DEFAULTS.maxLogEntries));
     let displayLogBytes = 0;
+    let displayLogEntries = 0;
     let displayLogCapped = false;
     let truncated = false;
 
@@ -262,6 +267,16 @@ export class RunnerCodeSandbox {
         },
         onLog: (level, rawText) => {
           if (displayLogCapped) return;
+          // Enforce wire log-entry count cap before storing so the runner never violates `codeModeResult`.
+          if (displayLogEntries >= maxLogEntries) {
+            displayLogCapped = true;
+            truncated = true;
+            opts.onLog(
+              "warn",
+              `[console output truncated: the limit of ${maxLogEntries} log entries was reached]`,
+            );
+            return;
+          }
           // Mask secrets BEFORE applying display line/byte truncation so no secret fragment survives a cut.
           const masked = opts.mask(rawText);
           let text = masked;
@@ -282,6 +297,7 @@ export class RunnerCodeSandbox {
             return;
           }
           displayLogBytes += bytes;
+          displayLogEntries += 1;
           opts.onLog(level, text);
         },
         send: (message) => void writer.writeJson(message),

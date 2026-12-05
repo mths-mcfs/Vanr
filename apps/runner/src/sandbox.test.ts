@@ -810,6 +810,102 @@ describe("real srt", async () => {
         });
         expect(policyRefused.bashRan).toBe(false);
         expect(existsSync(join(root, "cm-inside.txt"))).toBe(true);
+
+        // 4. Real bubblewrap enforces Code Mode path deny/ask rules, manual read-only mounts, and scratch quota.
+        mkdirSync(join(root, "denied-zone"), { recursive: true });
+        writeFileSync(join(root, "denied-zone", "private.txt"), "DENIED-HOST-DATA");
+        mkdirSync(join(root, "ask-zone"), { recursive: true });
+        writeFileSync(join(root, "ask-zone", "sensitive.txt"), "ASK-HOST-DATA");
+        mkdirSync(join(root, "notes"), { recursive: true });
+
+        const pathBoundary = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const b = await bash([
+                "cat denied-zone/private.txt 2>&1 || true",
+                "cat ask-zone/sensitive.txt 2>&1 || true",
+                "echo pwn > denied-zone/new.txt 2>&1 || true",
+                "echo pwn > ask-zone/new.txt 2>&1 || true",
+                "mkdir -p future-ask && echo pwn > future-ask/app.sh 2>&1 || true",
+                "echo DONE",
+              ].join("; "));
+              return { stdout: b.stdout, stderr: b.stderr };
+            `,
+            timeoutSeconds: 30,
+            policy: {
+              mode: "auto",
+              sandboxed: true,
+              rules: [
+                { kind: "path", prefix: "denied-zone", action: "deny" },
+                { kind: "path", prefix: "ask-zone", action: "ask" },
+                { kind: "path", prefix: "future-ask", action: "ask" },
+              ],
+            },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(pathBoundary.kind).toBe("ok");
+        const pbVal = JSON.parse(pathBoundary.result as string);
+        expect(pbVal.stdout).toContain("DONE");
+        expect(`${pbVal.stdout}${pbVal.stderr}`).not.toContain("DENIED-HOST-DATA");
+        expect(`${pbVal.stdout}${pbVal.stderr}`).not.toContain("ASK-HOST-DATA");
+        expect(existsSync(join(root, "denied-zone", "new.txt"))).toBe(false);
+        expect(existsSync(join(root, "ask-zone", "new.txt"))).toBe(false);
+        expect(existsSync(join(root, "future-ask", "app.sh"))).toBe(false);
+
+        // Manual mode with allowed command: workspace root is mounted read-only while `notes/` stays writable.
+        const manualBash = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const b1 = await bash("echo ok > notes/from-manual.txt");
+              const b2 = await bash("echo nope > manual-blocked.txt");
+              return { c1: b1.exitCode, c2: b2.exitCode };
+            `,
+            timeoutSeconds: 30,
+            policy: {
+              mode: "manual",
+              sandboxed: true,
+              rules: [
+                { kind: "command", prefix: "echo", action: "allow" },
+                { kind: "path", prefix: "notes", action: "allow" },
+              ],
+            },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(manualBash.kind).toBe("ok");
+        const mbVal = JSON.parse(manualBash.result as string);
+        expect(mbVal.c1).toBe(0);
+        expect(mbVal.c2).not.toBe(0);
+        expect(readFileSync(join(root, "notes", "from-manual.txt"), "utf8")).toBe("ok\n");
+        expect(existsSync(join(root, "manual-blocked.txt"))).toBe(false);
+
+        // Bash writing > 1 MiB into scratchDir is caught and reset by per-run scratch accounting.
+        const scratchQuota = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const err = await bash("dd if=/dev/zero of=" + scratchDir + "/huge.bin bs=65536 count=20")
+                .then(() => "ALLOWED")
+                .catch((e) => e.name + ":" + e.code);
+              const after = await glob("*", { path: scratchDir });
+              return { err, after: after.matches };
+            `,
+            timeoutSeconds: 30,
+            policy: { mode: "auto", rules: [], sandboxed: true },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(scratchQuota.kind).toBe("ok");
+        expect(JSON.parse(scratchQuota.result as string)).toEqual({
+          err: "ToolError:too_large",
+          after: [],
+        });
       } finally {
         server.stop(true);
       }

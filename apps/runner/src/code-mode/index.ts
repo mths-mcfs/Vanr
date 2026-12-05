@@ -3,16 +3,17 @@
 // FIFO-serialized Vanr workspace ops, guarantees cleanup of `scratchDir` and child PIDs on every exit,
 // and masks all logs, results, and errors with `StreamMasker` BEFORE truncation.
 
-import { randomBytes } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  ApprovalPolicyFrame,
-  CodeModeLogEntry,
-  CodeModeResult,
-  NetworkPolicyFrame,
+import {
+  type ApprovalPolicyFrame,
+  type CodeModeLogEntry,
+  type CodeModeResult,
+  MAX_CODE_MODE_LOGS,
+  type NetworkPolicyFrame,
 } from "@vanr/engine/runner-protocol";
-import { RunnerError } from "../access";
+import { inside, RunnerError, real } from "../access";
 import type { OpContext } from "../ops";
 import { maskSecrets } from "../secrets";
 import { maskBoundedText, RunnerCodeHost } from "./ops";
@@ -34,6 +35,20 @@ export interface CodeModeRunArgs {
 export interface CodeModeExtraOptions {
   readonly sandbox?: RunnerCodeSandboxOptions;
   readonly memoryBytes?: number;
+  readonly maxReadSourceBytes?: number;
+}
+
+function createIsolatedScratchDir(runnerHome: string): string {
+  const sysTmp = real(tmpdir());
+  const runnerReal = real(runnerHome);
+  const parent = inside(sysTmp, runnerReal) ? "/tmp" : sysTmp;
+  const dir = mkdtempSync(join(parent, "vanr-cm-"));
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // best effort
+  }
+  return real(dir);
 }
 
 export async function runCodeMode(
@@ -49,11 +64,8 @@ export async function runCodeMode(
   const timeoutMs = Math.max(100, args.timeoutSeconds * 1000);
   const deadlineMs = startedAt + timeoutMs;
 
-  const root = ctx.access.agentRoot(ctx.agent);
-  const tmpBase = join(root, ".tmp");
-  mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
-  const scratchDir = join(tmpBase, `cm-${randomBytes(8).toString("hex")}`);
-  mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+  // Keep per-run scratchDir outside both the shared agent root and runnerHome.
+  const scratchDir = createIsolatedScratchDir(ctx.policy.runnerHome);
 
   const readAgentMasks = async (): Promise<[string, string][]> =>
     ctx.agent ? await ctx.secrets.masks(ctx.agent).catch(() => [] as [string, string][]) : [];
@@ -70,12 +82,15 @@ export async function runCodeMode(
     scratchDir,
     deadlineMs,
     masks: combinedMasks,
+    maxReadSourceBytes: extra.maxReadSourceBytes,
   });
 
+  const maxLogEntries = Math.min(MAX_CODE_MODE_LOGS, extra.sandbox?.maxLogEntries ?? MAX_CODE_MODE_LOGS);
   const logs: CodeModeLogEntry[] = [];
+  let logsCapped = false;
   const maskAll = (text: string) => maskSecrets(text, combinedMasks()).replaceAll("\0", "\\u0000");
 
-  const sandbox = new RunnerCodeSandbox(extra.sandbox);
+  const sandbox = new RunnerCodeSandbox({ ...extra.sandbox, maxLogEntries });
 
   try {
     const run = await sandbox.run(args.code, {
@@ -88,7 +103,15 @@ export async function runCodeMode(
       mask: maskAll,
       onCall: (tool, toolArgs, callSignal) => host.dispatch(tool, toolArgs, callSignal),
       onLog: (level, text) => {
-        logs.push({ level, text });
+        if (logs.length < maxLogEntries) {
+          logs.push({ level, text });
+          return;
+        }
+        // Preserve the truncation marker within the wire entry cap without exceeding `maxLogEntries`.
+        logsCapped = true;
+        if (maxLogEntries > 0) {
+          logs[maxLogEntries - 1] = { level: "warn", text };
+        }
       },
     });
 
@@ -98,7 +121,7 @@ export async function runCodeMode(
     const currentMasks = combinedMasks();
     const rawOutput = logs.map((l) => (l.level === "log" ? l.text : `[${l.level}] ${l.text}`)).join("\n");
     const maskedOutput = maskBoundedText(rawOutput, currentMasks, OUTPUT_MAX_CHARS);
-    const maskedLogs: CodeModeLogEntry[] = logs.map((l) => ({
+    const maskedLogs: CodeModeLogEntry[] = logs.slice(0, MAX_CODE_MODE_LOGS).map((l) => ({
       level: l.level,
       text: maskBoundedText(l.text, currentMasks, OUTPUT_MAX_CHARS).text,
     }));
@@ -106,7 +129,7 @@ export async function runCodeMode(
     let kind: CodeModeResult["kind"] = "ok";
     let result: string | null = null;
     let error: string | null = null;
-    let truncated = run.truncated || maskedOutput.cut;
+    let truncated = run.truncated || logsCapped || maskedOutput.cut;
 
     if (run.outcome.ok) {
       const rawJson = JSON.stringify(run.outcome.value, null, 2) ?? "null";
@@ -149,7 +172,8 @@ export async function runCodeMode(
 }
 
 export { FileJournal } from "./journal";
-export { compileGlob, maskBoundedText, RunnerCodeHost } from "./ops";
+export { cutUtf8Bytes, maskBoundedText, RunnerCodeHost } from "./ops";
+export { compileGlob, compileSafeRegex } from "./safe-match";
 export {
   childArgv,
   childEntryPath,

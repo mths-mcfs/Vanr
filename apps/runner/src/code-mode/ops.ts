@@ -1,31 +1,51 @@
 // Local workspace operations for Runner Local Code Mode (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `undo`).
-// Every operation routes through Vanr's real runner access checks, `judgePath` / `judgeCommand` approval policies,
-// `protectedPath` escalation guards, `bubblewrap`/`seatbelt` OS sandbox (`execOp`), `FileJournal`, and `StreamMasker`.
+// Every operation binds authorization to opened file descriptors and verified non-symlink directories,
+// routes through Vanr's real runner access checks, `judgePath` / `judgeCommand` approval policies,
+// `protectedPath` escalation guards, mandatory live OS sandbox (`bubblewrap`/`seatbelt`), atomic
+// `FileJournal` snapshots, linear-time `glob`/`grep` matchers, and `StreamMasker`.
 
 import {
   closeSync,
-  constants,
   type Dirent,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
-  readFileSync,
-  readSync,
-  statSync,
-  writeFileSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readdir } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type ApprovalPolicy, judgeCommand, judgePath, type Verdict } from "@vanr/engine/command-policy";
 import type { ApprovalPolicyFrame, NetworkPolicyFrame } from "@vanr/engine/runner-protocol";
 import { cutText } from "@vanr/engine/text";
 import { z } from "zod";
 import { inside, protectedPath, RunnerError, real } from "../access";
 import { execOp, type OpContext } from "../ops";
-import { maskBytesPrefix, maskSecrets, StreamMasker } from "../secrets";
-import { FileJournal } from "./journal";
+import { isolated } from "../sandbox";
+import {
+  type MaskedSpanSegment,
+  maskBytesPrefix,
+  maskSecrets,
+  maskSecretsWithSpans,
+  maxSecretFormBytes,
+  StreamMasker,
+} from "../secrets";
+import {
+  atomicWriteFileSafe,
+  ConcurrentFileConflictError,
+  ensureParentDirsSafe,
+  type FileRevision,
+  openRegularFileSafe,
+  readBoundedFromFd,
+  sha256Hex,
+  verifyAncestorsNoSymlink,
+  verifyDirectorySafe,
+} from "./fs-safe";
+import { FileJournal, JOURNAL_MAX_BYTES } from "./journal";
 import type { CallReply, RunnerCodeTool } from "./protocol";
+import { compileGlob, compileSafeRegex } from "./safe-match";
 
 const READ_DEFAULT_BYTES = 128 * 1024;
 const READ_MAX_BYTES = 512 * 1024;
@@ -48,6 +68,7 @@ const BASH_STDOUT_MAX = 64 * 1024;
 const BASH_STDERR_MAX = 32 * 1024;
 const BASH_KILL_GRACE_MS = 250;
 const MAX_PATTERN_CHARS = 300;
+const HOST_YIELD_MS = 5;
 
 const NO_NETWORK: NetworkPolicyFrame = { mode: "off", domains: [] };
 
@@ -104,6 +125,58 @@ const looksBinary = (buf: Buffer): boolean => {
 };
 
 /**
+ * Strips up to 3 trailing bytes that form an incomplete multi-byte UTF-8 sequence when a source
+ * file read was truncated mid-character, preventing false binary detection without leaking bytes.
+ */
+function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
+  const len = buf.byteLength;
+  if (len === 0) return buf;
+  let start = len - 1;
+  let cont = 0;
+  while (start >= 0 && cont < 3 && ((buf[start] as number) & 0xc0) === 0x80) {
+    start--;
+    cont++;
+  }
+  if (start < 0) return buf;
+  const lead = buf[start] as number;
+  const expected =
+    (lead & 0x80) === 0
+      ? 1
+      : (lead & 0xe0) === 0xc0
+        ? 2
+        : (lead & 0xf0) === 0xe0
+          ? 3
+          : (lead & 0xf8) === 0xf0
+            ? 4
+            : 0;
+  if (expected > 1 && len - start < expected) {
+    return buf.subarray(0, start);
+  }
+  return buf;
+}
+
+/**
+ * Slices `text` to the longest prefix of complete Unicode scalar values whose UTF-8 byte length
+ * does not exceed `maxBytes` (never splitting surrogate pairs or multi-byte UTF-8 sequences).
+ */
+export function cutUtf8Bytes(text: string, maxBytes: number): { text: string; cut: boolean } {
+  if (maxBytes <= 0) return { text: "", cut: text.length > 0 };
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, cut: false };
+  let bytes = 0;
+  let end = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i) as number;
+    const units = cp > 0xffff ? 2 : 1;
+    const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + cpBytes > maxBytes) break;
+    bytes += cpBytes;
+    i += units;
+    end = i;
+  }
+  return { text: text.slice(0, end), cut: true };
+}
+
+/**
  * Masks text with `StreamMasker` BEFORE cutting to `maxChars`. When cut, drops any buffered suffix that could
  * be the start of a secret so no secret fragment survives across a truncation boundary.
  */
@@ -118,6 +191,10 @@ export function maskBoundedText(
   const shown = (cut ? start : start + masker.end()).replaceAll("\0", "\\u0000");
   const text = cutText(shown, maxChars);
   return { text, cut: cut || text.length < shown.length };
+}
+
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
@@ -137,101 +214,30 @@ function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cle
   };
 }
 
-/** Expands a single-level `{a,b}` brace group into concrete patterns (bounded to avoid blowup). */
-function expandBraces(pattern: string): string[] {
-  const open = pattern.indexOf("{");
-  if (open === -1) return [pattern];
-  const close = pattern.indexOf("}", open + 1);
-  if (close === -1) return [pattern];
-  const head = pattern.slice(0, open);
-  const body = pattern.slice(open + 1, close);
-  const tail = pattern.slice(close + 1);
-  const alts = body.split(",");
-  if (alts.length <= 1 || alts.length > 20) return [pattern];
-  return alts.map((a) => `${head}${a}${tail}`);
-}
-
-/** Compiles a POSIX-like glob pattern (`**`, `*`, `?`, `[abc]`, `{a,b}`) safely without ReDoS. */
-export function compileGlob(pattern: string): (relPosix: string) => boolean {
-  const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
-  const variants = expandBraces(normalized);
-  const regexes = variants.map((raw) => {
-    // Collapse repeated `**` segments to avoid quadratic backtracking.
-    const collapsed = raw.replace(/\*{2,}/g, "**").replace(/(\*\*\/)+/g, "**/");
-    let src = "^";
-    let i = 0;
-    while (i < collapsed.length) {
-      const ch = collapsed[i] as string;
-      if (ch === "*") {
-        if (collapsed[i + 1] === "*") {
-          if (collapsed[i + 2] === "/") {
-            src += "(?:.*/)?";
-            i += 3;
-          } else {
-            src += ".*";
-            i += 2;
-          }
-        } else {
-          src += "[^/]*";
-          i += 1;
-        }
-      } else if (ch === "?") {
-        src += "[^/]";
-        i += 1;
-      } else if (ch === "[") {
-        const end = collapsed.indexOf("]", i + 1);
-        if (end !== -1 && end > i + 1) {
-          let cls = collapsed.slice(i + 1, end);
-          if (cls.startsWith("!")) cls = `^${cls.slice(1)}`;
-          src += `[${cls.replace(/\\/g, "\\\\")}]`;
-          i = end + 1;
-        } else {
-          src += "\\[";
-          i += 1;
-        }
-      } else {
-        src += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        i += 1;
-      }
-    }
-    src += "$";
-    return new RegExp(src);
-  });
-  return (relPosix: string) => regexes.some((re) => re.test(relPosix));
-}
-
 function toPosix(p: string): string {
   return sep === "/" ? p : p.split(sep).join("/");
 }
 
-function readPrefix(
-  path: string,
-  maxBytes: number,
-): { bytes: Buffer; truncatedByRead: boolean; size: number } {
-  const st = statSync(path);
-  const toRead = Math.min(st.size, maxBytes);
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+function realOrSelf(p: string): string {
   try {
-    const buf = Buffer.allocUnsafe(toRead);
-    let offset = 0;
-    while (offset < toRead) {
-      const n = readSync(fd, buf, offset, toRead - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return {
-      bytes: offset === toRead ? buf : buf.subarray(0, offset),
-      truncatedByRead: st.size > maxBytes,
-      size: st.size,
-    };
-  } finally {
-    closeSync(fd);
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
   }
 }
 
-function measureScratchDir(root: string): { bytes: number; files: number } {
+interface ScratchAudit {
+  readonly bytes: number;
+  readonly files: number;
+  readonly maxFileBytes: number;
+  readonly illegalEntry: string | null;
+}
+
+function auditScratchDir(root: string): ScratchAudit {
   let bytes = 0;
   let files = 0;
+  let maxFileBytes = 0;
+  let illegalEntry: string | null = null;
   const queue = [root];
   while (queue.length > 0) {
     const dir = queue.shift() as string;
@@ -242,21 +248,42 @@ function measureScratchDir(root: string): { bytes: number; files: number } {
       continue;
     }
     for (const e of entries) {
-      const full = join(dir, String(e.name));
-      if (e.isSymbolicLink()) continue;
-      if (e.isDirectory()) {
+      const name = String(e.name);
+      const full = join(dir, name);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        illegalEntry ??= `symlink ${relative(root, full)}`;
+        continue;
+      }
+      if (st.isDirectory()) {
         queue.push(full);
-      } else if (e.isFile()) {
-        files++;
-        try {
-          bytes += lstatSync(full).size;
-        } catch {
-          // ignore race
+      } else if (st.isFile()) {
+        if (st.nlink > 1) {
+          illegalEntry ??= `hard link ${relative(root, full)}`;
         }
+        files++;
+        bytes += st.size;
+        if (st.size > maxFileBytes) maxFileBytes = st.size;
+      } else {
+        illegalEntry ??= `non-regular file ${relative(root, full)}`;
       }
     }
   }
-  return { bytes, files };
+  return { bytes, files, maxFileBytes, illegalEntry };
+}
+
+function resetScratchDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    // best effort cleanup
+  }
 }
 
 function denyError(code: string, message: string): CallReply {
@@ -287,6 +314,18 @@ function explainAsk(v: Verdict & { kind: "ask" }, action: "bash" | "write" | "ed
   return `Approval required (${details || "policy"}): runner Code Mode cannot run approval-required ${action} operations; invoke the direct tool instead if human approval is needed.`;
 }
 
+class HostStopError extends Error {
+  constructor(readonly reply: CallReply) {
+    super(reply.ok ? "stopped" : reply.error.message);
+  }
+}
+
+interface ResolvedTarget {
+  readonly targetPath: string;
+  readonly root: string;
+  readonly isScratch: boolean;
+}
+
 export interface RunnerCodeHostOptions {
   readonly ctx: OpContext;
   readonly policy?: ApprovalPolicyFrame;
@@ -294,6 +333,7 @@ export interface RunnerCodeHostOptions {
   readonly scratchDir: string;
   readonly deadlineMs: number;
   readonly masks: () => [string, string][];
+  readonly maxReadSourceBytes?: number;
 }
 
 /**
@@ -309,6 +349,7 @@ export class RunnerCodeHost {
   readonly #network: NetworkPolicyFrame;
   readonly #deadlineMs: number;
   readonly #masks: () => [string, string][];
+  readonly #maxReadSourceBytes: number;
   readonly #journal = new FileJournal();
   readonly #blockedHosts = new Set<string>();
   #readExternal = false;
@@ -319,7 +360,7 @@ export class RunnerCodeHost {
     this.#agentRoot = opts.ctx.access.agentRoot(opts.ctx.agent);
     this.#realScratchDir = real(opts.scratchDir);
     // Never trust a caller claiming sandboxed=true when the runner's actual sandbox is off or unavailable.
-    const runnerSandboxed = opts.ctx.sandbox.status().state === "on";
+    const runnerSandboxed = isolated(opts.ctx.sandbox.status()) && process.platform !== "win32";
     this.#effectivePolicy = {
       mode: opts.policy?.mode ?? "manual",
       rules: opts.policy?.rules ?? [],
@@ -336,6 +377,10 @@ export class RunnerCodeHost {
     this.#network = opts.network ?? NO_NETWORK;
     this.#deadlineMs = opts.deadlineMs;
     this.#masks = opts.masks;
+    this.#maxReadSourceBytes = Math.max(
+      16,
+      Math.min(READ_MAX_SOURCE_BYTES, opts.maxReadSourceBytes ?? READ_MAX_SOURCE_BYTES),
+    );
   }
 
   get readExternal(): boolean {
@@ -360,37 +405,52 @@ export class RunnerCodeHost {
   }
 
   async dispatch(tool: RunnerCodeTool, rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
+    const stopped = this.#checkLive(callSignal);
+    if (stopped) return stopped;
+    try {
+      this.#ctx.access.requireActive();
+      switch (tool) {
+        case "read":
+          return await this.#read(rawArgs, callSignal);
+        case "glob":
+          return await this.#glob(rawArgs, callSignal);
+        case "grep":
+          return await this.#grep(rawArgs, callSignal);
+        case "write":
+          return await this.#write(rawArgs, callSignal);
+        case "edit":
+          return await this.#edit(rawArgs, callSignal);
+        case "bash":
+          return await this.#bash(rawArgs, callSignal);
+        case "undo":
+          return this.#undo(callSignal);
+      }
+    } catch (err) {
+      if (err instanceof HostStopError) return err.reply;
+      return this.#fromError(err);
+    }
+  }
+
+  #checkLive(callSignal: AbortSignal): CallReply | null {
     if (this.#ctx.signal.aborted || callSignal.aborted) {
       return toolError("cancelled", "the run was stopped");
     }
     if (Date.now() >= this.#deadlineMs) {
       return toolError("timeout", "the script exceeded its wall-clock deadline");
     }
-    try {
-      this.#ctx.access.requireActive();
-      switch (tool) {
-        case "read":
-          return await this.#read(rawArgs);
-        case "glob":
-          return await this.#glob(rawArgs);
-        case "grep":
-          return await this.#grep(rawArgs);
-        case "write":
-          return this.#write(rawArgs);
-        case "edit":
-          return await this.#edit(rawArgs);
-        case "bash":
-          return await this.#bash(rawArgs, callSignal);
-        case "undo":
-          return this.#undo();
-      }
-    } catch (err) {
-      return this.#fromError(err);
-    }
+    return null;
+  }
+
+  #assertLive(callSignal: AbortSignal): void {
+    const stopped = this.#checkLive(callSignal);
+    if (stopped) throw new HostStopError(stopped);
   }
 
   #fromError(err: unknown): CallReply {
     const masks = this.#masks();
+    if (err instanceof ConcurrentFileConflictError) {
+      return toolError("conflict", maskSecrets(err.message, masks));
+    }
     if (err instanceof RunnerError) {
       const msg = maskSecrets(err.message, masks);
       const isPerm =
@@ -420,6 +480,60 @@ export class RunnerCodeHost {
 
   #isScratchPath(resolvedPath: string): boolean {
     return resolvedPath !== this.#realScratchDir && inside(resolvedPath, this.#realScratchDir);
+  }
+
+  #isScratchOrSelf(resolvedPath: string): boolean {
+    return resolvedPath === this.#realScratchDir || inside(resolvedPath, this.#realScratchDir);
+  }
+
+  #allowedRoots(): string[] {
+    return [this.#agentRoot, ...this.#ctx.access.foldersFor(this.#ctx.agent)];
+  }
+
+  #stopRootFor(resolvedPath: string): string {
+    if (this.#isScratchOrSelf(resolvedPath)) return this.#realScratchDir;
+    for (const root of this.#allowedRoots()) {
+      if (inside(resolvedPath, root)) return root;
+    }
+    return this.#agentRoot;
+  }
+
+  /**
+   * Resolves a caller-supplied path into either the isolated per-run `scratchDir` or an allowed
+   * workspace folder, rejecting escaping symlinks (`outside_work_dir`), broken symlinks
+   * (`not_allowed`), and any in-root symlink traversal (`not_allowed`).
+   */
+  #resolveTarget(requestedPath: string): ResolvedTarget {
+    if (requestedPath.length > 1024) throw new RunnerError("bad_request", "Path too long");
+
+    if (isAbsolute(requestedPath)) {
+      const lexical = resolve(requestedPath);
+      if (inside(lexical, this.#realScratchDir)) {
+        const canonical = real(lexical);
+        if (!inside(canonical, this.#realScratchDir)) {
+          throw new RunnerError("outside_work_dir", "Path leaves scratchDir");
+        }
+        if (canonical !== lexical) {
+          throw new RunnerError("not_allowed", "Cannot access through a symlink");
+        }
+        return { targetPath: canonical, root: this.#realScratchDir, isScratch: true };
+      }
+      const resolved = this.#ctx.access.resolve(this.#ctx.agent, requestedPath);
+      const root = this.#stopRootFor(resolved);
+      if (inside(lexical, root) && lexical !== resolved) {
+        throw new RunnerError("not_allowed", "Cannot access through a symlink");
+      }
+      return { targetPath: resolved, root, isScratch: false };
+    }
+
+    const cleaned = requestedPath.replace(/^\/?workspace\//, "");
+    const lexical = resolve(this.#agentRoot, cleaned);
+    // Let Access.resolve run first so escaping symlinks keep `outside_work_dir` and broken ones keep `not_allowed`.
+    const resolved = this.#ctx.access.resolve(this.#ctx.agent, requestedPath);
+    if (lexical !== resolved) {
+      throw new RunnerError("not_allowed", "Cannot access through a symlink");
+    }
+    return { targetPath: resolved, root: this.#agentRoot, isScratch: false };
   }
 
   #checkReadPathPolicy(resolvedPath: string): CallReply | null {
@@ -454,30 +568,38 @@ export class RunnerCodeHost {
     }
     const verdict = judgePath(resolvedPath, this.#anchoredPolicy);
     if (verdict.kind === "deny") return denyError("policy_denied", explainDenied(verdict));
+    // Explicit path `ask` rules ALWAYS apply — even to scratch paths.
+    if (verdict.kind === "ask" && verdict.why.includes("rule")) {
+      return denyError("approval_required", explainAsk(verdict, action));
+    }
     if (this.#isScratchPath(resolvedPath)) return null;
     if (verdict.kind === "ask") return denyError("approval_required", explainAsk(verdict, action));
     return null;
   }
 
-  #allowedRoots(): string[] {
-    return [this.#agentRoot, ...this.#ctx.access.foldersFor(this.#ctx.agent)];
+  #isRuleBlocked(path: string): boolean {
+    const v = judgePath(path, this.#anchoredPolicy);
+    return v.kind === "deny" || (v.kind === "ask" && v.why.includes("rule"));
   }
 
-  #walkFiles(
+  async #walkFiles(
     baseDir: string,
-    opts: { includeScratch: boolean; skipNodeModules: boolean; maxEntries: number },
-  ): { files: { full: string; relPosix: string }[]; truncated: boolean } {
-    const allowed = this.#allowedRoots();
+    root: string,
+    opts: { skipNodeModules: boolean; maxEntries: number },
+    callSignal: AbortSignal,
+  ): Promise<{ files: { full: string; root: string; relPosix: string }[]; truncated: boolean }> {
     const secrets = this.#secretFileSet();
-    const out: { full: string; relPosix: string }[] = [];
+    const out: { full: string; root: string; relPosix: string }[] = [];
     const visitedDirs = new Set<string>();
     const queue: string[] = [baseDir];
     let seen = 0;
     let truncated = false;
+    let lastYield = performance.now();
 
     const dirKey = (p: string): string | null => {
       try {
-        const st = statSync(p, { bigint: true });
+        const st = lstatSync(p, { bigint: true });
+        if (st.isSymbolicLink() || !st.isDirectory()) return null;
         return `${st.dev}:${st.ino}`;
       } catch {
         return null;
@@ -487,10 +609,17 @@ export class RunnerCodeHost {
     if (rootKey) visitedDirs.add(rootKey);
 
     while (queue.length > 0) {
+      this.#assertLive(callSignal);
+      if (performance.now() - lastYield >= HOST_YIELD_MS) {
+        await yieldMacrotask();
+        lastYield = performance.now();
+        this.#assertLive(callSignal);
+      }
+
       const dir = queue.shift() as string;
       let entries: Dirent[];
       try {
-        entries = readdirSync(dir, { withFileTypes: true });
+        entries = await readdir(dir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -501,132 +630,165 @@ export class RunnerCodeHost {
           truncated = true;
           return { files: out, truncated };
         }
+        if (seen % 64 === 0) {
+          this.#assertLive(callSignal);
+          if (performance.now() - lastYield >= HOST_YIELD_MS) {
+            await yieldMacrotask();
+            lastYield = performance.now();
+            this.#assertLive(callSignal);
+          }
+        }
         const name = String(e.name);
         if (opts.skipNodeModules && name === "node_modules") continue;
         if (name === ".git") continue;
-        const full = join(dir, name);
-        let resolved: string;
-        try {
-          resolved = e.isSymbolicLink() ? real(full) : full;
-        } catch {
-          // Broken symlink: skip cleanly.
-          continue;
-        }
-        // Reject symlinks escaping allowed folders.
-        if (!allowed.some((root) => inside(resolved, root))) continue;
-        if (!opts.includeScratch && inside(resolved, this.#realScratchDir)) continue;
-        if (secrets.has(resolved)) continue;
-        if (this.#checkReadPathPolicy(resolved)) continue;
+        if (e.isSymbolicLink()) continue;
 
-        let st: ReturnType<typeof statSync>;
+        const full = join(dir, name);
+        if (!inside(full, root)) continue;
+        if (secrets.has(full)) continue;
+        if (this.#checkReadPathPolicy(full)) continue;
+
+        let st: ReturnType<typeof lstatSync>;
         try {
-          st = statSync(resolved);
+          st = lstatSync(full, { bigint: true });
         } catch {
           continue;
         }
+        if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) {
-          const key = dirKey(resolved);
-          if (!key || visitedDirs.has(key)) continue;
+          const key = `${st.dev}:${st.ino}`;
+          if (visitedDirs.has(key)) continue;
           visitedDirs.add(key);
-          queue.push(resolved);
-        } else if (st.isFile()) {
+          queue.push(full);
+        } else if (st.isFile() && st.nlink === 1n) {
           const rel = toPosix(relative(baseDir, full));
-          out.push({ full: resolved, relPosix: rel });
+          out.push({ full, root, relPosix: rel });
         }
       }
     }
     return { files: out, truncated };
   }
 
-  async #read(rawArgs: unknown): Promise<CallReply> {
+  async #read(rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
     const parsed = ReadArgs.safeParse(rawArgs);
     if (!parsed.success)
       return toolError("invalid-args", parsed.error.issues[0]?.message ?? "Invalid read args");
     const args = parsed.data;
-    const resolved = this.#ctx.access.resolve(this.#ctx.agent, args.path);
-    const refused = this.#checkReadPathPolicy(resolved);
+    this.#assertLive(callSignal);
+
+    const { targetPath, root, isScratch } = this.#resolveTarget(args.path);
+    const refused = this.#checkReadPathPolicy(targetPath);
     if (refused) return refused;
-    if (!existsSync(resolved)) return toolError("not_found", `${args.path} does not exist`);
-    const st = statSync(resolved);
-    if (!st.isFile()) return toolError("bad_request", `${args.path} is not a file`);
-    const maxBytes = Math.min(args.maxBytes ?? READ_DEFAULT_BYTES, READ_MAX_BYTES);
-    const masks = await this.#allMasks();
-    const { bytes: rawBytes, truncatedByRead, size } = readPrefix(resolved, READ_MAX_SOURCE_BYTES);
-    if (looksBinary(rawBytes)) {
-      if (!this.#isScratchPath(resolved)) this.#readExternal = true;
+
+    const opened = openRegularFileSafe(root, targetPath, args.path);
+    try {
+      const boundRefused = this.#checkReadPathPolicy(opened.openedPath);
+      if (boundRefused) return boundRefused;
+
+      const masks = await this.#allMasks();
+      this.#assertLive(callSignal);
+
+      const maxBytes = Math.min(args.maxBytes ?? READ_DEFAULT_BYTES, READ_MAX_BYTES);
+      const lookahead = masks.length > 0 ? Math.max(64, maxSecretFormBytes(masks)) : 0;
+      const { bytes: rawRead, truncated: hitCap } = readBoundedFromFd(
+        opened.fd,
+        this.#maxReadSourceBytes + lookahead,
+      );
+      const sourceTruncated = hitCap || opened.stat.size > BigInt(rawRead.byteLength);
+      const inspectBytes = sourceTruncated ? trimTrailingIncompleteUtf8(rawRead) : rawRead;
+
+      if (looksBinary(inspectBytes)) {
+        if (!isScratch) this.#readExternal = true;
+        return {
+          ok: true,
+          value: {
+            path: maskSecrets(args.path, masks),
+            binary: true,
+            content: null,
+            totalLines: 0,
+            startLine: 1,
+            endLine: 0,
+            size: Number(opened.stat.size),
+            truncated: sourceTruncated,
+          },
+        };
+      }
+
+      // Preserve masking state across truncated source reads so NO secret prefix survives a cut.
+      const maskedAll = maskBytesPrefix(inspectBytes, masks, this.#maxReadSourceBytes, sourceTruncated);
+      const fullText = maskedAll.bytes.toString("utf8");
+      const allLines = fullText.split("\n");
+      const startLine = args.startLine ?? 1;
+      const maxLines = args.maxLines ?? READ_DEFAULT_LINES;
+      const slice = allLines.slice(startLine - 1, startLine - 1 + maxLines);
+      const slicedText = slice.join("\n").replaceAll("\0", "\\u0000");
+      const linesTruncated = startLine - 1 + slice.length < allLines.length;
+      const bounded = cutUtf8Bytes(slicedText, maxBytes);
+
+      if (!isScratch) this.#readExternal = true;
       return {
         ok: true,
         value: {
           path: maskSecrets(args.path, masks),
-          binary: true,
-          content: null,
-          totalLines: 0,
-          startLine: 1,
-          endLine: 0,
-          size,
-          truncated: truncatedByRead,
+          binary: false,
+          content: bounded.text,
+          totalLines: allLines.length,
+          startLine,
+          endLine: slice.length === 0 ? startLine - 1 : startLine + slice.length - 1,
+          size: Number(opened.stat.size),
+          truncated: sourceTruncated || maskedAll.truncated || linesTruncated || bounded.cut,
         },
       };
+    } finally {
+      closeSync(opened.fd);
     }
-    // Mask full file bytes BEFORE slicing lines or truncating to maxBytes.
-    const maskedAll = maskBytesPrefix(rawBytes, masks, READ_MAX_SOURCE_BYTES);
-    const fullText = maskedAll.bytes.toString("utf8");
-    const allLines = fullText.split("\n");
-    const startLine = args.startLine ?? 1;
-    const maxLines = args.maxLines ?? READ_DEFAULT_LINES;
-    const slice = allLines.slice(startLine - 1, startLine - 1 + maxLines);
-    const slicedText = slice.join("\n");
-    const linesTruncated = startLine - 1 + slice.length < allLines.length;
-    const bounded = maskBoundedText(slicedText, masks, maxBytes);
-    if (!this.#isScratchPath(resolved)) this.#readExternal = true;
-    return {
-      ok: true,
-      value: {
-        path: maskSecrets(args.path, masks),
-        binary: false,
-        content: bounded.text,
-        totalLines: allLines.length,
-        startLine,
-        endLine: slice.length === 0 ? startLine - 1 : startLine + slice.length - 1,
-        size,
-        truncated: truncatedByRead || maskedAll.truncated || linesTruncated || bounded.cut,
-      },
-    };
   }
 
-  async #glob(rawArgs: unknown): Promise<CallReply> {
+  async #glob(rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
     const parsed = GlobArgs.safeParse(rawArgs);
     if (!parsed.success)
       return toolError("invalid-args", parsed.error.issues[0]?.message ?? "Invalid glob args");
     const args = parsed.data;
+    this.#assertLive(callSignal);
+
     const baseReq = args.path ?? ".";
-    const baseDir = this.#ctx.access.resolve(this.#ctx.agent, baseReq);
-    const refused = this.#checkReadPathPolicy(baseDir);
+    const { targetPath: baseDir, root, isScratch } = this.#resolveTarget(baseReq);
+    const verifiedBase = verifyDirectorySafe(root, baseDir, baseReq);
+    const refused = this.#checkReadPathPolicy(verifiedBase);
     if (refused) return refused;
-    if (!existsSync(baseDir)) return toolError("not_found", `${baseReq} does not exist`);
-    if (!statSync(baseDir).isDirectory()) return toolError("bad_request", `${baseReq} is not a folder`);
 
     const matcher = compileGlob(args.pattern);
-    const includeScratch = inside(baseDir, this.#realScratchDir);
     const skipNodeModules = !args.pattern.includes("node_modules");
     const maxResults = args.maxResults ?? GLOB_DEFAULT_RESULTS;
-    const walked = this.#walkFiles(baseDir, {
-      includeScratch,
-      skipNodeModules,
-      maxEntries: GLOB_WALK_MAX,
-    });
     const masks = await this.#allMasks();
+    this.#assertLive(callSignal);
+
+    const walked = await this.#walkFiles(
+      verifiedBase,
+      root,
+      { skipNodeModules, maxEntries: GLOB_WALK_MAX },
+      callSignal,
+    );
     const matches: string[] = [];
     let truncated = walked.truncated;
-    for (const file of walked.files) {
-      if (!matcher(file.relPosix)) continue;
+    let lastYield = performance.now();
+    for (let i = 0; i < walked.files.length; i++) {
+      if (i % 64 === 0 && performance.now() - lastYield >= HOST_YIELD_MS) {
+        await yieldMacrotask();
+        lastYield = performance.now();
+        this.#assertLive(callSignal);
+      }
+      const file = walked.files[i] as { full: string; root: string; relPosix: string };
+      // Mask candidate filenames BEFORE pattern matching so secret-bearing filenames cannot act as an oracle.
+      const safeRel = maskSecrets(file.relPosix, masks);
+      if (!matcher(safeRel)) continue;
       if (matches.length >= maxResults) {
         truncated = true;
         break;
       }
-      matches.push(maskSecrets(file.relPosix, masks));
+      matches.push(safeRel);
     }
-    if (!includeScratch) this.#readExternal = true;
+    if (!isScratch) this.#readExternal = true;
     return {
       ok: true,
       value: {
@@ -638,22 +800,22 @@ export class RunnerCodeHost {
     };
   }
 
-  async #grep(rawArgs: unknown): Promise<CallReply> {
+  async #grep(rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
     const parsed = GrepArgs.safeParse(rawArgs);
     if (!parsed.success)
       return toolError("invalid-args", parsed.error.issues[0]?.message ?? "Invalid grep args");
     const args = parsed.data;
+    this.#assertLive(callSignal);
+
     const targetReq = args.path ?? ".";
-    const targetPath = this.#ctx.access.resolve(this.#ctx.agent, targetReq);
+    const { targetPath, root, isScratch } = this.#resolveTarget(targetReq);
     const refused = this.#checkReadPathPolicy(targetPath);
     if (refused) return refused;
-    if (!existsSync(targetPath)) return toolError("not_found", `${targetReq} does not exist`);
 
     let lineMatches: (line: string) => boolean;
     if (args.regex) {
       try {
-        const re = new RegExp(args.pattern, args.caseSensitive ? "" : "i");
-        lineMatches = (line) => re.test(line);
+        lineMatches = compileSafeRegex(args.pattern, args.caseSensitive);
       } catch (err) {
         return toolError(
           "invalid-args",
@@ -665,51 +827,92 @@ export class RunnerCodeHost {
       lineMatches = (line) => (args.caseSensitive ? line : line.toLowerCase()).includes(needle);
     }
 
-    const st = statSync(targetPath);
-    const includeScratch = inside(targetPath, this.#realScratchDir);
+    const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
+    if (!targetStat) return toolError("not_found", `${targetReq} does not exist`);
+    if (targetStat.isSymbolicLink()) return denyError("not_allowed", "Cannot grep through a symlink");
+
     const fileMatcher = args.glob ? compileGlob(args.glob) : null;
     const maxMatches = args.maxMatches ?? GREP_DEFAULT_MATCHES;
     const masks = await this.#allMasks();
+    this.#assertLive(callSignal);
 
-    let candidates: { full: string; relPosix: string }[];
+    let candidates: { full: string; root: string; safeRel: string }[];
     let truncated = false;
-    if (st.isFile()) {
-      candidates = [{ full: targetPath, relPosix: toPosix(args.path ?? targetPath) }];
-    } else if (st.isDirectory()) {
-      const walked = this.#walkFiles(targetPath, {
-        includeScratch,
-        skipNodeModules: !(args.glob?.includes("node_modules") ?? false),
-        maxEntries: GLOB_WALK_MAX,
-      });
+    if (targetStat.isFile()) {
+      const safeRel = maskSecrets(toPosix(args.path ?? targetPath), masks);
+      candidates = !fileMatcher || fileMatcher(safeRel) ? [{ full: targetPath, root, safeRel }] : [];
+    } else if (targetStat.isDirectory()) {
+      const verifiedDir = verifyDirectorySafe(root, targetPath, targetReq);
+      const boundRefused = this.#checkReadPathPolicy(verifiedDir);
+      if (boundRefused) return boundRefused;
+      const walked = await this.#walkFiles(
+        verifiedDir,
+        root,
+        {
+          skipNodeModules: !(args.glob?.includes("node_modules") ?? false),
+          maxEntries: GLOB_WALK_MAX,
+        },
+        callSignal,
+      );
       truncated = walked.truncated;
-      candidates = fileMatcher ? walked.files.filter((f) => fileMatcher(f.relPosix)) : walked.files;
+      candidates = [];
+      for (const f of walked.files) {
+        // Mask candidate filenames BEFORE applying the optional `glob` filter.
+        const safeRel = maskSecrets(f.relPosix, masks);
+        if (fileMatcher && !fileMatcher(safeRel)) continue;
+        candidates.push({ full: f.full, root: f.root, safeRel });
+      }
     } else {
       return toolError("bad_request", `${targetReq} is not a file or folder`);
     }
 
     const matches: { path: string; line: number; text: string }[] = [];
     let filesSearched = 0;
+    let lastYield = performance.now();
 
     for (const file of candidates) {
+      this.#assertLive(callSignal);
+      if (performance.now() - lastYield >= HOST_YIELD_MS) {
+        await yieldMacrotask();
+        lastYield = performance.now();
+        this.#assertLive(callSignal);
+      }
       if (filesSearched >= GREP_MAX_FILES) {
         truncated = true;
         break;
       }
-      let fileBytes: Buffer;
+
+      let opened: ReturnType<typeof openRegularFileSafe>;
       try {
-        const fStat = statSync(file.full);
-        if (fStat.size > GREP_MAX_FILE_BYTES) continue;
-        fileBytes = readPrefix(file.full, GREP_MAX_FILE_BYTES).bytes;
+        opened = openRegularFileSafe(file.root, file.full, file.safeRel);
       } catch {
         continue;
       }
+
+      let fileBytes: Buffer;
+      try {
+        if (this.#checkReadPathPolicy(opened.openedPath)) continue;
+        if (opened.stat.size > BigInt(GREP_MAX_FILE_BYTES)) continue;
+        const read = readBoundedFromFd(opened.fd, GREP_MAX_FILE_BYTES);
+        if (read.truncated) continue;
+        fileBytes = read.bytes;
+      } catch {
+        continue;
+      } finally {
+        closeSync(opened.fd);
+      }
+
       if (looksBinary(fileBytes)) continue;
       filesSearched++;
       // Mask BEFORE matching so `grep` can NEVER be used as an oracle to discover secret characters.
-      const masked = maskBytesPrefix(fileBytes, masks, GREP_MAX_FILE_BYTES).bytes.toString("utf8");
+      const masked = maskBytesPrefix(fileBytes, masks, GREP_MAX_FILE_BYTES, false).bytes.toString("utf8");
       const lines = masked.split("\n");
-      const safePath = maskSecrets(file.relPosix, masks);
       for (let i = 0; i < lines.length; i++) {
+        if (i % 128 === 0 && performance.now() - lastYield >= HOST_YIELD_MS) {
+          await yieldMacrotask();
+          lastYield = performance.now();
+          this.#assertLive(callSignal);
+        }
         const line = lines[i] ?? "";
         if (!lineMatches(line)) continue;
         if (matches.length >= maxMatches) {
@@ -717,12 +920,12 @@ export class RunnerCodeHost {
           break;
         }
         const boundedLine = maskBoundedText(line, masks, GREP_LINE_MAX_CHARS);
-        matches.push({ path: safePath, line: i + 1, text: boundedLine.text });
+        matches.push({ path: file.safeRel, line: i + 1, text: boundedLine.text });
       }
       if (matches.length >= maxMatches && truncated) break;
     }
 
-    if (!includeScratch) this.#readExternal = true;
+    if (!isScratch) this.#readExternal = true;
     return {
       ok: true,
       value: {
@@ -735,71 +938,148 @@ export class RunnerCodeHost {
     };
   }
 
-  #stopRootFor(resolvedPath: string): string {
-    for (const root of this.#allowedRoots()) {
-      if (inside(resolvedPath, root)) return root;
-    }
-    return this.#agentRoot;
-  }
-
-  #write(rawArgs: unknown): CallReply {
+  async #write(rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
     const parsed = WriteArgs.safeParse(rawArgs);
     if (!parsed.success)
       return toolError("invalid-args", parsed.error.issues[0]?.message ?? "Invalid write args");
     const args = parsed.data;
-    const resolved = this.#ctx.access.resolve(this.#ctx.agent, args.path);
-    const refused = this.#checkWritePathPolicy(resolved, args.path, "write");
+    this.#assertLive(callSignal);
+
+    const { targetPath, root, isScratch } = this.#resolveTarget(args.path);
+    const refused = this.#checkWritePathPolicy(targetPath, args.path, "write");
     if (refused) return refused;
-    const existingStat = lstatSync(resolved, { throwIfNoEntry: false });
-    if (existingStat?.isSymbolicLink()) return denyError("not_allowed", "Cannot write through a symlink");
-    if (existingStat?.isDirectory()) return toolError("bad_request", `${args.path} is a folder`);
+
+    verifyAncestorsNoSymlink(root, targetPath, args.path, { requireAllExist: false });
+    const probeStat = lstatSync(targetPath, { throwIfNoEntry: false });
+    if (probeStat?.isSymbolicLink()) return denyError("not_allowed", "Cannot write through a symlink");
+    if (probeStat && !probeStat.isFile())
+      return toolError("bad_request", `${args.path} is not a regular file`);
 
     const data =
       args.encoding === "base64" ? Buffer.from(args.content, "base64") : Buffer.from(args.content, "utf8");
-    const isScratch = this.#isScratchPath(resolved);
+    const maxFileBytes = isScratch ? SCRATCH_FILE_MAX_BYTES : WRITE_MAX_BYTES;
+    if (data.byteLength > maxFileBytes) {
+      return toolError(
+        "too_large",
+        isScratch
+          ? `Scratch file exceeds ${SCRATCH_FILE_MAX_BYTES} bytes`
+          : `File exceeds ${WRITE_MAX_BYTES} bytes`,
+      );
+    }
+
+    let existingBytes: Buffer | null = null;
+    let preIdentity: FileRevision | null = null;
+    if (probeStat) {
+      const opened = openRegularFileSafe(root, targetPath, args.path);
+      try {
+        const boundRefused = this.#checkWritePathPolicy(opened.openedPath, args.path, "write");
+        if (boundRefused) return boundRefused;
+        if (args.append && opened.stat.size + BigInt(data.byteLength) > BigInt(maxFileBytes)) {
+          return toolError(
+            "too_large",
+            isScratch
+              ? `Scratch file exceeds ${SCRATCH_FILE_MAX_BYTES} bytes`
+              : `File exceeds ${WRITE_MAX_BYTES} bytes`,
+          );
+        }
+        const readCap = isScratch ? SCRATCH_FILE_MAX_BYTES : Math.max(WRITE_MAX_BYTES, JOURNAL_MAX_BYTES);
+        if (opened.stat.size > BigInt(readCap)) {
+          return toolError("too_large", `${args.path} exceeds maximum modifiable size (${readCap} bytes)`);
+        }
+        const read = readBoundedFromFd(opened.fd, readCap);
+        if (read.truncated) {
+          return toolError("too_large", `${args.path} exceeds maximum modifiable size (${readCap} bytes)`);
+        }
+        existingBytes = read.bytes;
+        preIdentity = {
+          dev: opened.stat.dev,
+          ino: opened.stat.ino,
+          size: BigInt(read.bytes.byteLength),
+          sha256: sha256Hex(read.bytes),
+          mode: Number(opened.stat.mode & 0o777n),
+        };
+      } finally {
+        closeSync(opened.fd);
+      }
+    }
+
+    const outBytes = args.append && existingBytes ? Buffer.concat([existingBytes, data]) : data;
+    if (outBytes.byteLength > maxFileBytes) {
+      return toolError(
+        "too_large",
+        isScratch
+          ? `Scratch file exceeds ${SCRATCH_FILE_MAX_BYTES} bytes`
+          : `File exceeds ${WRITE_MAX_BYTES} bytes`,
+      );
+    }
 
     if (isScratch) {
-      const existingSize = existingStat?.isFile() ? existingStat.size : 0;
-      const nextSize = args.append ? existingSize + data.byteLength : data.byteLength;
-      if (nextSize > SCRATCH_FILE_MAX_BYTES) {
-        return toolError("too_large", `Scratch file exceeds ${SCRATCH_FILE_MAX_BYTES} bytes`);
-      }
-      const usage = measureScratchDir(this.#realScratchDir);
-      const nextFiles = existingStat ? usage.files : usage.files + 1;
-      const nextTotal = usage.bytes - existingSize + nextSize;
+      const existingSize = existingBytes ? existingBytes.byteLength : 0;
+      const usage = auditScratchDir(this.#realScratchDir);
+      const nextFiles = existingBytes ? usage.files : usage.files + 1;
+      const nextTotal = usage.bytes - existingSize + outBytes.byteLength;
       if (nextFiles > SCRATCH_MAX_FILES) {
         return toolError("too_large", `scratchDir exceeds ${SCRATCH_MAX_FILES} files`);
       }
       if (nextTotal > SCRATCH_TOTAL_MAX_BYTES) {
         return toolError("too_large", `scratchDir exceeds ${SCRATCH_TOTAL_MAX_BYTES} bytes`);
       }
-    } else if (data.byteLength > WRITE_MAX_BYTES) {
-      return toolError("too_large", `File exceeds ${WRITE_MAX_BYTES} bytes`);
     }
 
-    const created = !existingStat;
-    const commitJournal = isScratch
-      ? () => {}
-      : this.#journal.prepare(resolved, args.path, this.#stopRootFor(resolved));
+    const created = !preIdentity;
+    const commitExisting =
+      !isScratch && preIdentity && existingBytes
+        ? this.#journal.prepareExisting({
+            realPath: targetPath,
+            displayPath: args.path,
+            stopRoot: root,
+            bytes: existingBytes,
+            preIdentity,
+          })
+        : null;
+    const commitCreated =
+      !isScratch && !preIdentity
+        ? this.#journal.prepareCreated({
+            realPath: targetPath,
+            displayPath: args.path,
+            stopRoot: root,
+          })
+        : null;
 
-    mkdirSync(dirname(resolved), { recursive: true });
-    if (this.#ctx.signal.aborted) return toolError("cancelled", "Canceled");
-
-    const fd = openSync(
-      resolved,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_NOFOLLOW |
-        (args.append ? constants.O_APPEND : constants.O_TRUNC),
-    );
+    const checkLive = () => this.#assertLive(callSignal);
+    checkLive();
+    const createdDirs = ensureParentDirsSafe(root, targetPath, args.path, checkLive);
+    let postRev: FileRevision;
     try {
-      writeFileSync(fd, data);
-    } finally {
-      closeSync(fd);
+      postRev = atomicWriteFileSafe({
+        root,
+        targetPath,
+        displayPath: args.path,
+        bytes: outBytes,
+        mode: preIdentity?.mode ?? 0o600,
+        expectedExisting: preIdentity ? { dev: preIdentity.dev, ino: preIdentity.ino } : undefined,
+        expectAbsent: created,
+        checkLive,
+      });
+    } catch (err) {
+      // Clean up any empty directories we just created if the write failed or was cancelled.
+      for (let i = createdDirs.length - 1; i >= 0; i--) {
+        const d = createdDirs[i];
+        if (!d) continue;
+        try {
+          rmdirSync(d);
+        } catch {
+          // ignore non-empty or already removed
+        }
+      }
+      throw err;
     }
-    commitJournal();
+
+    if (commitExisting) commitExisting(postRev);
+    if (commitCreated) commitCreated(postRev, createdDirs);
     if (!isScratch) this.#mutated = true;
-    const masks = this.#masks();
+
+    const masks = await this.#allMasks();
     return {
       ok: true,
       value: {
@@ -811,80 +1091,189 @@ export class RunnerCodeHost {
     };
   }
 
-  async #edit(rawArgs: unknown): Promise<CallReply> {
+  async #edit(rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
     const parsed = EditArgs.safeParse(rawArgs);
     if (!parsed.success)
       return toolError("invalid-args", parsed.error.issues[0]?.message ?? "Invalid edit args");
     const args = parsed.data;
-    const resolved = this.#ctx.access.resolve(this.#ctx.agent, args.path);
-    const refused = this.#checkWritePathPolicy(resolved, args.path, "edit");
-    if (refused) return refused;
-    const existingStat = lstatSync(resolved, { throwIfNoEntry: false });
-    if (!existingStat) return toolError("not_found", `${args.path} does not exist`);
-    if (existingStat.isSymbolicLink()) return denyError("not_allowed", "Cannot edit through a symlink");
-    if (!existingStat.isFile()) return toolError("bad_request", `${args.path} is not a file`);
-    const isScratch = this.#isScratchPath(resolved);
-    const maxBytes = isScratch ? SCRATCH_FILE_MAX_BYTES : WRITE_MAX_BYTES;
-    if (existingStat.size > maxBytes) return toolError("too_large", `${args.path} exceeds ${maxBytes} bytes`);
+    this.#assertLive(callSignal);
 
-    const rawBytes = readFileSync(resolved);
+    const { targetPath, root, isScratch } = this.#resolveTarget(args.path);
+    const refused = this.#checkWritePathPolicy(targetPath, args.path, "edit");
+    if (refused) return refused;
+
+    const maxBytes = isScratch ? SCRATCH_FILE_MAX_BYTES : WRITE_MAX_BYTES;
+    const opened = openRegularFileSafe(root, targetPath, args.path);
+    let rawBytes: Buffer;
+    let preIdentity: FileRevision;
+    try {
+      const boundRefused = this.#checkWritePathPolicy(opened.openedPath, args.path, "edit");
+      if (boundRefused) return boundRefused;
+      if (opened.stat.size > BigInt(maxBytes)) {
+        return toolError("too_large", `${args.path} exceeds ${maxBytes} bytes`);
+      }
+      const read = readBoundedFromFd(opened.fd, maxBytes);
+      if (read.truncated) return toolError("too_large", `${args.path} exceeds ${maxBytes} bytes`);
+      rawBytes = read.bytes;
+      preIdentity = {
+        dev: opened.stat.dev,
+        ino: opened.stat.ino,
+        size: BigInt(rawBytes.byteLength),
+        sha256: sha256Hex(rawBytes),
+        mode: Number(opened.stat.mode & 0o777n),
+      };
+    } finally {
+      closeSync(opened.fd);
+    }
+
     if (looksBinary(rawBytes)) return toolError("bad_request", `${args.path} is a binary file`);
     const raw = rawBytes.toString("utf8");
 
-    // Prevent `edit` from acting as a secret-probing oracle when a file contains a known secret.
     const masks = await this.#allMasks();
-    if (masks.length > 0) {
-      const masked = maskSecrets(raw, masks);
-      if (masked !== raw && !masked.includes(args.oldText) && raw.includes(args.oldText)) {
-        return denyError("not_allowed", "Cannot match or replace text overlapping a secret value");
-      }
+    // Recheck per-call cancellation and deadline immediately after awaiting masks.
+    this.#assertLive(callSignal);
+
+    // Run ALL visible match/count/error decisions strictly on the masked text so `edit` can NEVER
+    // act as a secret-probing oracle or leak raw match counts.
+    const { masked, segments } = maskSecretsWithSpans(raw, masks);
+    const matches: { start: number; end: number }[] = [];
+    let searchFrom = 0;
+    while (searchFrom <= masked.length - args.oldText.length) {
+      const idx = masked.indexOf(args.oldText, searchFrom);
+      if (idx === -1) break;
+      matches.push({ start: idx, end: idx + args.oldText.length });
+      searchFrom = idx + args.oldText.length;
     }
 
-    const parts = raw.split(args.oldText);
-    const count = parts.length - 1;
-    if (count === 0) return toolError("no_match", `oldText not found in ${maskSecrets(args.path, masks)}`);
-    if (count > 1 && !args.replaceAll) {
+    const safeDisplay = maskSecrets(args.path, masks);
+    if (matches.length === 0) return toolError("no_match", `oldText not found in ${safeDisplay}`);
+    if (matches.length > 1 && !args.replaceAll) {
       return toolError(
         "ambiguous_match",
-        `oldText matched ${count} times in ${maskSecrets(args.path, masks)}; pass replaceAll: true or provide more context`,
+        `oldText matched ${matches.length} times in ${safeDisplay}; pass replaceAll: true or provide more context`,
       );
     }
 
-    const updated = args.replaceAll
-      ? parts.join(args.newText)
-      : `${parts[0]}${args.newText}${parts.slice(1).join(args.oldText)}`;
+    const selected = args.replaceAll ? matches : [matches[0] as { start: number; end: number }];
+    const rawEdits = mapMaskedEditsToPlainRaw(selected, segments);
+    if (!rawEdits) {
+      return denyError("not_allowed", "Cannot edit text overlapping a masked secret span");
+    }
+
+    let updated = "";
+    let cursor = 0;
+    for (const span of rawEdits) {
+      updated += raw.slice(cursor, span.rawStart) + args.newText;
+      cursor = span.rawEnd;
+    }
+    updated += raw.slice(cursor);
+
     const outBytes = Buffer.from(updated, "utf8");
-    if (outBytes.byteLength > maxBytes)
+    if (outBytes.byteLength > maxBytes) {
       return toolError("too_large", `Edited file exceeds ${maxBytes} bytes`);
+    }
 
     if (isScratch) {
-      const usage = measureScratchDir(this.#realScratchDir);
-      if (usage.bytes - existingStat.size + outBytes.byteLength > SCRATCH_TOTAL_MAX_BYTES) {
+      const usage = auditScratchDir(this.#realScratchDir);
+      if (usage.bytes - rawBytes.byteLength + outBytes.byteLength > SCRATCH_TOTAL_MAX_BYTES) {
         return toolError("too_large", `scratchDir exceeds ${SCRATCH_TOTAL_MAX_BYTES} bytes`);
       }
     }
 
     const commitJournal = isScratch
-      ? () => {}
-      : this.#journal.prepare(resolved, args.path, this.#stopRootFor(resolved));
+      ? null
+      : this.#journal.prepareExisting({
+          realPath: targetPath,
+          displayPath: args.path,
+          stopRoot: root,
+          bytes: rawBytes,
+          preIdentity,
+        });
 
-    if (this.#ctx.signal.aborted) return toolError("cancelled", "Canceled");
-    const fd = openSync(resolved, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW);
-    try {
-      writeFileSync(fd, outBytes);
-    } finally {
-      closeSync(fd);
-    }
-    commitJournal();
+    const checkLive = () => this.#assertLive(callSignal);
+    checkLive();
+    const postRev = atomicWriteFileSafe({
+      root,
+      targetPath,
+      displayPath: args.path,
+      bytes: outBytes,
+      mode: preIdentity.mode,
+      expectedExisting: { dev: preIdentity.dev, ino: preIdentity.ino },
+      checkLive,
+    });
+    commitJournal?.(postRev);
     if (!isScratch) this.#mutated = true;
+
     return {
       ok: true,
       value: {
-        path: maskSecrets(args.path, masks),
-        replacements: args.replaceAll ? count : 1,
+        path: safeDisplay,
+        replacements: selected.length,
         bytes: outBytes.byteLength,
         scratch: isScratch,
       },
+    };
+  }
+
+  #sandboxMountsForBash(): {
+    extraReadable: string[];
+    writable: string[];
+    denyRead: string[];
+    denyWrite: string[];
+    scratchWritable: boolean;
+  } {
+    const denyReadSet = new Set<string>();
+    const denyWriteSet = new Set<string>();
+
+    for (const r of this.#anchoredPolicy.rules) {
+      if (r.kind !== "path") continue;
+      if (r.action === "deny" || r.action === "ask") {
+        const anchored = resolve(r.prefix);
+        denyReadSet.add(anchored);
+        denyWriteSet.add(anchored);
+        const canonical = realOrSelf(anchored);
+        denyReadSet.add(canonical);
+        denyWriteSet.add(canonical);
+      }
+    }
+
+    const workspaceRoots = this.#allowedRoots();
+    const writableSet = new Set<string>();
+
+    if (this.#anchoredPolicy.mode === "manual") {
+      // In manual mode, workspace roots stay READ-ONLY in the OS sandbox; ONLY explicitly allowed
+      // path prefixes that pass `judgePath` (not overridden by a deny/ask rule) become writable.
+      for (const r of this.#anchoredPolicy.rules) {
+        if (r.kind !== "path" || r.action !== "allow") continue;
+        const p = resolve(r.prefix);
+        if (!workspaceRoots.some((root) => inside(p, root))) continue;
+        if (judgePath(p, this.#anchoredPolicy).kind !== "run") continue;
+        if (existsSync(p)) writableSet.add(realOrSelf(p));
+      }
+    } else {
+      for (const root of workspaceRoots) {
+        if (judgePath(root, this.#anchoredPolicy).kind === "run") {
+          writableSet.add(root);
+        }
+      }
+    }
+
+    const scratchRuleBlocked = this.#isRuleBlocked(this.#realScratchDir);
+    const extraReadable = scratchRuleBlocked ? [] : [this.#realScratchDir];
+    const scratchWritable = !scratchRuleBlocked;
+    if (scratchWritable) {
+      writableSet.add(this.#realScratchDir);
+    } else {
+      denyReadSet.add(this.#realScratchDir);
+      denyWriteSet.add(this.#realScratchDir);
+    }
+
+    return {
+      extraReadable,
+      writable: [...writableSet],
+      denyRead: [...denyReadSet],
+      denyWrite: [...denyWriteSet],
+      scratchWritable,
     };
   }
 
@@ -894,20 +1283,41 @@ export class RunnerCodeHost {
     if (!parsed.success)
       return toolError("invalid-args", parsed.error.issues[0]?.message ?? "Invalid bash args");
     const args = parsed.data;
+    this.#assertLive(callSignal);
 
-    // Enforce Vanr's real command policy (`judgeCommand`): fail closed on BOTH `deny` AND `ask`!
+    // Enforce Vanr's real command policy (`judgeCommand`): fail closed on BOTH `deny` AND `ask`.
     const verdict = judgeCommand(args.command, this.#effectivePolicy);
     if (verdict.kind === "deny") return denyError("policy_denied", explainDenied(verdict));
     if (verdict.kind === "ask") return denyError("approval_required", explainAsk(verdict, "bash"));
 
+    // Require live OS sandbox isolation unconditionally (never inherit direct-tool sandbox-off fallback).
+    const sbStatus = this.#ctx.sandbox.status();
+    if (process.platform === "win32" || !isolated(sbStatus)) {
+      const reason = sbStatus.reason ?? "Live OS sandbox is unavailable in this environment";
+      return denyError("sandbox_not_ready", `Code Mode bash requires live OS sandbox isolation (${reason})`);
+    }
+
     let resolvedCwd: string | undefined;
     if (args.cwd !== undefined) {
-      resolvedCwd = this.#ctx.access.resolve(this.#ctx.agent, args.cwd);
-      const refused = this.#checkReadPathPolicy(resolvedCwd);
+      const target = this.#resolveTarget(args.cwd);
+      const verifiedDir = verifyDirectorySafe(target.root, target.targetPath, args.cwd);
+      const refused = this.#checkReadPathPolicy(verifiedDir);
       if (refused) return refused;
-      if (!existsSync(resolvedCwd)) return toolError("not_found", `${args.cwd} does not exist`);
-      if (!statSync(resolvedCwd).isDirectory())
-        return toolError("bad_request", `${args.cwd} is not a folder`);
+      resolvedCwd = verifiedDir;
+    } else {
+      const verifiedRoot = verifyDirectorySafe(this.#agentRoot, this.#agentRoot, ".");
+      const refused = this.#checkReadPathPolicy(verifiedRoot);
+      if (refused) return refused;
+    }
+
+    const mounts = this.#sandboxMountsForBash();
+    const preAudit = auditScratchDir(this.#realScratchDir);
+    if (
+      preAudit.files > SCRATCH_MAX_FILES ||
+      preAudit.bytes > SCRATCH_TOTAL_MAX_BYTES ||
+      preAudit.maxFileBytes > SCRATCH_FILE_MAX_BYTES
+    ) {
+      return toolError("too_large", "scratchDir quota already exceeded");
     }
 
     const remainingMs = this.#deadlineMs - Date.now();
@@ -922,6 +1332,7 @@ export class RunnerCodeHost {
 
     const linked = linkSignals(this.#ctx.signal, callSignal);
     try {
+      this.#assertLive(callSignal);
       const execCtx: OpContext = {
         ...this.#ctx,
         signal: linked.signal,
@@ -934,7 +1345,45 @@ export class RunnerCodeHost {
         timeoutSeconds,
         network: this.#network,
         killGraceMs: BASH_KILL_GRACE_MS,
+        requireSandbox: true,
+        extraReadable: mounts.extraReadable,
+        writable: mounts.writable,
+        denyRead: mounts.denyRead,
+        denyWrite: mounts.denyWrite,
+        tmpDir: mounts.scratchWritable ? this.#realScratchDir : undefined,
       });
+
+      // Enforce per-run scratchDir scope and size/file/type limits across shell writes too.
+      const postAudit = auditScratchDir(this.#realScratchDir);
+      if (postAudit.illegalEntry) {
+        resetScratchDir(this.#realScratchDir);
+        return denyError(
+          "not_allowed",
+          `bash created disallowed entry inside scratchDir (${postAudit.illegalEntry}); scratchDir reset`,
+        );
+      }
+      if (postAudit.maxFileBytes > SCRATCH_FILE_MAX_BYTES) {
+        resetScratchDir(this.#realScratchDir);
+        return toolError(
+          "too_large",
+          `bash exceeded scratchDir per-file limit (${SCRATCH_FILE_MAX_BYTES} bytes); scratchDir reset`,
+        );
+      }
+      if (postAudit.files > SCRATCH_MAX_FILES) {
+        resetScratchDir(this.#realScratchDir);
+        return toolError(
+          "too_large",
+          `bash exceeded scratchDir file count limit (${SCRATCH_MAX_FILES} files); scratchDir reset`,
+        );
+      }
+      if (postAudit.bytes > SCRATCH_TOTAL_MAX_BYTES) {
+        resetScratchDir(this.#realScratchDir);
+        return toolError(
+          "too_large",
+          `bash exceeded scratchDir total limit (${SCRATCH_TOTAL_MAX_BYTES} bytes); scratchDir reset`,
+        );
+      }
+
       for (const host of res.blocked) this.#blockedHosts.add(host);
       // Mask again with ALL known runner secrets BEFORE truncating and BEFORE returning into QuickJS memory.
       const masks = await this.#allMasks();
@@ -957,15 +1406,58 @@ export class RunnerCodeHost {
     }
   }
 
-  #undo(): CallReply {
+  #undo(callSignal: AbortSignal): CallReply {
     const masks = this.#masks();
-    const res = this.#journal.undo();
+    const res = this.#journal.undo(
+      () => this.#ctx.signal.aborted || callSignal.aborted || Date.now() >= this.#deadlineMs,
+    );
     return {
       ok: true,
       value: {
         ...res,
         reverted: res.reverted.map((step) => ({ ...step, path: maskSecrets(step.path, masks) })),
+        skipped: res.skipped.map((c) => ({
+          ...c,
+          path: maskSecrets(c.path, masks),
+          message: maskSecrets(c.message, masks),
+        })),
+        rollbackBoundary: {
+          ...res.rollbackBoundary,
+          note: maskSecrets(res.rollbackBoundary.note, masks),
+        },
       },
     };
   }
 }
+
+/**
+ * Maps matched ranges in the masked text back to their exact raw source ranges, returning `null`
+ * if ANY match overlaps a masked secret span (or straddles across a secret span boundary).
+ */
+function mapMaskedEditsToPlainRaw(
+  matches: readonly { start: number; end: number }[],
+  segments: readonly MaskedSpanSegment[],
+): { rawStart: number; rawEnd: number }[] | null {
+  const mapped: { rawStart: number; rawEnd: number }[] = [];
+  for (const m of matches) {
+    let found: { rawStart: number; rawEnd: number } | null = null;
+    for (const seg of segments) {
+      if (m.end <= seg.maskedStart) break;
+      if (m.start >= seg.maskedEnd) continue;
+      // Overlap with a secret segment -> reject immediately.
+      if (seg.kind === "secret") return null;
+      // A match crossing out of a plain segment MUST hit an adjacent secret segment -> reject.
+      if (m.start < seg.maskedStart || m.end > seg.maskedEnd) return null;
+      found = {
+        rawStart: seg.rawStart + (m.start - seg.maskedStart),
+        rawEnd: seg.rawStart + (m.end - seg.maskedStart),
+      };
+      break;
+    }
+    if (!found) return null;
+    mapped.push(found);
+  }
+  return mapped;
+}
+
+export { compileGlob, compileSafeRegex };
