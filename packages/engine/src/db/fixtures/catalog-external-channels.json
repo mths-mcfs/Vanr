@@ -1,6 +1,6 @@
 {
   "extensions": [],
-  "tables": ["external_channel_bridges", "external_channel_events"],
+  "tables": ["external_channel_bridges", "external_channel_conversations", "external_channel_events"],
   "columns": [
     {
       "table": "external_channel_bridges",
@@ -108,6 +108,14 @@
     },
     {
       "table": "external_channel_bridges",
+      "name": "version",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "external_channel_bridges",
       "name": "webhook_secret_hash",
       "type": "text",
       "notNull": true,
@@ -123,10 +131,74 @@
       "collation": null
     },
     {
+      "table": "external_channel_conversations",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_conversation_key",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "thread_root_message_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
       "table": "external_channel_events",
       "name": "bridge_id",
       "type": "text",
       "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "external_conversation_key",
+      "type": "text",
+      "notNull": false,
       "default": null,
       "collation": null
     },
@@ -156,6 +228,30 @@
     },
     {
       "table": "external_channel_events",
+      "name": "outbound_attempts",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "outbound_error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "outbound_status",
+      "type": "text",
+      "notNull": true,
+      "default": "'skipped'::text",
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
       "name": "received_at",
       "type": "timestamp with time zone",
       "notNull": true,
@@ -164,10 +260,42 @@
     },
     {
       "table": "external_channel_events",
+      "name": "reply_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
       "name": "sender_id",
       "type": "text",
       "notNull": false,
       "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "thread_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
       "collation": null
     },
     {
@@ -290,6 +418,12 @@
     },
     {
       "table": "external_channel_bridges",
+      "name": "external_channel_bridges_version_not_null",
+      "type": "n",
+      "definition": "NOT NULL version"
+    },
+    {
+      "table": "external_channel_bridges",
       "name": "external_channel_bridges_webhook_secret_hash_not_null",
       "type": "n",
       "definition": "NOT NULL webhook_secret_hash"
@@ -309,6 +443,72 @@
     {
       "table": "external_channel_bridges",
       "name": "external_channel_bridges_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversatio_external_conversation_key_not_null",
+      "type": "n",
+      "definition": "NOT NULL external_conversation_key"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_bridge_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL bridge_id"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_channel_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_thread_root_message_id_messages_",
+      "type": "f",
+      "definition": "FOREIGN KEY (thread_root_message_id) REFERENCES messages(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_thread_root_message_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL thread_root_message_id"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
     },
@@ -338,6 +538,24 @@
     },
     {
       "table": "external_channel_events",
+      "name": "external_channel_events_outbound_attempts_not_null",
+      "type": "n",
+      "definition": "NOT NULL outbound_attempts"
+    },
+    {
+      "table": "external_channel_events",
+      "name": "external_channel_events_outbound_status_chk",
+      "type": "c",
+      "definition": "CHECK ((outbound_status = ANY (ARRAY['pending'::text, 'sent'::text, 'failed'::text, 'skipped'::text, 'revoked'::text])))"
+    },
+    {
+      "table": "external_channel_events",
+      "name": "external_channel_events_outbound_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL outbound_status"
+    },
+    {
+      "table": "external_channel_events",
       "name": "external_channel_events_pkey",
       "type": "p",
       "definition": "PRIMARY KEY (id)"
@@ -347,6 +565,12 @@
       "name": "external_channel_events_received_at_not_null",
       "type": "n",
       "definition": "NOT NULL received_at"
+    },
+    {
+      "table": "external_channel_events",
+      "name": "external_channel_events_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
     },
     {
       "table": "external_channel_events",
@@ -396,6 +620,16 @@
       "table": "external_channel_bridges",
       "name": "external_channel_bridges_workspace_idx",
       "definition": "CREATE INDEX external_channel_bridges_workspace_idx ON public.external_channel_bridges USING btree (workspace_id)"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_bridge_key_uq",
+      "definition": "CREATE UNIQUE INDEX external_channel_conversations_bridge_key_uq ON public.external_channel_conversations USING btree (bridge_id, external_conversation_key)"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_pkey",
+      "definition": "CREATE UNIQUE INDEX external_channel_conversations_pkey ON public.external_channel_conversations USING btree (id)"
     },
     {
       "table": "external_channel_events",

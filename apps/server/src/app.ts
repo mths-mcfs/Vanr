@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { registerArchivedAgentGuard } from "./agents";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
+import { redactExternalWebhookPath } from "./integrations/external-channels";
 import { log } from "./logger";
 import { registerAccount } from "./routes/account";
 import { registerAgentLab } from "./routes/agent-lab";
@@ -70,7 +71,7 @@ export function createApp(
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
-    log.error("request.failed", { path: c.req.path, method: c.req.method, err });
+    log.error("request.failed", { path: redactExternalWebhookPath(c.req.path), method: c.req.method, err });
     return c.json(errorBody("internal", "Internal error"), 500);
   });
 
@@ -183,7 +184,10 @@ export function createApp(
   registerAssignments(app);
 
   app.all("/api/*", (c) =>
-    c.json(errorBody("route_not_found", `No route for ${c.req.method} ${c.req.path}`), 404),
+    c.json(
+      errorBody("route_not_found", `No route for ${c.req.method} ${redactExternalWebhookPath(c.req.path)}`),
+      404,
+    ),
   );
   app.get("*", (c) => serveStatic(c.req.path));
 

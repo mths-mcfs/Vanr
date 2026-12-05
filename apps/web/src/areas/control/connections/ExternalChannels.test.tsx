@@ -29,9 +29,12 @@ describe("external channels settings", () => {
     expect(await screen.findByText("Support WhatsApp is connected.")).toBeDefined();
     expect(screen.queryByRole("dialog") === null).toBe(true);
 
-    // One-time secret banner is shown and row displays Inbound only + Active.
+    // One-time tokenized callback URL banner is shown for UAZAPI and row displays Inbound only + Active.
     expect(within(section).getByText("Copy the webhook secret for Support WhatsApp")).toBeDefined();
-    expect(within(section).getByText(/test-bridge-webhook-secret-1/)).toBeDefined();
+    expect(
+      within(section).getByText(/\/api\/v1\/hooks\/external-channels\/ecb_1\/test-bridge-webhook-secret-1/),
+    ).toBeDefined();
+    expect(within(section).getByRole("button", { name: "Copy tokenized webhook URL" })).toBeDefined();
     const list = within(section).getByRole("list", { name: "External channel bridges" });
     expect(within(list).getByText("Support WhatsApp")).toBeDefined();
     expect(within(list).getByText("Active")).toBeDefined();
@@ -84,9 +87,13 @@ describe("external channels settings", () => {
     await app.user.click(within(section).getByRole("button", { name: "Rotate secret" }));
     expect(await within(section).findByText("New webhook secret for Chatwoot Desk")).toBeDefined();
 
-    // Edit bridge to opt in to auto-reply.
+    // Edit bridge: paste Chatwoot's HMAC signing key post-create AND opt in to auto-reply.
     await app.user.click(within(section).getByRole("button", { name: "Edit" }));
     const editDialog = await screen.findByRole("dialog", { name: "Edit external channel bridge" });
+    await app.user.type(
+      within(editDialog).getByLabelText("Chatwoot HMAC signing secret"),
+      "test-chatwoot-pasted-hmac-key",
+    );
     await app.user.click(within(editDialog).getByRole("switch", { name: "Enable outbound auto-reply" }));
     await app.user.click(within(editDialog).getByRole("button", { name: "Save changes" }));
     expect(await within(section).findByText("Auto-reply on")).toBeDefined();

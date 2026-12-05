@@ -740,6 +740,7 @@ export default {
   "extCh.autoReplyOn": "Resposta automática ligada",
   "extCh.autoReplyOff": "Somente entrada",
   "extCh.copyWebhook": "Copiar URL do webhook",
+  "extCh.copyTokenizedWebhook": "Copiar URL autenticada do webhook",
   "extCh.copySecret": "Copiar segredo",
   "extCh.copiedWebhook": "URL do webhook copiada.",
   "extCh.copiedSecret": "Segredo do webhook copiado.",
@@ -764,7 +765,12 @@ export default {
   "extCh.secretRotatedTitle": "Novo segredo do webhook de {name}",
   "extCh.secretOnceBody":
     "Configure o provedor com esta URL e este segredo agora. O segredo não será exibido novamente.",
+  "extCh.tokenizedOnceBody":
+    "Cole esta URL autenticada diretamente no campo de webhook do provedor agora. O token não será exibido novamente.",
+  "extCh.chatwootSetupBody":
+    "Cadastre esta URL de webhook no Chatwoot e depois cole a chave HMAC do Chatwoot ao editar a ponte (ou mantenha o segredo gerado). O segredo não será exibido novamente.",
   "extCh.webhookUrlLabel": "URL do webhook",
+  "extCh.tokenizedWebhookUrlLabel": "URL autenticada do webhook",
   "extCh.webhookSecretLabel": "Segredo do webhook",
   "extCh.done": "Concluir",
   "extCh.create": "Criar ponte",
@@ -779,12 +785,20 @@ export default {
   "extCh.field.apiToken": "Token da API",
   "extCh.field.apiTokenHint": "Token de acesso usado para testar a conexão e enviar respostas.",
   "extCh.field.apiTokenKeepHint": "Deixe em branco para manter o token criptografado atual.",
+  "extCh.field.apiTokenRequiredOnChangeHint":
+    "Obrigatório ao alterar a URL de destino ou instância para manter as credenciais vinculadas ao endpoint.",
   "extCh.field.accountId": "ID da conta Chatwoot",
   "extCh.field.accountIdHint": "ID numérico opcional da conta para chamadas da API de Conversas.",
   "extCh.field.instanceId": "ID da instância Z-API",
   "extCh.field.clientToken": "Client token Z-API",
   "extCh.field.webhookSecret": "Segredo do webhook (opcional)",
   "extCh.field.webhookSecretHint": "Deixe em branco para gerar automaticamente um segredo de assinatura.",
+  "extCh.field.webhookSecretKeepHint": "Deixe em branco para manter o segredo do webhook atual.",
+  "extCh.field.chatwootSigningSecret": "Segredo HMAC do Chatwoot",
+  "extCh.field.chatwootSigningSecretHint":
+    "Opcional ao criar; você pode cadastrar o webhook no Chatwoot primeiro e colar a chave HMAC ao editar.",
+  "extCh.field.chatwootSigningSecretEditHint":
+    "Cole o segredo HMAC do webhook do Chatwoot (X-Chatwoot-Signature) ou deixe em branco para manter a chave atual.",
   "extCh.field.allowlist": "Lista de remetentes permitidos",
   "extCh.field.allowlistHint":
     "Um telefone ou identificador de remetente por linha. Só remetentes listados recebem resposta automática.",

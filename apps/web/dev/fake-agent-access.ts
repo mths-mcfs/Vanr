@@ -383,6 +383,7 @@ export class FakeAgentAccess {
           allowlist,
           autoReplyEnabled: params.autoReplyEnabled === true,
           enabled: params.enabled !== false,
+          version: 1,
           webhookUrl: `https://vanr.test/api/v1/hooks/external-channels/${id}`,
           webhookSecretConfigured: true,
           apiTokenConfigured: true,
@@ -391,7 +392,11 @@ export class FakeAgentAccess {
         };
         this.externalBridges.unshift({ ...bridge, workspaceId: scope.workspaceId });
         const webhookSecret = text(params.webhookSecret)?.trim() || `test-bridge-webhook-secret-${seq}`;
-        return reply(201, { bridge, webhookSecret });
+        const tokenizedWebhookUrl =
+          provider === "chatwoot"
+            ? null
+            : `https://vanr.test/api/v1/hooks/external-channels/${id}/${encodeURIComponent(webhookSecret)}`;
+        return reply(201, { bridge, webhookSecret, tokenizedWebhookUrl });
       }),
       updateExternalChannelBridge: within((scope, params) => {
         if (!can(scope.role, "configure")) return forbidden();
@@ -399,12 +404,15 @@ export class FakeAgentAccess {
           (each) => each.id === text(params.bridgeId) && each.workspaceId === scope.workspaceId,
         );
         if (!found) return fail(404, "not_found", "External channel bridge not found");
+        const nextBase = text(params.baseUrl)?.trim().replace(/\/+$/, "");
+        if (nextBase && nextBase !== found.baseUrl && !text(params.apiToken)?.trim()) {
+          return fail(400, "invalid_request", "Changing baseUrl requires providing a new API token");
+        }
         if (typeof params.label === "string" && params.label.trim()) found.label = params.label.trim();
         if (typeof params.channelId === "string" && params.channelId.trim())
           found.channelId = params.channelId;
         if (typeof params.agentId === "string" && params.agentId.trim()) found.agentId = params.agentId;
-        if (typeof params.baseUrl === "string" && params.baseUrl.trim())
-          found.baseUrl = params.baseUrl.trim().replace(/\/+$/, "");
+        if (nextBase) found.baseUrl = nextBase;
         if (Array.isArray(params.allowlist)) {
           found.allowlist = params.allowlist.filter(
             (each): each is string => typeof each === "string" && each.trim().length > 0,
@@ -412,6 +420,7 @@ export class FakeAgentAccess {
         }
         if (typeof params.autoReplyEnabled === "boolean") found.autoReplyEnabled = params.autoReplyEnabled;
         if (typeof params.enabled === "boolean") found.enabled = params.enabled;
+        found.version += 1;
         found.updatedAt = this.host.now().toISOString();
         const { workspaceId: _w, ...bridge } = found;
         return reply(200, { bridge });
@@ -439,12 +448,19 @@ export class FakeAgentAccess {
           (each) => each.id === text(params.bridgeId) && each.workspaceId === scope.workspaceId,
         );
         if (!found) return fail(404, "not_found", "External channel bridge not found");
+        found.version += 1;
         found.updatedAt = this.host.now().toISOString();
         const { workspaceId: _w, ...bridge } = found;
+        const webhookSecret =
+          text(params.webhookSecret)?.trim() || `test-rotated-webhook-secret-${++this.externalBridgeSeq}`;
+        const tokenizedWebhookUrl =
+          found.provider === "chatwoot"
+            ? null
+            : `https://vanr.test/api/v1/hooks/external-channels/${found.id}/${encodeURIComponent(webhookSecret)}`;
         return reply(200, {
           bridge,
-          webhookSecret:
-            text(params.webhookSecret)?.trim() || `test-rotated-webhook-secret-${++this.externalBridgeSeq}`,
+          webhookSecret,
+          tokenizedWebhookUrl,
         });
       }),
 

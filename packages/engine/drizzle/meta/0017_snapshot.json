@@ -1,5 +1,5 @@
 {
-  "id": "8aca379a-3f8c-45d1-862f-4fa38f91bf87",
+  "id": "103467e7-28ca-4443-9998-20a7bd6f608c",
   "prevId": "fa56e00f-a431-4b2a-bab8-3bfbca5c9594",
   "version": "7",
   "dialect": "postgresql",
@@ -9594,6 +9594,13 @@
           "notNull": true,
           "default": true
         },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -9708,6 +9715,113 @@
       },
       "isRLSEnabled": false
     },
+    "public.external_channel_conversations": {
+      "name": "external_channel_conversations",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "workspace_id": {
+          "name": "workspace_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "bridge_id": {
+          "name": "bridge_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "external_conversation_key": {
+          "name": "external_conversation_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "thread_root_message_id": {
+          "name": "thread_root_message_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "external_channel_conversations_bridge_key_uq": {
+          "name": "external_channel_conversations_bridge_key_uq",
+          "columns": [
+            {
+              "expression": "bridge_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "external_conversation_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "external_channel_conversations_workspace_id_workspaces_id_fk": {
+          "name": "external_channel_conversations_workspace_id_workspaces_id_fk",
+          "tableFrom": "external_channel_conversations",
+          "tableTo": "workspaces",
+          "columnsFrom": ["workspace_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "external_channel_conversations_thread_root_message_id_messages_id_fk": {
+          "name": "external_channel_conversations_thread_root_message_id_messages_id_fk",
+          "tableFrom": "external_channel_conversations",
+          "tableTo": "messages",
+          "columnsFrom": ["thread_root_message_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "external_channel_conversations_bridge_tenant_fk": {
+          "name": "external_channel_conversations_bridge_tenant_fk",
+          "tableFrom": "external_channel_conversations",
+          "tableTo": "external_channel_bridges",
+          "columnsFrom": ["workspace_id", "bridge_id"],
+          "columnsTo": ["workspace_id", "id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.external_channel_events": {
       "name": "external_channel_events",
       "schema": "",
@@ -9736,6 +9850,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "external_conversation_key": {
+          "name": "external_conversation_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "sender_id": {
           "name": "sender_id",
           "type": "text",
@@ -9748,8 +9868,53 @@
           "primaryKey": false,
           "notNull": false
         },
+        "thread_id": {
+          "name": "thread_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reply_message_id": {
+          "name": "reply_message_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "outbound_status": {
+          "name": "outbound_status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'skipped'"
+        },
+        "outbound_attempts": {
+          "name": "outbound_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "outbound_error": {
+          "name": "outbound_error",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "received_at": {
           "name": "received_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -9823,7 +9988,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "external_channel_events_outbound_status_chk": {
+          "name": "external_channel_events_outbound_status_chk",
+          "value": "\"external_channel_events\".\"outbound_status\" in ('pending', 'sent', 'failed', 'skipped', 'revoked')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.github_installations": {

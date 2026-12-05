@@ -14,7 +14,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { agents } from "./agents";
-import { channels } from "./chat";
+import { channels, messages } from "./chat";
 import { createdAt, ts, updatedAt } from "./columns";
 import { workspaces } from "./workspaces";
 
@@ -510,6 +510,8 @@ export const externalChannelBridges = pgTable(
     allowlistJson: jsonb("allowlist_json").$type<string[]>().notNull().default([]),
     autoReplyEnabled: boolean("auto_reply_enabled").notNull().default(false),
     enabled: boolean("enabled").notNull().default(true),
+    /** Monotonic revision counter bumped under FOR UPDATE on every bridge mutation or secret rotation. */
+    version: integer("version").notNull().default(1),
     createdBy: text("created_by"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -534,9 +536,36 @@ export const externalChannelBridges = pgTable(
 );
 
 /**
- * Durable inbound webhook deduplication log for external channel bridges. A unique `(bridge_id, external_event_id)`
- * row is claimed atomically (`ON CONFLICT DO NOTHING`) before posting into Vanr or invoking an agent run so
- * replayed or concurrent deliveries never duplicate messages or runs.
+ * Isolates each external conversation or contact into its own dedicated thread inside the bridge's channel so
+ * agent history and run admission never mix internal main-feed messages or unrelated external contacts.
+ */
+export const externalChannelConversations = pgTable(
+  "external_channel_conversations",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    bridgeId: text("bridge_id").notNull(),
+    externalConversationKey: text("external_conversation_key").notNull(),
+    threadRootMessageId: text("thread_root_message_id")
+      .notNull()
+      .references(() => messages.id, { onDelete: "cascade" }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "external_channel_conversations_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalChannelBridges.workspaceId, externalChannelBridges.id],
+    }).onDelete("cascade"),
+    uniqueIndex("external_channel_conversations_bridge_key_uq").on(t.bridgeId, t.externalConversationKey),
+  ],
+);
+
+/**
+ * Durable inbound webhook deduplication and outbound delivery log for external channel bridges. Claiming
+ * `(bridge_id, external_event_id)` and creating the inbound channel message happen in the same transaction so
+ * retries after a partial failure are recoverable without creating duplicates.
  */
 export const externalChannelEvents = pgTable(
   "external_channel_events",
@@ -545,11 +574,27 @@ export const externalChannelEvents = pgTable(
     workspaceId: workspace(),
     bridgeId: text("bridge_id").notNull(),
     externalEventId: text("external_event_id").notNull(),
+    externalConversationKey: text("external_conversation_key"),
     senderId: text("sender_id"),
     messageId: text("message_id"),
+    threadId: text("thread_id"),
+    runId: text("run_id"),
+    replyMessageId: text("reply_message_id"),
+    outboundStatus: text("outbound_status", {
+      enum: ["pending", "sent", "failed", "skipped", "revoked"],
+    })
+      .notNull()
+      .default("skipped"),
+    outboundAttempts: integer("outbound_attempts").notNull().default(0),
+    outboundError: text("outbound_error"),
     receivedAt: ts("received_at").notNull().defaultNow(),
+    updatedAt: updatedAt(),
   },
   (t) => [
+    check(
+      "external_channel_events_outbound_status_chk",
+      sql`${t.outboundStatus} in ('pending', 'sent', 'failed', 'skipped', 'revoked')`,
+    ),
     foreignKey({
       name: "external_channel_events_bridge_tenant_fk",
       columns: [t.workspaceId, t.bridgeId],

@@ -51,8 +51,10 @@ const PROVIDER_KEY: Record<ExternalChannelProvider, `extCh.provider.${ExternalCh
 
 type SecretBanner = {
   bridgeId: string;
+  provider: ExternalChannelProvider;
   label: string;
   webhookUrl: string;
+  tokenizedWebhookUrl: string | null;
   webhookSecret: string;
   rotated: boolean;
 };
@@ -118,8 +120,10 @@ export function ExternalChannels({ workspaceId }: { workspaceId: string }) {
       if (mountedRef.current) {
         setBanner({
           bridgeId: result.bridge.id,
+          provider: result.bridge.provider,
           label: result.bridge.label,
           webhookUrl: result.bridge.webhookUrl,
+          tokenizedWebhookUrl: result.tokenizedWebhookUrl,
           webhookSecret: result.webhookSecret,
           rotated: true,
         });
@@ -333,13 +337,19 @@ export function ExternalChannels({ workspaceId }: { workspaceId: string }) {
             name: banner.label,
           })}
         >
-          <p>{t("extCh.secretOnceBody")}</p>
+          <p>{t(banner.tokenizedWebhookUrl ? "extCh.tokenizedOnceBody" : "extCh.chatwootSetupBody")}</p>
           <pre className="mcp-access__command">
-            {`${t("extCh.webhookUrlLabel")}: ${banner.webhookUrl}\n${t("extCh.webhookSecretLabel")}: ${banner.webhookSecret}`}
+            {banner.tokenizedWebhookUrl
+              ? `${t("extCh.tokenizedWebhookUrlLabel")}: ${banner.tokenizedWebhookUrl}\n${t("extCh.webhookSecretLabel")}: ${banner.webhookSecret}`
+              : `${t("extCh.webhookUrlLabel")}: ${banner.webhookUrl}\n${t("extCh.webhookSecretLabel")}: ${banner.webhookSecret}`}
           </pre>
           <div className="approval__actions">
-            <Button size="sm" variant="secondary" onClick={() => onCopyWebhook(banner.webhookUrl)}>
-              {t("extCh.copyWebhook")}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => onCopyWebhook(banner.tokenizedWebhookUrl ?? banner.webhookUrl)}
+            >
+              {t(banner.tokenizedWebhookUrl ? "extCh.copyTokenizedWebhook" : "extCh.copyWebhook")}
             </Button>
             <Button size="sm" variant="secondary" onClick={() => onCopySecret(banner.webhookSecret)}>
               {t("extCh.copySecret")}
@@ -362,8 +372,10 @@ export function ExternalChannels({ workspaceId }: { workspaceId: string }) {
           onSecretCreated={(created) => {
             setBanner({
               bridgeId: created.bridge.id,
+              provider: created.bridge.provider,
               label: created.bridge.label,
               webhookUrl: created.bridge.webhookUrl,
+              tokenizedWebhookUrl: created.tokenizedWebhookUrl,
               webhookSecret: created.webhookSecret,
               rotated: false,
             });
@@ -431,7 +443,11 @@ function BridgeDialog({
   agents: readonly { id: string; name: string }[];
   onClose: () => void;
   onCloseAutoFocus: (event: Event) => void;
-  onSecretCreated?: (created: { bridge: ExternalChannelBridge; webhookSecret: string }) => void;
+  onSecretCreated?: (created: {
+    bridge: ExternalChannelBridge;
+    webhookSecret: string;
+    tokenizedWebhookUrl: string | null;
+  }) => void;
 }) {
   const t = useMessages("control");
   const common = useMessages("common");
@@ -493,12 +509,19 @@ function BridgeDialog({
 
   const busy = create.isPending || update.isPending;
   const failure = create.error ?? update.error;
+  const destinationChanged =
+    existing !== undefined &&
+    (baseUrl.trim().replace(/\/+$/, "") !== existing.baseUrl ||
+      (provider === "zapi" && instanceId.trim().length > 0));
+  const needsApiToken = existing === undefined || destinationChanged;
+  const needsInstanceId = existing === undefined && provider === "zapi";
   const canSubmit =
     label.trim().length > 0 &&
     channelId.length > 0 &&
     agentId.length > 0 &&
     baseUrl.trim().length > 0 &&
-    (existing !== undefined || apiToken.trim().length > 0);
+    (!needsApiToken || apiToken.trim().length > 0) &&
+    (!needsInstanceId || instanceId.trim().length > 0);
 
   const onSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -518,6 +541,7 @@ function BridgeDialog({
               ...(accountId.trim() ? { accountId: accountId.trim() } : {}),
               ...(instanceId.trim() ? { instanceId: instanceId.trim() } : {}),
               ...(clientToken.trim() ? { clientToken: clientToken.trim() } : {}),
+              ...(webhookSecret.trim() ? { webhookSecret: webhookSecret.trim() } : {}),
               allowlist: parseAllowlistText(allowlistText),
               autoReplyEnabled,
             },
@@ -526,6 +550,7 @@ function BridgeDialog({
             () => {
               setApiToken("");
               setClientToken("");
+              setWebhookSecret("");
               outcome.done(t("extCh.savedToast", { name: label.trim() }));
               onClose();
             },
@@ -634,8 +659,14 @@ function BridgeDialog({
           </Field>
           <Field
             label={t("extCh.field.apiToken")}
-            hint={t(existing ? "extCh.field.apiTokenKeepHint" : "extCh.field.apiTokenHint")}
-            required={existing === undefined}
+            hint={t(
+              destinationChanged
+                ? "extCh.field.apiTokenRequiredOnChangeHint"
+                : existing
+                  ? "extCh.field.apiTokenKeepHint"
+                  : "extCh.field.apiTokenHint",
+            )}
+            required={needsApiToken}
           >
             <Input
               type="password"
@@ -660,7 +691,7 @@ function BridgeDialog({
           )}
           {provider === "zapi" && (
             <div className="wire-pair">
-              <Field label={t("extCh.field.instanceId")}>
+              <Field label={t("extCh.field.instanceId")} required={needsInstanceId}>
                 <Input
                   value={instanceId}
                   maxLength={160}
@@ -682,19 +713,30 @@ function BridgeDialog({
               </Field>
             </div>
           )}
-          {existing === undefined && (
-            <Field label={t("extCh.field.webhookSecret")} hint={t("extCh.field.webhookSecretHint")}>
-              <Input
-                type="password"
-                value={webhookSecret}
-                maxLength={TOKEN_MAX}
-                autoComplete="off"
-                spellCheck={false}
-                disabled={busy}
-                onChange={(e) => setWebhookSecret(e.target.value)}
-              />
-            </Field>
-          )}
+          <Field
+            label={t(
+              provider === "chatwoot" ? "extCh.field.chatwootSigningSecret" : "extCh.field.webhookSecret",
+            )}
+            hint={t(
+              existing
+                ? provider === "chatwoot"
+                  ? "extCh.field.chatwootSigningSecretEditHint"
+                  : "extCh.field.webhookSecretKeepHint"
+                : provider === "chatwoot"
+                  ? "extCh.field.chatwootSigningSecretHint"
+                  : "extCh.field.webhookSecretHint",
+            )}
+          >
+            <Input
+              type="password"
+              value={webhookSecret}
+              maxLength={TOKEN_MAX}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+            />
+          </Field>
           <Field label={t("extCh.field.allowlist")} hint={t("extCh.field.allowlistHint")}>
             <Textarea
               rows={3}

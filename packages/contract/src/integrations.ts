@@ -409,6 +409,7 @@ export interface ExternalChannelBridge {
   /** Outbound auto-reply is off by default and requires both opt-in and a matching allowlist entry. */
   autoReplyEnabled: boolean;
   enabled: boolean;
+  version: number;
   /** Public webhook URL providers deliver events to; never carries a secret. */
   webhookUrl: string;
   webhookSecretConfigured: boolean;
@@ -417,16 +418,20 @@ export interface ExternalChannelBridge {
   updatedAt: string;
 }
 
-/** Returned once on creation so the admin can copy the webhook secret into the provider. */
+/** Returned once on creation so the admin can copy the webhook secret / tokenized URL into the provider. */
 export interface ExternalChannelBridgeCreated {
   bridge: ExternalChannelBridge;
   webhookSecret: string;
+  /** One-time tokenized callback URL for UAZAPI/Z-API (null for Chatwoot, which signs with HMAC headers). */
+  tokenizedWebhookUrl: string | null;
 }
 
-/** Returned once when rotating the bridge's webhook secret. */
+/** Returned once when rotating or updating the bridge's webhook secret. */
 export interface ExternalChannelSecretRotated {
   bridge: ExternalChannelBridge;
   webhookSecret: string;
+  /** One-time tokenized callback URL for UAZAPI/Z-API (null for Chatwoot). */
+  tokenizedWebhookUrl: string | null;
 }
 
 export interface CreateExternalChannelBridgeInput {
@@ -461,6 +466,8 @@ export interface UpdateExternalChannelBridgeInput {
   inboxId?: string | null;
   instanceId?: string | null;
   clientToken?: string | null;
+  /** Update the webhook signing/auth secret (e.g. paste Chatwoot's HMAC key after webhook registration). */
+  webhookSecret?: string;
   allowlist?: string[];
   autoReplyEnabled?: boolean;
   enabled?: boolean;

@@ -1,6 +1,7 @@
 // External channel bridge routes:
-// - Cookie-free signed/authenticated inbound webhook mounted BEFORE workspace auth routes:
-//   POST /api/v1/hooks/external-channels/:bridgeId
+// - Cookie-free authenticated inbound webhooks mounted BEFORE workspace auth routes:
+//   POST /api/v1/hooks/external-channels/:bridgeId           (Chatwoot HMAC headers, or UAZAPI/Z-API header auth)
+//   POST /api/v1/hooks/external-channels/:bridgeId/:token    (UAZAPI/Z-API authenticated path-embedded webhook token)
 // - Workspace admin-only (`configure`) CRUD, connectivity test, and webhook secret rotation:
 //   GET/POST /api/v1/workspaces/:workspaceId/external-channels
 //   PATCH/DELETE /api/v1/workspaces/:workspaceId/external-channels/:bridgeId
@@ -10,7 +11,7 @@ import type { CreateExternalChannelBridgeInput, UpdateExternalChannelBridgeInput
 import { EXTERNAL_CHANNEL_PROVIDERS } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
-import type { AppEnv } from "../context";
+import type { AppEnv, Ctx } from "../context";
 import { errorBody, HttpError, param, readJson } from "../http";
 import {
   createExternalChannelBridge,
@@ -57,6 +58,7 @@ const updateBridgeBody = z
     inboxId: z.string().trim().max(120).nullable(),
     instanceId: z.string().trim().max(160).nullable(),
     clientToken: z.string().trim().max(500).nullable(),
+    webhookSecret: z.string().trim().min(16).max(500),
     allowlist: allowlistSchema,
     autoReplyEnabled: z.boolean(),
     enabled: z.boolean(),
@@ -98,32 +100,36 @@ async function readRawBytes(req: Request, limit: number): Promise<Uint8Array> {
   return Buffer.concat(chunks, size);
 }
 
+async function handleInboundWebhook(c: Ctx, pathToken?: string) {
+  const rawBytes = await readRawBytes(c.req.raw, MAX_EXTERNAL_WEBHOOK_BODY);
+  const out = await receiveExternalChannelWebhook(
+    c.get("deps"),
+    param(c, "bridgeId"),
+    {
+      chatwootSignature: c.req.header("x-chatwoot-signature"),
+      chatwootTimestamp: c.req.header("x-chatwoot-timestamp"),
+      uazapiSecret: c.req.header("x-uazapi-webhook-secret"),
+      zapiSecret: c.req.header("x-zapi-webhook-secret"),
+      webhookSecret: c.req.header("x-webhook-secret"),
+      authorization: c.req.header("authorization"),
+      ...(pathToken !== undefined ? { pathToken } : {}),
+    },
+    rawBytes,
+  );
+  if (out.status === 429) c.header("retry-after", "60");
+  return "body" in out ? c.json(out.body, out.status) : c.json(errorBody(out.code, out.message), out.status);
+}
+
 /**
- * Cookie-free inbound webhook mount: must be registered BEFORE authenticated API routes.
+ * Cookie-free inbound webhook mounts: registered BEFORE authenticated workspace routes.
  * Auth is verified per-bridge over exact raw bytes (`x-chatwoot-signature` + `x-chatwoot-timestamp`
- * for Chatwoot; constant-time secret header verification for UAZAPI and Z-API).
+ * for Chatwoot; constant-time path-embedded token or secret header verification for UAZAPI and Z-API).
  */
 export function registerExternalChannelWebhook(app: Hono<AppEnv>) {
-  app.post("/api/v1/hooks/external-channels/:bridgeId", async (c) => {
-    const rawBytes = await readRawBytes(c.req.raw, MAX_EXTERNAL_WEBHOOK_BODY);
-    const out = await receiveExternalChannelWebhook(
-      c.get("deps"),
-      param(c, "bridgeId"),
-      {
-        chatwootSignature: c.req.header("x-chatwoot-signature"),
-        chatwootTimestamp: c.req.header("x-chatwoot-timestamp"),
-        uazapiSecret: c.req.header("x-uazapi-webhook-secret"),
-        zapiSecret: c.req.header("x-zapi-webhook-secret"),
-        webhookSecret: c.req.header("x-webhook-secret"),
-        clientToken: c.req.header("client-token"),
-        authorization: c.req.header("authorization"),
-      },
-      rawBytes,
-    );
-    return "body" in out
-      ? c.json(out.body, out.status)
-      : c.json(errorBody(out.code, out.message), out.status);
-  });
+  app.post("/api/v1/hooks/external-channels/:bridgeId", (c) => handleInboundWebhook(c));
+  app.post("/api/v1/hooks/external-channels/:bridgeId/:token", (c) =>
+    handleInboundWebhook(c, c.req.param("token")),
+  );
 }
 
 /** Admin-only (`configure`) workspace management routes for external channel bridges. */
